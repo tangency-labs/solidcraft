@@ -7228,6 +7228,12 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    // where picks by place end, for the last try below to know them again
+    let picked_ends = if order.is_none() && in_turn == InTurn::No && edges.len() >= 2 {
+        taken_whole::picked_ends(body, edges).ok().flatten()
+    } else {
+        None
+    };
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -8799,6 +8805,48 @@ fn blend_routes(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     Err(e)
                 }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#41982) blends that take a polygon face whole at
+        // its limit, or nearly, though some of its sides stay sharp (a rib's long top edges and the
+        // one at its end, at half its width): each blend alone, the bodies intersected
+        // ([`taken_whole::at_open_limit`]). After every route above, so whatever one of them builds
+        // keeps its result
+        Err(refused)
+            if in_turn == InTurn::No
+                && edges.len() >= 2
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && (order.is_some() || picked_ends.is_some())
+                && !ends_the_work(&refused) =>
+        {
+            let too_large = matches!(refused, Error::TooLarge { .. } | Error::NoRoom);
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.taken_whole_at_open_limit", || {
+                let asked = taken_whole::OpenLimitAsked {
+                    too_large,
+                    ends: picked_ends.as_ref(),
+                };
+                taken_whole::at_open_limit(body, order, kind, edges, &each, options, asked)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e) if ends_the_work(&e) => Err(e),
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     crate::session::failure_back(failed);

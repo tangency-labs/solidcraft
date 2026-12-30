@@ -228,6 +228,14 @@ files.
   to the parts' faces and edges keep working through the links.
 **File → Package…** turns a Linked design back into one Unified design (below).
 
+To hand each part to whoever makes it, `file.export_parts` writes one STEP file per part into a
+folder: the parts the bill of materials counts, each once however often it is placed, in its own
+coordinates and with its own part number. Purchased and reference parts are left out and listed.
+The files are named by a template (`{part_number}_rev{revision}` unless you give another), and
+nothing is written when a part lacks a value the name needs, when two parts would get the same
+name, or when a file is already there and `overwrite` isn't set. `dry_run: true` lists the files
+first.
+
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
 offsets, flip and limits. **As-built Joint** keeps the current position, **Rigid Group** locks

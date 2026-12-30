@@ -16564,6 +16564,8 @@ fn a_part_healed_of_a_narrow_side_takes_a_cut() {
     for (from, to, left) in [(v(8.0, 3.0, -2.0), v(12.0, 7.0, 8.0), 920.0), (v(18.0, -1.0, 2.0), v(22.0, 3.0, 12.0), 982.0)] {
         let tool = box_solid(from, to).unwrap();
         let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
         let volume = measure(&cut).unwrap().volume;
         assert!((volume - left).abs() < 0.05, "{volume}, not {left}");
     }
@@ -16589,6 +16591,134 @@ fn a_sound_narrow_side_stays() {
         let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(leg, off, 1e-3));
         assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair && !i.detail.contains("made one edge")), "{leg} {off}: {issues:?}");
         assert_eq!(bodies[0].body.face_count(), 7, "{leg} {off}");
+    }
+}
+
+/// A roof of five flat faces, 2 mm and `ridge` by 20 mm and 8 mm high, in a file that states 0.01 mm. Its
+/// ridge is an edge `ridge` mm long, on both its faces. The slanted edge from the origin to it is bent: its
+/// middle lies 0.99 `bend` mm off the steep end face and a quarter of `bend` off the other, to the side its
+/// end moves to when the ridge is made a point where `bend` is positive. A base edge bends 0.003 mm out of
+/// its line, 0.0019 mm off its slanted face, so the file is read as stated and not finer.
+fn roof_with_a_tiny_ridge(ridge: f64, bend: f64) -> String {
+    use std::fmt::Write as _;
+    let corners = [[0.0, 0.0, 0.0], [2.0 + ridge, 0.0, 0.0], [2.0 + ridge, 20.0, 0.0], [0.0, 20.0, 0.0], [1.0, 10.0, 8.0], [1.0 + ridge, 10.0, 8.0]];
+    let mut s = String::new();
+    let mut next = 100u64;
+    let mut add = |line: String| {
+        next += 1;
+        let _ = writeln!(s, "#{next}={line};");
+        next
+    };
+    let xyz = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let vertices = corners.map(|p| {
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
+        add(format!("VERTEX_POINT('',#{point})"))
+    });
+    // into the roof from both its faces
+    let inwards = [8.0, 0.8, -2.0f64];
+    let long = inwards.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for cycle in [vec![0, 3, 2, 1], vec![0, 1, 5, 4], vec![1, 2, 5], vec![2, 3, 4, 5], vec![3, 0, 4]] {
+        let mut uses = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                let (p, d) = (corners[lo], minus(corners[hi], corners[lo]));
+                let push = match (lo, hi) {
+                    (0, 4) => Some(inwards.map(|x| x / long * bend * 4.0 / 3.0)),
+                    (2, 3) => Some([0.0, 4e-3, 0.0]),
+                    _ => None,
+                };
+                let curve = if let Some(push) = push {
+                    let at = [(0.0, 0.0), (1.0 / 3.0, 1.0), (2.0 / 3.0, 1.0), (1.0, 0.0)];
+                    let poles = at.map(|(t, by)| {
+                        let q = [0, 1, 2].map(|i| p[i] + t * d[i] + by * push[i]);
+                        format!("#{}", add(format!("CARTESIAN_POINT('',{})", xyz(q))))
+                    });
+                    add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", poles.join(",")))
+                } else {
+                    let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
+                    let along = add(format!("DIRECTION('',{})", xyz(d)));
+                    let vector = add(format!("VECTOR('',#{along},1.)"));
+                    add(format!("LINE('',#{point},#{vector})"))
+                };
+                add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", vertices[lo], vertices[hi]))
+            });
+            uses.push(format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{edge},{})", if a == lo { ".T." } else { ".F." }))));
+        }
+        let x = minus(corners[cycle[1]], corners[cycle[0]]);
+        let normal = cross(x, minus(corners[cycle[cycle.len() - 1]], corners[cycle[0]]));
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz(corners[cycle[0]])));
+        let normal = add(format!("DIRECTION('',{})", xyz(normal)));
+        let x = add(format!("DIRECTION('',{})", xyz(x)));
+        let place = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{normal},#{x})"));
+        let plane = add(format!("PLANE('',#{place})"));
+        let around = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{around},.T.)"));
+        faces.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
+    }
+    let shell = add(format!("CLOSED_SHELL('',({}))", faces.join(",")));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('Block',#{shell})"));
+    let mut text = format!("{HEAD}{s}#1={MILLIMETRES};\n#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n");
+    text += "#3=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-2),#1,'distance_accuracy_value','');\n";
+    text += "#4=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#3))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('',''));\n";
+    text += &format!("#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#4);\n");
+    text + TAIL
+}
+
+/// #42664: a part with a tiny edge between two normal faces failed SMLib's check, and every cut that left
+/// that edge refused, where an edge beside it lay a little off its faces. It comes in with that edge made a
+/// point now, and the import says so; every face stays.
+#[test]
+fn a_tiny_edge_beside_a_loose_one_is_made_a_point() {
+    for (ridge, bend) in [(4.6e-3, 2.2e-3), (4.6e-3, 3e-3), (4.95e-3, 2.2e-3), (3e-3, 2.4e-3), (3e-3, 3e-3)] {
+        let text = roof_with_a_tiny_ridge(ridge, bend);
+        {
+            let _off = crate::heal_preference_for_tests(false);
+            let (_, issues) = healed_import(&text);
+            assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{ridge} {bend}: {issues:?}");
+        }
+        let (bodies, issues) = healed_import(&text);
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{ridge} {bend}: {issues:?}");
+        assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made a point")), "{ridge} {bend}: {issues:?}");
+        let body = &bodies[0].body;
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (5, 8, 5));
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
+        let volume = measure(body).unwrap().volume;
+        assert!((volume - 320.0 / 3.0).abs() < 0.6, "{ridge} {bend}: {volume}");
+        let most = body.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!(most < 0.03, "{ridge} {bend}: an edge holds {most}");
+    }
+}
+
+/// The part of #42664 takes a cut far from where its tiny edge was, and one right there.
+#[test]
+fn a_part_healed_of_a_tiny_edge_takes_a_cut() {
+    let (bodies, _) = healed_import(&roof_with_a_tiny_ridge(4.6e-3, 2.2e-3));
+    let whole = measure(&bodies[0].body).unwrap().volume;
+    let v = Vec3::new;
+    for (from, to, gone) in [(v(0.8, 2.0, -1.0), v(1.2, 4.0, 1.0), 0.8), (v(0.5, 9.0, 7.0), v(1.5, 11.0, 9.0), 0.2022)] {
+        let tool = box_solid(from, to).unwrap();
+        let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
+        let volume = measure(&cut).unwrap().volume;
+        assert!((whole - volume - gone).abs() < 2e-3, "{} went, not {gone}", whole - volume);
+    }
+}
+
+/// Where the edges beside a tiny one hold enough as they are, the heal that grows no tolerance makes it a
+/// point, as before.
+#[test]
+fn a_tiny_edge_whose_neighbours_hold_enough_needs_no_more_tolerance() {
+    for bend in [-2.2e-3, 0.0, 1e-3] {
+        let (bodies, issues) = healed_import(&roof_with_a_tiny_ridge(4.6e-3, bend));
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair && !i.detail.contains("made a point (")), "{bend}: {issues:?}");
+        assert_eq!((bodies[0].body.face_count(), bodies[0].body.edge_count()), (5, 8), "{bend}");
     }
 }
 

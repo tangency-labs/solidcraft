@@ -1696,6 +1696,15 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
 from one point that still overlap at their far ends each pass through the other's flat end, so each
 end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
