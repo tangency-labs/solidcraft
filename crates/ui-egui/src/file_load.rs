@@ -978,6 +978,21 @@ fn default_reuse_import(app: &SolveApp, request: &mut Request) {
     }
 }
 
+/// A file of another kind that the person opens takes the units of new designs, when Preferences say
+/// so (#43384). What a program opens stays in millimetres, unless it gives `design_units`.
+fn new_design_units(app: &SolveApp, request: &mut Request) {
+    let made = solidcraft_engine::cmd::becomes_a_new_design(&request.path);
+    let person = request.reply.is_none() && request.chat_turn.is_none();
+    let split = request.options.get("split_to_files").and_then(Value::as_bool) == Some(true);
+    if request.kind == Kind::Open && person && made && !split && app.preferences.default_units_for_imports {
+        let mut asked = request.options.clone();
+        asked.insert("path".into(), json!(request.path));
+        if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &Value::Object(asked)) {
+            request.options.entry("design_units").or_insert_with(|| json!(app.preferences.default_units));
+        }
+    }
+}
+
 /// Import options the preferences add for `path` (with `history: solids` a FreeCAD file brings
 /// only its solids, as before its history was rebuilt; with `reader: cadmpeg` a STEP, IGES,
 /// FreeCAD or Rhino file is read by cadmpeg straight into records).
@@ -1054,6 +1069,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             request.options.entry(k).or_insert(v);
         }
         step_folder_option(app, &request.path, &mut request.options);
+        new_design_units(app, &mut request);
         unlock_option(app, &mut request);
     }
     #[cfg(target_arch = "wasm32")]
@@ -4336,6 +4352,45 @@ M30
         let mut request = Request::new("part.step", Kind::Open);
         default_reuse_import(&app, &mut request);
         assert_eq!(request.options.get("reuse_import").and_then(Value::as_bool), Some(false), "the old value restores the old behaviour");
+    }
+
+    /// "Open STEP and other files in the units of new designs" gives a file the person opens those units
+    /// (#43384). It is off at first, and a design or what a program opens never gets them.
+    #[test]
+    fn opened_files_of_another_kind_take_the_units_of_new_designs_when_asked() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.default_units = "in".into();
+        let units = |app: &SolveApp, path: &str, program: bool| {
+            let mut request = Request::new(path, Kind::Open);
+            let (reply, _answer) = std::sync::mpsc::channel();
+            request.reply = program.then_some(reply);
+            new_design_units(app, &mut request);
+            request.options.get("design_units").and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(units(&app, "part.step", false), None, "millimetres, as before");
+        app.preferences.default_units_for_imports = true;
+        for path in ["part.step", "part.STL", "part.dxf", "part.igs"] {
+            assert_eq!(units(&app, path, false).as_deref(), Some("in"), "{path}");
+            assert_eq!(units(&app, path, true), None, "{path} opened by a program");
+        }
+        for path in ["part.sc", "part.sc.bak"] {
+            assert_eq!(units(&app, path, false), None, "{path}: a design keeps its own");
+        }
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-new-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.step").to_string_lossy().to_string();
+        let mut made = Session::default();
+        made.execute("solid.box", &json!({"length": 25.4, "width": 10, "height": 10})).unwrap();
+        made.execute("file.export_step", &json!({"path": path})).unwrap();
+        begin_request(&mut app, Request::new(&path, Kind::Open)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !app.file_load.idle() && std::time::Instant::now() < until {
+            tick(&mut app, &egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((app.session.doc.units.as_str(), app.session.model.state().bodies.len()), ("in", 1), "{:?}", app.status);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

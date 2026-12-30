@@ -3572,28 +3572,34 @@ pub(crate) fn close_clean_tab(
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
-    // The turn closing the tab it works on goes on in the tab shown after the close, as when it
-    // shows that design first; otherwise the close would wait for the user to confirm it.
+    // The turn moves onto `then_activate` whenever its own request names it (like
+    // `document.activate`), or goes on in the tab shown after closing the tab it worked on.
     if let Some(turn) = own_turn
-        && app.agent_chat.is_busy_on_tab(tab_id)
+        && (activate_after.is_some() || app.agent_chat.is_busy_on_tab(tab_id))
     {
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
         switch(app, new_idx);
     }
+    let active_idx =
+        own_turn.and_then(|t| crate::agent_chat::turn_target_tab(app, t)).and_then(|tab| app.docs.tab_index(tab)).unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3657,10 +3663,15 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
+    let active_idx = crate::agent_chat::dispatching_turn(app)
+        .and_then(|t| crate::agent_chat::turn_target_tab(app, &t))
+        .and_then(|tab| app.docs.tab_index(tab))
+        .unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -10554,6 +10565,115 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `then_activate` names where the Assistant goes on. It changes the tab shown only when the
+    /// Assistant shows the tabs it opens; a client that is no Assistant turn still shows the one it names.
+    #[test]
+    fn an_assistant_working_behind_does_not_change_the_tab_shown_as_it_closes_one() {
+        for follows in [false, true] {
+            let mut a = app();
+            a.preferences.agent_shared_session = true;
+            a.preferences.agent_follow_opened_tabs = follows;
+            let mut first_bg = Session::default();
+            first_bg.mark_saved();
+            let id_first = first_bg.document_id.clone();
+            open_tab_behind(&mut a, first_bg).unwrap();
+            let tab_first = a.docs.slot(1).expect("first background slot").tab;
+
+            let mut working_bg = Session::default();
+            working_bg.mark_saved();
+            open_tab_behind(&mut a, working_bg).unwrap();
+            let tab_working = a.docs.slot(1).expect("a tab opened behind goes next to the one shown").tab;
+            let shown_tab = a.docs.active_tab();
+
+            a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+            let turn = a.agent_chat.active_turn().unwrap();
+            close_clean_tab(&mut a, tab_working, &json!({"then_activate": id_first}), Some(&turn)).unwrap();
+            assert_eq!(a.docs.current_tab(), if follows { tab_first } else { shown_tab }, "follows {follows}");
+            assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(a.agent_chat.target_tab(), Some(tab_first), "follows {follows}: turn goes on there");
+        }
+        let mut a = app();
+        let mut first_bg = Session::default();
+        first_bg.mark_saved();
+        let id_first = first_bg.document_id.clone();
+        open_tab_behind(&mut a, first_bg).unwrap();
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let extra_tab = a.docs.slot(1).expect("extra background slot").tab;
+        close_clean_tab(&mut a, extra_tab, &json!({"then_activate": id_first}), None).unwrap();
+        assert_eq!(a.session.document_id, id_first, "asked for by a client of its own");
+    }
+
+    #[test]
+    fn an_assistant_closing_behind_with_follow_off_replies_with_its_own_active_document_id() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let id_shown = a.session.document_id.clone();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        let id_working = working_bg.document_id.clone();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        let id_extra = extra_bg.document_id.clone();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let tab_extra = a.docs.slot(1).expect("extra background slot").tab;
+        let tab_working = a.docs.slot(2).expect("working background slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_extra, &json!({"document_id": id_extra}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.session.document_id, id_shown, "shown tab stays untouched");
+        assert_eq!(closed["document_id"], id_working, "reply follows the turn, not the shown tab: {closed}");
+        assert_eq!(closed["active_document_id"], id_working, "reply active_document_id follows the turn: {closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
+    }
+
+    #[test]
+    fn an_assistant_working_behind_closing_another_tab_moves_to_then_activate() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let shown_tab = a.docs.active_tab();
+
+        let mut target_bg = Session::default();
+        target_bg.mark_saved();
+        let id_target = target_bg.document_id.clone();
+        open_tab_behind(&mut a, target_bg).unwrap();
+
+        let mut closing_bg = Session::default();
+        closing_bg.mark_saved();
+        open_tab_behind(&mut a, closing_bg).unwrap();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let tab_working = a.docs.slot(1).expect("working slot").tab;
+        let tab_closing = a.docs.slot(2).expect("closing slot").tab;
+        let tab_target = a.docs.slot(3).expect("target slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_closing, &json!({"then_activate": id_target}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.docs.current_tab(), shown_tab, "shown tab does not move when Follow is off");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(a.agent_chat.target_tab(), Some(tab_target), "turn moves onto then_activate even when closing another tab");
+        assert_eq!(closed["document_id"], id_target, "{closed}");
+        assert_eq!(closed["active_document_id"], id_target, "{closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
     }
 
     /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown
