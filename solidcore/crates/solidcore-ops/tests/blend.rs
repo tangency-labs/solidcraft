@@ -54538,6 +54538,34 @@ fn a_line_across_a_flat_face_stays_beside_a_blend_along_the_edge() {
     }
 }
 
+/// tangency-labs/solidcraft#39728: a round wider than the side is high ends on the bottom edge, and
+/// a line on the top, which such a round would leave in part, does not change that. The block is
+/// 40 x 30 x 20 and its whole edge x = 40, z = 20 is rounded at 25.
+///
+/// By hand: the ball touches the top and passes through x = 40, z = 0, so its axis lies at z = -5
+/// and `w = sqrt(25^2 - 5^2)` in from the side. It takes `20 w` less the part of its disc from 5 to
+/// 25 above the axis, `25^2 (acos(1/5) - sin(2 acos(1/5)) / 2) / 2`, off each end. The top keeps
+/// `40 - w` of its width, the bottom and the back stay whole, and nothing is left of the side: 6
+/// faces. At 1, less than the side, the line stays, as above.
+#[test]
+fn a_line_on_the_top_does_not_keep_a_wide_round_from_the_far_edge() {
+    all_fixes();
+    let (r, w) = (25.0, 600f64.sqrt());
+    let half = 0.2f64.acos();
+    let section = 20.0 * w - r * r * (half - (2.0 * half).sin() / 2.0) / 2.0;
+    let end = 800.0 - section;
+    let want = [1200.0, 600.0, end, end, 30.0 * (40.0 - w), 30.0 * r * half];
+    let cases: [(&[f64], &[f64]); 4] = [
+        (&[], &[]),
+        (&[15.0], &[]),
+        (&[15.0], &[15.0]),
+        (&[10.0, 20.0], &[]),
+    ];
+    for (top, side) in cases {
+        whole_edge_blended(Blend::Round, r, top, side, &want, section);
+    }
+}
+
 /// [`a_line_across_a_flat_face_stays_beside_a_blend_along_the_edge`] for the other two rounds. At
 /// a square edge a chord of sqrt 2 is the round of radius 1. A curvature round's rails lie where
 /// its ball's do, 1 from the edge, so it leaves the same halves of the top, 585 each.

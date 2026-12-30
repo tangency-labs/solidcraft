@@ -33,9 +33,11 @@
 //! |------|----------|
 //! | [`outline_supports`] | none (solidcore-native) |
 //! | [`rims_of_face`] | none (solidcore-native) |
+//! | [`round_passes_a_rim`] | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
+use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -44,12 +46,15 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
+use crate::topology::face::p2::outer_faceuse;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -636,6 +641,46 @@ pub fn outline_supports(
         Err(e) if e.is_cancelled() => Err(e),
         Ok(RoundEnd::WithinRims) | Err(_) => Ok(RoundEnd::WithinRims),
     }
+}
+
+/// Whether the round of radius `radius` along the convex edge `filleted`, built on its own, reaches
+/// past a far rim of a face beside it: it then ends on the body's outline, or takes material past
+/// that rim ([`outline_supports`]). `false` for a concave edge, one that is not between two faces,
+/// and a configuration the section does not decide.
+///
+/// # Errors
+/// Those of [`outline_supports`] and of the faces' normals at the edge's middle.
+pub fn round_passes_a_rim(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    radius: f64,
+    tangency_tol_rad: f64,
+) -> Result<bool> {
+    if is_concave_edge(k, target, filleted)? {
+        return Ok(false);
+    }
+    let Some(u0) = edge::blend_edgeuse(k, target, filleted)? else {
+        return Ok(false);
+    };
+    let Some(u1) = eu1::radial(target, u0)? else {
+        return Ok(false);
+    };
+    let middle = edge::interval(target, filleted)?.evaluate(0.5);
+    // the ball lies inside: against the outward normal, which is the surface's own or its opposite
+    let mut side = |u| -> Result<(FaceId, f64)> {
+        let (face, _) = outward(k, target, u, middle)?;
+        let fu = outer_faceuse(target, face)?.ok_or_else(|| {
+            SolidError::blend_null_defect(OP, "a face of a solid's edge has a face use")
+        })?;
+        let same = target.faceuse(fu)?.orientation == OrientType::Same;
+        Ok((face, if same { -radius } else { radius }))
+    };
+    let ((f0, d0), (f1, d1)) = (side(u0)?, side(u1)?);
+    Ok(!matches!(
+        outline_supports(k, target, filleted, [f0, f1], [d0, d1], tangency_tol_rad)?,
+        RoundEnd::WithinRims
+    ))
 }
 
 /// Whether the round's ends are cut by planes, as the cliff overflow's are (WR-631): every

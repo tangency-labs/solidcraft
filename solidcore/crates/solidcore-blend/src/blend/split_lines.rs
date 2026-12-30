@@ -18,6 +18,10 @@
 //!   whatever is done, and left in it splits a face the blend takes whole (a rib's narrow top, a
 //!   disc under a full dome) in two, of which neither blend can take its half.
 //!
+//! A line also comes out where the round of the whole edge reaches past the far rim of a face
+//! beside it and is to end on it: only a round built on its own does, and a line that stays leaves
+//! the edge in pieces (`round_passes_a_rim`, `fillet_outline`).
+//!
 //! A blend refused with a line kept is built once more with every split out, and a caller to whom
 //! the faces are one with a seam in it asks for that at once (`split_lines_out`, solidcore-ops).
 //!
