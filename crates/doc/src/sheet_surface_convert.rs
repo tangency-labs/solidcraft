@@ -5690,9 +5690,9 @@ impl SurfaceSheet {
     /// flat has no closed form (#15743). Where two pieces meet, the sheet runs on across a seam
     /// where their ways there are one, within `SMOOTH` as Convert reads a body's faces; anywhere
     /// else it bends at the rule's radius, the corner its virtual sharp, and a line shorter than the
-    /// bends at its ends need is refused, naming it. Its other edges, the
-    /// profile's two long edges and its two ends, are free. And its folded body, built as every
-    /// sheet is (see [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
+    /// bends at its ends need is refused, naming it. Its other edges, the profile's two long edges
+    /// and its two ends, are free. And its folded body, built as every sheet is (see
+    /// [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
     /// sketch curve each piece was drawn on and the piece's key: the curve's id, with the piece's
     /// place on it where it was drawn in several (`s3.2`); each panel's key is the feature's and
     /// its piece's (see [`PanelMade::Contour`]).

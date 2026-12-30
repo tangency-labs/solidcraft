@@ -109,6 +109,18 @@ mod tests {
         assert_eq!(short(9.0, 9.0, 2.5), Some((2, 2.5, 3.0)));
     }
 
+    /// A round of radius 3 at (10, 0) needs 3 of the piece that ends there, 1 long, though the
+    /// piece before it runs on into it: each piece is cut back by itself.
+    #[test]
+    fn a_line_drawn_in_two_needs_the_length_in_the_piece_at_the_round() {
+        let split = |at: f64| {
+            let l = lines(&[[0.0, 0.0], [at, 0.0], [10.0, 0.0], [10.0, 9.0]]);
+            line_short_of_its_rounds(&l, [3.0; 2], 1e-6, 1e-5).map(|s| (s.at, s.length))
+        };
+        assert_eq!(split(9.0), Some((1, 1.0)));
+        assert_eq!(split(7.0), None);
+    }
+
     /// Nothing is taken where one line runs on into the next, and nothing is said of a corner that
     /// turns back on itself.
     #[test]
