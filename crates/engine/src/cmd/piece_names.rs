@@ -105,6 +105,9 @@ fn name_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     }
     let doc = s.doc_mut();
     (doc.pieces_named_before, doc.pieces_never_asked) = (false, false);
+    // The pieces' names are settled, and stored with them: the next command would store them as a change
+    // of its own.
+    s.pin_body_names();
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();

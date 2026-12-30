@@ -694,8 +694,12 @@ pub fn read(s: &str) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
+        d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         mark_united_faces(&mut d, header.version, header.applied.as_deref());
+        keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
+        keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -712,8 +716,12 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    tell_rebuilt_welds(&mut d, version, applied.as_deref());
+    d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     mark_united_faces(&mut d, version, applied.as_deref());
+    keep_mesh_centres(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
+    keep_numbered_pieces(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1204,6 +1212,39 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
+/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
+const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+
+/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
+/// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
+/// bodies keeps those as they were saved.
+fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+        return;
+    }
+    let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
+    let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
+    if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
+        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
+    }
+}
+
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
+
+/// The first change of format 99 made after joint origins took a face's exact centre (#34711, which
+/// saved nothing and has no change of its own): 0.70.0 has both, 0.69.0 neither.
+const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
+
+/// Leave the joint origins of `d`, read from a file of format `version`, at the face centres the
+/// build that saved it had: see [`crate::joints::Assembly::keep_mesh_centres`].
+pub(crate) fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
+        d.assembly.keep_mesh_centres();
+    }
+}
+
 /// The change since which the faces of a mesh's united parts have names of their own.
 const UNITED_FACES_NAMED: &str = "mesh-united-facet-numbers";
 /// The format of 0.72.0, the first release that united a mesh's parts (#37394).
@@ -1222,6 +1263,19 @@ fn mark_united_faces(d: &mut Document, version: u32, applied: Option<&[String]>)
             united_faces.get_or_insert(saved);
             *parts_unsettled = true;
         }
+    }
+}
+
+/// The change since which a body past [`crate::naming::MAX_DEPTH`] features is named from its history.
+const NAMED_PAST_LIMIT: &str = "names-past-400-features";
+
+/// Mark the features of `d`, just read from a design from before then, that can be past the limit
+/// (each feature adds one to the depth at most): the pieces they split a body into keep the names
+/// they were saved with ([`crate::Feature::numbered_piece_order`]).
+fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, NAMED_PAST_LIMIT) {
+        let past = d.features.iter_mut().skip(crate::naming::MAX_DEPTH - 1);
+        past.filter(|f| !matches!(f.kind, crate::FeatureKind::Sketch { .. })).for_each(|f| f.numbered_piece_order = true);
     }
 }
 
@@ -2867,6 +2921,7 @@ mod tests {
             end_extension: None,
             k_factor: None,
             bend_allowance: None,
+            open_picks: Vec::new(),
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -2877,11 +2932,13 @@ mod tests {
         assert_eq!(feature["type"], "sheet_flange");
         assert!(feature.get("corner_relief_shape").is_none() && feature.get("corner_relief").is_none(), "{feature}");
         file["format"] = Value::from("solidcraft/23");
+        // A file of format 23 lists no pending changes: with this build's list, their steps would be left out.
+        file.as_object_mut().unwrap().remove("format_pending");
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
+        // It names no body, so two later steps mark it too: `sheet-found-by-its-pick` and `box-pick-exact`.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order, f.exact_box_pick) = (true, true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
@@ -3101,7 +3158,9 @@ mod tests {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -3141,6 +3200,8 @@ mod tests {
         // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
         old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
+        // And its end on a face goes on without a name of its own (`to-object-end-name`).
+        old_kind["extent"]["to_guessed_end"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
         }
@@ -3592,10 +3653,13 @@ mod tests {
         for f in features.as_array_mut().into_iter().flatten() {
             f["kernel_piece_order"] = Value::Bool(true);
             f["least_face_piece_order"] = Value::Bool(true);
+            f["guessed_side_names"] = Value::Bool(true);
         }
         let params = legacy["params"].clone();
         let upgraded = read(&legacy.to_string()).unwrap();
-        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order) = (true, true, true));
+        d.features
+            .iter_mut()
+            .for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order, f.guessed_side_names) = (true, true, true, true));
         assert_eq!(upgraded, d);
         let upgraded_json: Value = serde_json::from_str(&upgraded.to_json()).unwrap();
         assert_eq!(upgraded_json["features"], features);
@@ -4371,7 +4435,7 @@ mod tests {
         let component =
             |id: u64, parent: u64| crate::Component { id, name: if id == 1 { "Big".into() } else { "P".into() }, parent, ..Default::default() };
         let mut short = Document::new("two short of the cap");
-        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)];
+        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)].into();
         short.occurrences = (1..=99_998).map(|i| occurrence(10 + i, 1, 0, format!("Big:{i}"))).collect();
         short.next_id = 200_000;
         let mut full = short.clone();
@@ -4416,6 +4480,48 @@ mod tests {
         let expected: Vec<_> = (2..=1000u64).map(|k| (108_999 + k, k, 0, format!("P:{}", 8999 + k))).collect();
         assert_eq!(placed, expected);
         assert_eq!(d.next_id, 110_000);
+    }
+
+    /// Joint origins at a face's centre came from the face's mesh up to 0.69.0 (format 98) and are
+    /// exact from 0.70.0 (format 99): only those an older design holds are kept at the mesh's
+    /// centre, wherever the design has them, and a save keeps the mark (#39653).
+    #[test]
+    fn face_centre_origins_saved_before_format_99_keep_their_mesh_centre() {
+        use crate::joints::{Coupling, Snap};
+        use serde_json::json;
+
+        let centre = json!({"type": "face_center", "pick": [0, 0, 5], "face": "F1:top"});
+        let on = |snap: &Value| json!({"occurrence": 0, "snap": snap});
+        let wall = |name: &str| json!({"pick": [0, 0, 0], "face": name});
+        let between = json!({"type": "between_faces", "a": wall("F1:+x"), "b": wall("F1:-x"), "snap": centre});
+        let rim = json!({"type": "circle_center", "pick": [0, 0, 5], "face": "F1:side"});
+        let saved = |format: u32| {
+            edited(&Document::new("Joined"), |v| {
+                v["format"] = json!(format_string(format));
+                v.as_object_mut().unwrap().remove("format_pending");
+                v["assembly"] = json!({
+                    "joints": [{"id": 100, "name": "Seat", "kind": "rigid", "a": on(&centre), "b": on(&between)}],
+                    "origins": [{"name": "Middle", "origin": on(&centre)}, {"name": "Rim", "origin": on(&rim)}],
+                    "links": [{"a": 100, "b": 100, "ratio": 1.0, "coupling": {
+                        "type": "cam", "profile": {"type": "sketch", "sketch": 1}, "tip": on(&centre)}}]
+                });
+            })
+        };
+        let marked = |snap: &Snap| match snap {
+            Snap::FaceCenter { mesh_centre, .. } => *mesh_centre,
+            Snap::BetweenFaces { snap: Some(inner), .. } => matches!(**inner, Snap::FaceCenter { mesh_centre: true, .. }),
+            other => panic!("{other:?}"),
+        };
+        for (format, kept) in [(98, true), (99, false), (100, false)] {
+            let d = read(&saved(format)).unwrap_or_else(|e| panic!("format {format}: {e}"));
+            let asm = &d.assembly;
+            let Some(Coupling::Cam(cam)) = &asm.links[0].coupling else { panic!("the cam") };
+            let snaps = [&asm.joints[0].a.snap, &asm.joints[0].b.snap, &asm.origins[0].origin.snap, &cam.tip.as_ref().unwrap().snap];
+            assert_eq!(snaps.map(marked), [kept; 4], "format {format}");
+            assert!(matches!(asm.origins[1].origin.snap, Snap::CircleCenter { .. }));
+            assert_eq!(d.to_json().contains("mesh_centre"), kept, "format {format}: nothing is saved without the mark");
+            assert_eq!(read(&d.to_json()).unwrap().assembly, d.assembly, "format {format}: saved and opened again");
+        }
     }
 
     #[test]
@@ -4586,6 +4692,52 @@ mod tests {
         assert!(d.pieces_named_before, "saved unsettled");
         d.pieces_named_before = false;
         assert!(!d.to_json().contains("pieces_named_before"));
+    }
+
+    /// A design with welds saved before beads stopped at holes says once that they were built again:
+    /// saved by a release, or by a build without the change. Not one this build saved, and not where no
+    /// weld shows a bead: none in the design, a suppressed one, one converted to bodies.
+    #[test]
+    fn a_design_with_welds_from_before_beads_stopped_at_holes_says_they_were_built_again() {
+        let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
+        let block = |suppressed: bool| {
+            let mut d = Document::default();
+            let kind =
+                serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "1", "width": "1", "height": "1", "operation": "new_body"});
+            d.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let mut v: Value = serde_json::from_str(&d.to_json()).unwrap();
+            v["features"][0]["suppressed"] = suppressed.into();
+            v
+        };
+        let told = |welds: Value, converted: Option<bool>, format: Option<(u32, &[&str])>| {
+            let mut v = block(converted == Some(false));
+            v["welds"] = welds;
+            if converted.is_some() {
+                v["weld_bodies"] = serde_json::json!([{"weld": 1, "feature": v["features"][0]["id"]}]);
+            }
+            if let Some((format, pending)) = format {
+                v["format"] = format_string(format).into();
+                v.as_object_mut().unwrap().remove("format_pending");
+                if !pending.is_empty() {
+                    v["format_pending"] = pending.into();
+                }
+            }
+            let d = read(&v.to_string()).unwrap();
+            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
+            told(&d)
+        };
+        // (0.77.0's format, and the next one before the change was in it)
+        let before = || Some((107, &[][..]));
+        let shown = || serde_json::json!([weld(1, false)]);
+        assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
+        assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        assert_eq!(told(shown(), None, None), 0, "saved by this build");
+        assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
+        assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
+        assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
+        assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
+        assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
     }
 
     /// #36528: the open gives the steps on faces of rounds their names of today in a design from
