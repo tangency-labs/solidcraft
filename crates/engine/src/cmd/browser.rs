@@ -2877,6 +2877,12 @@ fn parameters_read_in_the_unit(was: &solidcraft_doc::Document, now: &solidcraft_
         let mut next = 0;
         while let Some(name) = names.get(next).cloned() {
             next += 1;
+            // A feature's own input (`d1`) is a parameter to `param_readers`: the feature is what it is for.
+            for f in now.features.iter().filter(|f| f.param_names.contains(&name)) {
+                if !users.contains(&f.name) {
+                    users.push(f.name.clone());
+                }
+            }
             for user in now.param_readers(&name) {
                 let (list, user) = match user {
                     ParamUser::Parameter { name } => (&mut names, name),
