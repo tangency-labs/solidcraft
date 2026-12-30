@@ -12,8 +12,10 @@
 //! the amount is below the line's length; past [`MOST_SLIDE`] the shear takes the rest, so the point
 //! still lands and the ends lean as little as the way asks for.
 
-use super::warp::tangent_anchors;
-use super::{invalid, plain_of, section_curve, warp_rail_station, wire_point, Plain};
+use super::warp::{tangent_anchors, warp_is_fixed};
+use super::{
+    invalid, plain_of, section_curve, turn_map, warp_rail_station, wire_point, Plain, RailFit,
+};
 use crate::error::Result;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -152,6 +154,34 @@ pub fn ends_held(ends: [(Point3, Point3); 2], rails: &[(Point3, Point3)], tol: f
     })
 }
 
+/// Where a station's end goes that stays as firmly as `held` ([`ends_held`]): from where the move
+/// with the rails takes it (`free`, at 0) to where the plain loft has it (`plain`, at 1).
+#[must_use]
+pub fn held_end(free: Point3, plain: Point3, held: f64) -> Point3 {
+    free + (plain - free) * held
+}
+
+/// Whether the points guided on a station (`pairs`, each with where it goes) fix a move for it.
+/// Two fix the turn about `dir` unless one is over the other there, as they are or as they land
+/// ([`super::move_rail_station`]); three or more fix the warp of the station's plane (`normal`)
+/// unless they lie along one line or two are at one place ([`warp_rail_station`], and
+/// [`move_station_between_ends`], which is made with it). Where they fix none, the guides ask for
+/// something no move does, and the caller has to let one go; any refusal of those moves for
+/// guides that do fix one has another reason. `size` is the loft's size.
+#[must_use]
+pub fn guides_fix_a_move(pairs: &[(Point3, Point3)], normal: Vec3, dir: Vec3, size: f64) -> bool {
+    match pairs {
+        [] | [_] => true,
+        [(p, _), _] => dir.unitize().map_or(true, |dir| {
+            turn_map(pairs, *p, dir, RailFit::Scale, size).is_ok()
+        }),
+        _ => normal
+            .unitize()
+            .and_then(|normal| warp_is_fixed(pairs, normal, size))
+            .unwrap_or(true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::refine_for_rails;
@@ -281,10 +311,9 @@ mod tests {
                 .map(|c| (c.clone(), c.nurb().unwrap()))
                 .collect();
             let x = |t: f64| wire_point(&curves, t).unwrap();
-            let most = (0..=200)
-                .map(|i| x(f64::from(i) / 200.0).x)
-                .fold(0.0, f64::max);
-            (x(0.5), most)
+            let along = || (0..=200).map(|i| x(f64::from(i) / 200.0).x);
+            let (least, most) = (along().fold(0.0, f64::min), along().fold(0.0, f64::max));
+            (x(0.5), least, most)
         };
         for station in [vec![arch], refined.into_iter().flatten().collect()] {
             for x in [0.6, 0.8, 0.95] {
@@ -297,9 +326,10 @@ mod tests {
                 let made =
                     move_station_between_ends(&station, &gs, &pairs, Vec3::Z, 1.0, false).unwrap();
                 let leant = warp_rail_station(&station, &gs, &pairs, Vec3::Z, 1.0, false).unwrap();
-                let ((top, most), (_, most_leant)) = (far(&made), far(&leant));
+                let ((top, least, most), (_, _, most_leant)) = (far(&made), far(&leant));
                 assert!((top - v(x, 0.5)).length() < 1e-9, "{x}: {top:?}");
                 assert!(most <= most_leant + 1e-9, "{x}: {most} {most_leant}");
+                assert!(least >= -1e-9, "{x}: {least} past the other end");
             }
         }
     }
@@ -318,5 +348,41 @@ mod tests {
             [0.0, 1.0]
         );
         assert_eq!(ends_held([up(0.0, 0.0); 2], &[], 1e-6), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_end_half_held_goes_half_the_way() {
+        let (free, plain) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(3.0, 2.0, -1.0));
+        assert_eq!(held_end(free, plain, 0.0), free);
+        assert_eq!(held_end(free, plain, 0.5), Vec3::new(2.0, 2.0, 1.0));
+        assert_eq!(held_end(free, plain, 1.0), plain);
+    }
+
+    #[test]
+    fn guides_along_one_line_or_at_one_place_fix_no_move() {
+        let at = |x: f64, y: f64| (Vec3::new(x, y, 0.0), Vec3::new(x, y + 0.5, 0.0));
+        let fixes = |pairs: &[(Point3, Point3)]| guides_fix_a_move(pairs, Vec3::Z, Vec3::Z, 20.0);
+        // What it says is what the moves do with the same guides.
+        let station = half_circle();
+        let gs = [0.0, 0.5, 1.5, 2.0];
+        for (pairs, fixed) in [
+            (vec![at(0.0, -10.0), at(-10.0, 0.0), at(10.0, 0.0)], true),
+            (vec![at(0.0, 0.0), at(-10.0, 0.0), at(10.0, 0.0)], false),
+        ] {
+            assert_eq!(fixes(&pairs), fixed);
+            let made = warp_rail_station(&station, &gs[..3], &pairs, Vec3::Z, 20.0, false);
+            assert_eq!(made.is_ok(), fixed);
+        }
+        let ends = [at(-10.0, 0.0), at(10.0, 0.0)];
+        let (up, beside) = (at(0.0, -10.0), at(2.0, -9.0));
+        assert!(fixes(&[up, beside, ends[0], ends[1]]));
+        assert!(
+            !fixes(&[up, up, ends[0], ends[1]]),
+            "two rails at one place"
+        );
+        assert!(fixes(&ends) && fixes(&ends[..1]));
+        assert!(!fixes(&[up, up]), "an end where the rail is");
+        let onto = [ends[0], (ends[1].0, ends[0].1)];
+        assert!(!fixes(&onto), "both land at one place");
     }
 }

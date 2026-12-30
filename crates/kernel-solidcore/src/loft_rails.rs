@@ -638,14 +638,22 @@ fn railed_ending(
                 return railed_ending(given, closed, reversed, rails_given, fit, to_point, homogeneous_spacing, guides);
             }
             if !kept.is_empty() {
-                let row = |(v, g): &(f64, Guided)| -> Result<Vec<CurveN<4>>> {
+                // Guides that fix no move, such as points along one line, are no reason to refuse: the
+                // ends then go with the rails, as they always did, so a loft that built still builds.
+                // Any other failure is passed on.
+                let row = |(v, g): &(f64, Guided)| -> Result<Option<Vec<CurveN<4>>>> {
                     let (mid, dir) = middle(*v)?;
                     let free = moved(&g.station, &g.pairs, (mid, dir), fit, size, &[])?;
                     let (mut pairs, mut gs) = (g.pairs.clone(), g.gs.clone());
                     for (k, held) in &kept {
                         let p = wire_point(&g.station, *k)?;
-                        pairs.push((p, wire_point(&free, *k)?.lerp(p, *held)));
+                        let to = solidcore_ops::sweep::railed::held_end(wire_point(&free, *k)?.into(), p.into(), *held);
+                        pairs.push((p, to.into()));
                         gs.push(*k);
+                    }
+                    let guided: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ((*p).into(), (*q).into())).collect();
+                    if !solidcore_ops::sweep::railed::guides_fix_a_move(&guided, g.normal.into(), dir.into(), size) {
+                        return Ok(None);
                     }
                     if let ([_], [_, _]) = (g.pairs.as_slice(), kept.as_slice()) {
                         between_ends(&g.station, &gs, &pairs, g.normal, size, fit)
@@ -654,18 +662,12 @@ fn railed_ending(
                     } else {
                         moved(&g.station, &pairs, (mid, dir), fit, size, &[])
                     }
+                    .map(Some)
                 };
-                match stations.iter().map(row).collect::<Result<Vec<_>>>() {
-                    Ok(rows) => {
-                        out.extend(rows);
-                        out_along.extend(stations.iter().map(|(v, _)| *v));
-                        continue;
-                    }
-                    // Points the rails and the ends guide that lie along one line fix no move: the
-                    // ends then go with the rails, as they always did, so a loft that built still
-                    // builds. Any other failure is passed on.
-                    Err(KernelError::Invalid(_)) => {}
-                    Err(e) => return Err(e),
+                if let Some(rows) = stations.iter().map(|s| row(s).transpose()).collect::<Option<Result<Vec<_>>>>() {
+                    out.extend(rows?);
+                    out_along.extend(stations.iter().map(|(v, _)| *v));
+                    continue;
                 }
             }
             // An open sheet keeps its stations as they come: turned about the planes' normal, the

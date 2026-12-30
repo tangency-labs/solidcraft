@@ -28,6 +28,47 @@ fn at_wires(plains: &[Plain], gs: &[f64]) -> Result<Vec<Point3>> {
     gs.iter().map(|g| wire_point(&curves, *g)).collect()
 }
 
+/// Two directions across the plane of the unit normal `normal`.
+fn plane_axes(normal: Vec3) -> Result<(Vec3, Vec3)> {
+    let seed = if normal.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let e1 = (seed - normal * seed.dot(normal))
+        .unitize()
+        .map_err(|_| invalid("a station's plane"))?;
+    Ok((e1, normal.cross(e1)))
+}
+
+/// How the guided points spread about their middle along two directions across their plane: the
+/// sums of `s s`, `s t` and `t t`.
+fn spread(pairs: &[(Point3, Point3)], middle: Point3, (e1, e2): (Vec3, Vec3)) -> [f64; 3] {
+    pairs.iter().fold([0.0; 3], |[ss, st, tt], (p, _)| {
+        let d = *p - middle;
+        let (s, t) = (d.dot(e1), d.dot(e2));
+        [ss + s * s, st + s * t, tt + t * t]
+    })
+}
+
+/// Whether guided points that [`spread`] so lie along one line, and fix no affine map.
+fn in_line([ss, st, tt]: [f64; 3]) -> bool {
+    ss * tt - st * st <= 1e-10 * det::powi(ss + tt, 2).max(1e-300)
+}
+
+/// Whether [`warp_station`] has a move for these guided points: they do not lie along one line,
+/// and no two of them are at one place (within `1e-5` of the loft's size), where they would ask
+/// two moves of it.
+pub(super) fn warp_is_fixed(pairs: &[(Point3, Point3)], normal: Vec3, size: f64) -> Result<bool> {
+    let sum = pairs.iter().fold(Vec3::ZERO, |a, (p, _)| a + *p);
+    let middle = sum * (1.0 / pairs.len() as f64);
+    let apart = pairs.iter().enumerate().all(|(i, (p, _))| {
+        let after = pairs.iter().skip(i + 1);
+        after.into_iter().all(|(q, _)| p.distance(*q) > 1e-5 * size)
+    });
+    Ok(apart && !in_line(spread(pairs, middle, plane_axes(normal)?)))
+}
+
 /// `station` moved so that its points guided by three or more rails (`pairs`: each guided
 /// point, at wire parameter `gs`, with its rail's point) land on the rails. `normal` is the
 /// station's plane's unit normal and `size` the loft's size (module docs). `leaning` counts each
@@ -46,28 +87,16 @@ pub(super) fn warp_station(
         .iter()
         .fold((Vec3::ZERO, Vec3::ZERO), |(a, q), (p, t)| (a + *p, q + *t));
     let (a_mid, q_mid) = (a_sum * (1.0 / n), q_sum * (1.0 / n));
-    // Two directions across the station's plane.
-    let seed = if normal.x.abs() < 0.9 {
-        Vec3::X
-    } else {
-        Vec3::Y
-    };
-    let e1 = (seed - normal * seed.dot(normal))
-        .unitize()
-        .map_err(|_| invalid("a station's plane"))?;
-    let e2 = normal.cross(e1);
+    let (e1, e2) = plane_axes(normal)?;
     // Least squares for the images U, V of e1, e2: q - q_mid - normal (d . normal) ~ s U + t V.
     // `affine` keeps each point's part along the normal, so the fit leaves it out: fitted too, it
     // was counted twice where the guided points lean across the normal (a 3D section's normal is
     // the loft's direction there), and a station beside a section was leant off it.
-    let (mut ss, mut st, mut tt) = (0.0, 0.0, 0.0);
+    let [ss, st, tt] = spread(pairs, a_mid, (e1, e2));
     let (mut bs, mut bt) = (Vec3::ZERO, Vec3::ZERO);
     for (p, q) in pairs {
         let d = *p - a_mid;
         let (s, t) = (d.dot(e1), d.dot(e2));
-        ss += s * s;
-        st += s * t;
-        tt += t * t;
         let across = if leaning {
             *q - q_mid
         } else {
@@ -77,7 +106,7 @@ pub(super) fn warp_station(
         bt += across * t;
     }
     let det = ss * tt - st * st;
-    if det <= 1e-10 * det::powi(ss + tt, 2).max(1e-300) {
+    if in_line([ss, st, tt]) {
         return Err(invalid(
             "the guide rails meet the loft along one line: three or more rails have to surround it",
         ));

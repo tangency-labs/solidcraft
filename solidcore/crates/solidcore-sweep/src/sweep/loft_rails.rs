@@ -121,7 +121,7 @@ mod held;
 pub mod side_planes;
 mod warp;
 
-pub use between_ends::{ends_held, move_station_between_ends};
+pub use between_ends::{ends_held, guides_fix_a_move, held_end, move_station_between_ends};
 pub use fold::{folds_back, span_normal, Fold};
 pub use held::{HeldSections, SectionPoints};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
