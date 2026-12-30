@@ -3088,6 +3088,81 @@ fn offset_surface_cube_import_is_closed_and_editable() {
     assert!(rel(measure(&result).unwrap().volume, 1000.0 - 40.0 * std::f64::consts::PI) < 1e-3);
 }
 
+/// The unit cube (1 mm) with each of its six planes written as a degree 1 x 1 B-spline patch 4 mm
+/// wide, as some programs write flat faces: every face comes in as a plane facing out of the
+/// cube, in the file's order. Its volume is 1 mm³ and its area 6 mm².
+#[test]
+fn flat_faces_written_as_bsplines_import_as_planes() {
+    let mut entities = cube_entities();
+    // Each face's plane as `cube_entities` places it: a point and the outward normal.
+    let planes: [([i32; 3], [i32; 3]); 6] = [
+        ([0, 0, 0], [0, 0, -1]),
+        ([0, 0, 1], [0, 0, 1]),
+        ([0, 0, 0], [0, -1, 0]),
+        ([1, 0, 0], [1, 0, 0]),
+        ([1, 1, 0], [0, 1, 0]),
+        ([0, 1, 0], [-1, 0, 0]),
+    ];
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let (base, first) = (400 + f * 20, 1000 + f * 10);
+        // u is the normal's coordinates moved round by one, v = n x u: u x v is the normal.
+        let u = [n[1], n[2], n[0]];
+        let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+        for (k, (a, b)) in [(-2, -2), (-2, 2), (2, -2), (2, 2)].into_iter().enumerate() {
+            let p: [i32; 3] = std::array::from_fn(|c| o[c] + a * u[c] + b * v[c]);
+            entities += &format!("#{}=CARTESIAN_POINT('',({}.,{}.,{}.));\n", first + k, p[0], p[1], p[2]);
+        }
+        let plane = format!("#{}=PLANE('',#{});", base + 10, base + 9);
+        assert!(entities.contains(&plane), "{plane}");
+        entities = entities.replace(
+            &plane,
+            &format!(
+                "#{}=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+                base + 10,
+                first,
+                first + 1,
+                first + 2,
+                first + 3
+            ),
+        );
+    }
+    entities += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    entities += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Flat',(#101),#10);\n";
+    let import = step_import(&format!("{HEAD}{entities}{TAIL}")).unwrap();
+    assert_eq!(import.bodies.len(), 1, "{:?}", import.warnings);
+    assert!(import.bodies[0].closed, "{:?}", import.warnings);
+    let body = &import.bodies[0].body;
+    assert_eq!(body.face_count(), 6);
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let Some(crate::FaceSurface::Plane { normal, point }) = crate::face_surface(body, f) else {
+            panic!("face {f}: {:?}", body.record().faces[f].surface)
+        };
+        let [o, n] = [o, n].map(|p| Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+        assert!(normal.vec().dot(n) > 1.0 - 1e-12, "face {f}: {normal:?}");
+        assert!((point - o).dot(n).abs() < 1e-9, "face {f}: {point:?}");
+    }
+    let m = measure(body).unwrap();
+    assert!(rel(m.volume, 1.0) < 1e-6 && rel(m.area, 6.0) < 1e-6, "{} {}", m.volume, m.area);
+}
+
+/// Only a net that is flat and nowhere folded over is a plane: not one with a corner lifted by
+/// 0.001 mm, nor a flat one whose last corner is drawn in past the diagonal, where the patch turns
+/// over (its steps there, (3, -7) along u and (-7, 3) along v, turn clockwise: 3 * 3 - 7 * 7 < 0).
+#[test]
+fn a_bent_or_folded_bspline_net_is_no_plane() {
+    use solidcore_record::brep::Surface;
+    let patch = |last: [f64; 3]| Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![[0.0, 0.0, 5.0], [0.0, 10.0, 5.0]], vec![[10.0, 0.0, 5.0], last]],
+    };
+    let square = super::flat::plane_of(&patch([10.0, 10.0, 5.0]));
+    let Some(Surface::Plane { u_axis, v_axis, .. }) = square else { panic!("a flat square is a plane") };
+    assert_eq!((u_axis, v_axis), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    assert!(super::flat::plane_of(&patch([10.0, 10.0, 5.001])).is_none(), "a lifted corner");
+    assert!(super::flat::plane_of(&patch([3.0, 3.0, 5.0])).is_none(), "a folded patch");
+}
+
 /// The unit cube whose top face has a second bound: one edge along the face run out and back (a
 /// slit of no area), written `.F.` then `.T.` or the other way round. The face is still the whole
 /// top: the solid is closed, six faces, one cubic millimetre.
@@ -4190,12 +4265,7 @@ fn product(pd: u64, name: &str) -> String {
     )
 }
 
-/// A surface model of a closed shell and an open one beside it (Poppy Humanoid's thighs: the
-/// part, and a sheet of two faces on it) comes in as two bodies: the closed shell a solid of its
-/// own, the open one a surface body, each in the model's colour. It once came in as one body,
-/// open for its sheet's edges.
-#[test]
-fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
+fn solid_beside_sheet_step() -> String {
     let mut t = String::from(HEAD);
     t += &cube_entities();
     // A unit square sheet at z = 5.
@@ -4219,7 +4289,16 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     t += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n";
     t += "#70=STYLED_ITEM('',(#71),#110);\n#71=PRESENTATION_STYLE_ASSIGNMENT((#72));\n#72=SURFACE_STYLE_USAGE(.BOTH.,#73);\n#73=SURFACE_SIDE_STYLE('',(#74));\n#74=SURFACE_STYLE_FILL_AREA(#75);\n#75=FILL_AREA_STYLE('',(#76));\n#76=FILL_AREA_STYLE_COLOUR('',#77);\n#77=COLOUR_RGB('',1.,0.5,0.);\n";
     t += TAIL;
-    let imp = step_import(&t).unwrap();
+    t
+}
+
+/// A surface model of a closed shell and an open one beside it (Poppy Humanoid's thighs: the
+/// part, and a sheet of two faces on it) comes in as two bodies: the closed shell a solid of its
+/// own, the open one a surface body, each in the model's colour. It once came in as one body,
+/// open for its sheet's edges.
+#[test]
+fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
+    let imp = step_import(&solid_beside_sheet_step()).unwrap();
     assert_eq!(imp.bodies.len(), 2, "{:?}", imp.warnings);
     let (solid, sheet) = (&imp.bodies[0], &imp.bodies[1]);
     assert!(solid.closed && solid.refused.is_none() && !solid.body.is_surface(), "{:?}", imp.warnings);
@@ -4228,6 +4307,20 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(!sheet.closed && sheet.body.is_surface() && sheet.body.face_count() == 1);
     assert_eq!((sheet.source_item, sheet.name.as_str()), (110, "Thigh"));
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
+}
+
+#[test]
+fn uncertainty_shared_by_a_solid_and_a_sheet_stays_on_the_file() {
+    let text = solid_beside_sheet_step()
+        .replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", &crate::Ap242Edition::Fourth.schema())
+        .replace("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#21))", "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#21,#24))")
+        .replace("DATA;", "DATA;\n#24=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#23,'','');");
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [100, 110]);
+    let finding = imp.report.issues.iter().find(|i| i.detail.contains("WR1 failed: context #20 gives measures #21 and #24")).unwrap();
+    assert_eq!(finding.kind, IssueKind::File);
+    assert_eq!(finding.item, None);
+    assert!(finding.part.is_empty() && finding.paths.is_empty());
 }
 
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write
@@ -7654,6 +7747,21 @@ impl crate::watch::Watch for TestWatch {
         self.reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.last.lock().unwrap() = (stage, done, total);
     }
+}
+
+#[test]
+fn uncertainty_check_stops_when_the_last_reading_callback_cancels() {
+    let edition = crate::Ap242Edition::Fourth;
+    let text = format!(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;{}{TAIL}",
+        edition.schema(),
+        context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+    );
+    let watch = Arc::new(TestWatch { cancel_after: 1, reports: Default::default(), last: std::sync::Mutex::new(("", 0, 0)) });
+    let error = crate::watch::watching(watch.clone(), || crate::step_check_uncertainty(&text, edition)).unwrap_err();
+    assert_eq!(watch.last.lock().unwrap().0, "reading");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    crate::step_check_uncertainty(&text, edition).unwrap();
 }
 
 #[test]
@@ -15511,7 +15619,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -16956,6 +17064,38 @@ fn a_narrow_side_stays_where_a_widened_edge_would_reach_a_wall() {
     }
 }
 
+/// #43399: the heal of a narrow side is kept only where it takes that side and nothing else. Where the
+/// edges at a second side hold more than that side is wide, it would take that side too, and it stops
+/// there: it is less work than where they hold less and the heal is kept, though that takes one side.
+#[test]
+fn the_heal_of_a_narrow_side_stops_where_it_would_take_more_than_the_side() {
+    let heal = |held: f64| {
+        let body = {
+            let _off = crate::heal_preference_for_tests(false);
+            let (mut bodies, _) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (3, 3e-3, 0.0)], false, None, 1e-3));
+            bodies.remove(0).body
+        };
+        let mut record = body.record().clone();
+        let second: Vec<bool> = record.vertices.iter().map(|v| v.point[0] < 0.1 && v.point[1] > 9.9).collect();
+        for e in record.edges.iter_mut().filter(|e| e.vertices.iter().any(|&v| second[v as usize])) {
+            e.tolerance = e.tolerance.max(held);
+            for v in e.vertices {
+                let v = &mut record.vertices[v as usize];
+                v.tolerance = v.tolerance.max(held);
+            }
+        }
+        let body = crate::body::Body::from_record(record).unwrap();
+        let own = crate::validation::failing_check(&body).unwrap();
+        let own = own.failure().expect("the part fails its check");
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let healed = solidcore_ops::cancel::within(&counted, || crate::tolerance_heal::heal_narrow_sides(&body, own)).unwrap();
+        (healed.map(|(healed, _)| healed.face_count()), counted.polls().unwrap())
+    };
+    let ((kept, whole), (refused, stopped)) = (heal(1e-3), heal(1e-2));
+    assert_eq!((kept, refused), (Some(7), None));
+    assert!(stopped < whole, "{stopped} polls, {whole} for the heal that is kept");
+}
+
 /// A sound quarter round across from the narrow side that is healed stays: its arc is 0.0168 mm long,
 /// over twice its 0.008 mm gap, so the check passes it, though its ends are only 0.0151 mm apart.
 #[test]
@@ -16977,6 +17117,142 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
         assert_eq!(bodies[0].body.face_count(), faces, "{off}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
     }
+}
+
+/// A plate 12 x 4 x `height` with a groove through its top side whose floor is an arc of `radius`
+/// and `sweep` radians, in a file that states `stated` mm. The wall's frame puts a quarter line of the
+/// cylinder `past` mm before the arc's end: the stored wall ends there, the arc that much past it.
+fn plate_with_a_groove(radius: f64, sweep: f64, height: f64, past: f64, stated: f64) -> String {
+    let entities = std::cell::RefCell::new((String::from(HEAD), 1000u64));
+    let e = |text: String| {
+        let mut all = entities.borrow_mut();
+        all.1 += 1;
+        let id = all.1;
+        all.0 += &format!("#{id}={text};\n");
+        format!("#{id}")
+    };
+    let three = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
+    let pt = |p: [f64; 3]| e(format!("CARTESIAN_POINT('',{})", three(p)));
+    let di = |p: [f64; 3]| e(format!("DIRECTION('',{})", three(p)));
+    let ax = |o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let (o, z, x) = (pt(o), di(z), di(x));
+        e(format!("AXIS2_PLACEMENT_3D('',{o},{z},{x})"))
+    };
+    let half = 0.5 * sweep;
+    let (cx, cy, open) = (6.0, 4.0 + radius * half.det_cos(), radius * half.det_sin());
+    let outline = [[0.0, 0.0], [12.0, 0.0], [12.0, 4.0], [cx + open, 4.0], [cx - open, 4.0], [0.0, 4.0]];
+    // the outline's edge that is the arc
+    let (arc, n) = (3, outline.len());
+    let levels = [0.0, height];
+    let at = |i: usize, k: usize| [outline[i % n][0], outline[i % n][1], levels[k]];
+    let line = |a: [f64; 3], b: [f64; 3]| {
+        let v = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let (o, u) = (pt(a), di(v.map(|x| x / l)));
+        let v = e(format!("VECTOR('',{u},1.)"));
+        e(format!("LINE('',{o},{v})"))
+    };
+    let corner = |i: usize, k: usize| {
+        let q = pt(at(i, k));
+        e(format!("VERTEX_POINT('',{q})"))
+    };
+    let v: Vec<Vec<String>> = (0..2).map(|k| (0..n).map(|i| corner(i, k)).collect()).collect();
+    let rim_edge = |i: usize, k: usize| {
+        let c = if i == arc {
+            let a = ax([cx, cy, levels[k]], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            e(format!("CIRCLE('',{a},{radius:.17E})"))
+        } else {
+            line(at(i, k), at(i + 1, k))
+        };
+        e(format!("EDGE_CURVE('',{},{},{c},.T.)", v[k][i], v[k][(i + 1) % n]))
+    };
+    let rim: Vec<Vec<String>> = (0..2).map(|k| (0..n).map(|i| rim_edge(i, k)).collect()).collect();
+    let upright = |i: usize| {
+        let c = line(at(i, 0), at(i, 1));
+        e(format!("EDGE_CURVE('',{},{},{c},.T.)", v[0][i], v[1][i]))
+    };
+    let up: Vec<String> = (0..n).map(upright).collect();
+    let face = |surface: String, edges: Vec<(&String, char)>, same: char| {
+        let uses: Vec<String> = edges.iter().map(|(x, along)| e(format!("ORIENTED_EDGE('',*,*,{x},.{along}.)"))).collect();
+        let l = e(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let b = e(format!("FACE_OUTER_BOUND('',{l},.T.)"));
+        e(format!("ADVANCED_FACE('',({b}),{surface},.{same}.)"))
+    };
+    let plane = |o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let a = ax(o, z, x);
+        e(format!("PLANE('',{a})"))
+    };
+    let mut faces = vec![
+        face(plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), rim[0].iter().rev().map(|x| (x, 'F')).collect(), 'T'),
+        face(plane([0.0, 0.0, height], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), rim[1].iter().map(|x| (x, 'T')).collect(), 'T'),
+    ];
+    for i in 0..n {
+        let around = vec![(&rim[0][i], 'T'), (&up[(i + 1) % n], 'T'), (&rim[1][i], 'F'), (&up[i], 'F')];
+        faces.push(if i == arc {
+            let quarter = half - past / radius;
+            let a = ax([cx, cy, 0.0], [0.0, 0.0, 1.0], [quarter.det_cos(), quarter.det_sin(), 0.0]);
+            face(e(format!("CYLINDRICAL_SURFACE('',{a},{radius:.17E})")), around, 'F')
+        } else {
+            let (a, b) = (at(i, 0), at(i + 1, 0));
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            let l = (x * x + y * y).sqrt();
+            face(plane(a, [y / l, -x / l, 0.0], [0.0, 0.0, 1.0]), around, 'T')
+        });
+    }
+    let shell = e(format!("CLOSED_SHELL('',({}))", faces.join(",")));
+    let solid = e(format!("MANIFOLD_SOLID_BREP('Grooved plate',{shell})"));
+    let (mut t, _) = entities.into_inner();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+        .replace("LENGTH_MEASURE(1.E-6)", &format!("LENGTH_MEASURE({stated:.3E})"));
+    t += &format!("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({solid}),#20);\n");
+    t += TAIL;
+    t
+}
+
+/// #42762: an arc that runs a little past its cylinder's quarter line lies off the stored wall by
+/// nearly the file's accuracy, and the reader raised its edge to exactly that gap. A copy of the part
+/// turned and moved has its gap measured again from newly rounded coordinates: 53 of these 72 copies
+/// failed the check by the last digits. The part as read always passed.
+#[test]
+fn a_moved_copy_of_an_arc_off_its_wall_by_nearly_the_files_accuracy_passes_the_check() {
+    // (a body the check can't take hasn't passed it either)
+    let fails = |b: &Body| {
+        let checked = crate::validation::failing_check(b).unwrap();
+        (!checked.passed()).then(|| checked.to_string())
+    };
+    let mut failed = Vec::new();
+    for i in 0..12 {
+        let x = f64::from(i);
+        // (most of the room is needed where the gap is smallest)
+        let stated = if i % 2 == 0 { 1e-2 } else { 1e-4 };
+        let past = stated * (0.7 + 0.025 * x);
+        let text = plate_with_a_groove(0.3 + 0.13 * x, 1.7 + 0.09 * x, 3.0 + 1.3 * x, past, stated);
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "part {i}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        assert_eq!(fails(body), None, "part {i} as read");
+        // the wall is stored short of the arc's end, so its edges lie off it by about `past`
+        if i % 2 == 0 {
+            assert!(imp.warnings.iter().any(|w| w.contains("3 edges lie off their faces' surfaces")), "part {i}: {:?}", imp.warnings);
+        }
+        for k in 0..6 {
+            let y = f64::from(k);
+            let (a, b) = (0.7 * x + 1.1 * y, 0.4 + 0.9 * y);
+            let (sa, ca, sb, cb) = (a.det_sin(), a.det_cos(), b.det_sin(), b.det_cos());
+            // by columns: the three turned axes, then the shift
+            let to: M4 = [
+                [ca, sa, 0.0, 0.0],
+                [-sa * cb, ca * cb, sb, 0.0],
+                [sa * sb, -ca * sb, cb, 0.0],
+                [-19_000.0 + 7_300.0 * y, 17_000.0 - 2_900.0 * x, 1_300.0 * x - 900.0 * y, 1.0],
+            ];
+            let moved = crate::ops::transform_matrix(body, to).unwrap();
+            if let Some(why) = fails(&moved) {
+                failed.push(format!("part {i}, copy {k}: {why}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of 72 moved copies fail:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// A pin on z: radius `r` at z = 0, its side a cone of `degrees` half angle, `h` mm long, in a

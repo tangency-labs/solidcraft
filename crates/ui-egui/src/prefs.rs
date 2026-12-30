@@ -834,6 +834,40 @@ fn same_orientation(a: Camera, b: Camera) -> bool {
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
 
+/// The key held for fine steps in a value field (Preferences, Design: "Key for fine steps", #37117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineStepKey {
+    Shift,
+    Ctrl,
+    /// The default. A saved value this version doesn't know reads as this.
+    #[default]
+    #[serde(other)]
+    Alt,
+}
+
+impl FineStepKey {
+    pub const ALL: [Self; 3] = [Self::Alt, Self::Shift, Self::Ctrl];
+
+    /// The choice as `ui.prefs` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+            Self::Ctrl => "ctrl",
+        }
+    }
+
+    /// The key's name on this computer's keyboard. `Ctrl` is the Control key on a Mac too.
+    fn label(self) -> String {
+        match self {
+            Self::Alt => crate::ui_kit::chord_label("Alt"),
+            Self::Shift => crate::ui_kit::chord_label("Shift"),
+            Self::Ctrl => if cfg!(target_os = "macos") { "Control" } else { "Ctrl" }.to_owned(),
+        }
+    }
+}
+
 /// How the offer to stand a file up is made when its header names no program known to save Y up
 /// (Preferences: "For files from unknown programs", #7717). A file from SolidWorks is asked in the
 /// dialog (only the note when it already stands on Z, unless this is Ask); SolidCraft's own files
@@ -4894,6 +4928,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
         p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
+    if !accepted::drag_arrow_scale(&p) {
+        p.drag_arrow_scale = Prefs::default().drag_arrow_scale;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
@@ -5242,6 +5279,11 @@ fn prepare_preferences(
     if let Some(value) = p.get("navigation_bar") {
         crate::navigation_bar::validate(value)?;
     }
+    if let Some(v) = p.get("fine_step_key")
+        && !FineStepKey::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`fine_step_key` must be alt, shift or ctrl".into());
+    }
     if let Some(v) = p.get("stand_up_unknown")
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
@@ -5325,6 +5367,9 @@ fn prepare_preferences(
     }
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
+    }
+    if !accepted::drag_arrow_scale(&new) {
+        return Err("`drag_arrow_scale` must be 1…2".into());
     }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
@@ -8720,10 +8765,12 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("fine_step_key", json!("shift"), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
@@ -8816,6 +8863,7 @@ mod tests {
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
             ("measure_axis_distances", json!(false), PAGE_TOOLS),
+            ("drag_arrow_scale", json!(2.0), PAGE_TOOLS),
             ("network_locations", json!(true), PAGE_GENERAL),
             ("network_hosts", json!(["files.studio"]), PAGE_GENERAL),
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
@@ -15559,7 +15607,7 @@ mod tests {
         for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
@@ -16136,6 +16184,20 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// Drag arrows keep their size unless a larger one is chosen (#38924); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn drag_arrow_size_defaults_to_the_old_size_and_stays_in_range() {
+        assert_eq!(Prefs::default().drag_arrow_scale, 1.0);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"drag_arrow_scale": 1.5})).unwrap();
+        for bad in [0.5, 2.5, -1.0] {
+            assert!(set(&mut app, &json!({"drag_arrow_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.drag_arrow_scale, 1.5, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"drag_arrow_scale": 40.0}))).drag_arrow_scale, 1.0);
     }
 
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
@@ -16804,7 +16866,7 @@ mod graphics_preset_tests {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"theme":theme,"language":"en"}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
-            for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 click_graphics(&mut h, "Visual style", "prefs:visual_style");
                 h.step(&json!({"click":{"handle":format!("dialog:Visual style:{label}")}})).unwrap();
                 h.frames(3);
@@ -17073,6 +17135,27 @@ mod perspective_fov_tests {
             h.app.preferences.perspective_fov
         );
         h.call("ui.prefs", json!({"button": "ok"}));
+    }
+
+    /// Tools › Drag arrow size is typed in percent, as it is shown (#38924): 150 is one and a half
+    /// times, and a value past the end keeps to 200 %.
+    #[test]
+    fn the_drag_arrow_size_is_typed_in_percent() {
+        let mut h = crate::scenario::Harness::new();
+        for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", 2.0), ("1", 1.0)] {
+            h.call("ui.prefs", json!({"open": "Tools"}));
+            h.frames(4);
+            reveal_preference(&mut h, "prefs:drag_arrow_size");
+            let control = crate::scenario::rect_of("prefs:drag_arrow_size").expect("the size slider");
+            let value = pos2(control.right() - 10.0, control.center().y);
+            press(&mut h, value, true);
+            press(&mut h, value, false);
+            h.app.synthetic.push(Event::Text(typed.into()));
+            h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            h.frames(3);
+            assert_eq!(h.app.preferences.drag_arrow_scale, scale, "typed {typed}");
+            h.call("ui.prefs", json!({"button": "ok"}));
+        }
     }
 
     /// `ui.prefs {perspective_fov}` takes 15° to 90° in radians and refuses anything else, changing
