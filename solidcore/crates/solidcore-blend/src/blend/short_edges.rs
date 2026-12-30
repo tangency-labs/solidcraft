@@ -72,7 +72,7 @@ pub enum Size {
 /// # Errors
 /// The kernel's errors from the edge lookups and the evaluations.
 pub fn along(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<Option<Vec<[Point3; 5]>>> {
-    let mut found = Vec::with_capacity(picks.len());
+    let mut found = Vec::new();
     for &e in picks {
         let record = b.edge(e)?;
         let Some(curve) = record.curve.as_ref() else {
@@ -201,8 +201,8 @@ pub fn groups(
     picks: &[EdgeId],
     size: Size,
 ) -> Result<Option<Vec<Vec<usize>>>> {
-    let mut ends = Vec::with_capacity(picks.len());
-    let mut lengths = Vec::with_capacity(picks.len());
+    let mut ends = Vec::new();
+    let mut lengths = Vec::new();
     for (i, &e) in picks.iter().enumerate() {
         k.check_cancelled("short_edges")?;
         let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? else {
