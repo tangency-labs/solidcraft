@@ -13,6 +13,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::{ignored, Result};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -305,10 +306,28 @@ impl Meeting<'_> {
             }
         }
         stations.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // (a knot has its multiplicity's copies, and two knot lines can cross on the curve)
+        // A knot has its multiplicity's copies, two knot lines can cross on the curve, and a thread
+        // moved once before can have a knot line a hair from the end it is given now. A span that
+        // short is a point to the body's check, so the span beside it runs over the knot line, and
+        // its lift is enclosed as any other's.
         let near = 1e-9 * (end.0 - start.0);
-        stations.dedup_by(|b, a| b.0 - a.0 <= near);
-        if let Some(last) = stations.last_mut() {
+        let mut kept: Vec<((f64, f64), Vec3)> = Vec::new();
+        for (p, q) in stations {
+            let at = self.uv(p, q);
+            let x = self.net.evaluate_point(Point2::new(at.x, at.y))?;
+            let apart = kept.last().is_none_or(|&((from, _), beside)| {
+                p - from > near && x.distance(beside) > ZONE_TOL_3D
+            });
+            if apart {
+                kept.push(((p, q), x));
+            } else if p >= end.0 && kept.len() > 1 {
+                // (the end itself stays, and the knot line before it goes)
+                kept.pop();
+                kept.push(((p, q), x));
+            }
+        }
+        let mut stations: Vec<(f64, f64)> = kept.into_iter().map(|(at, _)| at).collect();
+        if let Some(last) = stations.last_mut().filter(|last| last.0 > start.0) {
             *last = end;
         }
         Ok((stations.len() > 1).then_some(stations))
