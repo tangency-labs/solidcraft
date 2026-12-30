@@ -1197,6 +1197,39 @@ fn a_cut_stands_out_only_where_it_leaves_the_body() {
     assert!(shapes[0]([30.005, 10.0, 2.0]) && shapes[0]([10.0, 3.0, 5.005]), "the walls the cut box leaves\n{text}");
 }
 
+/// A cone that cuts, drawn with a taper or as a cone, stands out of the body along its slope: the hole
+/// has the same edge on the body as in the design, there and at other values. The floor of a blind one
+/// and a tip stay where they are.
+#[test]
+fn a_tapered_cut_stands_out_along_its_slope() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "thick", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": "thick"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "thick"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+    let through = json!({"sketch": "Sketch1", "distance": "thick", "direction": "negative", "taper": "-8 deg", "operation": "cut"});
+    run(&mut s, "solid.extrude", through);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "thick"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 4}));
+    let blind = json!({"sketch": "Sketch2", "distance": 5, "direction": "negative", "taper": "-20 deg", "operation": "cut"});
+    run(&mut s, "solid.extrude", blind);
+    run(&mut s, "solid.cone", json!({"base": [50, 10, 0], "radius": 6, "top_radius": 2, "height": "thick", "operation": "cut"}));
+    run(&mut s, "solid.cone", json!({"base": [70, 10, 0], "radius": 5, "height": "thick", "operation": "cut"}));
+    let (text, reply) = written(&mut s, "cones");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    for height in ["thick + 0.02", "5 + 0.01", "thick + 0.01"] {
+        assert!(text.contains(&format!("cylinder(h = {height}, r1 = ")), "{height}\n{text}");
+    }
+    let (shapes, _) = Reader::read(&text);
+    // The edge of each hole on the plate, a thousandth of a millimetre into it.
+    for (x, z, radius) in [(10.0, 9.999, 4.0), (30.0, 9.999, 4.0), (50.0, 0.001, 6.0), (50.0, 9.999, 2.0), (70.0, 0.001, 5.0)] {
+        let sides = [-0.001, 0.001].map(|by| shapes[0]([x + radius + by, 10.0, z]));
+        assert_eq!(sides, [false, true], "the edge at x = {x}, z = {z}\n{text}");
+    }
+    assert!(shapes[0]([30.0, 10.0, 4.995]) && !shapes[0]([30.0, 10.0, 5.005]), "the floor of the blind one\n{text}");
+    follows(&mut s, &text, &[("thick", "10", "16")]);
+}
+
 /// A cut that comes out of the body on two sides leaves what lies only past the edge between them:
 /// the tip of an arm 0.002 mm away from both, which either side alone does not reach.
 #[test]

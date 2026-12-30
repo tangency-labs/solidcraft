@@ -688,14 +688,19 @@ impl Writer<'_> {
                 let Some(turn) = turn else { return Ok(None) };
                 let place = crate::mat_mul(&moved(values(&at)), &turn);
                 let across = [Vec2::new(-r.value(), -r.value()), Vec2::new(r.value(), r.value())];
-                let make = |from: Scad, height: Scad| Shape::round([r.clone(), r.clone()], from, height).and_then(|s| s.placed(&at, &turn));
+                let make = |from: Scad, height: Scad, _| Shape::round([r.clone(), r.clone()], from, height).and_then(|s| s.placed(&at, &turn));
                 self.standing([cuts; 2], (&0.0.into(), &self.length(vals, height)?), across, &place, &make)
             }
             FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
                 let (axis, turn) = upright(axis)?;
                 let radii = [self.length(vals, radius)?, self.length(vals, top_radius)?];
                 let at = self.stays(vals, base, cylinder_base(vals, st, f, base, axis)?);
-                Shape::round(radii, 0.0.into(), self.length(vals, height)?).zip(turn).and_then(|(s, t)| s.placed(&at, &t))
+                let height = self.length(vals, height)?;
+                let Some(turn) = turn else { return Ok(None) };
+                let place = crate::mat_mul(&moved(values(&at)), &turn);
+                let steep = (radii[1].clone().less(radii[0].clone()).over(height.clone()), true);
+                let there = |s: Shape, from: Scad| s.placed(&[0.0.into(), 0.0.into(), from], &crate::IDENTITY).and_then(|s| s.placed(&at, &turn));
+                self.cone([cuts; 2], (&0.0.into(), &height), (&radii, &steep), [0.0; 2], &place, &there)
             }
             FeatureKind::Sphere { center, radius, .. } => {
                 let r = self.length(vals, radius)?;
@@ -725,16 +730,16 @@ impl Writer<'_> {
 
     /// A tool that stands on its sketch from `from`, `height` high, made by `make` and placed by
     /// `place`, `across` being the box round it there. Each of its `ends` asked for stands out a
-    /// little where the cut comes out of the body.
+    /// little where the cut comes out of the body: `make` is told by how much each does.
     fn standing(
         &self,
         ends: [bool; 2],
         (from, height): (&Scad, &Scad),
         [low, high]: [Vec2; 2],
         place: &crate::Mat,
-        make: &dyn Fn(Scad, Scad) -> Option<Shape>,
+        make: &dyn Fn(Scad, Scad, [f64; 2]) -> Option<Shape>,
     ) -> Option<Shape> {
-        let flush = make(from.clone(), height.clone())?;
+        let flush = make(from.clone(), height.clone(), [0.0; 2])?;
         let (bottom, top) = (from.value(), from.value() + height.value());
         let beyond = [(bottom - PROUD, bottom - FLUSH), (top + FLUSH, top + PROUD)];
         let [below, above] = [0, 1].map(|k: usize| {
@@ -742,13 +747,41 @@ impl Writer<'_> {
             let there = csg::box_at(place, [[low.x, low.y, a], [high.x, high.y, b]]);
             (ends[k] && self.open(there)).then_some(there)
         });
+        let by = [below, above].map(|there| if there.is_some() { PROUD } else { 0.0 });
         let out: Vec<[Vec3; 2]> = below.into_iter().chain(above).collect();
         if out.is_empty() {
             return Some(flush);
         }
         let from = if below.is_some() { from.clone().less(PROUD) } else { from.clone() };
-        let proud = make(from, height.clone().plus(PROUD * out.len() as f64))?;
+        let proud = make(from, height.clone().plus(PROUD * out.len() as f64), by)?;
         Some(Shape { flush: Some(Arc::new((flush, out))), ..proud })
+    }
+
+    /// A cone about `middle` that cuts, with its radii at the lower and the upper end. For each
+    /// millimetre up (or down, where the flag is false) it is wider by `steep`. An end that stands
+    /// out goes on along the slope, so that the cone leaves the body where it did; a tip has no
+    /// way on and stays.
+    fn cone(
+        &self,
+        ends: [bool; 2],
+        (from, height): (&Scad, &Scad),
+        (radii, (steep, up)): (&[Scad; 2], &(Scad, bool)),
+        middle: [f64; 2],
+        place: &crate::Mat,
+        there: &dyn Fn(Shape, Scad) -> Option<Shape>,
+    ) -> Option<Shape> {
+        let [bottom, top] = radii;
+        let on = |r: &Scad, by: f64, wider: bool| match (by == 0.0, wider) {
+            (true, _) => r.clone(),
+            (false, true) => r.clone().plus(Scad::from(by).times(steep.clone())),
+            (false, false) => r.clone().less(Scad::from(by).times(steep.clone())),
+        };
+        let reach = [on(bottom, PROUD, !up), on(top, PROUD, *up)].map(|r| r.value());
+        let widest = reach.into_iter().fold(bottom.value().max(top.value()), f64::max);
+        let make = |from: Scad, height: Scad, [below, above]: [f64; 2]| {
+            Shape::round([on(bottom, below, !up), on(top, above, *up)], 0.0.into(), height).and_then(|s| there(s, from))
+        };
+        self.standing([ends[0] && reach[0] > 0.0, ends[1] && reach[1] > 0.0], (from, height), csg::circle_box(middle, widest), place, &make)
     }
 
     /// A box that cuts, standing out a little on each side where the cut comes out of the body.
@@ -1073,7 +1106,6 @@ impl Writer<'_> {
     ) -> Vec<Shape> {
         let from_there =
             |shape: Shape, [x, y]: &[Scad; 2], from: Scad| shape.placed(&[x.clone(), y.clone(), from], &crate::IDENTITY).and_then(|s| s.at(base));
-        let at = |shape: Shape, c: &[Scad; 2]| from_there(shape, c, from.clone());
         // A circle alone is a cylinder, or with a taper a cone.
         let circle = match regions {
             [r] if r.holes.is_empty() => self.outline(vals, ss, places, &r.outer).circle,
@@ -1082,20 +1114,27 @@ impl Writer<'_> {
         match (circle, taper) {
             (Some((c, r)), None) => {
                 let across = csg::circle_box(c.each_ref().map(Scad::value), r.value());
-                let make = |from: Scad, height: Scad| Shape::round([r.clone(), r.clone()], 0.0.into(), height).and_then(|s| from_there(s, &c, from));
+                let make =
+                    |from: Scad, height: Scad, _| Shape::round([r.clone(), r.clone()], 0.0.into(), height).and_then(|s| from_there(s, &c, from));
                 self.standing(ends, (from, height), across, base, &make).into_iter().collect()
             }
             (Some((c, r)), Some(t)) => {
-                let grows = height.clone().times(Scad::call("tan", vec![t.clone()]));
-                let ends = [r.clone().plus(grows.clone()), r.clone().less(grows)];
-                let radii = ends.into_iter().flat_map(|end| [[r.clone(), end.clone()], [end, r.clone()]]);
-                radii.filter_map(|radii| Shape::round(radii, 0.0.into(), height.clone())).filter_map(|s| at(s, &c)).collect()
+                let steep = Scad::call("tan", vec![t.clone()]);
+                let grows = height.clone().times(steep.clone());
+                let [wider, narrower] = [r.clone().plus(grows.clone()), r.clone().less(grows)];
+                let middle = c.each_ref().map(Scad::value);
+                let there = |s: Shape, from: Scad| from_there(s, &c, from);
+                // The radius of the sketch is at one end or the other, and the taper opens or closes.
+                let ways =
+                    [([r.clone(), wider.clone()], true), ([wider, r.clone()], false), ([r.clone(), narrower.clone()], false), ([narrower, r], true)];
+                let cone = |(radii, up)| self.cone(ends, (from, height), (&radii, &(steep.clone(), up)), middle, base, &there);
+                ways.into_iter().filter_map(cone).collect()
             }
             (None, None) => {
                 let (code, rings) = self.outlines(vals, ss, places, regions);
                 let rings: Vec<Ring<Vec2>> = rings.into_iter().map(Ring::new).collect();
                 let across = csg::outlines_box(&rings);
-                let make = |from: Scad, height: Scad| {
+                let make = |from: Scad, height: Scad, _| {
                     let solid = Solid::Prism(rings.clone(), height.value());
                     from_there(Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid), &[0.0.into(), 0.0.into()], from)
                 };
