@@ -910,7 +910,8 @@ fn dialog_layout_annotations_are_checked_at_load() {
     let with = |root: Value, extra: Value| {
         let mut schema = json!({"type":"object","properties":{
             "units":{"type":"string","enum":["mm","in"]},
-            "width":{"type":"number"}
+            "width":{"type":"number"},
+            "count":{"type":"integer"}
         }});
         for (key, value) in root.as_object().unwrap() {
             schema[key] = value.clone();
@@ -922,9 +923,10 @@ fn dialog_layout_annotations_are_checked_at_load() {
         value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
         parse(&value)
     };
-    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
+    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-drag-step":0.5,"x-solidcraft-help":"https://example.com/size"});
     let entry = with(json!({"x-solidcraft-sections":"collapsible"}), ok).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-unit-from"], "units", "annotations reach the dialog unchanged");
+    assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-drag-step"], 0.5);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-section-open"], false);
     assert!(with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":true})).is_ok());
     assert!(with(json!({}), json!({"x-solidcraft-section":""})).is_ok(), "an empty heading is a divider");
@@ -953,6 +955,31 @@ fn dialog_layout_annotations_are_checked_at_load() {
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }
+    for bad in [json!(0), json!(-0.5), json!("0.5"), json!(true), json!(null)] {
+        assert!(refused(json!({}), json!({"x-solidcraft-drag-step":bad}), "x-solidcraft-drag-step"), "{bad}");
+    }
+    let with_prop = |prop: &str, step: Value| {
+        let mut schema = json!({"type":"object","properties":{
+            "units":{"type":"string","enum":["mm","in"]},
+            "count":{"type":"integer"}
+        }});
+        schema["properties"][prop]["x-solidcraft-drag-step"] = step;
+        let mut value = manifest();
+        value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
+        parse(&value)
+    };
+    assert!(with_prop("count", json!(5)).is_ok(), "positive integer drag step is accepted on integer fields");
+    assert!(with_prop("count", json!(layout::MAX_INTEGER_DRAG_STEP)).is_ok(), "exact 2^53 integer drag step is accepted");
+    for bad in [json!(0), json!(-2), json!(0.5), json!("5"), json!(layout::MAX_INTEGER_DRAG_STEP + 1)] {
+        assert!(
+            matches!(with_prop("count", bad.clone()), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("x-solidcraft-drag-step")),
+            "integer drag step refused: {bad}"
+        );
+    }
+    assert!(
+        matches!(with_prop("units", json!(1)), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("x-solidcraft-drag-step")),
+        "drag step refused on non-numeric fields"
+    );
     for url in ["https://example.com/docs#x", "https://docs.example.com:8443/a?b=1"] {
         assert!(layout::help_url(url), "{url}");
     }

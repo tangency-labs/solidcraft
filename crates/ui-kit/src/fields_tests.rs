@@ -2771,3 +2771,135 @@ fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
     draw(vec![back], false);
     assert_eq!(draw(vec![], false), (true, false));
 }
+
+#[test]
+fn drag_step_snaps_length_and_number_drags_without_restricting_typed_input() {
+    let drag_steps = |ctx: &egui::Context,
+                      start: f64,
+                      handle: &str,
+                      deltas: &[f32],
+                      add: &dyn Fn(&mut Ui, &mut f64) -> egui::Response|
+     -> (f64, Vec<(f64, bool)>) {
+        let mut value = start;
+        let run_frame = |events: Vec<egui::Event>, value: &mut f64| {
+            let mut changed = false;
+            frame(ctx, events, |ui| {
+                row(ui, "Value", |ui| {
+                    changed = add(ui, value).changed();
+                });
+            });
+            changed
+        };
+        run_frame(vec![], &mut value);
+        let mut pos = registry::rect_of(handle).unwrap_or_else(|| panic!("{handle}")).center();
+        let changed = run_frame(pointer(pos, true), &mut value);
+        assert_eq!((value, changed), (start, false), "pressing without moving leaves the value unchanged");
+        let mut trace = Vec::new();
+        for &dx in deltas {
+            pos.x += dx;
+            let changed = run_frame(vec![egui::Event::PointerMoved(pos)], &mut value);
+            trace.push((value, changed));
+        }
+        run_frame(pointer(pos, false), &mut value);
+        run_frame(vec![], &mut value);
+        (value, trace)
+    };
+
+    // Length field in mm with 0.5 mm drag step: 2.0 -> 2.5 -> 3.0 -> 3.5 -> 3.0 -> 2.5.
+    let ctx = units_context(1.0, "mm");
+    let length_step = |ui: &mut Ui, v: &mut f64| bounded_length_field_with_drag_step(ui, v, "mm", 2, 0.0..=20.0, 0.1, Some(0.5));
+    let (end, trace) = drag_steps(&ctx, 2.0, "dialog:length:Value", &[3.0, 7.0, 10.0, 10.0, -10.0, -10.0], &length_step);
+    assert_eq!(end, 2.5);
+    assert_eq!(trace, [(2.0, false), (2.5, true), (3.0, true), (3.5, true), (3.0, true), (2.5, true)]);
+
+    // Manual text entry stays unrestricted by the 0.5 mm drag step.
+    let (typed, changed) = edit_number_in(units_context(1.0, "mm"), 2.0, length_step, "dialog:length:Value", &["2.35"]);
+    assert!((typed - 2.35).abs() < 1e-9 && changed, "typed off-grid value stays exact: {typed}");
+
+    // Starting from an off-grid value (2.35 mm), dragging left never jumps up to 2.5 mm.
+    let ctx = units_context(1.0, "mm");
+    let (end_left, trace_left) = drag_steps(&ctx, 2.35, "dialog:length:Value", &[-2.0, -5.0, -2.0, -10.0], &length_step);
+    assert_eq!(end_left, 1.5);
+    assert_eq!(trace_left, [(2.35, false), (2.35, false), (2.0, true), (1.5, true)]);
+    let ctx = units_context(1.0, "mm");
+    let (end_right, trace_right) = drag_steps(&ctx, 2.35, "dialog:length:Value", &[1.0, 6.0, 10.0], &length_step);
+    assert_eq!(end_right, 3.0);
+    assert_eq!(trace_right, [(2.35, false), (2.5, true), (3.0, true)]);
+
+    // In inches, a millimetre length still snaps on the 0.5 mm grid and accepts typed values.
+    let ctx = units_context(1.0 / 25.4, "in");
+    let inch_step = |ui: &mut Ui, v: &mut f64| bounded_length_field_with_drag_step(ui, v, "in", 4, 0.0..=20.0, 0.1, Some(0.5));
+    let (end_in, trace_in) = drag_steps(&ctx, 2.0, "dialog:length:Value", &[10.0, 10.0, -10.0], &inch_step);
+    assert_eq!(end_in, 2.5);
+    assert_eq!(trace_in, [(2.5, true), (3.0, true), (2.5, true)]);
+    let (typed_in, changed_in) = edit_number_in(units_context(1.0 / 25.4, "in"), 2.0, inch_step, "dialog:length:Value", &["0.1"]);
+    assert!((typed_in - 2.54).abs() < 1e-9 && changed_in, "typed inch value in inch design: {typed_in}");
+
+    // Decimal step cleanup: 0.0 -> 0.1 -> 0.2 -> 0.3 without 0.30000000000000004 noise.
+    let ctx = context();
+    let tenth_step = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=10.0, 0.05, "", Some(0.1));
+    let (end_dec, _) = drag_steps(&ctx, 0.0, "dialog:widget:Value", &[10.0, 10.0, 10.0], &tenth_step);
+    assert_eq!(end_dec, 0.3);
+
+    // Positive steps smaller than 1e-9 stay non-zero during decimal cleanup.
+    let ctx = context();
+    let tiny_step = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=1.0, 1e-10, "", Some(1e-10));
+    let (end_tiny, _) = drag_steps(&ctx, 0.0, "dialog:widget:Value", &[10.0], &tiny_step);
+    assert!((end_tiny - 1e-10).abs() < 1e-19, "tiny positive step preserved: {end_tiny:e}");
+
+    // Large off-grid values stay off-grid instead of snapping backwards on rightward drags.
+    let ctx = context();
+    let big_step = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=2_000_000_000.0, 1.0, "", Some(1.0));
+    let (end_big, trace_big) = drag_steps(&ctx, 1_000_000_000.25, "dialog:widget:Value", &[1.0, 6.0, 2.0], &big_step);
+    assert_eq!(end_big, 1_000_000_001.0);
+    assert_eq!(trace_big, [(1_000_000_000.25, false), (1_000_000_000.25, false), (1_000_000_001.0, true)]);
+
+    // Large fractional steps keep their fractional part rather than rounding to an integer.
+    let ctx = context();
+    let big_frac = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=5_000_000_000.0, 1.0, "", Some(1_000_000_000.5));
+    let (end_frac, _) = drag_steps(&ctx, 0.0, "dialog:widget:Value", &[10.0], &big_frac);
+    assert_eq!(end_frac, 1_000_000_000.5);
+
+    // Bounds clamping avoids windup when reversing past the maximum, and off-grid endpoints stay reachable.
+    let ctx = context();
+    let clamped = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=3.0, 0.1, "", Some(0.5));
+    let (end_clamp, trace_clamp) = drag_steps(&ctx, 2.5, "dialog:widget:Value", &[10.0, 50.0, -10.0], &clamped);
+    assert_eq!(end_clamp, 2.5);
+    assert_eq!(trace_clamp, [(3.0, true), (3.0, false), (2.5, true)]);
+    let ctx = context();
+    let off_grid_hi = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=12.0, 1.0, "", Some(5.0));
+    let (end_hi, trace_hi) = drag_steps(&ctx, 10.0, "dialog:widget:Value", &[10.0, -4.0], &off_grid_hi);
+    assert_eq!(end_hi, 10.0);
+    assert_eq!(trace_hi, [(12.0, true), (10.0, true)]);
+
+    // Integer field snaps drags to integer multiples while allowing arbitrary typed values.
+    let ctx = context();
+    let mut whole = 10_i64;
+    let draw_int = |events: Vec<egui::Event>, whole: &mut i64| {
+        frame(&ctx, events, |ui| {
+            row(ui, "Count", |ui| {
+                whole_number_field_with_drag_step(ui, whole, 0..=100, "", Some(5.0));
+            });
+        });
+    };
+    draw_int(vec![], &mut whole);
+    let mut pos = registry::rect_of("dialog:widget:Count").expect("integer widget").center();
+    draw_int(pointer(pos, true), &mut whole);
+    for dx in [10.0, 10.0, -10.0] {
+        pos.x += dx;
+        draw_int(vec![egui::Event::PointerMoved(pos)], &mut whole);
+    }
+    draw_int(pointer(pos, false), &mut whole);
+    draw_int(vec![], &mut whole);
+    assert_eq!(whole, 15);
+    // Click and type an off-grid integer 13.
+    let at = registry::rect_of("dialog:widget:Count").expect("integer widget").center();
+    draw_int(pointer(at, true), &mut whole);
+    draw_int(pointer(at, false), &mut whole);
+    draw_int(vec![], &mut whole);
+    draw_int(vec![egui::Event::Text("13".into())], &mut whole);
+    for events in [key(egui::Key::Enter), vec![], vec![]] {
+        draw_int(events, &mut whole);
+    }
+    assert_eq!(whole, 13);
+}

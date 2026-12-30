@@ -15,6 +15,16 @@ pub const SECTION_OPEN: &str = "x-solidcraft-section-open";
 pub const UNIT_FROM: &str = "x-solidcraft-unit-from";
 /// On a property: an `https` page the field's help button opens.
 pub const HELP: &str = "x-solidcraft-help";
+/// On a number or integer property: fixed increment snapped to when dragging the field with the
+/// mouse. Manual text entry remains unrestricted by this step.
+pub const DRAG_STEP: &str = "x-solidcraft-drag-step";
+/// Largest integer drag step represented exactly by `f64` (`2^53`), so integer steps never round.
+pub const MAX_INTEGER_DRAG_STEP: i64 = 1_i64 << 53;
+
+/// Whether an integer drag step is positive and represented exactly without rounding.
+pub fn valid_integer_drag_step(step: i64) -> bool {
+    (1..=MAX_INTEGER_DRAG_STEP).contains(&step)
+}
 
 const MAX_TITLE: usize = 80;
 const MAX_URL: usize = 2048;
@@ -57,6 +67,16 @@ pub(crate) fn validate(schema: &Value, field: &str) -> Result<()> {
             && !url.as_str().is_some_and(help_url)
         {
             return Err(invalid(at(HELP), format!("must be an https:// link of at most {MAX_URL} characters")));
+        }
+        if let Some(step) = property.get(DRAG_STEP) {
+            let valid = match property.get("type").and_then(Value::as_str) {
+                Some("number") => step.as_f64().is_some_and(|n| n.is_finite() && n > 0.0),
+                Some("integer") => step.as_i64().is_some_and(valid_integer_drag_step),
+                _ => false,
+            };
+            if !valid {
+                return Err(invalid(at(DRAG_STEP), "must be a positive number on a number field, or a positive whole number on an integer field"));
+            }
         }
     }
     Ok(())

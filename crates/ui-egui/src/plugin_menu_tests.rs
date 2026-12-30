@@ -2940,8 +2940,15 @@ fn constraints_the_dialog_cannot_check_are_not_guessed() {
         json!({"type":"string","contentEncoding":"base64"}),
         json!({"type":"number","minimum":"5"}),
         json!({"type":"number","multipleOf":0}),
+        json!({"type":"number","x-solidcraft-drag-step":0}),
+        json!({"type":"number","x-solidcraft-drag-step":-0.5}),
+        json!({"type":"number","x-solidcraft-drag-step":"0.5"}),
         json!({"type":"number","minimum":5,"maximum":1}),
         json!({"type":"integer","multipleOf":2}),
+        json!({"type":"integer","x-solidcraft-drag-step":0.5}),
+        json!({"type":"integer","x-solidcraft-drag-step":0}),
+        json!({"type":"integer","x-solidcraft-drag-step":craft_plugin::layout::MAX_INTEGER_DRAG_STEP + 1}),
+        json!({"type":"string","x-solidcraft-drag-step":1}),
         json!({"type":"string","maxLength":-1}),
         json!({"type":"boolean","readOnly":true}),
     ] {
@@ -7337,4 +7344,65 @@ fn several_files_for_an_importer_form_are_none_of_them_dropped() {
     run_dialog(&mut h.app, id).unwrap();
     assert_eq!(h.app.file_load.queued_requests().back().map(|r| r.path.as_str()), Some(a.as_str()), "{:?}", h.app.status);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `x-solidcraft-drag-step` snaps mouse drags of numeric plugin fields to a fixed increment
+/// (in millimetres for length fields, even when the design shows inches) while leaving manual
+/// text entry unrestricted by the drag grid (#33895).
+#[test]
+fn plugin_dialog_drag_step_snaps_drags_without_restricting_typed_values() {
+    let schema = json!({"type":"object","x-solidcraft-field-order":"declared","properties":{
+        "thickness":{"type":"number","title":"Backing thickness","unit":"mm","minimum":0,"maximum":20,"default":2.0,"x-solidcraft-drag-step":0.5},
+        "plain":{"type":"number","title":"Plain thickness","unit":"mm","minimum":0,"maximum":20,"default":2.0},
+        "count":{"type":"integer","title":"Copies","minimum":0,"maximum":100,"default":10,"x-solidcraft-drag-step":5}
+    }});
+    let parsed = form(&schema).expect("schema with x-solidcraft-drag-step is drawable");
+    assert_eq!(parsed.iter().find(|(f, _)| f.key == "thickness").unwrap().0.layout.drag_step, Some(0.5));
+    assert_eq!(parsed.iter().find(|(f, _)| f.key == "plain").unwrap().0.layout.drag_step, None);
+    assert_eq!(parsed.iter().find(|(f, _)| f.key == "count").unwrap().0.layout.drag_step, Some(5.0));
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session.doc_mut().units = "in".into();
+    let mut command = entry("sign", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("signmaker", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+
+    let payload = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    let rect = crate::scenario::rect_of("plugin_dialog:field:thickness").expect("thickness field");
+    let c = rect.center();
+    // Drag right 25 pt (first 5 pt crosses egui's drag threshold; 20 pt = 2 steps of 0.5 mm): 2.0 -> 3.0 mm.
+    assert_eq!(h.call("ui.drag", json!({"x0":c.x,"y0":c.y,"x1":c.x+25.0,"y1":c.y,"steps":5}))["ok"], true);
+    h.frames(3);
+    assert_eq!(payload(&h)["thickness"], json!(3.0));
+    // Drag left 15 pt (10 pt past drag threshold = 1 step of 0.5 mm): 3.0 -> 2.5 mm.
+    assert_eq!(h.call("ui.drag", json!({"x0":c.x,"y0":c.y,"x1":c.x-15.0,"y1":c.y,"steps":3}))["ok"], true);
+    h.frames(3);
+    assert_eq!(payload(&h)["thickness"], json!(2.5));
+
+    // Manual text entry of 2.35 mm stays unrestricted and valid for Run.
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:thickness"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"2.35 mm"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let sent = payload(&h);
+    assert!(sent["thickness"].as_f64().is_some_and(|v| (v - 2.35).abs() < 1e-9), "typed value unrestricted: {sent}");
+
+    // Integer field drags in steps of 5 (10 -> 20) and still accepts typed off-grid 13.
+    let int_rect = crate::scenario::rect_of("plugin_dialog:field:count").expect("count field");
+    let ic = int_rect.center();
+    assert_eq!(h.call("ui.drag", json!({"x0":ic.x,"y0":ic.y,"x1":ic.x+25.0,"y1":ic.y,"steps":5}))["ok"], true);
+    h.frames(3);
+    assert_eq!(payload(&h)["count"], json!(20));
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:count"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"13"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(payload(&h)["count"], json!(13));
 }

@@ -91,7 +91,7 @@ pub(super) fn describe_field(
             } else {
                 Numeric::Number(&label, value, range, speed, &suffix)
             };
-            show(host, &target, field, Row::numeric(&id, control));
+            show(host, &target, field, Row::numeric(&id, control).with_drag_step(field.layout.drag_step));
             before != *value
         }
         (Kind::Integer { min, max, unit }, Input::Integer(value)) => {
@@ -101,7 +101,8 @@ pub(super) fn describe_field(
                 host,
                 &target,
                 field,
-                Row::numeric(&id, Numeric::Integer(&label, value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), &suffix)),
+                Row::numeric(&id, Numeric::Integer(&label, value, min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX), &suffix))
+                    .with_drag_step(field.layout.drag_step),
             );
             before != *value
         }

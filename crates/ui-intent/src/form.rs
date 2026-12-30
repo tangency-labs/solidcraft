@@ -16,6 +16,8 @@ pub struct Field<'a> {
     pub help: Option<&'a str>,
     pub enabled: bool,
     pub target: Option<&'a str>,
+    /// Optional mouse-drag snap increment for numeric controls; manual typing stays unrestricted.
+    pub drag_step: Option<f64>,
     /// The geometry picks this control shows, by their labels (Extent Type shows To Object). The
     /// host presents each one right under the control, not among the tool's other picks.
     pub reveals: &'a [&'a str],
@@ -128,7 +130,12 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Content(value))
     }
     fn new(id: &'a str, element: Element<'a>) -> Self {
-        Self { id, element, enabled: true, help: None, target: None, reveals: &[] }
+        Self { id, element, enabled: true, help: None, target: None, drag_step: None, reveals: &[] }
+    }
+    /// Snap mouse-drag edits of a numeric control to multiples of `step`; typing stays unrestricted.
+    pub fn with_drag_step(mut self, step: Option<f64>) -> Self {
+        self.drag_step = step.filter(|s| s.is_finite() && *s > 0.0);
+        self
     }
     /// The geometry picks this control shows (see [`Field::reveals`]).
     pub fn reveals(mut self, picks: &'a [&'a str]) -> Self {

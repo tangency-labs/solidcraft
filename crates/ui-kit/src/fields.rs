@@ -3175,9 +3175,26 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
+    bounded_length_field_with_drag_step(ui, value, units, decimals, range, speed, None)
+}
+
+/// [`bounded_length_field`] whose mouse drags snap to multiples of `drag_step` (in millimetres)
+/// when set, while manual text entry remains unrestricted.
+pub fn bounded_length_field_with_drag_step(
+    ui: &mut Ui,
+    value: &mut f64,
+    units: &str,
+    decimals: u8,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    drag_step: Option<f64>,
+) -> Response {
     let step_changed = super::step_f64(ui, value, Some(range.clone()), speed);
+    let before = *value;
+    let mut shown = *value;
     let typed = std::cell::Cell::new(None);
-    let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    let mut response = add_length(ui, egui::DragValue::new(&mut shown).range(range.clone()).speed(speed), units, decimals, &typed);
+    *value = super::apply_drag_snap(ui, &mut response, before, shown, range, drag_step);
     if step_changed {
         response.mark_changed();
     }
@@ -3257,7 +3274,20 @@ pub fn password_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str)
 /// Bounded integer or decimal preference with its original drag step and unit suffix.
 /// Tokens: scope control/font tokens. Values and limits are caller data.
 pub fn number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, speed: f64, suffix: &str) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, true, false)
+    bounded_number_field(ui, value, range, speed, suffix, true, false, None)
+}
+
+/// [`number_field`] whose mouse drags snap to multiples of `drag_step` when set, while manual
+/// text entry remains unrestricted.
+pub fn number_field_with_drag_step<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    speed: f64,
+    suffix: &str,
+    drag_step: Option<f64>,
+) -> Response {
+    bounded_number_field(ui, value, range, speed, suffix, true, false, drag_step)
 }
 
 /// A bounded editor that preserves an existing out-of-range value until the person edits it.
@@ -3270,14 +3300,15 @@ pub fn number_field_preserving<T: egui::emath::Numeric>(
     speed: f64,
     suffix: &str,
 ) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, false, false)
+    bounded_number_field(ui, value, range, speed, suffix, false, false, None)
 }
 
 /// A number editor for narrow columns that displays large magnitudes in scientific notation.
 pub fn compact_number_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) -> Response {
-    bounded_number_field(ui, value, range, speed, suffix, true, true)
+    bounded_number_field(ui, value, range, speed, suffix, true, true, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bounded_number_field<T: egui::emath::Numeric>(
     ui: &mut Ui,
     value: &mut T,
@@ -3286,6 +3317,7 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     suffix: &str,
     clamp_existing: bool,
     compact: bool,
+    drag_step: Option<f64>,
 ) -> Response {
     let id = ui.next_auto_id();
     let rem_key = id.with("sc_int_step_rem");
@@ -3315,7 +3347,9 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             }
         }
     }
-    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let before = value.to_f64();
+    let mut shown = *value;
+    let widget = egui::DragValue::new(&mut shown).range(range.clone()).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
     let mut response = if compact {
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
@@ -3331,6 +3365,14 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     } else {
         super::add_plain_number(ui, widget, parse_number)
     };
+    let snapped = super::apply_drag_snap(ui, &mut response, before, shown.to_f64(), range.start().to_f64()..=range.end().to_f64(), drag_step);
+    if response.dragged() && drag_step.is_some_and(|s| s.is_finite() && s > 0.0) {
+        let converted = T::from_f64(snapped);
+        *value = converted;
+        response.flags.set(egui::response::Flags::CHANGED, converted.to_f64() != before);
+    } else {
+        *value = shown;
+    }
     if step_changed {
         response.mark_changed();
     }
@@ -3352,11 +3394,23 @@ fn bounded_number_field<T: egui::emath::Numeric>(
 /// by the arrows' column, so its text keeps its room. Tokens: `control_height`, number_field and
 /// step arrow tokens.
 pub fn whole_number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str) -> Response {
+    whole_number_field_with_drag_step(ui, value, range, suffix, None)
+}
+
+/// [`whole_number_field`] whose mouse drags snap to multiples of `drag_step` when set, while
+/// step arrows and manual text entry remain unrestricted.
+pub fn whole_number_field_with_drag_step<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
+    drag_step: Option<f64>,
+) -> Response {
     let reserve = (Tokens::get().control_height * 0.75).round();
     let mut response = ui
         .scope(|ui| {
             ui.spacing_mut().interact_size.x += reserve;
-            number_field(ui, value, range.clone(), 1.0, suffix)
+            number_field_with_drag_step(ui, value, range.clone(), 1.0, suffix, drag_step)
         })
         .inner;
     let row = label(ui).to_owned();
