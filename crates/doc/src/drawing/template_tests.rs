@@ -179,6 +179,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         cap_mm: Some(5.0),
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         format: true,

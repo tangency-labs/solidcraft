@@ -2216,6 +2216,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         cap_mm: None,
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         format: false,
