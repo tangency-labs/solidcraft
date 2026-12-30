@@ -119,7 +119,7 @@ impl<'a> Keep<'a> {
 
     /// The Keep button of a value of `item` (of all the picks: `None`), off where the design can't
     /// find a pick again.
-    pub(crate) fn button(&self, item: Option<usize>) -> Option<ReadoutAction> {
+    pub(crate) fn action(&self, item: Option<usize>) -> Option<ReadoutAction> {
         let picks = self.of(item);
         if picks.is_empty() {
             return None;
