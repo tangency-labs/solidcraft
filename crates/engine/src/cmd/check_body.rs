@@ -7,7 +7,7 @@
 //! ([`solidcraft_kernel::loose_edges`]). This is the command layer: which bodies, the limits, what
 //! is an error and what a note, and what was not checked. It repairs nothing and changes nothing.
 //!
-//! What was not checked is never called sound: a mesh body, a check that could not run and one that
+//! Mesh bodies are checked for open and crowded triangle edges only. A partial check and one that
 //! was cancelled are listed with the reason, `complete` is false, and without an error there is no
 //! verdict. How far an edge lies from its faces is sampled along it, and the reply says so.
 
@@ -20,7 +20,7 @@ use super::compare::caller_cancelled;
 use crate::params::bad;
 use crate::schema::check_body::{
     CANCELLED, CheckBodyParams, CheckBodyResult, CheckedBody, DEFAULT_TINY_MM, DEFAULT_TOLERANCE_MM, Finding, FindingKind, MAX_FINDINGS,
-    MAX_LIMIT_MM, MESH_BODY, NotChecked, Severity, Verdict,
+    MAX_LIMIT_MM, MESH_BODY, MESH_EDGES_ONLY, MeshEdge, MeshEdges, NotChecked, Severity, Verdict,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -42,9 +42,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Body", crat
          complete (every check ran on every body), bodies: [{body, closed (every edge has faces on both sides), errors, notes, findings: [{kind: invalid (the kernel's \
          check refuses the body) | crossing (an edge runs through the inside of a face; the first one found) | open_edge (a face on one side only: an error on a body \
          that should be closed, a note on a surface body) | crowded_edge (used more than twice) | short_edge | narrow_face (the largest circle found that fits on the face is \
-         smaller) | loose_edge (sampled along the edge), severity: error | note, edge?, face?, length_mm? (exact; of a narrow face its area over its width), width_mm? (of \
-         a narrow face), gap_mm? (of a loose edge, to the exact face), at?: [x,y,z], why}] (errors first, at most 200), findings_total? (when the list is cut)}], \
-         sampled: [kinds looked for at samples only], not_checked?: [{body, why}] (a mesh body, or a check that could not run). Exact geometry only (reads only: nothing is repaired or changed)",
+         smaller) | loose_edge (sampled along the edge), severity: error | note, edge?, mesh_edge? (vertices, triangle_count, endpoints in world mm), face?, length_mm? (exact; of a narrow face its area over its width), width_mm? (of \
+         a narrow face), gap_mm? (of a loose edge, to the exact face), at?: [x,y,z], why}] (errors first, at most 200), findings_total? (when the list is cut), mesh_edges? (full open and crowded counts)}], \
+         sampled: [kinds looked for at samples only], not_checked?: [{body, why}] (a partial or unavailable check). Mesh bodies: original triangle edge use only. No repair or other changes",
     )];
 
 fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -72,10 +72,16 @@ fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut not_checked = Vec::new();
     for b in picked {
         let mut skipped = |why: String| not_checked.push(NotChecked { body: b.name.clone(), why });
-        if b.body.is_mesh() {
-            skipped(MESH_BODY.into());
-        } else if caller_cancelled() {
+        if caller_cancelled() {
             skipped(CANCELLED.into());
+        } else if b.body.is_mesh() {
+            match checked_mesh(b) {
+                Ok(found) => {
+                    bodies.push(found);
+                    skipped(MESH_EDGES_ONLY.into());
+                }
+                Err(why) => skipped(why.into()),
+            }
         } else if let Err(why) = b.body.require_brep("checking the body") {
             // Another kernel holds it and cannot give it: there is nothing here to measure.
             skipped(why.to_string());
@@ -87,8 +93,8 @@ fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
     let out = CheckBodyResult {
         verdict: verdict(&bodies, complete),
         complete,
+        sampled: if bodies.iter().any(|b| b.mesh_edges.is_none()) { vec![FindingKind::LooseEdge] } else { Vec::new() },
         bodies,
-        sampled: vec![FindingKind::LooseEdge],
         not_checked,
         param_warnings: Vec::new(),
     };
@@ -117,7 +123,7 @@ fn limit(name: &str, given: Option<f64>, default: f64) -> Result<f64> {
 
 /// A finding with a reason alone; its place and measures are filled in where there are any.
 fn finding(kind: FindingKind, severity: Severity, why: String) -> Finding {
-    Finding { kind, severity, edge: None, face: None, length_mm: None, width_mm: None, gap_mm: None, at: None, why }
+    Finding { kind, severity, edge: None, mesh_edge: None, face: None, length_mm: None, width_mm: None, gap_mm: None, at: None, why }
 }
 
 /// One check of a body: what it found, and the reason for each part that could not be done.
@@ -171,7 +177,60 @@ fn listed(body: String, closed: bool, mut findings: Vec<Finding>) -> CheckedBody
     let errors = findings.iter().filter(|f| f.severity == Severity::Error).count();
     findings.sort_by_key(|f| f.severity);
     findings.truncate(MAX_FINDINGS);
-    CheckedBody { body, closed, errors, notes: total - errors, findings, findings_total: (total > MAX_FINDINGS).then_some(total) }
+    CheckedBody { body, closed, mesh_edges: None, errors, notes: total - errors, findings, findings_total: (total > MAX_FINDINGS).then_some(total) }
+}
+
+/// Count uses on the placed, shared-vertex mesh before any repair. A mesh may be
+/// an intentional sheet. Both kinds are notes and this partial check has no
+/// sound verdict. A cancelled count cannot distinguish an open edge from one
+/// whose other triangle was not reached, so publish no partial mesh counts.
+fn checked_mesh(b: &ModelBody) -> std::result::Result<CheckedBody, &'static str> {
+    let (points, triangles) = b.body.triangle_mesh().ok_or(MESH_BODY)?;
+    let mut counts = MeshEdges::default();
+    let (mut open, mut crowded) = (Vec::new(), Vec::new());
+    let done = cad_geom::mesh_facet::unpaired_sides(points, triangles, caller_cancelled, |side| {
+        let (count, sample) = if side.uses == 1 { (&mut counts.open, &mut open) } else { (&mut counts.crowded, &mut crowded) };
+        *count += 1;
+        if sample.len() < MAX_FINDINGS {
+            sample.push(side);
+        }
+    });
+    if caller_cancelled() {
+        return Err(CANCELLED);
+    }
+    if !done {
+        return Err(MESH_BODY);
+    }
+    // Leave room for both kinds even if the first 200 edges all have one use.
+    let open_rows = open.len().min(MAX_FINDINGS - crowded.len().min(MAX_FINDINGS / 2));
+    let total = counts.open + counts.crowded;
+    let mut findings = Vec::new();
+    for side in open.into_iter().take(open_rows).chain(crowded).take(MAX_FINDINGS) {
+        let [Some(a), Some(b)] = side.vertices.map(|i| points.get(i as usize).copied()) else { return Err(MESH_BODY) };
+        let (kind, why) = if side.uses == 1 {
+            (FindingKind::OpenEdge, "only one triangle uses this edge".into())
+        } else {
+            (FindingKind::CrowdedEdge, format!("{} triangles use this edge", side.uses))
+        };
+        findings.push(Finding {
+            mesh_edge: Some(MeshEdge { vertices: side.vertices, triangle_count: side.uses, endpoints: [a.into(), b.into()] }),
+            length_mm: Some(side.length),
+            at: Some(side.middle.into()),
+            ..finding(kind, Severity::Note, why)
+        });
+    }
+    if caller_cancelled() {
+        return Err(CANCELLED);
+    }
+    Ok(CheckedBody {
+        body: b.name.clone(),
+        closed: b.body.is_closed_mesh(),
+        mesh_edges: Some(counts),
+        errors: 0,
+        notes: total,
+        findings,
+        findings_total: (total > MAX_FINDINGS).then_some(total),
+    })
 }
 
 /// The edges used once (open), more than twice (crowded), and those shorter than `tiny`. Whether

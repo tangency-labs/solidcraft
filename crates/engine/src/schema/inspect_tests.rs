@@ -2209,16 +2209,103 @@ fn check_body_never_calls_a_body_sound_that_its_kernel_cannot_give() {
     assert!(missing[0]["why"].as_str().unwrap().contains("no record here"), "{r}");
 }
 
-/// A mesh body is named as not checked, and a design that holds one has no verdict, though the box
-/// beside it has nothing wrong with it.
+/// A quarter-turned and translated scan, stored in the coordinates it was imported in.
+fn scan_session(points: &[[f64; 3]], triangles: &[[u32; 3]]) -> Session {
+    use solidcraft_doc::{FeatureKind, MeshData};
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let mut doc = (*s.doc).clone();
+    let scan = MeshData {
+        name: "Scan".into(),
+        positions: points.iter().flatten().copied().collect(),
+        triangles: triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature_in(
+        FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![scan] },
+        Some("Imported mesh"),
+        part["component"].as_u64().unwrap(),
+    )
+    .unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // Quarter turn about Z, then translate. The original X axis now runs along Y.
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "to_matrix": [[0,-1,0,100],[1,0,0,50],[0,0,1,7]], "capture":false}));
+    s
+}
+
+#[test]
+fn check_body_finds_the_four_sides_of_a_missing_lid_in_world_coordinates() {
+    let points = [[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.], [0., 0., 20.], [20., 0., 20.], [20., 20., 20.], [0., 20., 20.]];
+    let triangles = [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    let mut s = scan_session(&points, &triangles);
+    let design = s.doc.to_json();
+    let r = check_body(&mut s, json!({"bodies":"Scan"}));
+    assert_eq!(found(&r, "open_edge"), (4, 80.0), "{r}");
+    assert_eq!(r["bodies"][0]["mesh_edges"], json!({"open":4,"crowded":0}));
+    assert_eq!(r["bodies"][0]["closed"], false);
+    assert_eq!(r["sampled"], json!([]));
+    let sides = findings(&r, "open_edge");
+    for (f, at) in sides.iter().zip([[100., 60., 27.], [90., 50., 27.], [90., 70., 27.], [80., 60., 27.]]) {
+        assert_eq!(triple(&f["at"]), at, "{f}");
+        assert_eq!(f["mesh_edge"]["triangle_count"], 1);
+        assert!(f.get("edge").is_none());
+    }
+    assert_eq!(sides[0]["mesh_edge"]["endpoints"], json!([[100.0, 50.0, 27.0], [100.0, 70.0, 27.0]]));
+    assert_eq!(s.doc.to_json(), design);
+}
+
+#[test]
+fn check_body_counts_both_kinds_of_mesh_edges_past_the_row_limit() {
+    // 70 separate triangles, then three triangles with one common side.
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..70_u32 {
+        let x = 2.0 * f64::from(i);
+        points.extend([[x, 0., 0.], [x + 1., 0., 0.], [x, 1., 0.]]);
+        triangles.push([3 * i, 3 * i + 1, 3 * i + 2]);
+    }
+    points.extend([[0., 0., 1.], [2., 0., 1.], [0., 1., 1.], [0., -1., 1.], [0., 0., 2.]]);
+    triangles.extend([[210, 211, 212], [211, 210, 213], [210, 211, 214]]);
+    let mut s = scan_session(&points, &triangles);
+    let r = check_body(&mut s, json!({}));
+    let body = &r["bodies"][0];
+    assert_eq!(body["mesh_edges"], json!({"open":216,"crowded":1}));
+    assert_eq!(body["findings_total"], 217);
+    assert_eq!(body["notes"], 217);
+    assert_eq!(body["findings"].as_array().unwrap().len(), 200);
+    let crowded = findings(&r, "crowded_edge");
+    assert_eq!(crowded.len(), 1);
+    assert_eq!(crowded[0]["mesh_edge"]["vertices"], json!([210, 211]));
+    assert_eq!(crowded[0]["mesh_edge"]["triangle_count"], 3);
+    assert_eq!(triple(&crowded[0]["at"]), [100., 51., 8.]);
+    assert_eq!(r["verdict"], Value::Null);
+    assert_eq!(r["complete"], false);
+    let watch = std::sync::Arc::new(CancelledFrom { n: 20, asked: Default::default() });
+    let stopped = solidcraft_kernel::watch::watching(watch, || check_body(&mut s, json!({})));
+    assert_eq!(stopped["bodies"], json!([]));
+    assert_eq!(stopped["not_checked"][0]["why"], "the check was cancelled");
+    assert_eq!(stopped["verdict"], Value::Null);
+    assert_eq!(stopped["complete"], false);
+}
+
+/// Even a closed mesh only gets an edge check. The exact box beside it can still be checked in full.
 #[test]
 fn check_body_never_calls_a_mesh_body_sound() {
     let mut s = mesh_box_session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Block"}));
     let r = check_body(&mut s, json!({}));
     assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "{r}");
-    assert_eq!(r["not_checked"], json!([{"body": "Mesh", "why": "a mesh body: only exact bodies are checked"}]));
-    assert_eq!(r["bodies"], json!([{"body": "Block", "closed": true, "errors": 0, "notes": 0, "findings": []}]));
+    assert_eq!(r["not_checked"], json!([{"body": "Mesh", "why": "only triangle edge use was checked on the mesh"}]));
+    assert_eq!(
+        r["bodies"],
+        json!([
+            {"body":"Mesh","closed":true,"mesh_edges":{"open":0,"crowded":0},"errors":0,"notes":0,"findings":[]},
+            {"body":"Block","closed":true,"errors":0,"notes":0,"findings":[]}
+        ])
+    );
     assert_eq!(check_body(&mut s, json!({"bodies": "Block"}))["verdict"], "sound");
 }
 

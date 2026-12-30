@@ -19,7 +19,7 @@ use solidcraft_engine::doc::{Document, ModelBody, ModelState, display_units};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::kernel::WeakBodyIdentity;
 use solidcraft_engine::schema::check_body::{
-    CANCELLED, CheckedBody, DEFAULT_TINY_MM, Finding, FindingKind, MAX_LIMIT_MM, MESH_BODY, NotChecked, Severity,
+    CANCELLED, CheckedBody, DEFAULT_TINY_MM, Finding, FindingKind, MAX_LIMIT_MM, MESH_BODY, MESH_EDGES_ONLY, MeshEdges, NotChecked, Severity,
 };
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
@@ -189,6 +189,8 @@ struct Report {
     groups: [Vec<Row>; 6],
     errors: usize,
     notes: usize,
+    /// Totals across mesh bodies, including findings beyond the row limit.
+    mesh_edges: Option<MeshEdges>,
     /// The bodies on which every check ran, with their faces and edges.
     whole: [usize; 3],
     /// The bodies with an error that Repair Part is there for.
@@ -327,6 +329,7 @@ fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64) -> Report {
         groups: Default::default(),
         errors: 0,
         notes: 0,
+        mesh_edges: None,
         whole: [0; 3],
         repairable: Vec::new(),
         row: None,
@@ -446,6 +449,11 @@ impl Report {
             self.whole = [self.whole[0] + 1, self.whole[1] + faces, self.whole[2] + edges];
         }
         for found in bodies {
+            if let Some(counts) = found.mesh_edges {
+                let mesh = self.mesh_edges.get_or_insert_default();
+                mesh.open += counts.open;
+                mesh.crowded += counts.crowded;
+            }
             self.errors += found.errors;
             self.notes += found.notes;
             let model = &app.session.model;
@@ -504,6 +512,7 @@ fn counted(one: &'static str, other: &'static str, count: usize) -> String {
 /// Why something was not checked, in the user's language where the reason is one of the command's own.
 fn reason(why: &str) -> String {
     match why {
+        MESH_EDGES_ONLY => tr!("check_body.mesh_only").to_owned(),
         MESH_BODY => tr!("check_body.why_mesh").to_owned(),
         CANCELLED => tr!("check_body.why_cancelled").to_owned(),
         other => other.to_owned(),
@@ -569,6 +578,10 @@ fn checked_row(host: &mut impl ToolBody, report: &Report) {
 
 /// What was found, errors first.
 fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
+    if let Some(mesh) = report.mesh_edges {
+        let text = tr!("check_body.mesh_counts", open = &mesh.open.to_string(), crowded = &mesh.crowded.to_string());
+        host.show([Field::value("check_body_mesh_edges", tr!("check_body.mesh_edges"), &text)]);
+    }
     let total = report.total();
     if total == 0 {
         return;
@@ -651,9 +664,10 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
         let why = reason(&row.why);
         return ResultRow { label: row.body.clone(), value: why.clone(), help: why };
     };
-    let place = match (found.kind, found.face, found.edge) {
-        (FindingKind::NarrowFace, Some(face), _) | (_, Some(face), None) => Some(tr!("check_body.face", number = &face.to_string())),
-        (_, _, Some(edge)) => Some(tr!("check_body.edge", number = &edge.to_string())),
+    let place = match (found.kind, found.face, found.edge, found.mesh_edge) {
+        (_, _, _, Some(side)) => Some(tr!("check_body.edge", number = &mesh_vertices(side.vertices))),
+        (FindingKind::NarrowFace, Some(face), _, _) | (_, Some(face), None, _) => Some(tr!("check_body.face", number = &face.to_string())),
+        (_, _, Some(edge), _) => Some(tr!("check_body.edge", number = &edge.to_string())),
         _ => None,
     };
     let label = match place {
@@ -664,6 +678,10 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
     let unit = display_units::unit_scale(&app.session.doc.units).1;
     let number = |mm: Option<f64>| small_number(app, mm.unwrap_or_default());
     let length = |mm: Option<f64>| format!("{} {unit}", number(mm));
+    if let Some(side) = found.mesh_edge {
+        let help = tr!("check_body.mesh_uses", count = &side.triangle_count.to_string());
+        return ResultRow { label, value: length(found.length_mm), help };
+    }
     // The column is narrow: the whole sentence is the row's tooltip.
     let (value, help) = match found.kind {
         FindingKind::Invalid => (tr!("check_body.brief_invalid").to_owned(), format!("{}\n{}", tr!("check_body.found_invalid"), found.why)),
@@ -687,6 +705,11 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
     ResultRow { label, value, help }
 }
 
+/// Vertex numbers on the original mesh, distinct from an exact edge index.
+fn mesh_vertices([a, b]: [u32; 2]) -> String {
+    format!("{a}–{b}")
+}
+
 /// Every row as a table for a spreadsheet, tab separated, in millimetres whatever the design shows.
 fn table(report: &Report) -> String {
     use solidcraft_engine::doc::csv::field;
@@ -701,7 +724,7 @@ fn table(report: &Report) -> String {
             field(&row.body),
             found.map_or_else(|| "not_checked".to_owned(), |f| name(serde_json::to_value(f.kind))),
             found.map(|f| name(serde_json::to_value(f.severity))).unwrap_or_default(),
-            index(found.and_then(|f| f.edge)),
+            found.and_then(|f| f.mesh_edge).map_or_else(|| index(found.and_then(|f| f.edge)), |s| mesh_vertices(s.vertices)),
             index(found.and_then(|f| f.face)),
             number(found.and_then(|f| f.length_mm)),
             number(found.and_then(|f| f.width_mm)),
@@ -720,6 +743,15 @@ fn table(report: &Report) -> String {
 /// What a row names on its body, as it is drawn: the face's triangles, corner by corner, and the lines
 /// of the edge and of the face's edges. A loose edge's face is not marked: the row is about the edge.
 fn drawn(body: &ModelBody, found: &Finding) -> (Vec<Vec3>, Vec<Vec<Vec3>>) {
+    if let Some(side) = found.mesh_edge {
+        // Re-read the shared vertices in the current placement. Display corners
+        // may be split for shading and have no corresponding edge polylines.
+        let line = body.body.triangle_mesh().and_then(|(points, _)| {
+            let [a, b] = side.vertices.map(|i| points.get(i as usize).copied());
+            Some(vec![a?, b?])
+        });
+        return (Vec::new(), line.into_iter().collect());
+    }
     let mesh = body.mesh();
     let face = found.face.filter(|_| found.kind != FindingKind::LooseEdge).and_then(|face| u32::try_from(face).ok());
     let mut triangles = Vec::new();
