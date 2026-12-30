@@ -282,6 +282,9 @@ const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
 /// until another pick replaces it.
 const RIB_FACE_INPUTS: [&str; 3] = ["Face", "ui.rib_start_point", "Direction"];
 const RIB_FACE_KEYS: [&str; 3] = ["rib_face", "rib_start", "rib_along"];
+/// The picks of either source of a rib, which stand under its Source row: the row keeps its place
+/// when the source changes.
+const RIB_SOURCE_PICKS: [&str; 4] = ["Curves", "Face", "ui.rib_start_point", "Direction"];
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;

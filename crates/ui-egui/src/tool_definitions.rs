@@ -76,7 +76,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             let from_face = *on_face;
             // A web follows sketch curves only.
             let source =
-                (!*web).then(|| Field::binary("source", "prefs.source", on_face, ["Sketch", "ui.rib_source_face"]).reveals(&super::RIB_FACE_INPUTS));
+                (!*web).then(|| Field::binary("source", "prefs.source", on_face, ["Sketch", "ui.rib_source_face"]).reveals(&super::RIB_SOURCE_PICKS));
             if from_face {
                 let mut fields: Vec<_> = source.into_iter().collect();
                 fields.extend([
