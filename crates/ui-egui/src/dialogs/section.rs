@@ -202,20 +202,22 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
 
 /// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
 pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
+    super::section_box::by_plane(&d.kind) && base(s, d, false).is_err()
 }
 
 /// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
 /// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
-/// (#44065); every other dialog offers them all along.
+/// (#44065); one cut to a box, whose picks are its parts, and every other dialog offer them all along.
 pub(crate) fn offers_picks(d: &Dialog) -> bool {
-    let Kind::Section { placement, .. } = &d.kind else { return true };
-    placement.waits_for_pick() || !d.picks_idle
+    match &d.kind {
+        Kind::Section { placement, to_box, .. } if !to_box.on() => placement.waits_for_pick() || !d.picks_idle,
+        _ => true,
+    }
 }
 
 /// Whether the pivot's Pick choice waits for a point.
 pub(crate) fn picks_pivot(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
+    matches!(&d.kind, Kind::Section { placement, to_box, .. } if !to_box.on() && placement.target != 0)
 }
 
 /// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
