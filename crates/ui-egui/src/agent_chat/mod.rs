@@ -592,19 +592,75 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
             None => turn.call = None,
         }
         if (chat.stopped || chat.steering) && steps > 0 && (back || kept) {
-            let text = if kept {
-                tr!("ui.agent_chat_stopped_kept_changed").to_string()
-            } else if steps == 1 {
-                tr!("ui.agent_chat_stopped_undone_one").to_string()
-            } else {
-                tr!("ui.agent_chat_stopped_undone", n = &steps.to_string())
-            };
+            let text = if kept { tr!("ui.agent_chat_stopped_kept_changed").to_string() } else { undone_text(steps) };
             chat.notice(text, false);
         }
     } else if c.call == call && c.seen != now {
         c.steps += 1;
         c.seen = now;
     }
+}
+
+fn undone_text(steps: usize) -> String {
+    if steps == 1 { tr!("ui.agent_chat_stopped_undone_one").to_string() } else { tr!("ui.agent_chat_stopped_undone", n = &steps.to_string()) }
+}
+
+/// The script or batch `chat` is in the middle of, with its message.
+fn running_call(chat: &AgentChat) -> Option<(Undoable, Arc<std::sync::atomic::AtomicBool>)> {
+    let (turn, backend) = (chat.turn.as_ref()?, chat.backend.as_ref()?);
+    let call = turn.call.clone().filter(|c| backend.tool_call() == Some(c.call) || backend.call_left_behind(c.call))?;
+    Some((call, Arc::clone(&turn.active)))
+}
+
+/// New chat stops a script or batch halfway: take its steps back here and now, as nothing answers
+/// the call's own request to go back once its conversation is gone (#39667). Not when anyone else
+/// changed the design since: then the steps stay. The parameters to go back with.
+fn take_back(session: &mut solidcraft_engine::Session, call: &mut Undoable) -> Option<Value> {
+    call.changed_meanwhile |= Seen::of(session) != call.seen;
+    (call.steps > 0 && !call.changed_meanwhile).then(|| json!({"checkpoint": call.checkpoint}))
+}
+
+/// After [`take_back`]: nobody goes back to the call's checkpoints any more, a late request of its
+/// own included. What the new conversation says.
+fn taken_back(session: &mut solidcraft_engine::Session, call: &Undoable, undone: bool) -> Option<String> {
+    for id in std::iter::once(call.checkpoint).chain(call.outer) {
+        session.drop_checkpoint(id);
+    }
+    (call.steps > 0).then(|| {
+        if undone {
+            undone_text(call.steps)
+        } else if call.changed_meanwhile {
+            tr!("ui.agent_chat_stopped_kept_changed").to_string()
+        } else {
+            tr!("ui.agent_chat_stopped_kept").to_string()
+        }
+    })
+}
+
+/// [`take_back`] for the conversation shown, in the design its script works on: that may be
+/// another tab's.
+fn take_back_running_call(app: &mut SolveApp) -> Option<String> {
+    let (mut call, active) = running_call(&app.agent_chat)?;
+    if call.is_in(&app.session) {
+        let undone = take_back(&mut app.session, &mut call)
+            .is_some_and(|params| with_tool_request(app, Some(&active), |app| app.run("edit.restore_checkpoint", params)).is_ok());
+        return taken_back(&mut app.session, &call, undone);
+    }
+    let slot = app.docs.background_mut().find(|slot| call.is_in(&slot.session))?;
+    let (text, form_restored) = take_back_running_call_on(&mut app.agent_chat, &mut slot.session);
+    if form_restored {
+        slot.clear_forms();
+    }
+    text
+}
+
+/// [`take_back_running_call`] on a design that isn't shown; also whether its Form was put back.
+fn take_back_running_call_on(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) -> (Option<String>, bool) {
+    let Some((mut call, active)) = running_call(chat).filter(|(call, _)| call.is_in(session)) else { return (None, false) };
+    let back = take_back(session, &mut call)
+        .and_then(|params| with_tool_request_on(chat, session, Some(&active), |session| session.execute("edit.restore_checkpoint", &params)).ok());
+    let form_restored = back.as_ref().is_some_and(|reply| reply["form_restored"] == true);
+    (taken_back(session, &call, back.is_some()), form_restored)
 }
 
 /// A message on its way to the agent: the prompt (quotes written out, the selection after the
@@ -1993,12 +2049,9 @@ pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
         .or_else(|| discover::find_in("solidcraft-cli", &discover::search_dirs()))
 }
 
-/// The agent's working folder: an empty folder of SolidCraft's own, so an agent's own file tools
-/// (where it has them) see nothing of the user's.
+/// The agent's working folder ([`solidcraft_engine::recovery::assistant_dir`]), made when it isn't there.
 fn working_dir() -> std::path::PathBuf {
-    let d = solidcraft_engine::recovery::data_dir()
-        .map(|d| d.join("agent-chat").join("work"))
-        .unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"));
+    let d = solidcraft_engine::recovery::assistant_dir();
     #[cfg(not(target_arch = "wasm32"))]
     let _ = std::fs::create_dir_all(&d);
     d
@@ -3014,12 +3067,12 @@ pub fn refresh_gone(app: &mut SolveApp) {
     let pills = app.agent_chat.pills.iter().map(|p| p.context.items.iter().any(|e| context::is_gone(&app.session, e, &mut names))).collect();
     let messages = app.agent_chat.items.iter().filter_map(|item| if let Item::User { context, .. } = item { Some(context) } else { None });
     let entries = messages.chain(app.agent_chat.pills.iter().map(|p| &p.context)).flat_map(|c| &c.items);
-    let cuts = entries.filter(|e| matches!(e.sels.first(), Some(solidcraft_engine::Sel::CutFace { .. })));
+    let cuts = entries.filter(|e| e.sels.first().is_some_and(|x| x.cut().is_some()));
     let cuts = cuts.map(|e| (e.clone(), context::cut_is_gone(&app.session, e))).collect();
     app.agent_chat.gone = Gone { key: Some(key), sent, pills, cuts };
 }
 
-/// The cut faces the open chat's chips name, as far as they are not known to be gone.
+/// What the open chat's chips name of a section's cut, as far as it is not known to be gone.
 pub(crate) fn chip_cuts(app: &SolveApp) -> impl Iterator<Item = &solidcraft_engine::Sel> {
     let cuts = if app.agent_chat.open { &app.agent_chat.gone.cuts[..] } else { &[] };
     cuts.iter().filter(|(_, gone)| !gone).filter_map(|(e, _)| e.sels.first())
@@ -3522,8 +3575,8 @@ pub fn continue_task(app: &mut SolveApp) {
     start_turn_with(app, text, image, at, files, Some(request), Some(CONTINUE_NOTE));
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
-/// fresh session with the selected agent; the agent and its mode stay, the design's undo
-/// history is untouched.
+/// fresh session with the selected agent; the agent and its mode stay. A script or batch it stops
+/// halfway is undone; the design's undo history is otherwise untouched.
 pub fn new_chat(app: &mut SolveApp) {
     let background_target = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab());
     let running = app.agent_chat.state() == State::Busy;
@@ -3531,12 +3584,15 @@ pub fn new_chat(app: &mut SolveApp) {
         cancel(app);
     }
     decline_all(app, "the chat was cleared");
-    end_turn(app);
     app.chat_jobs.cancel_all();
     if app.preferences.agent_shared_session {
         for slot in app.docs.background_mut() {
             slot.jobs.chat_jobs.cancel_all();
         }
+    }
+    let taken_back = take_back_running_call(app);
+    end_turn(app);
+    if app.preferences.agent_shared_session {
         crate::documents::release_idle_background_forms(app);
     } else if let Some(tab) = background_target {
         crate::documents::release_background_forms_for_tab(app, tab);
@@ -3604,6 +3660,9 @@ pub fn new_chat(app: &mut SolveApp) {
         }
     }
     chat.clear_config();
+    if let Some(text) = taken_back {
+        chat.notice(text, false);
+    }
 }
 
 /// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working

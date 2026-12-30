@@ -1,1 +1,0 @@
-offset: a hull with a sharp chine that thickens half each way is built from its two halves, so its side walls can be two faces (#13618)

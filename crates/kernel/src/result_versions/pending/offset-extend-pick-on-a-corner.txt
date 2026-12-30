@@ -1,1 +1,0 @@
-offset: a surface extension whose old pick lands on a corner of its edge keeps growing that edge, not the one beside it (#38231)
