@@ -1059,9 +1059,9 @@ after a parameter or the sketch changed.
 is looked up in the active component.
 
 **Replace Reference** changes a picked face or edge. Right-click a fillet, chamfer, shell,
-draft or face-based offset plane in the history or Browser. Select the input to change, pick
-a replacement in the view and choose **Use selection**. The checkboxes choose which features
-will follow it. Repeat for other missing picks, then choose **Preview**. Check the old and new
+draft or face-based offset plane in the history or Browser and choose **Modify**, then
+**Replace Reference**. Select the input to change, pick a replacement in the view and choose
+**Use selection**. The checkboxes choose which features will follow it. Repeat for other missing picks, then choose **Preview**. Check the old and new
 references for each feature before pressing **OK**. **Cancel** leaves the design alone.
 One **Undo** takes back the whole edit.
 

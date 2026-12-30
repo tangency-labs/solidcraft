@@ -6334,12 +6334,12 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
         let box_id = h.app.session.doc.features[0].id;
-        assert!(items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|i| i.id != "ui.replaceReference"));
+        assert!(items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|i| i.id != "ui.menu.modify"));
         h.app.run("solid.fillet", json!({"edges":[[20,0,10]],"radius":1,"body":"Block"})).unwrap();
         let id = h.app.session.doc.features.last().unwrap().id;
         let before = h.app.session.doc.to_json();
         for target in [Target::Timeline { feature: id }, Target::Feature { id }] {
-            let item = items(&h.app, &target).into_iter().find(|i| i.id == "ui.replaceReference").unwrap();
+            let item = items(&h.app, &target).into_iter().flat_map(|i| i.children).find(|i| i.id == "ui.replaceReference").unwrap();
             assert!(item.enabled);
             assert_eq!(item.label, "Replace Reference");
             run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
@@ -6360,7 +6360,7 @@ mod tests {
         let id = h.app.session.doc.features.last().unwrap().id;
         h.app.session.active_occurrence_path = Some(vec![44]);
         for target in [Target::Timeline { feature: id }, Target::Feature { id }] {
-            let item = items(&h.app, &target).into_iter().find(|i| i.id == "ui.replaceReference").unwrap();
+            let item = items(&h.app, &target).into_iter().flat_map(|i| i.children).find(|i| i.id == "ui.replaceReference").unwrap();
             assert!(!item.enabled);
             assert!(item.tip.as_deref().is_some_and(|tip| tip.contains("definition") && tip.contains("occurrence")));
         }

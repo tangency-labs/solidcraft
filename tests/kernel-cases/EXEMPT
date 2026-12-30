@@ -891,6 +891,7 @@ timeline.inspect                  a listing of the timeline
 timeline.play                     plays the history back in the view: no new geometry
 timeline.rename                   a feature name
 timeline.rename_group             a group name
+timeline.replace_reference        a pick saved again on another edge or face; tested in crates/engine/tests/unit/face_name_tests.rs
 timeline.roll_to_end              a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs

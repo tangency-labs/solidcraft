@@ -1717,6 +1717,37 @@ fn replacing_a_base_face_changes_only_the_chosen_planes_even_when_two_coincide()
     assert_eq!(reference_plane_heights(&mut reopened), [19.0, 22.0, 18.0]);
 }
 
+/// A side made from two sketch lines in one straight line is one face, and a pick on it is saved by
+/// the line under it. Its replacement is too, for a face, an edge and the base of a plane.
+#[test]
+fn a_replacement_on_a_side_of_two_lines_is_saved_by_the_line_picked() {
+    for (x, line) in [(10, "F1:side:l1"), (30, "F1:side:l2")] {
+        for (command, params, input, from_kind) in [
+            ("solid.draft", json!({"faces":[[20,30,5]],"neutral":"XY","angle":"2 deg","body":"Plate","name":"User"}), "faces", "face"),
+            ("solid.chamfer", json!({"edges":[[20,30,10]],"distance":1,"body":"Plate","name":"User"}), "edges", "edge"),
+            ("construct.plane.offset", json!({"base":{"face":[20,30,5]},"offset":2,"name":"User"}), "base", "face"),
+        ] {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+            run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[40,0],[40,30],[0,30]],"closed":true}));
+            run(&mut s, "sketch.finish", json!({}));
+            let made = run(&mut s, "solid.extrude", json!({"distance":10,"name":"Plate","body_name":"Plate"}))["feature"].as_u64().unwrap();
+            let line = line.replace("F1:", &format!("F{made}:"));
+            run(&mut s, command, params);
+            let id = s.doc.features.last().unwrap().id;
+            let from = json!({"feature":"User","input":input,"index":0});
+            let to = json!({"body":"Plate",(from_kind):[x, 0, if from_kind == "edge" { 10 } else { 5 }]});
+            let preview = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to,"dry_run":true}));
+            let applied = run(&mut s, REPLACE_PICK, json!({"from":from,"to":to}));
+            assert_eq!(preview["uses"], applied["uses"], "{command} at {x}");
+            let reopened = reopen_repaired(&s);
+            assert_eq!(shell_error(&reopened, id), None, "{command} at {x}");
+            let name = &reopened.reference_inputs(id)[0].name;
+            assert!(name.split('|').any(|face| face == line), "{command} at {x}: {name}");
+        }
+    }
+}
+
 fn replace_seat_support(flush_cover: bool) {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"First"}));

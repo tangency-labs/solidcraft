@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, mpsc};
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{Document, naming};
+use solidcraft_engine::doc::Document;
 use solidcraft_engine::schema::edit::ReferencePick;
 use solidcraft_engine::{Sel, Session};
 
@@ -43,11 +43,13 @@ fn occurrence_active(s: &Session) -> bool {
     s.active_occurrence_path.as_ref().is_some_and(|path| !path.is_empty())
 }
 
+/// Replace Reference, in the submenu Modify that a face's menu has too.
 pub(crate) fn menu(app: &SolveApp, id: u64) -> Option<ui_kit::Item> {
     app.session.has_reference_inputs(id).then(|| {
-        ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit")
+        let replace = ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit")
             .with(json!({ "feature": id }))
-            .off_because(occurrence_active(&app.session).then(|| tr!("ui.reference.definition").to_string()))
+            .off_because(occurrence_active(&app.session).then(|| tr!("ui.reference.definition").to_string()));
+        ui_kit::Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", vec![replace])
     })
 }
 
@@ -212,8 +214,8 @@ impl Editor {
 fn picked(s: &Session, kind: &str) -> Option<Value> {
     let state = s.model.state();
     let (body, point, name) = match s.selection.as_slice() {
-        [Sel::Edge { body, index, point }] if kind == "edge" => (body, point, naming::edge_names(state.body(body)?).get(*index)?.clone()),
-        [Sel::Face { body, index, point }] if kind == "face" => (body, point, naming::face_names(state.body(body)?).get(*index)?.clone()),
+        [Sel::Edge { body, index, point }] if kind == "edge" => (body, point, state.body(body)?.picked_edge_name(*index, *point)?),
+        [Sel::Face { body, index, point }] if kind == "face" => (body, point, state.body(body)?.picked_face_name(*index, *point)?),
         _ => return None,
     };
     Some(json!({"body": body, (kind): [point.x, point.y, point.z], "name": name}))

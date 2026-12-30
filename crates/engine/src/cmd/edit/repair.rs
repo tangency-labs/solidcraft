@@ -299,7 +299,8 @@ fn target(st: &ModelState, f: &Feature, old: Slot<'_>, to: &ReferenceTarget) -> 
         return Err(refused(f, "the replacement is on a different body"));
     }
     let i = member(b, p, old.edge()).map_err(|why| refused(f, why))?;
-    let name = if old.edge() { naming::edge_names(b).get(i).cloned() } else { naming::face_names(b).get(i).cloned() };
+    // On a side made from several sketch lines, the name of the line picked, as the features save it.
+    let name = if old.edge() { b.picked_edge_name(i, p) } else { b.picked_face_name(i, p) };
     let name = name.filter(|n| !n.is_empty()).ok_or_else(|| refused(f, "this pick has no persistent name"))?;
     if to.name.as_ref().is_some_and(|n| n != &name) {
         return Err(refused(f, "the picked geometry has changed"));
@@ -468,9 +469,9 @@ pub(super) fn replace(s: &mut Session, params: &Value) -> Result<Value> {
             // A draft can move a face used by a later fillet. The point need not still lie
             // on it, but a nearby face, a split successor or a new rim is not the selected one.
             let name = if edge {
-                naming::locate_edge(owner, &to.name, point).ok().and_then(|hit| naming::edge_names(owner).get(hit.edge).cloned())
+                naming::locate_edge(owner, &to.name, point).ok().and_then(|hit| owner.picked_edge_name(hit.edge, point))
             } else {
-                naming::face_on_body(owner, &to.name, point).and_then(|(i, _)| naming::face_names(owner).get(i).cloned())
+                naming::face_on_body(owner, &to.name, point).and_then(|(i, _)| owner.picked_face_name(i, point))
             };
             if name.as_ref() != Some(&to.name) {
                 return Err(refused(f, "the replacement changed after rebuilding an earlier use"));
