@@ -6901,6 +6901,58 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
     assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
 }
 
+/// #44810: only a face's move that failed on a body of several solids is tried again with rays as
+/// narrow as asked. No other operation runs so, on such a body either, and the setting is off again
+/// after the second try, whether it built, failed or was stopped.
+#[test]
+fn only_a_failed_move_of_a_body_of_several_solids_is_asked_with_narrow_rays() {
+    use crate::offset_backend::tried_again_among_solids;
+    use solidcore_ops::session::{calls_with_rays_as_asked as narrow_calls, rays_as_asked};
+    let one = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let apart = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 20.0)).unwrap();
+    let bar = box_solid(Vec3::new(5.0, -5.0, 5.0), Vec3::new(10.0, 25.0, 10.0)).unwrap();
+    let (top, edge) = ([Vec3::new(10.0, 10.0, 20.0)], [Vec3::new(0.0, 0.0, 10.0)]);
+    let start = narrow_calls();
+    let two = crate::union_all(&[&one, &apart]).unwrap();
+    assert_eq!(two.material_region_count(), 2);
+    boolean(&two, &bar, BoolOp::Cut).unwrap().unwrap();
+    crate::fillet(&two, &edge, 2.0).unwrap();
+    crate::shell(&two, &top, 1.0).unwrap();
+    // refused ones too, and a move that builds the first time, or fails on one solid
+    assert!(crate::fillet(&two, &edge, 200.0).is_err());
+    assert!(crate::shell(&two, &top, 50.0).is_err());
+    crate::offset_faces(&two, &top, 2.0).unwrap();
+    assert!(crate::offset_faces(&one, &top, -500.0).is_err());
+    assert_eq!((narrow_calls(), rays_as_asked()), (start, false));
+
+    // a move refused both times: the first error stays
+    let first = crate::offset_backend::offset_faces(&two, &top, -500.0).unwrap_err();
+    assert_eq!(narrow_calls(), start);
+    assert_eq!(crate::offset_faces(&two, &top, -500.0).unwrap_err(), first);
+    assert!(narrow_calls() > start && !rays_as_asked());
+
+    // a second try that would build, stopped before it or at many places in it, is told as stopped
+    let refused = || crate::KernelError::Failed("the first try".into());
+    let second = || tried_again_among_solids(&two, || if rays_as_asked() { crate::offset_faces(&two, &top, 2.0) } else { Err(refused()) });
+    let (built, polls) = solidcore_ops::fuel::counting(second);
+    assert!((measure(&built.unwrap()).unwrap().volume - (20.0 * 20.0 * 22.0 + 4000.0)).abs() < 1e-6 && !rays_as_asked());
+    let mut stops = 0;
+    for at in (1..polls).step_by((polls as usize / 40).max(1)) {
+        let (answer, stopped) = crate::within_polls(at, second);
+        let as_a_stop = matches!(answer, Err(crate::KernelError::Stopped(_)));
+        assert!(!stopped || as_a_stop, "at {at} of {polls}: {:?}", answer.err());
+        assert!(!rays_as_asked(), "at {at} of {polls}");
+        stops += usize::from(stopped);
+    }
+    assert!(stops > 0, "{polls}");
+
+    // what comes back where the second fails too
+    let both =
+        tried_again_among_solids(&two, || Err::<(), _>(if rays_as_asked() { crate::KernelError::Failed("the second".into()) } else { refused() }));
+    assert_eq!(both, Err(refused()));
+    assert!(!rays_as_asked());
+}
+
 #[test]
 fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     use solidcore_ops::{Error, OffsetRefusal};
@@ -6948,6 +7000,16 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         }
         let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(why)).to_string();
         assert!(!shell.contains("by this amount"), "{shell}");
+    }
+    // A body of several solids says to divide it where they touch (#44810), one of one solid does not.
+    let one = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let other = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 20.0)).unwrap();
+    let two = crate::union_all(&[&one, &other]).unwrap();
+    for op in ["offset faces", "transform face"] {
+        let said = |b| crate::offset_backend::move_refused(b, op, refusal(OffsetRefusal::ReachUncertified)).to_string();
+        assert!(said(&two).contains("Split Body") && !said(&one).contains("Split Body"), "{} / {}", said(&one), said(&two));
+        let other = crate::offset_backend::move_refused(&two, op, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
+        assert!(!other.to_string().contains("Split Body"), "{other}");
     }
     // Only local face moves receive the new guidance; shell and draft retain their wording.
     let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));

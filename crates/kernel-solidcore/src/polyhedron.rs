@@ -12,6 +12,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self as rec, Curve2, EdgeUseRef, Loop, OrientedEdge, OrientedFace};
 
 use crate::body::Body;
+use crate::offset_backend::tried_again_among_solids;
 use crate::{KernelError, Result};
 
 /// A half-space `n · x <= d` (n is the outward unit normal).
@@ -315,7 +316,7 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
 pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
+    Ok(tried_again_among_solids(b, || crate::offset_backend::draft(b, faces, neutral, pull, angle))?.inherit_split_lines(&[b]))
 }
 
 /// [`draft`] of the faces given by their numbers in `b`'s face order (Parting Draft), handed to
@@ -326,7 +327,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: 
 pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
+    tried_again_among_solids(b, || crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle))
 }
 
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
@@ -346,7 +347,9 @@ pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result
     let Some(made) = healed.history() else { return Ok(None) };
     let wanted = |origins: &[FaceOrigin]| origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face)));
     let numbers: Vec<usize> = made.faces.iter().enumerate().filter(|(_, f)| wanted(&f.origins)).map(|(i, _)| i).collect();
-    let Some(moved) = crate::offset_backend::offset_faces_numbered(&healed, &numbers, distance)? else { return Ok(None) };
+    let Some(moved) = tried_again_among_solids(&healed, || crate::offset_backend::offset_faces_numbered(&healed, &numbers, distance))? else {
+        return Ok(None);
+    };
     Ok(Some(offset_carried(b, &healed, moved, distance)))
 }
 
@@ -363,7 +366,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    let moved = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    let moved = tried_again_among_solids(&healed, || crate::offset_backend::offset_faces(&healed, at, distance))?;
     Ok(offset_carried(b, &healed, moved, distance))
 }
 

@@ -2468,7 +2468,8 @@ impl<'a> BrepQuery<'a> {
     /// sectors need not contain the original ray. Ambiguous rays are passed over; the first
     /// one's region answers only where none of the fourteen rays settles it. The point's
     /// tolerance is used for the boundary test at the origin; remote ray solves use the
-    /// body's zone tolerance. The ray
+    /// body's zone tolerance, or the point's where that is narrower and the call asks for it
+    /// ([`Kernel::rays_as_asked`]). The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2604,7 +2605,12 @@ impl<'a> BrepQuery<'a> {
             let c = body_cylinders(target.shared())?;
             self.cylinders.get_or_init(|| c)
         };
-        let ray_tol = brep_zone_tol_3d(k, target.shared(), SmallTopoType::NormalSize);
+        let zone_tol = brep_zone_tol_3d(k, target.shared(), SmallTopoType::NormalSize);
+        let ray_tol = if k.rays_as_asked {
+            zone_tol.min(point_zone_tol_3d)
+        } else {
+            zone_tol
+        };
         let rays = classify_rays(cylinders, point, ray_tol);
         let edges = if let Some(edges) = self.edge_boxes.get() {
             edges

@@ -292,6 +292,33 @@ pub fn tries_sizes() -> bool {
     TRYING_SIZES.with(Cell::get)
 }
 
+/// Runs `f` with this thread's calls asking which solid of a body a point is in by rays no wider
+/// than the point's own tolerance (solidcore's `Kernel::rays_as_asked`): a second try of a face's
+/// move on a body of several solids that lie on each other (tangency-labs/solidcraft#44810).
+pub fn with_rays_as_asked<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RAYS_AS_ASKED.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(RAYS_AS_ASKED.with(|t| t.replace(true)));
+    f()
+}
+
+/// Whether this thread's calls run so ([`with_rays_as_asked`]).
+#[must_use]
+pub fn rays_as_asked() -> bool {
+    RAYS_AS_ASKED.with(Cell::get)
+}
+
+/// How many calls this thread has made so far that ran so ([`with_rays_as_asked`]). Compared
+/// before and after a piece of work, it says whether any of its calls did.
+#[must_use]
+pub fn calls_with_rays_as_asked() -> u64 {
+    CALLS_WITH_RAYS_AS_ASKED.with(Cell::get)
+}
+
 /// How many chamfers this thread has held station by station so far
 /// (`solidcore::blend::fillet_executive::session::open_chains_held_stationwise`): the only ones
 /// [`trying_sizes`] builds otherwise. Compared before and after a call, it says whether that call
@@ -1757,6 +1784,10 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// Whether this thread's calls only try sizes ([`trying_sizes`]).
     static TRYING_SIZES: Cell<bool> = const { Cell::new(false) };
+    /// [`with_rays_as_asked`].
+    static RAYS_AS_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// [`calls_with_rays_as_asked`].
+    static CALLS_WITH_RAYS_AS_ASKED: Cell<u64> = const { Cell::new(0) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
@@ -2278,6 +2309,10 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
+    k.rays_as_asked = rays_as_asked();
+    if k.rays_as_asked {
+        CALLS_WITH_RAYS_AS_ASKED.with(|n| n.set(n.get() + 1));
+    }
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token

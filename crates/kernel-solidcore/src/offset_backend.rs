@@ -30,6 +30,45 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib {op}: {what}"), e)
 }
 
+/// `run`, a whole move of faces of `b`; where it fails on a body of several solids, tried once more
+/// with rays no wider than asked ([`solidcore_ops::session::with_rays_as_asked`]): on an edge where
+/// two of the solids lie on each other, rays as wide as the body's tolerance can miss the solid a
+/// point is in (#44810). What the first try builds stays as it is, and so does its error where the
+/// second fails too. A stop is passed on, and a second try has no second try of its own.
+pub(crate) fn tried_again_among_solids<R>(b: &Body, run: impl Fn() -> Result<R>) -> Result<R> {
+    let first = run();
+    if matches!(first, Ok(_) | Err(KernelError::Stopped(_))) || solidcore_ops::session::rays_as_asked() {
+        return first;
+    }
+    if b.is_mesh() || b.material_region_count() < 2 {
+        return first;
+    }
+    // (a stop between the tries, or in the second, is no refusal of the move)
+    let stop = || Err(KernelError::Stopped("moving the faces: cancelled".into()));
+    if stopped() {
+        return stop();
+    }
+    match solidcore_ops::session::with_rays_as_asked(run) {
+        Err(_) if stopped() => stop(),
+        Err(_) => first,
+        second => second,
+    }
+}
+
+/// The refusal of a face's move whose neighbours cannot follow it.
+const BY_THIS_AMOUNT: &str = "the face can't be moved by this amount; another distance may work, or one move in place of several";
+
+/// [`refused`] for a face of `b` moved. A body of several solids says what works where they lie on
+/// each other, which the kernel can refuse to move beside (#44810).
+pub(crate) fn move_refused(b: &Body, op: &str, e: SmError) -> KernelError {
+    match refused(op, None, e) {
+        e @ KernelError::Invalid(_) if e.to_string().ends_with(BY_THIS_AMOUNT) && b.material_region_count() > 1 => {
+            crate::failure::and_said(e, ". This body holds several solids: if they touch, divide it there with Split Body first, then move the face")
+        }
+        e => e,
+    }
+}
+
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
@@ -142,9 +181,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                     ..
                 },
             ..
-        } if matches!(op, "offset faces" | "transform face") => {
-            KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
-        }
+        } if matches!(op, "offset faces" | "transform face") => KernelError::Invalid(format!("{op}: {BY_THIS_AMOUNT}")),
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -1043,7 +1080,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
-    let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
+    let (r, extended) = match run.map_err(|e| move_refused(b, NAME, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
@@ -1093,8 +1130,13 @@ pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chose
 /// Retrim a single support. Resolve the pick on the original body, without healing away
 /// split faces, and carry that exact face into the tagged copy in its native order.
 pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
-    const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
+    tried_again_among_solids(b, || transform_face_once(b, at, translate, origin, axis, angle))
+}
+
+/// [`transform_face`], tried once.
+fn transform_face_once(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+    const NAME: &str = "transform face";
     b.require_brep(NAME)?;
     let tolerance = exact_pick_reach(b);
     let chosen = b.face_within(at, tolerance)?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
@@ -1121,13 +1163,13 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 && went_past(&e)
                 && let Some(along) = along
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
-                && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
+                && let Some(moved) = crate::swept_face::unless_stopped(transform_face_once(&healed, at, translate, origin, axis, angle))?
                 && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
             {
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
             }
-            let past = past.ok_or_else(|| refused(NAME, None, e))?;
+            let past = past.ok_or_else(|| move_refused(b, NAME, e))?;
             return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
         }
     };
