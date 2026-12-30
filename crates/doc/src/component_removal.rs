@@ -64,6 +64,7 @@ impl Kept for String {}
 impl Kept for f64 {}
 impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
+impl Kept for crate::BodyVisualStyle {}
 impl Kept for crate::component_color::Tint {}
 impl Kept for crate::config::ConfigFaceTarget {
     fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
@@ -131,6 +132,7 @@ const BODY_RECORDS: &[BodyRecord] = &[
     BodyRecord { what: "identification colour", get: |d| &d.identification.bodies, get_mut: |d| &mut d.identification.bodies },
     BodyRecord { what: "face appearances", get: |d| &d.appearances.faces, get_mut: |d| &mut d.appearances.faces },
     BodyRecord { what: "collision shape", get: |d| &d.collision_shapes, get_mut: |d| &mut d.collision_shapes },
+    BodyRecord { what: "visual style", get: |d| &d.body_visual_styles, get_mut: |d| &mut d.body_visual_styles },
     BodyRecord { what: "edge lines", get: |d| &d.edgeless_bodies, get_mut: |d| &mut d.edgeless_bodies },
     BodyRecord { what: "triangle edges", get: |d| &d.triangle_edge_bodies, get_mut: |d| &mut d.triangle_edge_bodies },
     BodyRecord { what: "left out of the mass", get: |d| &d.massless_bodies, get_mut: |d| &mut d.massless_bodies },

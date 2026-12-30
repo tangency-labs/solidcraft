@@ -7049,7 +7049,10 @@ fn partial_depth_intersect_sub_extrusion_resolution_layers_refuse_atomically() {
             .execute("solid.extrude", &json!({"sketch":"Tool","distance":distance,"start_offset":offset,"operation":"intersect"}))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("resolution") || error.contains("distance is zero") || error.contains("sheet machining"), "{error}");
+        assert!(
+            error.contains("resolution") || error.contains("distance is zero") || error.contains("too thin") || error.contains("sheet machining"),
+            "{error}"
+        );
         assert_eq!(s.doc.to_json(), before);
         assert!(s.model.state().surface_sheets[0].pockets.is_empty());
         assert!((solidcraft_kernel::measure(&s.world_state().unwrap().body(&name).unwrap().body).unwrap().volume - 15000.0).abs() < 1e-5);
@@ -7685,6 +7688,240 @@ fn fold_drawn_inside_a_hole_bends_either_side_of_it() {
     let (inside, _) = al2_fold(json!(AL2_PLATE), &[], hole, json!([[0, -5, 2], [0, 5, 2]]), json!([-30, 0, 2]));
     let (across, _) = al2_fold(json!(AL2_PLATE), &[], hole, json!([[0, -15, 2], [0, 15, 2]]), json!([-30, 0, 2]));
     assert!(same_box(&inside, &across), "{inside} vs {across}");
+}
+
+/// A plate with a lip past the strip |x| ≤ 80 and, hanging from the lip on either side of the
+/// strip, a wing that reaches back past the fold line, 2 mm clear of the strip (#20001).
+const WINGED_LIP: [[f64; 2]; 20] = [
+    [-149.0, -106.0],
+    [149.0, -106.0],
+    [149.0, -24.0],
+    [80.0, -24.0],
+    [80.0, 68.2],
+    [82.0, 68.2],
+    [82.0, 20.0],
+    [124.5, 20.0],
+    [124.5, 68.2],
+    [128.0, 68.2],
+    [128.0, 91.55],
+    [-128.0, 91.55],
+    [-128.0, 68.2],
+    [-124.5, 68.2],
+    [-124.5, 20.0],
+    [-82.0, 20.0],
+    [-82.0, 68.2],
+    [-80.0, 68.2],
+    [-80.0, -24.0],
+    [-149.0, -24.0],
+];
+
+/// The sheet of `outline` less `slots` (2 mm, R 1.7, K 0.43), flat, `after` run on it.
+fn winged_lip(outline: Value, slots: &[Value], after: impl Fn(&mut Session)) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "AL2R17", "thickness": "2", "bend_radius": "1.7", "k_factor": "0.43", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    for points in std::iter::once(&outline).chain(slots) {
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "profiles": [0]}));
+    after(&mut s);
+    s
+}
+
+/// The fold of [`WINGED_LIP`]'s strip, 90°, `fixed` still.
+fn winged_fold(fixed: [f64; 3]) -> Value {
+    json!({"points": [[-80, 66.127, 2], [80, 66.127, 2]], "fixed": fixed, "angle": "90 deg", "position": "centerline"})
+}
+
+/// What of the body's shape no rigid motion changes: its volume, its area, and the trace and the
+/// sum of squares of its inertia about its centre of mass.
+fn rigid_invariants(s: &Session) -> [f64; 4] {
+    let state = s.model.state();
+    let body = &state.bodies.first().unwrap().body;
+    let mass = solidcraft_kernel::measure_mass(body).unwrap();
+    let inertia = solidcraft_kernel::measure_inertia(body).unwrap().unwrap();
+    let trace = inertia[0][0] + inertia[1][1] + inertia[2][2];
+    [mass.volume, mass.area, trace, inertia.iter().flatten().map(|x| x * x).sum()]
+}
+
+/// A lip whose wings reach back past the fold line folds with the plate held still, wings and
+/// all, into the part it folds into with the lip held still (#20001). Only the strip the line is
+/// drawn across bends.
+#[test]
+fn fold_carries_a_lips_wings_that_reach_back_past_the_line() {
+    let fold = |fixed: [f64; 3]| {
+        let mut s = winged_lip(json!(WINGED_LIP), &[], |_| {});
+        let size = flat(&mut s)["flat_size_mm"].clone();
+        run(&mut s, "sheet.fold", winged_fold(fixed));
+        let f = flat(&mut s);
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{f}");
+        assert!((0..2).all(|k| at(f["flat_size_mm"][k].as_f64().unwrap(), size[k].as_f64().unwrap())), "the flat stays as drawn: {f}");
+        s
+    };
+    let (mut plate, lip) = (fold([0.0, -43.0, 2.0]), fold([0.0, 85.0, 2.0]));
+    // The flat's area less the strip's bend zone, 2 mm thick, and the bend's own quarter ring.
+    let ba = FRAC_PI_2 * (1.7 + 0.43 * 2.0);
+    let area = 298.0 * 82.0 + 160.0 * 92.2 + 256.0 * 23.35 + 2.0 * 42.5 * 48.2;
+    let volume = 2.0 * (area - 160.0 * ba) + 160.0 * (FRAC_PI_2 / 2.0) * (3.7 * 3.7 - 1.7 * 1.7);
+    let (a, b) = (rigid_invariants(&plate), rigid_invariants(&lip));
+    assert!(rel(a[0], volume) < 1e-9 && rel(b[0], volume) < 1e-9, "{a:?} {b:?} {volume}");
+    assert!(a.iter().zip(&b).all(|(x, y)| rel(*x, *y) < 1e-9), "the same part either way: {a:?} {b:?}");
+    // The plate stays. The lip stands up from the bend's far line, `far` along the flat, and its
+    // wings hang below the plate from there.
+    let bb = bbox(&mut plate);
+    let far = 66.127 + ba / 2.0;
+    let up = |y: f64| 2.0 + 1.7 + y - far;
+    assert!(at(coord(&bb, "min", 1), -106.0) && at(coord(&bb, "max", 1), 66.127 - ba / 2.0 + 3.7), "{bb}");
+    assert!(at(coord(&bb, "min", 2), up(20.0)) && at(coord(&bb, "max", 2), up(91.55)), "{bb}");
+}
+
+/// A fixed point on a wing, on the plate's side of the line, holds the lip the wing is part of.
+#[test]
+fn fold_with_its_fixed_point_on_a_wing_holds_the_lip() {
+    let fold = |fixed: [f64; 3]| {
+        let mut s = winged_lip(json!(WINGED_LIP), &[], |_| {});
+        run(&mut s, "sheet.fold", winged_fold(fixed));
+        bbox(&mut s)
+    };
+    let (wing, lip) = (fold([100.0, 40.0, 2.0]), fold([0.0, 85.0, 2.0]));
+    assert!(same_box(&wing, &lip), "{wing} vs {lip}");
+}
+
+/// What a wing carries goes with it when the plate is held still: a flange on its end, before the
+/// line, one on its side, across the line, and a hole cut in it. A flange and a hole on the plate
+/// stay. The part is the one folded with the lip held still.
+#[test]
+fn fold_carries_what_lies_on_a_wing() {
+    let flange = |s: &mut Session, edge: [f64; 3]| {
+        run(s, "sheet.flange", json!({"type": "edge", "edges": [edge], "height": "15", "angle": "90 deg"}));
+    };
+    let hole = |s: &mut Session, center: [f64; 2]| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Hole"}));
+        run(s, "sketch.circle.center", json!({"center": center, "diameter": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Hole", "distance": "2", "direction": "reverse", "operation": "cut"}));
+    };
+    let cases: [(&str, &dyn Fn(&mut Session)); 6] = [
+        ("a flange on the wing's end", &|s| flange(s, [103.0, 20.0, 2.0])),
+        ("a flange on the wing's side", &|s| flange(s, [124.5, 44.0, 2.0])),
+        ("a flange on the plate", &|s| flange(s, [0.0, -106.0, 2.0])),
+        ("a hole in the wing before the line", &|s| hole(s, [103.0, 40.0])),
+        ("a hole in the wing on the line", &|s| hole(s, [103.0, 66.0])),
+        ("a hole in the plate", &|s| hole(s, [30.0, 0.0])),
+    ];
+    for (what, after) in cases {
+        let fold = |fixed: [f64; 3]| {
+            let mut s = winged_lip(json!(WINGED_LIP), &[], after);
+            let cutouts = flat(&mut s)["cutouts"].as_array().map(Vec::len);
+            run(&mut s, "sheet.fold", winged_fold(fixed));
+            assert_eq!(flat(&mut s)["cutouts"].as_array().map(Vec::len), cutouts, "{what}: the flat keeps its cut-outs");
+            rigid_invariants(&s)
+        };
+        let (plate, lip) = (fold([0.0, -43.0, 2.0]), fold([0.0, 85.0, 2.0]));
+        assert!(plate.iter().zip(&lip).all(|(x, y)| rel(*x, *y) < 1e-9), "{what}: {plate:?} vs {lip:?}");
+    }
+}
+
+/// A wing joined to the plate as well as to the lip joins the two sides round the line's end: the
+/// fold is still refused with the plate held still, and the sheet is unchanged.
+#[test]
+fn fold_with_a_wing_joined_to_the_plate_is_refused() {
+    let mut outline = WINGED_LIP.to_vec();
+    outline.splice(3..8, [[124.5, -24.0]]);
+    let slot = json!([[80, -20], [82, -20], [82, 68.2], [80, 68.2]]);
+    let mut s = winged_lip(json!(outline), &[slot], |_| {});
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.fold", &winged_fold([0.0, -43.0, 2.0])).unwrap_err().to_string();
+    assert!(e.contains("fixed point lies on a piece the fold frees"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A disc a ring-shaped cut leaves loose in a wing goes with the wing, and one in the plate stays.
+#[test]
+fn fold_carries_a_loose_piece_in_a_wing() {
+    let loose_on = |center: [f64; 2]| {
+        let mut s = winged_lip(json!(WINGED_LIP), &[], |_| {});
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "diameter": 20}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "diameter": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ring", "profiles": [0], "distance": "2", "direction": "reverse", "operation": "cut"}));
+        run(&mut s, "sheet.fold", winged_fold([0.0, -43.0, 2.0]));
+        s.model.state().surface_sheets[0].loose.iter().map(|l| l.panel).collect::<Vec<_>>()
+    };
+    assert_eq!(loose_on([103.0, 40.0]), [1], "in the wing before the line: the lip's panel");
+    assert_eq!(loose_on([103.0, 66.0]), [1], "in the wing on the line: the lip's panel");
+    assert_eq!(loose_on([0.0, 0.0]), [0], "in the plate: the plate's panel");
+}
+
+/// A wing with a round end and a hole in it, in a round notch of the plate about the same centre:
+/// the notch lies round the wing's end, not in its hole, so the wing is no ring round the plate
+/// and folds with the lip.
+#[test]
+fn fold_carries_a_round_ended_wing_out_of_a_round_notch() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "AL2R17", "thickness": "2", "bend_radius": "1.7", "k_factor": "0.43", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    let round = [
+        [108.0, 0.0],
+        [108.0, 68.2],
+        [128.0, 68.2],
+        [128.0, 91.55],
+        [-128.0, 91.55],
+        [-128.0, 68.2],
+        [-80.0, 68.2],
+        [-80.0, 0.0],
+        [-149.0, 0.0],
+        [-149.0, -106.0],
+        [149.0, -106.0],
+        [149.0, 0.0],
+        [110.0, 0.0],
+    ];
+    run(&mut s, "sketch.line", json!({"points": round}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [110, 0], "end": [90, 0], "through": [100, -10]}));
+    run(&mut s, "sketch.line", json!({"points": [[90, 0], [80, 0], [80, 68.2], [92, 68.2], [92, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [92, 0], "end": [108, 0], "through": [100, -8]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "diameter": 8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "profiles": [0]}));
+    run(&mut s, "sheet.fold", winged_fold([0.0, -43.0, 2.0]));
+    let bb = bbox(&mut s);
+    // The wing's end, 8 past its centre at y = 0, hangs below the plate.
+    let far = 66.127 + FRAC_PI_2 * (1.7 + 0.43 * 2.0) / 2.0;
+    assert!(at(coord(&bb, "min", 1), -106.0) && at(coord(&bb, "min", 2), 3.7 - 8.0 - far), "{bb}");
+}
+
+/// Both sides reach past the line's ends (the plate's arms stand outside the lip's wings): the
+/// fold needs no fixed point, and the larger side, the plate, stays.
+#[test]
+fn fold_of_two_sides_that_both_reach_past_the_line_needs_no_fixed_point() {
+    let mut outline = WINGED_LIP.to_vec();
+    outline.splice(2..3, [[149.0, 100.0], [132.0, 100.0], [132.0, -24.0]]);
+    let fold = |fixed: Option<[f64; 3]>| {
+        let mut s = winged_lip(json!(outline), &[], |_| {});
+        let mut fold = winged_fold([0.0, -43.0, 2.0]);
+        match fixed {
+            Some(p) => fold["fixed"] = json!(p),
+            None => drop(fold.as_object_mut().unwrap().remove("fixed")),
+        }
+        run(&mut s, "sheet.fold", fold);
+        (bbox(&mut s), rigid_invariants(&s))
+    };
+    let (none, plate, lip) = (fold(None), fold(Some([0.0, -43.0, 2.0])), fold(Some([0.0, 85.0, 2.0])));
+    assert!(same_box(&none.0, &plate.0), "{} vs {}", none.0, plate.0);
+    assert!(at(coord(&plate.0, "min", 1), -106.0) && at(coord(&plate.0, "max", 1), 100.0), "the plate stays: {}", plate.0);
+    assert!(plate.1.iter().zip(&lip.1).all(|(x, y)| rel(*x, *y) < 1e-9), "{:?} vs {:?}", plate.1, lip.1);
+}
+
+/// A jog across the strip lifts the lip by its offset and leaves the plate where it is.
+#[test]
+fn jog_carries_a_lips_wings_that_reach_back_past_the_line() {
+    let mut s = winged_lip(json!(WINGED_LIP), &[], |_| {});
+    let jog = json!({"points": [[-80, 66.127, 2], [80, 66.127, 2]], "fixed": [0, -43, 2], "offset": "10", "angle": "45 deg", "position": "middle"});
+    run(&mut s, "sheet.jog", jog);
+    let bb = bbox(&mut s);
+    assert!(at(coord(&bb, "min", 1), -106.0) && at(coord(&bb, "max", 2), 10.0), "{bb}");
 }
 
 /// The fixed point on the tongue a fold frees: the tongue can't stay still while the plate round

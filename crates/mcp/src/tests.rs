@@ -136,6 +136,35 @@ fn a_headless_server_holds_work_while_its_design_is_not_saved() {
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
 #[test]
+fn a_headless_picture_never_takes_a_designs_place() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-render-design-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let design = dir.join("part.sc");
+    std::fs::write(&design, b"the design").unwrap();
+    let mut h = Headless::new(app_session());
+    let refused = h.call("ui.render", json!({"path": design.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+    assert!(refused.contains("would replace it"), "{refused}");
+    assert_eq!(std::fs::read(&design).unwrap(), b"the design");
+    // A `.json` file that cannot be read may be a design, so it is kept too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, b"{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same, and there is nothing to show then.
+        if std::fs::read(&locked).is_err() {
+            let refused = h.call("ui.render", json!({"path": locked.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+            assert!(refused.contains("would replace it"), "{refused}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), b"{}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
     use crate::Backend;
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
