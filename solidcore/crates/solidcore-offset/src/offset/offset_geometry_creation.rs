@@ -7309,7 +7309,7 @@ impl OffsetGeometryCreation {
             let Some((eu, other)) = moved else {
                 continue;
             };
-            let met = self.moved_ruled_walls_meeting(k, brep, executive, [eu, other], g)?;
+            let met = Self::moved_ruled_walls_meeting(k, brep, executive, [eu, other], g)?;
             let Some((met, _)) = met else {
                 continue;
             };
@@ -11666,7 +11666,6 @@ impl OffsetGeometryCreation {
     ///
     /// Those of the extensions and the evaluations.
     fn ruled_walls_meeting<O: ClassObject + SolutionObject>(
-        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &mut impl OffsetExecutive<O>,
@@ -11731,7 +11730,6 @@ impl OffsetGeometryCreation {
     ///
     /// Those of the topology reads and of the meeting.
     fn moved_ruled_walls_meeting<O: ClassObject + SolutionObject>(
-        &self,
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
         executive: &mut impl OffsetExecutive<O>,
@@ -11751,7 +11749,7 @@ impl OffsetGeometryCreation {
         let &[first, second] = surfaces.as_slice() else {
             return Ok(None);
         };
-        self.ruled_walls_meeting(k, brep, executive, uses, edge, [first, second])
+        Self::ruled_walls_meeting(k, brep, executive, uses, edge, [first, second])
     }
 
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
@@ -11868,7 +11866,7 @@ impl OffsetGeometryCreation {
         };
         // (solidcraft#13103) walls ruled along a straight edge they are nearly tangent at: the
         // line they meet on, in closed form
-        let ruled = match self.ruled_walls_meeting(
+        let ruled = match Self::ruled_walls_meeting(
             k,
             brep,
             executive,
@@ -13225,15 +13223,14 @@ impl OffsetGeometryCreation {
                     (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
                 {
                     tan_sec = !(self.have_tangent_gaps(k, brep, 10, off, other_off)?
-                        && self
-                            .moved_ruled_walls_meeting(
-                                k,
-                                brep,
-                                executive,
-                                [original_edgeuse, other],
-                                orig_edge,
-                            )?
-                            .is_some());
+                        && Self::moved_ruled_walls_meeting(
+                            k,
+                            brep,
+                            executive,
+                            [original_edgeuse, other],
+                            orig_edge,
+                        )?
+                        .is_some());
                 }
             }
 

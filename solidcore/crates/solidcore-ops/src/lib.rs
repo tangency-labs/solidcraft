@@ -140,6 +140,8 @@ pub mod query;
 pub mod rational_rim;
 /// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
 pub use solidcore::attempts;
+/// The kernel's class of a failure, as [`Error`] and [`OffsetRefusal`] carry it.
+pub use solidcore::error::ErrorKind;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]

@@ -657,22 +657,24 @@ fn a_round_that_a_hole_opens_moves_when_it_is_picked_with_its_sides() {
 /// The closed outline of `points`: two make a line, four a cubic, each from the last one's end.
 fn outline(pieces: &[&[[f64; 2]]]) -> Vec<Seg2> {
     let at = |p: [f64; 2]| Vec2::new(p[0], p[1]);
-    pieces
+    let segs: Vec<_> = pieces
         .iter()
-        .map(|&piece| match *piece {
-            [a, b] => Seg2::Line { a: at(a), b: at(b) },
-            [p0, p1, p2, p3] => Seg2::Cubic {
+        .filter_map(|&piece| match *piece {
+            [a, b] => Some(Seg2::Line { a: at(a), b: at(b) }),
+            [p0, p1, p2, p3] => Some(Seg2::Cubic {
                 p0: at(p0),
                 p1: at(p1),
                 p2: at(p2),
                 p3: at(p3),
-            },
-            _ => panic!("two points or four"),
+            }),
+            _ => None,
         })
-        .collect()
+        .collect();
+    assert_eq!(segs.len(), pieces.len(), "two points or four");
+    segs
 }
 
-/// The point of `piece` at `t` and its derivative.
+/// The point of `piece`, a line or a cubic, at `t` and its derivative (NaN for another kind).
 fn on(piece: &Seg2, t: f64) -> [Vec2; 2] {
     let [p0, p1, p2, p3] = match *piece {
         Seg2::Line { a, b } => {
@@ -680,7 +682,7 @@ fn on(piece: &Seg2, t: f64) -> [Vec2; 2] {
             [a, at(1.0 / 3.0), at(2.0 / 3.0), b]
         }
         Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3],
-        _ => panic!("a line or a cubic"),
+        _ => [Vec2::new(f64::NAN, f64::NAN); 4],
     };
     let s = 1.0 - t;
     let mix = |w: [f64; 4]| {
@@ -704,7 +706,7 @@ fn on(piece: &Seg2, t: f64) -> [Vec2; 2] {
 /// corner's angle.
 fn moved_area(loop_: &[Seg2], d: f64) -> f64 {
     let (mut area, mut length) = (0.0, 0.0);
-    let steps = 4000;
+    let steps = 4000_u32;
     for piece in loop_ {
         for i in 0..=steps {
             let weight = match i {
@@ -712,8 +714,8 @@ fn moved_area(loop_: &[Seg2], d: f64) -> f64 {
                 i if i == steps => 1.0,
                 i if i % 2 == 1 => 4.0,
                 _ => 2.0,
-            } / (3.0 * steps as f64);
-            let [at, way] = on(piece, i as f64 / steps as f64);
+            } / (3.0 * f64::from(steps));
+            let [at, way] = on(piece, f64::from(i) / f64::from(steps));
             area += weight * (at.x * way.y - at.y * way.x) / 2.0;
             length += weight * way.x.hypot(way.y);
         }
@@ -748,7 +750,9 @@ fn sides_moved(what: &str, loop_: &[Seg2], d: f64) {
         .map(|piece| on(piece, 0.5)[0])
         .map(|at| [at.x, at.y, 2.5])
         .collect();
-    let got = moved_together(b, &picks, d).unwrap_or_else(|e| panic!("{what}, moved {d}: {e}"));
+    let got = moved_together(b, &picks, d)
+        .map_err(|e| format!("{what}, moved {d}: {e}"))
+        .unwrap();
     let (got, want) = (got.volume(1e-10).unwrap(), 5.0 * moved_area(loop_, d));
     // (a curve run on past its end bends as it did: a little off the straight line reckoned with)
     assert!(
