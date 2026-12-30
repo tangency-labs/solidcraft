@@ -15536,6 +15536,33 @@ fn a_revolve_redefined_with_its_stored_to_point_on_a_curved_face_keeps_the_plane
     assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
 }
 
+/// A revolve To a cylinder that touches its axis keeps only the piece before the cylinder (#42580). The
+/// profile, x 0 to 10 and z -5 to 0, has a side on the axis Z. The cylinder, of radius 10 and taller, has its
+/// centre 10 from Z, 100° on from the profile, so at the angle t it runs out to 20 sin(t - 10°). It fills
+/// the profile's reach from t = 40° to 160°. Before it the revolve sweeps 40° of a disc of radius 10 less
+/// what the cylinder has of its last 30°: 5 (50 · 2π/9 - 200 (π/12 - √3/8)) = 5 (25√3 - 50π/9) mm³.
+/// Behind it the revolve leaves another piece, which has the axis too, and that is no contact with the start.
+#[test]
+fn a_revolve_to_a_cylinder_that_touches_its_axis_stops_before_it() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let at = |degrees: f64, r: f64, z: f64| {
+        let a = degrees.to_radians();
+        json!([r * a.det_cos(), side * r * a.det_sin(), z])
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 5], [0, 5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.cylinder", json!({"base": at(100.0, 10.0, -6.0), "radius": 10, "height": 7, "body_name": "Round"}));
+    let round = volume(&mut s);
+    let near = at(25.0, 20.0 * 15_f64.to_radians().det_sin(), -2.5);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": near, "operation": "new"}));
+    let made = volume(&mut s) - round;
+    let want = 5.0 * (25.0 * 3_f64.sqrt() - 50.0 * PI / 9.0);
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
 /// A redefine that sends the stored point back keeps the plane even when it also moves the axis
 /// through that point (#8527). The revolve turns the ring about Z to XZ, so it stores a point
 /// 1 mm off Z on XZ's far half. The redefine moves the axis onto that point: XZ still holds the
