@@ -1,1 +1,0 @@
-make: a flat face held as a B-spline surface gives a butt or groove weld its direction where its planes give none
