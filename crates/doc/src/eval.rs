@@ -8643,14 +8643,14 @@ fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
 
 /// What makes this thread's bodies, for the context digest: the rigor ([`certify_digest`]) and,
 /// when it is not solidcore alone, the kernel asked for them (the design's own or the program's,
-/// [`kernel::route_spelling`]). A result of one kernel is never taken for another's.
+/// [`crate::kernel_stamp::KernelKey`]). A result of one kernel is never taken for another's.
 pub(crate) fn build_digest(rigor: kernel::rigor::Rigor) -> u64 {
-    let route = kernel::route_spelling();
-    if route.is_empty() {
+    let made_by = crate::kernel_stamp::KernelKey::here();
+    if made_by.is_solidcore() {
         return certify_digest(rigor);
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ("kernel route", certify_digest(rigor), route).hash(&mut h);
+    ("kernel route", certify_digest(rigor), made_by).hash(&mut h);
     h.finish()
 }
 
@@ -42426,6 +42426,28 @@ fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Optio
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
+    let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
+    eval_feature_on_any(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)?;
+    before.none_changed_hands(f, &st.bodies)
+}
+
+/// [`eval_feature`], whichever kernel its bodies are of.
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_on_any(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
