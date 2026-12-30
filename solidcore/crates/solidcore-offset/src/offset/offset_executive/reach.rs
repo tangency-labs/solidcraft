@@ -10080,7 +10080,14 @@ mod tests {
         let ledge = plane(Vec3::ZERO, Vec3::Y);
         let from = |x: f64, wall: f64| {
             let wall = plane(Vec3::new(wall, 0.0, 0.0), Vec3::X);
-            corner_with_quadric(Vec3::new(x, 0.0, 10.0), ledge, wall, &round, 1e-3, 1e-5)
+            corner_with_quadric(
+                Vec3::new(x, 0.0, 10.0),
+                ledge,
+                wall,
+                (&round, None),
+                1e-3,
+                1e-5,
+            )
         };
         for (x, want) in [(5.0, 0.0), (4.5, 0.5)] {
             let CornerMeeting::Within(r) = from(x, 5.0) else {
