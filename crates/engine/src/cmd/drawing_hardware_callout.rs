@@ -95,6 +95,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         cap_mm: None,
         wrap_mm: None,
         align: Some(HAlign::Left),
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: Some(hole),
         joint: None,

@@ -146,7 +146,14 @@ fn a_template_applied_gives_each_sheet_its_format() {
 #[test]
 fn a_template_applied_replaces_only_its_sheets_format() {
     let sketch = |id, sheet, name: &str, format| {
-        Arc::new(SheetSketch { id, owner: Owner::Sheet(sheet), name: name.into(), sketch: solidcraft_sketch::Sketch::new(), format })
+        Arc::new(SheetSketch {
+            id,
+            owner: Owner::Sheet(sheet),
+            name: name.into(),
+            sketch: solidcraft_sketch::Sketch::new(),
+            format,
+            weights: Default::default(),
+        })
     };
     let mut template = made("iso-a3-part");
     template.sketches.push(sketch(77, template.sheets[0].id, "New frame", true));
@@ -179,6 +186,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         cap_mm: Some(5.0),
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         joint: None,
@@ -403,6 +411,7 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
         at: [10.0, 30.0],
         characteristic: Characteristic::Parallelism,
         zone,
+        tolerance_text: String::new(),
         datums,
     })]);
     let mark = d.allocate_id(&mut ids).unwrap();

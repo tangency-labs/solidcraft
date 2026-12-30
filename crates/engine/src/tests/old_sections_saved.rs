@@ -88,6 +88,87 @@ fn an_offset_of_a_loft_section_saved_by_0_68_0_builds() {
     follows("section-loft-0.68.0.sc", 2.0 * AREA, height("3"), height("2"), 3.0 * AREA, 1e-4);
 }
 
+/// A rod with 12 sides and round corners, swept round a bend by 0.52.0, and a disc of radius 30 and
+/// thickness 2 round its section, which is the disc's hole. The corner arcs as 0.68.0 fitted them end
+/// up to 0.0014 mm beside the sides, so 0.68.0 and 0.75.0 lost the hole and gave 1800π = 5654.867
+/// (#42694). The section is the rod's outline, of area 1081.819234, which the fitted arcs meet within
+/// 0.003. Its curves have the ids 0.75.0 gives them, as steps made there name them.
+#[test]
+fn a_hole_of_a_section_saved_by_0_52_0_stays() {
+    const FIXTURE: &str = "section-rounded-sweep-0.52.0.sc";
+    let disc = |height: f64| height * (900.0 * std::f64::consts::PI - 1_081.819_233_654);
+    let is = |s: &mut Session, volume: f64, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let bodies = run(s, "inspect.measure", json!({}));
+        let disc = bodies["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == "Disc").expect("the disc");
+        let got = disc["volume_mm3"].as_f64().expect("a volume");
+        assert!((got - volume).abs() < 6e-3, "{when}: {got}, not {volume}");
+    };
+    let mut s = opened(FIXTURE);
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(2.0), "computed again");
+    let mut now = curve_ids(&s);
+    now.sort();
+    let mut ids: Vec<String> = (2..=13).map(|i| format!("l{i}")).chain((13..=24).map(|i| format!("a{i}"))).chain(["c1".into()]).collect();
+    ids.sort();
+    assert_eq!(now, ids);
+
+    let feature = |s: &Session, name: &str| s.doc.find_feature(name).expect(name).id;
+    let (plane, plate) = (feature(&s, "P"), feature(&s, "Extrude1"));
+    let mut s = opened(FIXTURE);
+    run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "3"}}}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(3.0), "edited first");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-again.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, disc(3.0), "saved again");
+    // Cut in the middle of the same straight end, the old reading has two lines for each corner arc.
+    // They meet, so the hole stays as 0.75.0 makes it, of area 1081.247.
+    run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.5"}}));
+    is(&mut s, 3.0 * (900.0 * std::f64::consts::PI - 1_081.247), "plane moved");
+    run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.3"}}));
+    is(&mut s, disc(3.0), "plane moved back");
+}
+
+/// A rod with 8 uneven sides, swept as the one above and cut at a slant by 0.52.0, in a circle of radius
+/// 45. The rod's outline is 866.047574 in area and leans by the bend's angle, so its section is 1032.643.
+/// The arcs' ends are up to 0.012 mm beside the sides. Joined, they are still arcs of a circle: the
+/// sketch solves, so the circle takes a new radius, and the curves keep their ids after that is saved.
+#[test]
+fn a_slanting_section_saved_by_0_52_0_closes_and_solves() {
+    let whole = |s: &mut Session, radius: f64, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{when}: {:?}", s.model.results);
+        let bodies = run(s, "inspect.measure", json!({}));
+        let disc = bodies["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == "Disc").expect("the disc");
+        let (got, volume) = (disc["volume_mm3"].as_f64().expect("a volume"), 2.0 * std::f64::consts::PI * radius * radius);
+        assert!((got - volume).abs() < 1e-2, "{when}: {got}, not {volume}");
+        let sketch = run(s, "sketch.inspect", json!({"sketch": "S"}));
+        let areas = sketch["profiles"].as_array().into_iter().flatten().filter_map(|p| p["area_mm2"].as_f64());
+        let section = areas.fold(f64::INFINITY, f64::min);
+        assert!((section - 1_032.643).abs() < 0.1, "{when}: {section} of {}", sketch["profiles"]);
+    };
+    let mut s = opened("section-rounded-sweep-slant-0.52.0.sc");
+    run(&mut s, "timeline.compute_all", json!({}));
+    whole(&mut s, 45.0, "computed again");
+    let ids = curve_ids(&s);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": "44"}));
+    run(&mut s, "sketch.finish", json!({}));
+    whole(&mut s, 44.0, "a new radius");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-again.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    whole(&mut s, 44.0, "saved again");
+    assert_eq!(curve_ids(&s), ids);
+}
+
 /// A rod cut along its axis was four exact lines in 0.68.0 already, and stays those: the plate is
 /// their rectangle, 100 long, offset 1 outwards.
 #[test]

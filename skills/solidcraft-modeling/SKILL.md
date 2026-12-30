@@ -34,7 +34,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 1. In SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. From a shell with no MCP session, run `solidcraft-cli skill solidcraft-modeling reference.md` and read its "Command scripts" section. Elsewhere, read `reference.md`.
 2. Run `inspect_design {"measure":false,"sketches":false}`, even when you think the session is empty.
    - The SolidCraft server's instructions end with `Backend: connected to the SolidCraft app` when it drives the user's open app, and with `Backend: headless` otherwise.
-   - If the design has timeline features, ask before calling `file.new` or `doc.open`, because both discard unsaved work. You can also build into the open design.
+   - In the app, `file.new` and `doc.open` leave a design with unsaved changes open: the new one opens in a tab beside it, and your next calls go there. Headless there is one design, so both discard unsaved work: if it has timeline features, ask first or save it. You can also build into the open design.
 3. The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it. It is a text block at the end of a reply (`[Selected in SolidCraft right now: ...]`), left out when nothing is selected; faces and edges come with the names and indices the tools take.
 4. Write a plan:
    - the parameters
@@ -60,7 +60,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
   - expression fields such as `solid.cylinder base:["w/2-6","d/2-6","wall"]`
 
   A plain number never follows a parameter.
-- **Repeats:** `solid.pattern.rectangular` takes expression spacing; `solid.mirror` takes `XY`/`XZ`/`YZ`, a construction plane or `{origin, normal}` (origin coordinates may be length expressions such as `["half", 0, 0]`). A mirror or pattern feature cannot be mirrored or patterned again.
+- **Repeats:** `solid.pattern.rectangular` takes expression spacing; `solid.mirror` takes `XY`/`XZ`/`YZ`, a construction plane or `{origin, normal}` (origin coordinates may be length expressions such as `["half", 0, 0]`). A mirror or pattern feature can be mirrored or patterned again, up to 8 deep. For one made from `features`, list the feature it repeats too, or only its copies are copied. The `solid.mirror` row in `reference.md` has the exceptions (`bodies`, `faces`, `components`).
 - **Freeform shapes** (a mouse, a bottle, a car body) are Forms: sculpt a cage, then Finish. See "Forms: freeform shapes" in `reference.md`.
 - **Cell grids:** `solid.cell_grid` cuts (or with `mode: raised` adds) a field of cells. `shape: sketch` repeats the one closed profile of another sketch (`cell_sketch`) on a lattice from `pitch_x`, `pitch_y`, `stagger` (0 to 1; 0.5 for brick and hexagonal layouts), `cell_angle`, `flip` and `cell_origin`; `clip` is `whole` by default for it and `snap` is refused. A pitch whose cells overlap or come nearer than `web` is refused.
 - **Edge and face picks** snap to the nearest edge or face. An edge pick farther than 5% of the body's size from every edge is refused (`the nearest edge is 15.000 mm away`). On a large body that limit is wide (about 48 mm on a 949 mm board), so compute the exact midpoint from your geometry (the vertical corner edge of a centred box is `[w/2, d/2, h/2]`). A new fillet's or chamfer's reply lists in `picks` the edge each pick took and how far off the pick was, and its `warning` names a pick that is not on its edge.
@@ -77,7 +77,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Fit:** you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or `save`, run the full `inspect.interference {}`. Between steps, `{"bodies": [...], "against": "*"}` checks the bodies a step added or moved against the rest (a call made with `delta: true` names them in its `hint`), but never two other bodies against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them another way or say which were not checked. Fix or declare every overlap: `intent: "unintended"` is a mistake to fix (move, resize or combine the bodies); an overlap that is meant to be there is declared with its reason, `exclude_pairs: [["Bush", "Housing", "press fit"]]`, and is then `intended` for the rest of the session.
 - **Timeline health:** `inspect_design {"measure":false,"sketches":false}` shows each feature's `error` and `warning`.
 - **Parameter test:** run `set_parameter`. Expect `errors: []`, then `measure` again; the COM and bbox should move by the amounts you computed. To try values without keeping them, `check_parameters {"set": {"L": "140 mm"}}` reports the errors and cylinder axes and puts the design back.
-- **Compare proposals:** call `inspect.parameter_variants` through `call_command` with named sets of values when several parameters change together. Compare the baseline and each result's regressions (and mass, against a weight budget) before applying a choice. Every variant starts from the open design and leaves it unchanged.
+- **Compare proposals:** call `inspect.parameter_variants` through `call_command` with named sets of values when several parameters change together, or with `suppress: {feature: true|false}` to try a feature off or on. Compare the baseline and each result's regressions (and mass, against a weight budget) before applying a choice. Every variant starts from the open design and leaves it unchanged.
 - **Positions:** `measure` does not say where a feature sits.
   - On an asymmetric part, check the COM shift you computed.
   - On a symmetric part (a mirrored or patterned layout) the COM does not move, so take a top-view screenshot and compare distances in pixels against a known size.
@@ -88,6 +88,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides. For parts inside others, `"hide": ["Housing"]` or `"opacity": [{"percent": 25, "bodies": ["Housing"]}]` changes that one picture only; never make a material see-through for it.
   - For a design with several bodies, add `"labels":"bodies"` to match their names to the picture. The reply also lists visible bodies without a callout and bodies the camera cannot see.
   - `width` and `height` apply only to model renders.
+  - Model renders and `solidcraft-cli snapshot` leave out canvases and decals (the plain body shows), and the reply does not say so (#33846). `browser.find {"kinds": ["canvas"]}` lists the canvases in the design. To see them, take a window screenshot from a bridged server (`"source":"window"`).
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
 
 ## Finish
@@ -106,5 +107,5 @@ Each body is then written lying on its print face at Z = 0, also after later des
 |---|---|
 | "List all commands first" | `reference.md`, or `find_commands {"query":"<distinctive word>"}`. The unfiltered list is over 100 KB. |
 | "Inspect the sketch" | `sketch.solve` returns dof and the profile count in under 100 bytes. Run `sketch.inspect` on its own, never inside a big batch. |
-| "new_design for a clean start" | When the server is bridged, ask first. |
+| "new_design for a clean start" | In the app an unsaved design stays open in its own tab. Headless its unsaved changes are lost: save it or ask first. |
 | "It reported ok, so it worked" | Only checks that pass against the numbers you wrote down count. |
