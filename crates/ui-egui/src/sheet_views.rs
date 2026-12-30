@@ -211,6 +211,11 @@ pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::V
     if matches!(id, "drawing.open" | "drawing.create") {
         app.drawing_workspace.return_to = None;
     }
+    if id == "drawing.create"
+        && let Some(made) = app.session.open_drawing
+    {
+        app.drawing_workspace.projection_seen.insert((app.session.uid, made));
+    }
     if !app.preferences.design_sub_tab_sheets || !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
         return;
     }
