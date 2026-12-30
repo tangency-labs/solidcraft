@@ -456,6 +456,7 @@ pub const SECTIONS: &[Section] = &[
             "sheet.fold",
             "sheet.tab",
             "sheet.perforate",
+            "sheet.bead",
             "sheet.hardware",
             "sheet.jog",
             "sheet.convert",

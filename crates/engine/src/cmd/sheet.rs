@@ -131,6 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         feature_common_doc!(),
     )),
     CommandSpec::new("sheet.bead", "Bead", crate::checked!("sheet.bead", bead)).begins_edit()
+        .at("SHEET METAL", "CREATE")
         .icon("rib")
         .contract(&BEAD_CONTRACT)
         .output(output_schema_for::<FeatureResult>)

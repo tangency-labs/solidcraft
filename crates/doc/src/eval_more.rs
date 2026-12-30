@@ -4750,7 +4750,7 @@ fn sheet_eval_ending(
             // A bead is a form on a planar panel of a sheet: the named sheet's, else the one sheet
             // with a planar panel the first centreline lies on. Which is never a matter of the
             // sheets' order, so a centreline two sheets would take is refused.
-            let Some(&(_, a0, b0)) = lines.first() else {
+            let Some(&(first_curve, a0, b0)) = lines.first() else {
                 return Err(DocError::Invalid("a bead feature needs a centreline".into()));
             };
             // A line of the sketch on sheet `s`, read from the sketch's component into the sheet's
@@ -4771,7 +4771,7 @@ fn sheet_eval_ending(
                         (0..st.surface_sheets.len()).filter(|&i| st.surface_sheets.get(i).is_some_and(|s| on(s, a0, b0).is_ok())).collect();
                     match on.as_slice() {
                         [i] => *i,
-                        [] => return Err(DocError::Invalid("a bead's centreline must lie on a planar panel of a sheet".into())),
+                        [] => return Err(DocError::Invalid(format!("`{first_curve}`: a bead's centreline must lie on a planar panel of a sheet"))),
                         _ => return Err(DocError::Invalid("a bead's centreline lies on more than one sheet: name the sheet with `body`".into())),
                     }
                 }
@@ -4805,7 +4805,12 @@ fn sheet_eval_ending(
             let sk = &mut front.sheet;
             let mut notes = Vec::new();
             for (curve, pa, pb) in lines {
-                let (panel, qa, qb, far) = on(sk, pa, pb)?;
+                // Keep the source line with a refusal or warning, including in a multi-line preview.
+                let on_line = |err| match err {
+                    DocError::Invalid(reason) => DocError::Invalid(format!("`{curve}`: {reason}")),
+                    other => other,
+                };
+                let (panel, qa, qb, far) = on(sk, pa, pb).map_err(on_line)?;
                 let bead = crate::SurfaceBead {
                     feature: f.id,
                     curve: curve.clone(),
@@ -4821,7 +4826,9 @@ fn sheet_eval_ending(
                     crown_radius: rc,
                     end_length: el,
                 };
-                sk.check_new_bead(&bead, m, &mut notes)?;
+                let mut local = Vec::new();
+                sk.check_new_bead(&bead, m, &mut local).map_err(on_line)?;
+                notes.extend(local.into_iter().map(|message| format!("`{curve}`: {message}")));
                 sk.beads.push(bead);
             }
             notes.dedup();

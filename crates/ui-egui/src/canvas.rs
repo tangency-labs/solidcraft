@@ -156,6 +156,15 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                     let n = if *flip && !crate::sketch_modify_ui::offset_symmetric(*mode) { -tangent.perp() } else { tangent.perp() };
                     Some(ss.plane.to_world(mid + n) - ss.plane.to_world(mid))
                 }
+                Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) => {
+                    let panel = crate::dialogs_sheet::bead::panel(&app.session, d);
+                    let outward = match panel {
+                        Some(Sel::Face { body, index, .. }) => crate::dialogs::planar_face(&app.session, &body, index).map(|(_, n)| n),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| ss.plane.normal());
+                    Some(if form.flip { -outward } else { outward })
+                }
                 // A thin extrude's curves extrude along their sketch's normal.
                 Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => Some(ss.plane.normal()),
                 _ => None,
