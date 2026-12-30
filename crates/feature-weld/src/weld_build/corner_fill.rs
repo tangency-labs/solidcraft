@@ -83,9 +83,12 @@ impl Arm {
         Self { radii: layer.of(self.radii), ..self.clone() }
     }
 
-    /// It on the part moved by `by`.
+    /// It on the part moved by `by`, near the origin, without the digits lost far off it: read 14 m off, SM10's axes stood 2.3e-13 apart
+    /// in height and its radii 4e-13, and what lies inside two such bends the kernel refuses. A flat 5e-11 off its sheet it takes.
     fn moved(&self, by: P3) -> Self {
-        Self { origin: vadd(self.origin, by), end: self.end.iter().map(|&at| vadd(at, by)).collect(), ..self.clone() }
+        let known = |at: f64| (at * 1e10).round() / 1e10;
+        let place = |at: P3| vadd(at, by).map(known);
+        Self { origin: place(self.origin), end: self.end.iter().map(|&at| place(at)).collect(), radii: self.radii.map(known), ..self.clone() }
     }
 }
 
