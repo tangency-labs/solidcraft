@@ -635,7 +635,7 @@ fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() 
 }
 
 #[test]
-fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground_change() {
+fn an_orbit_with_the_grid_builds_the_grid_alone_and_the_ground_flip_the_shadow() {
     let ctx = crate::fonts::test_context();
     let mut app = app();
     app.ui.show_grid = true;
@@ -647,9 +647,9 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
     app.cam.distance = 120.0;
     frame(&mut app, &ctx);
     let first = app.viewport.sketch_slot.lock().unwrap().take();
-    assert!(first.is_some(), "initial frame publishes the grid and shadow scene");
+    assert!(first.is_some_and(|scene| !scene.shadow.is_empty() && scene.under.is_empty()), "the grid is a scene of its own");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some_and(|scene| !scene.under.is_empty()), "and is published too");
     let first_key = app.viewport.sketch_key;
-    // Horizontal yaw orbit with steady pitch and zoom keeps the snapped ground grid identical.
     for step in 1..=10 {
         app.cam.yaw += 0.15;
         frame(&mut app, &ctx);
@@ -658,12 +658,15 @@ fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground
             app.viewport.sketch_slot.lock().unwrap().take().is_none(),
             "step {step}: horizontal orbit must not rebuild or re-upload the sketch scene"
         );
+        assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "step {step}: other parts of the grid come into the picture");
     }
-    // Zooming changes the grid extent/fade and rebuilds the sketch scene.
+    frame(&mut app, &ctx);
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_none(), "a view that holds still builds nothing");
+    // Zooming changes the grid's extent and fade, and nothing in the sketch scene.
     app.cam.distance = 40.0;
     frame(&mut app, &ctx);
-    assert_ne!(app.viewport.sketch_key, first_key, "zooming invalidates the grid key");
-    assert!(app.viewport.sketch_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
+    assert_eq!(app.viewport.sketch_key, first_key, "zooming leaves the shadow as it is");
+    assert!(app.viewport.grid_slot.lock().unwrap().take().is_some(), "zooming publishes the updated grid");
     // Flipping below the ground hides the ground shadow and rebuilds the sketch scene.
     let before_flip = app.viewport.sketch_key;
     app.cam.pitch = -0.6;
