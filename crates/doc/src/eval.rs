@@ -27169,6 +27169,9 @@ fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft 
     LoftEndDraft::Angle(draft.unwrap_or(0.0))
 }
 
+/// Why tools run to a To object make no body ([`trim_to_body`]).
+const NOTHING_BEFORE_TO: &str = "nothing lies between the profile and the To object";
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -28472,11 +28475,23 @@ fn feature_tools_with_constructor(
             // about the axis' own sense for it, whichever way the axis was picked.
             if let Some(tb) = curved_body {
                 let mut out = Vec::new();
+                let mut nothing = None;
                 for region in &regions {
                     let rotation_axis = kernel::canonical_revolve_axis(&ss.plane, region, o, d)?;
-                    out.extend(build_curved(std::slice::from_ref(region), rotation_axis, tb)?);
+                    match build_curved(std::slice::from_ref(region), rotation_axis, tb) {
+                        Ok(made) => out.extend(made),
+                        // An older design leaves out a profile that lies in the target, as long as
+                        // another one makes a body.
+                        Err(DocError::Invalid(why)) if *convention == crate::RevolveConvention::LegacyAxisStart && why == NOTHING_BEFORE_TO => {
+                            nothing = Some(DocError::Invalid(why));
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                return Ok(out);
+                return match nothing {
+                    Some(e) if out.is_empty() => Err(e),
+                    _ => Ok(out),
+                };
             }
             if *convention == crate::RevolveConvention::SketchNormal {
                 let mut out = Vec::new();
@@ -40811,7 +40826,7 @@ fn trim_to_body(
         }
     }
     if out.is_empty() {
-        return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
+        return Err(DocError::Invalid(NOTHING_BEFORE_TO.into()));
     }
     Ok(out)
 }
