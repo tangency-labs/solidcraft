@@ -115,6 +115,10 @@ struct Hidden {
     bodies: Vec<ModelBody>,
     /// Every body they build and every body of the finished model, by name.
     names: BTreeSet<String>,
+    /// The bodies they build, by name and the feature that makes them.
+    built: BTreeSet<(String, u64)>,
+    /// Those features, suppressed ones too.
+    steps: BTreeSet<u64>,
     /// The body is what they build, not a stand-in for a result the file left out.
     known: bool,
 }
@@ -339,6 +343,13 @@ impl Session {
     /// back with it is hidden only where it lies in the kept body, since hiding any other would lose
     /// it. Part of the edit's own undo step, so called with the edit evaluated and before anything
     /// else is done.
+    ///
+    /// A hidden body that an earlier edit took away and this one brings back is hidden again: the
+    /// kept body contains it (#44254). Where neither this session nor the file knows it, one that comes
+    /// from a feature that was there is hidden where it lies in the kept body and not in the rebuilt
+    /// one, so where the saved material would be there twice. A body that a feature added since makes
+    /// under a listed name is the user's, and is taken off the list, unless it is a piece cut off a
+    /// listed body.
     pub(crate) fn hide_split_pieces(&mut self) {
         if self.provisional || self.live_links.is_some() || self.model.is_stale() || self.kept_watch.traversals != self.history_traversals {
             return;
@@ -360,19 +371,31 @@ impl Session {
                     || brought_back && saved.is_some_and(|saved| !lies_in(&b.body, &saved.body))
             };
             // With the rebuilt body gone there is nothing its Remove could keep out.
-            if state.body(&k.rebuilt).is_none() {
-                continue;
-            }
-            let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some()).cloned().collect();
+            let Some(rebuilt) = state.body(&k.rebuilt) else { continue };
+            let made = |b: &ModelBody| (b.name.clone(), b.feature);
+            let was_hidden = |b: &ModelBody| pieces.is_some_and(|p| p.known.hidden.contains(&made(b)));
+            // One of the bodies its feature made is not there under its name any more: this is it, renamed.
+            let renamed = |own: &(String, u64), b: &ModelBody| {
+                own.1 == b.feature && seen.built.contains(own) && state.body(&own.0).is_none_or(|now| now.feature != own.1)
+            };
+            let back = |b: &ModelBody| {
+                if seen.built.contains(&made(b)) || pieces.is_some_and(|p| p.known.own.iter().any(|own| *own == made(b) || renamed(own, b))) {
+                    return false;
+                }
+                was_hidden(b)
+                    || seen.steps.contains(&b.feature) && saved.is_some_and(|saved| lies_in(&b.body, &saved.body)) && !lies_in(&b.body, &rebuilt.body)
+            };
+            let users = |b: &ModelBody| {
+                let of_listed = || self.split_from(b).is_some_and(|parent| listed.iter().any(|n| n.0 == parent));
+                b.name != k.rebuilt && !seen.built.contains(&made(b)) && !was_hidden(b) && !seen.steps.contains(&b.feature) && !of_listed()
+            };
+            let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some_and(|b| !users(b))).cloned().collect();
             // Built again, where only others were taken away.
             if !now.iter().any(|b| b.0 == k.rebuilt) {
                 now.push(BodyName(k.rebuilt.clone()));
             }
-            // One that was hidden and comes back, a piece or not.
-            let back =
-                |b: &&ModelBody| !seen.names.contains(&b.name) && pieces.is_some_and(|p| p.known.hidden.contains(&(b.name.clone(), b.feature)));
-            for body in state.bodies.iter().filter(back) {
-                if !now.iter().any(|n| n.0 == body.name) {
+            for body in &state.bodies {
+                if !now.iter().any(|n| n.0 == body.name) && back(body) {
                     now.push(BodyName(body.name.clone()));
                 }
             }
@@ -399,6 +422,14 @@ impl Session {
             }
         }
         self.refresh();
+    }
+
+    /// The Remove feature of `k` where it is suppressed: `k.remove` leaves it out.
+    fn suppressed_remove(&self, k: &KeptBody) -> Option<u64> {
+        let before = self.doc.features.get(..self.doc.feature_index(k.base)?)?;
+        let removes = before.iter().rev().skip_while(|f| matches!(f.kind, FeatureKind::Import { .. }));
+        let mut removes = removes.map_while(|f| if let FeatureKind::Remove { bodies, .. } = &f.kind { Some((f, bodies)) } else { None });
+        removes.find(|(f, bodies)| f.suppressed && bodies.iter().any(|b| b.0 == k.rebuilt || b.0 == k.body)).map(|(f, _)| f.id)
     }
 
     /// The body that `piece` was cut off. A later feature that joins to a piece or moves it does not
@@ -548,10 +579,11 @@ impl Session {
         self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
         self.kept_watch.noted().retain(|base, _| kept.iter().any(|k| k.base == *base));
         // One that any of them hides does not stand on its own behind another. By name and maker: a
-        // name can be another cut's piece while its own is not built.
+        // name can be another cut's piece while its own is not built. A Remove feature that is
+        // suppressed hides them again when it is back.
         let made = |b: &ModelBody| (b.name.clone(), b.feature);
         let mut hidden = BTreeSet::new();
-        for remove in kept.iter().filter_map(|k| k.remove) {
+        for remove in kept.iter().filter_map(|k| k.remove.or_else(|| self.suppressed_remove(k))) {
             let Some(FeatureKind::Remove { bodies, .. }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
             let state = self.model.state_before(remove);
             hidden.extend(bodies.iter().filter_map(|b| state.body(&b.0)).map(made));
@@ -573,8 +605,8 @@ impl Session {
             // Looked at even where nothing before the body changed: the Remove's list may have.
             let state = self.model.state_before(remove);
             let (with, others): (Vec<&ModelBody>, Vec<&ModelBody>) = state.bodies.iter().partition(|b| listed.contains(&b.name.as_str()));
-            let standing: Vec<&ModelBody> = others.into_iter().filter(|b| !hidden.contains(&made(b))).collect();
-            let own: Vec<_> = standing.iter().filter(|b| self.split_from(b).is_some()).map(|b| made(b)).collect();
+            let own: Vec<_> = others.into_iter().map(made).filter(|one| !hidden.contains(one)).collect();
+            let put_aside = k.remove.is_none() && self.suppressed_remove(k).is_some();
             let off = || earlier.iter().filter(|r| r.skipped).map(|r| r.id).collect();
             let pieces = self
                 .kept_watch
@@ -582,10 +614,13 @@ impl Session {
                 .entry(k.base)
                 .or_insert_with(|| Pieces { known: self.doc.kept_pieces.get(&k.base).cloned().unwrap_or_default(), off: off() });
             pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
-            pieces.known.own.retain(|one| !hidden.contains(one));
-            pieces.known.own.extend(own);
-            pieces.known.hidden.retain(|one| !standing.iter().any(|b| made(b) == *one));
-            pieces.known.hidden.extend(with.into_iter().map(made));
+            // With the Remove feature suppressed nothing is hidden, and what it hid is known until it is back.
+            if !put_aside {
+                pieces.known.hidden.retain(|one| !own.contains(one));
+                pieces.known.own.retain(|one| !hidden.contains(one));
+                pieces.known.own.extend(own);
+                pieces.known.hidden.extend(with.into_iter().map(made));
+            }
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
                 continue;
             }
@@ -595,6 +630,8 @@ impl Session {
                 inputs,
                 bodies: listed.into_iter().filter_map(|name| state.body(name)).cloned().collect(),
                 names: state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).collect(),
+                built: state.bodies.iter().map(made).collect(),
+                steps: earlier.iter().map(|r| r.id).collect(),
                 known,
             };
             if known && let Some(body) = state.body(&k.rebuilt) {

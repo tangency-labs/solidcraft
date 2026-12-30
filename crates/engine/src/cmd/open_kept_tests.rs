@@ -1240,6 +1240,18 @@ fn what_a_kept_body_holds_does_not_come_back_beside_it() {
                 s.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
                 same(s, "saved without it");
             }
+            // Saved by a version that wrote nothing down: what lies in the kept body is hidden. The
+            // Moves left the piece of the last design outside it.
+            if name == "moved piece" {
+                continue;
+            }
+            let mut older = Session::default();
+            older.execute("doc.open", &json!({"path": off})).unwrap();
+            older.doc_mut().kept_pieces.clear();
+            older.kept_watch = Default::default();
+            older.watch_kept_bodies(true);
+            older.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+            same(&older, "saved without it by an older version");
         }
     }
     crate::wait_for_kept_designs();
@@ -1264,6 +1276,192 @@ fn a_piece_hidden_behind_one_kept_body_does_not_stand_beside_another() {
     let now = volumes(&s);
     let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
     assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{now:?}, opened {opened:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// A body hidden behind a kept one is hidden again when the feature that makes it is suppressed and
+/// brought back, or has a size changed and set back: the kept body contains it, so it would be in the
+/// design twice (#44254). Also after Undo and Redo, and in a design saved with the feature suppressed
+/// or the size changed, except where a Move of the kept body alone left the other one outside it. The
+/// volumes are those the designs were saved with.
+#[test]
+fn a_body_in_a_kept_one_stays_hidden_when_its_feature_comes_back() {
+    let suppress = |feature: &str| [true, false].map(|off| ("timeline.suppress", json!({"feature": feature, "suppressed": off})));
+    let length = ["11", "10"].map(|length| ("timeline.edit", json!({"feature": "Box1", "set": {"length": length}})));
+    let hex = include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc").as_slice();
+    let tilted = include_bytes!("../tests/fixtures/tilted-pin-through-sleeve-0.70.0.sc").as_slice();
+    let merged = include_bytes!("../tests/fixtures/join-targets-merged-0.70.0.sc").as_slice();
+    let joined = include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-0.70.0.sc").as_slice();
+    let moved = include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc").as_slice();
+    let beside = include_bytes!("../tests/fixtures/notch-tip-parted-beside-another-0.70.0.sc").as_slice();
+    let one = |name: &'static str, volume: f64| vec![(name, volume)];
+    let cases = [
+        (hex, suppress("Cylinder2"), one("A", 8302.475)),
+        (tilted, suppress("Cylinder1"), one("A", 8696.52)),
+        (tilted, suppress("Cylinder2"), one("A", 8696.52)),
+        (merged, suppress("Cylinder1"), one("A", 37819.47)),
+        (joined, suppress("N1"), one("Block", 55.59)),
+        (joined, suppress("Extrude1"), one("Block", 55.59)),
+        (joined, suppress("Box2"), one("Block", 55.59)),
+        (moved, suppress("ST2"), one("Block", 50.88)),
+        (moved, suppress("E2"), one("Block", 50.88)),
+        (beside, length, vec![("Block", 36.25), ("Block (1)", 7.56)]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (file, [away, back], want) in &cases {
+        let as_opened = |s: &Session, when: &str| {
+            let mut now = volumes(s);
+            now.sort_by(|a, b| a.0.cmp(&b.0));
+            let same = now.len() == want.len() && now.iter().zip(want).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-2);
+            assert!(same, "{when}, {}: {now:?}, not {want:?}", away.1);
+        };
+        let run = |s: &mut Session, step: &(&str, Value)| {
+            s.execute(step.0, &step.1).unwrap();
+        };
+        let path = dir.path().join("design.sc");
+        std::fs::write(&path, file).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        as_opened(&s, "opened");
+        for round in 0..2 {
+            run(&mut s, away);
+            run(&mut s, back);
+            as_opened(&s, &format!("round {round}"));
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        as_opened(&s, "redone");
+        s.execute("edit.undo", &json!({})).unwrap();
+        run(&mut s, back);
+        as_opened(&s, "back after an undo");
+
+        if std::ptr::eq(*file, moved) {
+            continue;
+        }
+        run(&mut s, away);
+        let saved = dir.path().join("away.sc");
+        s.execute("file.save_as", &json!({"path": saved})).unwrap();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": saved})).unwrap();
+        run(&mut again, back);
+        as_opened(&again, "opened again");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Of two pieces that come back beside a kept body, the one that stood on its own stands again
+/// (#44174) and the one cut off the hidden body is hidden again, also where another cut makes it. A
+/// 30 x 10 x 10 block cut in two by a slit from x = 18 to 20: `A` with a notch, and `A (1)`, 1000 mm³.
+/// The design was saved by a build that cut the notch, 5 long, 3 deep instead of 2: `A` is kept with
+/// 1800 - 150 = 1650 mm³.
+#[test]
+fn a_piece_comes_back_as_it_was_beside_a_kept_body() {
+    let design = |depth: i32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        for (name, x, length, z) in [("Slit", 18, 2, -1), ("Notch", 0, 5, 10 - depth)] {
+            let cut = json!({"name": name, "corner": [x, -1, z], "length": length, "width": 12, "height": 20, "operation": "cut", "targets": ["A"]});
+            s.execute("solid.box", &cut).unwrap();
+        }
+        s
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (now, older) = (design(2), design(3));
+    let path = with_stale_model(dir.path(), "notched.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+    let both = |s: &Session, when: &str| {
+        assert!(
+            volumes(s).len() == 2 && (volume(s, "A") - 1650.0).abs() < 1e-6 && (volume(s, "A (1)") - 1000.0).abs() < 1e-6,
+            "{when}: {:?}",
+            volumes(s)
+        );
+    };
+    let suppress = |s: &mut Session, feature: &str, suppressed: bool| {
+        s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": suppressed})).unwrap();
+    };
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    both(&s, "opened");
+    for _ in 0..2 {
+        suppress(&mut s, "Slit", true);
+        assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+        suppress(&mut s, "Slit", false);
+        both(&s, "the slit is back");
+    }
+    suppress(&mut s, "Slit", true);
+    let saved = dir.path().join("whole.sc");
+    s.execute("file.save_as", &json!({"path": saved})).unwrap();
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": saved})).unwrap();
+    suppress(&mut again, "Slit", false);
+    both(&again, "the slit is back in the design opened again");
+    suppress(&mut s, "Slit", false);
+
+    // The notch right through at x = 5 to 10 cuts the hidden body in two.
+    s.execute("timeline.edit", &json!({"feature": "Notch", "set": {"corner": [5, -1, -1]}})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    for _ in 0..2 {
+        assert_eq!(s.model.state_before(remove).bodies.len(), 3);
+        both(&s, "the notch cut through");
+        suppress(&mut s, "Notch", true);
+        suppress(&mut s, "Notch", false);
+    }
+    both(&s, "the notch is back");
+
+    // The same cut by a new feature, in place of the notch.
+    s.execute("timeline.rollback", &json!({"position": s.doc.feature_index(remove).unwrap()})).unwrap();
+    s.execute("timeline.delete", &json!({"features": ["Notch"]})).unwrap();
+    let groove = json!({"name": "Groove", "corner": [5, -1, -1], "length": 5, "width": 12, "height": 20, "operation": "cut", "targets": ["A"]});
+    s.execute("solid.box", &groove).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    assert_eq!(s.model.state_before(remove).bodies.len(), 3);
+    both(&s, "another cut in its place");
+    crate::wait_for_kept_designs();
+}
+
+/// The hidden pin `B` stays known while the Remove feature that hides it is suppressed, and where
+/// another feature makes it in between: a size changed with the last cut of the pin off.
+#[test]
+fn a_hidden_body_stays_known_while_its_remove_feature_is_suppressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.sc");
+    let open = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let opened = volumes(&s);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        (s, opened)
+    };
+    let suppress = |s: &mut Session, feature: Value, suppressed: bool| {
+        s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": suppressed})).unwrap();
+    };
+    let same = |s: &Session, opened: &[(String, f64)], when: &str| {
+        let now = volumes(s);
+        assert!(now.len() == 1 && now[0].0 == opened[0].0 && (now[0].1 - opened[0].1).abs() < 1e-3, "{when}: {now:?}, opened {opened:?}");
+    };
+
+    let (mut s, opened) = open(include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc"));
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    suppress(&mut s, json!(remove), true);
+    for suppressed in [true, false] {
+        suppress(&mut s, json!("Cylinder2"), suppressed);
+    }
+    suppress(&mut s, json!(remove), false);
+    same(&s, &opened, "the Remove feature is back");
+    for suppressed in [true, false] {
+        suppress(&mut s, json!("Cylinder2"), suppressed);
+    }
+    same(&s, &opened, "the pin is back");
+
+    let (mut s, opened) = open(include_bytes!("../tests/fixtures/tilted-pin-through-sleeve-0.70.0.sc"));
+    let radius = |s: &mut Session, radius: &str| {
+        s.execute("timeline.edit", &json!({"feature": "Cylinder3", "set": {"radius": radius}})).unwrap();
+    };
+    radius(&mut s, "5.5");
+    suppress(&mut s, json!("Box1"), true);
+    radius(&mut s, "5");
+    suppress(&mut s, json!("Box1"), false);
+    same(&s, &opened, "a size changed in between");
     crate::wait_for_kept_designs();
 }
 

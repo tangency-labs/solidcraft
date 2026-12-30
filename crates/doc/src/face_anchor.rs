@@ -66,7 +66,7 @@ pub struct KeptPieces {
     /// Those the kept body holds: its Remove feature takes them away again when they come back.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub hidden: std::collections::BTreeSet<(String, u64)>,
-    /// The pieces cut off it that are bodies of their own.
+    /// Those that stand beside it as bodies of their own.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub own: std::collections::BTreeSet<(String, u64)>,
 }
