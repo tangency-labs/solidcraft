@@ -3783,6 +3783,82 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     assert_eq!(volume(&mut s), v);
 }
 
+/// #21567: a sketch on the side of a cone is raised, and sunk while the floor of the cut still
+/// reaches under all of the sketch. Sunk deeper, the refusal says that the floor is too small for
+/// the sketch, not that the sketch is off the face; so does a raised sketch in a cone-shaped hole
+/// about its top. A profile beside the cone is off the face, and keeps the refusal it had.
+#[test]
+fn an_emboss_on_a_cone_whose_floor_or_top_is_too_small_for_the_sketch_says_so() {
+    // The cone's radius is 30 at z = 0 and 15 at z = 40: r(z) = 30 - 0.375 z, its side leaning
+    // from the axis by the angle whose cosine is 40 / sqrt(40^2 + 15^2). The side offset by d
+    // along its normal is the cone of radius r(z) + d / cos. The sketch faces the side from +x,
+    // and its rectangle, |y| <= 20 and 18 <= z <= 22, is on the face: the cone's radius there is
+    // 23.25 to 21.75. Projected along x, the floor d under the face reaches under the rectangle
+    // while 21.75 - d / cos >= 20, so up to d = 1.75 cos = 1.6386; the same holds for the top
+    // d over the face of a hole of that shape.
+    let (slope, cos) = (0.375, 40.0 / 1825f64.sqrt());
+    let sketched = |hole: bool, profiles: &[[f64; 2]]| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 40, "corner": [-40, -40, 0], "body_name": "Part"}));
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "operation": "cut"}));
+        } else {
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 20], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
+        for [y0, y1] in profiles {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y0, -2], "p1": [y1, 2]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let emboss = |mode: &str, depth: f64| json!({"sketch": "Label", "profiles": "all", "depth": depth, "mode": mode, "face": [22.5, 0, 20], "targets": ["Part"]});
+    // Along x over the rectangle, the volume between the cone and its offset by d.
+    let between = |d: f64| {
+        volume_between([-20.0, 20.0], [18.0, 22.0], 400, |y, z| {
+            let x = |r: f64| (r * r - y * y).max(0.0).sqrt();
+            (x(30.0 - slope * z + d / cos) - x(30.0 - slope * z)).abs()
+        })
+    };
+    // On the cone the raised shape lies outside the face and the cut inside it; in the hole the
+    // raised shape lies inside the hole's face, as the cone's cut does.
+    for (hole, mode, depth, offset, sign) in
+        [(false, "emboss", 1.0, 1.0, 1.0), (false, "deboss", 1.0, -1.0, -1.0), (false, "deboss", 1.5, -1.5, -1.0), (true, "emboss", 1.0, -1.0, 1.0)]
+    {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let before = body_volume(&s, "Part");
+        run(&mut s, "solid.emboss", emboss(mode, depth));
+        let (change, want) = ((body_volume(&s, "Part") - before) * sign, between(offset));
+        assert!(rel(change, want) < 1e-4, "hole={hole} {mode} {depth}: {change} mm3, want {want}");
+    }
+    // 1.8 is past 1.6386: the sketch is on the face, and the refusal says what it does not fit.
+    // The refused command leaves the design as it was.
+    let fix = "Either make the depth smaller or scale the sketch down";
+    let on = "emboss: the sketch is on the selected target face, but at this depth the";
+    let floor = format!("{on} floor of the cut is too small for the sketch. {fix}");
+    let top = format!("{on} top of the raised shape is too small for the sketch. {fix}");
+    for (hole, mode, why, past) in [(false, "deboss", &floor, "floor"), (true, "emboss", &top, "top")] {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let (saved, v) = (s.doc.to_json(), volume(&mut s));
+        let e = s.execute("solid.emboss", &emboss(mode, 1.8)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{why} (profile 1 of 1 runs past the {past}: a profile at (0, 0))")), "hole={hole}: {e}");
+        assert!(!e.contains("not fitting") && !e.contains("off it"), "hole={hole}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "hole={hole}");
+        assert_eq!(volume(&mut s), v, "hole={hole}");
+    }
+    // A rectangle beside the cone, y from 32 to 38 past its radius of 30, is off the face at any
+    // depth. With the rectangle that is on the face, the refusal names only the one that is off it.
+    let off = "emboss: the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
+    for depth in [1.0, 1.8] {
+        let mut s = sketched(false, &[[32.0, 38.0]]);
+        let e = s.execute("solid.emboss", &emboss("deboss", depth)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{off} (profile 1 of 1 lies off it: a profile at (35, 0))")), "{depth}: {e}");
+    }
+    let mut s = sketched(false, &[[-20.0, 20.0], [32.0, 38.0]]);
+    let e = s.execute("solid.emboss", &emboss("deboss", 1.8)).unwrap_err().to_string();
+    assert!(e.ends_with(&format!("{off} (profile 2 of 2 lies off it: a profile at (35, 0))")), "{e}");
+}
+
 /// #38825: a refused emboss names the text whose letters lie off the face, once, and where it
 /// stands in its sketch, also when the emboss moves the profiles.
 #[test]
