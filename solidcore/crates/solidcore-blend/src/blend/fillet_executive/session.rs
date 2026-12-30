@@ -81,7 +81,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p4::FilletGeometryContext;
 use crate::blend::fillet_standard_solver::p1::{
     constant_radius_from_edgeuse, ConstantDistanceFs, ConstantRadiusFs, FilletLaw,
-    FilletSolverType, FilletSurfaceGeneratorType, SurfaceSurfaceFs, VariableRadiusFs,
+    FilletSolverType, FilletSurfaceGeneratorType, OffsetRatio, SurfaceSurfaceFs, VariableRadiusFs,
 };
 use crate::curve::curve_cache::CurveCache;
 use crate::error::{EntityRef, Result, SolidError};
@@ -116,6 +116,8 @@ mod original_merge;
 mod original_trim;
 mod outline_rims;
 mod overflow_first;
+mod own_sections;
+pub use own_sections::{chains_by_own_sections, without_own_sections};
 mod piecewise;
 mod planar_bands;
 mod planned_end;
@@ -10888,6 +10890,7 @@ impl SessionObjects<'_> {
         tan_tol_rad: f64,
         law: FilletObject,
         reverse: bool,
+        ratio: Option<OffsetRatio>,
     ) -> Result<FilletSolverId> {
         let FilletObject::Law(law) = law else {
             return Err(invalid("object is not a law"));
@@ -10917,6 +10920,7 @@ impl SessionObjects<'_> {
         )?;
         // not upstream: the trace runs on past the edge no further than the round can use
         solver.cap_run_on(k)?;
+        solver.ratio = ratio;
         *self
             .solvers
             .get_mut(id.0 as usize)
@@ -11056,6 +11060,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
                 tan_tol_rad,
                 law,
                 reverse,
+                None,
             ),
             SolverSpec::SurfaceSurface { .. } => Err(invalid(
                 "this session constructor supports edge-use solvers only",
@@ -13074,6 +13079,7 @@ mod tests {
             }),
             law_orientation: false,
             law_interval: crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         }));
         assert_eq!(variable.constant_offsets().unwrap(), None);
     }
