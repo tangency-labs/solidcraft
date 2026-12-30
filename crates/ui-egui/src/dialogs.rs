@@ -32,6 +32,7 @@ mod auto;
 mod dense;
 mod pick_list;
 pub(crate) mod section;
+pub(crate) mod section_box;
 #[path = "dialogs_split_trim.rs"]
 pub(crate) mod split_trim;
 #[path = "dialogs_targets.rs"]
@@ -651,6 +652,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Keep only a slab about the plane, `thickness` thick (both sides hidden).
                 slice: bool,
                 thickness: String,
+                /// Cut to a box instead of by the plane, and that box.
+                to_box: Box<section_box::Form>,
             },
             /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
             /// ones or the area inside several edges: the result of the last measurement and the items it was for.
@@ -2095,6 +2098,7 @@ impl Dialog {
                     ry: "0 deg".into(),
                     slice: false,
                     thickness: length_default(s, "0"),
+                    to_box: section_box::Form::new(s),
                 },
                 vec![section::input()],
             ),
@@ -3049,6 +3053,8 @@ impl Dialog {
             Kind::PatternRect { extent, .. } if pattern_extent => ("ui.pattern_extent", ValueKind::Length, extent),
             Kind::PatternRect { spacing, .. } => ("ui.pattern_pitch", ValueKind::Length, spacing),
             Kind::PatternCirc { angle, .. } => ("Angle", ValueKind::Angle, angle),
+            // A box has a value on each side, moved by its own arrow.
+            Kind::Section { to_box, .. } if to_box.on() => return None,
             Kind::Section { offset, .. } => ("Distance", ValueKind::Length, offset),
             Kind::OffsetPlane { .. } if through_point => return None,
             Kind::OffsetPlane { offset } => ("Distance", ValueKind::Length, offset),
@@ -3483,7 +3489,9 @@ impl Dialog {
     /// ([`Dialog::face_snap`] of the same hits). A face place picked on or near a sketch point that
     /// lies on that face (a circle's centre) is taken at the point, as a points input picks it.
     pub(crate) fn candidate_on(&self, s: &Session, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
-        if let Kind::Section { placement, .. } = &self.kind {
+        if section_box::by_plane(&self.kind)
+            && let Kind::Section { placement, .. } = &self.kind
+        {
             if !section::takes_picks(s, self) {
                 return None;
             }
@@ -3923,7 +3931,7 @@ impl Dialog {
         }
         self.awaiting_pick = false;
         self.pick_refused = None;
-        if matches!(self.kind, Kind::Section { .. }) {
+        if section_box::by_plane(&self.kind) {
             section::pick(s, self, sel);
             return;
         }
@@ -4226,7 +4234,9 @@ impl Dialog {
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
-        if let Kind::Section { placement, .. } = &self.kind {
+        if section_box::by_plane(&self.kind)
+            && let Kind::Section { placement, .. } = &self.kind
+        {
             if placement.target != 0 || !section::takes_picks(s, self) {
                 return;
             }
@@ -4579,7 +4589,7 @@ impl Dialog {
     /// profile choice follow. A face a Shell's tangent chain opens goes with the picks whose
     /// chain holds it. In Frame Member's path only row `row`'s entries go: a line, or a pair's two points.
     pub(crate) fn remove_listed(&mut self, s: &Session, i: usize, row: usize, item: &Sel) {
-        if matches!(self.kind, Kind::Section { .. }) {
+        if section_box::by_plane(&self.kind) {
             section::remove(s, self, row);
             return;
         }
@@ -6024,7 +6034,8 @@ fn repeatable(d: &Dialog) -> bool {
         // One hole or round of an imported part after another (#36916).
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::DeleteFaces { .. } => true,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
-        Kind::Section { add, .. } => *add,
+        // A box leaves no plane for a next one.
+        Kind::Section { add, .. } => *add && section_box::by_plane(&d.kind),
         // A text just placed: Apply keeps it, and the next click places another (#36875).
         Kind::Text(k) => k.placed(),
         // One pair of parts after another (#42511).
@@ -6848,7 +6859,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => {}
         }
     }
-    if matches!(d.kind, Kind::Section { .. }) && index == 0 {
+    if section_box::by_plane(&d.kind) && index == 0 {
         return Some("plane");
     }
     if matches!(d.kind, Kind::PatternRect { .. }) {
@@ -7607,7 +7618,9 @@ fn clear_hole_saved_targets(d: &mut Dialog, index: usize) {
 
 /// The clear button of input `i`: its picks go and it becomes the active, waiting input.
 pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
-    if let Kind::Section { placement, .. } = &mut d.kind {
+    if section_box::by_plane(&d.kind)
+        && let Kind::Section { placement, .. } = &mut d.kind
+    {
         **placement = Default::default();
         if let Some(input) = d.inputs.first_mut() {
             input.multi = false;
@@ -10383,6 +10396,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Revolve { axis, .. }, Kind::Revolve { axis: fresh, .. }) => *axis = fresh.clone(),
         // As above, for Surface Extrude's Start.
         (Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, offset_start, .. }), _) => *offset_start |= !start.is_empty(),
+        // The last box belonged to its parts, and its inputs to that window. Which plane was turned
+        // to the view belonged to that cut: a new one is turned itself.
+        (Kind::Section { to_box, placement, .. }, Kind::Section { to_box: fresh, .. }) => {
+            *to_box = fresh.clone();
+            placement.faced = None;
+        }
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
@@ -10424,8 +10443,6 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
-        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
-        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
@@ -11907,7 +11924,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     let made = crate::hole_place::holes_made(&replies);
     crate::hole_place::group_made(app, d, made);
-    if let Kind::Section { offset, flip, hatch, edit, rx, ry, placement, .. } = &d.kind {
+    if section_box::by_plane(&d.kind)
+        && let Kind::Section { offset, flip, hatch, edit, rx, ry, placement, .. } = &d.kind
+    {
         // The plane made: the one edited, else the one the command says it made (an added plane
         // takes the lowest free id, so it need not be the last).
         let replied =
@@ -12022,6 +12041,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         return;
     };
     let edit = Some(plane.id);
+    let to_box = section_box::taken(&app.session, d);
     if let Some(name) = saved_section_of(app, &plane) {
         d.extra.insert("saved".into(), json!(name));
     }
@@ -12044,6 +12064,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
                 ry: last.ry,
                 slice: false,
                 thickness: length_default(&app.session, "0"),
+                to_box,
             };
             if let Some(input) = d.inputs.first_mut() {
                 input.items = last.plane;
@@ -12055,10 +12076,10 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
             // Inspection references are session picks. If the geometry changed,
             // edit the cut that is actually on show instead of moving it on open.
             if !section::still_matches(&app.session, d, plane) {
-                section_from_geometry(d, plane, hatch, edit);
+                section_from_geometry(&app.session, d, plane, hatch, edit);
             }
         }
-        None if geometry => section_from_geometry(d, plane, section_hatch, edit),
+        None if geometry => section_from_geometry(&app.session, d, plane, section_hatch, edit),
         None if edit.is_some() => {
             d.kind = Kind::Section {
                 placement: Default::default(),
@@ -12071,6 +12092,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
                 ry: "0 deg".into(),
                 slice: false,
                 thickness: length_default(&app.session, "0"),
+                to_box,
             }
         }
         None => {}
@@ -12087,6 +12109,24 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     if let Some(&t) = app.session.section_slices.get(&plane.id) {
         set_section_slice(d, t);
     }
+    open_shown_box(app, d);
+}
+
+/// Three slices square to each other open as the box they leave, saved again under the name the
+/// box has, if any.
+fn open_shown_box(app: &SolveApp, d: &mut Dialog) {
+    let Some(b) = section_box::on_show(&app.session) else { return };
+    section_box::open(&app.session, d, &b);
+    let saved = app.session.doc.saved_sections.iter().find(|x| saved_box_shown(app, &x.name));
+    match saved {
+        Some(x) => d.extra.insert("saved".into(), json!(x.name)),
+        None => d.extra.remove("saved"),
+    };
+}
+
+/// Whether the saved section `name` is a box, and the one on show.
+fn saved_box_shown(app: &SolveApp, name: &str) -> bool {
+    section_box::on_show(&app.session).is_some() && saved_section_planes(app, name).len() == 3
 }
 
 /// Show a Section Analysis dialog's plane as a slice `t` thick (mm).
@@ -12174,6 +12214,9 @@ pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::
 /// that plane nearest the point it turns about (the view's centre until the rings' centre is
 /// dragged or a ring turned), and its normal (none until a plane is picked).
 pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    if section_box::on(&d.kind) {
+        return None;
+    }
     let Kind::Section { edit, .. } = &d.kind else { return None };
     let preview = crate::viewport::section_preview(app, d);
     let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
@@ -12261,10 +12304,12 @@ pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
     let planes = app.session.section.iter().chain(&app.session.section_hidden);
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
     let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
-    section_from_geometry(d, *plane, app.session.section_hatch, edit);
+    section_from_geometry(&app.session, d, *plane, app.session.section_hatch, edit);
+    open_shown_box(app, d);
 }
 
-fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
+fn section_from_geometry(s: &Session, d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
+    let to_box = section_box::taken(s, d);
     d.extra.remove("pivot");
     let o = [plane.origin.x, plane.origin.y, plane.origin.z];
     let n = [plane.normal.x, plane.normal.y, plane.normal.z];
@@ -12282,6 +12327,7 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
         ry: "0 deg".into(),
         slice: false,
         thickness: "0 mm".into(),
+        to_box,
     };
     if let Some(input) = d.inputs.first_mut() {
         input.items.clear();
@@ -12297,6 +12343,11 @@ pub(crate) fn next_section_name(s: &Session) -> String {
         .map(|n| tr!("section.plane_row", n = &n.to_string()).to_string())
         .find(|name| !s.doc.saved_sections.iter().any(|x| &x.name == name))
         .unwrap_or_default()
+}
+
+/// The saved section the window's Save keeps: the one opened, else the next "Section N".
+fn section_save_name(s: &Session, d: &Dialog) -> String {
+    d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string)
 }
 
 /// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
@@ -12335,15 +12386,24 @@ pub(crate) fn saved_section_planes(app: &SolveApp, name: &str) -> Vec<solidcraft
 /// Open the Section Analysis dialog on a saved section: on its plane where the section has it,
 /// else on the plane it keeps (Save then shows it again).
 pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
-    if let Some(c) = saved_section_planes(app, name).first().copied() {
+    let saved = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned();
+    // A box is on show as a whole or not at all: one slice of it that is there is another section's.
+    let boxed = saved.as_ref().and_then(|x| section_box::of_saved(&x.planes));
+    let here = boxed.is_none() || saved_box_shown(app, name);
+    if let Some(c) = saved_section_planes(app, name).first().copied().filter(|_| here) {
         edit_section_plane(app, Some(c.id));
         // A saved section always opens on its plane, if not as a dialog left it, as it stands.
         let hatch = app.session.section_hatch;
         if let Some(d) = app.dialog.as_mut()
             && matches!(d.kind, Kind::Section { .. })
         {
-            if !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
-                section_from_geometry(d, c, hatch, Some(c.id));
+            // The plane may also be one side of the box on show. Edit the saved
+            // slice in that case, keeping the other two slices out of Save.
+            if boxed.is_none() {
+                section_box::choose(&app.session, d, false);
+            }
+            if section_box::by_plane(&d.kind) && !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
+                section_from_geometry(&app.session, d, c, hatch, Some(c.id));
                 if let Some(&t) = app.session.section_slices.get(&c.id) {
                     set_section_slice(d, t);
                 }
@@ -12353,16 +12413,20 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         }
         return;
     }
-    let Some(mut saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    let Some(mut saved) = saved else { return };
     saved.planes = app.session.shown_section_planes(saved.planes);
     let Some(p) = saved.planes.iter().find(|p| !p.hidden).or(saved.planes.first()) else { return };
     app.start_section_edit();
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
-        section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        let plane = solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal };
+        section_from_geometry(&app.session, &mut d, plane, saved.hatch, None);
         section::follow::restore(&mut d, saved.id, p);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
+        }
+        if let Some(b) = &boxed {
+            section_box::open(&app.session, &mut d, b);
         }
         d.extra.insert("saved".into(), json!(name));
     }
@@ -14264,6 +14328,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": bodies, "material": name}))
         }
+        Kind::Section { .. } if section_box::on(&d.kind) => {
+            let mut p = section_box::params(s, d, preview)?;
+            p["save"] = json!(section_save_name(s, d));
+            ("inspect.section", p)
+        }
         Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
             if !d.extra.contains_key("plane") {
                 need(0, "a plane or planar face")?;
@@ -14276,9 +14345,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 _ => json!({"origin": pt(cut.origin), "normal": pt(cut.normal())}),
             };
-            // Save keeps it as a saved section of the design: the one opened, else the next
-            // "Section N". It joins the planes on show, or moves the one opened.
-            let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
+            // It joins the planes on show, or moves the one opened.
+            let name = section_save_name(s, d);
             // An emptied field is zero; the command refuses an empty text.
             let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
             let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
