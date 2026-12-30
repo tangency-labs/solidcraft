@@ -437,13 +437,19 @@ fn choice_name(standard: DesignStandardName) -> &'static str {
 
 /// What the list shows for the design's standard `id`: its name, or the id of a newer SolidCraft's.
 fn standard_name(id: &str) -> &str {
-    CHOICES.into_iter().find(|standard| standard.id() == id).map_or(id, choice_name)
+    match CHOICES.into_iter().find(|standard| standard.id() == id) {
+        Some(standard) => choice_name(standard),
+        None => id,
+    }
 }
 
 /// The list at the top: the standard the design follows (`id`), or the one `proposed`.
 fn design_standard(ui: &mut egui::Ui, id: &str, proposed: Option<DesignStandardName>) -> Option<Clicked> {
     let mut names: Vec<&str> = CHOICES.into_iter().map(choice_name).collect();
-    let shown = proposed.map_or(id, DesignStandardName::id);
+    let shown = match proposed {
+        Some(standard) => standard.id(),
+        None => id,
+    };
     let mut selected = CHOICES.iter().position(|standard| standard.id() == shown).unwrap_or(CHOICES.len());
     if selected == CHOICES.len() {
         names.push(shown);
@@ -514,7 +520,8 @@ fn proposed(design: &Document, ui: &mut egui::Ui, proposal: &mut Proposal, befor
         for change in touched {
             let mut on = change.outcome == AreaOutcome::Changed;
             let refused = change.outcome == AreaOutcome::Refused;
-            if ui.add_enabled_ui(!refused, |ui| ui_kit::checkbox(ui, design_area(change.area), &mut on)).inner.changed() {
+            let tick = ui_kit::checkbox_grid_enabled(ui, &mut [(design_area(change.area), &mut on)], 1, |_| !refused);
+            if tick.iter().any(egui::Response::changed) {
                 ticked = Some(change.area);
             }
             for (at, line) in effect(design, change).into_iter().enumerate() {
@@ -568,7 +575,7 @@ fn effect(design: &Document, change: &StandardChange) -> Vec<String> {
                 lines.push(tr!("ui.standards.redrawn", drawings = &names.join(", ")));
             }
             if change.tolerances > 0 {
-                lines.push(tr!("ui.standards.tolerances_read", count = change.tolerances));
+                lines.push(tr!("ui.standards.tolerances_read", count = &change.tolerances.to_string()));
             }
             let welds: Vec<String> = design.welds.iter().filter(|w| change.welds.contains(&w.id)).map(|w| w.name()).collect();
             if !welds.is_empty() {
@@ -1235,7 +1242,7 @@ mod tests {
         h.frames(3);
     }
 
-    fn click(h: &mut Harness, handle: &str) {
+    fn press(h: &mut Harness, handle: &str) {
         h.step(&json!({"click": {"handle": handle}})).unwrap();
         h.frames(3);
     }
@@ -1260,12 +1267,12 @@ mod tests {
         assert!(says(&h, "Redrawn, no value changes: Bracket"));
         assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (saved.clone(), undo), "a preview changed the design");
 
-        click(&mut h, "dialog:cancel");
+        press(&mut h, "dialog:cancel");
         assert!(h.app.standards_window.is_some() && preview(&h).is_none(), "Cancel goes back to the list");
         assert_eq!(h.app.session.doc.to_json(), saved);
 
         choose(&mut h, "ASME");
-        click(&mut h, "dialog:ok");
+        press(&mut h, "dialog:ok");
         assert_eq!((follows(&h).as_str(), h.app.session.undo.len()), ("asme", undo + 1));
         settle(&mut h);
         assert!(preview(&h).is_none() && listed(&h).design_standard.id == "asme", "the list shows the new standard");
@@ -1281,13 +1288,13 @@ mod tests {
         h.step(&json!({"start": "document.standards"})).unwrap();
         settle(&mut h);
         choose(&mut h, "ASME");
-        let tick = "dialog:checkbox:Drawings";
-        click(&mut h, tick);
+        let tick = "dialog:Drawings";
+        press(&mut h, tick);
         assert!(says(&h, "Stays ISO 1101:2017, ISO 5459:2024"));
-        click(&mut h, tick);
+        press(&mut h, tick);
         assert!(!says(&h, "Stays ISO 1101:2017, ISO 5459:2024"));
-        click(&mut h, tick);
-        click(&mut h, "dialog:ok");
+        press(&mut h, tick);
+        press(&mut h, "dialog:ok");
         let doc = &h.app.session.doc;
         assert_eq!(doc.drawings[0].gdt_standard_in_use(), solidcraft_engine::geom::gdt::Standard::Iso1101_2017Iso5459_2024);
         assert_eq!(doc.model_standard(), solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018);
@@ -1303,9 +1310,14 @@ mod tests {
         settle(&mut h);
         choose(&mut h, "Automatic");
         assert!(h.app.standards_window.as_ref().unwrap().proposal.is_none());
+        // Its first drawing and its first weld would take ISO with the choice; these have it already.
+        h.app.run("drawing.create", json!({"name": "Bracket"})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.app.run("weld.standard", json!({"standard": "iso2553_2019_a"})).unwrap();
+        settle(&mut h);
         choose(&mut h, "ISO");
         assert!(says(&h, "Nothing changes now. The design stays on ISO when its units or paper size change."));
-        click(&mut h, "dialog:ok");
+        press(&mut h, "dialog:ok");
         assert_eq!(follows(&h), "iso");
         h.app.run("document.units", json!({"units": "in"})).unwrap();
         settle(&mut h);
@@ -1323,7 +1335,7 @@ mod tests {
         let item = h.app.standards_window.as_ref().unwrap().proposal.as_ref().unwrap().preview.clone().unwrap();
         let item = item.changes.iter().flat_map(|c| &c.needs_attention).next().unwrap().clone();
         assert_eq!(item.frame, Some(frame));
-        click(&mut h, "dialog:cell:Show");
+        press(&mut h, "dialog:cell:Show");
         assert_eq!(crate::model_gdt::editing(&h.app), Some(frame));
         assert_eq!(follows(&h), "automatic", "Show changes nothing");
     }
