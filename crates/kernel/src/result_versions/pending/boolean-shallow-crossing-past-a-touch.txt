@@ -1,1 +1,0 @@
-boolean: a spline wall extruded along a tool's flat is cut past a shallow crossing beside a touch (#38047)

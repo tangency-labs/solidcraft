@@ -28,7 +28,7 @@ pub enum FindingKind {
     /// One whose reference is on a suppressed feature.
     Suppressed,
     /// A dimension, centre annotation or view that can't be worked out, a flat pattern view that leaves its
-    /// perforations' holes out, a table the sheet doesn't draw, or a refused sheet note.
+    /// perforations' holes out, a cut body a section view draws unhatched, a table the sheet doesn't draw, or a refused sheet note.
     Failed,
     /// A dimension whose text hides its value, or a title block cell whose typed text hides one.
     Overridden,
@@ -38,13 +38,18 @@ pub enum FindingKind {
     NothingShown,
     /// A title block's field with no value, or a placed symbol's.
     EmptyField,
+    /// A title block cell whose text is too long for it, even in the smallest letters: it prints smaller than
+    /// those, or cut in a drawing an older release saved.
+    TextTooLong,
     /// A parts list row no balloon points at.
     NotBallooned,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
-    /// A view whose boundary shares paper area with another view on its sheet, or a dimension, note or
-    /// parts list drawn over a view.
+    /// A balloon, note or placed symbol drawn over a parts list.
+    OverlappingTables,
+    /// A view whose boundary shares paper area with another view on its sheet, or a dimension, note,
+    /// placed symbol or parts list drawn over a view.
     OverlappingViews,
     /// A feature control frame naming a datum letter no datum feature on the drawing has.
     MissingDatum,
@@ -66,8 +71,10 @@ impl FindingKind {
         FindingKind::OutOfDate,
         FindingKind::NothingShown,
         FindingKind::EmptyField,
+        FindingKind::TextTooLong,
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
+        FindingKind::OverlappingTables,
         FindingKind::OverlappingViews,
         FindingKind::MissingDatum,
         FindingKind::InvalidFrame,

@@ -392,7 +392,7 @@ fn post_and_ball_shared() -> f64 {
 /// it, and it saved the post alone, `20 pi`.
 ///
 /// Joined, the two hold `20 pi + 36 pi` less what they share ([`post_and_ball_shared`]), 146.9853. The
-/// design opens as saved, the note says the post came out differently, and Undo shows it joined.
+/// design opens as saved, the rebuild says the join builds now and shows it, and Undo shows it as saved.
 #[test]
 fn a_ball_on_a_posts_wall_refused_by_0_69_0_joins_when_its_design_is_opened() {
     let (post, joined) = (20.0 * PI, 56.0 * PI - post_and_ball_shared());
@@ -405,11 +405,45 @@ fn a_ball_on_a_posts_wall_refused_by_0_69_0_joins_when_its_design_is_opened() {
     assert!(refused(&s), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert!(!refused(&s), "it builds now: {:?}", s.model.results);
-    assert!(said.contains("Post came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Post");
     let kept = measured(&mut s);
     assert!(rel(kept.0, post) < 1e-9 && kept.1 == 3, "kept as saved: {kept:?}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = measured(&mut s);
     assert!(rel(rebuilt.0, joined) < 1e-6, "rebuilt: {rebuilt:?} against {joined}");
+}
+
+/// #7039: `cylinder-at-disc-rim-0.70.0.sc`, saved by the 0.70.0 release CLI: a cylinder of radius
+/// 13 (`Part`) that reaches 9.3781e-11 past the rim of a turned disc of radius 25 at (0, -25, 0),
+/// intersected with that disc (`Revolve1`). 0.70.0 refused the intersection ("SMLib's check refuses
+/// the result") and saved the design with `Revolve1` failing and `Part` the cylinder alone. The
+/// curves the two surfaces cross in now end on that point
+/// (`boolean-intersection-ends-at-near-node-on-domain-side.txt`): opened, the saved cylinder is
+/// shown, then `Revolve1` built, the note naming it, and Undo shows the cylinder as saved.
+///
+/// By hand: the disc is 2 z(r) high at radius r, and the cylinder holds the angle
+/// `2 acos((r^2 + 12^2 - 13^2) / (24 r))` of the circle of radius r (all of it up to r = 1), so the
+/// two share the integral of `2 z(r) r` times that angle, 2855.430935.
+#[test]
+fn a_cylinder_a_hair_past_a_turned_rim_refused_by_0_70_0_builds_on_open() {
+    let (cylinder, shared) = (PI * 169.0 * 6.0, 2855.430935);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinder-at-disc-rim-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let revolve = opened.doc.features.iter().find(|f| f.name == "Revolve1").unwrap().id;
+    let error = |s: &Session| s.model.result(revolve).and_then(|r| r.error.clone());
+    assert!(error(&opened).is_some(), "0.70.0 refused Revolve1");
+    let saved = measured(&mut opened);
+    assert!(rel(saved.0, cylinder) < 1e-9 && saved.1 == 3, "shown as 0.70.0 saved it: {saved:?} against {cylinder}");
+    let said = opened.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Part");
+    let kept = measured(&mut opened);
+    assert!(rel(kept.0, cylinder) < 1e-9 && kept.1 == 3, "kept as saved: {kept:?} against {cylinder}");
+    run(&mut opened, "edit.redo", json!({}));
+    assert_eq!(error(&opened), None, "Revolve1 builds: {said}");
+    let built = measured(&mut opened);
+    assert!(rel(built.0, shared) < 1e-8, "{built:?} against {shared}");
+    let state = opened.model.state();
+    assert!(state.body("Part").unwrap().body.is_manifold_solid().unwrap_or(false), "one closed solid");
 }

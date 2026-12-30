@@ -119,6 +119,8 @@ solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = { workspace = true }
 solidcraft-io = { workspace = true }
+# A kernel that never gives a record, for tests of what the UI reads of a body.
+solidcraft-kernel-probe = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.
@@ -143,6 +145,8 @@ arboard = { workspace = true, default-features = false, features = ["image-data"
 fontdb = { workspace = true }
 # Waits for wgpu error scopes when a plugin background effect is built.
 pollster = { workspace = true }
+# Whether the Start page still holds the file at a path (MIT; already in the tree).
+same-file = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11"] }

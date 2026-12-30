@@ -1,0 +1,2 @@
+| crates/engine/src/tests/fixtures/ball-pieces-join-2-0.76.0.sc | SolidCraft contributors | original test design (a ball of radius 120 joined from two pieces) saved by SolidCraft 0.76.0 from examples/regressions/ball_pieces_join_2.json; no third-party geometry | MIT OR Apache-2.0 |
+| crates/engine/src/tests/fixtures/ball-pieces-join-3-0.76.0.sc | SolidCraft contributors | original test design (a ball of radius 6 joined from three pieces) saved by SolidCraft 0.76.0 from examples/regressions/ball_pieces_join_3.json; no third-party geometry | MIT OR Apache-2.0 |
