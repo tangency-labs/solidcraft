@@ -3619,6 +3619,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
         || crate::browser_canvas::cancel_drag(app)
+        // While an apply computes, Esc ends that instead (#14205).
+        || (app.applying.is_none() && app.dialog.as_mut().is_some_and(crate::dialog_drag_undo::cancel_pull))
     {
         return true;
     }
@@ -3877,10 +3879,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous"];
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous", crate::snap_cycle::HOLD];
                 if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
                     // Held down, the switch happens once; the snap steps on.
-                    if id != "sketch.line.segment_kind" || !press.repeat {
+                    if id == crate::snap_cycle::HOLD {
+                        crate::snap_cycle::press(app, &key, press.repeat);
+                    } else if id != "sketch.line.segment_kind" || !press.repeat {
                         drop(app.run(id, json!({})));
                     }
                     ran.push(index);

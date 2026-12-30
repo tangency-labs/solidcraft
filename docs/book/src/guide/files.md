@@ -320,6 +320,12 @@ panel, and under **Export** in the right-click menu of a body) open the same dia
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
 
+**Quality** sets how closely the mesh follows curved faces. **Standard**, **Fine** and **Finest**
+follow each body's size. **Custom** shows two more rows: **Tolerance**, the farthest the mesh may
+lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
+**Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
+thin triangles. SolidCraft keeps the choices for the next time.
+
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
 them in `skipped`, with the reason for each in `warnings`. If no body can be meshed, the export
@@ -1051,10 +1057,12 @@ stay in the browser's private storage in every browser. Exports such as STEP and
 downloaded.
 
 By default, closing or reloading the tab while a design has unsaved changes shows your browser's
-own "Leave site?" box. To keep your work instead, turn on **Preferences → General → Saving →
-Keep unsaved work in this browser**. SolidCraft then keeps a copy of each open design's unsaved
-changes in this browser's private storage, updated about a second after each change and again
-when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
+own "Leave site?" box. SolidCraft also keeps one backup of the design you are working on, written
+about a second after you pause, and offers it on your next visit. After a large design's backup, or
+one the browser refused, it waits up to 30 seconds before it starts the next. To keep every open
+design instead, turn on **Preferences → General → Saving → Keep unsaved work in this browser**.
+SolidCraft then keeps a copy of each open design's unsaved changes in this browser's private
+storage, updated about a second after each change and again when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
 ask when the tab closes** is also off and every kept copy is current. A change made in the last
 moment before closing can still bring the box up while its copy is written. On your next visit,
 SolidCraft asks **Restore unsaved design: <name>, changed <time>?** (one window lists them all when
