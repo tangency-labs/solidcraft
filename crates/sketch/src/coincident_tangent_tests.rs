@@ -583,3 +583,58 @@ fn line_on_two_equal_circles_with_extra_free_circles_keeps_free_dofs() {
     assert!(!rep.point_determined[p1], "free circle center 1 not determined");
     assert!(!rep.point_determined[p2], "free circle center 2 not determined");
 }
+
+/// A slot outline `length` long and `2 r` wide: two lines, two round ends, and the axis between the
+/// ends' far points. The lower line is tangent to the right end, and the width and the radii alone
+/// make the other joints tangent. Returns the sketch, its length's constraint, and per end its
+/// centre and its two joints.
+fn slot(length: f64, r: f64) -> (Sketch, usize, [[usize; 3]; 2]) {
+    let mut sk = Sketch::new();
+    let mut point = |x: f64, y: f64| sk.add_point(v(x, y), None).unwrap();
+    let [a0, a1, b0, b1] = [point(r, 0.0), point(length - r, 0.0), point(r, 2.0 * r), point(length - r, 2.0 * r)];
+    let [lc, rc, x0, x1] = [point(r, r), point(length - r, r), point(0.0, r), point(length, r)];
+    let a = sk.add_line_pts(a0, a1, None).unwrap();
+    let b = sk.add_line_pts(b0, b1, None).unwrap();
+    let axis = sk.add_line_pts(x0, x1, None).unwrap();
+    sk.curves[axis].construction = true;
+    let left = sk.add_arc(v(r, r), v(r, 2.0 * r), v(r, 0.0), [Some(lc), Some(b0), Some(a0)], None).unwrap();
+    let right = sk.add_arc(v(length - r, r), v(length - r, 0.0), v(length - r, 2.0 * r), [Some(rc), Some(a1), Some(b1)], None).unwrap();
+    for kind in [
+        ConstraintKind::Horizontal { l: a },
+        ConstraintKind::Horizontal { l: b },
+        ConstraintKind::PointOnCurve { p: x0, c: left },
+        ConstraintKind::PointOnCurve { p: x1, c: right },
+        ConstraintKind::Radius { c: right, value: r },
+        ConstraintKind::Radius { c: left, value: r },
+        ConstraintKind::PointLineDistance { p: b0, l: a, value: 2.0 * r },
+        ConstraintKind::Tangent { a, b: right },
+    ] {
+        sk.add_constraint(kind, None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::Distance { p: x0, q: x1, value: length }, None).unwrap();
+    let dimension = sk.constraints.len() - 1;
+    (sk, dimension, [[lc, b0, a0], [rc, a1, b1]])
+}
+
+/// #44664: the radius and the width make the upper joints tangent, a double root, and a solve that
+/// stopped at its residual left them 1e-4 mm beside the place right above the centre. A sketch
+/// that reads the arc (its middle, level with its centre) could then not be solved.
+#[test]
+fn a_slot_made_longer_keeps_its_ends_joints_right_above_and_below_the_centre() {
+    for (r, length) in [(10.0, 200.0), (2.0, 30.0), (50.0, 400.0)] {
+        for longer in [0.1, 1.0, 20.0, 200.0] {
+            let (mut sk, dimension, ends) = slot(length, r);
+            assert!(solve(&mut sk).ok());
+            let old = sk.driving_values();
+            sk.constraints[dimension].kind.set_value(length + longer);
+            let report = solve_after_value_edit(&mut sk, &old);
+            assert!(report.ok(), "{r} {length} {longer}: {report:?}");
+            for [centre, first, second] in ends {
+                for joint in [first, second] {
+                    let off = (sk.points[joint].pos.x - sk.points[centre].pos.x).abs();
+                    assert!(off < 1e-6, "{r} {length} {longer}: a joint is {off:.2e} mm beside its centre");
+                }
+            }
+        }
+    }
+}
