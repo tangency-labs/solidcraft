@@ -61,10 +61,6 @@ fn invalid(what: impl Into<String>) -> KernelError {
     KernelError::Invalid(what.into())
 }
 
-fn v3(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0], p[1], p[2])
-}
-
 /// `body` repaired as the module says, with what was done. Refused (with why) when nothing
 /// applies: SMLib takes it and it has no free edges, or its only free edges bound holes and
 /// `patch_holes` is off (the report's holes are then in the message).
@@ -868,25 +864,17 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
 
 /// The hole a loop of free edges bounds, and how a patch would meet the faces around it:
 /// positional (G0 — the loop's plane when planar, else a smooth height field over it) when every
-/// face around it is a plane, else tangent (G1) to them. Forcing G1 along planar walls that meet
-/// the opening at an angle turns a slightly bowed or twisted rim into a tall dome.
+/// face around it is flat, a plane or a spline whose control net lies in one
+/// ([`solidcore_ops::face_surface::support_plane`]), else tangent (G1) to them. Forcing G1 along flat
+/// walls that meet the opening at an angle turns it into a tall dome.
 fn hole(r: &Brep, edges: &[u32]) -> Hole {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
     faces.sort_unstable();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
-    let planes = !faces.is_empty() && faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
+    let planes = !faces.is_empty()
+        && faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| solidcore_ops::face_surface::support_plane(&face.surface).is_some()));
     Hole { faces, edges: at, continuity: if planes { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
-}
-
-/// A plane surface's point and unit normal.
-fn plane_of(s: &b::Surface) -> Option<(Vec3, Vec3)> {
-    let (o, u, v) = match s {
-        b::Surface::Plane { origin, u_axis, v_axis } => (v3(*origin), v3(*u_axis), v3(*v_axis)),
-        b::Surface::PlaneThrough { origin, u_point, v_point } => (v3(*origin), v3(*u_point) - v3(*origin), v3(*v_point) - v3(*origin)),
-        _ => return None,
-    };
-    Some((o, u.cross(v).normalized()?))
 }
 
 /// Each hole as the refusal names it; with `patch_asked`, the reason its patch failed too.
@@ -1024,6 +1012,10 @@ mod tests {
     use crate::{box_solid, copy_faces, measure, stitch, transform};
     use cad_geom::det::DetMath;
 
+    fn v3(p: [f64; 3]) -> Vec3 {
+        Vec3::new(p[0], p[1], p[2])
+    }
+
     /// The six faces of a 10 × 20 × 30 box, each its own surface body: bottom, top, then the sides.
     fn box_faces() -> Vec<Body> {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
@@ -1153,6 +1145,90 @@ mod tests {
         comes_back(&cut(&block, &drill), &[[20.0, 2.0, 5.0]], 2);
     }
 
+    /// `solid` with its faces `faces` on their NURBS forms, as another program's file may hold them.
+    fn on_splines(solid: &Body, faces: &[usize]) -> Body {
+        use solidcraft_kernel_api::nets::ControlNets;
+        let (made, report) = crate::backend::Solidcore.convert_to_nurbs(solid, faces).unwrap();
+        assert_eq!(report.len(), faces.len());
+        for &f in faces {
+            assert!(matches!(made.record().faces[f].surface, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "face {f}");
+        }
+        made
+    }
+
+    /// `solid` without its faces `gone`.
+    fn without(solid: &Body, gone: &[usize]) -> Body {
+        let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
+        let open = copy_faces(solid, &kept).unwrap();
+        assert_eq!(open.face_count() + gone.len(), solid.face_count());
+        open
+    }
+
+    /// #44226: a box whose flat walls are splines got a dome in its opening, not a flat face: the
+    /// reported one 7 219 913.8 mm³ instead of 287.1721 · 206.5467 · 83.927.
+    #[test]
+    fn a_missing_flat_face_between_flat_splines_comes_back_flat() {
+        // Every single face, and each pair of opposite ones, of boxes square and turned, from
+        // 0.001 mm thin to 20 m long, near the origin and away from it.
+        let boxes: [(Vec3, Vec3, f64); 4] = [
+            (Vec3::new(158.8686, -121.3644, 0.0), Vec3::new(287.1721, 206.5467, 83.927), 0.2),
+            (Vec3::ZERO, Vec3::new(40.0, 24.0, 10.0), 0.2),
+            (Vec3::ZERO, Vec3::new(40.0, 24.0, 0.001), 0.0001),
+            (Vec3::new(-3000.0, 500.0, 100.0), Vec3::new(20_000.0, 5_000.0, 3_000.0), 0.2),
+        ];
+        let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+        for (at, size, gap) in boxes {
+            let block = box_solid(at, at + size).unwrap();
+            let turned = transform(&block, Vec3::ZERO, Vec3::ZERO, axis, std::f64::consts::FRAC_PI_6).unwrap();
+            for planes in [&block, &turned] {
+                let all: Vec<usize> = (0..planes.face_count()).collect();
+                let middles: Vec<Vec3> = all.iter().map(|&f| on_face(planes, f)).collect();
+                let normals: Vec<Vec3> = all.iter().map(|&f| planes.face_plane(f).map(|p| p.x.cross(p.y)).unwrap()).collect();
+                let opposite = |f: usize| all.iter().copied().find(|&g| g != f && normals[f].dot(normals[g]).abs() > 0.5).unwrap();
+                // Every wall a spline, then a plane beside splines and a spline beside planes.
+                for converted in [all.clone(), vec![0, 2, 4], vec![1]] {
+                    let solid = on_splines(planes, &converted);
+                    for (f, middle) in middles.iter().enumerate() {
+                        for gone in [vec![f], vec![f, opposite(f)]] {
+                            let case = format!("size {size:?}, splines {converted:?}, missing {gone:?} at {middle:?}");
+                            let (fixed, report) = repair(&without(&solid, &gone), &RepairOptions { gap, patch_holes: true, heal_first: true })
+                                .unwrap_or_else(|e| panic!("{case}: {e}"));
+                            assert!(report.closed && report.modelling && report.check.is_none(), "{case}: {report:?}");
+                            assert_eq!(report.holes.len(), gone.len(), "{case}: {report:?}");
+                            assert!(report.holes.iter().all(|h| h.patched && h.continuity == Continuity::G0), "{case}: {report:?}");
+                            assert_eq!(fixed.face_count(), 6, "{case}");
+                            let got = measure(&fixed).unwrap();
+                            let volume = size.x * size.y * size.z;
+                            let area = 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x);
+                            assert!((got.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} against {volume}", got.volume);
+                            assert!((got.area - area).abs() < 1e-6 * area, "{case}: area {} against {area}", got.area);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only flat walls let an opening be closed without meeting them smoothly: beside a curved
+    /// spline the patch stays tangent, whatever its rim, and beside a mix of the two as well.
+    #[test]
+    fn an_opening_beside_a_curved_spline_still_calls_for_a_tangent_patch() {
+        // A plate with one round end: flat walls and a curved one round the missing top.
+        let slab = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let rounded = crate::boolean(&slab, &bore(40.0, 10.0, 0.0, 10.0, 10.0), crate::BoolOp::Union).unwrap().unwrap();
+        for solid in [bore(0.0, 0.0, 0.0, 5.0, 10.0), rounded] {
+            let all: Vec<usize> = (0..solid.face_count()).collect();
+            let splines = on_splines(&solid, &all);
+            let top = crate::surfaces::nearest_face(&splines, Vec3::new(1.0, 1.0, 10.0)).unwrap();
+            for part in [&solid, &splines] {
+                let open = without(part, &[top]);
+                let edges = free_edges(open.record()).unwrap();
+                assert!(!edges.is_empty());
+                assert_eq!(hole(open.record(), &edges).continuity, Continuity::G1);
+            }
+        }
+    }
+
     #[test]
     fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
         let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
@@ -1243,6 +1319,17 @@ mod tests {
         let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
         let mesh_z_max = m.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
         assert!((mesh_z_max - 10.001).abs() < 0.01, "twisted: mesh z_max={mesh_z_max:.6}, expected ~10.001");
+
+        // #44226: the same rim on the same walls held as splines: closed near it as well, and not
+        // made flat.
+        let splines = on_splines(&open, &(0..open.face_count()).collect::<Vec<_>>());
+        let (fixed, report) = repair(&splines, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling && report.check.is_none(), "twisted splines: {report:?}");
+        assert_eq!(report.holes.iter().map(|h| h.continuity).collect::<Vec<_>>(), [Continuity::G0], "twisted splines: {report:?}");
+        let bent = |f: &b::Face| solidcore_ops::face_surface::support_plane(&f.surface).is_none();
+        assert_eq!(fixed.record().faces.iter().filter(|f| bent(f)).count(), 1, "the twisted rim's patch is not flat");
+        let got = measure(&fixed).unwrap().volume;
+        assert!((got - want).abs() < 1e-3 * want, "twisted splines: got {got:.6}, want {want:.6}");
     }
 
     /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and

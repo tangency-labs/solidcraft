@@ -1,0 +1,1 @@
+exchange: Repair Part closes a flat opening between flat spline faces with a flat face, as it does between planes, not with a dome (#44226)

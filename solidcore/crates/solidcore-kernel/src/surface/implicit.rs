@@ -1282,7 +1282,26 @@ pub fn plane_of_net(form: &BSplineSurface) -> Result<Option<Implicit>> {
     let Some(&across) = points.iter().max_by(off) else {
         return Ok(None);
     };
-    let Ok(normal) = chord.cross(across - origin).unitize() else {
+    let across = across - origin;
+    let Ok(normal) = chord.cross(across).unitize() else {
+        return Ok(None);
+    };
+    let plane = Implicit::Plane { origin, normal };
+    if lies_on(form, &plane)? {
+        return Ok(Some(plane));
+    }
+    // Across a narrow strip both chords run nearly along it, and the rounding of their product
+    // tilts the normal along the strip: one 40 long and 0.001 wide lay 1e-10 off its own plane
+    // (#44226). Taken from the part of `across` square to the chord, the normal is square to the
+    // chord to rounding, and what error that part has tilts it about the chord alone, where the
+    // net is only as wide as that part.
+    let Ok(along) = chord.unitize() else {
+        return Ok(None);
+    };
+    let Ok(square) = (across - along * across.dot(along)).unitize() else {
+        return Ok(None);
+    };
+    let Ok(normal) = along.cross(square).unitize() else {
         return Ok(None);
     };
     let plane = Implicit::Plane { origin, normal };
@@ -6452,6 +6471,70 @@ mod tests {
             uv_domain: None,
         })
         .unwrap()
+    }
+
+    /// #44226: the plane of a narrow strip is found however its corners come and lie, and a strip
+    /// whose corner is lifted off it is none. The normal from the two long chords of the first one
+    /// lay 1e-10 off it at the far end.
+    #[test]
+    fn a_narrow_flat_strip_lies_in_a_plane() {
+        let on = |corners: [Vec3; 4]| {
+            let found = plane_of_net(&bilinear(corners.map(Vec3::to_array))).unwrap();
+            found.map(|a| match a {
+                Implicit::Plane { normal, .. } => normal,
+                _ => panic!("{a:?}"),
+            })
+        };
+        // The wall 40 long and 0.001 high of a box turned 30 degrees about (1, 2, 3).
+        let wall = [
+            [
+                0.000_295_970_083_958_616_2,
+                -7.621_293_686_382_878e-5,
+                0.000_952_151_929_923_013_8,
+            ],
+            [
+                35.024_096_682_077_39,
+                16.801_167_423_040_383,
+                -9.541_143_842_719_384,
+            ],
+            [0.0; 3],
+            [
+                35.023_800_711_993_43,
+                16.801_243_635_977_244,
+                -9.542_095_994_649_307,
+            ],
+        ]
+        .map(Vec3::from_array);
+        assert!(on(wall).is_some());
+        // Strips along and across the orthonormal thirds, near the origin and off it.
+        let [u, v, n] = [[1.0, 2.0, 2.0], [2.0, 1.0, -2.0], [-2.0, 2.0, -1.0]]
+            .map(|a| Vec3::from_array(a) / 3.0);
+        for at in [Vec3::ZERO, Vec3::new(158.8686, -121.3644, 83.927)] {
+            for (long, wide) in [(40.0, 1e-3), (24.0, 1e-2), (20_000.0, 1e-3), (300.0, 200.0)] {
+                let corner = |i: f64, j: f64| at + u * (long * i) + v * (wide * j);
+                let c = [
+                    corner(0.0, 0.0),
+                    corner(1.0, 0.0),
+                    corner(0.0, 1.0),
+                    corner(1.0, 1.0),
+                ];
+                // From each corner, and with the rows and columns changed over.
+                for [a, b, c, d] in [
+                    [c[0], c[1], c[2], c[3]],
+                    [c[1], c[0], c[3], c[2]],
+                    [c[2], c[3], c[0], c[1]],
+                    [c[3], c[1], c[2], c[0]],
+                ] {
+                    let case = format!("{long} x {wide} at {at:?}");
+                    let found = on([a, b, c, d]).unwrap_or_else(|| panic!("{case}"));
+                    // Square to the strip's length to the rounding of its corners.
+                    let far = f64::EPSILON * (long + at.length()) * 16.0;
+                    assert!(found.dot(u).abs() * long <= far, "{case}: {found:?}");
+                    let lifted = d + n * (1e-9 * (long + at.length()));
+                    assert_eq!(on([a, b, c, lifted]), None, "{case}");
+                }
+            }
+        }
     }
 
     /// #30689 review: the unit circle about the Z axis turns into the unit sphere, whose

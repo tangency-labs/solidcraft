@@ -1580,7 +1580,6 @@ crates/kernel-solidcore/src/prism_measure.rs:wall_supports_cap components=5,cros
 crates/kernel-solidcore/src/repair.rs:choose_sweep_axis components=6
 crates/kernel-solidcore/src/repair.rs:hole dot=1
 crates/kernel-solidcore/src/repair.rs:pair_up_linear components=6
-crates/kernel-solidcore/src/repair.rs:plane_of cross=1,normalized=1
 crates/kernel-solidcore/src/repair.rs:plane_through cross=1,normalized=1
 crates/kernel-solidcore/src/sew.rs:Builder::surface cross=3,normalized=4
 crates/kernel-solidcore/src/sew.rs:EdgeSpec::start_dir normalized=1

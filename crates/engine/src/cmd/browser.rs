@@ -5053,6 +5053,31 @@ mod tests {
         assert!(back.iter().any(|n| n == "KB") && back.iter().any(|n| n == "KB (K:2)"), "{back:?}");
     }
 
+    /// #44226, the commands of its report: a box on flat splines without its top came back with a
+    /// dome on it, 7 219 913.8 mm³ instead of 287.1721 · 206.5467 · 83.927.
+    #[test]
+    fn repair_part_closes_a_box_of_flat_splines_with_a_flat_face() {
+        let faces = json!([
+            [168.8686, -111.3644, 83.927],
+            [168.8686, -111.3644, 0],
+            [158.8686, -18.0911, 41.9635],
+            [446.0407, -18.0911, 41.9635],
+            [302.4547, -121.3644, 41.9635],
+            [302.4547, 85.1823, 41.9635]
+        ]);
+        let mut s = Session::default();
+        let size = json!({"body_name": "P", "corner": [158.8686, -121.3644, 0], "length": 287.1721, "width": 206.5467, "height": 83.927});
+        run(&mut s, "solid.box", size);
+        run(&mut s, "surface.convert_to_nurbs", json!({"body": "P", "faces": faces}));
+        run(&mut s, "face.delete", json!({"body": "P", "faces": [[168.8686, -111.3644, 83.927]], "heal": false}));
+        run(&mut s, "body.repair", json!({"body": "P", "patch_holes": true}));
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert!(!body.is_surface() && body.face_count() == 6, "{} faces", body.face_count());
+        let (got, want) = (solidcraft_kernel::measure(body).unwrap().volume, 287.1721 * 206.5467 * 83.927);
+        assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+    }
+
     /// Repair takes a placed copy's name (`KB (K:2)`) for the body it shows, as Rename does.
     #[test]
     fn repair_part_takes_a_placed_copys_name() {
