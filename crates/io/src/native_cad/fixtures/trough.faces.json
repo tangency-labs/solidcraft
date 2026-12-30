@@ -1,0 +1,13 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. No colours are set. The two ends and the two rims are flat; the file holds them as splines.",
+  "bodies": [
+    {"volume": 981.066712829, "by_hand": "end · 20", "faces": [
+      {"surface": "other", "kind_in_file": "parabola extruded along Z", "points": [[0, 0, 10], [6, 1.8, 4], [-8, 3.2, 15]], "area": 459.117429879, "centre": [0.0, 1.830287243, 10.0], "by_hand": "L = 10·(√2 + asinh 1), the parabola's length; 20·L; centre y 100·I/L, I = (3√2 − asinh 1)/8"},
+      {"surface": "other", "kind_in_file": "offset surface, 2 mm outside the extruded parabola", "points": [[0, -2, 10], [7.028991511, 0.085014149, 4.0], [-9.249390095, 1.638262381, 15.0]], "area": 521.94928295, "centre": [0.0, 0.024945766, 10.0], "by_hand": "L = 10·(√2 + asinh 1), the parabola's length; 20·(L + 2·π/2), as its tangent turns by π/2; centre y (100·I − 20 − 5π − 4√2)/(L + π)"},
+      {"surface": "plane", "normal": [0.707106781, 0.707106781, 0.0], "held_as": "spline", "area": 40, "centre": [10.707106781, 4.292893219, 10.0], "by_hand": "2·20"},
+      {"surface": "plane", "normal": [-0.707106781, 0.707106781, 0.0], "held_as": "spline", "area": 40, "centre": [-10.707106781, 4.292893219, 10.0], "by_hand": "2·20"},
+      {"surface": "plane", "normal": [0, 0, -1], "held_as": "spline", "area": 49.053335641, "centre": [0.0, 0.908245637, 0.0], "by_hand": "L = 10·(√2 + asinh 1), the parabola's length; 2·L + 2²/2·π/2; centre y (200·I − 20 − 5π − 8√2/3) / area"},
+      {"surface": "plane", "normal": [0, 0, 1], "held_as": "spline", "area": 49.053335641, "centre": [0.0, 0.908245637, 20.0], "by_hand": "as the other end"}
+    ]}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. No colours are set. The curved face is a paraboloid, z = r²/20 about the line x = 30, y = 0.",
+  "bodies": [
+    {"volume": 785.398163397, "by_hand": "π·r²·h/2", "faces": [
+      {"surface": "plane", "normal": [0, 0, 1], "area": 314.159265359, "centre": [30.0, 0.0, 5.0], "by_hand": "π·10²"},
+      {"surface": "other", "kind_in_file": "surface of revolution of a parabola", "points": [[30, 0, 0], [35, 0, 1.25], [30, -5, 1.25], [26, 3, 1.25], [30, 8, 3.2], [40, 0, 5]], "area": 382.944881515, "centre": [30.0, 0.0, 2.640754482], "by_hand": "paraboloid: (π·r / 6h²)·((r² + 4h²)^1.5 − r³), r = 10, h = 5; centre z = ∫z·r·√(1+(r/10)²)dr / ∫r·√(1+(r/10)²)dr with z = r²/20"}
+    ]}
+  ]
+}
