@@ -81,14 +81,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         ui_kit::settings_section(ui, "joint_move", tr!(app, "joint_move.settings"), |ui| {
             tool_group(ui, "", ui_kit::paint_assembly_move, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let response = setting::assembly_move_handles(app, ui).backing_on_hover_text(tr!(app, "joint_move.legacy_hint"));
-                    crate::scenario::publish_target("prefs:assembly_move_handles", response.rect);
-                    crate::scenario::publish_target("dialog:Use joint motion handles for assembly Move", response.rect);
-                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
-                        ui_kit::help_icon(ui, tr!(app, "joint_move.legacy_hint"));
-                    }
-                });
                 let response = setting::drive_joints_ghost(app, ui);
                 crate::scenario::publish_target("prefs:drive_joints_ghost", response.rect);
                 ui.horizontal_wrapped(|ui| {
@@ -166,7 +158,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            // The label and the help icon beside it.
+            let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.drag_arrow_size")) + t.space_16 + t.space_4;
+            ui_kit::settings_form(ui, label_width, |ui| {
+                drag_arrow_size(app, ui);
+            });
         });
+    });
+}
+
+/// How large the arrows that drag a value in the view are, shown and typed in percent (#38924).
+fn drag_arrow_size(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.drag_arrow_size"), tr!(app, "prefs.drag_arrow_size_note"), |ui| {
+        let scales = crate::canvas::ARROW_SCALES;
+        let mut percent = app.preferences.drag_arrow_scale * 100.0;
+        let options = ui_kit::Slider { step: Some(25.0), format: |v| format!("{v:.0}%"), ..Default::default() };
+        let response = ui_kit::slider(ui, &mut percent, scales.start() * 100.0..=scales.end() * 100.0, options);
+        if response.changed() {
+            app.preferences.drag_arrow_scale = (percent / 100.0).clamp(*scales.start(), *scales.end());
+        }
+        crate::scenario::publish_rect("prefs:drag_arrow_size", response.rect);
     });
 }
 

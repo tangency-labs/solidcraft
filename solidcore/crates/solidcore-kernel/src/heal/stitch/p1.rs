@@ -85,6 +85,8 @@
 //!   is `topology::brep::p2::notify` on an empty notify state (no B-rep cache, no
 //!   attribute state on the heal path).
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p1::MergeState;
 use crate::boolean::merge::p2::MergeOperand;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
@@ -119,6 +121,7 @@ use crate::topology::{
 use crate::{Result, SolidError};
 
 use super::p2::{ClosedGap, ClosedGapKind};
+use super::parted::JoinFirst;
 
 const OP: &str = "heal::stitch::p1";
 /// The operation of the `SM_API` entry points' `SM_ERR_INVALID_INPUT` (null arguments).
@@ -616,6 +619,7 @@ fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
 ///
 /// Those of the curve evaluation (upstream then reports not interior); a null curve or
 /// vertex pointer upstream dereferences.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) -> Result<bool> {
     // Check common simple case first. Note, negative tol excludes the ends.
     let domain = edge::interval(b, e)?;
@@ -647,10 +651,7 @@ pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) ->
         return Ok(false);
     }
     let v = vertex_of(edge::other_vertex(b, e, Some(v))?)?;
-    if crv_pt.distance(vertex::point(b, v)?) <= tol {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!(crv_pt.distance(vertex::point(b, v)?) <= tol))
 }
 
 /// Why [`test_and_split_edge`] did not split (`sReasonType`).
@@ -1028,8 +1029,9 @@ pub struct Stitch<'c> {
     /// A face use the caller knows to lie outside the one solid whose faces are stitched,
     /// which are alone in the B-rep. The glue that closes the solid's shell splits the
     /// infinite region and makes the half this face use is in the infinite one, with no
-    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end searches as ever
-    /// (`do_region_nesting`). Not upstream, whose closing glue searches for the half.
+    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end (`do_region_nesting`) reads the
+    /// infinite region off it too where the B-rep is then that one closed solid, and
+    /// searches as ever otherwise. Not upstream, whose closing glue and end search.
     pub(crate) outside: Option<FaceuseId>,
     /// Validate pointers after stitching in validating builds (`m_bValidateResult`).
     pub validate_result: bool,
@@ -1066,6 +1068,21 @@ pub struct Stitch<'c> {
     /// edges are not squeezed). For sheets that are each the image of a face of one valid
     /// body (the offset executive's), whose vertices an edge joins are two by construction.
     pub(crate) keep_edge_ends: bool,
+    /// Two loose copies of each known shared edge, in both directions. Only the
+    /// solid stitch uses these pairs: it neither splits nor squeezes the edges.
+    pub(crate) edge_pairs: Option<&'c BTreeMap<EdgeId, EdgeId>>,
+    /// Not upstream (#37170): where a squeeze leaves its kept vertex short of the edge ends
+    /// moved onto it, the vertex's tolerance grows to state the gap once, when the stitch
+    /// ends ([`Stitch::state_squeezed`]; default `FALSE`; the Sew at a requested gap limit
+    /// sets it). Construction stitches leave the squeeze as upstream's.
+    pub(crate) state_squeezed_gaps: bool,
+    /// Not upstream (#37170): the vertices squeezed edges' ends now stand at, each with a
+    /// bound on how far those ends came, until [`Stitch::state_squeezed`].
+    squeezed: Vec<(VertexId, f64)>,
+    /// Not upstream (tangency-labs/solidcraft#38412): the faces to join at their seam before any
+    /// other pair is, where more than two sheets end on one curve and the order the edges are
+    /// stored in would choose; empty by default, and then the gluing is upstream's.
+    pub join_first: Vec<JoinFirst>,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1200,12 +1217,68 @@ impl<'c> Stitch<'c> {
         keep: VertexId,
         delete: VertexId,
         wire: Option<&[EdgeId]>,
+        scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
-        if let Some(edits) = self.edits.as_deref_mut() {
-            edits.glue_vertices(k, b, keep, delete, wire)
+        // (not upstream, #37170: a squeeze's ends at `delete` go on to `keep`)
+        let carried = if self.squeezed.iter().any(|&(v, _)| v == delete) {
+            Some(vertex::point(b, keep)?.distance(vertex::point(b, delete)?))
         } else {
-            glue_vertices(k, b, keep, delete, wire)
+            None
+        };
+        if let Some(edits) = self.edits.as_deref_mut() {
+            edits.glue_vertices(k, b, keep, delete, wire)?;
+        } else if let Some(env) = scope {
+            crate::topology::brep::p3::ready_for_next_edit(b, env);
+            crate::topology::brep::p5::glue_with_notifications(
+                k,
+                b,
+                Some(keep),
+                Some(delete),
+                wire,
+                Some(env),
+            )?;
+        } else {
+            glue_vertices(k, b, keep, delete, wire)?;
         }
+        if let Some(distance) = carried {
+            self.carry_squeezed(delete, keep, distance);
+        }
+        Ok(())
+    }
+    /// Not upstream (#37170): the squeezed ends at `from` are now at `to`, `distance` away.
+    fn carry_squeezed(&mut self, from: VertexId, to: VertexId, distance: f64) {
+        for (v, moved) in &mut self.squeezed {
+            if *v == from {
+                *v = to;
+                *moved += distance;
+            }
+        }
+    }
+    /// Not upstream (#37170): at the end of a stitch, each vertex a squeeze left short of
+    /// its edge ends grows to state the gap ([`vertex::cover_squeezed_ends`]). A vertex
+    /// whose tolerance already covers its ends, as the stitch's joins leave most, keeps it.
+    /// Stating the gap at the squeeze instead would let a later vertex glue add its
+    /// distance on top, and a later cut near the corner would be refused.
+    ///
+    /// # Errors
+    ///
+    /// `outcome`'s; [`SolidError::NotFound`] for a dangling id.
+    pub(crate) fn state_squeezed<T>(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        outcome: Result<T>,
+    ) -> Result<T> {
+        let squeezed = core::mem::take(&mut self.squeezed);
+        if outcome.is_ok() {
+            for (v, moved) in squeezed {
+                // (a vertex removed since, with its faces, has nothing to state)
+                if b.vertex(v).is_ok() {
+                    vertex::cover_squeezed_ends(k, b, v, moved)?;
+                }
+            }
+        }
+        outcome
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_remove_faces(
@@ -1232,6 +1305,7 @@ impl<'c> Stitch<'c> {
         half: InfiniteHalf,
         delete: EdgeId,
         inside: Option<&[FaceuseId]>,
+        run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         // (not upstream, #18166: the join's pending cover, taken before the glue deletes
         // `delete`; see `JoinCover`)
@@ -1243,6 +1317,8 @@ impl<'c> Stitch<'c> {
         // (an edit context's glue searches at each closed shell, as upstream)
         if let Some(edits) = self.edits.as_deref_mut() {
             edits.glue_edges(k, b, keep, orientation, dist, nest, delete, inside)?;
+        } else if let Some(run) = run {
+            run.glue(k, b, keep, orientation, dist, nest, half, delete, inside)?;
         } else {
             glue_edges_searching(k, b, keep, orientation, dist, nest, half, delete, inside)?;
         }
@@ -1284,7 +1360,9 @@ impl<'c> Stitch<'c> {
     /// final trims and faces: each live edge's tolerance is raised to cover the proved
     /// distance of its curve from each face a join gave it that holds none of its trims
     /// ([`crate::topology::edgeuse::p3::cover_joined_faces`]). A trim set or fitted after the
-    /// join raised the tolerance for its own face when it was set, so only trimless faces
+    /// join raised the tolerance for its own face when it was set, and one the edge brought
+    /// into the stitch is covered by the stitch's entry points
+    /// ([`crate::topology::edgeuse::p3::cover_joined_trims`]), so only trimless faces
     /// are covered here, against the faces and curve the operation ends with. `outcome` is
     /// the operation's; after a failure the covers still run (the joins made stand), unless
     /// it was cancelled or unported, and the failure is returned.
@@ -1345,12 +1423,35 @@ impl<'c> Stitch<'c> {
         b: &mut Brep,
         e: Option<EdgeId>,
         keep: VertexId,
+        scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
+        // Not upstream (#37170): the other vertex's edges now end at `keep`, a squeezed
+        // edge's length away; [`Stitch::state_squeezed`] states that gap if it is left.
+        let gone = match e {
+            Some(e) if self.state_squeezed_gaps => edge::other_vertex(b, e, Some(keep))?,
+            _ => None,
+        };
+        let moved = match gone {
+            Some(gone) => {
+                let distance = vertex::point(b, keep)?.distance(vertex::point(b, gone)?);
+                Some((gone, distance, distance + vertex::tolerance(b, gone)?))
+            }
+            None => None,
+        };
         if let Some(edits) = self.edits.as_deref_mut() {
-            edits.squeeze_edge(k, b, e, keep)
+            edits.squeeze_edge(k, b, e, keep)?;
+        } else if let Some(env) = scope {
+            let e = e.ok_or_else(|| null_defect(SQUEEZE_OP, NO_SQUEEZE_EDGE))?;
+            crate::topology::brep::p3::ready_for_next_edit(b, env);
+            crate::topology::brep::p3::squeeze_edge(k, b, env, e, keep)?;
         } else {
-            squeeze_edge_to(k, b, e, keep)
+            squeeze_edge_to(k, b, e, keep)?;
         }
+        if let Some((gone, distance, moved)) = moved {
+            self.carry_squeezed(gone, keep, distance);
+            self.squeezed.push((keep, moved));
+        }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_split_edge(
@@ -1447,6 +1548,10 @@ impl<'c> Stitch<'c> {
             remove_laminar_slivers: false,
             strict_tolerance: false,
             keep_edge_ends: false,
+            edge_pairs: None,
+            state_squeezed_gaps: false,
+            squeezed: Vec::new(),
+            join_first: Vec::new(),
             report_gaps: None,
             pending_covers: Vec::new(),
         }
@@ -1783,9 +1888,9 @@ impl<'c> Stitch<'c> {
                     }
                     let (keep, other) = if c.keep_first { (v0, v1) } else { (v1, v0) };
                     if do_squeeze {
-                        self.edit_squeeze_edge(k, b, squeeze_edge, keep)?;
+                        self.edit_squeeze_edge(k, b, squeeze_edge, keep, None)?;
                     } else if do_glue {
-                        self.edit_glue_vertices(k, b, keep, other, Some(&wire_edges))?;
+                        self.edit_glue_vertices(k, b, keep, other, Some(&wire_edges), None)?;
                     }
                 }
 
@@ -2271,7 +2376,7 @@ impl<'c> Stitch<'c> {
             let old_tol = vertex::tolerance(b, vtx2_to_glue)?;
             let s_lii = at1(&sorted1, lii_to_glue)?;
             let s_ljj = at1(&sorted2, ljj_to_glue)?;
-            match self.edit_glue_vertices(k, b, vtx1, vtx2_to_glue, None) {
+            match self.edit_glue_vertices(k, b, vtx1, vtx2_to_glue, None, None) {
                 Ok(()) => {}
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(e) => {
@@ -2502,6 +2607,7 @@ impl<'c> Stitch<'c> {
                         self.do_region_nesting,
                         InfiniteHalf::Searched,
                         test_e,
+                        None,
                         None,
                     ) {
                         Ok(()) => {
@@ -2734,31 +2840,86 @@ pub(crate) fn glue_edges_searching(
     delete: EdgeId,
     inside_faceuses: Option<&[FaceuseId]>,
 ) -> Result<()> {
-    // (not upstream) with `b`'s own attributes, given back afterwards, and the kernel's
-    // reused record map (the same records a fresh state has)
-    let (tag, records) = take_arena_records(k, b);
-    let serial = k.context.issued_brep_serial(b.notify_identity());
-    let mut state =
-        crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_reusing(records, b, serial);
-    let r = Context::with_notification_context(k, |k, context| {
-        let mut env = state.env(Some(context));
-        crate::topology::brep::p7::glue_edges_general_searching(
-            k,
-            b,
-            Some(keep),
-            orientation,
-            dist,
-            do_region_nesting,
-            half,
-            Some(delete),
-            inside_faceuses,
-            &mut env,
-        )
-    });
-    let restored = state.restore_attributes(b);
-    k.arena_notify_records = (tag, state.into_records());
-    r??;
+    let mut run = EdgeGlues::begin(k, b);
+    let r = run.glue(
+        k,
+        b,
+        keep,
+        orientation,
+        dist,
+        do_region_nesting,
+        half,
+        delete,
+        inside_faceuses,
+    );
+    let restored = run.end(k, b);
+    r?;
     restored
+}
+
+/// The notification state of a run of edge glues of one B-rep, each as
+/// [`glue_edges_searching`] makes it: with the B-rep's own attributes, given back when the run
+/// ends, and the kernel's reused record map (the same records a fresh state has). Not
+/// upstream, whose attributes live on the objects: giving them back looks at every attributed
+/// object of the B-rep, so a sew of many tagged sheets does it once for its glues, not once
+/// for each. Between [`Self::begin`] and [`Self::end`] the B-rep holds no attributes.
+pub(crate) struct EdgeGlues {
+    tag: std::sync::Weak<()>,
+    state: crate::topology::brep::p2::ArenaNotifyState,
+}
+
+impl EdgeGlues {
+    /// Takes `b`'s attributes for the run. The caller [`Self::end`]s it whatever its glues
+    /// return.
+    pub(crate) fn begin(k: &mut Kernel, b: &mut Brep) -> Self {
+        let (tag, records) = take_arena_records(k, b);
+        let serial = k.context.issued_brep_serial(b.notify_identity());
+        let state = crate::topology::brep::p2::ArenaNotifyState::with_attributes_of_reusing(
+            records, b, serial,
+        );
+        Self { tag, state }
+    }
+
+    /// One glue of the run ([`glue_edges_searching`]).
+    #[allow(clippy::too_many_arguments)] // upstream's arguments
+    pub(crate) fn glue(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        keep: EdgeId,
+        orientation: OrientType,
+        dist: f64,
+        do_region_nesting: bool,
+        half: InfiniteHalf,
+        delete: EdgeId,
+        inside_faceuses: Option<&[FaceuseId]>,
+    ) -> Result<()> {
+        let serial = k.context.issued_brep_serial(b.notify_identity());
+        self.state.ready_for_next_edit(b, serial);
+        let state = &mut self.state;
+        Context::with_notification_context(k, |k, context| {
+            let mut env = state.env(Some(context));
+            crate::topology::brep::p7::glue_edges_general_searching(
+                k,
+                b,
+                Some(keep),
+                orientation,
+                dist,
+                do_region_nesting,
+                half,
+                Some(delete),
+                inside_faceuses,
+                &mut env,
+            )
+        })?
+    }
+
+    /// Gives `b` its attributes back, and the kernel its record map.
+    pub(crate) fn end(mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        let restored = self.state.restore_attributes(b);
+        k.arena_notify_records = (self.tag, self.state.into_records());
+        restored
+    }
 }
 
 /// The kernel's reused arena record map for `b` ([`Kernel::arena_notify_records`]) and

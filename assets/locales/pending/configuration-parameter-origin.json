@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "config.parameter_origin": "{parameter} ({feature}، {input})"
+  },
+  "de": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
+  "en": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
+  "he": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
+  "ja": {
+    "config.parameter_origin": "{parameter} ({feature}、{input})"
+  },
+  "ko": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
+  "vi": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})"
+  },
+  "zh": {
+    "config.parameter_origin": "{parameter} ({feature}，{input})"
+  }
+}

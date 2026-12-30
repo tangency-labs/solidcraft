@@ -120,6 +120,11 @@ impl Island {
 }
 
 impl Aperture {
+    /// A round aperture's diameter in file units, when the aperture is a circle.
+    pub(crate) fn round_diameter(&self) -> Option<f64> {
+        self.round.map(|r| r * 2.0)
+    }
+
     /// Vertices kept for its shape: outer contours and holes.
     pub(crate) fn vertex_count(&self) -> usize {
         self.islands
@@ -416,6 +421,39 @@ impl Area {
         }
     }
 
+    /// Erase a clear shape: what lies under its material goes, and what lies under its holes
+    /// stays, since a hole shows whatever is beneath it.
+    pub fn erase(&mut self, clear: &Island) {
+        let kept: Vec<Island> = clear.holes.iter().flat_map(|h| self.within(h)).collect();
+        self.cut(&clear.outer);
+        // (`add` joins them where a broken file's holes overlap)
+        for island in kept {
+            self.add(island);
+        }
+    }
+
+    /// The material inside a contour, less the islands' own holes.
+    fn within(&mut self, p: &Pline) -> Vec<Island> {
+        let Some(e) = p.extents() else { return Vec::new() };
+        let bounds = (Vec2::new(e.min_x, e.min_y), Vec2::new(e.max_x, e.max_y));
+        let mut out = Vec::new();
+        for k in self.overlapping(bounds) {
+            let Some(island) = self.islands.get(k) else { continue };
+            let both = island.outer.boolean(p, BooleanOp::And).pos_plines;
+            let mut pieces: Vec<Island> =
+                both.into_iter().map(|q| q.pline).filter(|q| q.area().abs() > MIN_AREA).filter_map(|q| Island::new(q, Vec::new())).collect();
+            for h in &island.holes {
+                let mut left = Vec::new();
+                for piece in pieces {
+                    cut_island(piece, h, &mut self.failed, &mut left);
+                }
+                pieces = left;
+            }
+            out.extend(pieces);
+        }
+        out
+    }
+
     /// The islands as closed contours: each outer contour, then its holes.
     pub fn loops(&self) -> Vec<Vec<Geom2>> {
         let mut out = Vec::new();
@@ -636,7 +674,7 @@ pub(crate) fn build(items: &[Item], apertures: &HashMap<i32, Aperture>, unit: f6
         };
         for island in islands {
             if item.clear {
-                area.cut(&island.outer);
+                area.erase(&island);
             } else {
                 area.add(island);
             }
@@ -1836,6 +1874,21 @@ mod scan_tests {
         let islands = region(&segs);
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].holes.len(), 1);
+    }
+
+    #[test]
+    fn copper_under_two_overlapping_holes_comes_back_once() {
+        let mut area = Area::default();
+        area.add(island(rect_at(v(5.0, 5.0), 10.0, 10.0, 0.0)));
+        // Two holes of 4 by 4 that share 2 by 3.5.
+        let mut clear = island(rect_at(v(5.0, 5.0), 8.0, 8.0, 0.0));
+        clear.holes = [v(4.0, 5.0), v(6.0, 5.5)].into_iter().filter_map(|c| rect_at(c, 4.0, 4.0, 0.0)).collect();
+        area.erase(&clear);
+        let islands = area.islands();
+        assert_eq!(islands.len(), 2);
+        assert_eq!(islands[0].holes.len(), 1);
+        assert!((islands[0].holes[0].area().abs() - 64.0).abs() < 1e-9);
+        assert!((islands[1].outer.area().abs() - 25.0).abs() < 1e-9 && islands[1].holes.is_empty());
     }
 
     // ---- the work the scans do ----

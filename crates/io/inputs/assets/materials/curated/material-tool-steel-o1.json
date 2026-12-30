@@ -1,0 +1,98 @@
+{
+  "id": "material-tool-steel-o1",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "Tool steel O1",
+    "family": "metal",
+    "description": "Uddeholm's own grade Arne, sold as AISI O1. \"PHYSICAL DATA: Hardened and tempered to 62 HRC.\" The hardness is the delivery condition, soft annealed.\nThe thermal conductivity is not on the card: the PDF text layer scrambles it, and a check by eye did not confirm it.\nThe publisher's notice forbids reproducing the publication for commercial purposes without permission; only single facts are cited.",
+    "designations": [
+      "Uddeholm Arne",
+      "AISI O1",
+      "W.-Nr 1.2510"
+    ],
+    "sources": [
+      {
+        "id": "NEW-4",
+        "title": "Uddeholms AB, \"Uddeholm Arne\" technical data sheet, Edition 11, 04.2019",
+        "kind": "public_reference",
+        "license": "Facts cited from Uddeholms AB's public page; the page is not copied or redistributed.",
+        "reference": "https://uddeholm.com/app/uploads/sites/240/2024/05/Tech-Uddeholm-Arne-EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 190000000000
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Modulus of elasticity\"; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000117,
+            0.0000117,
+            0.0000117
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; from 20 °C to 200 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 460
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; hardened and tempered to 62 HRC"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 190
+        },
+        "source_id": "NEW-4",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "approximate (\"Soft annealed approx. 190 HB\"); delivery condition"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

@@ -145,7 +145,8 @@ pub struct SplineNet {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceDebug {
     pub kind: FaceKind,
-    /// For a [`FaceKind::Blend`] face: the definition it is held by.
+    /// For a [`FaceKind::Blend`] face, or a round about a circle stored as its [`FaceKind::Torus`]:
+    /// the definition it is held by.
     pub blend: Option<BlendKind>,
     /// For a [`FaceKind::Revolution`] face: the curve of its profile.
     pub profile: Option<CurveKind>,

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.drawing.dimension.attach": "Attach Drawing Dimension"
+  },
+  "ar": {
+    "cmd.drawing.dimension.attach": "ربط بُعد اللوحة"
+  },
+  "de": {
+    "cmd.drawing.dimension.attach": "Zeichnungsbemaßung anbinden"
+  },
+  "he": {
+    "cmd.drawing.dimension.attach": "חיבור מידת שרטוט"
+  },
+  "ja": {
+    "cmd.drawing.dimension.attach": "図面寸法を関連付け"
+  },
+  "ko": {
+    "cmd.drawing.dimension.attach": "도면 치수 연결"
+  },
+  "vi": {
+    "cmd.drawing.dimension.attach": "Gắn kích thước bản vẽ"
+  },
+  "zh": {
+    "cmd.drawing.dimension.attach": "关联绘图尺寸"
+  }
+}

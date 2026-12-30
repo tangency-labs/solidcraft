@@ -6,10 +6,10 @@
     "parts.dimension.recess_depth": "Cross recess depth"
   },
   "ar": {
-    "parts.family.pan_head_screw": "برغي برأس مقلاة بتجويف متصالب",
+    "parts.family.pan_head_screw": "برغي برأس مقلاة وتجويف صليبي",
     "parts.dimension.crown_radius": "نصف قطر قبة الرأس",
-    "parts.dimension.recess": "مقاس التجويف المتصالب",
-    "parts.dimension.recess_depth": "عمق التجويف المتصالب"
+    "parts.dimension.recess": "مقاس التجويف الصليبي",
+    "parts.dimension.recess_depth": "عمق التجويف الصليبي"
   },
   "de": {
     "parts.family.pan_head_screw": "Flachkopfschraube mit Kreuzschlitz",
