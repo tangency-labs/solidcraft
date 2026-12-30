@@ -307,6 +307,35 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
 }
 
 #[test]
+fn a_report_is_never_written_over_a_design() {
+    let dir = Scratch::new("report-over-design");
+    let design = parametric_design(&dir);
+    let saved = std::fs::read(&design).unwrap();
+    let d = design.to_str().unwrap();
+    for args in [
+        vec!["script", d, "--out", d],
+        vec!["eval", d, "--json-out", d],
+        vec!["run", "--in", d, "--json-out", d],
+        vec!["check", d, "--json-out", d],
+        vec!["export-snapshot", d, "--out", d],
+        vec!["icon", "--out", d],
+        vec!["run", "--in", d, "--profile-out", d],
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("which this would replace"), "{args:?}: {message}");
+        assert_eq!(std::fs::read(&design).unwrap(), saved, "{args:?} changed the design");
+    }
+    for name in ["x.sc", "x.SCPRT", "x.scasm", "x.solidcraft", "x.scdwg", "x.scdwgt"] {
+        let file = dir.0.join(name);
+        let output = cli().args(["icon", "--out"]).arg(&file).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("which this would replace"), "{name}");
+        assert!(!file.exists(), "{name}");
+    }
+}
+
+#[test]
 fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
     let dir = Scratch::new("render-existing");
     let design = parametric_design(&dir);
@@ -809,6 +838,9 @@ fn a_recipe_uses_a_draft_angle_and_a_plane_origin_written_as_text() {
             assert!((v - volume).abs() < 0.01, "{angle}, flipped {flipped}: {v}");
         }
     }
+    // One value in place of three is refused, not taken for the origin.
+    let output = run_with_stdin(&["run", "-"], &box_recipe(json!("5 mm"), &[]).to_string());
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     for origin in [json!([0, 0, 5]), json!([0, 0, "5 mm"]), json!([0, "0 mm", "2 mm + 3 mm"])] {
         let (_, low, high) = built(&box_recipe(origin.clone(), &[]));
         assert!((low - 5.0).abs() < 1e-6 && (high - 15.0).abs() < 1e-6, "{origin}: {low} to {high}");
@@ -831,6 +863,10 @@ fn a_recipe_names_a_value_it_cannot_use() {
         (hole(round(json!([0, 0, "1"])), json!([5, 0, 5])), "`H`: `axis`"),
         (hole(round(json!([0, 0, 1])), json!(["5 mm", 0, 5])), "`H`: `position`"),
         (json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": helix}]}), "`P`: `fit_points`"),
+        (
+            json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": [null, [5, 0, 0]]}]}),
+            "`P`: `fit_points`",
+        ),
     ] {
         std::fs::write(&file, box_recipe(json!([0, 0, 0]), std::slice::from_ref(&feature)).to_string()).unwrap();
         let output = cli().arg("recipe").arg(&file).output().unwrap();

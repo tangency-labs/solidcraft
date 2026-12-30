@@ -584,6 +584,19 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
     }
 }
 
+/// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+/// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+/// faces come from the first, the walls' inside from the second. With each place where a feature of
+/// a hollow it left solid leaves the wall thicker than asked. `None` from a kernel without such a shell.
+///
+/// # Errors
+/// The kernel's refusal (walls that cannot be offset that far).
+pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    match which(OpKind::Shell) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
+    }
+}
+
 /// A sheet thickened to `thickness`, to both sides when `symmetric`.
 ///
 /// # Errors
