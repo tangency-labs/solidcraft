@@ -81,6 +81,8 @@ pub struct Draft {
     surface_for: Option<Characteristic>,
     /// Whether the saved axis it reopened with is of a hole or boss no longer whole.
     axis_lost: bool,
+    /// It goes on the model, not on a drawing: what a refusal tells to pick differs.
+    pub(crate) on_model: bool,
     /// Its place, in millimetres of paper from its view's centre.
     at: Option<[f64; 2]>,
     /// The next click on a view picks again / places again.
@@ -112,6 +114,7 @@ impl Draft {
             round: false,
             surface_for: None,
             axis_lost: false,
+            on_model: false,
             at: None,
             repick: false,
             moving: false,
@@ -152,6 +155,29 @@ impl Draft {
     fn controls_surface(&self) -> bool {
         let feature = if self.kind == Kind::Frame { self.feature_for(self.characteristic).under(self.characteristic) } else { self.feature };
         feature == Feature::Surface
+    }
+
+    /// What the model's tool found its pick to be: whether it is a rim or the wall of a whole round hole
+    /// or boss (or a saved axis), the type of a saved frame that reads it as the surface it shows, and
+    /// whether a saved axis's hole or boss is no longer whole.
+    pub(crate) fn set_round(&mut self, round: bool, surface_for: Option<Characteristic>, axis_lost: bool) {
+        (self.round, self.surface_for, self.axis_lost) = (round, surface_for, axis_lost);
+    }
+
+    /// What a frame on a hole or boss controls when that is its axis, for the line under the pick; none
+    /// while it controls the surface, or a size dimension.
+    pub(crate) fn axis_line(&self) -> Option<&'static str> {
+        let axis = self.kind == Kind::Frame && self.feature == Feature::Surface && self.feature_for(self.characteristic) != Feature::Surface;
+        axis.then(|| if self.axis_lost { tr!("ui.drawing_gdt.controls_axis_lost") } else { tr!("ui.drawing_gdt.controls_axis") })
+    }
+
+    /// [`reason`] for a frame of `characteristic`: on the model, a type that takes a hole's axis says to
+    /// pick a whole one.
+    fn reason_for(&self, characteristic: Characteristic, why: &str) -> String {
+        if self.on_model && axis_takes(characteristic) && self.feature_for(characteristic) == Feature::Surface && why == NEEDS_SIZE {
+            return tr!("ui.model_gdt.why_needs_axis").to_owned();
+        }
+        reason(why)
     }
 
     /// The fields of a placed frame: its type, zone and datums.
@@ -209,16 +235,19 @@ impl Draft {
             zone: Zone { value_mm: value, shape, material: self.material, projected_height_mm: projected },
             datums,
         };
-        frame.validate().map_err(|e| reason(e.0))?;
+        frame.validate().map_err(|e| self.reason_for(self.characteristic, e.0))?;
         Ok(frame)
     }
 }
+
+/// The rules' own words for a type that controls no surface.
+const NEEDS_SIZE: &str = "this characteristic requires a derived feature of size in the supported subset";
 
 /// Why the rules refuse a choice, in the user's words: #7362's sentence for the common refusals,
 /// else its own words through the diagnostics catalogue.
 fn reason(why: &str) -> String {
     let key = match why {
-        "this characteristic requires a derived feature of size in the supported subset" => "ui.drawing_gdt.why_needs_size",
+        NEEDS_SIZE => "ui.drawing_gdt.why_needs_size",
         "this characteristic controls a surface in the supported subset" => "ui.drawing_gdt.why_needs_surface",
         gdt::RUNOUT_NEEDS_SURFACE => "ui.drawing_gdt.why_runout_needs_surface",
         "concentricity and symmetry are not supported by ASME Y14.5-2018" => "ui.drawing_gdt.why_iso_only",
@@ -580,7 +609,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
     let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones());
-    let given = Given { standard, letters: &letters, own, naming, on_model: false, old_zones };
+    let given = Given { standard, letters: &letters, own, naming, old_zones };
     let mut action = None;
     let mut chosen = None;
     super::inset(ui, |ui| {
@@ -643,8 +672,6 @@ pub struct Given<'a> {
     pub(crate) letters: &'a [String],
     pub(crate) own: Option<String>,
     pub(crate) naming: usize,
-    /// On the model, not on a drawing: the words say so.
-    pub(crate) on_model: bool,
     /// A sheet keeps the border it was saved with before the standard's zones: choosing the same
     /// standard again gives it the zones.
     pub(crate) old_zones: bool,
@@ -708,7 +735,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         .iter()
         .map(|c| {
             let open = choices(standard, draft.feature_for(*c), *c);
-            open.characteristics.iter().find(|(of, _)| of == c).and_then(|(_, why)| why.as_deref().map(reason))
+            open.characteristics.iter().find(|(of, _)| of == c).and_then(|(_, why)| why.as_deref().map(|why| draft.reason_for(*c, why)))
         })
         .collect();
     let rows: Vec<ui_kit::SearchChoice<'_>> = Characteristic::ALL
@@ -857,7 +884,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     ui_kit::section_heading(ui, tr!("ui.drawing_gdt.datums"));
     let datums_why = open.datums.as_deref().map(reason);
     if letters.is_empty() && datums_why.is_none() {
-        let none = if given.on_model { tr!("ui.model_gdt.no_datums") } else { tr!("ui.drawing_gdt.no_datums") };
+        let none = if draft.on_model { tr!("ui.model_gdt.no_datums") } else { tr!("ui.drawing_gdt.no_datums") };
         ui_kit::text(ui, none, ui_kit::Text::Note("drawing_gdt_no_datums"));
     }
     for (i, slot) in ["ui.drawing_gdt.primary", "ui.drawing_gdt.secondary", "ui.drawing_gdt.tertiary"].into_iter().enumerate() {
@@ -910,7 +937,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
 fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     // Letters: every free one up to the first two-letter ones, the taken ones greyed.
     let (letters, own) = (given.letters, &given.own);
-    let taken_why = if given.on_model { tr!("ui.model_gdt.letter_taken") } else { tr!("ui.drawing_gdt.letter_taken") };
+    let taken_why = if draft.on_model { tr!("ui.model_gdt.letter_taken") } else { tr!("ui.drawing_gdt.letter_taken") };
     let all: Vec<String> = {
         let mut taken: Vec<&str> = Vec::new();
         let mut out = Vec::new();

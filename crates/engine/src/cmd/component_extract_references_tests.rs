@@ -138,6 +138,50 @@ fn what_is_kept_on_a_parts_faces_follows_extract_and_break_link() {
     }
 }
 
+/// #36549: a tolerance on the axis of a part's hole stays on that hole through Extract to File and Break
+/// Link, undone, done again and opened again.
+#[test]
+fn a_tolerance_on_a_holes_axis_follows_extract_and_break_link() {
+    let dir = crate::tests::Folder::new("extract-references-axis");
+    let mut s = Session::default();
+    let (lid, _) = part(&mut s, "Lid", 30.0, &[0.0]);
+    run(&mut s, "component.activate", json!({"component": lid}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 8], "direction": [0, 0, -1], "diameter": 6, "depth": 8}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let front = plane(&mut s, lid, "Front", json!({"view": "front"}));
+    for controls in [json!({"face": [13, 10, 4]}), json!({"edge": {"edge": [13, 10, 8]}})] {
+        let frame =
+            json!({"plane": front, "controls": controls, "at": [30, 40], "characteristic": "position", "tolerance_mm": 0.05, "diameter": true});
+        run(&mut s, "annotation.frame.add", frame);
+    }
+    #[track_caller]
+    fn on_the_hole(s: &mut Session) {
+        let list = run(s, "annotation.list", json!({"kind": "frame"}));
+        let items = list["items"].as_array().unwrap();
+        assert!(items.len() == 2 && items.iter().all(|i| i["status"] == "ok" && i["group"]["of"] == "axis"), "{list}");
+        let state = s.model.state();
+        let b = state.body("LidBody").unwrap();
+        let wall = solidcraft_doc::appearance::face_index_at(b, Vec3::new(13.0, 10.0, 4.0)).unwrap();
+        let [group] = s.doc.annotations.groups.as_slice() else { panic!("{:?}", s.doc.annotations.groups) };
+        let face = &group.members[0].faces[0];
+        assert_eq!((face.name.as_str(), face.origin_feature), (face_names(b)[wall].as_str(), b.feature));
+    }
+    on_the_hole(&mut s);
+    run(&mut s, "component.extract", json!({"component": lid, "path": dir.path("lid.sc")}));
+    on_the_hole(&mut s);
+    run(&mut s, "component.break_link", json!({"component": lid}));
+    on_the_hole(&mut s);
+    run(&mut s, "edit.undo", json!({}));
+    on_the_hole(&mut s);
+    run(&mut s, "edit.redo", json!({}));
+    on_the_hole(&mut s);
+    let design = dir.path("assembly.sc");
+    run(&mut s, "file.save", json!({"path": design}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design}));
+    on_the_hole(&mut reopened);
+}
+
 /// On the second placement of a part, a named selection and a datum follow as on the first.
 #[test]
 fn what_is_kept_on_a_second_placement_follows_too() {

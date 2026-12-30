@@ -1,6 +1,7 @@
 use super::*;
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
+use solidcraft_doc::annotations::ModelControls;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::{drawing_view::NamedView, prelude::*};
@@ -953,8 +954,7 @@ fn model_datums_and_a_position_frame_attach_to_faces_by_name_save_reopen_and_und
         refused(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, 0], "letters": "A"}))
             .contains("already")
     );
-    // The hole's surface profiled to A | B | C. A position of the hole is a frame on its size
-    // dimension (a derived feature of size), which the grammar refuses on its bare surface.
+    // The hole's surface profiled to A | B | C. A position of a flat face is refused: it has no axis.
     let frame = run(
         &mut s,
         "annotation.frame.add",
@@ -964,7 +964,7 @@ fn model_datums_and_a_position_frame_attach_to_faces_by_name_save_reopen_and_und
     assert_eq!(frame["status"], "ok", "{frame}");
     assert_eq!(frame["text"], "⌓ | 0.1 | A | B | C");
     assert!(frame["attention"].as_array().is_none_or(Vec::is_empty), "{frame}");
-    assert!(refused(&mut s, "annotation.frame.add", json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [0, 0], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]})).contains("feature of size"));
+    assert!(refused(&mut s, "annotation.frame.add", json!({"plane": plane, "controls": {"face": [10, 0, 10]}, "at": [0, 0], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]})).contains("feature of size"));
     assert!(refused(&mut s, "annotation.frame.add", json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [0, 0], "characteristic": "surface_profile", "tolerance_mm": 0.1, "datums": [{"letters": "D"}]})).contains("lettered D"));
     // The read API: every datum and the frame, with the faces they reference by persistent name.
     let list = run(&mut s, "annotation.list", json!({}));
@@ -5624,4 +5624,470 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["owner"], 201);
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
+}
+
+/// A frame of `characteristic` on `controls` of a model annotation plane, naming datum A.
+fn on_model(plane: u64, controls: &Value, characteristic: &str, diameter: bool) -> Value {
+    json!({"plane": plane, "controls": controls, "at": [60, 30], "characteristic": characteristic, "tolerance_mm": 0.1, "diameter": diameter,
+           "datums": if matches!(characteristic, "cylindricity" | "flatness" | "surface_profile") { json!([]) } else { json!([{"letters": "A"}]) }})
+}
+
+/// The group a reply says the frame is on, as (its id, what of it, its members' faces by name, their status).
+fn group_of(reply: &Value) -> (u64, String, Vec<Vec<String>>, Vec<String>) {
+    let group = &reply["group"];
+    let members = group["members"].as_array().unwrap_or_else(|| panic!("no group: {reply}"));
+    let faces = |m: &Value| m["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect();
+    (
+        group["id"].as_u64().unwrap(),
+        group["of"].as_str().unwrap().to_owned(),
+        members.iter().map(faces).collect(),
+        members.iter().map(|m| m["status"].as_str().unwrap().to_owned()).collect(),
+    )
+}
+
+/// The design saved and opened again, worked out.
+fn reopened(s: &Session) -> Session {
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut back = Session::new(serde_json::from_str(&saved).unwrap());
+    back.refresh();
+    assert_eq!(back.doc.annotations, s.doc.annotations);
+    back
+}
+
+fn front_plane(s: &mut Session) -> u64 {
+    run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap()
+}
+
+/// #36549: a position tolerance on the wall or on either rim of a hole controls the hole's axis, saved
+/// once as its wall and shared; cylindricity on the same wall stays on the surface, as a rim's own
+/// types stay on the edge. Saving, opening again, undo and redo keep both.
+#[test]
+fn a_model_position_on_a_holes_wall_or_rims_controls_its_one_axis() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    let without = s.doc.annotations.clone();
+    let wall = json!({"face": [46, 20, 15]});
+    let rims = [json!({"edge": {"edge": [46, 0, 15]}}), json!({"edge": {"edge": [40, 40, 21]}})];
+    let picks = [&wall, &rims[0], &rims[1]];
+    let mut groups = Vec::new();
+    for pick in picks {
+        for (characteristic, text) in [("position", "⌖ | ⌀0.1 | A"), ("concentricity", "◎ | ⌀0.1 | A")] {
+            let added = run(&mut s, "annotation.frame.add", on_model(plane, pick, characteristic, true));
+            assert_eq!((added["text"].as_str(), added["status"].as_str()), (Some(text), Some("ok")), "{pick}: {added}");
+            assert!(added["attention"].as_array().is_none_or(Vec::is_empty), "{added}");
+            groups.push(group_of(&added));
+        }
+    }
+    let (id, of, faces, status) = groups[0].clone();
+    assert_eq!((of.as_str(), faces.len(), status), ("axis", 1, vec!["ok".to_owned()]));
+    assert!(groups.iter().all(|g| *g == groups[0]), "one hole is one group: {groups:?}");
+    assert_eq!(s.doc.annotations.groups.len(), 1);
+    // Its wall is saved, by the name `annotation.frame.add` gives the picked face, never the rim.
+    let cylindricity = run(&mut s, "annotation.frame.add", on_model(plane, &wall, "cylindricity", false));
+    assert!(cylindricity.get("group").is_none(), "{cylindricity}");
+    assert_eq!(cylindricity["references"][0]["name"].as_str().map(str::to_owned), faces[0].first().cloned());
+    assert_eq!(faces[0].len(), 1, "this wall is one face");
+    let flat = run(&mut s, "annotation.frame.add", on_model(plane, &rims[0], "surface_profile", false));
+    assert_eq!((flat["references"][0]["kind"].as_str(), flat.get("group")), (Some("edge"), None), "{flat}");
+    // Symmetry has no axis to take, and ASME no concentricity.
+    assert!(refused(&mut s, "annotation.frame.add", on_model(plane, &wall, "symmetry", false)).contains("feature of size"));
+    run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    assert!(refused(&mut s, "annotation.frame.add", on_model(plane, &wall, "concentricity", true)).contains("ASME"));
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+
+    let saved = serde_json::to_value(&*s.doc).unwrap()["annotations"].clone();
+    assert_eq!((saved["groups"][0]["id"].as_u64(), saved["groups"][0]["members"][0]["id"].as_u64()), (Some(id), Some(1)));
+    assert_eq!(saved["planes"][0]["frames"][0]["controls"]["group"], json!({"id": id, "of": "axis", "at": [46.0, 20.0, 15.0]}));
+    let mut back = reopened(&s);
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "frame"}));
+    assert_eq!(listed(&mut back), listed(&mut s));
+    assert_eq!(run(&mut back, "annotation.check", json!({})), run(&mut s, "annotation.check", json!({})));
+    let after = s.doc.annotations.clone();
+    let mut steps = 0;
+    while s.doc.annotations != without {
+        run(&mut s, "edit.undo", json!({}));
+        steps += 1;
+        assert!(steps <= 11, "one undo step each");
+    }
+    assert!(s.doc.annotations.groups.is_empty());
+    for _ in 0..steps {
+        run(&mut s, "edit.redo", json!({}));
+    }
+    assert_eq!(s.doc.annotations, after);
+}
+
+/// #36549: only one whole round hole or boss has the axis: half a hole, a slot's round end, a
+/// fillet, a cone, a flat face, a straight edge and a mesh body are refused, each with what is
+/// missing, and `annotation.choices` says the same. Nothing changes.
+#[test]
+fn a_model_position_is_refused_where_there_is_no_whole_round_hole_or_boss() {
+    let mut s = model_fixture();
+    let cut = |s: &mut Session, what: &str, mut params: Value| {
+        params.as_object_mut().unwrap().extend(json!({"operation": "cut", "targets": ["Box"]}).as_object().unwrap().clone());
+        run(s, what, params);
+    };
+    // The hole cut open along its whole length from the top: what is left goes half round.
+    cut(&mut s, "solid.box", json!({"length": 12, "width": 40, "height": 15, "corner": [34, 0, 15]}));
+    // A slot 8 wide with two round ends, through the bottom right of the box.
+    cut(&mut s, "solid.box", json!({"length": 10, "width": 8, "height": 30, "corner": [60, 16, 0]}));
+    for x in [60, 70] {
+        cut(&mut s, "solid.cylinder", json!({"radius": 4, "height": 30, "base": [x, 20, 0], "axis": "Z"}));
+    }
+    cut(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 2, "height": 5, "base": [15, 20, 30], "axis": [0, 0, -1]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5, "body": "Box"}));
+    // A round pin as a mesh, 200 mm to the side: written to an STL file and read back.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.stl").to_string_lossy().into_owned();
+    let mut pin = Session::default();
+    run(&mut pin, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [200, 0, 60], "axis": "Z", "body_name": "Pin"}));
+    run(&mut pin, "file.export", json!({"path": path}));
+    run(&mut s, "file.insert_mesh", json!({"path": path}));
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).expect("a mesh body").name.clone();
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [30.0, 20.0, 0.0]);
+    // On the fillet: 5 mm from its axis (5, 5), at 45 degrees.
+    let round = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let before = s.doc.annotations.clone();
+    for (what, pick) in [
+        ("half a hole", json!({"face": [40, 20, 9]})),
+        ("half a hole's rim", json!({"edge": {"edge": [40, 0, 9]}})),
+        ("a slot's end", json!({"face": [74, 20, 15]})),
+        ("a slot end's rim", json!({"edge": {"edge": [74, 20, 30]}})),
+        ("a fillet", json!({"face": [round, round, 15]})),
+        ("a cone", json!({"face": [18.5, 20, 27.5]})),
+        ("a flat face", json!({"face": [30, 20, 0]})),
+        ("a straight edge", json!({"edge": {"edge": [30, 0, 0]}})),
+    ] {
+        for characteristic in ["position", "concentricity"] {
+            let why = refused(&mut s, "annotation.frame.add", on_model(plane, &pick, characteristic, true));
+            assert!(why.contains("whole round hole or boss"), "{what}: {why}");
+        }
+        let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": pick, "characteristic": "position"}));
+        assert!(choices.get("of").is_none(), "{what}: {choices}");
+        let position = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "position").unwrap();
+        assert!(position["why_not"].as_str().is_some_and(|w| w.contains("whole round hole or boss")), "{what}: {position}");
+    }
+    let on_mesh = on_model(plane, &json!({"face": {"point": [205, 0, 65], "body": mesh}}), "position", true);
+    let why = refused(&mut s, "annotation.frame.add", on_mesh);
+    assert!(why.contains("mesh"), "{why}");
+    assert_eq!(s.doc.annotations, before);
+}
+
+/// A boss, a blind hole and a bore whose wall is two faces have their axis too, whichever is picked.
+#[test]
+fn a_model_position_takes_a_boss_a_blind_hole_and_a_wall_of_two_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 6, "base": [28, 15, 5], "axis": "Z", "operation": "join", "targets": ["Plate"]}));
+    // A bore drawn as two half circles: two half cylinders, joined along two lines.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (mid, from, to) in [([10, 24], [7, 21], [13, 21]), ([10, 18], [13, 21], [7, 21])] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": from, "end": to, "through": mid}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut", "targets": ["Plate"]}));
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    for (what, faces, picks) in [
+        ("blind hole", 1, vec![json!({"face": [13, 10, 3.5]}), json!({"edge": {"edge": [13, 10, 5]}}), json!({"edge": {"edge": [13, 10, 2]}})]),
+        ("boss", 1, vec![json!({"face": [32, 15, 8]}), json!({"edge": {"edge": [32, 15, 11]}}), json!({"edge": {"edge": [32, 15, 5]}})]),
+        ("two faces", 2, vec![json!({"face": [10, 24, 2.5]}), json!({"face": [10, 18, 2.5]}), json!({"edge": {"edge": [10, 24, 5]}})]),
+    ] {
+        let added: Vec<Value> = picks.iter().map(|p| run(&mut s, "annotation.frame.add", on_model(plane, p, "position", true))).collect();
+        let groups: Vec<_> = added.iter().map(group_of).collect();
+        assert!(added.iter().all(|a| a["status"] == "ok"), "{what}: {added:?}");
+        assert!(groups.iter().all(|g| *g == groups[0]), "{what}: {groups:?}");
+        assert_eq!((groups[0].1.as_str(), groups[0].2[0].len()), ("axis", faces), "{what}");
+        // The leader ends where it was picked: a pick on the wall is on the wall.
+        let id = added[0]["id"].as_u64().unwrap();
+        let ModelControls::Group { at, .. } = s.doc.annotations.frame(id).unwrap().1.controls.clone() else { panic!("{what}") };
+        let picked: Vec<f64> = picks[0]["face"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_near([at.x, at.y, at.z], [picked[0], picked[1], picked[2]], &added[0]);
+    }
+    assert_eq!(s.doc.annotations.groups.len(), 3);
+}
+
+/// Changing the type changes what is controlled, there and back; a new pick is read for the type; any
+/// other edit, and a surface tolerance saved before, stay what they are.
+#[test]
+fn a_model_frames_type_decides_axis_or_surface_there_and_back() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    let rim = json!({"edge": {"edge": [46, 0, 15]}});
+    let frame = run(&mut s, "annotation.frame.add", on_model(plane, &rim, "position", true))["id"].as_u64().unwrap();
+    let edit = |s: &mut Session, set: Value| run(s, "annotation.frame.edit", json!({"frame": frame, "set": set}));
+    let inspect = |s: &mut Session| run(s, "annotation.frame.inspect", json!({"frame": frame}));
+    let axis = group_of(&inspect(&mut s));
+    let saved = s.doc.annotations.clone();
+    let tried = run(
+        &mut s,
+        "annotation.frame.edit",
+        json!({"frame": frame, "dry_run": true, "set": {"characteristic": "cylindricity", "diameter": false, "datums": []}}),
+    );
+    assert!(tried.get("group").is_none(), "{tried}");
+    assert_eq!(s.doc.annotations, saved);
+    let changed = edit(&mut s, json!({"characteristic": "cylindricity", "diameter": false, "datums": []}));
+    assert!(changed["changed"].to_string().contains("controls"), "{changed}");
+    let surface = inspect(&mut s);
+    assert_eq!((surface.get("group"), surface["references"][0]["kind"].as_str(), surface["status"].as_str()), (None, Some("face"), Some("ok")));
+    assert_eq!(surface["references"][0]["name"].as_str(), Some(axis.2[0][0].as_str()), "the wall, also after a rim was picked");
+    assert!(s.doc.annotations.groups.is_empty(), "the group went with its last tolerance");
+    // Other fields leave it on the surface.
+    edit(&mut s, json!({"tolerance_mm": 0.2, "at": [70, 35]}));
+    assert!(inspect(&mut s).get("group").is_none());
+    let back = edit(&mut s, json!({"characteristic": "position", "diameter": true, "datums": [{"letters": "A"}]}));
+    assert_eq!((group_of(&back).1.as_str(), &group_of(&back).2), ("axis", &axis.2), "{back}");
+    edit(&mut s, json!({"tolerance_mm": 0.3}));
+    assert_eq!(group_of(&inspect(&mut s)).1, "axis");
+    // Position to concentricity stays on the axis, in the same group.
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    edit(&mut s, json!({"characteristic": "concentricity"}));
+    assert_eq!(group_of(&inspect(&mut s)).1, "axis");
+    // A new pick alone: a flat face has no axis, and nothing changes.
+    let kept = s.doc.annotations.clone();
+    let why = refused(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"controls": {"face": [10, 0, 10]}}}));
+    assert!(why.contains("whole round hole or boss"), "{why}");
+    assert_eq!(s.doc.annotations, kept);
+    let ids: Vec<u64> = s.doc.annotations.ids().collect();
+    let mut once = ids.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), ids.len(), "{ids:?}");
+}
+
+/// A position frame an older design saved on the bare wall stays on it, marked, as it opened before; it
+/// moves to the axis when its hole is picked again.
+#[test]
+fn an_older_model_position_on_a_wall_stays_until_it_is_picked_again() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    let frame = run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": [46, 20, 15]}), "cylindricity", false))["id"].as_u64().unwrap();
+    let mut design = serde_json::to_value(&*s.doc).unwrap();
+    design["annotations"]["planes"][0]["frames"][0]["characteristic"] = json!("position");
+    let mut old = Session::new(serde_json::from_value(design.clone()).unwrap());
+    old.refresh();
+    let opened = run(&mut old, "annotation.frame.inspect", json!({"frame": frame}));
+    assert!(opened.get("group").is_none() && opened["attention"].to_string().contains("feature of size"), "{opened}");
+    run(&mut old, "annotation.frame.edit", json!({"frame": frame, "set": {"at": [70, 30]}}));
+    assert!(old.doc.annotations.groups.is_empty());
+    run(&mut old, "annotation.frame.edit", json!({"frame": frame, "set": {"controls": {"face": [46, 20, 15]}, "diameter": true}}));
+    let now = run(&mut old, "annotation.frame.inspect", json!({"frame": frame}));
+    assert_eq!((group_of(&now).1.as_str(), now["text"].as_str()), ("axis", Some("⌖ | ⌀0.1")), "{now}");
+    assert!(now["attention"].as_array().is_none_or(Vec::is_empty), "{now}");
+}
+
+/// Cutting the hole open later keeps its tolerance and marks it in the list, the inspection and the
+/// check, with what to do; undo clears the mark. Nothing reads it as the surface that is left.
+#[test]
+fn a_model_position_whose_hole_is_cut_open_is_marked_until_that_is_undone() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    let frame = run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": [40, 20, 9]}), "position", true))["id"].as_u64().unwrap();
+    let inspect = |s: &mut Session| run(s, "annotation.frame.inspect", json!({"frame": frame}));
+    let check = |s: &mut Session| run(s, "annotation.check", json!({}))["findings"].as_array().unwrap().clone();
+    let (whole, checked, annotations) = (inspect(&mut s), check(&mut s), s.doc.annotations.clone());
+    assert_eq!(whole["status"], "ok", "{whole}");
+    run(&mut s, "solid.box", json!({"length": 12, "width": 40, "height": 15, "corner": [34, 0, 15], "operation": "cut", "targets": ["Box"]}));
+    assert_eq!(s.doc.annotations, annotations);
+    let opened = inspect(&mut s);
+    assert_eq!((opened["status"].as_str(), group_of(&opened).1.as_str()), (Some("unmeasurable"), "axis"), "{opened}");
+    assert_eq!(group_of(&opened).3, ["unmeasurable"]);
+    assert!(opened["attention"].to_string().contains("no longer whole"), "{opened}");
+    let found = check(&mut s);
+    let marked: Vec<&Value> = found.iter().filter(|f| !checked.contains(f)).collect();
+    assert!(marked.iter().any(|f| f.to_string().contains("no longer whole") && f["fix"].as_str().is_some_and(|x| !x.is_empty())), "{found:?}");
+    let edited = run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"tolerance_mm": 0.2}}));
+    assert_eq!(group_of(&edited).1, "axis", "{edited}");
+    assert_eq!(inspect(&mut reopened(&s)), inspect(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((inspect(&mut s), check(&mut s)), (whole, checked));
+    // The hole itself gone, it is lost, never on another one.
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    assert_eq!(inspect(&mut s)["status"], "lost");
+}
+
+/// `annotation.choices` answers for a picked wall or rim by each type: position controls the axis, so its
+/// rules are judged by the axis's direction, and cylindricity the surface; and what it takes,
+/// `annotation.frame.add` takes.
+#[test]
+fn model_choices_answer_for_a_holes_axis_and_its_surface() {
+    let mut s = model_fixture();
+    let plane = front_plane(&mut s);
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    datum_on(&mut s, plane, [60.0, 20.0, 0.0]);
+    for pick in [json!({"face": [46, 20, 15]}), json!({"edge": {"edge": [46, 0, 15]}})] {
+        let ask = |s: &mut Session, characteristic: &str| {
+            read_only(s, "annotation.choices", json!({"plane": plane, "controls": pick, "characteristic": characteristic}))
+        };
+        for characteristic in ["position", "concentricity", "surface_profile", "symmetry"] {
+            let choices = ask(&mut s, characteristic);
+            let on_axis = matches!(characteristic, "position" | "concentricity");
+            assert_eq!(choices.get("of").and_then(Value::as_str), on_axis.then_some("axis"), "{pick} {characteristic}: {choices}");
+            let row = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == characteristic).unwrap().clone();
+            assert_eq!(row.get("why_not").is_none(), characteristic != "symmetry", "{pick}: {row}");
+            let added = s.execute("annotation.frame.add", &on_model(plane, &pick, characteristic, on_axis));
+            assert_eq!(added.is_ok(), characteristic != "symmetry", "{pick} {characteristic}: {added:?}");
+        }
+    }
+    assert!(run(&mut s, "annotation.check", json!({}))["findings"].as_array().is_none_or(Vec::is_empty));
+}
+
+/// The whole saved form is read: what a group of several, a relationship between zones and a composite
+/// row say is listed and kept, and a change of what they are on or their type is refused with the
+/// reason. Their place and value can change, and they can be deleted, the group with the last.
+#[test]
+fn a_model_group_of_several_holes_is_listed_and_what_cant_change_yet_is_named() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    for x in [10, 25] {
+        run(&mut s, "solid.hole", json!({"position": [x, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+    }
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    let add = |s: &mut Session, x: i32| run(s, "annotation.frame.add", on_model(plane, &json!({"face": [x + 3, 10, 3.5]}), "position", true));
+    let (one, other) = (add(&mut s, 10), add(&mut s, 25));
+    let mut design = serde_json::to_value(&*s.doc).unwrap();
+    let mut second = design["annotations"]["groups"][1]["members"][0].clone();
+    second["id"] = json!(2);
+    design["annotations"]["groups"][0]["members"].as_array_mut().unwrap().push(second);
+    design["annotations"]["planes"][0]["frames"][0]["zones"] = json!("combined");
+    let mut s = Session::new(serde_json::from_value(design).unwrap());
+    s.refresh();
+    let id = one["id"].as_u64().unwrap();
+    let both = run(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    let (_, of, faces, status) = group_of(&both);
+    assert_eq!((of.as_str(), faces.len(), status), ("axis", 2, vec!["ok".to_owned(); 2]), "{both}");
+    assert_eq!((faces[0].clone(), faces[1].clone()), (group_of(&one).2[0].clone(), group_of(&other).2[0].clone()));
+    assert_eq!((both["record"]["zones"].as_str(), both["status"].as_str()), (Some("combined"), Some("ok")), "{both}");
+    assert!(both["not_editable"].as_str().is_some_and(|w| w.contains("group of 2")), "{both}");
+    assert!(run(&mut s, "annotation.frame.inspect", json!({"frame": other["id"]})).get("not_editable").is_none());
+    let kept = s.doc.annotations.clone();
+    for set in [json!({"controls": {"face": [28, 10, 3.5]}}), json!({"characteristic": "cylindricity", "diameter": false, "datums": []})] {
+        let why = refused(&mut s, "annotation.frame.edit", json!({"frame": id, "set": set}));
+        assert!(why.contains("group of 2") && why.contains("add it again"), "{why}");
+    }
+    assert_eq!(s.doc.annotations, kept);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"tolerance_mm": 0.4, "at": [0, 40]}}));
+    let frame = s.doc.annotations.frame(id).unwrap().1.clone();
+    assert_eq!((frame.zone.value_mm, frame.zones), (0.4, Some(solidcraft_doc::annotations::ZoneRelation::Combined)));
+    // Its second hole gone, it says how many are left.
+    let (_, written, _) = pmi_written(&mut s, json!({}));
+    assert!(written.is_empty());
+    let report = pmi_written(&mut s, json!({})).0;
+    assert!(report["not_written"].to_string().contains("2 holes, bosses or faces"), "{report}");
+    let second = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.delete", json!({"feature": second}));
+    let half = run(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    assert_eq!((half["status"].as_str(), group_of(&half).3), (Some("lost"), vec!["ok".to_owned(), "lost".to_owned()]), "{half}");
+    assert!(half["attention"].to_string().contains("1 of 2 found"), "{half}");
+    run(&mut s, "annotation.frame.delete", json!({"frame": id}));
+    assert_eq!(s.doc.annotations.groups.len(), 1);
+}
+
+/// The faces each `POSITION_TOLERANCE` of `text` is on, as the entity numbers of their `ADVANCED_FACE`s
+/// with the radius of their cylinders, sorted.
+fn position_faces(text: &str) -> Vec<Vec<(u64, f64)>> {
+    use solidcraft_kernel::api::record::step::p21;
+    let file = p21::parse(text).unwrap();
+    let faces = |e: &p21::Entity| {
+        let aspect = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params())[3].as_ref_id();
+        assert!(aspect.is_some(), "{e:?}");
+        let on = file.entities.values().filter(|u| u.name() == "GEOMETRIC_ITEM_SPECIFIC_USAGE" && u.params()[2].as_ref_id() == aspect);
+        let mut faces: Vec<(u64, f64)> = on
+            .map(|u| {
+                let face = u.params()[4].as_ref_id().unwrap();
+                let item = file.get(face).unwrap();
+                assert_eq!(item.name(), "ADVANCED_FACE");
+                let surface = file.get(item.params()[2].as_ref_id().unwrap()).unwrap();
+                assert_eq!(surface.name(), "CYLINDRICAL_SURFACE");
+                (face, surface.params()[2].as_f64().unwrap())
+            })
+            .collect();
+        faces.sort_by_key(|(face, _)| *face);
+        faces
+    };
+    file.entities.values().filter(|e| e.has("POSITION_TOLERANCE")).map(faces).collect()
+}
+
+/// #36549: a position tolerance picked by the wall, by a rim or by the hole's ⌀ dimension names the same
+/// cylinder faces in the STEP file, all of them for a wall of two faces. A hole cut open since is left
+/// out with the reason.
+#[test]
+fn step_export_with_pmi_writes_a_holes_axis_on_all_its_cylinder_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (mid, from, to) in [([40, 19], [36, 15], [44, 15]), ([40, 11], [44, 15], [36, 15])] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": from, "end": to, "through": mid}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut", "targets": ["Plate"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [13, 10, 5], "body": "Plate"}], "type": "diameter", "text_at": [20, 25]}),
+    );
+    let size = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    for controls in [json!({"dimension": size}), json!({"face": [13, 10, 3.5]}), json!({"edge": {"edge": [13, 10, 5]}})] {
+        run(&mut s, "annotation.frame.add", on_model(plane, &controls, "position", true));
+    }
+    for controls in [json!({"face": [40, 19, 2.5]}), json!({"face": [40, 11, 2.5]}), json!({"edge": {"edge": [40, 19, 5]}})] {
+        run(&mut s, "annotation.frame.add", on_model(plane, &controls, "position", true));
+    }
+    let (report, _, text) = pmi_written(&mut s, json!({}));
+    assert_eq!((report["tolerances"].as_u64(), report.get("not_written")), (Some(6), None), "{report}");
+    let mut found = position_faces(&text);
+    found.sort_by_key(Vec::len);
+    assert_eq!(found.len(), 6);
+    assert!(found[..3].iter().all(|f| *f == found[0]) && found[3..].iter().all(|f| *f == found[3]), "{found:?}");
+    let radii = |f: &[(u64, f64)]| f.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+    assert_eq!((radii(&found[0]), radii(&found[3])), (vec![3.0], vec![4.0, 4.0]));
+    // The bore of two faces cut open from the front to its axis: its three tolerances stay out.
+    run(&mut s, "solid.box", json!({"length": 8, "width": 15, "height": 5, "corner": [36, 0, 0], "operation": "cut", "targets": ["Plate"]}));
+    let (report, _, text) = pmi_written(&mut s, json!({}));
+    assert_eq!((report["tolerances"].as_u64(), report["not_written"].as_array().map(Vec::len)), (Some(3), Some(3)), "{report}");
+    assert!(report["not_written"].to_string().contains("whole round hole or boss"), "{report}");
+    assert_eq!(position_faces(&text).len(), 3);
+}
+
+/// A frame on a part placed elsewhere and turned controls its axis where the placement shows it, and one
+/// on another component's hole is flagged as a face of it is.
+#[test]
+fn a_model_position_on_a_placed_parts_hole_controls_its_axis() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part", "parent": 0, "grounded": false}));
+    let (part, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 5}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [120.0, 20.0, 0.0]);
+    let wall = run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": [113, 10, 2.5]}), "position", true));
+    let rim = run(&mut s, "annotation.frame.add", on_model(plane, &json!({"edge": {"edge": [113, 10, 5]}}), "position", true));
+    assert_eq!((wall["status"].as_str(), group_of(&wall)), (Some("ok"), group_of(&rim)), "{wall}");
+    assert_eq!(s.doc.annotations.groups[0].component, part);
+    let clean = |s: &mut Session| run(s, "annotation.check", json!({}))["findings"].as_array().is_none_or(Vec::is_empty);
+    assert!(clean(&mut s));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 50, 0]}));
+    assert!(clean(&mut s));
+    assert_eq!(run(&mut s, "annotation.frame.inspect", json!({"frame": wall["id"]}))["status"], "ok");
+    // A frame of the root on the part's hole.
+    let root = front_plane(&mut s);
+    datum_on(&mut s, root, [120.0, 70.0, 0.0]);
+    run(&mut s, "annotation.frame.add", on_model(root, &json!({"face": [113, 60, 2.5]}), "position", true));
+    let of: Vec<u64> = s.doc.annotations.groups.iter().map(|g| g.component).collect();
+    assert_eq!(of, [part, 0], "each component's records have their own group");
+    run(&mut s, "component.delete", json!({"component": part}));
+    s.doc.annotations.validate().unwrap();
 }

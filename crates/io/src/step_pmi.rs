@@ -6,6 +6,8 @@
 //!   feature and its datum.
 //! - A frame becomes the geometric tolerance of its characteristic on the same faces, with its
 //!   datums as a datum system, Ⓜ and Ⓛ as modifiers, and a Ø or SØ zone as its zone form.
+//! - A frame on the axis of a hole or boss is written as one on its ⌀ dimension is: on every
+//!   cylinder face of its wall, whether the wall or a rim was picked.
 //! - A Ø or R dimension becomes a `diameter` or `radius` size on the same faces; a distance
 //!   between two projected model edges (or faces seen edge-on) a linear distance between those
 //!   edges. An angle between two projected model edges (or faces seen edge-on) becomes an
@@ -21,13 +23,14 @@
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, a datum whose letter another component's datum took (the file holds each letter
-//!   once), frames naming a datum of their component that is not written, frames the standard's
+//!   once), a frame or a datum on a group of several holes or faces, rows of a composite tolerance
+//!   and zones that stand in a relationship, frames naming a datum of their component that is not written, frames the standard's
 //!   grammar refuses,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
-use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, GroupOf, ModelControls, annotated_face, annotated_faces};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
@@ -60,8 +63,8 @@ fn material(m: Option<MaterialModifier>) -> Option<PmiMaterial> {
     })
 }
 
-/// The tolerance entity for `c`. ISO's ◎ on a derived axis (a frame on a size dimension) is
-/// coaxiality; on anything else, concentricity.
+/// The tolerance entity for `c`. ISO's ◎ on a derived axis (a frame on a size dimension, or on a
+/// hole's or boss's axis) is coaxiality; on anything else, concentricity.
 fn kind(c: Characteristic, on_size: bool) -> PmiToleranceKind {
     match c {
         Characteristic::Straightness => PmiToleranceKind::Straightness,
@@ -84,6 +87,14 @@ fn kind(c: Characteristic, on_size: bool) -> PmiToleranceKind {
 
 /// The export's body and face that `face` names.
 fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
+    let (body, faces) = faces_of(bodies, face)?;
+    let [found] = faces.as_slice() else { return Err(format!("face `{}` is not found as one face", face.name)) };
+    Ok(PmiFace { body, face: *found })
+}
+
+/// The export's body that has `face`, and every face of it the name finds, the pieces of a split one
+/// too. A single one is found by exact history, or refused.
+fn faces_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<(usize, Vec<usize>), String> {
     if !face.path.is_empty() {
         return Err("it is on a part placed in an assembly; a flat export writes PMI for the design's own bodies".into());
     }
@@ -92,14 +103,36 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
         .enumerate()
         .find(|(_, b)| b.name == face.body && b.feature == face.origin_feature)
         .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
-    let (found, exact) = annotated_face_match(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
-    if !exact {
-        if !solidcraft_doc::naming::face_name_exact(b, found) {
+    let (found, exact) = annotated_faces(b, &face.name);
+    if let [only] = found.as_slice()
+        && !exact
+    {
+        if !solidcraft_doc::naming::face_name_exact(b, *only) {
             return Err(format!("exact history is unavailable for face `{}`. Its geometry alone cannot confirm the match", face.name));
         }
         return Err(format!("exact history no longer matches the saved name `{}`. Pick the intended face again", face.name));
     }
-    Ok(PmiFace { body: index, face: found })
+    Ok((index, found))
+}
+
+/// The cylinder faces of the whole round hole or boss that `faces` are the wall of, all of them, as a
+/// size dimension on it is written on: read from the exact body, as the frame's own status is
+/// ([`solidcraft_doc::Document::whole_round`]).
+fn wall_of(bodies: &[&ModelBody], faces: &[ModelFace]) -> Result<Vec<PmiFace>, String> {
+    let mut wall: Option<(usize, Vec<usize>)> = None;
+    for face in faces {
+        let (body, found) = faces_of(bodies, face)?;
+        let b = bodies.get(body).ok_or("its body is not in the export")?;
+        let features = solidcraft_kernel::like_features(&b.body).map_err(|e| e.to_string())?;
+        let whole = features.into_iter().flatten().find(|f| !found.is_empty() && found.iter().all(|i| f.faces.contains(i)));
+        let whole = whole.ok_or_else(|| format!("face `{}` is no longer the wall of a whole round hole or boss", face.name))?;
+        if wall.as_ref().is_some_and(|wall| *wall != (body, whole.faces.clone())) {
+            return Err("its faces are the walls of more than one hole or boss".into());
+        }
+        wall = Some((body, whole.faces));
+    }
+    let (body, faces) = wall.ok_or("its group has no faces")?;
+    Ok(faces.into_iter().map(|face| PmiFace { body, face }).collect())
 }
 
 /// The export's body and record edge that `edge` names: the one edge with that persistent name.
@@ -391,10 +424,21 @@ fn fit_class(fit: &str) -> Result<PmiFit, String> {
 }
 
 /// The faces or edge a datum or frame controls.
-fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
+fn items(bodies: &[&ModelBody], annotations: &Annotations, plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
     match controls {
         ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
         ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
+        ModelControls::Group { id, of, .. } => {
+            let group = annotations.group(*id).ok_or_else(|| format!("annotation group {id} is gone"))?;
+            let [member] = group.members.as_slice() else {
+                return Err(format!("it is on {} holes, bosses or faces; a group of several is not written yet", group.members.len()));
+            };
+            let faces = match of {
+                GroupOf::Axis => wall_of(bodies, &member.faces)?,
+                GroupOf::Surface => member.faces.iter().map(|face| face_of(bodies, face)).collect::<Result<_, _>>()?,
+            };
+            Ok(faces.into_iter().map(PmiItem::Face).collect())
+        }
         ModelControls::Dimension { constraint } => {
             if plane.sketch.constraints.iter().any(|c| c.id == *constraint && c.count.is_some_and(|n| n > 1)) {
                 return Err("it is on a size of several like features; a pattern of features is written for the size only yet".into());
@@ -440,7 +484,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                     _ => {}
                 }
             }
-            match items(bodies, plane, &d.controls) {
+            match items(bodies, annotations, plane, &d.controls) {
                 Ok(items) => {
                     letters.push((plane.component, &d.letters));
                     pmi.datums.push(PmiDatum { label: d.letters.clone(), items });
@@ -469,8 +513,17 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                         format!("it names datum {label}, which is not written")
                     });
                 }
-                let items = items(bodies, plane, &f.controls)?;
-                let on_size = matches!(f.controls, ModelControls::Dimension { .. });
+                if let Some(above) = f.composite_of {
+                    return Err(format!("it is a row of a composite tolerance under frame {above}, which is not written yet"));
+                }
+                if annotations.planes.iter().any(|p| p.frames.iter().any(|row| row.composite_of == Some(f.id))) {
+                    return Err("it is the first row of a composite tolerance, which is not written yet".to_owned());
+                }
+                if f.zones.is_some() {
+                    return Err("how its tolerance zones stand to each other is not written yet".to_owned());
+                }
+                let items = items(bodies, annotations, plane, &f.controls)?;
+                let on_size = f.controls.is_axis() || matches!(f.controls, ModelControls::Dimension { .. });
                 Ok(PmiTolerance {
                     kind: kind(f.characteristic, on_size),
                     name: f.id.to_string(),

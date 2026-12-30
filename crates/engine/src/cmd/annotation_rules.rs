@@ -17,7 +17,7 @@ use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, distance_along, line
 use cad_geom::axis_geom::direction_in_plane;
 use cad_geom::loop_lines::{foot, parallel};
 use cad_geom::vector::direction_between;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, GroupOf, ModelControls};
 use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
 use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
@@ -87,6 +87,8 @@ pub(crate) enum Shape {
 #[derive(Clone, Debug, PartialEq)]
 enum Place {
     Model(ReferencePart),
+    /// The axis of the hole or boss this is a wall of.
+    Axis(ReferencePart),
     Dimension {
         plane: u64,
         constraint: String,
@@ -185,11 +187,14 @@ pub(super) fn fix(kind: CheckKind) -> String {
 impl Element {
     const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
 
-    /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
-    /// or pair of flat faces, on this plane or another.
+    /// The same face, edge or dimension as `other`, another dimension of the same wall, round edge
+    /// or pair of flat faces, on this plane or another, or the axis of that wall.
     fn is(&self, other: &Element) -> bool {
         match (&self.place, &other.place) {
             (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
+            (Some(Place::Axis(wall)), Some(Place::Dimension { measured, .. }))
+            | (Some(Place::Dimension { measured, .. }), Some(Place::Axis(wall))) => measured.as_slice() == std::slice::from_ref(wall),
+            (Some(Place::Axis(wall)), Some(Place::Model(part))) | (Some(Place::Model(part)), Some(Place::Axis(wall))) => wall == part,
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
@@ -410,7 +415,7 @@ fn listed(items: &[String]) -> String {
 
 /// What `controls` on `plane` names, as the exact model has it now; `now` is the plane's dimensions
 /// as the model has them.
-pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls) -> Element {
+pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls) -> Element {
     let found = |reference| {
         let (part, shape) = s.doc.reference_shape(&s.model, reference)?;
         Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)) })
@@ -418,6 +423,16 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
     match controls {
         ModelControls::Face { face, .. } => found(Reference::Face(face)).unwrap_or(Element::UNKNOWN),
         ModelControls::Edge { edge, .. } => found(Reference::Edge(edge)).unwrap_or(Element::UNKNOWN),
+        // Several holes or faces have no one shape: only a group's single member is read, by its first
+        // face, as every face of a wall is the same cylinder.
+        ModelControls::Group { id, of, .. } => {
+            let member = annotations.group(*id).and_then(|g| if let [only] = g.members.as_slice() { only.faces.first() } else { None });
+            let on = member.and_then(|face| match of {
+                GroupOf::Axis => axis_element(s, Reference::Face(face)),
+                GroupOf::Surface => found(Reference::Face(face)),
+            });
+            on.unwrap_or(Element::UNKNOWN)
+        }
         ModelControls::Dimension { constraint } => {
             let shape = size(s, plane, now, constraint);
             let measured = shape.and_then(|_| measured(s, plane, now, constraint)).unwrap_or_default();
@@ -425,6 +440,14 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
             Element { shape: shape.unwrap_or(Shape::Unknown), place: Some(place) }
         }
     }
+}
+
+/// The axis of the hole or boss that `reference` is the wall or a rim of, a round feature about it.
+pub(crate) fn axis_element(s: &Session, reference: Reference<'_>) -> Option<Element> {
+    let wall = s.doc.round_wall(&s.model, reference).ok()?;
+    let (part, shape) = s.doc.reference_shape(&s.model, Reference::Face(wall.first()?))?;
+    let ReferenceShape::CylinderFace(axis) = shape else { return None };
+    Some(Element { shape: Shape::Diameter(Some(axis)), place: Some(Place::Axis(part)) })
 }
 
 /// Every datum feature of `component`. Letters two of them share name neither: the second and
@@ -439,8 +462,8 @@ pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
             match out.iter_mut().find(|d| d.letters == datum.letters) {
                 Some(twice) => twice.element = Element::UNKNOWN,
                 None => {
-                    let mut element = element(s, plane, &now, &datum.controls);
-                    if other_component(s, plane, &datum.controls).is_some() {
+                    let mut element = element(s, &s.doc.annotations, plane, &now, &datum.controls);
+                    if other_component(s, &s.doc.annotations, plane, &datum.controls).is_some() {
                         element.shape = Shape::Unknown;
                     }
                     out.push(Datum { letters: datum.letters.clone(), element });

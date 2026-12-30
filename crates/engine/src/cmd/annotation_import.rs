@@ -367,7 +367,8 @@ fn add_frame(
     (controls, at, characteristic, zone, datums): FrameParts,
 ) -> Result<()> {
     let id = s.doc.next_item_id()?;
-    let frame = ModelFrame { id, controls, at, characteristic, zone, datums, filters: Vec::new(), checks: Vec::new() };
+    let frame =
+        ModelFrame { id, controls, at, characteristic, zone, datums, zones: None, composite_of: None, filters: Vec::new(), checks: Vec::new() };
     frame.frame(standard).validate().map_err(|e| EngineError::Other(e.0.to_string()))?;
     let mut probe = s.doc.annotations.clone();
     probe.plane_mut(plane).ok_or_else(|| EngineError::Other("the plane is gone".into()))?.frames.push(frame);

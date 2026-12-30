@@ -1963,7 +1963,7 @@
     "ui.model_gdt.edit": "Redigera",
     "ui.model_gdt.feature": "Element",
     "ui.model_gdt.feature_datum_tip": "Ytan, kanten eller storleksmåttet som utgör referenselementet.",
-    "ui.model_gdt.feature_frame_tip": "Ytan, kanten eller storleksmåttet som toleransramen gäller för. Position, koncentricitet och symmetri kräver ett storleksmått.",
+    "ui.model_gdt.feature_frame_tip": "Ytan, kanten eller storleksmåttet som toleransramen gäller för.",
     "ui.model_gdt.letter_taken": "Används redan på modellen",
     "ui.model_gdt.measure": "Mätobjekt",
     "ui.model_gdt.measure_tip": "En eller två kanter eller hörn som måttet mäter.",

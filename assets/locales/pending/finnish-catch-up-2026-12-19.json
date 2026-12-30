@@ -3025,7 +3025,7 @@
     "ui.model_gdt.edit": "Muokkaa",
     "ui.model_gdt.feature": "Piirre",
     "ui.model_gdt.feature_datum_tip": "Pinta, särmä tai kokomitta, joka on perustasopiirre.",
-    "ui.model_gdt.feature_frame_tip": "Pinta, särmä tai kokomitta, jota kehys ohjaa. Sijainti, samankeskisyys ja symmetrisyys tarvitsevat kokomitan.",
+    "ui.model_gdt.feature_frame_tip": "Pinta, särmä tai kokomitta, jota kehys ohjaa.",
     "ui.model_gdt.letter_taken": "On jo mallissa",
     "ui.model_gdt.measure": "Mittaa",
     "ui.model_gdt.measure_tip": "Yksi tai kaksi särmää tai kärkipistettä, joita mitta mittaa.",

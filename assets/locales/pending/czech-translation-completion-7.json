@@ -986,7 +986,7 @@
     "ui.model_gdt.edit": "Upravit",
     "ui.model_gdt.feature": "Prvek",
     "ui.model_gdt.feature_datum_tip": "Plocha, hrana nebo rozměrová kóta, která je základním prvkem.",
-    "ui.model_gdt.feature_frame_tip": "Plocha, hrana nebo rozměrová kóta, kterou rámeček předepisuje. Poloha, soustřednost a souměrnost potřebují rozměrovou kótu.",
+    "ui.model_gdt.feature_frame_tip": "Plocha, hrana nebo rozměrová kóta, kterou rámeček předepisuje.",
     "ui.model_gdt.letter_taken": "Už je na modelu",
     "ui.model_gdt.measure": "Měřit",
     "ui.model_gdt.measure_tip": "Jedna nebo dvě hrany či vrcholy, které kóta měří.",

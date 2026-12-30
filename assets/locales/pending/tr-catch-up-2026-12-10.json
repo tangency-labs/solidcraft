@@ -1143,7 +1143,7 @@
     "ui.model_gdt.edit": "Düzenle",
     "ui.model_gdt.feature": "Özellik",
     "ui.model_gdt.feature_datum_tip": "Datum özelliğinin olduğu yüz, kenar veya boyut ölçüsü.",
-    "ui.model_gdt.feature_frame_tip": "Çerçevenin denetlediği yüz, kenar veya boyut ölçüsü. Konum, eş merkezlilik ve simetri için boyut ölçüsü gerekir.",
+    "ui.model_gdt.feature_frame_tip": "Çerçevenin denetlediği yüz, kenar veya boyut ölçüsü.",
     "ui.model_gdt.letter_taken": "Modelde zaten var",
     "ui.model_gdt.measure": "Ölç",
     "ui.model_gdt.measure_tip": "Ölçünün ölçtüğü bir veya iki kenar ya da köşe noktası.",

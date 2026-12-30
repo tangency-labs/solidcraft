@@ -192,6 +192,9 @@ pub enum ModelControls {
     Edge { edge: ModelEdge, along: Option<f64> },
     /// A size dimension on the same plane: its feature of size. No leader of its own.
     Dimension { constraint: String },
+    /// The faces or the axes of a group's members (#36549, #36552): a hole picked by its wall or rim for
+    /// position or concentricity is its axis. The group holds the walls by persistent name.
+    Group { id: u64, of: GroupOf, at: Vec3 },
 }
 ```
 

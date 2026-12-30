@@ -40,6 +40,8 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
                     .into_iter()
                     .map(|f| ReferenceResult { kind: "face".into(), body: f.body.clone(), name: f.name.clone(), path: f.path.clone() })
                     .collect(),
+                group: None,
+                not_editable: None,
                 status: status_words(d.on.as_ref().err().cloned().unwrap_or(Status::Ok)).0.into(),
                 attention: attention(&d).map(|(_, why)| why).into_iter().collect(),
                 frames: Vec::new(),

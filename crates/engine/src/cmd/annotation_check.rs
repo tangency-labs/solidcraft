@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
 use solidcraft_sketch::ConstraintKind;
@@ -100,7 +100,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 let asked = Asked {
                     characteristic: frame.characteristic,
                     zone: frame.zone.shape,
-                    on: &element(s, plane, &now, &frame.controls),
+                    on: &element(s, annotations, plane, &now, &frame.controls),
                     datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
                     named: true,
                 };
@@ -183,8 +183,10 @@ fn reference_findings(
     record: &str,
 ) -> Vec<(CheckKind, String, String)> {
     let mut out = Vec::new();
-    if let Some((kind, why)) = kind_of(reference_status(s, plane, || now, controls), "its reference") {
-        out.push((kind, why, status_fix(kind, record)));
+    if let Some((kind, why)) = kind_of(reference_status(s, &s.doc.annotations, plane, || now, controls), "its reference") {
+        // An axis is there to be measured, and its hole isn't whole any more: it takes a pick.
+        let fix = if kind == CheckKind::Unmeasurable && controls.is_axis() { CheckKind::Lost } else { kind };
+        out.push((kind, why, status_fix(fix, record)));
     } else if let ModelControls::Dimension { constraint } = controls
         && let Some(why) = not_a_size(s, plane, now, constraint)
     {
@@ -196,7 +198,7 @@ fn reference_findings(
             ),
         ));
     }
-    if let Some((body, owner)) = other_component(s, plane, controls) {
+    if let Some((body, owner)) = other_component(s, &s.doc.annotations, plane, controls) {
         out.push((
             CheckKind::OtherComponent,
             format!("body `{body}` belongs to component {owner}, and its plane to component {}", plane.component),
@@ -211,10 +213,20 @@ fn reference_findings(
 
 /// The body whose face or edge `controls` names, and its component, when that is another than
 /// `plane`'s.
-pub(super) fn other_component<'a>(s: &Session, plane: &AnnotationPlane, controls: &'a ModelControls) -> Option<(&'a str, u64)> {
+pub(super) fn other_component<'a>(
+    s: &Session,
+    annotations: &'a Annotations,
+    plane: &AnnotationPlane,
+    controls: &'a ModelControls,
+) -> Option<(&'a str, u64)> {
     let (body, feature) = match controls {
         ModelControls::Face { face, .. } if face.path.is_empty() => (&face.body, face.origin_feature),
         ModelControls::Edge { edge, .. } if edge.path.is_empty() => (&edge.body, edge.origin_feature),
+        ModelControls::Group { id, .. } => {
+            let faces = annotations.group(*id)?.members.iter().flat_map(|m| &m.faces).filter(|f| f.path.is_empty());
+            let owners = faces.map(|f| (f.body.as_str(), s.doc.body_component(&f.body, f.origin_feature)));
+            return owners.into_iter().find(|(_, owner)| *owner != plane.component);
+        }
         _ => return None,
     };
     let owner = s.doc.body_component(body, feature);

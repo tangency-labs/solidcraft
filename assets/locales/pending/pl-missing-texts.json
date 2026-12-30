@@ -1190,7 +1190,7 @@
     "ui.model_gdt.edit": "Edytuj",
     "ui.model_gdt.feature": "Element",
     "ui.model_gdt.feature_datum_tip": "Ściana, krawędź lub wymiar elementu, które są elementem bazowym.",
-    "ui.model_gdt.feature_frame_tip": "Ściana, krawędź lub wymiar elementu, które ramka kontroluje. Pozycja, współosiowość i symetria wymagają wymiaru elementu.",
+    "ui.model_gdt.feature_frame_tip": "Ściana, krawędź lub wymiar elementu, które ramka kontroluje.",
     "ui.model_gdt.letter_taken": "Już użyta w modelu",
     "ui.model_gdt.measure": "Mierz",
     "ui.model_gdt.measure_tip": "Jedna lub dwie krawędzie albo wierzchołki, które wymiar mierzy.",

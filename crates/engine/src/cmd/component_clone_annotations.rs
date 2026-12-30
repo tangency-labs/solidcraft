@@ -2,7 +2,9 @@
 //! on its own faces and edges and as far from them as the original's are (#42642).
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::notes::MAX_NOTES;
-use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
+use solidcraft_doc::annotations::{
+    AnnotationPlane, GroupMember, MAX_GROUPS, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, ModelGroup, PlaneSource,
+};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
 use solidcraft_doc::{Document, FeatureKind, PlaneRef};
@@ -99,7 +101,43 @@ impl CopyMaps<'_> {
         Some((ModelFace { body, origin_feature, name, path }, motion))
     }
 
-    fn controls(&self, doc: &Document, places: &[(u64, Vec<u64>, Mat)], controls: &ModelControls) -> Option<ModelControls> {
+    /// The copy of `controls`; `groups` has the copy of each group so far, so that records on one group stay on one.
+    fn controls(
+        &self,
+        scratch: &mut Session,
+        places: &[(u64, Vec<u64>, Mat)],
+        groups: &mut BTreeMap<u64, u64>,
+        controls: &ModelControls,
+    ) -> Result<Option<ModelControls>> {
+        let ModelControls::Group { id, of, at } = controls else { return Ok(self.own_controls(&scratch.doc, places, controls)) };
+        let copied = self.source.annotations.group(*id).and_then(|group| {
+            let face = |face: &ModelFace| self.face(&scratch.doc, places, face);
+            // Every member or none: a tolerance on some of its holes is another one.
+            let members = group.members.iter().map(|m| Some((m.id, m.faces.iter().map(face).collect::<Option<Vec<_>>>()?)));
+            Some((group, members.collect::<Option<Vec<_>>>()?))
+        });
+        let Some((group, members)) = copied else { return Ok(None) };
+        let Some((_, motion)) = members.first().and_then(|(_, faces)| faces.first()) else { return Ok(None) };
+        let at = solidcraft_doc::apply_point(motion, *at);
+        let copy = match groups.get(id) {
+            Some(copy) => *copy,
+            None if scratch.doc.annotations.groups.len() >= MAX_GROUPS => return Ok(None),
+            None => {
+                let copy = scratch.doc_mut().allocate_id()?;
+                let member = |(id, faces): (u64, Vec<(ModelFace, Mat)>)| GroupMember { id, faces: faces.into_iter().map(|(face, _)| face).collect() };
+                let members = members.into_iter().map(member).collect();
+                let component = self.components.get(&group.component).copied().unwrap_or(0);
+                // The dimensions stay with the original, and so does the group's size.
+                scratch.doc_mut().annotations.groups.push(ModelGroup { id: copy, component, members, size: None });
+                groups.insert(*id, copy);
+                copy
+            }
+        };
+        Ok(Some(ModelControls::Group { id: copy, of: *of, at }))
+    }
+
+    /// [`Self::controls`] of what names a face or an edge itself.
+    fn own_controls(&self, doc: &Document, places: &[(u64, Vec<u64>, Mat)], controls: &ModelControls) -> Option<ModelControls> {
         match controls {
             ModelControls::Face { face, at } => {
                 let (face, motion) = self.face(doc, places, face)?;
@@ -110,7 +148,7 @@ impl CopyMaps<'_> {
                 Some(ModelControls::Edge { edge: ModelEdge { body, origin_feature, name, path }, along: *along })
             }
             // The dimensions stay with the original.
-            ModelControls::Dimension { .. } => None,
+            ModelControls::Dimension { .. } | ModelControls::Group { .. } => None,
         }
     }
 }
@@ -142,6 +180,9 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
         return Ok(left);
     }
     let places = source.placements();
+    let from = scratch.doc.annotations.planes.len();
+    let mut groups = BTreeMap::new();
+    let mut frames = BTreeMap::new();
     for (old, new) in maps.components.iter().filter(|(old, _)| copied(**old)) {
         // Without a choice of its own a component reads its design's units, which can be others here.
         let used = source.annotations.standard_in_use(*old, &source.units);
@@ -178,14 +219,18 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             hidden: plane.hidden,
         };
         for datum in &plane.datums {
-            match maps.controls(&scratch.doc, &places, &datum.controls) {
+            match maps.controls(scratch, &places, &mut groups, &datum.controls)? {
                 Some(controls) => copy.datums.push(ModelDatum { id: scratch.doc_mut().allocate_id()?, controls, ..datum.clone() }),
                 None => left.push(stays(&datum_name(datum, &plane.name))),
             }
         }
         for frame in &plane.frames {
-            match maps.controls(&scratch.doc, &places, &frame.controls) {
-                Some(controls) => copy.frames.push(ModelFrame { id: scratch.doc_mut().allocate_id()?, controls, ..frame.clone() }),
+            match maps.controls(scratch, &places, &mut groups, &frame.controls)? {
+                Some(controls) => {
+                    let id = scratch.doc_mut().allocate_id()?;
+                    frames.insert(frame.id, id);
+                    copy.frames.push(ModelFrame { id, controls, ..frame.clone() });
+                }
                 None => left.push(stays(&frame_name(frame, &plane.name))),
             }
         }
@@ -194,6 +239,14 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
         }
         planes.insert(plane.id, copy.id);
         scratch.doc_mut().annotations.planes.push(copy);
+    }
+    if !frames.is_empty() {
+        let copies = &mut scratch.doc_mut().annotations;
+        // A row of a composite tolerance is one of the copy's own. The frame of the original means none here.
+        for frame in copies.planes.iter_mut().skip(from).flat_map(|p| &mut p.frames) {
+            frame.composite_of = frame.composite_of.map(|above| frames.get(&above).copied().unwrap_or(frame.id));
+        }
+        drop_rows_alone(&mut copies.planes, from, &mut left);
     }
     for note in &source.notes {
         let Some(component) = maps.new_component(note.component) else { continue };
@@ -228,6 +281,24 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     Ok(left)
 }
 
+/// Take away the rows of a composite tolerance whose frame above is not there, on the planes from place `from` on, with
+/// a notice for each: alone it would ask for something else. That can leave the row below alone too.
+fn drop_rows_alone(planes: &mut [AnnotationPlane], from: usize, left: &mut Vec<String>) {
+    loop {
+        let there: BTreeSet<u64> = planes.iter().skip(from).flat_map(|p| p.frames.iter().map(|f| f.id)).collect();
+        let alone = |f: &ModelFrame| f.composite_of.is_some_and(|above| above == f.id || !there.contains(&above));
+        let was = left.len();
+        for plane in planes.iter_mut().skip(from) {
+            let AnnotationPlane { name, frames, .. } = plane;
+            left.extend(frames.iter().filter(|f| alone(f)).map(|f| stays(&frame_name(f, name))));
+            frames.retain(|f| !alone(f));
+        }
+        if left.len() == was {
+            return;
+        }
+    }
+}
+
 /// The notice that `count` of `what` have no room beside those the design has.
 fn past_limit(count: usize, what: &str, most: usize) -> String {
     let (what_stays, stay) = if count == 1 { (what.to_string(), "stays") } else { (format!("{what}s"), "stay") };
@@ -242,7 +313,9 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
     let mut kept = Vec::new();
     let mut gone = BTreeSet::new();
     for plane in scratch.doc.annotations.planes.iter().skip(from) {
-        let found = |controls: &ModelControls| matches!(scratch.doc.resolve_model_controls(&scratch.model, plane, controls).0, Status::Ok);
+        let found = |controls: &ModelControls| {
+            matches!(scratch.doc.resolve_model_controls(&scratch.model, &scratch.doc.annotations, plane, controls).0, Status::Ok)
+        };
         if !matches!(scratch.doc.annotation_plane_status(&scratch.model, plane), Status::Ok) {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             gone.insert(plane.id);
@@ -265,8 +338,11 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
     }
     if !left.is_empty() {
         let doc = scratch.doc_mut();
+        let before = doc.annotations.clone();
         doc.annotations.planes.truncate(from);
         doc.annotations.planes.append(&mut kept);
+        drop_rows_alone(&mut doc.annotations.planes, from, &mut left);
+        doc.annotations.release_groups(&before);
         for note in doc.notes.iter_mut().filter(|note| note.plane.is_some_and(|id| gone.contains(&id))) {
             note.plane = None;
         }

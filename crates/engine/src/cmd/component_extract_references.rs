@@ -179,6 +179,8 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &BuiltAnew) {
     let world = || s.world_state().ok();
     selections.iter_mut().flat_map(|selection| &mut selection.items).for_each(|item| anew.follow_item(item, &world));
     let mut annotations = s.doc.annotations.clone();
+    // Where the first record on each group touches it: a point of one of its faces.
+    let mut on_groups = std::collections::BTreeMap::new();
     for plane in &mut annotations.planes {
         if let PlaneSource::Face { face, plane, .. } = &mut plane.on {
             anew.follow(&s.doc, (&mut face.body, &mut face.origin_feature, &mut face.name), &face.path, Some(plane.origin));
@@ -192,10 +194,19 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &BuiltAnew) {
                 ModelControls::Edge { edge, .. } => {
                     anew.follow(&s.doc, (&mut edge.body, &mut edge.origin_feature, &mut edge.name), &edge.path, None);
                 }
+                ModelControls::Group { id, at, .. } => {
+                    on_groups.entry(*id).or_insert(*at);
+                }
                 ModelControls::Dimension { .. } => {}
             }
         }
         plane.sketch.links.iter_mut().for_each(|link| anew.follow_link(link));
+    }
+    for group in &mut annotations.groups {
+        let Some(at) = on_groups.get(&group.id) else { continue };
+        for face in group.members.iter_mut().flat_map(|member| &mut member.faces) {
+            anew.follow(&s.doc, (&mut face.body, &mut face.origin_feature, &mut face.name), &face.path, Some(*at));
+        }
     }
     if selections != s.doc.named_selections || annotations != s.doc.annotations {
         let d = s.doc_mut();

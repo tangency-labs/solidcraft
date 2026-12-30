@@ -347,6 +347,8 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             characteristic: Characteristic::Parallelism,
             zone: Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None },
             datums: vec![DatumReference { identifier: "A".into(), material: None }],
+            zones: None,
+            composite_of: None,
             filters: Vec::new(),
             checks: Vec::new(),
         }],
@@ -421,4 +423,124 @@ fn model_annotations_keep_the_gdt_rules_and_list_what_needs_attention_per_compon
     let mut doc = crate::Document::new("Plate");
     doc.annotations = bad;
     assert!(serde_json::from_str::<crate::Document>(&serde_json::to_string(&doc).unwrap()).is_err());
+}
+
+/// #36549, #36552: a hole a tolerance controls by its axis is saved as a group of one member, in the
+/// form both issues give; the whole form is read and saved as it came, and what the commands can't
+/// change yet is named. A design without groups saves none.
+#[test]
+fn a_group_of_holes_is_read_and_saved_in_its_whole_form() {
+    use crate::annotations::{GroupOf, ZoneRelation};
+    let mut doc = crate::Document::new("Plate");
+    doc.annotations.planes.push(model_plane());
+    let mut design = serde_json::to_value(&doc).unwrap();
+    assert!(design["annotations"].get("groups").is_none(), "{design}");
+    let frame = design["annotations"]["planes"][0]["frames"][0].clone();
+    assert!(frame.get("zones").is_none() && frame.get("composite_of").is_none(), "{frame}");
+    let wall = |name: &str| serde_json::json!({"body": "Plate", "name": name, "origin_feature": 1});
+    let groups = serde_json::json!([
+        {"id": 20, "component": 0, "members": [{"id": 1, "faces": [wall("F2:bore:side:0")]}]},
+        {"id": 21, "component": 0, "size": {"plane": 10, "dimension": "k1"},
+         "members": [{"id": 1, "faces": [wall("F2:bore:side:0")]}, {"id": 2, "faces": [wall("F2:bore:side:0@F3.1")]}]},
+    ]);
+    let mut rows = Vec::new();
+    for (id, controls, more) in [
+        (30, serde_json::json!({"group": {"id": 20, "of": "axis", "at": [24.0, 15.0, 5.0]}}), serde_json::json!({})),
+        (31, serde_json::json!({"group": {"id": 21, "of": "axis", "at": [11.0, 8.0, 6.0]}}), serde_json::json!({"zones": "combined"})),
+        (32, serde_json::json!({"group": {"id": 20, "of": "axis", "at": [24.0, 15.0, 5.0]}}), serde_json::json!({"composite_of": 30})),
+        (33, serde_json::json!({"group": {"id": 20, "of": "surface", "at": [24.0, 15.0, 5.0]}}), serde_json::json!({})),
+        (34, frame["controls"].clone(), serde_json::json!({"zones": "separate"})),
+    ] {
+        let mut row = frame.clone();
+        let fields = row.as_object_mut().unwrap();
+        fields.insert("id".into(), id.into());
+        fields.insert("controls".into(), controls);
+        fields.extend(more.as_object().unwrap().clone());
+        rows.push(row);
+    }
+    design["annotations"]["groups"] = groups.clone();
+    design["annotations"]["planes"][0]["frames"].as_array_mut().unwrap().extend(rows.clone());
+    let read: crate::Document = serde_json::from_value(design).unwrap();
+    let a = &read.annotations;
+    a.validate().unwrap();
+    let saved = serde_json::to_value(&read).unwrap();
+    assert_eq!(saved["annotations"]["groups"], groups);
+    assert_eq!(saved["annotations"]["planes"][0]["frames"].as_array().unwrap()[1..], rows[..]);
+    assert!(read.next_item_id().unwrap() > 34);
+    let on = |id: u64| a.frame(id).unwrap().1;
+    assert!(on(30).controls.is_axis() && !on(33).controls.is_axis() && !on(34).controls.is_axis());
+    assert_eq!((on(30).controls.feature(), on(33).controls.feature()), (Feature::DerivedFeatureOfSize, Feature::Surface));
+    assert_eq!((on(31).zones, on(34).zones, on(32).composite_of), (Some(ZoneRelation::Combined), Some(ZoneRelation::Separate), Some(30)));
+    assert!(matches!(on(33).controls, crate::annotations::ModelControls::Group { of: GroupOf::Surface, .. }));
+    // One hole can be changed; several, a relationship between zones and both rows of a composite not yet.
+    assert_eq!(a.not_editable(on(12)), None);
+    assert_eq!(a.not_editable(on(33)), None);
+    for (id, why) in [(30, "composite"), (31, "group of 2"), (32, "composite"), (34, "zones")] {
+        assert!(a.not_editable(on(id)).is_some_and(|w| w.contains(why)), "frame {id}: {:?}", a.not_editable(on(id)));
+    }
+}
+
+/// A group that repeats an id, has no member or no face, or is named but not there is refused when a
+/// design is read; so is a member of another list's length than the limits.
+#[test]
+fn a_damaged_group_is_refused_when_read() {
+    use crate::annotations::{Annotations, GroupMember, GroupOf, MAX_MEMBER_FACES, ModelControls, ModelGroup};
+    let wall = || ModelFace { body: "Box".into(), origin_feature: 1, name: "f:hole".into(), path: Vec::new() };
+    let mut good = Annotations::default();
+    let mut plane = model_plane();
+    plane.frames[0].controls = ModelControls::Group { id: 20, of: GroupOf::Axis, at: Vec3::new(1.0, 2.0, 3.0) };
+    plane.frames[0].characteristic = Characteristic::Position;
+    good.planes.push(plane);
+    good.groups.push(ModelGroup { id: 20, component: 0, members: vec![GroupMember { id: 1, faces: vec![wall()] }], size: None });
+    good.validate().unwrap();
+    let broken = |change: &dyn Fn(&mut Annotations)| {
+        let mut a = good.clone();
+        change(&mut a);
+        a.validate().unwrap_err().to_string()
+    };
+    assert!(broken(&|a| a.groups.clear()).contains("group 20"));
+    assert!(broken(&|a| a.groups[0].id = 11).contains("repeats an id"));
+    assert!(broken(&|a| a.groups[0].members.clear()).contains("members"));
+    assert!(broken(&|a| a.groups[0].members[0].faces.clear()).contains("faces"));
+    assert!(broken(&|a| a.groups[0].members[0].faces = vec![wall(); MAX_MEMBER_FACES + 1]).contains("faces"));
+    assert!(broken(&|a| a.groups[0].members.push(GroupMember { id: 1, faces: vec![wall()] })).contains("repeats an id"));
+    let nowhere = ModelControls::Group { id: 20, of: GroupOf::Axis, at: Vec3::new(f64::NAN, 0.0, 0.0) };
+    assert!(!broken(&|a| a.planes[0].frames[0].controls = nowhere.clone()).is_empty());
+}
+
+/// A group goes with the last record on it, and one a file brought without any stays. A composite
+/// row whose frame above goes needs attention.
+#[test]
+fn a_group_goes_with_the_last_record_on_it() {
+    use crate::annotations::{Annotations, GroupMember, GroupOf, ModelControls, ModelGroup};
+    let group = |id: u64, name: &str| ModelGroup {
+        id,
+        component: 0,
+        members: vec![GroupMember { id: 1, faces: vec![ModelFace { body: "Box".into(), origin_feature: 1, name: name.into(), path: Vec::new() }] }],
+        size: None,
+    };
+    let mut a = Annotations::default();
+    let mut plane = model_plane();
+    let axis = ModelControls::Group { id: 20, of: GroupOf::Axis, at: Vec3::new(0.0, 0.0, 0.0) };
+    plane.frames[0].controls = axis.clone();
+    plane.frames[0].characteristic = Characteristic::Position;
+    let second = crate::annotations::ModelFrame { id: 13, composite_of: Some(12), ..plane.frames[0].clone() };
+    plane.frames.push(second);
+    a.planes.push(plane);
+    a.groups = vec![group(20, "f:hole"), group(21, "f:other")];
+    a.validate().unwrap();
+    // The same hole is found again, whatever its number; another component's is another one.
+    assert_eq!(a.group_of(0, &a.groups[0].members[0].faces).map(|g| g.id), Some(20));
+    assert!(a.group_of(3, &a.groups[0].members[0].faces).is_none());
+    let left = |a: &Annotations| a.groups.iter().map(|g| g.id).collect::<Vec<_>>();
+    let mut one = a.clone();
+    one.planes[0].frames.remove(0);
+    one.release_groups(&a);
+    assert_eq!(left(&one), [20, 21], "the second frame is still on it");
+    let found = one.findings("mm");
+    assert!(found.iter().any(|f| matches!(f, Attention::InvalidFrame { frame: 13, .. })), "{found:?}");
+    let mut none = one.clone();
+    none.planes[0].frames.clear();
+    none.release_groups(&one);
+    assert_eq!(left(&none), [21], "a group no record was on is the file's own");
 }

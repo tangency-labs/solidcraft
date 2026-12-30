@@ -112,6 +112,7 @@ use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
+use crate::annotations::{GroupOf, ModelGroup};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{
@@ -126,7 +127,7 @@ use crate::tolerance::{
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{
-    EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, SketchPlane, edge_circle, face_surface, face_surface_kind,
+    EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, RoundFeature, SketchPlane, edge_circle, face_surface, face_surface_kind,
 };
 
 use crate::appearance::{face_index_at, pick_tolerance};
@@ -2397,7 +2398,45 @@ impl Document {
     /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
     /// frame can control (#35507). Else the status that says why not.
     pub fn whole_round(&self, model: &Model, reference: Reference<'_>) -> std::result::Result<(), Status> {
-        Lookup::new(self, model).whole_round(reference)
+        Lookup::new(self, model).whole_round(reference).map(|_| ())
+    }
+
+    /// The whole wall of the one whole round hole or boss `reference` is the wall or a rim of
+    /// ([`Document::whole_round`]), as its faces by persistent name: the face `reference` itself
+    /// names first, then the rest in the body's order. A wall can be several faces, as a circle drawn
+    /// as two arcs or an imported seam leaves it.
+    pub fn round_wall(&self, model: &Model, reference: Reference<'_>) -> std::result::Result<Vec<ModelFace>, Status> {
+        let mut lookup = Lookup::new(self, model);
+        let (body, feature) = lookup.whole_round(reference)?;
+        let body = lookup.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?.name.clone();
+        let (mut wall, path) = match reference {
+            Reference::Face(face) => (vec![face.clone()], face.path.as_slice()),
+            Reference::Edge(edge) => (Vec::new(), edge.path.as_slice()),
+            Reference::Point(_) => (Vec::new(), [].as_slice()),
+        };
+        for index in feature.faces {
+            let pick = EdgePick::Index { body: body.clone(), index };
+            let face = self.face_reference(model, &pick, path).map_err(|e| Status::Unmeasurable(e.to_string()))?;
+            if !wall.contains(&face) {
+                wall.push(face);
+            }
+        }
+        // By its names it has to be found as that same wall again.
+        lookup.whole_round_wall(&wall)?;
+        Ok(wall)
+    }
+
+    /// Whether `faces` are walls of one whole round hole or boss, as [`Document::whole_round`] asks of
+    /// one: else the status that says why not.
+    pub fn whole_round_wall(&self, model: &Model, faces: &[ModelFace]) -> std::result::Result<(), Status> {
+        Lookup::new(self, model).whole_round_wall(faces)
+    }
+
+    /// Where each member of `group` stands with the model now, in its order: a member whose axis is
+    /// asked for is still one whole round hole or boss; one whose surface is, all its faces are found.
+    pub fn group_members(&self, model: &Model, group: &ModelGroup, of: GroupOf) -> Vec<Status> {
+        let mut lookup = Lookup::new(self, model);
+        group.members.iter().map(|member| lookup.member(&member.faces, of)).collect()
     }
 
     /// Whether every reference `point` depends on still finds the one thing it names on `model`.
@@ -2822,6 +2861,8 @@ pub(super) struct Lookup<'a> {
     leads: BTreeMap<usize, Leads>,
     /// Each sheet metal body a flat pattern dimension names: its flat's places, by body name.
     flats: BTreeMap<String, std::result::Result<Arc<FlatFeatures>, Status>>,
+    /// Each body a round hole or boss is looked for on: the ones it has, or why that can't be told.
+    round: BTreeMap<usize, std::result::Result<Arc<Vec<RoundFeature>>, String>>,
 }
 
 /// The plane a section view cuts with, for the points where an edge crosses it, or why the view
@@ -3384,7 +3425,16 @@ fn no_foot(why: NoFoot) -> Status {
 
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
-        Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
+        Lookup {
+            doc,
+            model,
+            state: model.state(),
+            named: BTreeMap::new(),
+            curved: BTreeMap::new(),
+            leads: BTreeMap::new(),
+            flats: BTreeMap::new(),
+            round: BTreeMap::new(),
+        }
     }
 
     fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
@@ -3926,8 +3976,9 @@ impl<'a> Lookup<'a> {
     /// A half cylinder, a slot's end, a fillet, a cone, a sphere and a circle no such wall ends on
     /// are none; nor is a wall the kernel holds only as a spline, or a mesh body. The edges are the
     /// ones the name finds, never the lines drawn for them. A name that finds walls or rims of more
-    /// than one hole or boss is ambiguous, with them as its candidates.
-    pub(super) fn whole_round(&mut self, reference: Reference<'_>) -> std::result::Result<(), Status> {
+    /// than one hole or boss is ambiguous, with them as its candidates. Its body, by index, and the
+    /// hole or boss.
+    pub(super) fn whole_round(&mut self, reference: Reference<'_>) -> std::result::Result<(usize, RoundFeature), Status> {
         let (i, picked, what) = match reference {
             Reference::Face(face) => {
                 let (i, _) = self.body(&face.body, face.origin_feature, &face.path)?;
@@ -3953,13 +4004,11 @@ impl<'a> Lookup<'a> {
             }
             Reference::Point(_) => return Err(Status::Unmeasurable("a point is no round hole or boss".into())),
         };
-        let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
-        let features = solidcraft_kernel::like_features(&b.body).map_err(|e| Status::Unmeasurable(format!("{what}: {e}")))?;
+        let features = self.round_features(i)?.map_err(|e| Status::Unmeasurable(format!("{what}: {e}")))?;
         let face = matches!(reference, Reference::Face(_));
-        let of = |f: &solidcraft_kernel::RoundFeature| if face { f.faces.clone() } else { f.rims.clone() };
-        let held: Vec<Vec<usize>> = features.iter().flatten().map(of).collect();
-        if held.iter().any(|of| picked.iter().all(|p| of.contains(p))) {
-            Ok(())
+        let held: Vec<&[usize]> = features.iter().map(|f| if face { f.faces.as_slice() } else { f.rims.as_slice() }).collect();
+        if let Some(whole) = held.iter().position(|of| picked.iter().all(|p| of.contains(p))).and_then(|at| features.get(at)) {
+            Ok((i, whole.clone()))
         } else if held.iter().filter(|of| picked.iter().any(|p| of.contains(p))).count() > 1
             && picked.iter().all(|p| held.iter().any(|of| of.contains(p)))
         {
@@ -3974,6 +4023,46 @@ impl<'a> Lookup<'a> {
             Err(Status::Ambiguous(picked.iter().take(MAX_CANDIDATES).map(|p| candidate(*p)).collect()))
         } else {
             Err(Status::Unmeasurable(format!("{what} (a full turn of a cylinder between two circles square to its axis): give its size dimension")))
+        }
+    }
+
+    /// The whole round holes and bosses of body `i`, read once, or why that can't be told.
+    fn round_features(&mut self, i: usize) -> std::result::Result<std::result::Result<Arc<Vec<RoundFeature>>, String>, Status> {
+        if let Some(found) = self.round.get(&i) {
+            return Ok(found.clone());
+        }
+        let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let found = solidcraft_kernel::like_features(&b.body).map(|alike| Arc::new(alike.into_iter().flatten().collect())).map_err(|e| e.to_string());
+        self.round.insert(i, found.clone());
+        Ok(found)
+    }
+
+    /// [`Document::whole_round_wall`].
+    fn whole_round_wall(&mut self, faces: &[ModelFace]) -> std::result::Result<(), Status> {
+        let mut one = None;
+        for face in faces {
+            let found = (self.whole_round(Reference::Face(face))?, &face.path);
+            if one.as_ref().is_some_and(|one| *one != found) {
+                return Err(Status::Unmeasurable(format!("face `{}` is the wall of another hole or boss", face.name)));
+            }
+            one = Some(found);
+        }
+        Ok(())
+    }
+
+    /// [`Document::group_members`], for one member's `faces`.
+    fn member(&mut self, faces: &[ModelFace], of: GroupOf) -> Status {
+        let whole = self.whole_round_wall(faces);
+        match (of, whole) {
+            (_, Ok(())) => Status::Ok,
+            (GroupOf::Axis, Err(Status::Unmeasurable(why))) => {
+                Status::Unmeasurable(format!("the hole or boss whose axis it is on is no longer whole: {why}"))
+            }
+            (GroupOf::Axis, Err(status)) => status,
+            (GroupOf::Surface, Err(_)) => match faces.iter().find(|face| !self.finds_one(Reference::Face(face))) {
+                Some(face) => Status::lost(format!("face `{}` is not found as one face", face.name)),
+                None => Status::Ok,
+            },
         }
     }
 

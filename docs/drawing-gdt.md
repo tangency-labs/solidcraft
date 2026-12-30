@@ -36,6 +36,9 @@ The family and edition travel with each record; conversion is never automatic.
   convention, like the rest of this subset. A frame whose hole or boss is no
   longer whole keeps its box without a leader and needs attention; a rim that a
   later change splits into pieces is ambiguous until it is picked again.
+  A model annotation reads a hole or boss the same way (#36549). It is saved by its
+  wall, also when its rim was picked, in a group every record on that hole shares
+  (`annotations.groups`), and keeps its leader when the hole is no longer whole.
 - A feature of size given by its diameter is recorded as such. Runout on it controls
   the surface of revolution the diameter measures, with the rules it has on any
   surface; every other characteristic controls its derived feature. On a drawing it is

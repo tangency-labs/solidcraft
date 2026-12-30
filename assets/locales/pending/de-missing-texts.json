@@ -93,7 +93,7 @@
     "ui.model_gdt.edit": "Bearbeiten",
     "ui.model_gdt.feature": "Element",
     "ui.model_gdt.feature_datum_tip": "Die Fläche, die Kante oder das Größenmaß, das das Bezugselement ist.",
-    "ui.model_gdt.feature_frame_tip": "Die Fläche, die Kante oder das Größenmaß, für das der Toleranzrahmen gilt. Position, Konzentrizität und Symmetrie brauchen ein Größenmaß.",
+    "ui.model_gdt.feature_frame_tip": "Die Fläche, die Kante oder das Größenmaß, für das der Toleranzrahmen gilt. Position und Konzentrizität tolerieren die Achse einer ganzen runden Bohrung oder eines Zapfens, gewählt an Wand oder Rand. Symmetrie braucht ein Größenmaß.",
     "ui.model_gdt.letter_taken": "Bereits am Modell vergeben",
     "ui.model_gdt.measure": "Messobjekte",
     "ui.model_gdt.measure_tip": "Eine oder zwei Kanten oder Eckpunkte, die das Maß misst.",

@@ -653,7 +653,7 @@
     "ui.model_gdt.edit": "Edita",
     "ui.model_gdt.feature": "Element",
     "ui.model_gdt.feature_datum_tip": "La cara, l'aresta o la cota de mida que és l'element de referència.",
-    "ui.model_gdt.feature_frame_tip": "La cara, l'aresta o la cota de mida que controla el marc. La posició, la concentricitat i la simetria necessiten una cota de mida.",
+    "ui.model_gdt.feature_frame_tip": "La cara, l'aresta o la cota de mida que controla el marc.",
     "ui.model_gdt.letter_taken": "Ja és al model",
     "ui.model_gdt.measure": "Mesura",
     "ui.model_gdt.measure_tip": "Una o dues arestes o vèrtexs que la cota mesura.",

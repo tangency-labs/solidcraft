@@ -20,7 +20,7 @@ use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use cad_geom::least_width::square_to;
 use cad_geom::vector::dot;
 use serde_json::Value;
-use solidcraft_doc::annotations::{ModelControls, ModelFrame};
+use solidcraft_doc::annotations::{GroupOf, ModelControls, ModelFrame};
 use solidcraft_doc::drawing::dimension::{FlatFace, Status};
 use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::{Document, Model};
@@ -189,6 +189,12 @@ impl<'a> Place<'a> {
         let face = match &frame.controls {
             ModelControls::Face { face, .. } => face,
             ModelControls::Edge { .. } => return Err(NoZone::not_yet("the frame is on an edge, which belongs to two faces: put it on the face")),
+            ModelControls::Group { of: GroupOf::Axis, .. } => {
+                return Err(NoZone::not_yet("the frame is on the axis of a hole or boss, and the zone of an axis isn't described yet"));
+            }
+            ModelControls::Group { of: GroupOf::Surface, .. } => {
+                return Err(NoZone::not_yet("the frame is on several faces together, and only a single flat face's zone is described yet"));
+            }
             ModelControls::Dimension { .. } => {
                 return Err(NoZone::not_yet("the frame is on a size dimension, and the zone of an axis or a middle plane isn't described yet"));
             }

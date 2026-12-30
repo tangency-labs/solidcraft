@@ -159,7 +159,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
             let Ok(layout) = layout else { return };
-            let (status, end) = doc.resolve_model_controls(&app.session.model, plane, controls);
+            let (status, end) = doc.resolve_model_controls(&app.session.model, &doc.annotations, plane, controls);
             let dimension_lost = matches!(controls, ModelControls::Dimension { constraint } if now.as_ref().is_some_and(|n| n.is_lost(constraint)));
             let lost = plane_lost || dimension_lost || !matches!(status, Status::Ok);
             // A frame on a size dimension points at the feature it sizes: the centre of the
@@ -172,7 +172,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
-            let on_face = matches!(controls, ModelControls::Face { .. });
+            let on_face = matches!(controls, ModelControls::Face { .. } | ModelControls::Group { .. });
             all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
@@ -227,10 +227,10 @@ pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
     worked(app).shown.clone()
 }
 
-/// Where a leader ends: the face's picked point or the point along the edge.
+/// Where a leader ends: the face's or group's picked point or the point along the edge.
 fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<Vec3>) -> Option<Vec3> {
     match controls {
-        ModelControls::Face { at, .. } => Some(found.unwrap_or(*at)),
+        ModelControls::Face { at, .. } | ModelControls::Group { at, .. } => Some(found.unwrap_or(*at)),
         ModelControls::Edge { .. } => found,
         ModelControls::Dimension { .. } => None,
     }

@@ -196,6 +196,51 @@ fn a_copy_names_the_annotations_that_stay_with_the_original() {
     assert_eq!((note.text.as_str(), note.plane), ("Deburr", None));
 }
 
+/// #36549: two tolerances on one hole's axis are on one group; the copy has a group of its own on its own
+/// wall, and deleting the original leaves it. Pasted into another design they come along.
+#[test]
+fn a_copys_tolerances_on_a_holes_axis_are_on_its_own_hole() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, "Plate", "P", 0);
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 8], "direction": [0, 0, -1], "diameter": 6, "depth": 8}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let front = plane(&mut s, part, "Front", json!({"view": "front"}));
+    datum(&mut s, front, "A", json!({"face": [50, 30, 0]}));
+    for controls in [json!({"face": [23, 15, 4]}), json!({"edge": {"edge": [23, 15, 8]}})] {
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": controls, "at": [30, 20], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]}),
+        );
+    }
+    all_found(&mut s, 3);
+    let original = s.doc.annotations.groups.clone();
+    assert_eq!(original.len(), 1);
+    let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    all_found(&mut s, 6);
+    let groups = s.doc.annotations.groups.clone();
+    let [old, copied] = groups.as_slice() else { panic!("{groups:?}") };
+    assert_eq!((old, copied.component), (&original[0], new));
+    assert_ne!((copied.id, &copied.members[0].faces[0].body), (old.id, &old.members[0].faces[0].body));
+    let mut ids: Vec<u64> = s.doc.annotations.ids().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), s.doc.annotations.ids().count());
+    let on: Vec<ModelControls> = planes(&s, new)[0].frames.iter().map(|f| f.controls.clone()).collect();
+    for (controls, z) in on.iter().zip([4.0, 8.0]) {
+        let ModelControls::Group { id, at, .. } = controls else { panic!("{controls:?}") };
+        assert_eq!(*id, copied.id);
+        near(Vec3::new(0.0, at.y, at.z), [0.0, 75.0, z]);
+    }
+    s.doc.annotations.validate().unwrap();
+    run(&mut s, "component.delete", json!({"component": part}));
+    all_found(&mut s, 3);
+    assert_eq!(s.doc.annotations.groups, [copied.clone()]);
+}
+
 /// Pasted into a design in inches, which would read ASME: the part keeps the standard it was read in.
 #[test]
 fn a_part_pasted_into_another_design_keeps_its_annotations() {

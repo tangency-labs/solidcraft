@@ -1753,7 +1753,7 @@
     "ui.model_gdt.edit": "რედაქტირება",
     "ui.model_gdt.feature": "ელემენტი",
     "ui.model_gdt.feature_datum_tip": "წახნაგი, წიბო ან ზომა, რომელიც საბაზო ელემენტია.",
-    "ui.model_gdt.feature_frame_tip": "წახნაგი, წიბო ან ზომა, რომელსაც ჩარჩო აკონტროლებს. პოზიციას, კონცენტრულობასა და სიმეტრიას ზომა სჭირდება.",
+    "ui.model_gdt.feature_frame_tip": "წახნაგი, წიბო ან ზომა, რომელსაც ჩარჩო აკონტროლებს.",
     "ui.model_gdt.letter_taken": "უკვე არის მოდელზე",
     "ui.model_gdt.measure": "გაზომვა",
     "ui.model_gdt.measure_tip": "ერთი ან ორი წიბო ან წვერო, რომელსაც ზომა ზომავს.",

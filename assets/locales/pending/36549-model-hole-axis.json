@@ -1,0 +1,11 @@
+{
+  "en": {
+    "ui.model_gdt.why_needs_axis": "Needs the wall or rim of a whole round hole or boss, or a size dimension."
+  },
+  "de": {
+    "ui.model_gdt.why_needs_axis": "Braucht die Wand oder den Rand einer ganzen runden Bohrung oder eines Zapfens oder ein Größenmaß."
+  },
+  "es": {
+    "ui.model_gdt.why_needs_axis": "Necesita la pared o el borde de un agujero o saliente redondo completo, o una cota de tamaño."
+  }
+}

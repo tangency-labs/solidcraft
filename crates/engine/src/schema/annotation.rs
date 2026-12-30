@@ -6,7 +6,7 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcraft_doc::annotations::FlatnessFilter;
+use solidcraft_doc::annotations::{FlatnessFilter, GroupOf, GroupSize};
 use solidcraft_geom::gdt::Standard;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
@@ -105,7 +105,8 @@ pub struct PlaneListResult {
 /// What a frame controls, or what a datum feature is, on the model: `{face}` a face (the leader
 /// ends where it is picked), `{edge, along?}` an edge (the leader ends `along` it, 0 to 1 from its
 /// start; default its middle), or `{dimension}` a size dimension on the same plane (its constraint
-/// id).
+/// id). For a frame of position or concentricity, the wall or a rim of one whole round hole or boss
+/// is its axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelControlsParam {
@@ -322,6 +323,12 @@ pub struct ChoicesResult {
     /// With `controls`: what the pick is on the exact model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<ShapeWord>,
+    /// With `controls` on the wall or a rim of one whole round hole or boss, for position or
+    /// concentricity: `axis`, which a frame of that type controls. Absent: the surface or the size
+    /// picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GroupOfWord")]
+    pub of: Option<GroupOf>,
     pub characteristics: Vec<ModelChoiceResult>,
     pub options: Vec<ModelChoiceResult>,
     pub needs_datum: bool,
@@ -406,9 +413,18 @@ pub struct ItemResult {
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// The persistent names of the faces and edges it references, as `model.faces` gives them.
+    /// The persistent names of the faces and edges it references, as `model.faces` gives them. A
+    /// group's are all its members' faces.
     pub references: Vec<ReferenceResult>,
-    /// `ok`, `ambiguous`, `suppressed`, `failed` or `lost`: lost annotations are kept.
+    /// The hole or boss whose axis it is on, or the faces it is on together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupResult>,
+    /// Why what it is on, or its type, can't be changed yet: the design has it from a newer
+    /// SolidCraft. It is kept, and can be deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_editable: Option<String>,
+    /// `ok`, `ambiguous`, `suppressed`, `failed`, `unmeasurable` (an axis whose hole or boss is no
+    /// longer whole) or `lost`: lost annotations are kept.
     pub status: String,
     /// Why it needs attention: a lost reference, a datum letter no datum has, a grammar the standard
     /// or pick refuses, a repeated letter.
@@ -432,11 +448,59 @@ pub struct ReferenceResult {
     pub path: Vec<u64>,
 }
 
+/// The holes, bosses or faces a frame or a datum feature is on together, saved once and shared by
+/// every record on them. A single hole is a group with one member.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroupResult {
+    pub id: u64,
+    /// `axis`: the axis of each member, for position and concentricity. `surface`: its faces.
+    #[schemars(with = "GroupOfWord")]
+    pub of: GroupOf,
+    pub members: Vec<GroupMemberResult>,
+    /// The diameter or width that belongs to it: a dimension of an annotation plane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GroupSizeResult")]
+    pub size: Option<GroupSize>,
+}
+
+/// One hole, boss or flat of a group.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroupMemberResult {
+    /// The same while members are added, removed or sorted.
+    pub id: u64,
+    /// Its wall, also when its rim was picked: every face of it.
+    pub faces: Vec<ReferenceResult>,
+    /// `ok`, `ambiguous`, `suppressed`, `failed`, `unmeasurable` or `lost`.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// [`GroupOf`] in the schema.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "only its schema is read")]
+enum GroupOfWord {
+    Surface,
+    Axis,
+}
+
+/// [`GroupSize`] in the schema.
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "only its schema is read")]
+struct GroupSizeResult {
+    plane: u64,
+    dimension: String,
+}
+
 /// What edit and delete return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChangeResult {
     pub id: u64,
     pub changed: Vec<String>,
+    /// A frame's or datum feature's group after an edit, as `annotation.list` gives it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupResult>,
     /// Frames that now name a letter no datum of their component has: kept, and they need
     /// attention.
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -9,7 +9,9 @@
 //! - Feature is a pick box like any other tool's: a face or an edge, picked in the view (or selected
 //!   before the tool started), or a size dimension on an annotation plane, picked by its value: the
 //!   feature of size position, concentricity and symmetry need (#39601). Its plane is then the
-//!   dimension's. Esc cancels; Enter or OK adds it.
+//!   dimension's. The wall or a rim of a whole round hole or boss is its axis for position and
+//!   concentricity, which a line under the pick says, and a surface for any other type (#36549).
+//!   Esc cancels; Enter or OK adds it.
 //! - It goes on an annotation plane, chosen in Plane: the design's planes and the six standard views'
 //!   (a view's plane is made with it on OK, one undo step with it). Until it is placed, Plane follows
 //!   the screen: the plane the view looks at most squarely, a plane the design has before a new one.
@@ -29,7 +31,8 @@ use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, is_size_dimension};
+use solidcraft_engine::doc::annotations::{self, AnnotationPlane, GroupOf, ModelControls, is_size_dimension};
+use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -102,6 +105,9 @@ pub struct Tool {
     pub(crate) moving: bool,
     /// The point clicked for Feature's pick, with that pick: a face's leader ends there.
     pub(crate) clicked: Option<(Sel, [f64; 3])>,
+    /// Feature's pick, and whether it is the wall or a rim of a whole round hole or boss: worked out
+    /// once for each pick.
+    round: Option<(Sel, bool)>,
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
@@ -109,7 +115,9 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        let mut fields = Draft::new(kind);
+        fields.on_model = true;
+        Tool { what: What::Gdt, fields, editing: None, on: None, at: None, moving: false, clicked: None, round: None, component: 0 }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -359,6 +367,37 @@ fn on_size(app: &SolveApp, id: u64) -> bool {
     matches!(controls, Some(ModelControls::Dimension { .. }))
 }
 
+/// What the frame or datum `controls` is on, for the fields of its tool: a saved axis stays one, whole or
+/// not, and a rim or wall saved as the surface it shows is its axis for a new type that takes one.
+fn saved_round(app: &SolveApp, controls: &ModelControls, characteristic: rules::Characteristic) -> (bool, Option<rules::Characteristic>, bool) {
+    let (doc, model) = (&app.session.doc, &app.session.model);
+    match controls {
+        ModelControls::Group { id, of, .. } => {
+            let members = doc.annotations.group(*id).map(|g| doc.group_members(model, g, GroupOf::Axis)).unwrap_or_default();
+            let whole = matches!(annotations::group_status(&members), Status::Ok);
+            match of {
+                GroupOf::Axis => (true, None, members.iter().any(|m| matches!(m, Status::Unmeasurable(_)))),
+                GroupOf::Surface => (whole, Some(characteristic), false),
+            }
+        }
+        _ => (controls.reference().is_some_and(|r| doc.whole_round(model, r).is_ok()), Some(characteristic), false),
+    }
+}
+
+/// Whether `sel` is the wall or a rim of a whole round hole or boss, as the frame commands read it.
+fn is_round(app: &SolveApp, sel: &Sel) -> bool {
+    let (doc, model) = (&app.session.doc, &app.session.model);
+    match sel {
+        Sel::Face { point, .. } => {
+            doc.face_reference(model, &EdgePick::Point(*point), &[]).is_ok_and(|f| doc.whole_round(model, Reference::Face(&f)).is_ok())
+        }
+        Sel::Edge { point, .. } => {
+            doc.edge_reference(model, &EdgePick::Point(*point), &[]).is_ok_and(|e| doc.whole_round(model, Reference::Edge(&e)).is_ok())
+        }
+        _ => false,
+    }
+}
+
 /// What a pick is to the rules, as the annotation commands read it: a size dimension's feature of
 /// size (a diameter's too, so runout needs a face or an edge here), or a surface.
 fn feature(size: bool) -> rules::Feature {
@@ -397,6 +436,8 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     if let Some(f) = plane.frames.iter().find(|f| f.id == id) {
         tool = Tool::new(Kind::Frame);
         tool.fields.set_frame(f.characteristic, &f.zone, &f.datums);
+        let (round, surface_for, lost) = saved_round(app, &f.controls, f.characteristic);
+        tool.fields.set_round(round, surface_for, lost);
         tool.at = Some(f.at);
     } else if let Some(d) = plane.datums.iter().find(|d| d.id == id) {
         tool = Tool::new(Kind::Datum);
@@ -590,6 +631,24 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         Some(sel) => plane_dimension(sel).is_some(),
         None => k.editing.is_some_and(|id| on_size(app, id)),
     });
+    match selection::items(inputs, 0).first() {
+        Some(sel) if k.round.as_ref().is_none_or(|(of, _)| of != sel) => {
+            let round = is_round(app, sel);
+            k.round = Some((sel.clone(), round));
+            k.fields.set_round(round, None, false);
+        }
+        // Feature emptied: what a placed frame is saved on again.
+        None if k.round.take().is_some() => {
+            let saved = k.editing.and_then(|id| app.session.doc.annotations.frame(id)).map(|(_, f)| (f.controls.clone(), f.characteristic));
+            let (round, surface_for, lost) = saved.map(|(controls, of)| saved_round(app, &controls, of)).unwrap_or_default();
+            k.fields.set_round(round, surface_for, lost);
+        }
+        _ => {}
+    }
+    // Under the pick: what of the hole it controls, for the types that mean its axis.
+    if let Some(axis) = k.fields.axis_line().filter(|_| k.what == What::Gdt) {
+        host.show([Field::hint("model_gdt_axis", axis)]);
+    }
     let standard = standard(app, component);
     // Plane: chosen from the list, or following the screen until it is placed; a placed one's or a
     // picked dimension's stays.
@@ -649,7 +708,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     let naming = own
         .as_ref()
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
-    let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
+    let given = Given { standard, letters: &letters, own, naming, old_zones: false };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
@@ -1283,6 +1342,100 @@ mod tests {
         let (k, inputs, _) = state(&h);
         assert_eq!(k.at, Some([45.0, 20.0]), "picked again on its own plane, it stays where it is");
         assert_eq!(commands(&h.app, &k, &inputs).unwrap()[0].1["set"]["controls"], json!({"dimension": hole}));
+    }
+
+    /// #36549: a hole picked by its rim or wall is its axis for position and concentricity, as the line
+    /// under the pick says, and a surface for the other types, there and back; so it is opened again. A
+    /// pick without an axis closes position with what to pick, and a hole cut open since says so.
+    #[test]
+    fn a_picked_hole_is_its_axis_for_position_and_a_surface_for_the_other_types() {
+        use rules::Characteristic::{Concentricity, Cylindricity, Position};
+        let (axis, lost) = ("Controls the axis of the hole or boss.", "The hole or boss is no longer whole");
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 15, 30], "diameter": "8 mm", "depth": "30 mm"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [5, 5, 0]}, "at": [0, -10]})).unwrap();
+        fn on_tool<R>(h: &mut Harness, change: impl FnOnce(&mut Tool, &mut Vec<SelInput>) -> R) -> R {
+            let d = h.app.dialog.as_mut().expect("the tool is open");
+            let DialogKind::ModelGdt(k) = &mut d.kind else { panic!("the GD&T tool") };
+            let out = change(k, &mut d.inputs);
+            h.frames(3);
+            out
+        }
+        let line = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+            DialogKind::ModelGdt(k) => k.fields.axis_line(),
+            _ => None,
+        };
+        let shown = |line: Option<&str>| line.map(|_| crate::scenario::rect_of("dialog:hint:model_gdt_axis").is_some());
+        h.app.start(FRAME);
+        h.frames(3);
+        let rim = |h: &Harness| {
+            let state = h.app.session.model.state();
+            let on = |l: &Vec<Vec3>| l.len() >= 2 && l.iter().all(|p| (p.dist(Vec3::new(20.0, 15.0, 30.0)) - 4.0).abs() < 1e-6);
+            let index = state.body("Box").unwrap().mesh().edges.iter().position(on).unwrap();
+            Sel::Edge { body: "Box".into(), index, point: Vec3::new(24.0, 15.0, 30.0) }
+        };
+        let zone = |shape| rules::Zone { value_mm: 0.1, shape, material: None, projected_height_mm: None };
+        let datum = [rules::DatumReference { identifier: "A".into(), material: None }];
+        let picks = [rim(&h), face(24.0, 15.0, 15.0)];
+        for pick in &picks {
+            let picked = pick.clone();
+            on_tool(&mut h, |k, inputs| {
+                inputs[0].items = vec![picked];
+                k.fields.set_frame(Position, &zone(rules::ZoneShape::Diameter), &datum);
+            });
+            assert_eq!(line(&h), Some(axis), "{pick:?}");
+            assert_eq!(shown(line(&h)), Some(true), "the line stands in the window");
+            on_tool(&mut h, |k, _| k.fields.characteristic = Cylindricity);
+            assert_eq!(line(&h), None, "{pick:?}: a surface");
+            on_tool(&mut h, |k, _| k.fields.characteristic = Concentricity);
+            assert_eq!(line(&h), Some(axis), "{pick:?}: and back");
+        }
+        // A flat face has no axis: the type says what to pick instead.
+        on_tool(&mut h, |k, inputs| {
+            inputs[0].items = vec![face(60.0, 20.0, 30.0)];
+            k.fields.characteristic = Position;
+        });
+        assert_eq!(line(&h), None);
+        let why = on_tool(&mut h, |k, _| k.fields.frame(Standard::Iso1101_2017Iso5459_2024).unwrap_err());
+        assert_eq!(why, "Needs the wall or rim of a whole round hole or boss, or a size dimension.");
+        // Added on the rim, opened again: the axis is saved, and OK with nothing changed keeps it.
+        let rim = picks[0].clone();
+        on_tool(&mut h, |k, inputs| {
+            inputs[0].items = vec![rim];
+            k.on = Some(On::Plane(plane));
+            k.at = Some([45.0, 20.0]);
+        });
+        let take = |h: &Harness| {
+            let d = h.app.dialog.as_ref().unwrap();
+            let DialogKind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
+            ((**k).clone(), d.inputs.clone())
+        };
+        let (k, inputs) = take(&h);
+        run(&mut h.app, &k, &inputs).unwrap();
+        h.app.dialog = None;
+        let saved = h.app.session.doc.annotations.clone();
+        let frame = saved.planes[0].frames[0].clone();
+        assert!(frame.controls.is_axis(), "{frame:?}");
+        edit(&mut h.app, frame.id);
+        h.frames(3);
+        assert_eq!(line(&h), Some(axis));
+        let (k, inputs) = take(&h);
+        let set = commands(&h.app, &k, &inputs).unwrap()[0].1["set"].clone();
+        assert!(set.get("controls").is_none(), "{set}");
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!(h.app.session.doc.annotations, saved);
+        h.app.dialog = None;
+        // Cut open from the side to its axis: it stays an axis and says it is no longer whole.
+        h.app
+            .run("solid.box", json!({"length": 8, "width": 15, "height": 30, "corner": [16, 0, 0], "operation": "cut", "targets": ["Box"]}))
+            .unwrap();
+        edit(&mut h.app, frame.id);
+        h.frames(3);
+        assert!(line(&h).is_some_and(|l| l.starts_with(lost)), "{:?}", line(&h));
+        assert_eq!(shown(line(&h)), Some(true));
     }
 
     /// A box with a hole, its diameter on the Top view's annotation plane: the plane and the
