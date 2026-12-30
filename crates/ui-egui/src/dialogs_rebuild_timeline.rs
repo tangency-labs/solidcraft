@@ -201,7 +201,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
     let base = picked(&d.inputs);
     let Kind::RebuildTimeline(form) = &mut d.kind else { return false };
     let Some(base) = base else {
-        *form = Box::default();
+        **form = RebuildForm::default();
         return false;
     };
     if form.rows_for.as_ref() != Some(&base) {

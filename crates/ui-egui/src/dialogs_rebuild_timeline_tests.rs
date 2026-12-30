@@ -60,11 +60,11 @@ fn rebuild_as_timeline_opens_the_matching_result_in_a_tab() {
     let want: Vec<String> = [12.0, 8.0, 4.0, 10.0, 18.0].map(|v| length(&h.app, v)).into();
     assert_eq!(texts, want);
     assert!(form(&h).ready(&h.app));
-    let tabs = h.app.docs.slots.len();
+    let tabs = h.app.docs.background().count();
     h.step(&json!({"widget": "OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
-    assert_eq!(h.app.docs.slots.len(), tabs + 1);
+    assert_eq!(h.app.docs.background().count(), tabs + 1);
     assert!(h.app.session.doc.param("diameter_2").is_some(), "the new design is shown");
     assert!((volume(&mut h) - 416.0 * PI).abs() < 1e-3);
     // The design the body is in: as it was.
@@ -85,9 +85,11 @@ fn rebuild_as_timeline_waits_for_a_match() {
     assert!(!form(&h).ready(&h.app));
     let answer = form(&h).shown.as_ref().unwrap().answer.clone().unwrap();
     assert_eq!(answer.check.status, TimelineMatch::Differs);
-    assert!(run(&mut h.app, &form(&h).clone()).is_err(), "nothing opens");
+    let differing = form(&h).clone();
+    assert!(run(&mut h.app, &differing).is_err(), "nothing opens");
     let Some(Kind::RebuildTimeline(f)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no window") };
-    f.rows[1].text.clone_from(&f.rows[1].proposed.clone());
+    let proposed = f.rows[1].proposed.clone();
+    f.rows[1].text = proposed;
     f.rows[1].keep = true;
     h.frames(1);
     read_through(&mut h);
@@ -106,4 +108,23 @@ fn rebuild_as_timeline_names_what_it_cannot_explain() {
     let answer = form(&h).shown.as_ref().unwrap().answer.clone().unwrap();
     assert_eq!(answer.check.status, TimelineMatch::NotChecked);
     assert!(!answer.check.proposal.unresolved.is_empty() && !form(&h).ready(&h.app));
+}
+
+/// Coaxial faces of the body do for the body itself: they stay picked, and the axis is theirs.
+#[test]
+fn rebuild_as_timeline_starts_from_coaxial_faces() {
+    let mut h = Harness::new();
+    let body = shaft(&mut h);
+    let faces = [[6.0, 0.0, 5.0], [4.0, 0.0, 14.0]]
+        .map(|[x, y, z]| crate::dialogs::face_sel(&h.app.session, Vec3::new(x, y, z)).expect("a face there"))
+        .to_vec();
+    h.app.session.selection.clone_from(&faces);
+    let items = context_menu::items(&h.app, &Target::Viewport);
+    let item = items.iter().find(|i| i.id == "import.rebuild_timeline").expect("Rebuild as Timeline in the faces' menu").clone();
+    context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    read_through(&mut h);
+    let asked = &form(&h).shown.as_ref().unwrap().params;
+    assert_eq!(asked["body"], json!(body));
+    assert_eq!(asked["faces"].as_array().map(Vec::len), Some(2), "{asked}");
+    assert!(form(&h).ready(&h.app));
 }

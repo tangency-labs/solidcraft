@@ -1720,6 +1720,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "form.edit_face", "Convert to Freeform").on(app.session.forms_prototype.is_none()));
         }
+        // The faces picked say which body, and which axis it turns about.
+        if matches!(sel, [Sel::Face { body, .. }, rest @ ..] if rest.iter().all(|s| matches!(s, Sel::Face { body: b, .. } if b == body))) {
+            v.push(cmd(app, "import.rebuild_timeline", "Rebuild as Timeline"));
+        }
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
