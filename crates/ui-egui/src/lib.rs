@@ -1371,6 +1371,9 @@ pub struct SolveApp {
     pub disk_prompt: bool,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
+    /// The servers an action needs are being looked up, before the question about them.
+    #[cfg(not(target_arch = "wasm32"))]
+    network_look: network_prompt::Look,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
@@ -1899,6 +1902,8 @@ impl SolveApp {
             writable_check: None,
             disk_prompt: false,
             network_prompt: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            network_look: Default::default(),
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),

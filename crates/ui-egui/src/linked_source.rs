@@ -167,11 +167,13 @@ pub(crate) fn extract_with(app: &mut SolveApp, component: u64, keep: bool) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        let mut params = json!({"component": component, "path": path});
+        let mut params = json!({"component": component, "path": &path});
         for (option, on) in insert_design_options(keep, false) {
             params[option] = json!(on);
         }
-        if let Ok(result) = app.run("component.extract", params) {
+        // Picked in the file dialog: its server is the user's choice.
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.extract", params)) {
             report(app, &result, "ui.extract_done");
             let copies: Vec<(u64, String)> = result["copies"]
                 .as_array()
@@ -204,7 +206,9 @@ pub(crate) fn save_part(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.save_part", json!({"component": component, "path": path})) {
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        let params = json!({"component": component, "path": path});
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.save_part", params)) {
             report(app, &result, "ui.save_part_file_done");
         }
     });

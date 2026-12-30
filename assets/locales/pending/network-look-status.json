@@ -1,0 +1,10 @@
+{
+  "en": {
+    "network.look_failed": "Could not check where the files are. Try again.",
+    "network.looking": "Checking where the files are…"
+  },
+  "de": {
+    "network.look_failed": "Der Speicherort der Dateien konnte nicht geprüft werden. Versuchen Sie es erneut.",
+    "network.looking": "Speicherort der Dateien wird geprüft…"
+  }
+}
