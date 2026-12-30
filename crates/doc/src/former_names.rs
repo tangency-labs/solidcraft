@@ -431,6 +431,7 @@ fn visit_object(o: &mut Map<String, Value>, key: &str, mut around: Around<'_>, f
             });
         }
     }
+    let of_edge = o.get("edge_name").and_then(Value::as_str).map(str::to_string);
     for (k, v) in o.iter_mut().filter(|(k, _)| !foreign(k)) {
         let one = match k.as_str() {
             "name" => reference,
@@ -491,6 +492,13 @@ fn visit_object(o: &mut Map<String, Value>, key: &str, mut around: Around<'_>, f
             }
             _ => {}
         }
+    }
+    // The curve of a link to one edge names that edge too, without a point of its own.
+    if let Some(was) = of_edge
+        && let Some(now) = o.get("edge_name").and_then(Value::as_str).filter(|now| *now != was && legacy_name(now).is_none()).map(str::to_string)
+        && let Some(Value::Array(curves)) = o.get_mut("curve_edges")
+    {
+        curves.iter_mut().filter(|name| name.as_str() == Some(was.as_str())).for_each(|name| *name = now.clone().into());
     }
     // The walls' names order them, and the second gives the frame's z: the same wall as before.
     let Some([a, b]) = ordered else { return };
@@ -934,6 +942,21 @@ fn names_at(bodies: &[&ModelBody], r: &Follow<'_>, at: Vec3, edge: bool, exactly
     Some(on)
 }
 
+/// The names of the edges of `bodies` that the point `at` of `r` lies on within a saved point's
+/// rounding; `None` where that could not be measured.
+fn edges_exactly_at(bodies: &[&ModelBody], r: &Follow<'_>, at: Vec3) -> Option<BTreeSet<String>> {
+    let mut on = BTreeSet::new();
+    for b in bodies {
+        let (p, reach) = ((r.frame)(b, at)?, crate::name_lookup::saved_point_tolerance(b));
+        for (i, name) in edge_names(b).iter().enumerate() {
+            if solidcraft_kernel::edge_closest_point(&b.body, i, p).ok()??.dist(p) <= reach {
+                on.insert(name.clone());
+            }
+        }
+    }
+    Some(on)
+}
+
 /// The piece of an edge that the pick `r`, saved on solidcore, is of, where its number gives another
 /// one (`now`) that its point is not on (decision 192): the one edge the point is on, if that is a
 /// piece of the same edge, or an edge named the same but for the numbers in its faces' names (the
@@ -992,6 +1015,12 @@ fn made_there(states: &States<'_>, r: &Follow<'_>, places: &Places, (now, at, ed
     let before = || {
         let st = (states.before)(*last)?;
         let bodies: Vec<&ModelBody> = st.bodies.iter().filter(|b| (r.owner)(b) && !b.body.is_mesh()).collect();
+        // A point just on the edge now, within a saved point's rounding, was on no edge that only
+        // came within a pick's reach of it: a sheet unfolded lies beside where it is folded.
+        let own: Vec<&ModelBody> = states.own.bodies.iter().filter(|b| (r.owner)(b) && !b.body.is_mesh()).collect();
+        if edge && edges_exactly_at(&own, r, at)?.contains(now) {
+            return edges_exactly_at(&bodies, r, at);
+        }
         names_at(&bodies, r, at, edge, false)
     };
     of.contains(last) || before().is_some_and(|on| on.is_empty() || (!edge && places.longer.contains(last) && on.len() == 1 && on.contains(now)))

@@ -6144,7 +6144,7 @@ pub(crate) fn on_face(body: &ModelBody, face: usize, pick: Vec3) -> Option<(usiz
 /// [`faces_at_saved_point`]: a pick is a point the face had, so only rounding separates them.
 const SAVED_POINT_TOL: f64 = 1e-7;
 
-fn saved_point_tolerance(body: &ModelBody) -> f64 {
+pub(crate) fn saved_point_tolerance(body: &ModelBody) -> f64 {
     (body.body.size() * SAVED_POINT_TOL).max(1e-3 * 1e-3)
 }
 

@@ -2195,3 +2195,21 @@ fn the_edge_where_two_tori_cross_is_found_where_their_seams_end() {
     }
 }
 
+/// A block 500 long whose top was moved up by 1 mm, less than a pick's reach on a part that size
+/// (2/1000 of it). The top's edge is at the saved point only since the move, so it is the edge the
+/// move's face is on. A point on the bottom's edge, which was there before, asks.
+#[test]
+fn an_edge_a_feature_moved_by_less_than_a_picks_reach_is_told_from_the_edge_before() {
+    let block = json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "500", "width": "80", "height": "30", "operation": "new_body"});
+    let raise = json!({"type": "offset_face", "faces": [[250.0, 40.0, 30.0]], "distance": "1"});
+    let named = |at: [f64; 3]| {
+        let mut doc = design(vec![block.clone(), raise.clone()]);
+        round(&mut doc, "F1:+x|F2:face:3", at);
+        last_name(&open(&saved(&doc, By::Release)))
+    };
+    let top = named([500.0, 40.0, 31.0]);
+    assert!(!top.starts_with(LEGACY_MARK), "{top}");
+    let bottom = named([500.0, 40.0, 0.0]);
+    assert!(bottom.starts_with(LEGACY_MARK), "there before the move: {bottom}");
+}
+
