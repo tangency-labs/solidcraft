@@ -178,17 +178,22 @@ pub fn edge_middle_offset(body: &Body, edge: usize, other: &Body) -> Result<Opti
     }
 }
 
-/// Edge `edge`'s curve, and its nearest of [`PICK_SAMPLES`] + 1 even samples to `at` (how far, and
-/// which). `None` for a periodic face's own seam, a degenerate edge (a pole), or a curve that does
-/// not evaluate.
-fn coarse_near(body: &Body, edge: usize, at: Vec3) -> Option<(crate::EdgeCurve, f64, usize)> {
+/// Edge `edge`'s curve; `None` for a periodic face's own seam and a degenerate edge (a pole), which
+/// are not edges a user picks.
+pub(crate) fn visible_edge(body: &Body, edge: usize) -> Option<crate::EdgeCurve> {
     let uses: Vec<_> = body.topology().edge_uses(edge)?.collect();
     let seam = uses.len() >= 2 && uses.iter().all(|u| uses.first().is_some_and(|f| f.face == u.face));
     let curve = body.edge_curve(edge)?;
     let [t0, t1] = curve.interval();
-    if seam || curve.tangent(0.5 * (t0 + t1)).is_none() {
-        return None;
-    }
+    (!seam && curve.tangent(0.5 * (t0 + t1)).is_some()).then_some(curve)
+}
+
+/// Edge `edge`'s curve, and its nearest of [`PICK_SAMPLES`] + 1 even samples to `at` (how far, and
+/// which). `None` for a periodic face's own seam, a degenerate edge (a pole), or a curve that does
+/// not evaluate.
+fn coarse_near(body: &Body, edge: usize, at: Vec3) -> Option<(crate::EdgeCurve, f64, usize)> {
+    let curve = visible_edge(body, edge)?;
+    let [t0, t1] = curve.interval();
     let (d, k) = (0..=PICK_SAMPLES)
         .filter_map(|k| curve.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64).map(|q| (q.dist(at), k)))
         .filter(|(d, _)| d.is_finite())

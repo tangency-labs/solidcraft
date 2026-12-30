@@ -1,0 +1,1 @@
+blend: a round with a radius spline takes each picked edge by the distance to the edge itself, so two edges picked near the corner they share are both rounded, where the second was taken for the first and left out (#40234)

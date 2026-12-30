@@ -108,7 +108,7 @@ fn drawable(app: &SolveApp) -> bool {
 /// follow the bodies' places, which a layer moves on the GPU alone).
 fn plain(app: &SolveApp) -> bool {
     app.session.analysis.is_none()
-        && app.session.continuity.is_empty()
+        && !app.session.continuity_shown()
         && app.session.isocurves.is_empty()
         && app.session.control_nets.is_empty()
         && super::section_planes(app).is_empty()
