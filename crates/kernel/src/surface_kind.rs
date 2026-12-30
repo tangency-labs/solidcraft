@@ -1093,8 +1093,8 @@ fn analytic_of(s: &FaceSurface) -> Option<Analytic> {
     })
 }
 
-/// The axes of the cylinders, cones and tori Offset Face extended beside the faces it moved to make
-/// `b`, each a point on the axis and its unit direction (a bent sheet's end moved across its bends).
+/// The axes of the cylinders, cones and tori Offset Face ran on or cut shorter beside the faces it moved
+/// to make `b`, each a point on the axis and its unit direction (a bent sheet's end moved across its bends).
 /// None for a body another operation made since, and for a body read from a file. A sphere has no
 /// axis of its own, so it is not told of.
 #[must_use]
@@ -1103,12 +1103,12 @@ pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
 }
 
 /// The axes ([`extended_rounds`]) of the round faces beside the faces `chosen` of `before` that are
-/// larger in `after`, the body Offset Face made of it: the move ran them on. One it cut shorter is
-/// not told of. None where `after` has no history to find them by.
+/// larger or smaller in `after`, the body Offset Face made of it: the move ran them on or cut them
+/// shorter (a bent sheet's end moved out or in). None where `after` has no history to find them by.
 ///
 /// # Errors
 /// scx's failure to measure a face.
-pub(crate) fn rounds_grown(before: &Body, chosen: &[usize], after: &Body) -> Result<Vec<([f64; 3], [f64; 3])>> {
+pub(crate) fn rounds_resized(before: &Body, chosen: &[usize], after: &Body) -> Result<Vec<([f64; 3], [f64; 3])>> {
     use crate::history::FaceOrigin;
     let Some(history) = after.history() else { return Ok(Vec::new()) };
     let beside: std::collections::BTreeSet<usize> = chosen.iter().flat_map(|&f| face_neighbours(before, f)).filter(|f| !chosen.contains(f)).collect();
@@ -1130,7 +1130,7 @@ pub(crate) fn rounds_grown(before: &Body, chosen: &[usize], after: &Body) -> Res
             }
         }
         // (each area is measured to a relative accuracy far under this)
-        if now > was * (1.0 + 1e-6) {
+        if (now - was).abs() > was * 1e-6 {
             out.push((at.into(), axis.into()));
         }
     }
