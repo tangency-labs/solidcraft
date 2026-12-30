@@ -6129,6 +6129,65 @@ mod tests {
         }
     }
 
+    fn less(a: &Body, b: &Body) -> Body {
+        solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// The thicknesses of `a`'s pairs that need no decision, and of those that do, thinnest first.
+    fn settled(a: &Analysis) -> [Vec<f64>; 2] {
+        [Confidence::High, Confidence::Review].map(|c| {
+            let mut t: Vec<f64> = a.pairs.iter().filter(|p| p.confidence == c).map(|p| (p.thickness * 1e6).round() / 1e6).collect();
+            t.sort_by(f64::total_cmp);
+            t
+        })
+    }
+
+    /// #44385: a 60 x 60 tube with 3 mm walls, 300 long and open at both ends. The pairs straight
+    /// across it, 60 apart, run through its hollow: they left all four walls for a decision, and
+    /// the default limit took them in.
+    #[test]
+    fn a_square_tubes_walls_do_not_compete_with_the_pairs_across_its_hollow() {
+        let tube = less(&cuboid([0.0, 0.0, 0.0], [300.0, 60.0, 60.0]), &cuboid([-1.0, 3.0, 3.0], [301.0, 57.0, 57.0]));
+        let a = analyze(&tube, &opts(probe_max_thickness(&tube))).unwrap();
+        assert_eq!(settled(&a), [vec![3.0; 4], vec![60.0; 2]], "{:?}", a.pairs);
+        // Half as much again as the walls.
+        let limit = suggested_max_thickness(&tube, 0.0).unwrap().unwrap();
+        assert!((limit - 4.5).abs() < 1e-9, "{limit}");
+        assert_eq!(settled(&analyze(&tube, &opts(limit)).unwrap()), [vec![3.0; 4], vec![]]);
+    }
+
+    /// Two hollows side by side, 47 x 36 each behind 2 mm walls: either one's wall is less than half
+    /// of the pair 40 apart, both together are more.
+    #[test]
+    fn the_walls_of_two_hollows_side_by_side_do_not_compete_with_the_pair_across_both() {
+        let bar = cuboid([0.0, 0.0, 0.0], [200.0, 100.0, 40.0]);
+        let one = less(&bar, &cuboid([-1.0, 2.0, 2.0], [201.0, 49.0, 38.0]));
+        let two = less(&one, &cuboid([-1.0, 51.0, 2.0], [201.0, 98.0, 38.0]));
+        let a = analyze(&two, &opts(45.0)).unwrap();
+        // Two walls above, two below, one at each side and the web.
+        assert_eq!(settled(&a), [vec![2.0; 7], vec![40.0]], "{:?}", a.pairs);
+    }
+
+    /// A 20 x 20 x 2 void 2 mm under a 100 x 100 x 10 plate's face: the skin over it covers 400 of
+    /// the plate's 10000 mm². It is no wall of its own, and the two stay a decision.
+    #[test]
+    fn the_skin_over_a_small_void_still_competes_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &cuboid([40.0, 40.0, 6.0], [60.0, 60.0, 8.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        assert_eq!(settled(&a), [vec![], vec![2.0, 6.0, 10.0]], "{:?}", a.pairs);
+    }
+
+    /// A 50 x 50 pocket in a 60 x 60 x 10 plate, its floor 2 mm thick: open on one side, so the
+    /// plate's pair crosses no hollow there. Which of the two to build stays a decision, though the
+    /// floor covers more than half of the plate.
+    #[test]
+    fn the_floor_of_a_wide_pocket_still_competes_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [60.0, 60.0, 10.0]), &cuboid([5.0, 5.0, 2.0], [55.0, 55.0, 11.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        let both: Vec<_> = a.pairs.iter().filter(|p| p.notes.iter().any(|n| n.starts_with("competes"))).map(|p| p.thickness.round()).collect();
+        assert!(both.contains(&2.0) && both.contains(&10.0), "{:?}", a.pairs);
+    }
+
     #[test]
     fn a_chunky_block_is_offered_for_review() {
         let a = analyze(&block(40.0, 30.0, 20.0), &opts(25.0)).unwrap();
