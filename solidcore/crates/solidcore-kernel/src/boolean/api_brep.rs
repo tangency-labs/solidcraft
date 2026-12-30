@@ -1233,7 +1233,61 @@ fn merge_boolean_by(
 
 type MergeOutcome = (BooleanOutcome, Vec<EdgeId>, Option<BooleanFailure>);
 
+/// Main's construction, including its result checks, owns every accepted answer. Only a
+/// refused operation that met a near touch runs again with the near-touch decisions enabled.
 fn merge_boolean_with_driver(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    if k.near_touches.active() {
+        return merge_boolean_in_near_touch_mode(
+            k, brep1, brep2, operation, options, method, driver,
+        );
+    }
+    // A trial needs the untouched attributes and topology as well as the geometry. Failure
+    // to save a trial must not refuse an operation that the original construction can build.
+    let backup = driver
+        .unstarted_copy()
+        .and_then(|again| Some((brep1.snapshot().ok()?, brep2.snapshot().ok()?, again)));
+    let ub = k.upstream_ub_passed.clone();
+    let (first, met) = k.with_near_touches(false, |k| {
+        merge_boolean_in_near_touch_mode(k, brep1, brep2, operation, options, method, driver)
+    });
+    match &first {
+        // An empty-crossing diagnostic accompanies an accepted result on main; it is
+        // not itself a refusal, so keep that result and the diagnostic together.
+        Ok(_) => return first,
+        Err(e) if stopped(e) || e.is_port_failure() => return first,
+        Err(_) => {}
+    }
+    let Some((a, b, driver)) = backup.filter(|_| met) else {
+        return first;
+    };
+    k.check_cancelled(OP_BOOLEAN)?;
+    let first_ub = std::mem::replace(&mut k.upstream_ub_passed, ub);
+    let mut a_body = Brep::new();
+    a_body.restore(a);
+    let mut b_body = Brep::new();
+    b_body.restore(b);
+    let (again, _) = k.with_near_touches(true, |k| {
+        merge_boolean_in_near_touch_mode(k, a_body, b_body, operation, options, method, driver)
+    });
+    match again {
+        Ok(made) => Ok(made),
+        Err(e) if stopped(&e) => Err(e),
+        Err(_) => {
+            k.upstream_ub_passed = first_ub;
+            first
+        }
+    }
+}
+
+fn merge_boolean_in_near_touch_mode(
     k: &mut Kernel,
     mut brep1: Brep,
     mut brep2: Brep,
@@ -1244,19 +1298,36 @@ fn merge_boolean_with_driver(
 ) -> Result<MergeOutcome> {
     use crate::geom::tol::{MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D};
 
+    let combines = matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    );
     // A model with its own finer scale can supply the scale of a default operand
     // that cuts it. Leave the sizing of two default operands to the caller.
     if matches!(method, MergeMethod::ByOperands)
         && options.is_none()
-        && matches!(
-            operation,
-            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-        )
+        && combines
         && k.context.stored_model_size_estimate() == USE_DEFAULT
         && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
         && k.tolerances.zone_tol_3d == ZONE_TOL_3D
     {
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    if combines && !k.near_touches.enabled() {
+        // Classify seam-end near touches without changing either operand.
+        if let Err(e) = crate::boolean::rim_start::note_near_touches(k, &brep1, &brep2) {
+            if stopped(&e) {
+                return Err(e);
+            }
+        }
+    }
+    if combines && k.near_touches.enabled() {
+        let turned =
+            merge_with_seams_turned(k, &brep1, &brep2, operation, options, method, &driver)?;
+        if let Some(built) = turned {
+            return Ok(built);
+        }
     }
 
     // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
@@ -1312,6 +1383,47 @@ fn merge_boolean_with_driver(
             Err(err)
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37653): the boolean run on copies of the operands whose
+/// cones' seams are turned away from the flats their rims nearly touch at the seams' ends
+/// ([`crate::boolean::rim_start::turned_operands`]). `None` where no seam ends so, where the
+/// turn or the boolean of the turned bodies fails, and where that boolean is empty beside a
+/// crossing it found. This existing near-touch construction is reached only in the second
+/// operation run, after the original construction was refused. Its unturned fallback stays:
+/// a near-touch boolean that already built without a seam turn must still build.
+///
+/// # Errors
+///
+/// A cancellation or a spent work limit only.
+fn merge_with_seams_turned(
+    k: &mut Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<MergeOutcome>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    let ub = k.upstream_ub_passed.clone();
+    let built = match crate::boolean::rim_start::turned_operands(k, brep1, brep2) {
+        Ok(None) => return Ok(None),
+        Ok(Some((first, second))) => {
+            run_merge_boolean_with_driver(k, first, second, operation, options, method, again)
+        }
+        Err(error) => Err(error),
+    };
+    match built {
+        Err(error) if stopped(&error) => Err(error),
+        Ok(built) if built.2.is_none() => Ok(Some(built)),
+        Ok(_) | Err(_) => {
+            k.upstream_ub_passed = ub;
+            Ok(None)
+        }
     }
 }
 
@@ -3062,7 +3174,9 @@ pub fn boolean_2d(
     brep2: Brep,
     operation: Boolean2d,
 ) -> Result<Boolean2dOutcome> {
-    boolean_2d_observed(k, brep1, brep2, operation, None)
+    planar_boolean_with_near_touches(k, brep1, brep2, |k, first, second| {
+        boolean_2d_observed(k, first, second, operation, None)
+    })
 }
 
 /// The same planar boolean with complete input-edge source sets carried through
@@ -3080,7 +3194,53 @@ pub fn boolean_2d_with_edge_history(
     second: &super::edge_history::EdgeSources,
     history: &mut super::edge_history::BoundaryHistory,
 ) -> Result<(Boolean2dOutcome, super::edge_history::EdgeSources)> {
-    super::edge_history::run(k, brep1, brep2, operation, first, second, history)
+    // Each run installs its own observer. History keeps its existing operation budget
+    // and logical IDs; a failed run's optional evidence is not reset or reused.
+    planar_boolean_with_near_touches(k, brep1, brep2, |k, a, b| {
+        super::edge_history::run(k, a, b, operation, first, second, history)
+    })
+}
+
+/// Selects the construction for a complete planar boolean, including its observer when
+/// requested. Repeating the observed construction creates a fresh notification context.
+fn planar_boolean_with_near_touches<T>(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    mut run: impl FnMut(&mut Kernel, Brep, Brep) -> Result<T>,
+) -> Result<T> {
+    if k.near_touches.active() {
+        return run(k, brep1, brep2);
+    }
+    let backup = brep1.snapshot().ok().zip(brep2.snapshot().ok());
+    let ub = k.upstream_ub_passed.clone();
+    let (first, met) = k.with_near_touches(false, |k| {
+        crate::geom::context::Context::with_committed_notifications(k, |k| run(k, brep1, brep2))
+    });
+    let refused = match first {
+        Err(e) if met && !stopped(&e) && !e.is_port_failure() => e,
+        r => return r,
+    };
+    let Some((a, b)) = backup else {
+        return Err(refused);
+    };
+    k.check_cancelled(OP_BOOLEAN)?;
+    let mut a_body = Brep::new();
+    a_body.restore(a);
+    let mut b_body = Brep::new();
+    b_body.restore(b);
+    let first_ub = std::mem::replace(&mut k.upstream_ub_passed, ub);
+    let (again, _) = k.with_near_touches(true, |k| {
+        crate::geom::context::Context::with_committed_notifications(k, |k| run(k, a_body, b_body))
+    });
+    match again {
+        Ok(made) => Ok(made),
+        Err(e) if stopped(&e) => Err(e),
+        Err(_) => {
+            k.upstream_ub_passed = first_ub;
+            Err(refused)
+        }
+    }
 }
 
 pub(super) fn boolean_2d_observed(
@@ -3142,6 +3302,42 @@ pub fn boolean_lists(
     surfaces2: &[Surface],
     operation: i32,
 ) -> Result<BooleanListsResult> {
+    if k.near_touches.active() {
+        return boolean_lists_in_near_touch_mode(
+            k, breps1, surfaces1, breps2, surfaces2, operation,
+        );
+    }
+    let ub = k.upstream_ub_passed.clone();
+    let (first, met) = k.with_near_touches(false, |k| {
+        boolean_lists_in_near_touch_mode(k, breps1, surfaces1, breps2, surfaces2, operation)
+    });
+    let refused = match first {
+        Err(e) if met && !stopped(&e) && !e.is_port_failure() => e,
+        r => return r,
+    };
+    k.check_cancelled(OP_BOOLEAN)?;
+    let first_ub = std::mem::replace(&mut k.upstream_ub_passed, ub);
+    let (again, _) = k.with_near_touches(true, |k| {
+        boolean_lists_in_near_touch_mode(k, breps1, surfaces1, breps2, surfaces2, operation)
+    });
+    match again {
+        Ok(made) => Ok(made),
+        Err(e) if stopped(&e) => Err(e),
+        Err(_) => {
+            k.upstream_ub_passed = first_ub;
+            Err(refused)
+        }
+    }
+}
+
+fn boolean_lists_in_near_touch_mode(
+    k: &mut Kernel,
+    breps1: &[Brep],
+    surfaces1: &[Surface],
+    breps2: &[Brep],
+    surfaces2: &[Surface],
+    operation: i32,
+) -> Result<BooleanListsResult> {
     let mut out = crate::boolean::merge::p3::boolean_lists(
         k, breps1, surfaces1, breps2, surfaces2, operation, None,
     )?;
@@ -3162,6 +3358,60 @@ pub fn boolean_lists(
 /// Dependency errors, or `InvalidInput` for an out-of-range executed leaf or
 /// a binary operation that would dereference a null operand upstream.
 pub fn boolean_trees(
+    k: &mut Kernel,
+    breps: &mut Vec<Option<Brep>>,
+    post_fix_trees: &[i64],
+) -> Result<()> {
+    if k.near_touches.active() {
+        return boolean_trees_in_near_touch_mode(k, breps, post_fix_trees);
+    }
+    let backup = breps
+        .iter()
+        .map(|b| b.as_ref().map(Brep::snapshot).transpose())
+        .collect::<Result<Vec<_>>>()
+        .ok();
+    let ub = k.upstream_ub_passed.clone();
+    let (first, met) = k.with_near_touches(false, |k| {
+        boolean_trees_in_near_touch_mode(k, breps, post_fix_trees)
+    });
+    let refused = match first {
+        Err(e) if met && !stopped(&e) && !e.is_port_failure() => e,
+        r => return r,
+    };
+    let Some(backup) = backup else {
+        return Err(refused);
+    };
+    k.check_cancelled(OP_BOOLEAN)?;
+    let restored = backup
+        .into_iter()
+        .map(|saved| {
+            saved.map(|saved| {
+                let mut body = Brep::new();
+                body.restore(saved);
+                body
+            })
+        })
+        .collect();
+    let first_breps = std::mem::replace(breps, restored);
+    let first_ub = std::mem::replace(&mut k.upstream_ub_passed, ub);
+    let (again, _) = k.with_near_touches(true, |k| {
+        boolean_trees_in_near_touch_mode(k, breps, post_fix_trees)
+    });
+    match again {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            *breps = first_breps;
+            k.upstream_ub_passed = first_ub;
+            if stopped(&e) {
+                Err(e)
+            } else {
+                Err(refused)
+            }
+        }
+    }
+}
+
+fn boolean_trees_in_near_touch_mode(
     k: &mut Kernel,
     breps: &mut Vec<Option<Brep>>,
     post_fix_trees: &[i64],
@@ -3199,6 +3449,71 @@ mod tests {
     use super::*;
     use crate::geom::context::MarkType;
     use crate::math::det;
+
+    /// Meeting a near touch cannot replace a successful first result, and a stop must
+    /// never execute the second construction. Both restore the incoming kernel state.
+    #[test]
+    fn a_planar_boolean_keeps_main_success_and_never_retries_cancellation() {
+        let mut k = Kernel::default();
+        for cancel in [false, true] {
+            let mut calls = 0;
+            let result =
+                planar_boolean_with_near_touches(&mut k, Brep::new(), Brep::new(), |k, _, _| {
+                    calls += 1;
+                    assert!(!k.near_touches.resolve());
+                    if cancel {
+                        Err(SolidError::Cancelled {
+                            operation: "planar near-touch test",
+                        })
+                    } else {
+                        Ok(17)
+                    }
+                });
+            assert_eq!(calls, 1);
+            if cancel {
+                assert!(result.unwrap_err().is_cancelled());
+            } else {
+                assert_eq!(result.unwrap(), 17);
+            }
+            assert!(k.near_touches.enabled());
+            assert!(!k.near_touches.active());
+        }
+    }
+
+    /// Only a recorded near touch allows the second run; two refusals retain the
+    /// first reason, and leave the next operation in its original mode.
+    #[test]
+    fn a_planar_boolean_retries_only_a_recorded_near_touch_and_keeps_its_first_refusal() {
+        let mut k = Kernel::default();
+        for note in [false, true] {
+            let mut calls = 0;
+            let result =
+                planar_boolean_with_near_touches(&mut k, Brep::new(), Brep::new(), |k, _, _| {
+                    calls += 1;
+                    if note {
+                        let _ = k.near_touches.resolve();
+                    }
+                    Err::<(), _>(SolidError::InvalidInput {
+                        operation: "planar near-touch test",
+                        reason: if k.near_touches.enabled() {
+                            "second refusal"
+                        } else {
+                            "first refusal"
+                        },
+                    })
+                });
+            assert_eq!(calls, if note { 2 } else { 1 });
+            assert!(matches!(
+                result,
+                Err(SolidError::InvalidInput {
+                    reason: "first refusal",
+                    ..
+                })
+            ));
+            assert!(k.near_touches.enabled());
+            assert!(!k.near_touches.active());
+        }
+    }
 
     /// A geometry curve over a cubic NURB on `knots` with the control points `pts`.
     fn cubic(pts: &[[f64; 3]], knots: Vec<f64>) -> crate::curve::curve::p2::Curve {

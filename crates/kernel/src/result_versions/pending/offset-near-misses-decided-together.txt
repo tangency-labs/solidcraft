@@ -1,0 +1,1 @@
+offset: keep accepted Shells unchanged; only refused Shells that met a near touch use the shared contact decisions and cut-rim clearance (#37653)

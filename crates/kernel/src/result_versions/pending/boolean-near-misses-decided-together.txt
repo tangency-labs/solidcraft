@@ -1,0 +1,1 @@
+boolean: keep accepted cone-rim booleans unchanged; only refused operations that met a near touch use the shared contact decisions and seam turns (#37653)

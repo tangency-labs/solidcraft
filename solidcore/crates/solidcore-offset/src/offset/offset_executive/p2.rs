@@ -6428,6 +6428,44 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
+    if kernel.near_touches.active() {
+        return shell_in_near_touch_mode(kernel, original, options, faces);
+    }
+    let (first, met) = kernel.with_near_touches(false, |k| {
+        // Cut-rim clearance is a second-run construction too. Record its applicability
+        // without turning a seam or letting a failed classification refuse the main run.
+        if let Err(e) =
+            crate::offset::shell_seams::note_cut_rims(k, original, faces, options.offset.distance)
+        {
+            if crate::boolean::api_brep::stopped(&e) {
+                return Err(e);
+            }
+        }
+        shell_in_near_touch_mode(k, original, options, faces)
+    });
+    let refused = match first {
+        Err(e) if met && !crate::boolean::api_brep::stopped(&e) && !e.is_port_failure() => e,
+        r => return r,
+    };
+    kernel.check_cancelled(OP_SHELL)?;
+    let (again, _) = kernel.with_near_touches(true, |k| {
+        shell_in_near_touch_mode(k, original, options, faces)
+    });
+    match again {
+        Ok(made) => Ok(made),
+        Err(e) if crate::boolean::api_brep::stopped(&e) => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// The complete Shell construction, including its existing checks and seam-clearance
+/// retries, under the near-touch choice owned by the outer operation.
+fn shell_in_near_touch_mode(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
@@ -6753,8 +6791,9 @@ fn fails_the_check(kernel: &mut Kernel, original: &Brep, made: &Brep) -> Result<
 /// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
 /// answer only where the one with the sphere placed is refused. The bands of
 /// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
-/// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
-/// pole on its rim was already made. `Ok(Err(_))` means no further
+/// of them builds keeps the seams it has (#36539), and [`Clearance::CutRims`] after those in the
+/// same way; neither is tried where a shell with a pole on its rim was already made.
+/// `Ok(Err(_))` means no further
 /// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
 /// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
@@ -6775,10 +6814,15 @@ fn shell_with_rim_clearance(
         tori,
         Clearance::SpherePoles,
         Clearance::SlantedRims,
+        Clearance::CutRims(options.offset.distance),
     ] {
-        let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
+        if matches!(clearance, Clearance::CutRims(_)) && !kernel.near_touches.enabled() {
+            continue;
+        }
+        let last = matches!(clearance, Clearance::SlantedRims | Clearance::CutRims(_));
+        let fresh = last || clearance == Clearance::SpherePoles;
         // a shell already made, its pole on a rim, stands
-        if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
+        if last && pole_on_rim.is_some() {
             break;
         }
         if fresh {

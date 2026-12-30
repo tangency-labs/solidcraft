@@ -1674,6 +1674,47 @@ const COUNTERS: usize = size_of::<WorkCounters>() / 8;
 #[derive(Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
 
+/// The near-touch construction used by direct geometric queries, or by the second run of a
+/// refused boolean or Shell. An operation scopes this state so its first run uses the
+/// unmodified construction and records whether a near touch could justify a second run.
+#[derive(Debug, Clone)]
+pub struct NearTouches {
+    enabled: Cell<bool>,
+    met: Cell<bool>,
+    active: bool,
+}
+
+impl Default for NearTouches {
+    fn default() -> Self {
+        Self {
+            enabled: Cell::new(true),
+            met: Cell::new(false),
+            active: false,
+        }
+    }
+}
+
+impl NearTouches {
+    /// Whether the near-touch construction is enabled, without recording a contact.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.get()
+    }
+
+    /// Records a near touch and returns whether to use the near-touch construction.
+    #[must_use]
+    pub fn resolve(&self) -> bool {
+        self.met.set(true);
+        self.enabled.get()
+    }
+
+    /// Whether a boolean or Shell already owns the choice of construction.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.active
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#37129): whether the insets of two plane faces that share
 /// an edge are cut where they cross again further along its line, and whether any were. Only a
 /// shell asks for it: one that cut some and is refused is made again without those cuts.
@@ -4573,6 +4614,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37129): how a shell's insets of two plane faces
     /// that share an edge are taken where they cross again further along it.
     pub inset_crossings: InsetCrossings,
+    /// Scoped construction and contact record for near touches.
+    pub near_touches: NearTouches,
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
@@ -4829,6 +4872,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
+            near_touches: k.near_touches.clone(),
             short_walls: ShortWalls::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
@@ -5037,6 +5081,7 @@ impl Kernel {
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
+            near_touches: NearTouches::default(),
             short_walls: ShortWalls::default(),
             foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
@@ -5203,6 +5248,34 @@ impl Kernel {
     /// Notes that a round is run on so ([`Self::with_rim_reach`]).
     pub fn note_rim_reach(&self) {
         self.caches.took_rim_reach.set(true);
+    }
+
+    /// Runs `f` with the near-touch construction selected by `enabled`, returning whether
+    /// a near touch was met. Restores the incoming mode and record on success, refusal and
+    /// cancellation. Nested operations use this scope rather than starting another retry.
+    pub fn with_near_touches<T>(
+        &mut self,
+        enabled: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        struct Restore<'a> {
+            kernel: &'a mut Kernel,
+            held: NearTouches,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.kernel.near_touches = self.held.clone();
+            }
+        }
+        let state = NearTouches {
+            enabled: Cell::new(enabled),
+            met: Cell::new(false),
+            active: true,
+        };
+        let held = std::mem::replace(&mut self.near_touches, state);
+        let scope = Restore { kernel: self, held };
+        let out = f(scope.kernel);
+        (out, scope.kernel.near_touches.met.get())
     }
 
     /// Runs `f` with every trace that stops just short of the boundary point it was to end on
@@ -5464,6 +5537,57 @@ mod tests {
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
         );
+    }
+
+    /// A refused or cancelled run restores both cells, including a caller's pending note.
+    #[test]
+    fn near_touch_scope_restores_the_choice_and_record_after_refusal_and_cancel() {
+        let mut k = Kernel::default();
+        for enabled in [false, true] {
+            for cancel in [false, true] {
+                k.near_touches.enabled.set(enabled);
+                k.near_touches.met.set(true);
+                let token = CancelToken::default();
+                if cancel {
+                    token.cancel();
+                }
+                k.set_cancel_token(token);
+                let (result, met) = k.with_near_touches(!enabled, |k| {
+                    assert!(k.near_touches.active());
+                    assert_eq!(k.near_touches.resolve(), !enabled);
+                    k.check_cancelled("near-touch test")?;
+                    Err::<(), _>(SolidError::InvalidInput {
+                        operation: "near-touch test",
+                        reason: "refused test construction",
+                    })
+                });
+                assert!(result.is_err());
+                assert_eq!(result.unwrap_err().is_cancelled(), cancel);
+                assert!(met);
+                assert_eq!(k.near_touches.enabled(), enabled);
+                assert!(k.near_touches.met.get());
+                assert!(!k.near_touches.active());
+            }
+        }
+    }
+
+    /// A nested scope restores the enclosing operation's choice and pending note.
+    #[test]
+    fn near_touch_scope_restores_an_enclosing_operations_state() {
+        let mut k = Kernel::default();
+        let (_, met) = k.with_near_touches(false, |k| {
+            assert!(!k.near_touches.resolve());
+            let (_, inner_met) = k.with_near_touches(true, |k| {
+                assert!(k.near_touches.resolve());
+            });
+            assert!(inner_met);
+            assert!(!k.near_touches.enabled());
+            assert!(k.near_touches.active());
+        });
+        assert!(met);
+        assert!(k.near_touches.enabled());
+        assert!(!k.near_touches.met.get());
+        assert!(!k.near_touches.active());
     }
 
     /// Each note is read back as itself alone, and a clone keeps into the same record.
