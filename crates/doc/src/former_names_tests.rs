@@ -1969,3 +1969,91 @@ fn a_numbered_piece_of_a_round_that_is_whole_is_the_face_under_its_point() {
     let moved = read(&part, on_round, json!({"type": "offset_face", "faces": [on_round], "distance": "0.1"}));
     assert!(moved.starts_with(LEGACY_MARK), "a feature that works on the face: {moved}");
 }
+
+/// A sheet on y = 0 over the square 0 to 20 in x and z, thickened by 2, with a round of 0.5 on the
+/// edge that `name` finds, picked at `at`. The four walls are named after the sheet's numbered edges.
+fn round_on_a_thickened_square(name: &str, at: [f64; 3]) -> Document {
+    let mut doc = design(vec![
+        json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": {"counters": {"l": 1}, "constraints": [],
+            "points": [{"id": "origin", "fixed": true, "pos": [0.0, 0.0]}, {"id": "l1.start", "fixed": false, "pos": [0.0, 0.0]},
+                {"id": "l1.end", "fixed": false, "pos": [20.0, 0.0]}],
+            "curves": [{"id": "l1", "type": "line", "construction": false, "a": 1, "b": 2}]}}),
+        json!({"type": "surface_extrude", "sketch": 1, "curves": ["l1"], "whole_curves": true, "body_names": ["Sheet"],
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "20"}}),
+        json!({"type": "thicken", "bodies": ["Sheet"], "thickness": "2", "operation": "new_body", "body_names": ["Plate"]}),
+        json!({"type": "fillet", "body": "Plate", "edges": [at], "radius": "0.5"}),
+    ]);
+    doc.features.last_mut().unwrap().edge_names = vec![name.into()];
+    doc
+}
+
+/// The middles of the sheet's four sides, each on the plate's edge beside the sheet's face.
+const SQUARE_SIDES: [[f64; 3]; 4] = [[0.0, 0.0, 10.0], [20.0, 0.0, 10.0], [10.0, 0.0, 0.0], [10.0, 0.0, 20.0]];
+
+/// The plate of [`round_on_a_thickened_square`] after its first `features` features.
+fn plate(doc: &Document, features: usize) -> ModelBody {
+    let mut doc = doc.clone();
+    doc.features.truncate(features);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    model.state().bodies.iter().find(|b| b.name == "Plate").unwrap().clone()
+}
+
+/// The names of the edges at the middles of the four sides, on the plate before it is rounded.
+fn square_names() -> Vec<String> {
+    let body = plate(&round_on_a_thickened_square("", SQUARE_SIDES[0]), 3);
+    let names = crate::naming::edge_names(&body);
+    let at = |p: &[f64; 3]| {
+        let p = Vec3::new(p[0], p[1], p[2]);
+        let on = (0..names.len()).filter(|i| solidcraft_kernel::edge_distance(&body.body, *i, p).unwrap().is_some_and(|d| d < 1e-9));
+        let on: Vec<usize> = on.collect();
+        assert_eq!(on.len(), 1, "{p}");
+        names[on[0]].clone()
+    };
+    SQUARE_SIDES.iter().map(at).collect()
+}
+
+/// A wall of a thickened sheet is named after the sheet's edge, with that edge's number inside the
+/// wall's name: `F2:side:l1|F3:blend(F2:side:l1~2)`. The kernels number the edges differently, so
+/// where a release's number gives another edge than the one the saved point is on, the point says
+/// which was picked (`thickened-loft-rim-round-0.69.0.sc`). A point at a corner is on two edges,
+/// and one beside the plate on none: there the number stays.
+#[test]
+fn a_number_inside_a_walls_name_gives_way_to_the_saved_point() {
+    let names = square_names();
+    assert!(names.iter().all(|n| n.contains("blend(") && n.contains('~')), "{names:?}");
+    assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{names:?}");
+    let opened = |name: &str, at: [f64; 3]| last_name(&open(&saved(&round_on_a_thickened_square(name, at), By::Release)));
+    for given in &names {
+        for (at, meant) in SQUARE_SIDES.iter().zip(&names) {
+            assert_eq!(&opened(given, *at), meant, "{given} at {at:?}");
+        }
+        for nowhere in [[0.0, 0.0, 0.0], [10.0, -30.0, 10.0]] {
+            assert_eq!(&opened(given, nowhere), given, "at {nowhere:?}");
+        }
+    }
+}
+
+/// The same in a design whose names were already rewritten, by a build that took the number for
+/// another edge: a round goes to the edge its saved point is on while the plate has the box it was
+/// picked on. On a plate of another box the point may be stale, and the number stays.
+#[test]
+fn a_round_saved_under_another_walls_number_is_on_the_edge_it_was_picked_on() {
+    let names = square_names();
+    // The round takes the edge away: the nearest one left is a rail, 0.5 from it.
+    let rounded = |body: &ModelBody, p: [f64; 3]| {
+        let p = Vec3::new(p[0], p[1], p[2]);
+        (0..body.body.topology().edge_count()).all(|i| solidcraft_kernel::edge_distance(&body.body, i, p).unwrap().is_none_or(|d| d > 0.4))
+    };
+    let whole = plate(&round_on_a_thickened_square("", SQUARE_SIDES[0]), 3).body.exact_bounds().unwrap();
+    for (box_moved, wins) in [(0.0, 0), (5.0, 1)] {
+        let mut doc = round_on_a_thickened_square(&names[1], SQUARE_SIDES[0]);
+        let max = whole.max + Vec3::new(box_moved, 0.0, 0.0);
+        doc.features.last_mut().unwrap().edge_refs = vec![crate::EdgeRef { dir: Vec3::ZERO, min: whole.min, max }];
+        let body = plate(&open(&saved(&doc, By::ThisBuild)), 4);
+        for (side, at) in SQUARE_SIDES.iter().enumerate() {
+            assert_eq!(rounded(&body, *at), side == wins, "side {side}, the box moved by {box_moved}");
+        }
+    }
+}

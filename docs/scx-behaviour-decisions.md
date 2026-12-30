@@ -2088,3 +2088,13 @@ these ends only, where Run on was refused.
 - **Why it is left:** nothing changes in silence and nothing saved is lost. It needs a target turned by Reverse Normal and a Match from before 0.77.0. Looking for the Reverse Normal in the timeline would be a detour for a rare case.
 - **Decided:** the port coordinator, 2026-12-29.
 - **Test:** kernel `a_match_takes_the_sense_of_a_turned_target`, whose last part (a match saved before) fails for this reason.
+
+### 254. A number inside a face's name gives way to the saved point, as an edge's own number does (APP-192)
+- **The case:** a wall of a thickened sheet is named after the sheet's edge, so that edge's number is inside the wall's name: `F5:face:0|F6:blend(F5:face:0~2)`. A design from before exact numbering has its numbers worked out again as it opens, from sampled edges, and scx samples them differently.
+- **Before:** the number was taken for another edge, though the saved point was on the right one. Decision 192 only looked at the number at the end of a name. In `thickened-loft-rim-round-0.69.0.sc` the round went to the opposite rim (x = +63 for x = -63), and the wrong name was saved with the design.
+- **When the point wins, as the design opens:** the point is not on the edge the number gives, and is on exactly one edge whose name differs from the saved one only in numbers. If it is on none or on several, the number stays: later edits don't move a saved point, so a point beside every edge says nothing against the number.
+- **When the point wins, in a design a build already saved with the wrong number:** only for a round or chamfer, only if the body still has the box saved with the pick, and only if no earlier feature places the body. With another box, or none, the number stays.
+- **A user's own pick can't be overruled this way:** a pick saves its name, its point and the body's box together, so on the unchanged body the name and the point agree.
+- **Seen in:** 4 of the 1045 designs in the repository. Only the one above came out in another shape.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** doc `a_number_inside_a_walls_name_gives_way_to_the_saved_point`, `a_round_saved_under_another_walls_number_is_on_the_edge_it_was_picked_on`, `numbers_inside_a_blends_name_are_told_from_what_it_is_named_after`; engine `a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds`.
