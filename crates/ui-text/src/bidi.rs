@@ -38,7 +38,8 @@ pub fn visual(text: &str) -> Cow<'_, str> {
     let mut output = String::with_capacity(on_screen.len());
     let mut letters: Vec<char> = Vec::new();
     for c in on_screen.chars() {
-        if has_rtl(c.encode_utf8(&mut [0; 4])) {
+        // Joining controls belong to the word: splitting here swaps its fragments.
+        if has_rtl(c.encode_utf8(&mut [0; 4])) || matches!(c, '\u{200C}' | '\u{200D}') {
             letters.push(c);
         } else {
             output.extend(letters.drain(..).rev());
@@ -139,7 +140,7 @@ mod tests {
 
     #[test]
     fn left_to_right_text_is_unchanged() {
-        for text in ["Extrude", "Save changes to Bracket?", "Units: mm", "", "a\nb", "↖ 2 selected"] {
+        for text in ["Extrude", "Save changes to Bracket?", "Units: mm", "", "a\nb", "↖ 2 selected", "a\u{200C}b", "a\u{200D}b", "\u{200C}"] {
             assert!(matches!(visual(text), Cow::Borrowed(t) if t == text), "{text}");
         }
     }
@@ -152,6 +153,21 @@ mod tests {
         assert_eq!(screen_order("שלום"), "םולש");
         assert_eq!(visual("שמור בשם"), "בשם שמור");
         assert_eq!(screen_order("שמור בשם"), "םשב רומש");
+    }
+
+    #[test]
+    fn rtl_join_controls_do_not_reorder_word_fragments() {
+        for word in ["باز\u{200C}یابی", "ابزار\u{200C}ها", "پیش\u{200C}فرض", "ذخیره\u{200C}شده", "واحد\u{200C}ها", "ل\u{200D}ا"]
+        {
+            assert_eq!(visual(word), word, "a joining control must stay inside its word");
+        }
+    }
+
+    #[test]
+    fn rtl_join_controls_keep_mixed_text_and_placeholders() {
+        assert_eq!(visual("ابزار\u{200C}ها STEP"), "STEP ابزار\u{200C}ها");
+        assert_eq!(visual("فارسی a\u{200C}b"), "a\u{200C}b فارسی");
+        assert_eq!(visual_template("ابزار\u{200C}ها: {count}"), "{count} :ابزار\u{200C}ها");
     }
 
     #[test]
