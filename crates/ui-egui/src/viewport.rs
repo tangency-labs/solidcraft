@@ -9081,9 +9081,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // enabled face lies along the ray, and is picked as any face when none does.
     let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
-    // The corners of the mesh body's triangle in `bestf`, for an input that snaps to them.
+    // The corners of the mesh body's triangle in `bestf` and in `bestd`, for an input that snaps to them.
     let snap_corners = snapping_mesh_corners(app);
-    let mut corners: Option<(f64, [Vec3; 3])> = None;
+    let (mut corners, mut disabled_corners): (Option<[Vec3; 3]>, Option<[Vec3; 3]>) = (None, None);
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
@@ -9111,7 +9111,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             None => None,
         };
         let wanted = |face: usize| end_faces.is_none_or(|faces| faces.contains(&face));
-        let best = if app.session.body_disabled(&b.name) { &mut bestd } else { &mut bestf };
+        let (best, best_corners) = if app.session.body_disabled(&b.name) { (&mut bestd, &mut disabled_corners) } else { (&mut bestf, &mut corners) };
         // Bodies whose box the ray misses (or enters behind the best hit so far) are skipped.
         if let Some(bb) = body_box(i, b) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
@@ -9136,6 +9136,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         let hit = Hit::Face { body: b.name.clone(), index: crossing.face, point };
                         if best.as_ref().is_none_or(|(depth, _)| t < *depth) {
                             *best = Some((t, hit.clone()));
+                            *best_corners = None;
                         }
                         faces.offer(t, hit);
                     }
@@ -9162,7 +9163,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 *best = Some((t, hit.clone()));
                 if snap_corners {
                     let triangle = if b.body.is_mesh() { m.triangle_indices().get(ti).and_then(|c| m.tri(c)) } else { None };
-                    corners = triangle.map(|c| (t, c.map(|p| solidcraft_engine::doc::apply_point(&place, p))));
+                    *best_corners = triangle.map(|c| c.map(|p| solidcraft_engine::doc::apply_point(&place, p)));
                 }
             }
             if all {
@@ -9175,6 +9176,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A disabled placement's face is picked only when no enabled face lies along the ray.
     if bestf.is_none() {
         bestf = bestd;
+        corners = disabled_corners;
     }
     if crate::render_workspace::active(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
@@ -9318,14 +9320,49 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // Whether a point is in view, looked at along its own ray: beside a step or on a steep face, the
+    // depth under the cursor says nothing of what lies over the point.
+    let in_view = |at: Vec3| -> Option<bool> {
+        let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+        let (o, d) = proj.ray(on_screen);
+        let depth = o.dist(at);
+        // Nearer than where the ray starts: nothing is in front of it.
+        if (o + d * depth).dist(at) > depth {
+            return Some(true);
+        }
+        let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
+        if let Some((t, _)) = cap
+            && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
+        {
+            return Some(false);
+        }
+        for (i, b) in st.bodies.iter().enumerate() {
+            if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
+                continue;
+            }
+            // What counts as lying on a face is its body's own mesh error, as for its edges.
+            let bb = body_box(i, b);
+            let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
+            if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
+                continue;
+            }
+            let (m, place) = placed(b);
+            let index = app.viewport.pick_index.of(&m);
+            if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+                return None;
+            }
+            if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
     // The corners of the mesh triangle under the cursor. A smooth mesh has corners on no outline.
-    if let (Some((depth, corners)), Some((t, Hit::Face { body, .. }))) = (corners, &bestf)
-        && depth == *t
-    {
+    if let (Some(corners), Some((_, Hit::Face { body, .. }))) = (corners, &bestf) {
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32;
-            if dd < 7.0 && visible(corner, slack) && bestv.wants(dd) {
+            if dd < 7.0 && bestv.wants(dd) && (if through || wireframe { kept(corner) } else { in_view(corner)? }) {
                 bestv.offer(dd, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
@@ -9402,44 +9439,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let selecting = app.tool.is_none() && app.dialog.is_none();
     // A dialog taking points still takes one a face hides, but not while another in view is as
     // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
-    // Each point is looked at along its own ray: beside a step, the face under the cursor is not
-    // the one the point lies on.
     if near_points.len() > 1 && !wireframe {
-        let in_view = |at: Vec3| -> Option<bool> {
-            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
-            let (o, d) = proj.ray(on_screen);
-            let depth = o.dist(at);
-            // Nearer than where the ray starts: nothing is in front of it.
-            if (o + d * depth).dist(at) > depth {
-                return Some(true);
-            }
-            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
-            if let Some((t, _)) = cap
-                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
-            {
-                return Some(false);
-            }
-            for (i, b) in st.bodies.iter().enumerate() {
-                if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
-                    continue;
-                }
-                // What counts as lying on a face is its body's own mesh error, as for its edges.
-                let bb = body_box(i, b);
-                let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
-                if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
-                    continue;
-                }
-                let (m, place) = placed(b);
-                let index = app.viewport.pick_index.of(&m);
-                if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
-                    return None;
-                }
-                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
-                    return Some(false);
-                }
-            }
-            Some(true)
-        };
         let picked =
             hits.iter().enumerate().find_map(|(i, h)| near_points.iter().find(|(_, near, _)| same_target(near, h)).map(|(_, _, at)| (i, *at)));
         if let Some((slot, at)) = picked
