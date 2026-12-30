@@ -1813,6 +1813,32 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 20.0).abs() < 1e-6, "the bottom end stays: {b:?}");
 }
 
+/// In a component moved after the Scale, Base point still knows its saved corner or face: OK without
+/// a change sends the saved reference, and the field's cross takes it away (#44231).
+#[test]
+fn a_saved_base_point_is_known_in_a_moved_component() {
+    for on_face in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "body_name": "Cube"})).unwrap();
+        let about = if on_face { json!({"face": [15, 5, 10]}) } else { json!({"vertex": [10, 0, 0]}) };
+        h.app.run("solid.scale", json!({"bodies": ["Cube"], "factor": "2", "about": about})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "A:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+
+        let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(d.inputs[1].items.len(), 1, "on_face {on_face}");
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        let kind = if on_face { "face" } else { "vertex" };
+        assert_eq!(params["params"]["about"]["type"], json!(kind), "{params}");
+        d.inputs[1].items.clear();
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        assert_eq!(params["params"]["about"], json!("centre"), "on_face {on_face}: {params}");
+    }
+}
+
 /// What a Scale grows its bodies about follows the features before it: the bodies' centre and a
 /// picked vertex are found again when an earlier parameter changes, not kept as old coordinates.
 #[test]

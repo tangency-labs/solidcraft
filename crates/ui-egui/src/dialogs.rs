@@ -13672,7 +13672,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // shaft's round end, a flat face's middle. A pick that gives no point (a sphere's or
             // torus's face) is refused, not swapped for another point the user didn't pick.
             // The saved point Edit Feature shows: left as it is, its saved reference stands (#44231).
-            let saved = d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| scale_base_sel(s, f));
+            let saved = {
+                // Looked up as the field was filled, so a moved component's face is found again.
+                let _refill = Refill::start();
+                d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| scale_base_sel(s, f))
+            };
             match sels(d, 1).first() {
                 Some(x) if saved.as_ref() == Some(x) => {}
                 Some(x) => {
