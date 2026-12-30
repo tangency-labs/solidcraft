@@ -1857,7 +1857,8 @@ fn rails_wholly_past(
     // Neither sharp edge need carry the ball while the other contact stays on its face:
     // both contacts can lie past their faces until the ball rests on both edges together.
     // Try those pairs before leaving both sides unrolled. The same fan and section checks
-    // apply, including the tangency margin for a ball carried on two edges.
+    // apply: the tangency margin at the far end of each fan, and none at the face the ball rolls
+    // off where the round runs along a lone edge ([`carried_rolled`]).
     if rims_together && out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
         let [first, second] = &sides.candidates;
         for &a in first.iter().filter(|r| r.onto_edge) {
@@ -3146,8 +3147,8 @@ fn carried_rolled(
     // rim's round it touches the post below its top (#43150). There the margin is the tangency
     // tolerance, as before #41649, but on a flat ledge about a coaxial wall: rolled onto that
     // ledge's sharp rim, a post's foot round too large for it is refused naming the size the
-    // post's top allows. A ball rolled onto two edges at once keeps the tangency tolerance, as
-    // before.
+    // post's top allows. A ball rolled onto two edges at once keeps the tangency tolerance at the
+    // far end of each fan, as before.
     // Nor where the edge ends at an end of the round's own edge ([`ends_at_own_end`]): there the
     // face between the two runs out to nothing, and the round before it on the chain, whose ball is
     // still on that face, does not roll with it (#43614: the foot of a plate's slope that thins out
@@ -3157,6 +3158,12 @@ fn carried_rolled(
     // that face, so it is on the edge however little it is past it. A margin there refused a ball
     // only just too large for the wall, and the caller then built the round on the wall carried on,
     // up to a ledge beside its edge.
+    // The same holds at both edges of a round along a lone edge that rests on the sharp ends of
+    // both its faces (tangency-labs/solidcraft#44976): each contact lies off its own face, so the
+    // ball is on that edge however little it is past the face, and it is held there where its
+    // centre is not past the face's normal ([`held_by_edge`]). With the tangency tolerance as the
+    // margin there, a ball less than that past either face was refused on both edges, though it
+    // lies on neither face: an L's inside corner with both legs a hair shorter than the radius.
     let one_edge = rollovers.iter().flatten().count() == 1;
     let onto_one_edge = rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 1;
     let past_its_face = match sides.look {
@@ -3168,7 +3175,8 @@ fn carried_rolled(
     let edge_only = sides.look == LookFor::EdgeOnly;
     let ledge =
         one_edge && !edge_only && slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
-    let off_its_face = one_edge && (edge_only || ledge);
+    let both_edges = edge_only && rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 2;
+    let off_its_face = (one_edge && (edge_only || ledge)) || both_edges;
     let slight = slight
         && one_edge
         && !edge_only
