@@ -688,7 +688,10 @@ fn menu_at(h: &mut Harness, at: [f64; 3]) -> Vec<String> {
     h.call("ui.menu", json!({"x": p[0], "y": p[1]}));
     h.frames(2);
     let menu = h.call("ui.menu", json!({}))["result"].clone();
-    menu["items"].as_array().map(|items| items.iter().filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    let rows = menu["items"].as_array().cloned().unwrap_or_default();
+    // Its rows and those of its submenus.
+    let children = rows.iter().flat_map(|i| i["children"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    rows.iter().chain(&children).filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()
 }
 
 fn pick(h: &mut Harness, label: &str) {
@@ -1228,6 +1231,132 @@ fn saved_sections_live_in_the_analysis_folder() {
     let id = h.app.session.section.iter().map(|c| c.id).max().unwrap();
     menu(&mut h, id, "Save");
     assert!(h.app.session.doc.saved_sections.iter().any(|x| x.name == "Section 1"), "kept as the next Section N");
+}
+
+/// A different plane can take the missing plane's slot. The eye restores the
+/// saved corner alongside it and takes only the corner away on the next click.
+#[test]
+fn saved_section_eye_restores_a_partial_corner_even_after_reopening() {
+    let mut h = box_in_view();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"flip":true})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Corner"})).unwrap();
+    let path = h.dir.join("corner.solidcraft");
+    h.app.run("file.save", json!({"path":path})).unwrap();
+
+    for reopen in [false, true] {
+        if reopen {
+            h.app.run("doc.open", json!({"path":path})).unwrap();
+            h.app.run("inspect.section.show", json!({"section":"Corner"})).unwrap();
+        }
+        assert!(crate::browser::saved_section_shown(&h.app, "Corner"));
+        h.app.run("inspect.section", json!({"remove":2})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+        let other = h.app.session.section[1];
+        assert_eq!(other.id, 2);
+        h.frames(3);
+        assert!(!crate::browser::saved_section_shown(&h.app, "Corner"));
+        click(&mut h, "eye:Corner");
+        assert!(crate::browser::saved_section_shown(&h.app, "Corner"));
+        let cuts = crate::viewport::section_planes(&h.app);
+        assert_eq!(cuts.len(), 3);
+        assert!(!hidden(&cuts, [10.0, 5.0, 15.0]));
+        assert!(hidden(&cuts, [10.0, 5.0, 5.0]), "the flipped first cut stays flipped");
+        assert!(hidden(&cuts, [30.0, 5.0, 15.0]), "the second cut is back");
+        assert!(hidden(&cuts, [10.0, 20.0, 15.0]), "the independent cut still cuts");
+        click(&mut h, "eye:Corner");
+        assert_eq!(h.app.session.section, [other]);
+    }
+}
+
+#[test]
+fn saved_section_eye_reuses_a_cut_through_another_point_on_the_plane() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Corner"})).unwrap();
+    h.app.run("inspect.section", json!({"remove":3})).unwrap();
+    h.app.run("inspect.section", json!({"replace":2,"plane":{"origin":[10,15,0],"normal":[0,1,0]}})).unwrap();
+    let shifted = h.app.session.section[1];
+    h.frames(3);
+    assert!(!crate::browser::saved_section_shown(&h.app, "Corner"));
+    click(&mut h, "eye:Corner");
+    assert_eq!(ids(&h.app.session.section), [1, 2, 3], "only the missing cut joins the section");
+    assert_eq!(h.app.session.section[1], shifted, "keep the live plane and its point");
+    assert!(crate::browser::saved_section_shown(&h.app, "Corner"));
+    assert_eq!(h.app.run("inspect.section.list", json!({})).unwrap()["shown"], "Corner");
+    click(&mut h, "eye:Corner");
+    assert!(h.app.session.section.is_empty(), "the shifted cut belongs to the group too");
+}
+
+#[test]
+fn saved_section_eye_leaves_other_sides_offsets_and_slice_widths_alone() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"slice":4,"save":"Slab"})).unwrap();
+    for other in [
+        json!({"plane":"XZ","at":15,"slice":4,"flip":true}),
+        json!({"plane":"XZ","at":16,"slice":4}),
+        json!({"plane":{"origin":[10,15,0],"normal":[0,1,0]},"slice":2}),
+    ] {
+        h.app.run("inspect.section", other).unwrap();
+        let before = h.app.session.section_state();
+        h.frames(3);
+        assert!(!crate::browser::saved_section_shown(&h.app, "Slab"));
+        click(&mut h, "eye:Slab");
+        assert_eq!(h.app.session.section.len(), 2);
+        assert!(crate::browser::saved_section_shown(&h.app, "Slab"));
+        click(&mut h, "eye:Slab");
+        assert_eq!(h.app.session.section_state(), before);
+    }
+}
+
+#[test]
+fn saved_section_eye_counts_only_visible_planes_and_restores_slice_width() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"slice":4,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"hide":3})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    h.app.run("inspect.section", json!({"folder":false})).unwrap();
+    assert!(crate::browser::saved_section_shown(&h.app, "Pair"), "both cuts return with the folder");
+    h.app.run("inspect.section", json!({"hide":2})).unwrap();
+    h.frames(3);
+    assert!(!crate::browser::saved_section_shown(&h.app, "Pair"));
+    click(&mut h, "eye:Pair");
+    assert_eq!(ids(&h.app.session.section), [1, 2]);
+    assert_eq!(ids(&h.app.session.section_hidden), [3]);
+
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"replace":2})).unwrap();
+    h.frames(3);
+    assert!(!crate::browser::saved_section_shown(&h.app, "Pair"), "a single wall is not the saved slice");
+    click(&mut h, "eye:Pair");
+    assert_eq!(h.app.session.section_slices.get(&2), Some(&4.0));
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 3);
+    assert!(crate::browser::saved_section_shown(&h.app, "Pair"));
+    h.app.run("inspect.section", json!({"hide":[1,2]})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Hidden"})).unwrap();
+    assert!(!crate::browser::saved_section_shown(&h.app, "Hidden"));
+}
+
+#[test]
+fn saved_section_eye_distinguishes_coincident_attached_planes() {
+    let mut h = box_in_view();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Lower","offset":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Lower","follow":true,"save":"Inside"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    h.frames(3);
+    assert!(crate::browser::saved_section_shown(&h.app, "Inside"));
+    assert!(!crate::browser::saved_section_shown(&h.app, "Pair"), "Save as leaves the live attachment with Inside");
+    click(&mut h, "eye:Pair");
+    assert!(crate::browser::saved_section_shown(&h.app, "Pair"));
+    assert_eq!(h.app.session.section.len(), 3);
+    click(&mut h, "eye:Pair");
+    assert!(crate::browser::saved_section_shown(&h.app, "Inside"));
+    assert_eq!(ids(&h.app.session.section), [1]);
 }
 
 /// The X and Y Angle of the dialog's plane.
