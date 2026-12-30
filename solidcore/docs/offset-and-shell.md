@@ -1053,12 +1053,16 @@ line that has left those heights cannot come back to them. Unproved, the refusal
 
 **What a face does not use of its surface.** A moved wall's surface can fold over itself beyond the
 face. The face is sound and the check of its whole net is not, so the body was refused. After such a
-refusal the control points that no part of the face depends on are laid out again
-(`local_operation/unfold.rs`), and curves that turn too sharply are made again by the certified heal
-(`heal/curve_cusps.rs`), each within its edge's tolerance, or within the certified gap it had from
-its edge before where that is larger. The body is then judged again by the same gate. Laying a net
-out again moves no point of a face; a trim made again can move the face's boundary within that
-limit. A body that passes at first is left alone.
+refusal the control points that no part of the face depends on are laid out again where the net bends
+least, smooth across each joint it is smooth across (`local_operation/unfold.rs`). A bare net is laid
+out itself, which moves no point of the face. A wall kept as the offset of a surface is not: its net
+would no longer be that offset. The surface it is of is laid out, and offset again by the same
+distance, so the wall keeps a definition that is true, and over the face it is within the two nets'
+tolerances of where it was. Curves that turn too sharply are made again by the certified heal
+(`heal/curve_cusps.rs`), each within its edge's tolerance of its edge, or within the certified gap it
+had from it before where that is larger. That holds each trim near its edge; it does not bound how
+far a trim moves, as the old and the new one can lie on either side of the edge. The body is then
+judged again by the same gate. A body that passes at first is left alone.
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as

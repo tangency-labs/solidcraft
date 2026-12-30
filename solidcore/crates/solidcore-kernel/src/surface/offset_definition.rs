@@ -717,7 +717,12 @@ impl OffsetDefinition {
     /// # Errors
     ///
     /// `InvalidInput` for a base without a NURBS form; those of cutting and turning it.
-    fn base_at_net(&self, k: &Kernel, domain: &Extent2d, whole: bool) -> Result<(Surface, f64)> {
+    pub fn base_at_net(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        whole: bool,
+    ) -> Result<(Surface, f64)> {
         let no_form = || SolidError::invalid_input(OP, "an offset's base has a NURBS form");
         let mut base = if matches!(self.base.kind(), SurfaceKind::BSpline(_)) {
             // (bit for bit: a plain copy takes knots close to each other together)

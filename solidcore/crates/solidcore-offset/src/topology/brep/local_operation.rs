@@ -2744,8 +2744,9 @@ fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
 }
 
 /// (not upstream) [`refuse_unsound`], once more where the body fails and what its faces do not use
-/// of their surfaces could be unfolded ([`unfold::unfold_unused`]), which moves no point of a face,
-/// or a curve that turns too sharply could be made again within its tolerance ([`cusps_healed`]).
+/// of their surfaces could be unfolded ([`unfold::unfold_unused`]), each face within tolerance of
+/// where it was and its definition kept, or a curve that turns too sharply could be made again
+/// within its tolerance ([`cusps_healed`]).
 /// A body that passes as it is built is left alone, and one that fails otherwise is refused as before.
 ///
 /// # Errors

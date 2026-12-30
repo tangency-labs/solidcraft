@@ -7,31 +7,40 @@
 //!
 //! A control point shapes the surface only over its own `degree + 1` knot spans each way. One
 //! whose spans the face nowhere enters is free: moving it changes no point of the face. The free
-//! ones are laid out again on the straight continuation of the control points beside them that the
-//! face does hold, as an extended surface is ruled on past its side.
+//! ones are laid out again where the control net bends least, smooth across each joint the net is
+//! smooth across.
+//!
+//! A wall that keeps its definition, the offset of a surface by a distance, is not laid out itself:
+//! it would no longer be that offset. The surface it is of is, and is offset again. Over the face
+//! that surface is as it was, so the face is within the two nets' tolerances of where it was, and
+//! the next move starts from a definition that is true.
 
 use std::collections::BTreeSet;
 
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::ordered_solve::{error as solve_error, Normal};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
-use crate::nurbs::math::{CPoint, NOW};
+use crate::nurbs::math::NOW;
 use crate::nurbs::srf_basic::Direction;
 use crate::nurbs::srf_tool::p1::insert_knots;
+use crate::offset::offset_executive::p1::certified_offset_surface;
 use crate::query::face::p2::{point_classify, PointClassifyOptions};
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::{p1 as face1, p2 as face2, p4 as face4};
 use crate::topology::{Brep, FaceId};
 
-/// How many times the spans are halved at most, for free control points nearer the face.
-const HALVINGS: usize = 2;
+/// The spans are halved, for free control points nearer the face, while the net has no more control
+/// points than this.
+const MAX_POINTS: usize = 1 << 15;
 /// How many times a trim curve's piece is halved at most to tell the spans it enters.
 const TRIM_HALVINGS: usize = 14;
 /// How many spans are looked at between two polls of the cancel token.
@@ -40,8 +49,9 @@ const SPANS_A_POLL: usize = 64;
 const OP: &str = "topology::brep::local_operation::unfold::unfold_unused";
 
 /// Unfolds what is unused of each face's surface that fails its check, and leaves every other
-/// face, and one it does not cure, as it is. Returns how many faces it cured. No point of any
-/// face moves.
+/// face, and one it does not cure, as it is. Returns how many faces it cured. No point of a face
+/// moves whose surface is a bare net; one that is kept as an offset is offset anew, within the
+/// body's tolerance, and keeps its definition.
 ///
 /// # Errors
 ///
@@ -49,10 +59,19 @@ const OP: &str = "topology::brep::local_operation::unfold::unfold_unused";
 pub(super) fn unfold_unused(k: &Kernel, b: &mut Brep) -> Result<usize> {
     let mut cured = 0;
     for f in bp1::faces(b, None)? {
-        let Some(net) = failing_net(k, b, f)? else {
+        let Some(failing) = failing_net(k, b, f)? else {
             continue;
         };
-        if let Some(made) = unfolded(k, b, f, net)? {
+        let made = match failing {
+            Failing::Net(net) => unfolded(k, b, f, net, &|made| Ok(Some(made)))?,
+            Failing::Offset(base, distance) => {
+                let tolerance = b.tolerance();
+                unfolded(k, b, f, base, &|base| {
+                    ignored(offset_of(k, base, distance, tolerance))
+                })?
+            }
+        };
+        if let Some(made) = made {
             let this = b.owner_identity(EntityRef::Face(f));
             face1::set_surface_continued(k, b, f, this, made)?;
             cured += 1;
@@ -61,30 +80,63 @@ pub(super) fn unfold_unused(k: &Kernel, b: &mut Brep) -> Result<usize> {
     Ok(cured)
 }
 
-/// The net of `f`'s surface where it is a bare B-spline surface that fails its own check.
-fn failing_net(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<BSplineSurface>> {
+/// What is laid out again of a face's surface that fails its check.
+enum Failing {
+    /// The surface's own net.
+    Net(BSplineSurface),
+    /// The surface it is kept as the offset of, at its parameters, and the distance. The offset's own
+    /// net is not touched: laid out again, it is no longer the offset its definition says it is.
+    Offset(BSplineSurface, f64),
+}
+
+/// The offset of `base` by `distance`, its net within `tolerance`, with its definition.
+fn offset_of(k: &Kernel, base: Surface, distance: f64, tolerance: f64) -> Result<Surface> {
+    let offset = OffsetSurface::new(k, distance, base, true, SS_UNKNOWN)?;
+    Ok(certified_offset_surface(k, &offset, tolerance)?.0)
+}
+
+/// What to lay out again of `f`'s surface where it is a B-spline surface that fails its own check:
+/// its net, or its base where it is an offset that keeps its definition. `None` for one that keeps
+/// another definition.
+fn failing_net(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Failing>> {
     let Some(s) = face2::surface(b, f)? else {
         return Ok(None);
     };
     let SurfaceKind::BSpline(net) = s.kind() else {
         return Ok(None);
     };
-    Ok((!passes(k, s)?).then(|| net.clone_exact()))
+    if passes(k, s)? {
+        return Ok(None);
+    }
+    if let Some(definition) = s.offset_definition() {
+        let domain = s.natural_uv_domain_with_nurb(k)?;
+        let (base, distance) = definition.base_at_net(k, &domain, false)?;
+        return Ok(match base.kind() {
+            SurfaceKind::BSpline(base) => Some(Failing::Offset(base.clone_exact(), distance)),
+            _ => None,
+        });
+    }
+    if s.procedural_definition().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Failing::Net(net.clone_exact())))
 }
 
 fn passes(k: &Kernel, s: &Surface) -> Result<bool> {
     s.assert_valid(k, None, 2, crate::geom::assert_array::ObjectKey(1))
 }
 
-/// `net` with its free control points laid out again so that it passes its check, its spans halved
-/// as often as that takes; `None` where nothing is free or it still fails.
+/// What `finish` makes of `net` with its free control points laid out again so that it passes its
+/// check, the spans halved as often as that takes, up to [`MAX_POINTS`]; `None` where it still fails.
 fn unfolded(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     mut net: BSplineSurface,
+    finish: &dyn Fn(Surface) -> Result<Option<Surface>>,
 ) -> Result<Option<Surface>> {
-    for halving in 0..=HALVINGS {
+    let tolerance = b.tolerance();
+    for halving in 0_usize.. {
         if halving > 0 {
             for (direction, along) in [
                 (SurfParamType::U, Direction::U),
@@ -108,15 +160,21 @@ fn unfolded(
                 net = BSplineSurface::keeping_knots(&insert_knots(nurb, &middles, along)?);
             }
         }
+        let (nu, nv, _) = net.control_points()?;
+        if nu.saturating_mul(nv) > MAX_POINTS {
+            break;
+        }
         let Some(spans) = Spans::of(k, b, f, &net)? else {
             return Ok(None);
         };
-        for u_first in [true, false] {
-            if let Some(made) = laid_out(&net, &spans, u_first)? {
-                let made = Surface::from(made);
-                if passes(k, &made)? {
-                    return Ok(Some(made));
-                }
+        if let Some(laid) = laid_out(k, &net, &spans, tolerance)? {
+            let made = finish(Surface::from(laid))?;
+            let good = match &made {
+                Some(made) => passes(k, made)?,
+                None => false,
+            };
+            if good {
+                return Ok(made);
             }
         }
     }
@@ -272,85 +330,136 @@ fn enter(
     Ok(true)
 }
 
-/// `net` with its free control points on the straight continuation, line by line, of the last two
-/// before them that are not, the lines along u first or those along v; `None` where none is free
-/// or one is not reached.
-fn laid_out(net: &BSplineSurface, spans: &Spans, u_first: bool) -> Result<Option<BSplineSurface>> {
-    let (p, q) = (net.degree(SurfParamType::U), net.degree(SurfParamType::V));
-    let (nu, nv, flat) = net.control_points()?;
-    let mut points: Vec<Option<(Vec3, f64)>> = Vec::new();
-    for (at, c) in flat.iter().enumerate() {
-        #[allow(clippy::float_cmp)] // the mark of a point without weight
-        let bare = c.w == NOW;
-        let w = if bare { 1.0 } else { c.w };
-        let (Some(i), Some(j)) = (at.checked_div(nv), at.checked_rem(nv)) else {
-            return Ok(None);
-        };
-        let free = spans.free((i, j), (p, q));
-        points.push((!free).then(|| (Vec3::new(c.x / w, c.y / w, c.z / w), c.w)));
+/// What a control point of [`laid_out`] is: a sum of the points looked for, by number, each by its
+/// factor, and a fixed one.
+#[derive(Clone, Default)]
+struct Sum {
+    of: Vec<(usize, f64)>,
+    fixed: Vec3,
+}
+
+impl Sum {
+    fn add(&mut self, other: &Self, by: f64) {
+        self.of.extend(other.of.iter().map(|&(id, x)| (id, x * by)));
+        self.fixed += other.fixed * by;
     }
-    if points.iter().all(Option::is_some) {
-        return Ok(None);
-    }
-    let abscissae = |direction, n: usize| -> Result<Vec<f64>> {
-        (0..n)
-            .map(|i| net.greville_abscissa(direction, i))
-            .collect()
-    };
-    let (along_u, along_v) = (
-        abscissae(SurfParamType::U, nu)?,
-        abscissae(SurfParamType::V, nv)?,
-    );
-    for u_lines in [u_first, !u_first] {
-        let (lines, count, at) = if u_lines {
-            (nv, nu, &along_u)
-        } else {
-            (nu, nv, &along_v)
-        };
-        let index = |line: usize, i: usize| {
-            if u_lines {
-                i * nv + line
-            } else {
-                line * nv + i
+}
+
+/// Three control points in a row along u or v, by their places in the net, the middle one on a
+/// joint: a knot repeated as often as the degree, where the net is only `C0` in its parameter. The
+/// surface is smooth across it where the middle one lies on the line of the two beside it, at
+/// `at` of the way.
+struct Joint {
+    places: [usize; 3],
+    at: f64,
+}
+
+/// The joints of the net's lines that lie straight to within `tolerance`.
+fn straight_joints(
+    net: &BSplineSurface,
+    spans: &Spans,
+    points: &[Vec3],
+    (nu, nv): (usize, usize),
+    tolerance: f64,
+) -> Vec<Joint> {
+    let mut joints = Vec::new();
+    for (along_u, param, knots) in [
+        (true, SurfParamType::U, &spans.knots[0]),
+        (false, SurfParamType::V, &spans.knots[1]),
+    ] {
+        let degree = net.degree(param);
+        // (of degree 1 every knot is a corner of the net, not a joint)
+        if degree < 2 {
+            continue;
+        }
+        let (count, lines, step) = if along_u { (nu, nv, nv) } else { (nv, nu, 1) };
+        for i in 1..count.saturating_sub(1) {
+            if knots.get(i + 1) != knots.get(i + degree) {
+                continue;
             }
-        };
-        for line in 0..lines {
-            for up in [true, false] {
-                let order = |i: usize| if up { i } else { count - 1 - i };
-                let held = |points: &[Option<(Vec3, f64)>], i: usize| {
-                    points.get(index(line, order(i))).copied().flatten()
+            for line in 0..lines {
+                let middle = if along_u {
+                    i * nv + line
+                } else {
+                    line * nv + i
                 };
-                // the last point held, and the free run from it to the line's end
-                let Some(last) = (0..count).rev().find(|&i| held(&points, i).is_some()) else {
-                    continue;
-                };
-                if last == 0 || last + 1 == count {
-                    continue;
-                }
-                let (Some((a, _)), Some((b, w)), Some(&ta), Some(&tb)) = (
-                    held(&points, last - 1),
-                    held(&points, last),
-                    at.get(order(last - 1)),
-                    at.get(order(last)),
-                ) else {
+                let places = [middle - step, middle, middle + step];
+                let [Some(&a), Some(&m), Some(&b)] = places.map(|x| points.get(x)) else {
                     continue;
                 };
-                #[allow(clippy::float_cmp)] // two control points of one place
-                if ta == tb {
-                    continue;
-                }
-                for i in last + 1..count {
-                    let (Some(&t), Some(point)) =
-                        (at.get(order(i)), points.get_mut(index(line, order(i))))
-                    else {
-                        continue;
-                    };
-                    *point = Some((b + (b - a) * ((t - tb) / (tb - ta)), w));
+                let chord = b - a;
+                let at = (m - a).dot(chord) / chord.dot(chord);
+                if at > 0.0 && at < 1.0 && (a + chord * at - m).length() <= tolerance {
+                    joints.push(Joint { places, at });
                 }
             }
         }
     }
-    let Some(points) = points.into_iter().collect::<Option<Vec<_>>>() else {
+    joints
+}
+
+/// `net` with its free control points where its control net bends least, the others and every weight
+/// as they are: the least sum, over the net, of the squares of its second differences along u, along
+/// v and across both, by the lengths between its rows. (A straight continuation of each line from
+/// the last point held is no such surface: the points held end at another place on each line, and
+/// the finer the net, the more the lines beside each other part.) Where the net lies straight across
+/// a joint it stays so, in the same proportion, so a surface smooth across it is smooth on.
+/// `None` where none is free, or those held do not settle the others.
+fn laid_out(
+    k: &Kernel,
+    net: &BSplineSurface,
+    spans: &Spans,
+    tolerance: f64,
+) -> Result<Option<BSplineSurface>> {
+    let degrees = (net.degree(SurfParamType::U), net.degree(SurfParamType::V));
+    let (nu, nv, flat) = net.control_points()?;
+    let points: Vec<Vec3> = flat
+        .iter()
+        .map(|c| {
+            #[allow(clippy::float_cmp)] // the mark of a point without weight
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            Vec3::new(c.x / w, c.y / w, c.z / w)
+        })
+        .collect();
+    let mut known: Vec<Option<Vec3>> = points
+        .iter()
+        .enumerate()
+        .map(|(at, &x)| {
+            let place = (at.checked_div(nv)?, at.checked_rem(nv)?);
+            (!spans.free(place, degrees)).then_some(x)
+        })
+        .collect();
+    if known.iter().all(Option::is_some) {
+        return Ok(None);
+    }
+    let held = known.clone();
+    // a point beside a joint whose other two are known is where they say
+    let joints = straight_joints(net, spans, &points, (nu, nv), tolerance);
+    loop {
+        k.check_cancelled(OP)?;
+        let mut more = false;
+        for Joint { places, at } in &joints {
+            let [a, m, b] = places.map(|x| known.get(x).copied().flatten());
+            let [pa, pm, pb] = *places;
+            let (place, x) = match (a, m, b) {
+                (Some(a), None, Some(b)) => (pm, a + (b - a) * *at),
+                (Some(a), Some(m), None) => (pb, a + (m - a) / *at),
+                (None, Some(m), Some(b)) => (pa, b + (m - b) / (1.0 - *at)),
+                _ => continue,
+            };
+            if let Some(slot) = known.get_mut(place) {
+                *slot = Some(x);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    let Some(sums) = sums(&known, &joints, (nu, nv)) else {
+        return Ok(None);
+    };
+    let Some(found) = ignored(least_bent(k, net, &held, &sums, (nu, nv)))? else {
         return Ok(None);
     };
     // (on the knots as they are: the points held shape the face over exactly those)
@@ -358,28 +467,232 @@ fn laid_out(net: &BSplineSurface, spans: &Spans, u_first: bool) -> Result<Option
         return Ok(None);
     };
     let mut nurb = nurb.clone();
-    for (at, (x, w)) in points.into_iter().enumerate() {
+    for (at, sum) in sums.iter().enumerate() {
         let (Some(i), Some(j)) = (at.checked_div(nv), at.checked_rem(nv)) else {
             return Ok(None);
         };
-        if !spans.free((i, j), (p, q)) {
+        if !spans.free((i, j), degrees) {
             continue;
         }
+        let mut x = sum.fixed;
+        for &(id, by) in &sum.of {
+            x += found.get(id).copied().unwrap_or_default() * by;
+        }
+        let point = nurb.cpt_mut(i, j)?;
         #[allow(clippy::float_cmp)] // the mark of a point without weight
-        let by = if w == NOW { 1.0 } else { w };
-        *nurb.cpt_mut(i, j)? = CPoint {
-            x: x.x * by,
-            y: x.y * by,
-            z: x.z * by,
-            w,
-        };
+        let w = if point.w == NOW { 1.0 } else { point.w };
+        (point.x, point.y, point.z) = (x.x * w, x.y * w, x.z * w);
     }
     Ok(Some(BSplineSurface::keeping_knots(&nurb)))
+}
+
+/// Every control point as a [`Sum`]: a known one fixed, one on a joint by the two beside it, any
+/// other one looked for, numbered line after line along the net's shorter way.
+fn sums(known: &[Option<Vec3>], joints: &[Joint], (nu, nv): (usize, usize)) -> Option<Vec<Sum>> {
+    let mut on: Vec<[Option<&Joint>; 2]> = vec![[None, None]; known.len()];
+    for joint in joints {
+        let [a, m, _] = joint.places;
+        if known.get(m)?.is_none() {
+            // (the one along u apart from the one along v: a point may be on both)
+            *on.get_mut(m)?.get_mut(usize::from(m - a == 1))? = Some(joint);
+        }
+    }
+    let mut sums: Vec<Sum> = known
+        .iter()
+        .map(|x| Sum {
+            of: Vec::new(),
+            fixed: x.unwrap_or_default(),
+        })
+        .collect();
+    let place = |n: usize| {
+        if nv <= nu {
+            Some(n)
+        } else {
+            Some(n.checked_rem(nu)? * nv + n.checked_div(nu)?)
+        }
+    };
+    let mut count = 0;
+    for n in 0..known.len() {
+        let at = place(n)?;
+        if known.get(at)?.is_none() && on.get(at)?.iter().all(Option::is_none) {
+            sums.get_mut(at)?.of.push((count, 1.0));
+            count += 1;
+        }
+    }
+    // first those on a joint along v alone, then those on one along u, whose two are then made
+    for along_u in [false, true] {
+        for (at, on) in on.iter().enumerate() {
+            let joint = match on {
+                [None, Some(joint)] if !along_u => joint,
+                [Some(joint), _] if along_u => joint,
+                _ => continue,
+            };
+            let [a, _, b] = joint.places;
+            let mut sum = Sum::default();
+            sum.add(sums.get(a)?, 1.0 - joint.at);
+            sum.add(sums.get(b)?, joint.at);
+            *sums.get_mut(at)? = sum;
+        }
+    }
+    Some(sums)
+}
+
+/// Where each row (`along_u`) or column of a net is, by the mean length from it to the next between
+/// the points `held` of both. Where there are none, as past the face's end, the net goes on as fast
+/// in its parameter as at the nearest rows that have some: what is not held may be folded, and says
+/// nothing of lengths. `None` where no two rows have any.
+fn row_places(
+    net: &BSplineSurface,
+    held: &[Option<Vec3>],
+    (nu, nv): (usize, usize),
+    along_u: bool,
+) -> Result<Option<Vec<f64>>> {
+    let (count, lines, param) = if along_u {
+        (nu, nv, SurfParamType::U)
+    } else {
+        (nv, nu, SurfParamType::V)
+    };
+    let point = |i: usize, line: usize| {
+        let at = if along_u {
+            i * nv + line
+        } else {
+            line * nv + i
+        };
+        held.get(at).copied().flatten()
+    };
+    // each step in the parameter, and the speed over it
+    let mut steps = Vec::new();
+    for i in 1..count {
+        let lengths: Vec<f64> = (0..lines)
+            .filter_map(|line| Some((point(i, line)? - point(i - 1, line)?).length()))
+            .collect();
+        let step = net.greville_abscissa(param, i)? - net.greville_abscissa(param, i - 1)?;
+        let speed = lengths.iter().sum::<f64>() / (lengths.len() as f64 * step);
+        steps.push((step, (speed > 0.0 && speed.is_finite()).then_some(speed)));
+    }
+    let mut places = vec![0.0];
+    let mut far = 0.0;
+    for (i, &(step, _)) in steps.iter().enumerate() {
+        let nearest = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(other, &(_, speed))| Some((other.abs_diff(i), speed?)))
+            .min_by_key(|&(away, _)| away);
+        let Some((_, speed)) = nearest else {
+            return Ok(None);
+        };
+        far += step * speed;
+        places.push(far);
+    }
+    Ok(Some(places))
+}
+
+/// The points looked for in `sums`, by number, that bend the net least ([`laid_out`]).
+///
+/// # Errors
+///
+/// A cancel, and a net whose fixed points do not settle the others.
+fn least_bent(
+    k: &Kernel,
+    net: &BSplineSurface,
+    held: &[Option<Vec3>],
+    sums: &[Sum],
+    (nu, nv): (usize, usize),
+) -> Result<Vec<Vec3>> {
+    let unsettled = || SolidError::invalid_input(OP, "a net with no length between its rows");
+    let us = row_places(net, held, (nu, nv), true)?.ok_or_else(unsettled)?;
+    let vs = row_places(net, held, (nu, nv), false)?.ok_or_else(unsettled)?;
+    let count = sums
+        .iter()
+        .flat_map(|s| s.of.iter().map(|&(id, _)| id + 1))
+        .max()
+        .unwrap_or(0);
+
+    // the differences: each a sum that is to be nought, by the root of the area it stands for
+    let mut nought: Vec<Sum> = Vec::new();
+    let mut difference = |of: &[(usize, f64)], by: f64| {
+        let mut sum = Sum::default();
+        for &(at, x) in of {
+            if let Some(s) = sums.get(at) {
+                sum.add(s, x * by);
+            }
+        }
+        if !sum.of.is_empty() {
+            nought.push(sum);
+        }
+    };
+    // the length a row stands for: half of the way to those beside it
+    let share = |places: &[f64], i: usize| {
+        let at = |i: usize| places.get(i).copied();
+        let here = at(i).unwrap_or(0.0);
+        let before = i.checked_sub(1).and_then(at).unwrap_or(here);
+        0.5 * (at(i + 1).unwrap_or(here) - before)
+    };
+    for i in 0..nu {
+        k.check_cancelled(OP)?;
+        for j in 0..nv {
+            let at = i * nv + j;
+            let area = (share(&us, i) * share(&vs, j)).sqrt();
+            for (places, i, step) in [(&us, i, nv), (&vs, j, 1)] {
+                let Some(&[a, m, b]) = i.checked_sub(1).and_then(|i| places.get(i..i + 3)) else {
+                    continue;
+                };
+                let (before, after, half) = (m - a, b - m, 0.5 * (b - a));
+                let (x, y) = (1.0 / (before * half), 1.0 / (after * half));
+                difference(&[(at - step, x), (at, -x - y), (at + step, y)], area);
+            }
+            if let (Some(&[u0, u1]), Some(&[v0, v1])) = (us.get(i..i + 2), vs.get(j..j + 2)) {
+                let area = (u1 - u0) * (v1 - v0);
+                // (the mixed difference counts twice, as in a plate's bending)
+                let corners = [
+                    (at, 1.0),
+                    (at + nv, -1.0),
+                    (at + 1, -1.0),
+                    (at + nv + 1, 1.0),
+                ];
+                difference(&corners, (2.0 / area).sqrt());
+            }
+        }
+    }
+    let width = nought
+        .iter()
+        .map(|sum| {
+            let ids = || sum.of.iter().map(|&(id, _)| id);
+            ids().max().unwrap_or(0) - ids().min().unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    let mut matrix = Normal::new(count, width).map_err(solve_error)?;
+    let mut right = vec![vec![0.0; count]; 3];
+    for sum in &nought {
+        for &(r, x) in &sum.of {
+            for &(s, y) in &sum.of {
+                matrix.add(r, s, x * y);
+            }
+            let fixed = [sum.fixed.x, sum.fixed.y, sum.fixed.z];
+            for (column, fixed) in right.iter_mut().zip(fixed) {
+                if let Some(slot) = column.get_mut(r) {
+                    *slot -= x * fixed;
+                }
+            }
+        }
+    }
+    let found = matrix.solve_columns(&right).map_err(solve_error)?;
+    let [x, y, z] = found.as_slice() else {
+        return Err(unsettled());
+    };
+    Ok(x.iter()
+        .zip(y)
+        .zip(z)
+        .map(|((&x, &y), &z)| Vec3::new(x, y, z))
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as Nurb;
     use crate::primitive::api_primitives::create_box;
     use crate::topology::face::p3 as face3;
@@ -405,10 +718,83 @@ mod tests {
         token.cancel();
         k.set_cancel_token(token);
         let stopped = marked(&k);
-        assert!(matches!(
-            stopped,
-            Err(crate::error::SolidError::Cancelled { .. })
-        ));
+        assert!(matches!(stopped, Err(SolidError::Cancelled { .. })));
+    }
+
+    /// A box, its top on `surface(k, plane, u, v)`: of the top's plane, the parameters a net over
+    /// the face and as far again past it in u has its rows at, and those of its two columns.
+    fn box_topped(
+        arena: bool,
+        surface: impl Fn(&Kernel, &Surface, &[f64; 10], &[f64; 4]) -> Surface,
+    ) -> (Kernel, Brep, FaceId) {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, crate::math::Point3::ZERO, 4.0, 3.0, 2.0).unwrap();
+        if arena {
+            b.use_arena_naming().unwrap();
+        }
+        let top = |b: &Brep, f: FaceId| {
+            let uv = b.face(f).unwrap().uv_domain.evaluate(0.5, 0.5);
+            let s = face2::surface(b, f).unwrap().unwrap();
+            s.evaluate_point(&Kernel::default(), uv).unwrap().z
+        };
+        let faces = bp1::faces(&b, None).unwrap();
+        let f = faces
+            .into_iter()
+            .find(|&f| (top(&b, f) - 2.0).abs() < 1e-9)
+            .unwrap();
+        face3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let plane = face2::surface(&b, f).unwrap().unwrap().clone();
+        let on = b.face(f).unwrap().uv_domain;
+        let (u0, w) = (on.u_min(), on.u_max() - on.u_min());
+        let close = u0 + 0.5 * w;
+        let at = |x: f64| u0 + x * w;
+        let u = [
+            u0,
+            u0,
+            u0,
+            close,
+            close + 5e-9,
+            at(1.3),
+            at(1.6),
+            at(2.0),
+            at(2.0),
+            at(2.0),
+        ];
+        let v = [on.v_min(), on.v_min(), on.v_max(), on.v_max()];
+        let folded = surface(&k, &plane, &u, &v);
+        assert!(!passes(&k, &folded).unwrap(), "the net folds");
+        let this = b.owner_identity(EntityRef::Face(f));
+        face1::set_surface_continued(&k, &mut b, f, this, folded).unwrap();
+        (k, b, f)
+    }
+
+    /// The net of degrees 2 and 1 on `u` and `v` whose rows are the plane's at their Greville
+    /// abscissae, but for the last, which `last` moves from the row before it.
+    fn rows(
+        k: &Kernel,
+        plane: &Surface,
+        u: &[f64; 10],
+        v: &[f64; 4],
+        last: impl Fn(Vec3) -> Vec3,
+    ) -> Nurb {
+        // (the plane ends at the face's sides)
+        let on = |u, v| plane.evaluate_point(k, Point2::new(u, v)).unwrap();
+        let along = plane_step(k, plane, u, v);
+        let net = (0..7)
+            .map(|i: usize| {
+                let i_on = i.min(5);
+                let at = 0.5 * (u[i_on + 1] + u[i_on + 2]);
+                let far = 2.0 * (at - u[0]) / (u[7] - u[0]);
+                [v[0], v[3]]
+                    .map(|v| {
+                        let p = on(u[0], v) + along * far;
+                        let p = if i == 6 { last(p) } else { p };
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .to_vec()
+            })
+            .collect();
+        Nurb::new(net, 2, 1, u.to_vec(), v.to_vec()).unwrap()
     }
 
     /// The top of a box on a net that is the top's plane over the face and doubles back past it is
@@ -418,61 +804,14 @@ mod tests {
     #[test]
     fn a_net_folded_past_its_face_is_unfolded_and_the_face_is_as_it_was() {
         for arena in [false, true] {
-            let mut k = Kernel::default();
-            let mut b = create_box(&mut k, crate::math::Point3::ZERO, 4.0, 3.0, 2.0).unwrap();
-            if arena {
-                b.use_arena_naming().unwrap();
-            }
-            let top = |b: &Brep, f: FaceId| {
-                let uv = b.face(f).unwrap().uv_domain.evaluate(0.5, 0.5);
-                let s = face2::surface(b, f).unwrap().unwrap();
-                s.evaluate_point(&Kernel::default(), uv).unwrap().z
-            };
-            let faces = bp1::faces(&b, None).unwrap();
-            let f = faces
-                .into_iter()
-                .find(|&f| (top(&b, f) - 2.0).abs() < 1e-9)
-                .unwrap();
-            face3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
-            let plane = face2::surface(&b, f).unwrap().unwrap().clone();
-            let on = b.face(f).unwrap().uv_domain;
-            let (u0, w) = (on.u_min(), on.u_max() - on.u_min());
-            let close = u0 + 0.5 * w;
-            let u = [
-                u0,
-                u0,
-                u0,
-                close,
-                close + 5e-9,
-                u0 + 1.3 * w,
-                u0 + 1.6 * w,
-                u0 + 2.0 * w,
-                u0 + 2.0 * w,
-                u0 + 2.0 * w,
-            ];
-            let v = [on.v_min(), on.v_min(), on.v_max(), on.v_max()];
-            let net: Vec<Vec<CPoint>> = (0..7)
-                .map(|i| {
-                    // (at its Greville abscissa a point is the plane's; the last lies far back)
-                    let at = if i == 6 {
-                        u0
-                    } else {
-                        0.5 * (u[i + 1] + u[i + 2])
-                    };
-                    [on.v_min(), on.v_max()]
-                        .map(|v| {
-                            let p = plane.evaluate_point(&k, Point2::new(at, v)).unwrap();
-                            CPoint::new(p.x, p.y, p.z, NOW)
-                        })
-                        .to_vec()
-                })
-                .collect();
-            let nurb = Nurb::new(net, 2, 1, u.to_vec(), v.to_vec()).unwrap();
-            let folded = Surface::from(BSplineSurface::keeping_knots(&nurb));
-            assert!(!passes(&k, &folded).unwrap(), "the net doubles back");
+            let nurb = std::cell::OnceCell::new();
+            let (k, mut b, f) = box_topped(arena, |k, plane, u, v| {
+                let back = |p| p - plane_step(k, plane, u, v) * 1.8;
+                let nurb = nurb.get_or_init(|| rows(k, plane, u, v, back));
+                Surface::from(BSplineSurface::keeping_knots(nurb))
+            });
+            let nurb = nurb.get().unwrap();
             let this = b.owner_identity(EntityRef::Face(f));
-            face1::set_surface_continued(&k, &mut b, f, this, folded).unwrap();
-
             assert_eq!(unfold_unused(&k, &mut b).unwrap(), 1);
             assert_eq!(b.owner_identity(EntityRef::Face(f)), this);
             assert_eq!(b.geometry_owner_key(EntityRef::Face(f)), Some(this));
@@ -484,12 +823,120 @@ mod tests {
             };
             let made = made.gw_nurb().unwrap();
             // (no span had to be halved)
-            assert_eq!(made.u_knots(), u);
+            assert_eq!(made.u_knots(), nurb.u_knots());
             for i in 0..5 {
                 for j in 0..2 {
                     assert_eq!(made.cpt(i, j).unwrap(), nurb.cpt(i, j).unwrap(), "{i}, {j}");
                 }
             }
         }
+    }
+
+    /// The plane's step along u over the face.
+    fn plane_step(k: &Kernel, plane: &Surface, u: &[f64; 10], v: &[f64; 4]) -> Vec3 {
+        let on = |u| plane.evaluate_point(k, Point2::new(u, v[0])).unwrap();
+        on(u[7]) - on(u[0])
+    }
+
+    /// The top of a box kept as the offset of a surface a unit below it that turns up past the face,
+    /// tighter than a unit, so that the offset folds there. The surface it is of is laid out again,
+    /// and the top is its offset: it still is by its definition, and where it was over the face.
+    #[test]
+    fn an_offset_folded_past_its_face_is_unfolded_and_keeps_its_definition() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let (k, mut b, f) = box_topped(false, |k, plane, u, v| {
+            let mut base = rows(k, plane, u, v, |p| p + up * 0.6);
+            base.translate(up * -1.0);
+            let base = Surface::from(BSplineSurface::keeping_knots(&base));
+            // (the way the net's normal points)
+            let at = Point2::new(u[0], v[0]);
+            let normal = base
+                .evaluate(k, at, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            let by = normal[1][0].cross(normal[0][1]).z.signum();
+            offset_of(k, base, by, 1e-6).unwrap()
+        });
+        let on = b.face(f).unwrap().uv_domain;
+        let was = face2::surface(&b, f).unwrap().unwrap().clone();
+        assert_eq!(unfold_unused(&k, &mut b).unwrap(), 1);
+        let made = face2::surface(&b, f).unwrap().unwrap();
+        assert!(passes(&k, made).unwrap());
+        let (definition, before) = (
+            made.offset_definition().expect("the definition is kept"),
+            was.offset_definition().unwrap(),
+        );
+        assert_eq!(definition.distance(), before.distance());
+        assert!(
+            definition.bound() <= b.tolerance(),
+            "{}",
+            definition.bound()
+        );
+        let SurfaceKind::BSpline(net) = made.kind() else {
+            panic!("a net");
+        };
+        // the bound is proved again from the numbers kept, over the whole net
+        assert!(definition.recertify(&k, net).unwrap() <= b.tolerance());
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let uv = on.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let (x, y) = (
+                    made.evaluate_point(&k, uv).unwrap(),
+                    was.evaluate_point(&k, uv).unwrap(),
+                );
+                assert!((x - y).length() <= b.tolerance(), "{uv:?}: {x:?}, {y:?}");
+            }
+        }
+    }
+
+    /// A net of unlike arcs that meet smoothly on a double knot, its middle point there at a quarter
+    /// of the way between its neighbours and not where the knots say, stays smooth across that joint
+    /// where it is laid out again: its offset is one surface there. The points held and every weight
+    /// stay as they are.
+    #[test]
+    fn a_net_laid_out_again_stays_smooth_across_its_joints() {
+        let k = Kernel::default();
+        let across = [(0.0, 1.0), (1.0, 0.0), (1.5, 0.0), (3.0, 0.0), (4.0, 1.0)];
+        let weights = [1.0, 0.8, 1.0, 0.7, 1.0];
+        let u = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0];
+        let v = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let net: Vec<Vec<CPoint>> = (0..8)
+            .map(|i| {
+                let i = f64::from(i);
+                across
+                    .iter()
+                    .zip(weights)
+                    .map(|(&(y, z), w)| CPoint::new(i * w, y * w, (z + 0.02 * i * i) * w, w))
+                    .collect()
+            })
+            .collect();
+        let nurb = Nurb::new(net, 3, 2, u.to_vec(), v.to_vec()).unwrap();
+        let net = BSplineSurface::keeping_knots(&nurb);
+        // the face ends sooner beside the one arc than beside the other
+        let spans = Spans {
+            knots: [u.to_vec(), v.to_vec()],
+            unique: [vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], vec![0.0, 0.5, 1.0]],
+            entered: BTreeSet::from([(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)]),
+        };
+        let made = laid_out(&k, &net, &spans, 1e-6).unwrap().unwrap();
+        let after = made.gw_nurb().unwrap();
+        let mut free = 0;
+        for i in 0..8 {
+            let at = |j| {
+                let c: CPoint = after.cpt(i, j).unwrap();
+                Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w)
+            };
+            for (j, w) in weights.into_iter().enumerate() {
+                assert_eq!(after.cpt(i, j).unwrap().w, w);
+                if spans.free((i, j), (3, 2)) {
+                    free += 1;
+                } else {
+                    assert_eq!(after.cpt(i, j).unwrap(), nurb.cpt(i, j).unwrap());
+                }
+            }
+            let off = at(2) - (at(1) + (at(3) - at(1)) * 0.25);
+            assert!(off.length() < 1e-12, "row {i}: {off:?}");
+        }
+        assert_eq!(free, 12);
+        offset_of(&k, Surface::from(made), 0.1, 1e-5).expect("no crease at the joint");
     }
 }
