@@ -98,7 +98,7 @@ struct Places {
 
 impl Places {
     fn at(&self, p: Vec2) -> Option<&[Coordinate; 3]> {
-        self.points.iter().find(|(q, _)| (q.x - p.x).abs() + (q.y - p.y).abs() < 1e-9).map(|(_, says)| says)
+        self.points.iter().find(|(q, _)| csg::same_spot(*q, p, 1e-9)).map(|(_, says)| says)
     }
 
     fn says(&self, c: &Coordinate) -> Scad {
@@ -709,8 +709,7 @@ impl Writer<'_> {
     /// Whether the step at hand leaves no material in this box: no face of a body it changes
     /// reaches into it, so that it lies in or out as a whole, and it lies out.
     fn open(&self, place: [Vec3; 2]) -> bool {
-        let [low, high] = place;
-        let middle = Vec3::new((low.x + high.x) * 0.5, (low.y + high.y) * 0.5, (low.z + high.z) * 0.5);
+        let middle = csg::middle(place);
         self.changing.iter().all(|(name, faces)| {
             faces.as_ref().is_some_and(|all| !all.iter().any(|b| csg::boxes_overlap(corners(*b), place)))
                 && self.now.get(name).is_none_or(|(_, body)| !body.solid.contains(middle))
@@ -830,7 +829,7 @@ impl Writer<'_> {
                 }
             };
             for at in corners {
-                let here = |p: Vec2| (p.x - at.x).abs() + (p.y - at.y).abs() < 1e-9;
+                let here = |p: Vec2| csg::same_spot(p, at, 1e-9);
                 let points: Vec<usize> = sketch.points.iter().enumerate().filter(|(_, p)| here(p.pos)).map(|(i, _)| i).collect();
                 let circle = round.and_then(|(_, r)| {
                     sketch
@@ -867,7 +866,7 @@ impl Writer<'_> {
                     Some(CurveKind::Circle { r, .. }) => *r,
                     _ => 0.0,
                 };
-                all.all(|p| (p.x - first.x).abs() + (p.y - first.y).abs() < 1e-7).then_some([first.x, first.y, r])
+                all.all(|p| csg::same_spot(p, first, 1e-7)).then_some([first.x, first.y, r])
             };
             marks.iter().map(one).collect()
         };

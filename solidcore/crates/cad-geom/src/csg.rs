@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 
-use crate::affine::{apply_point, concat, Matrix, IDENTITY};
+use crate::affine::{IDENTITY, Matrix, apply_point, concat};
 use crate::det::DetMath;
 use crate::prelude::*;
 use crate::ring::Ring;
@@ -230,6 +230,18 @@ pub fn box_at(place: &Matrix, [low, high]: [[f64; 3]; 2]) -> [Vec3; 2] {
         }
     }
     [Vec3::from(from), Vec3::from(to)]
+}
+
+/// The middle of a box.
+#[must_use]
+pub fn middle([low, high]: [Vec3; 2]) -> Vec3 {
+    (low + high) * 0.5
+}
+
+/// Whether two points of a plane are one, but for `within` in both directions together.
+#[must_use]
+pub fn same_spot(a: Vec2, b: Vec2, within: f64) -> bool {
+    (a.x - b.x).abs() + (a.y - b.y).abs() < within
 }
 
 /// Whether two boxes share some space; two that only touch do not.
@@ -773,6 +785,28 @@ mod tests {
 
     fn at(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    /// A box of 2 by 1 by 4 turned a quarter about z and moved: where it lies, its middle, and that
+    /// a box touching it shares no space with it while one reaching in does.
+    #[test]
+    fn a_placed_box_lies_where_it_was_turned_to() {
+        let mut quarter = IDENTITY;
+        quarter[0] = [0.0, 1.0, 0.0, 0.0];
+        quarter[1] = [-1.0, 0.0, 0.0, 0.0];
+        quarter[3] = [10.0, 20.0, 30.0, 1.0];
+        let there = box_at(&quarter, [[0.0; 3], [2.0, 1.0, 4.0]]);
+        assert_eq!(there, [at(9.0, 20.0, 30.0), at(10.0, 22.0, 34.0)]);
+        assert_eq!(middle(there), at(9.5, 21.0, 32.0));
+        let up_to = |x: f64| [at(0.0, 0.0, 0.0), at(x, 50.0, 50.0)];
+        assert!(!boxes_overlap(there, up_to(9.0)), "they only touch");
+        assert!(boxes_overlap(there, up_to(9.1)));
+        assert!(same_spot(
+            Vec2::new(1.0, 2.0),
+            Vec2::new(1.0, 2.0 + 1e-10),
+            1e-9
+        ));
+        assert!(!same_spot(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.1), 1e-9));
     }
 
     /// A plate with a hole through it and a post on it: points in the plate, in the hole, in the
