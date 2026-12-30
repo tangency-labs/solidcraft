@@ -12875,6 +12875,7 @@ fn joint_test_slider(id: u64, a: crate::joints::JointOrigin, b: crate::joints::J
         starts_at: None,
         constraint: None,
         center_faces: false,
+        reverse: false,
     }
 }
 
