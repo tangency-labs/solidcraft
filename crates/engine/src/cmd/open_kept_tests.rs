@@ -4236,63 +4236,66 @@ fn saved_facing_the_other_way(dir: &std::path::Path, s: &Session, name: &str) ->
 }
 
 /// #42580: a plate's midsurface saved by another build facing the other way than this build makes it,
-/// with an offset made from it. Opened in a window or by a script, both lie on the side saved, one line
-/// says so, and no body is kept as a copy. Saved, the design opens again as it is, with nothing to
-/// say and no feature built again.
+/// with an offset made from it. Opened in a window, by a script, twice, and by the command line, both lie on
+/// the side saved: nothing is said, no body is kept as a copy, and nothing is unsaved or to undo. Saved, the
+/// design opens again as it is, with no feature built again.
 #[test]
 fn an_older_midsurface_opens_facing_as_it_was_saved() {
     let dir = tempfile::tempdir().unwrap();
     let s = plate_midsurface_and_offset();
     let here = level(&s, "Off");
     let path = saved_facing_the_other_way(dir.path(), &s, "older.sc");
-    for in_window in [true, false] {
+    let as_saved = |s: &Session, how: &str| assert!((level(s, "Off") - (2.0 - here)).abs() < 1e-6, "{how}: {}", level(s, "Off"));
+    for (how, in_window) in [("in a window", true), ("by a script", false), ("again", false), ("in a window again", true)] {
         let mut opened = if in_window { windowed() } else { Session::default() };
         let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
-        let mut said: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
-        said.extend(opened.settle_recheck(true));
-        assert!((level(&opened, "Off") - (2.0 - here)).abs() < 1e-6, "window {in_window}: {}: {said:?}", level(&opened, "Off"));
-        assert!(matches!(said.as_slice(), [one] if one.starts_with("Halfway: ") && one.contains("a sheet facing the other way")), "{said:?}");
+        assert!(reply.get("warnings").is_none(), "{how}: {reply}");
+        assert_eq!(opened.settle_recheck(true), Vec::<String>::new(), "{how}");
+        as_saved(&opened, how);
         let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&opened), names(&s), "window {in_window}: no saved copy");
-        assert!(opened.undo.is_empty(), "part of opening the design");
+        assert_eq!(names(&opened), names(&s), "{how}: no saved copy");
+        assert!(!opened.is_dirty() && opened.undo.is_empty(), "{how}: part of opening the design");
 
-        let again = dir.path().join(format!("again-{in_window}.sc"));
+        let again = dir.path().join("again.sc");
         opened.execute("file.save_as", &json!({"path": again})).unwrap();
         crate::wait_for_kept_designs();
         let mut reopened = Session::default();
         let reply = reopened.execute("doc.open", &json!({"path": again})).unwrap();
-        assert!(reply.get("warnings").is_none(), "{reply}");
-        assert_eq!((reopened.model.recomputed, reopened.is_dirty()), (0, false));
+        assert!(reply.get("warnings").is_none(), "{how}: {reply}");
+        assert_eq!((reopened.model.recomputed, reopened.is_dirty()), (0, false), "{how}");
         reopened.execute("timeline.compute_all", &json!({})).unwrap();
-        assert!((level(&reopened, "Off") - (2.0 - here)).abs() < 1e-6, "built again: {}", level(&reopened, "Off"));
+        as_saved(&reopened, "saved and built again");
+        crate::wait_for_kept_designs();
     }
+    let bytes = std::fs::read(&path).unwrap();
+    let (read, _) = Session::opened_container_at(&bytes, path.to_str().unwrap(), solidcraft_kernel::Validation::default(), true).unwrap();
+    as_saved(&read, "by the command line");
     crate::wait_for_kept_designs();
-
-    // The command line's `--in` goes on with the rebuild.
-    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap();
-    let saved = file.0.stale.or_else(|| file.1.and_then(|unread| unread.read())).unwrap();
-    let mut read = Session::opened(file.0.doc, None);
-    assert!((level(&read, "Off") - here).abs() < 1e-6, "as this build makes it");
-    let said = read.leave_out_doubled(&saved);
-    assert!(said.len() == 1 && said[0].contains("a sheet facing the other way"), "{said:?}");
-    assert!((level(&read, "Off") - (2.0 - here)).abs() < 1e-6 && read.undo.is_empty());
-    assert_eq!(read.rebuilt_differently(&saved), Vec::<String>::new());
 }
 
-/// The same design edited before its rebuild beside the window ends: the offset made 4 lies 4 from the
-/// sheet on the side saved.
+/// The same design edited twice before its rebuild beside the window ends: the offset made 4, then 5, lies that
+/// far from the sheet on the side saved, nothing is said to have come out differently, and undo gives the
+/// earlier distances on that side.
 #[test]
-fn an_older_midsurface_keeps_the_side_saved_through_an_edit_before_its_rebuild_ends() {
+fn an_older_midsurface_keeps_the_side_saved_through_edits_before_its_rebuild_ends() {
     let dir = tempfile::tempdir().unwrap();
     let s = plate_midsurface_and_offset();
     let up = level(&s, "Off") > 1.0;
     let mut opened = windowed();
     opened.execute("doc.open", &json!({"path": saved_facing_the_other_way(dir.path(), &s, "edited.sc")})).unwrap();
-    let offset = opened.doc.find_feature("Halfway").map(|f| f.id + 1).unwrap();
-    opened.execute("timeline.edit", &json!({"feature": offset, "set": {"distance": "4 mm"}})).unwrap();
+    let offset = opened.model.state().body("Off").unwrap().feature;
+    for distance in ["4 mm", "5 mm"] {
+        opened.execute("timeline.edit", &json!({"feature": offset, "set": {"distance": distance}})).unwrap();
+    }
     let said = opened.settle_recheck(true).join("\n");
-    let want = if up { 1.0 - 4.0 } else { 1.0 + 4.0 };
-    assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}: {said}", level(&opened, "Off"));
+    assert!(!said.contains("came out differently"), "{said}");
+    for distance in [5.0, 4.0, 3.0] {
+        let want = if up { 1.0 - distance } else { 1.0 + distance };
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}", level(&opened, "Off"));
+        if distance > 3.0 {
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
     crate::wait_for_kept_designs();
 }
 

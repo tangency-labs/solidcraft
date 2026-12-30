@@ -1464,9 +1464,7 @@ impl Session {
     /// command line's `--in`). To be asked before [`Session::rebuilt_differently`]. Returns what to
     /// say.
     pub fn leave_out_doubled(&mut self, saved: &SavedModel) -> Vec<String> {
-        let mut said = super::kept_body::settle_built_again(self, saved, &self.doc.clone());
-        said.extend(super::open_sheet_sides::keep_sheet_sides(self, saved));
-        said
+        super::kept_body::settle_built_again(self, saved, &self.doc.clone())
     }
 
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
@@ -1550,8 +1548,7 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
         return Keeping::default();
     }
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
-    let mut settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
-    settled.extend(super::open_sheet_sides::keep_sheet_sides(s, saved));
+    let settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
     let now_built = NowBuilt::find(s, saved, &saved_state);
     let (built, rebuilt) = (saved.built_features(), s.model.state());
     let mut new = new_bodies(&s.doc, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
@@ -2322,7 +2319,6 @@ fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel:
 fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping {
     let Ok(original) = early.saved.final_state() else { return Keeping { before: Some(s.doc.clone()), ..Keeping::default() } };
     let doubled = super::kept_body::settle_built_again(s, &early.saved, &early.opened);
-    let faced = super::open_sheet_sides::keep_sheet_sides(s, &early.saved);
     // With a body there twice, what later features make had other names than in the saved model: one
     // that made as many bodies there made none that is new.
     let made = |state: &ModelState, id: u64| state.bodies.iter().filter(|b| b.feature == id).count();
@@ -2402,12 +2398,11 @@ fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping 
         s.refresh();
         let shown = as_edited(&early.bodies.iter().collect::<Vec<_>>());
         let new = shown_new(&new, &original, &early.rebuilt, s, now_called);
-        let said = doubled.into_iter().chain(faced).chain(refused.iter().map(no_longer_builds)).chain(shown).chain(new).collect();
+        let said = doubled.into_iter().chain(refused.iter().map(no_longer_builds)).chain(shown).chain(new).collect();
         return Keeping { said, before: Some(edited), ..Keeping::default() };
     }
     said.extend(as_edited(&changed));
     said.extend(doubled);
-    said.extend(faced);
     said.extend(shown_new(&new, &original, &early.rebuilt, s, now_called));
     let first = bodies.iter().filter_map(|(name, _)| Some((*bases.get(name)?, early_body(early, &renames, name)?.clone()))).collect();
     Keeping { said, first, bodies: bases.into_keys().collect(), left, before: Some(edited), ..Keeping::default() }
@@ -3270,9 +3265,7 @@ impl Recheck {
                 // seconds on a large design.
                 let new = saved_state.as_ref().map(|saved| new_bodies(&design, &refused, saved, &state)).unwrap_or_default();
                 let doubled = || against.as_ref().is_some_and(|saved| !super::kept_body::built_again(&design, &model, saved).is_empty());
-                let faced = || against.as_ref().is_some_and(|saved| super::open_sheet_sides::face_another_way(&design, &model, saved));
-                let keep =
-                    edited.is_some() || (against.is_some() && !(differs.is_empty() && refused.is_empty() && new.is_empty())) || doubled() || faced();
+                let keep = edited.is_some() || (against.is_some() && !(differs.is_empty() && refused.is_empty() && new.is_empty())) || doubled();
                 let kept = keep.then(|| {
                     let mut start_doc = (*design).clone();
                     start_doc.next_id = start_doc.next_id.max(id_floor);

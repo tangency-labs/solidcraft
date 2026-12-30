@@ -3051,8 +3051,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         read_stale(&mut file.stale, &mut unread);
     }
     // The pieces a join of an older design split a body into, named as that design has them, and the
-    // faces of its rounds, named as today. One taken as saved is looked at when its rebuild ends.
-    if !rebuild && (opened.doc.pieces_named_before || opened.doc.rounds_named_before) {
+    // faces of its rounds, named as today, and the sides its Midsurfaces' sheets were saved on. One taken
+    // as saved is looked at when its rebuild ends.
+    let settles = opened.doc.pieces_named_before || opened.doc.rounds_named_before || super::open_sheet_sides::any_unsaid(&opened.doc);
+    if !rebuild && settles {
         read_stale(&mut file.stale, &mut unread);
         linked.extend(super::piece_names::settle_pieces(&mut opened, file.stale.as_ref()));
     }
@@ -4629,9 +4631,9 @@ impl Session {
         if let Some(keep) = keep {
             keep.write(&opened);
         }
-        if opened.doc.pieces_named_before || opened.doc.rounds_named_before {
+        if opened.doc.pieces_named_before || opened.doc.rounds_named_before || super::open_sheet_sides::any_unsaid(&opened.doc) {
             // Only the names of its pieces and of its rounds' faces are taken from an older build's
-            // model (#37253, #36528).
+            // model (#37253, #36528), and the sides of its Midsurfaces' sheets.
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
         }

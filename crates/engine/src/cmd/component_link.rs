@@ -3305,9 +3305,10 @@ fn evaluate_parsed_design(
     if settle_unchanged && READING.with(|reading| reading.borrow().nested_changed) != nested_changed_before {
         return Err(EngineError::Other(SETTLE_NESTED_CHANGED.into()));
     }
-    // The pieces a join of an older design split a body into, named as that design has them.
+    // The pieces a join of an older design split a body into, named as that design has them, and the sheets of
+    // its Midsurfaces on the side saved.
     let mut to_check = Vec::new();
-    if part.doc.has_names_to_settle() {
+    if part.doc.has_names_to_settle() || super::open_sheet_sides::any_unsaid(&part.doc) {
         let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
         to_check = super::piece_names::settle(&mut part, stale.as_ref());
         // A body kept as one is linked as the design had it: there is nothing to check here.
