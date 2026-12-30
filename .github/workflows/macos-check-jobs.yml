@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - name: Clippy for macOS

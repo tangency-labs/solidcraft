@@ -130,6 +130,36 @@ impl RevolvedGrooveWeld {
 /// [`GrooveRefusal::Fill`]
 /// with the size that builds. The errors of the kernel calls otherwise.
 pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedGrooveWeld> {
+    let filled = revolved_groove_fill(picks, options)?;
+    Ok(RevolvedGrooveWeld { body: filled.turned()?, section: filled.section, turn: filled.turn, fill: filled.fill, zone: filled.zone })
+}
+
+/// A groove round an axis filled in its section, not turned yet: [`RevolvedGrooveWeld`]'s fields.
+#[derive(Debug)]
+pub(crate) struct RevolvedFill {
+    pub section: Plane,
+    pub turn: Vec2,
+    pub fill: ChannelFill,
+    zone: f64,
+}
+
+impl RevolvedFill {
+    /// The weld's body: the fill turned a whole turn about the axis.
+    pub fn turned(&self) -> Result<Body> {
+        let mut made = revolve(&self.section, std::slice::from_ref(&self.fill.region), Vec2::new(0.0, 0.0), self.turn, TAU)?;
+        match (made.pop(), made.is_empty()) {
+            (Some(body), true) => Ok(body),
+            _ => Err(GrooveRefusal::Invalid("the turned fill is not one body").into()),
+        }
+    }
+}
+
+/// [`revolved_groove_weld`] before its fill is turned: turning it is most of a round groove's time,
+/// and a weld laid in passes turns each of them, never the whole.
+///
+/// # Errors
+/// As [`revolved_groove_weld`].
+pub(crate) fn revolved_groove_fill(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<RevolvedFill> {
     let parts = [JointPart::Left, JointPart::Right];
     let chains = [chain(picks[0], parts[0])?, chain(picks[1], parts[1])?];
     // every face of the joint: left part first, groove faces from the toe, then the outer face
@@ -234,10 +264,22 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
         let (Some(left), Some(right), Some(root)) = (walls[0].first(), walls[1].first(), walls[0].last()) else {
             return Err(GrooveRefusal::Invalid("a wall with no line or arc").into());
         };
-        let x = (ends(right).0.y - ends(left).0.y).signum();
-        let y = (ends(left).0.x - ends(root).1.x).signum();
+        let [x, y] = cad_geom::section_points::quarter_turn_signs(ends(left).0, ends(right).0, ends(root).1);
         for s in walls.iter_mut().flatten() {
             *s = swapped(s, x, y).ok_or(GrooveRefusal::Invalid("an arc of the section the kernel cannot place"))?;
+        }
+        // a pipe or a bar let into the hole, its round side the wall, runs on past the plate: its wall
+        // ends level with the other's root (a disc's, no larger than its face, slopes to it)
+        for (k, (pick, chain)) in picks.into_iter().zip(&chains).enumerate() {
+            let area = |f: usize| pick.part.face_area(f).ok().flatten().unwrap_or(0.0);
+            let Some(level) = walls[1 - k].last().map(|s| ends(s).1.y) else { continue };
+            if let [side] = *chain.faces()
+                && area(side) > area(pick.outer)
+                && let [Seg2::Line { b, .. }] = walls[k].as_mut_slice()
+                && b.y < level
+            {
+                b.y = level;
+            }
         }
         (Plane { origin: v(origin), x: v(radial.map(|c| c * x)), y: v(axis.map(|c| c * y)) }, Vec2::new(0.0, 1.0))
     } else {
@@ -267,7 +309,7 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
         && apart(left_wall, right_wall, tol).is_some_and(|g| g <= zone)
     {
         let (toe, root) = (ends(first).0, ends(last).1);
-        let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: toe.y - root.y, step: 0.0 }.mark_width();
+        let width = Seam { at: toe, normal: Vec2::new(0.0, 1.0), thickness: cad_geom::section_points::drop_to(toe, root), step: 0.0 }.mark_width();
         let corners = [
             Vec2::new(toe.x - width / 2.0, toe.y),
             Vec2::new(toe.x + width / 2.0, toe.y),
@@ -282,12 +324,7 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
             Err(refusal) => return Err(GrooveRefusal::Fill { why: refusal.why, fit: refusal.fit }.into()),
         }
     };
-    let mut made = revolve(&section, std::slice::from_ref(&fill.region), Vec2::new(0.0, 0.0), turn, TAU)?;
-    let body = match (made.pop(), made.is_empty()) {
-        (Some(body), true) => body,
-        _ => return Err(GrooveRefusal::Invalid("the turned fill is not one body").into()),
-    };
-    Ok(RevolvedGrooveWeld { body, section, turn, fill, zone })
+    Ok(RevolvedFill { section, turn, fill, zone })
 }
 
 /// A point of the first toe edge of `pick` (its middle: on the toe's circle).
@@ -371,7 +408,7 @@ pub(crate) fn seg(piece: &AxialPiece, at: &impl Fn([f64; 3]) -> Vec2) -> Option<
         AxialPiece::Line { start, end } => Some(Seg2::Line { a: at(start), b: at(end) }),
         AxialPiece::Arc { centre, start, end } => {
             let (c, s, e) = (at(centre), at(start), at(end));
-            let radius = ((s.x - c.x) * (s.x - c.x) + (s.y - c.y) * (s.y - c.y)).sqrt();
+            let radius = cad_geom::vec_geom::Vec2Geom::length(s - c);
             let start = affine::counterclockwise_sweep(c, Vec2::new(c.x + 1.0, c.y), s)?;
             let sweep = affine::counterclockwise_sweep(c, s, e)?;
             Some(Seg2::Arc { center: c, radius, start, sweep })

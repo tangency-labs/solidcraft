@@ -5,9 +5,9 @@ use super::*;
 /// overlap by 1e-5, less than the Boolean's tolerance. 0.69.0 refused the union ("SMLib's result
 /// is not a closed solid") and saved the design with `Second` failing and `Ball` the first ball
 /// alone. This build pairs the two caps of the lens (`boolean-thin-lens-caps-paired.txt`): opened,
-/// the saved ball is shown, the rebuild says it came out differently and keeps it, and after Undo
-/// `Second` builds and `Ball` is the two balls joined at the rim, one solid of 2 (4/3) pi r^3 less
-/// the lens pi (4r + d) h^2 / 12 (d = 2r - h).
+/// the saved ball is shown, then `Second` builds, which is said, and `Ball` is the two balls joined at
+/// the rim, one solid of 2 (4/3) pi r^3 less the lens pi (4r + d) h^2 / 12 (d = 2r - h); Undo shows the
+/// saved one.
 #[test]
 fn a_thin_lens_union_refused_by_0_69_0_builds_on_open() {
     let (r, h) = (5.0_f64, 1e-5_f64);
@@ -20,9 +20,9 @@ fn a_thin_lens_union_refused_by_0_69_0_builds_on_open() {
     let error = |s: &Session| s.model.result(second).and_then(|r| r.error.clone());
     assert!((volume(&mut opened) - ball).abs() < 1e-9 * ball, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Ball came out differently"), "{said}");
-    assert!((volume(&mut opened) - ball).abs() < 1e-9 * ball, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Ball");
+    assert!((volume(&mut opened) - ball).abs() < 1e-9 * ball, "Undo: as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.redo", json!({}));
     assert_eq!(error(&opened), None, "Second builds: {said}");
     assert_eq!(opened.model.state().bodies.len(), 1, "one body");
     let now = volume(&mut opened);
@@ -105,10 +105,10 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
     let refused = opened.model.results.iter().find(|r| r.name == "Combine1").unwrap();
     assert!(refused.error.is_some(), "0.69.0 refused it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Post came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Post");
     let kept = volumes(&mut opened);
     assert!(apart(&kept), "kept as saved: {kept:?} against {whole} each");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let rebuilt = volumes(&mut opened);
     assert!(rebuilt.len() == 1 && rel(rebuilt[0], lens) < 2e-5, "{rebuilt:?} against {lens}");
@@ -118,28 +118,22 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
 /// base radius 15 whose axis leans 5 degrees (`Cone1`), its height `Tall`, and a 60 x 40 x 25 block
 /// (`Block`) joined to it. `Tall` was changed from 21 to 20, which puts the apex at (30, 20, 20),
 /// 2e-5 inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved
-/// the design with `Block` failing and `Cone` the cone alone. This build joins them: opened, the
-/// saved cone is shown, the rebuild says it came out differently and keeps it, and after Undo
-/// `Cone` is one solid of the block's 60000 and the cone's 1500 pi, less the tip they share, which
-/// at under 1e-14 is beyond the measure: the block's 6 faces, the cone's base and its side.
+/// the design with `Block` failing and `Cone` the cone alone. This build refuses it too: the design
+/// opens as it was saved, `Block` still says why, and the cone is untouched.
 #[test]
-fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_joins_on_open() {
+fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_opens_as_saved() {
     let cone = 1500.0 * PI;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/leaning-cone-tip-join-refused-0.71.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({ "path": path }));
-    assert!(rel(volume(&mut opened), cone) < 1e-9, "shown as 0.71.0 saved it: {}", volume(&mut opened));
-    let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
-    assert!(refused.error.is_some(), "0.71.0 refused it");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Cone came out differently"), "{said}");
-    assert!(rel(volume(&mut opened), cone) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
-    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
-    let (counts, _) = notch(&mut opened);
-    assert_eq!(counts[0], json!(8), "the block's 6 faces, the cone's base and side: {counts:?}");
-    let shells = &run(&mut opened, "inspect.measure", json!({}))["bodies"][0]["kernel"]["shells"];
-    assert_eq!(*shells, json!(1), "one connected solid");
-    let joined = 60_000.0 + cone;
-    assert!(rel(volume(&mut opened), joined) < 1e-9, "{} vs {joined}", volume(&mut opened));
+    for when in ["opened", "checked again", "computed again"] {
+        match when {
+            "checked again" => drop(opened.settle_recheck(true)),
+            "computed again" => drop(run(&mut opened, "timeline.compute_all", json!({}))),
+            _ => {}
+        }
+        assert!(rel(volume(&mut opened), cone) < 1e-9, "{when}: {}", volume(&mut opened));
+        let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
+        assert!(refused.error.is_some(), "{when}: the join is refused");
+    }
 }

@@ -917,7 +917,7 @@ fn component_menu_activates_grounds_and_pastes() {
     assert_eq!(ids.get(movement + 1), Some(&"ui.group.placement"), "Placement follows Move/Copy");
     assert!(find(&rows, "Placement").children.iter().any(|i| i.id == "occurrence.ground"), "Ground sits in the Placement flyout");
     let own: Vec<_> = find(&rows, "Component").children.iter().map(|i| i.id.clone()).collect();
-    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties"] {
+    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties", "ui.partProperties"] {
         assert!(own.iter().any(|o| o == id) && !ids.contains(&id), "{id} sits in the Component flyout only");
     }
     assert!(find(&rows, "Organize").children.iter().any(|i| i.id == "ui.newGroup"), "New Group sits with the browser tree's entries");
@@ -3052,7 +3052,7 @@ fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
     // The tooltip line both Histories and the Browser row show.
     let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
     assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
-    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "Body transfer", None, false, None, Some(tip.clone()));
     assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
     // Any other feature has none.
     assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
@@ -3707,6 +3707,8 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of("menu:appearance.assign:Aluminum - Satin").is_some(), "hover opens quick choices");
@@ -3716,6 +3718,11 @@ fn appearance_parent_click_opens_editor_after_hovering_quick_choices() {
     let dialog = h.app.dialog.as_ref().expect("parent click opens the full editor");
     assert!(matches!(dialog.kind, crate::dialogs::Kind::Appearance(_)));
     assert_eq!(dialog.inputs[0].items, vec![solidcraft_engine::Sel::Body { name }]);
+}
+
+/// The rows of a body menu's Modify submenu, where Appearance is.
+fn modify_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
+    context_menu::shown(app, target).into_iter().find(|item| item.id == "ui.menu.modify").expect("the menu has Modify").children
 }
 
 #[test]
@@ -3731,6 +3738,8 @@ fn appearance_hovered_quick_choice_applies_without_opening_editor() {
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), Target::Body { name: name.clone() });
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     h.step(&json!({"click":{"handle":format!("menu:{}:{}", swatch.id, swatch.label)}})).unwrap();
@@ -3746,10 +3755,14 @@ fn appearance_submenu_keyboard_opens_beside_parent_and_left_returns_to_it() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = context_menu::shown(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
-    let index = rows.iter().position(|i| i.id == "ui.appearance").unwrap();
-    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(index));
+    let modify = rows.iter().position(|i| i.id == "ui.menu.modify").unwrap();
+    let index = rows[modify].children.iter().position(|i| i.id == "ui.appearance").unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 0, Some(modify));
+    h.frames(2);
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    crate::ui_kit::Menu::set_cursor(&h.ctx, egui::Id::unique("sc_context_menu"), 1, Some(index));
     h.frames(2);
     h.step(&json!({"key":"ArrowRight"})).unwrap();
     let parent = rect_of("menu:ui.appearance").unwrap();
@@ -3772,11 +3785,13 @@ fn appearance_submenu_closes_when_the_pointer_moves_to_another_row() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     let flyout = "menu:appearance.assign:Aluminum - Satin";
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert!(rect_of(flyout).is_some(), "hovering Appearance opens its flyout");
@@ -3821,10 +3836,12 @@ fn only_one_row_is_lit_while_a_flyout_is_closing() {
     *h.app = sample_app();
     h.frames(3);
     let target = Target::Body { name: body(&h.app) };
-    let rows = context_menu::items(&h.app, &target);
+    let rows = modify_rows(&h.app, &target);
     context_menu::open_for(&mut h.app, pos2(400.0, 180.0), target);
     h.frames(2);
     h.step(&json!({"move":[10, 10]})).unwrap();
+    h.step(&json!({"move":{"handle":"menu:ui.menu.modify"}})).unwrap();
+    h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.appearance"}})).unwrap();
     h.frames(2);
     assert_eq!(lit_rows(&h, &rows), vec!["Appearance".to_string()], "the hovered parent of the open flyout is lit");
@@ -3980,8 +3997,8 @@ fn a_flyout_opened_after_a_shorter_one_shows_all_its_entries() {
     h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.group.component"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":"menu:ui.properties:Properties"}})).unwrap();
-    assert!(h.app.menu.props.is_some(), "the last entry of the Component flyout is reachable");
+    h.step(&json!({"click":{"handle":"menu:ui.partProperties:ui.part_properties"}})).unwrap();
+    assert!(h.app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "the last entry of the Component flyout is reachable");
 }
 
 /// A flyout taller than egui's default area size (the quick choices) is measured whole, so it

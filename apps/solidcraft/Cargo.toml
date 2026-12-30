@@ -23,6 +23,8 @@ bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel compiled in (SOLIDCRAFT_KERNEL=probe): for testing the kernel layer's seam only.
 kernel-probe = ["solidcraft-cli/kernel-probe"]
+# The scx kernel compiled in (SOLIDCRAFT_KERNEL=scx): work in progress, never in a release build.
+kernel-scx = ["solidcraft-cli/kernel-scx"]
 # The profiler, compiled in so any build can say where its time goes (the Profile operations
 # preference, SOLIDCRAFT_PROFILE=1, diagnostics.profile); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
@@ -160,7 +162,7 @@ hidapi = { workspace = true, default-features = false, features = ["macos-shared
 objc2 = { workspace = true }
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
 raw-window-handle = { workspace = true }
-objc2-app-kit = { workspace = true, default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { workspace = true, default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { workspace = true, default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
 block2 = { workspace = true }
 # Native crash capture (src/native_crash_macos.rs): the signal handler, the faulting module
