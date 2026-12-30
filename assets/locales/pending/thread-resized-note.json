@@ -1,0 +1,26 @@
+{
+  "en": {
+    "thread.resized_hole": "The hole is resized from {from} to {to} to fit the thread.",
+    "thread.resized_shaft": "The shaft is resized from {from} to {to} to fit the thread."
+  },
+  "ar": {
+    "thread.resized_hole": "تغيّر حجم الثقب من {from} إلى {to} ليناسب السن.",
+    "thread.resized_shaft": "تغيّر حجم العمود من {from} إلى {to} ليناسب السن."
+  },
+  "he": {
+    "thread.resized_hole": "גודל החור שונה מ-{from} ל-{to} כדי להתאים להברגה.",
+    "thread.resized_shaft": "גודל הציר שונה מ-{from} ל-{to} כדי להתאים להברגה."
+  },
+  "ja": {
+    "thread.resized_hole": "ねじに合わせて穴を {from} から {to} に変更します。",
+    "thread.resized_shaft": "ねじに合わせて軸を {from} から {to} に変更します。"
+  },
+  "vi": {
+    "thread.resized_hole": "Lỗ được đổi kích thước từ {from} thành {to} để khớp với ren.",
+    "thread.resized_shaft": "Trục được đổi kích thước từ {from} thành {to} để khớp với ren."
+  },
+  "zh": {
+    "thread.resized_hole": "孔已从 {from} 调整为 {to} 以适配螺纹。",
+    "thread.resized_shaft": "轴已从 {from} 调整为 {to} 以适配螺纹。"
+  }
+}

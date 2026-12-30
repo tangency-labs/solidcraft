@@ -7792,6 +7792,8 @@ fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Accessory, Content, Field, render, render_region};
+    // What a modelled thread did to its face, above any refusal.
+    crate::dialogs_thread::resized_note(app, d, ui);
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
