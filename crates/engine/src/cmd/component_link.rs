@@ -5749,9 +5749,11 @@ fn bring_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<
     if let Some(link) = s.doc_mut().links.get_mut(&comp) {
         link.canvases = Some(brought);
     }
-    let mut attached = (*s.doc).clone();
-    if attach_design_images(s, &mut attached, comp, &on_faces) {
-        s.set_doc(attached);
+    if !on_faces.is_empty() {
+        let mut attached = (*s.doc).clone();
+        if attach_design_images(s, &mut attached, comp, &on_faces) {
+            s.set_doc(attached);
+        }
     }
     Ok(())
 }
