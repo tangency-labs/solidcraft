@@ -6443,10 +6443,11 @@ mod imp {
 
     /// Where solids whose faces lie on each other were each sewn alone: the place of each of the
     /// `faces` faces of the record `tagged` was read from, in `order`, in the record that sewing them
-    /// as a whole gives, as every stitch did before those solids were told apart (#40899). Of two walls
-    /// that lie on each other a pick by a point means the first, so a saved design keeps the one it
-    /// had. `None` where no solids were told apart, and where the whole is not sewn or doesn't have
-    /// each face once: the order is then the sewing's own, for the whole body.
+    /// as a whole gives, as every stitch did before those solids were told apart (#40899). A pick by a
+    /// point means the nearest face, and only of two exactly as near the first: there, on walls that
+    /// lie on each other, a saved design keeps the one it had. `None` where no solids were told apart,
+    /// and where the whole is not sewn or doesn't have each face once: the order is then the sewing's
+    /// own, for the whole body.
     fn rank_as_a_whole(
         tagged: &SmBrep,
         order: Option<&solidcraft_smlib::history::Order>,

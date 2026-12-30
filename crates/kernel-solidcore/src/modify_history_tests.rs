@@ -1195,16 +1195,23 @@ fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
     assert!(stop.within(|| moved(top, 2.5)).is_err());
 }
 
-/// #43775: solids that lie on each other, each sewn alone, have their faces and edges in the order that
-/// sewing them all in one go gives. So of two walls on each other a pick by a point means the same one.
+/// Two solids that share a wall have two faces there, and a pick on it means the first of the two. A
+/// saved design keeps the one it had: each solid is sewn alone (#40899), and the pick still finds the
+/// face it finds in the body sewn in one go, as every stitch did before.
 #[test]
-fn touching_solids_are_numbered_as_sewn_in_one_go() {
+fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
     let block = |[x, y, z]: [f64; 3], [l, w, h]: [f64; 3]| box_solid(Vec3::new(x, y, z), Vec3::new(x + l, y + w, z + h)).unwrap();
     let cubes = [block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [10.0; 3])];
     let small = [block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [5.0; 3])];
     let floors = [block([0.0; 3], [20.0, 25.0, 6.0]), block([0.0, 0.0, 6.0], [20.0, 25.0, 9.0])];
     let three = [block([0.0; 3], [20.0, 25.0, 5.0]), block([0.0, 0.0, 5.0], [20.0, 25.0, 7.0]), block([0.0, 0.0, 12.0], [20.0, 25.0, 3.0])];
-    for (what, solids) in [("cubes", &cubes[..]), ("a small one", &small[..]), ("floors", &floors[..]), ("three", &three[..])] {
+    let mut wrong = Vec::new();
+    for (what, solids, walls) in [
+        ("cubes", &cubes[..], &[Vec3::new(10.0, 5.0, 5.0)][..]),
+        ("a small one", &small[..], &[Vec3::new(10.0, 2.5, 2.5)][..]),
+        ("floors", &floors[..], &[Vec3::new(10.0, 12.5, 6.0)][..]),
+        ("three", &three[..], &[Vec3::new(10.0, 12.5, 5.0), Vec3::new(10.0, 12.5, 12.0)][..]),
+    ] {
         for last_first in [false, true] {
             let mut sheets: Vec<Body> = solids.iter().flat_map(|s| crate::unstitch(s, &[]).unwrap().0).collect();
             if last_first {
@@ -1215,17 +1222,57 @@ fn touching_solids_are_numbered_as_sewn_in_one_go() {
             let whole = crate::surfaces::stitch(&sheets, 1e-4).unwrap();
             assert_eq!(apart.material_region_count(), solids.len(), "{what}, last first {last_first}");
             let faces = |b: &Body| b.history().unwrap().faces.iter().map(|f| f.origins.clone()).collect::<Vec<_>>();
-            assert_eq!(faces(&apart), faces(&whole), "{what}, last first {last_first}");
-            let middles = |b: &Body| {
-                let middle = |e| {
-                    let curve = b.edge_curve(e).unwrap();
-                    let [t0, t1] = curve.interval();
-                    let p = curve.point(0.5 * (t0 + t1)).unwrap();
-                    [p.x, p.y, p.z].map(|x| (x * 1e6).round())
-                };
-                (0..b.edge_count()).map(middle).collect::<Vec<_>>()
-            };
-            assert_eq!(middles(&apart), middles(&whole), "{what}, last first {last_first}");
+            let (listed, before) = (faces(&apart), faces(&whole));
+            for &at in walls {
+                let on = |b: &Body| b.faces_within(at, 1e-6).unwrap().len();
+                assert_eq!((on(&apart), on(&whole)), (2, 2), "{what}, last first {last_first}, {at}");
+                let picked = |b: &Body, of: &[Vec<FaceOrigin>]| of[b.face_within(at, 1e-6).unwrap().unwrap()].clone();
+                let (now, then) = (picked(&apart, &listed), picked(&whole, &before));
+                if now != then {
+                    wrong.push(format!("{what}, last first {last_first}, {at}: {now:?}, in one go {then:?}"));
+                }
+            }
+            if listed != before {
+                wrong.push(format!("{what}, last first {last_first}: listed {listed:?}, in one go {before:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Of two walls on each other each solid keeps the one that faces out of it. Where a wall faces the
+/// wrong way, or all of a solid's faces do, nothing tells whose it is: the two solids are still whole.
+#[test]
+fn touching_solids_with_faces_turned_inwards_are_sewn_whole() {
+    let block = |z: f64, h: f64| box_solid(Vec3::new(0.0, 0.0, z), Vec3::new(23.0, 17.0, z + h)).unwrap();
+    let solids = [block(0.0, 9.0), block(9.0, 14.0)];
+    let wall = Vec3::new(11.5, 8.5, 9.0);
+    let all =
+        [wall, Vec3::new(11.5, 8.5, 0.0), Vec3::new(0.0, 8.5, 4.5), Vec3::new(23.0, 8.5, 4.5), Vec3::new(11.5, 0.0, 4.5), Vec3::new(11.5, 17.0, 4.5)];
+    for (what, turned) in [
+        ("the lower wall", [&[wall][..], &[][..]]),
+        ("the upper wall", [&[][..], &[wall][..]]),
+        ("both walls", [&[wall][..], &[wall][..]]),
+        ("the lower solid", [&all[..], &[][..]]),
+    ] {
+        for last_first in [false, true] {
+            let mut sheets = Vec::new();
+            for (solid, turned) in solids.iter().zip(turned) {
+                for sheet in crate::unstitch(solid, &[]).unwrap().0 {
+                    let at = turned.iter().find(|&&at| sheet.face_within(at, 1e-6).unwrap().is_some());
+                    sheets.push(match at {
+                        Some(&at) => crate::surfaces::reverse_faces(&sheet, &[at]).unwrap(),
+                        None => sheet,
+                    });
+                }
+            }
+            if last_first {
+                sheets.reverse();
+            }
+            let sewn = crate::surfaces::stitch_at_requested_tolerance(&sheets.iter().collect::<Vec<_>>(), 1e-4).unwrap();
+            assert_eq!((sewn.material_region_count(), sewn.face_count()), (2, 12), "{what}, last first {last_first}");
+            let right = 23.0 * 17.0 * 23.0;
+            assert!((volume(&sewn) - right).abs() < 1e-9 * right, "{what}, last first {last_first}: {}", volume(&sewn));
         }
     }
 }
