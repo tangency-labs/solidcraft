@@ -1998,12 +1998,17 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             };
             let (head, j, t) = row.ok_or_else(|| need("ASME B18.3"))?;
             let len = length.unwrap_or_else(|| default_inch_length(family, 2.5 * d));
+            let tip = thread_chamfer(pitch);
+            // Shorter than its head and the chamfer at its tip, a countersunk screw has no shank between them.
             if let Head::Countersunk { k, .. } = head
-                && len <= k
+                && len <= k + tip
             {
-                return Err(format!("a {size} countersunk screw's length counts its head, so it must be over {k:.2} mm (it is {len} mm)"));
+                let least = k + tip;
+                return Err(format!(
+                    "a {size} countersunk screw's length counts its head and the chamfer at its tip, so it must be over {least:.2} mm (it is {len} mm)"
+                ));
             }
-            Shape::Screw { d, pitch: None, len, head, socket: Some((j * INCH, t * INCH)), tip: thread_chamfer(pitch) }
+            Shape::Screw { d, pitch: None, len, head, socket: Some((j * INCH, t * INCH)), tip }
         }
         "set_screw_cup_inch" => {
             let (nominal, d, pitch) = unified(size).ok_or_else(|| need("UNC/UNF"))?;
@@ -3053,6 +3058,11 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
     let series = match family {
         "washer_sae" => " N",
         "washer_uss" => " W",
+        // One standard has the four screws, and the parts list counts what shares a number as one part.
+        "socket_head_cap_screw_inch" => " SHCS",
+        "button_head_cap_screw_inch" => " BHCS",
+        "countersunk_socket_screw_inch" => " FHCS",
+        "set_screw_cup_inch" => " SSS",
         _ => "",
     };
     let name = FAMILIES.iter().find(|f| f.0 == family).map_or("Part", |f| f.1);
@@ -5061,8 +5071,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size)
     };
-    // Another pitch of the same diameter keeps the length too (#42212).
-    let nominal = |size: &str| part_thread(&part.family, size).map(|t| t.nominal);
+    // Another pitch of the same diameter keeps the length too (#42212), an inch screw's as well.
+    let nominal = |size: &str| {
+        if unified_family(&part.family) { unified(size).map(|t| t.0) } else { part_thread(&part.family, size).map(|t| t.nominal) }
+    };
     let same_diameter = same_size || nominal(&size).is_some_and(|n| nominal(&part.size) == Some(n));
     let length = length_param(p, cmd)?.or(if same_diameter { part.length } else { None });
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
