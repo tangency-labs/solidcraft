@@ -871,7 +871,7 @@ fn a_mesh_cut_is_computed_beside_the_window_and_can_be_cancelled() {
     let mut h = crate::preselect_tests::mesh_conversion_harness();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
-    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    let level = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
     let (design, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
     for cancel in [true, false] {
         h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];

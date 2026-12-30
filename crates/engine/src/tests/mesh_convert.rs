@@ -3849,6 +3849,19 @@ fn a_cut_plate_has_two_closed_halves_that_add_up_to_it() {
     // corners less the full bore, and the same with the bore's own polygon.
     let exact = 10.0 * (40.0 * 24.0 - (9.0 - 9.0 * std::f64::consts::FRAC_PI_4) - 9.0 * std::f64::consts::PI);
     assert!((whole - exact).abs() < 5.0, "{whole} for {exact}");
+    // The area of the cut from where the file's own facets cross z = 5, each from its falling edge
+    // to its rising one. (Some of the bore's points lie at z = 5.)
+    let crossing = |from: Vec3, to: Vec3| from + (to - from) * ((5.0 - from.z) / (to.z - from.z));
+    let section: f64 = source
+        .iter()
+        .filter_map(|&[a, b, c]| {
+            let edges = [(a, b), (b, c), (c, a)];
+            let falls = edges.iter().find(|(from, to)| from.z >= 5.0 && to.z < 5.0)?;
+            let rises = edges.iter().find(|(from, to)| from.z < 5.0 && to.z >= 5.0)?;
+            Some(crossing(falls.0, falls.1).cross(crossing(rises.0, rises.1)).z / 2.0)
+        })
+        .sum();
+    assert!((section * 10.0 - whole).abs() < 0.5, "{section} for {whole}");
     let explicit = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
     let reply = run(&mut s, "mesh.cut", json!({"body": body, "plane": explicit, "cap": true}));
     assert_eq!(reply["source_triangles"], source.len());
@@ -3871,7 +3884,7 @@ fn a_cut_plate_has_two_closed_halves_that_add_up_to_it() {
             assert_eq!(cap.len(), caps);
             let area: f64 = cap.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).z / 2.0).sum();
             let out = if side == "positive" { -1.0 } else { 1.0 };
-            assert!((area * out * 10.0 - whole).abs() < 0.05, "{side}: a cap of {area}");
+            assert!((area * out - section).abs() < 1e-6, "{side}: a cap of {area} for {section}");
             let middle = |f: &[Vec3; 3]| (f[0] + f[1] + f[2]) / 3.0;
             assert!(cap.iter().all(|f| (middle(f) - Vec3::new(12.0, 12.0, 5.0)).length() > 2.9), "nothing fills the bore");
         }
@@ -3918,12 +3931,14 @@ fn an_uncapped_cut_leaves_an_outer_loop_and_the_bores() {
 
 #[test]
 fn a_cut_through_points_or_along_edges_divides_nothing_there() {
-    // The box's faces have points every 3 mm: at 6 mm the cut runs along edges only, and a cut on
-    // the slant through the box's own edges runs through points and along edges.
+    // The box's faces have points every 3 mm, joined across each square one way: level at 6 mm and
+    // on the slant that way the cut runs along edges only. On the other slant it runs through the
+    // points and divides the triangles between them.
     let half = std::f64::consts::FRAC_1_SQRT_2;
     let level = json!({"origin": [0, 0, 6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
-    let slant = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [half, 0, half]});
-    for (case, plane, divides) in [("along edges", level, false), ("corner to corner", slant, true)] {
+    let along = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [half, 0, half]});
+    let across = json!({"origin": [12, 0, 0], "x_dir": [0, 1, 0], "y_dir": [-half, 0, half]});
+    for (case, plane, divides) in [("level", level, false), ("along the slant", along, false), ("across the slant", across, true)] {
         let mut s = subdivided_box();
         let before = facets_of(&s, "Mesh");
         let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane, "cap": true}));
@@ -4018,6 +4033,11 @@ fn a_cut_follows_its_plane_and_keeps_the_side_asked_for() {
     redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "keep": "both", "cap": true}));
     assert_eq!(heights(&s, "Foot"), [0.0, 7.0]);
     assert_eq!(heights(&s, "Mesh Positive Side"), [7.0, 12.0]);
+    // The side left out gets its name back, and the other keeps its own meanwhile.
+    redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "keep": "positive", "cap": true}));
+    assert!(s.model.state().body("Foot").is_none());
+    redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "keep": "both", "cap": true}));
+    assert_eq!((heights(&s, "Foot"), heights(&s, "Mesh Positive Side")), ([0.0, 7.0], [7.0, 12.0]));
     assert_eq!(heights(&s, "Mesh"), [0.0, 12.0]);
 }
 
@@ -4031,7 +4051,7 @@ fn a_mesh_in_a_component_is_cut_where_the_plane_meets_it() {
     let owner = s.doc.model_body_component(s.model.state().body(&body).unwrap());
     let second = s.world_state().unwrap().bodies.iter().find(|b| b.name != body).unwrap().name.clone();
     // The first stands from z = 2 to 12, the second from 9 to 19; each is cut 3 mm above its foot.
-    run(&mut s, "construct.plane.offset", json!({"plane": "XY", "offset": 5, "name": "Level"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Level"}));
     for (case, named, plane, z) in [
         ("first", &body, json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 5.0),
         ("first, by a construction plane", &body, json!("Level"), 5.0),

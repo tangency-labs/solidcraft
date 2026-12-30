@@ -6073,11 +6073,11 @@ impl Session {
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
             // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
-            // joint, plate and packer, and a Mirror of
-            // bodies by body, past the bodies it left out.
+            // joint, plate and packer, a Mirror of
+            // bodies by body, past the bodies it left out, and a Cut Mesh by side.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
                 || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
-                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
+                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. } | solidcraft_doc::FeatureKind::MeshCut { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;

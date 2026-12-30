@@ -9072,7 +9072,7 @@ fn cut_mesh_previews_the_cut_and_makes_the_kept_sides() {
         h.app.dialog.as_mut().unwrap().kind = Kind::MeshCut { keep, flip, cap };
     };
     let mut h = mesh_conversion_harness();
-    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    let level = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
     let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
     h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
     h.app.start("mesh.cut");
@@ -9160,7 +9160,7 @@ fn cut_mesh_says_which_contours_it_cannot_fill() {
         mesh.triangles = kept.into();
     }
     h.app.session.refresh();
-    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    let level = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
     h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
     h.app.start("mesh.cut");
     h.frames(1);
