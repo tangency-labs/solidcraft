@@ -898,6 +898,9 @@ fn may_fit_smaller(e: &SmError) -> bool {
     !matches!(
         why,
         Why::Collapses { .. } | Why::PastSide { .. } | Why::FaceCloses { .. } | Why::DistanceUnresolved { .. } | Why::ToleranceUnresolved { .. }
+            // Mostly a move after earlier ones that is refused at any distance, slowly each time: the
+            // refusal's advice, one move in place of several, is what helps.
+            | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. }
     )
 }
 
