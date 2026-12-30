@@ -442,6 +442,109 @@ fn loop_curve_tangent_from_end(
     Ok(Some((pt, unit)))
 }
 
+/// Whether the connected concave edge chain of flat face `f` containing `start_edge` is an open
+/// run of planar walls all square to `f` (rather than a closed loop or a run with a leaning or
+/// curved wall). `round_into_wall::plan` intentionally leaves such open square-wall runs beside
+/// curved picked edges to the executive (`tangency-labs/solidcore#3763`), so refusing them in
+/// crease trimming would reject valid curved-edge blends like a chamfer on a tube rim carrying a
+/// bar across its bore.
+fn open_square_wall_run_on_flat_face(
+    k: &Kernel,
+    target: &mut Brep,
+    f: FaceId,
+    start_edge: EdgeId,
+) -> Result<bool> {
+    let f_normal = match crate::blend::fillet_overflow::outward_plane(k, target, f) {
+        Ok((_, out)) => out,
+        Err(e)
+            if matches!(
+                e.blend_failure(),
+                Some(BlendFailure::CliffInputMissing {
+                    input: CliffInput::Plane,
+                    ..
+                })
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut concave: Vec<(EdgeId, crate::topology::VertexId, crate::topology::VertexId)> =
+        Vec::new();
+    for ge in face::p4::edges(target, f, None, false, None)? {
+        if !is_concave_edge(k, target, ge)? {
+            continue;
+        }
+        let (Some(sv), Some(ev)) = (
+            edge::start_vertex(target, ge)?,
+            edge::end_vertex(target, ge)?,
+        ) else {
+            continue;
+        };
+        concave.push((ge, sv, ev));
+    }
+    let Some(seed) = concave
+        .iter()
+        .find(|&&(ge, _, _)| ge == start_edge)
+        .copied()
+    else {
+        return Ok(false);
+    };
+    let mut comp: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut comp_edges: Vec<(EdgeId, crate::topology::VertexId, crate::topology::VertexId)> =
+        Vec::new();
+    let mut frontier: Vec<crate::topology::VertexId> = vec![seed.1, seed.2];
+    comp.insert(seed.0);
+    comp_edges.push(seed);
+    while let Some(v) = frontier.pop() {
+        for &(ge, sv, ev) in &concave {
+            if (sv == v || ev == v) && comp.insert(ge) {
+                comp_edges.push((ge, sv, ev));
+                frontier.push(sv);
+                frontier.push(ev);
+            }
+        }
+    }
+    let mut degree: BTreeMap<crate::topology::VertexId, usize> = BTreeMap::new();
+    for &(_, sv, ev) in &comp_edges {
+        if sv == ev {
+            return Ok(false);
+        }
+        *degree.entry(sv).or_insert(0) += 1;
+        *degree.entry(ev).or_insert(0) += 1;
+    }
+    if degree.values().all(|&d| d == 2) {
+        return Ok(false);
+    }
+    for &(ge, _, _) in &comp_edges {
+        let faces = edge::faces(target, ge, None)?;
+        let wall = match faces.as_slice() {
+            [a, b] if *a == f => *b,
+            [a, b] if *b == f => *a,
+            _ => return Ok(false),
+        };
+        let wall_normal = match crate::blend::fillet_overflow::outward_plane(k, target, wall) {
+            Ok((_, out)) => out,
+            Err(e)
+                if matches!(
+                    e.blend_failure(),
+                    Some(BlendFailure::CliffInputMissing {
+                        input: CliffInput::Plane,
+                        ..
+                    })
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        if f_normal.dot(wall_normal).abs() > 1e-3 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `ext` (an in-material extension of a convex blend's own support face `f`) cuts behind
 /// a protruding solid feature standing on `f` (such as a rib or boss), rather than extending
 /// across a single straight floor/step edge or past a concave cavity's filled corner.
@@ -455,6 +558,7 @@ fn extension_cuts_behind_protrusion(
     target: &mut Brep,
     f: FaceId,
     ext: &Extension,
+    straight_blended_edge: bool,
     tol: f64,
 ) -> Result<bool> {
     let mut concave_walls: Vec<Option<(EdgeId, FaceId, usize)>> =
@@ -516,6 +620,9 @@ fn extension_cuts_behind_protrusion(
             continue;
         };
         if t2.dot(-n1) > 1e-4 && t1.dot(-n2) > 1e-4 {
+            if !straight_blended_edge && open_square_wall_run_on_flat_face(k, target, f, e1)? {
+                continue;
+            }
             return Ok(true);
         }
     }
@@ -4777,9 +4884,10 @@ impl FilletSession<'_> {
         let mut extensions: Vec<Extension> = Vec::new();
         let mut along: Vec<Curve> = Vec::new();
         let mut void_loops: Vec<Curve> = Vec::new();
+        let mut cuts_behind_protrusion_face: Option<FaceId> = None;
         for &f in &target_faces {
             let mut rails = Vec::new();
-            let mut own_convex_rails = Vec::new();
+            let mut own_convex_rails: Vec<(EdgeId, bool)> = Vec::new();
             let mut cliff_rails = Vec::new();
             let rim = continued_walls.get(&f);
             for (&e, on) in lamina_edges.iter().zip(&on_faces) {
@@ -4801,27 +4909,36 @@ impl FilletSession<'_> {
                     if fills_void {
                         cliff_rails.push(rail);
                     } else {
-                        let is_own_convex =
+                        let own_convex_blended =
                             edge::faces(&sheet, e, None)?
                                 .iter()
-                                .try_fold(false, |acc, &s| {
-                                    if acc {
-                                        return Ok(true);
+                                .try_fold(None, |acc, &s| {
+                                    if acc.is_some() {
+                                        return Ok(acc);
                                     }
                                     let round = piece_round.get(&s).or_else(|| round_of.get(&s));
                                     let Some(&i) = round else {
-                                        return Ok(false);
+                                        return Ok(None);
                                     };
                                     if adds.get(i).copied().unwrap_or(false) {
-                                        return Ok(false);
+                                        return Ok(None);
                                     }
                                     let Some(&be) = blended_edges.get(i) else {
-                                        return Ok(false);
+                                        return Ok(None);
                                     };
-                                    Ok(edge::faces(self.objects.target, be, None)?.contains(&f))
+                                    Ok(edge::faces(self.objects.target, be, None)?
+                                        .contains(&f)
+                                        .then_some(be))
                                 })?;
-                        if is_own_convex {
-                            own_convex_rails.push(e);
+                        if let Some(be) = own_convex_blended {
+                            let is_straight = straight_seam(
+                                k,
+                                &edge_curve(k, self.objects.target, be)?,
+                                &edge::interval(self.objects.target, be)?,
+                                tol,
+                            )?
+                            .is_some();
+                            own_convex_rails.push((e, is_straight));
                         }
                         rails.push(rail);
                     }
@@ -4887,9 +5004,12 @@ impl FilletSession<'_> {
                         // solidcraft#43489: extending a convex blend's own rolled support face
                         // into material behind a standing protrusion (such as a rib or boss)
                         // exposes the back of that feature facing into the blend cut, leaving a
-                        // slit behind it. Refuse with `RailRunsPastFaceIntoMaterial` so callers
-                        // stop the blend cleanly on the standing wall instead.
-                        if rim.is_none()
+                        // slit behind it. Note the face now (before imprinting splits it) and
+                        // refuse after `takes_off_past_the_sheet` so a blend that would take off
+                        // the whole standing feature keeps its stronger refusal, while a slit
+                        // behind a standing protrusion routes callers to stop on the wall.
+                        if cuts_behind_protrusion_face.is_none()
+                            && rim.is_none()
                             && !all_obstacle_walls.contains(&f)
                             && !made.is_empty()
                             && !own_convex_rails.is_empty()
@@ -4897,7 +5017,8 @@ impl FilletSession<'_> {
                             let mut cuts_behind_protrusion = false;
                             for ext in &made {
                                 let mut uses_own_rail = false;
-                                for &re in &own_convex_rails {
+                                let mut straight_blended_edge = false;
+                                for &(re, is_straight) in &own_convex_rails {
                                     if extension_uses_rail(
                                         k,
                                         ext,
@@ -4905,7 +5026,7 @@ impl FilletSession<'_> {
                                         tol,
                                     )? {
                                         uses_own_rail = true;
-                                        break;
+                                        straight_blended_edge |= is_straight;
                                     }
                                 }
                                 if uses_own_rail
@@ -4914,6 +5035,7 @@ impl FilletSession<'_> {
                                         self.objects.target,
                                         f,
                                         ext,
+                                        straight_blended_edge,
                                         tol,
                                     )?
                                 {
@@ -4926,11 +5048,7 @@ impl FilletSession<'_> {
                                     FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
                                 self.executive
                                     .note_fit_on_face(k, &mut self.objects, face)?;
-                                return refuse_no_room(
-                                    note,
-                                    NoRoomReason::RailRunsPastFaceIntoMaterial,
-                                    "Fillet Error: a blend's rail runs off its face into material standing on it",
-                                );
+                                cuts_behind_protrusion_face = Some(f);
                             }
                         }
                         for &(e, _) in &only_near {
@@ -5295,6 +5413,13 @@ impl FilletSession<'_> {
                 FilletErrorType::BadMerge,
                 CreaseTrimStop::ReachesEveryFace,
                 "Fillet Error: a blend past its faces reaches every face of the body (its creases and rails enclose no part of it)",
+            );
+        }
+        if cuts_behind_protrusion_face.is_some() {
+            return refuse_no_room(
+                note,
+                NoRoomReason::RailRunsPastFaceIntoMaterial,
+                "Fillet Error: a blend's rail runs off its face into material standing on it",
             );
         }
         self.with_target_env(k, |k, b, env, _| {

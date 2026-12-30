@@ -13734,8 +13734,11 @@ fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
 /// - a rail 4 wide and 30 high, 20 long, chamfered 5: 12 x 20 = 240 of 2400;
 /// - two such plates in one chamfer (blended apart): 240 each, and said once;
 /// - a step 25 wide and 1.082 high on a 50 x 30 x 10 block, with a pin of radius 0.806 and height
-///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin. The
-///   whole triangle 1.837^2 / 2 x 30 comes off below the step's top, and the pin stays.
+///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin, and
+///   stops on the pin's wall. The triangle 1.837^2 / 2 x 30 comes off below the step's top,
+///   except the volume straight under the pin past x = 23.163: with r = 0.806,
+///   a = 23.163 - 22.584 = 0.579, and s = sqrt(r^2 - a^2),
+///   int_a^r 2 (u - a) sqrt(r^2 - u^2) du = (2 / 3) s^3 - a (r^2 acos(a / r) - a s) = 0.016112 mm^3.
 ///
 /// A chamfer that fits its faces says nothing, also one exactly as wide as a face: the plate
 /// chamfered 4 (4 x 4 / 2 x 20 = 160) and the rail's edge chamfered 1 (1 x 1 / 2 x 60 = 30).
@@ -13754,7 +13757,10 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
         bx([0.0, 0.0, 10.0], [25.0, 30.0, 1.082], "join"),
         ("solid.cylinder", json!({"radius": 0.806, "height": 4, "base": [22.584, 15, 11.082], "operation": "join"})),
     ];
-    let pin_left = 15_811.5 + PI * 0.806 * 0.806 * 4.0 - 1.837 * 1.837 / 2.0 * 30.0;
+    let (r, a) = (0.806_f64, 23.163 - 22.584);
+    let s = (r * r - a * a).sqrt();
+    let under_pin = (2.0 / 3.0) * s * s * s - a * (r * r * (a / r).det_acos() - a * s);
+    let pin_left = 15_811.5 + PI * r * r * 4.0 - 1.837 * 1.837 / 2.0 * 30.0 + under_pin;
     for (what, part, edges, distance, want, warns) in [
         ("both faces narrower", &rail, json!([[30, 28, 20]]), 9.0, 66_480.0, true),
         ("plate", &plate, json!([[25, 10, 4]]), 5.0, 1760.0, true),
