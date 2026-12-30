@@ -382,6 +382,7 @@ pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
 pub use eval::revolve_to_plane_point;
+pub use eval::rib_foot;
 pub use eval::same_extrude_from_face;
 pub use eval::saved_edge_path_names;
 pub use eval::second_side;

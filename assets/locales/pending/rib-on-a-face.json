@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.rib_source_face": "نقطة واتجاه",
+    "ui.rib_start_point": "نقطة البداية",
+    "ui.rib_start_point_tip": "اختياري: رأس أو نقطة رسم أو نقطة إنشاء يبدأ منها الضلع. وبدونها يبدأ حيث اخترت الوجه."
+  },
+  "de": {
+    "ui.rib_source_face": "Punkt und Richtung",
+    "ui.rib_start_point": "Startpunkt",
+    "ui.rib_start_point_tip": "Optional: ein Eckpunkt, Skizzenpunkt oder Konstruktionspunkt, an dem die Rippe beginnt. Ohne ihn beginnt sie dort, wo die Fläche gewählt wurde."
+  },
+  "en": {
+    "ui.rib_source_face": "Point and direction",
+    "ui.rib_start_point": "Start point",
+    "ui.rib_start_point_tip": "Optional: a vertex, sketch point or construction point the rib starts at. Without one it starts where you picked the face."
+  },
+  "he": {
+    "ui.rib_source_face": "נקודה וכיוון",
+    "ui.rib_start_point": "נקודת התחלה",
+    "ui.rib_start_point_tip": "אופציונלי: קודקוד, נקודת סקיצה או נקודת בנייה שבה הצלע מתחילה. בלעדיה היא מתחילה במקום שבו בחרת את הפאה."
+  },
+  "ja": {
+    "ui.rib_source_face": "点と方向",
+    "ui.rib_start_point": "開始点",
+    "ui.rib_start_point_tip": "省略可能: リブを開始する頂点、スケッチ点、または構築点。指定しない場合は、面を選択した位置から始まります。"
+  },
+  "ko": {
+    "ui.rib_source_face": "점과 방향",
+    "ui.rib_start_point": "시작점",
+    "ui.rib_start_point_tip": "선택 사항: 리브가 시작되는 꼭짓점, 스케치 점 또는 구성 점입니다. 지정하지 않으면 면을 선택한 위치에서 시작합니다."
+  },
+  "vi": {
+    "ui.rib_source_face": "Điểm và hướng",
+    "ui.rib_start_point": "Điểm bắt đầu",
+    "ui.rib_start_point_tip": "Tùy chọn: đỉnh, điểm phác thảo hoặc điểm dựng nơi gân bắt đầu. Nếu không có, gân bắt đầu tại nơi bạn chọn mặt."
+  },
+  "zh": {
+    "ui.rib_source_face": "点和方向",
+    "ui.rib_start_point": "起点",
+    "ui.rib_start_point_tip": "可选：筋起始的顶点、草图点或构造点。未选择时，筋从选取面的位置开始。"
+  }
+}

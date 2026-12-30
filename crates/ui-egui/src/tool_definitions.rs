@@ -3,6 +3,17 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
+/// The fields every rib and web wall has, whatever it is drawn from.
+fn rib_wall_fields<'a>(new_body: &'a mut bool, fillet: &'a mut String, draft: &'a mut String, pull: &'a mut String) -> [Field<'a>; 4] {
+    let (joined, has_draft) = (!*new_body, !draft.trim().is_empty());
+    [
+        Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
+        Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Length).enabled(joined),
+        Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
+        Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
+    ]
+}
+
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
@@ -55,11 +66,28 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             end_mode,
             end_offset,
             symmetric,
-            ..
+            web,
+            on_face,
+            length,
+            height,
+            reverse,
         } => {
             const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
-            let has_draft = !draft.trim().is_empty();
-            let joined = !*new_body;
+            let from_face = *on_face;
+            // A web follows sketch curves only.
+            let source =
+                (!*web).then(|| Field::binary("source", "prefs.source", on_face, ["Sketch", "ui.rib_source_face"]).reveals(&super::RIB_FACE_INPUTS));
+            if from_face {
+                let mut fields: Vec<_> = source.into_iter().collect();
+                fields.extend([
+                    Field::toggle("reverse", "Reverse", reverse),
+                    Field::positive("length", "Length", length, ""),
+                    Field::positive("height", "Height", height, ""),
+                    Field::positive("thickness", "Thickness", thickness, ""),
+                ]);
+                fields.extend(rib_wall_fields(new_body, fillet, draft, pull));
+                return Some(fields);
+            }
             let mut options = vec![Field::toggle("flip", "Flip", flip)];
             if *direction < 2 {
                 options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
@@ -68,10 +96,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
             let by_vector = *direction == 3;
-            let mut fields = vec![
+            let mut fields: Vec<_> = source.into_iter().collect();
+            fields.push(
                 Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
                     .reveals(&["Axis"]),
-            ];
+            );
             if by_vector {
                 let [x, y, z] = vector;
                 fields.extend([
@@ -99,15 +128,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if has_distance {
                 fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
             }
-            fields.extend([
-                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
-                Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
-                    .with_quantity(Quantity::Length)
-                    .enabled(joined),
-                Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
-                Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
-                Field::section("feature_options", "Options", true, options),
-            ]);
+            fields.extend(rib_wall_fields(new_body, fillet, draft, pull));
+            fields.push(Field::section("feature_options", "Options", true, options));
             fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![

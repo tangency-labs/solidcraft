@@ -685,6 +685,20 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+## A rib without a sketch
+
+A straight rib on a flat face needs no sketch. In the Rib window, set **Source** to **Point and direction**:
+
+1. Click the flat face where the rib starts. It stays at that place on the face. For a start that follows the design, pick
+   a vertex, a sketch point or a construction point as **Start point** as well.
+2. Pick an edge, a sketch line or an axis as **Direction**. A direction that leans out of the face is laid onto it. One
+   that stands square to the face is refused.
+3. Enter the length, the height and the thickness, or pull the two arrows. **Reverse** turns the rib to the other side of
+   its start.
+
+Edit Feature shows the same picks and sizes. When the face, the point or the edge changes, the rib follows. When one of
+them is gone, the message names it. A command or a script gives the picks as `run` to `solid.rib`.
+
 ## Splitting a body with another body
 
 **Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,

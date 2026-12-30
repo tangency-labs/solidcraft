@@ -28,6 +28,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use cad_geom::plane_geom::FaceRun;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
@@ -244,6 +245,8 @@ pub struct Built {
     pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Where a previewed rib without a sketch stands ([`rib_foot`]).
+    pub rib_foot: Option<FaceRun>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -506,6 +509,8 @@ pub struct PreviewState {
     pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Where the previewed rib without a sketch stands, for its arrows.
+    pub rib_foot: Option<FaceRun>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -776,6 +781,7 @@ impl PreviewState {
         self.directions.clear();
         self.axes.clear();
         self.centrelines.clear();
+        self.rib_foot = None;
         self.flange_corners.clear();
         self.sketches.clear();
         self.busy = false;
@@ -919,6 +925,7 @@ impl PreviewState {
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.rib_foot = b.rib_foot;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -978,6 +985,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.rib_foot = None;
             }
         }
     }
@@ -1273,6 +1281,10 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             if let Some(value) = params.get_mut(*field) {
                 *value = Value::Null;
             }
+        }
+        // The length of a rib on a face, beside its picks.
+        if let Some(length) = params.get_mut("run").and_then(|run| run.get_mut("length")) {
+            *length = Value::Null;
         }
     }
     Some(job_key(&setup, revision, colors))
@@ -1998,6 +2010,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
+    b.rib_foot = rib_foot(&shown, &p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     if let Some((command, params)) = cmds.first() {
@@ -2109,6 +2122,7 @@ fn compute_tool_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&tool.after);
+    b.rib_foot = rib_foot(&s.placed_document(), &tool);
     WorkerResult::settled(Ok(b))
 }
 
@@ -2300,6 +2314,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         align_motion: None,
         casts: None,
         centrelines: Vec::new(),
+        rib_foot: None,
         routes: None,
         evaluated: None,
     }
@@ -2428,6 +2443,10 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
             if let Some(map) = p.as_object_mut() {
                 map.remove("to_body_apart");
                 map.remove("keep_removed");
+                // The round at the foot of a rib or web is on the part, which the wall alone has not.
+                if matches!(inner.as_deref().unwrap_or(command.as_str()), "solid.rib" | "solid.web") {
+                    map.remove("fillet");
+                }
             }
         }
     }
@@ -2933,6 +2952,7 @@ fn build_scene(
         align_motion: None,
         casts: Some(casts),
         centrelines: Vec::new(),
+        rib_foot: None,
         routes: None,
         evaluated: None,
     }
@@ -2981,6 +3001,18 @@ pub(crate) fn world_frame(doc: &solidcraft_engine::doc::Document, st: &ModelStat
         return None;
     }
     doc.body_frames(st).into_iter().find(|(name, ..)| name == body).map(|(.., frame)| frame)
+}
+
+/// Where the rib a preview makes or edits stands when it has no sketch, as the view shows its
+/// component.
+fn rib_foot(shown: &solidcraft_engine::doc::Document, p: &solidcraft_engine::Preview) -> Option<FaceRun> {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+    let mut ids = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    let (id, foot) = ids.find_map(|id| Some((id, solidcraft_engine::doc::rib_foot(&p.doc, &p.model.state_before(id), p.doc.feature(id)?)?)))?;
+    Some(match feature_frame(shown, &p.doc, id) {
+        Some(m) => FaceRun { start: apply_point(&m, foot.start), along: apply_vector(&m, foot.along), up: apply_vector(&m, foot.up) },
+        None => foot,
+    })
 }
 
 /// Where feature `id` of `evaluated` is drawn in the world as `shown` places its component.
@@ -3710,6 +3742,7 @@ mod tests {
             align_motion: None,
             casts: None,
             centrelines: Vec::new(),
+            rib_foot: None,
             routes: None,
             evaluated: None,
         }

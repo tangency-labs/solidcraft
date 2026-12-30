@@ -475,6 +475,7 @@ impl MovePreview {
             warning: None,
             sealed: Vec::new(),
             hole_past_body: None,
+            rib_foot: None,
             bounds: union(&boxes),
             layer,
             joints: Vec::new(),

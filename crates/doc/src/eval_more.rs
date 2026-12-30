@@ -902,6 +902,14 @@ pub fn rib_run(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, 
         .ok_or_else(|| DocError::Invalid("the rib's direction stands square to its face: pick an edge or axis that runs along the face".into()))
 }
 
+/// Where rib `f` stands on its face, in its component's frame: `before` is the design just before
+/// it. None for a rib with a sketch, and while a pick is not found.
+pub fn rib_foot(doc: &Document, before: &ModelState, f: &Feature) -> Option<FaceRun> {
+    let FeatureKind::Rib { run: Some(run), .. } = &f.kind else { return None };
+    let shown = targets_as_shown(before, f, &["*".to_string()]).ok()?;
+    rib_run(doc, &doc.param_values().0, &shown, f.component, run).ok()
+}
+
 /// The wall of rib `f` that stands on a face, or its copy at `at`.
 fn rib_on_face(
     doc: &Document,

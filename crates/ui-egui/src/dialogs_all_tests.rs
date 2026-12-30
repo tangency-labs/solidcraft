@@ -1855,7 +1855,8 @@ fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
         h.app.run("sketch.finish", json!({})).unwrap();
         let made = h.app.run(command, json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "fillet": "1 mm"})).unwrap();
         h.app.edit_feature(made["feature"].as_u64().unwrap());
-        h.frames(4);
+        // The wall is previewed without its round, not refused for it.
+        rib_previewed(&mut h);
         let d = h.app.dialog.as_mut().unwrap();
         let Kind::Rib { fillet, .. } = &mut d.kind else { panic!("a rib or web") };
         assert_eq!(fillet, "1 mm");
@@ -1933,6 +1934,145 @@ fn rib_path_ends_reopen_and_omit_hidden_offsets() {
         assert_eq!(p["end_mode"], "support");
         assert_eq!(p["end_offset"], "5 mm");
     }
+}
+
+/// #36498: a plate of 100 x 60 x 10 with the Rib window open on Point and direction, a click on its
+/// top at (30, 20) and one on its front edge as the direction.
+fn rib_on_a_face_window() -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 10})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"start": "solid.rib"})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_mut().expect("the Rib window");
+    let Kind::Rib { on_face, length, height, thickness, .. } = &mut d.kind else { panic!("a rib") };
+    assert!(!*on_face, "a sketch, as before");
+    (*on_face, *length, *height, *thickness) = (true, "30 mm".into(), "8 mm".into(), "2 mm".into());
+    h.settle();
+    h.step(&json!({"click": {"world": [30, 20, 10]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click": {"world": [60, 0, 10]}})).unwrap();
+    h.settle();
+    h
+}
+
+/// Runs frames until the preview of the window's inputs is in, which the arrows stand on.
+fn rib_previewed(h: &mut Harness) {
+    let began = std::time::Instant::now();
+    h.settle();
+    while h.app.preview.busy && began.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frames(2);
+    }
+    assert!(!h.app.preview.busy && h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+}
+
+fn rib_volume(h: &mut Harness) -> f64 {
+    h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// The box round the only rib's side of the plate: what stands above its top.
+fn rib_reach(h: &Harness) -> (f64, f64) {
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let mesh = world.bodies[0].mesh();
+    let above = mesh.triangles.iter().flat_map(|t| mesh.tri(t).into_iter().flatten()).filter(|p| p.z > 10.5);
+    above.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p.x), high.max(p.x)))
+}
+
+/// #36498: without a sketch, two clicks and three sizes make a Rib in one step, both ways along
+/// its direction.
+#[test]
+fn a_rib_is_made_from_a_point_and_a_direction_in_its_window() {
+    for (reversed, ends) in [(false, (30.0, 60.0)), (true, (0.0, 30.0))] {
+        let mut h = rib_on_a_face_window();
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(), [("Face", 1), ("ui.rib_start_point", 0), ("Direction", 1)]);
+        let Kind::Rib { reverse, .. } = &mut d.kind else { panic!("a rib") };
+        *reverse = reversed;
+        rib_previewed(&mut h);
+        let foot = h.app.preview.rib_foot.expect("where it stands");
+        assert!((foot.end(30.0).x - if reversed { 0.0 } else { 60.0 }).abs() < 1e-3, "{foot:?}");
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let added = rib_volume(&mut h) - 60_000.0;
+        assert!((added - 480.0).abs() < 1e-6, "{added}");
+        let reach = rib_reach(&h);
+        assert!((reach.0 - ends.0).abs() < 0.5 && (reach.1 - ends.1).abs() < 0.5, "reversed {reversed}: {reach:?}");
+        let made = h.app.session.doc.features.last().unwrap();
+        assert!(matches!(&made.kind, FeatureKind::Rib { sketch: None, run: Some(_), web: false, .. }), "{:?}", made.kind);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.features.len(), 1, "one step");
+    }
+}
+
+/// #36498: Edit Feature shows the picks and the sizes as they are; OK with nothing changed keeps
+/// every reference, and the arrows set the length and the height.
+#[test]
+fn a_rib_on_a_face_reopens_with_its_picks_and_its_arrows() {
+    let mut h = rib_on_a_face_window();
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    let before = h.app.session.doc.features.last().unwrap().clone();
+    h.app.edit_feature(before.id);
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Rib { on_face: true, length, height, thickness, reverse: false, .. } = &d.kind else { panic!("a rib on a face: {:?}", d.kind) };
+    assert_eq!([length.as_str(), height.as_str(), thickness.as_str()], ["30 mm", "8 mm", "2 mm"]);
+    assert!(
+        matches!(d.inputs[0].items.as_slice(), [Sel::Face { .. }]) && matches!(d.inputs[2].items.as_slice(), [Sel::Edge { .. }]),
+        "{:?}",
+        d.inputs
+    );
+    let sent = apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+    let FeatureKind::Rib { run: Some(run), .. } = &before.kind else { panic!("a run") };
+    assert_eq!((&sent["run"]["face"], &sent["run"]["along"]), (&json!(run.face), &json!(run.along)), "the saved references");
+    // The arrows: along the rib from its start, and off the face from its middle.
+    rib_previewed(&mut h);
+    for (handle, from, to) in [("arrow", [60.0, 20.0, 10.0], [70.0, 20.0, 10.0]), ("arrow2", [50.0, 20.0, 18.0], [50.0, 20.0, 22.0])] {
+        let tip = h.at(&json!({"handle": handle})).unwrap();
+        let (a, b) = (h.at(&json!({"world": from})).unwrap(), h.at(&json!({"world": to})).unwrap());
+        h.step(&json!({"drag": [tip, [tip[0] + b[0] - a[0], tip[1] + b[1] - a[1]]], "steps": 8})).unwrap();
+        h.settle();
+    }
+    let Kind::Rib { length, height, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("a rib") };
+    let mm = |text: &str| h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert_eq!((mm(length), mm(height)), (40.0, 12.0));
+    // A root fillet is previewed too, as it is for a rib from a sketch.
+    let fillet_is = |h: &mut Harness, text: &str| {
+        let Kind::Rib { fillet, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a rib") };
+        *fillet = text.into();
+        rib_previewed(h);
+    };
+    fillet_is(&mut h, "1 mm");
+    fillet_is(&mut h, "");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    assert!((rib_volume(&mut h) - 60_000.0 - 40.0 * 12.0 * 2.0).abs() < 1e-6);
+}
+
+/// #36498: the picks of each source stay while the window is open, only those shown are asked for,
+/// and a Web has no such choice.
+#[test]
+fn a_rib_window_keeps_the_picks_of_both_sources() {
+    let mut h = rib_on_a_face_window();
+    let source = |h: &mut Harness, face: bool| {
+        let Kind::Rib { on_face, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a rib") };
+        *on_face = face;
+        h.settle();
+        h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>()
+    };
+    assert_eq!(source(&mut h, false), [("Curves", 0)]);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "curves are asked for");
+    assert_eq!(source(&mut h, true), [("Face", 1), ("ui.rib_start_point", 0), ("Direction", 1)]);
+    // Without a direction nothing is made.
+    let d = h.app.dialog.as_mut().unwrap();
+    clear_input(d, 2);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+
+    let mut d = Dialog::for_command(&h.app, "solid.web").unwrap();
+    assert!(crate::dialogs::tool_definitions::fields(&mut d).unwrap().iter().all(|field| field.id != "source"));
 }
 
 #[test]

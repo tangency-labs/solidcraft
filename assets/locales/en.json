@@ -3305,7 +3305,7 @@
   "help.solid.remove": "Takes the selected bodies out of the design from this point in the timeline on; earlier steps keep them. Use it to drop a helper body, such as a cutting tool you no longer need.",
   "help.solid.replace_face": "Moves the selected flat faces onto a plane or onto another flat face, parallel or at an angle, and the body grows or shrinks to meet it. Use it to bring a face flush with another part or a construction plane.",
   "help.solid.revolve": "Spins a sketch profile around an axis to make a round solid. Use it for shafts, knobs, bowls and any part that is round about a center line.",
-  "help.solid.rib": "Adds a thin wall along an open sketch curve, filled out to the next faces of the body. Use it to stiffen walls and corners, for example in molded or printed parts.",
+  "help.solid.rib": "Adds a thin wall along an open sketch curve, filled out to the next faces of the body. Use it to stiffen walls and corners, for example in molded or printed parts. Without a sketch it starts at a point on a flat face and runs along an edge or axis.",
   "help.solid.scale": "Makes the selected bodies larger or smaller by a factor, the same in every direction or one per axis. Use it to resize an imported shape or to allow for shrinkage.",
   "help.solid.shell": "Hollows out a solid, leaving walls of the thickness you set, and can open the faces you pick. Use it for boxes, covers and other thin-walled parts.",
   "help.solid.sphere": "Creates a sphere from a radius or diameter around a center point. Use it for balls, knobs and rounded ends.",
