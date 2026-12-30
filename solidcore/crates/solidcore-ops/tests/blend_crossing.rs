@@ -2965,6 +2965,7 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
 /// face with a disjoint concave circular arc well clear of both bands: sequential chamfers build
 /// cleanly, and the combined chamfer must build to the exact same volume and area.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's pick of an edge, not ops computing geometry
 fn disjoint_concave_arc_clear_of_tangent_chain_chamfers_together() {
     all_fixes();
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -3043,8 +3044,8 @@ fn disjoint_concave_arc_clear_of_tangent_chain_chamfers_together() {
     let e1 = edge_at(
         &part,
         [
-            cx + r_neck * mid_ang.cos(),
-            cy - r_neck * mid_ang.sin(),
+            cx + r_neck * det::cos(mid_ang),
+            cy - r_neck * det::sin(mid_ang),
             0.0,
         ],
     );
