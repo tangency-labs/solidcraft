@@ -20,7 +20,7 @@ Turn a sketch profile around an axis to make a round part: a shaft, a pin, a pul
 | Operation | New Body, Join, Cut or Intersect. Cut removes material from an existing body. | Cut to turn a groove into an existing shaft. |
 | Thin Revolve | Turns a wall along sketch curves, open or closed, instead of a filled profile. Pick the curves, or a profile for its outline, in Profiles/Curves. The rows are those of [Thin Extrude](solid.extrude.md). | A line 15 mm long and 10 mm from the axis, with a 2 mm wall, makes a sleeve from 9 mm to 11 mm radius. |
 | Wall Location | Center puts half the thickness on each side of the curves; Inside and Outside put it all on one side; Two Sides takes a thickness for each. | Outside keeps the bore of a sleeve at the drawn line when the wall gets thicker. |
-| Wall Ends, Wall Corners | End an open wall **Square** or **Round**, and turn the outer side of its corners to a **Mitre** or a **Round** arc. | A bowl with a rounded rim. |
+| Wall Ends, Wall Corners | End an open wall **Square** or **Round**, and turn the outer side of its corners to a **Mitre** or a **Round** arc. | A sleeve with rounded rims. |
 
 #### Try it: a stepped pin
 

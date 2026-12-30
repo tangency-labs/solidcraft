@@ -1247,6 +1247,8 @@ fn a_wall_across_the_axis_says_which_thickness_is_too_large() {
             &["reaches 2 mm past", "its second thickness of 12 mm is too large"],
         ),
         (json!([[-5, 0], [5, 3]]), json!({}), &["its curves cross the revolve axis"]),
+        // A cup's floor starts on the axis, so its half circle always lies past it.
+        (json!([[0, 0], [10, 0], [10, 15]]), json!({"wall_ends": "round"}), &["a round end of the wall", "reaches 1 mm past", "square ends"]),
     ] {
         let mut s = path_sketch(&points);
         let before = s.doc.to_json();
