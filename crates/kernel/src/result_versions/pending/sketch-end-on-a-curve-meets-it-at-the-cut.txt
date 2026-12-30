@@ -1,0 +1,1 @@
+sketch: where a curve ends on another a hair short of that one's own end, the profile's corner is where it ends on it (#44850)

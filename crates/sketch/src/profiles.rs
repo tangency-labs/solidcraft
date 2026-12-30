@@ -3374,6 +3374,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         end_cells.entry(grid.cell(*p)).or_default().push(k);
     }
     let all_ends: Vec<usize> = (0..ends.len()).collect();
+    // The points of ends that cut a curve one of whose own ends they were joined with: each meets
+    // that curve at its cut (`node` below).
+    let mut meets_at_cut: HashSet<usize> = HashSet::new();
     for (i, (_, sh)) in shapes.iter().enumerate() {
         let Some(b) = boxes.get(i) else { continue };
         let cand: Vec<usize> = match grid.cells(b) {
@@ -3387,7 +3390,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // curve would keep a piece from the cut to its end that starts and ends at one
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
-            if touches_own_end(end_corners.get(k).copied().flatten(), own) {
+            let end = end_corners.get(k).copied().flatten();
+            if touches_own_end(end, own) {
                 continue;
             }
             if let Some(p) = ends.get(k)
@@ -3395,6 +3399,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 && let Some(cu) = cuts.get_mut(i)
             {
                 cu.push((t, Cut::Firm));
+                if let Some((corner, q, cq)) = end
+                    && own.into_iter().flatten().any(|(oc, _, co)| oc == corner && co != cq)
+                {
+                    meets_at_cut.insert(q);
+                }
             }
         }
     }
@@ -3586,9 +3595,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     let mut endpoint_nodes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let cell = |p: Vec2| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
+    // An end that cut a curve whose own end it was joined with (`meets_at_cut`) lies on that curve
+    // a hair short of its end, and the curve runs on past it. The end meets the curve at the cut,
+    // as any end lying on a curve does: it takes the node within `tol` of it, the cut's, before
+    // its corner's. The piece from the cut to the curve's end then leads nowhere and is pruned,
+    // as where the end's curve comes first and the cut takes the end's node. Joined at the corner
+    // instead, the outline took that piece too: it ran on past the cut to the curve's end, and from
+    // there back to where the two curves cross (#44850).
     let mut node = |p: Vec2, endpoint: Option<usize>| -> usize {
         let group = endpoint.and_then(|i| endpoint_groups.get(i).copied());
-        if let Some(i) = group.and_then(|group| endpoint_nodes.get(&group).copied()) {
+        let corner = group.and_then(|group| endpoint_nodes.get(&group).copied());
+        let at_cut = endpoint.is_some_and(|i| meets_at_cut.contains(&i));
+        if let Some(i) = corner
+            && !at_cut
+        {
             return i;
         }
         let (cx, cy) = cell(p);
@@ -3598,11 +3618,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
                 {
                     if let Some(group) = group {
-                        endpoint_nodes.insert(group, i);
+                        endpoint_nodes.entry(group).or_insert(i);
                     }
                     return i;
                 }
             }
+        }
+        if let Some(i) = corner {
+            return i;
         }
         nodes.push(p);
         let i = nodes.len() - 1;

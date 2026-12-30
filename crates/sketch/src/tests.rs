@@ -5491,6 +5491,48 @@ fn a_cap_whose_arcs_leave_a_ring_along_its_sides_closes_a_profile() {
     }
 }
 
+/// #44850: two arcs whose ends miss by 2e-5 at a corner, where the second starts on the first a
+/// hair short of its end. The second arc's start lies 5.9e-6 inside the first one's circle, and
+/// it is 1.9e-5 back from that arc's end; the two circles cross 2.5e-5 back from it. Drawn in
+/// either order, the profile is the first arc up to the crossing and the second arc whole. With the
+/// first arc drawn first, the outline also ran on to the first arc's end and back to the crossing,
+/// a third piece, and an extrusion with a taper was refused.
+#[test]
+fn an_arc_starting_on_another_short_of_its_end_meets_it_where_they_cross() {
+    let (c0, s0) = (v(-0.1635039705907087, -5.518077011735267), v(8.875008325668947, -4.602083832065425));
+    let e0 = v(-9.13192380149508, -4.068527505343759);
+    let (c1, s1) = (v(0.06206633061310751, 2.0943099551591935), v(-9.131914955288222, -4.068509568102494));
+    let (r0, r1, d) = (c0.dist(s0), c1.dist(s1), c0.dist(c1));
+    // The circles' common chord is square to the line of centres, `a` from c0 and `d - a` from
+    // c1, and `h` long on each side of it. Its end at this corner is the one nearer e0.
+    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h = (r0 * r0 - a * a).sqrt();
+    let (along, across) = ((c1 - c0) / d, (c1 - c0).perp() / d);
+    let crossing = [c0 + along * a + across * h, c0 + along * a - across * h].into_iter().min_by(|p, q| p.dist(e0).total_cmp(&q.dist(e0))).unwrap();
+    // Each arc is the part of its circle inside the other circle, so the region is where the two
+    // discs overlap: the segment of each disc beyond the chord, a sector less a triangle.
+    let lens = r0 * r0 * (a / r0).det_acos() - a * h + r1 * r1 * ((d - a) / r1).det_acos() - (d - a) * h;
+    for first in [0, 1] {
+        let mut sk = Sketch::new();
+        let shared = sk.add_point(s0, None).unwrap();
+        for k in [first, 1 - first] {
+            match k {
+                0 => sk.add_arc(c0, s0, e0, [None, Some(shared), None], Some("c0")),
+                _ => sk.add_arc(c1, s1, s0, [None, None, Some(shared)], Some("c1")),
+            }
+            .unwrap();
+        }
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1, "arc {first} first: {ps:?}");
+        assert!((ps[0].area - lens).abs() < 1e-9, "arc {first} first: {} vs {lens}", ps[0].area);
+        let pieces = ps[0].outer_pieces(&sk).unwrap();
+        let piece = |id: &str| pieces.iter().find(|p| p.curve == id).unwrap();
+        assert_eq!(pieces.len(), 2, "arc {first} first: {pieces:?}");
+        assert!(piece("c0").start.dist(s0) < 1e-9 && piece("c0").end.dist(crossing) < 1e-9, "arc {first} first: {pieces:?}");
+        assert!(piece("c1").start.dist(crossing) < 1e-9 && piece("c1").end.dist(s0) < 1e-9, "arc {first} first: {pieces:?}");
+    }
+}
+
 /// Two corner arcs of one outline that leave their shared corner along one tangent: an arc of
 /// radius 15 and one of radius 6 inside it, touching at the origin, with 1e-10 of round-off
 /// between their ends there. The outline's corner stays at the origin. Joined at the two circles'

@@ -3811,6 +3811,7 @@ mod split_copies;
 mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod square_bar_ball_corners_saved;
+mod square_side_past_its_corner_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod step_loose_edge_saved;
