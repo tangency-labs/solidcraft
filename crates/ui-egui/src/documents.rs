@@ -38,6 +38,7 @@ pub const MAX_OPEN: usize = 32;
 
 /// A design that is not the active one: everything that belongs to it alone.
 pub struct DocSlot {
+    pub(crate) step_instructions: Vec<crate::step_instructions::Import>,
     pub(crate) session: Session,
     pub(crate) autosave: Option<solidcraft_engine::recovery::Autosaver>,
     pub(crate) big_operation: bool,
@@ -256,6 +257,7 @@ impl DocSlot {
     fn new(session: Session) -> DocSlot {
         let cam = Camera { frame: session.doc.view_frame, ..Camera::default() };
         DocSlot {
+            step_instructions: Vec::new(),
             session,
             autosave: None,
             big_operation: false,
@@ -323,6 +325,8 @@ impl LayoutFill {
 /// The open designs: one slot per tab; the active tab's slot is empty (its design is in the app).
 #[derive(Default)]
 pub struct Documents {
+    /// STEP replies travel with the design, independently of the global status log.
+    pub(crate) step_instructions: Vec<crate::step_instructions::Import>,
     /// What the places of a layout without a view show ([`LayoutFill`]).
     pub(crate) layout_fill: LayoutFill,
     /// A temporary picture, never part of a design's saved layout.
@@ -874,6 +878,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     let _ = app.docs.active_tab();
     let out_rev = app.session.revision;
     let mut out = DocSlot {
+        step_instructions: std::mem::replace(&mut app.docs.step_instructions, slot.step_instructions),
         session: std::mem::replace(&mut app.session, slot.session),
         autosave: app.autosave.as_mut().and_then(|a| std::mem::replace(&mut a.active, slot.autosave)),
         big_operation: std::mem::replace(&mut app.big_operation, slot.big_operation),
@@ -3259,6 +3264,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     }
     let rev = slot.session.revision;
     slot.session.replace_design(session);
+    slot.step_instructions.clear();
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
     release_panels(app);
@@ -3284,6 +3290,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.session.replace_design(session);
     release_panels(app);
     forget_sketch_views(app);
+    app.docs.step_instructions.clear();
     give_up_renames_of_other_designs(app);
     if fresh {
         reset_chat(app);
@@ -3391,6 +3398,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
                 if matches!(id, "doc.open" | "doc.recover") {
                     home_when_shown(slot, ui.up_axis);
+                    slot.step_instructions.extend(crate::step_instructions::Import::read(&reply));
                 }
                 if id == "file.new"
                     && let Some(obj) = reply.as_object_mut()

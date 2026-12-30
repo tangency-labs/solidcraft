@@ -1663,6 +1663,64 @@ fn step_box(dir: &std::path::Path) -> String {
     path
 }
 
+/// A real AP242 file through both the worker and the synchronous browser entry points.
+#[test]
+fn step_instructions_follow_each_accepted_open_and_insert_in_its_tab() {
+    let dir = scratch("step-instructions");
+    let path = dir.join("block.step").to_string_lossy().into_owned();
+    let mut author = solidcraft_engine_app::session();
+    author.execute("solid.box", &json!({"length":20,"width":10,"height":5})).unwrap();
+    author.execute("file.export_step", &json!({"path":path,"ap242_edition":4})).unwrap();
+    let plain = std::fs::read_to_string(&path).unwrap();
+    let records = "DATA;
+#90001=TASK_STEP('Drill',$,'','');
+#90002=TASK_STEP('Check',$,'','');
+#90003=TASK_STEP('Finish',$,'','');
+#90004=SERIAL_ACTION_METHOD('before',$,#90001,#90002);
+#90005=SERIAL_ACTION_METHOD('before',$,#90002,#90003);
+#90006=RELATIONSHIP_CONDITION('result',(#90005),'solid.box');";
+    std::fs::write(&path, plain.replacen("DATA;", records, 1)).unwrap();
+    for queued in [true, false] {
+        let mut w = Win::new();
+        w.app.preferences.ask_import_options = false;
+        w.app.preferences.cadmpeg_import = false;
+        w.app.home.open = false;
+        crate::import_report::offer(&mut w.app, &json!({"name":"Other","plugin":"Sample","loss_report":{"summary":"done","items":[],"details":{}}}));
+        w.app.import_report.as_mut().unwrap().open = false;
+        for insert in [false, true] {
+            if queued {
+                crate::file_load::begin(&mut w.app, &path, insert);
+                frames_until(&mut w, "STEP import lands", |app| app.file_load.idle());
+            } else if insert {
+                w.app.insert_path_with(&path, &Default::default(), false).unwrap();
+            } else {
+                w.app.open_path_with(&path, &Default::default()).unwrap();
+            }
+            let count = if insert { 2 } else { 1 };
+            assert_eq!(w.app.docs.step_instructions.len(), count, "{:?}", w.app.status);
+            assert_eq!(bodies(&w.app), count);
+            assert!(!w.app.messages.open);
+            assert!(w.app.messages.iter().any(|m| m.text.contains("STEP work instructions")));
+            w.app.messages.clear();
+            assert!(w.app.import_report.as_ref().is_some_and(|report| report.plugin == "Sample" && !report.open));
+        }
+        let original = w.app.docs.active;
+        crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+        let other = w.app.docs.active;
+        assert!(w.app.docs.step_instructions.is_empty());
+        crate::documents::switch(&mut w.app, original);
+        assert_eq!(w.app.docs.step_instructions.len(), 2);
+        if queued {
+            crate::documents::close(&mut w.app, original, true);
+        } else {
+            crate::documents::close(&mut w.app, other, true);
+            w.app.run("file.new", json!({})).unwrap();
+        }
+        assert!(w.app.docs.step_instructions.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Frames until `done`, with `what` said if it never is.
 fn frames_until(w: &mut Win, what: &str, done: impl Fn(&SolveApp) -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "step_instructions.incoming": "تشير إليه السجلات التالية",
+    "step_instructions.lifetime": "للقراءة فقط. لا تُنفَّذ التعليمات ولا تُحفظ. تبقى هنا حتى تغلق التصميم أو تستبدله.",
+    "step_instructions.notice": "تعليمات عمل STEP في المساعدة › الرسائل",
+    "step_instructions.return": "عودة إلى بداية الحلقة",
+    "step_instructions.title": "تعليمات عمل STEP رقم {number} · {file}",
+    "step_instructions.unmarked": "دورة بلا عنصر حلقة",
+    "step_instructions.unresolved": "{field} · تعذّر تحديد المرجع #{id} في هذا الملف"
+  },
+  "de": {
+    "step_instructions.incoming": "Verweise auf diesen Eintrag",
+    "step_instructions.lifetime": "Nur zur Ansicht. Die Anweisungen werden weder ausgeführt noch gespeichert. Sie bleiben hier, bis Sie den Entwurf schließen oder ersetzen.",
+    "step_instructions.notice": "STEP-Arbeitsanweisungen unter Hilfe › Meldungen",
+    "step_instructions.return": "Schleifenrücksprung",
+    "step_instructions.title": "STEP-Arbeitsanweisungen {number} · {file}",
+    "step_instructions.unmarked": "Zyklus ohne Schleifenelement",
+    "step_instructions.unresolved": "{field} · #{id} lässt sich in dieser Datei nicht auflösen"
+  },
+  "en": {
+    "step_instructions.incoming": "Referenced by",
+    "step_instructions.lifetime": "Read only. These instructions are not run or saved. They stay here until you close or replace this design.",
+    "step_instructions.notice": "STEP work instructions in Help › Messages",
+    "step_instructions.return": "Loop return",
+    "step_instructions.title": "STEP work instructions {number} · {file}",
+    "step_instructions.unmarked": "Cycle without a loop element",
+    "step_instructions.unresolved": "{field} · Cannot resolve #{id} in this file"
+  },
+  "he": {
+    "step_instructions.incoming": "הפניות לרשומה זו",
+    "step_instructions.lifetime": "לקריאה בלבד. ההוראות אינן מופעלות או נשמרות. הן יישארו כאן עד לסגירת התכנון או להחלפתו.",
+    "step_instructions.notice": "הוראות עבודה של STEP בעזרה › הודעות",
+    "step_instructions.return": "חזרה בלולאה",
+    "step_instructions.title": "הוראות עבודה של STEP מס׳ {number} · {file}",
+    "step_instructions.unmarked": "מחזור ללא רכיב לולאה",
+    "step_instructions.unresolved": "{field} · לא ניתן לזהות את ההפניה #{id} בקובץ זה"
+  },
+  "ja": {
+    "step_instructions.incoming": "参照元",
+    "step_instructions.lifetime": "閲覧専用です。指示は実行も保存もされません。この設計を閉じるか置き換えるまで表示できます。",
+    "step_instructions.notice": "STEP の作業指示は「ヘルプ」›「メッセージ」にあります",
+    "step_instructions.return": "ループの戻り",
+    "step_instructions.title": "STEP 作業指示 {number} · {file}",
+    "step_instructions.unmarked": "ループ要素のない循環",
+    "step_instructions.unresolved": "{field} · このファイルで #{id} の参照を解決できません"
+  },
+  "ko": {
+    "step_instructions.incoming": "이 항목을 참조하는 레코드",
+    "step_instructions.lifetime": "읽기 전용입니다. 지침은 실행되거나 저장되지 않습니다. 이 설계를 닫거나 다른 설계로 바꿀 때까지 볼 수 있습니다.",
+    "step_instructions.notice": "도움말 › 메시지에서 STEP 작업 지침 확인",
+    "step_instructions.return": "루프 복귀",
+    "step_instructions.title": "STEP 작업 지침 {number} · {file}",
+    "step_instructions.unmarked": "루프 요소가 없는 순환",
+    "step_instructions.unresolved": "{field} · 이 파일에서 #{id} 참조를 확인할 수 없습니다"
+  },
+  "vi": {
+    "step_instructions.incoming": "Được tham chiếu bởi",
+    "step_instructions.lifetime": "Chỉ đọc. Các chỉ dẫn không được thực thi hoặc lưu. Bạn có thể xem chúng ở đây cho đến khi đóng hoặc thay thế thiết kế này.",
+    "step_instructions.notice": "Chỉ dẫn công việc STEP trong Trợ giúp › Thông báo",
+    "step_instructions.return": "Quay lại vòng lặp",
+    "step_instructions.title": "Chỉ dẫn công việc STEP {number} · {file}",
+    "step_instructions.unmarked": "Chu trình không có phần tử vòng lặp",
+    "step_instructions.unresolved": "{field} · Không thể xác định tham chiếu #{id} trong tệp này"
+  },
+  "zh": {
+    "step_instructions.incoming": "引用此记录的条目",
+    "step_instructions.lifetime": "仅供查看。指令不会执行或保存。关闭或替换此设计前可在此查看。",
+    "step_instructions.notice": "在帮助 › 消息中查看 STEP 作业指导",
+    "step_instructions.return": "循环返回",
+    "step_instructions.title": "STEP 作业指导 {number} · {file}",
+    "step_instructions.unmarked": "缺少循环元素的环路",
+    "step_instructions.unresolved": "{field} · 无法解析此文件中的引用 #{id}"
+  }
+}

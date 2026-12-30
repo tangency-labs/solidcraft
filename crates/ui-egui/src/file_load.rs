@@ -3060,6 +3060,9 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
                 crate::documents::opened_behind(app, uid);
+                if let Some(slot) = app.docs.background_slot_mut(uid) {
+                    slot.step_instructions.extend(crate::step_instructions::Import::read(&result));
+                }
                 crate::documents::design_opened(app, &request.path);
             }
             if rebind_agent_tab
@@ -3456,6 +3459,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             }
                         }
                         crate::toolbar::say_pmi_read(app, &made.result, true);
+                        if let Some(import) = crate::step_instructions::Import::read(&made.result) {
+                            app.docs.step_instructions.push(import);
+                            crate::step_instructions::announce(app, &made.result, true);
+                        }
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();

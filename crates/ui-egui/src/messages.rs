@@ -115,38 +115,41 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let now = crate::now_ms();
-    let (closed, _) = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr!("messages.title")).fields().actions("", "", None).show(
-        ctx,
-        true,
-        |ui| {
-            ui.horizontal(|ui| {
-                let copy = crate::ui_kit::button(ui, tr!("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
-                crate::scenario::publish_handle("messages:copy", copy.rect.center());
-                if copy.clicked() {
-                    ctx.copy_text(app.messages.as_text(now));
-                }
-                let clear = crate::ui_kit::button(ui, tr!("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
-                crate::scenario::publish_handle("messages:clear", clear.rect.center());
-                if clear.clicked() {
-                    app.messages.clear();
-                }
-            });
-            ui.separator();
-            if app.messages.iter().len() == 0 {
-                ui.label(RichText::new(tr!("messages.none")).color(t.text_dim));
-                return;
+    let window = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr!("messages.title")).fields().actions("", "", None);
+    let (window, height) = if app.docs.step_instructions.is_empty() {
+        (window, t.form_card_width)
+    } else {
+        (window.cards(2.0), (2.0 * t.form_card_width).min(ctx.content_rect().height() * 0.65))
+    };
+    let (closed, _) = window.show(ctx, true, |ui| {
+        ui.horizontal(|ui| {
+            let copy = crate::ui_kit::button(ui, tr!("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+            crate::scenario::publish_handle("messages:copy", copy.rect.center());
+            if copy.clicked() {
+                ctx.copy_text(app.messages.as_text(now));
             }
-            egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().form_card_width).auto_shrink([false, true]).show(ui, |ui| {
-                for m in app.messages.iter().rev() {
-                    ui.horizontal_top(|ui| {
-                        ui.add_sized(vec2(70.0, 14.0), egui::Label::new(RichText::new(ago(now, m.at)).small().color(t.text_dim)));
-                        let text = RichText::new(line(m)).color(if m.error { t.error } else { t.text });
-                        ui.add(egui::Label::new(text).wrap().selectable(true));
-                    });
-                }
-            });
-        },
-    );
+            let clear = crate::ui_kit::button(ui, tr!("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+            crate::scenario::publish_handle("messages:clear", clear.rect.center());
+            if clear.clicked() {
+                app.messages.clear();
+            }
+        });
+        ui.separator();
+        if app.messages.iter().len() == 0 && app.docs.step_instructions.is_empty() {
+            ui.label(RichText::new(tr!("messages.none")).color(t.text_dim));
+            return;
+        }
+        egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+            crate::step_instructions::show(ui, app.session.uid, &mut app.docs.step_instructions);
+            for m in app.messages.iter().rev() {
+                ui.horizontal_top(|ui| {
+                    ui.add_sized(vec2(70.0, 14.0), egui::Label::new(RichText::new(ago(now, m.at)).small().color(t.text_dim)));
+                    let text = RichText::new(line(m)).color(if m.error { t.error } else { t.text });
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                });
+            }
+        });
+    });
     if closed {
         app.messages.open = false;
     }
@@ -205,5 +208,71 @@ mod tests {
         assert_eq!((out["result"]["messages"].as_array().map(Vec::len), out["result"]["open"].as_bool()), (Some(0), Some(false)));
         crate::help::run(&mut h.app, &h.ctx.clone(), "messages");
         assert!(h.app.messages.open, "Help › Messages… opens it too");
+    }
+
+    #[test]
+    fn step_links_use_the_part_and_entity_number_even_after_clearing_messages() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let record =
+            |part: &str, id: u64, name: &str| json!({"source_file":part,"id":id,"kind":"TASK_STEP","text":{"name":name},"references":{},"issues":[]});
+        let reply = json!({"path":"/upload/set.stpx","step_tasks":[
+            record("a.stp", 1, "Drill"),
+            record("a.stp", 2, "Drill"),
+            {"source_file":"a.stp","id":3,"kind":"APPLIED_ACTION_METHOD_ASSIGNMENT","text":{},
+                "references":{"assigned_action_method":[1],"items":[5,6]},"issues":[]},
+            {"source_file":"a.stp","id":4,"kind":"PROPERTY_DEFINITION","text":{"name":"H1"},"references":{},"issues":[]},
+            {"source_file":"a.stp","id":5,"kind":"PROPERTY_DEFINITION","text":{"name":"H2"},"references":{},"issues":[]},
+            record("b.stp", 5, "Wrong part"),
+            record("b.stp", 6, "Not in a")
+        ]});
+        h.app.finish_command("doc.open", &Ok(reply));
+        assert!(!h.app.messages.open);
+        h.call("ui.messages", json!({"clear":true,"open":true}));
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:section:STEP work instructions 1 · a.stp"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("set.stpx · a.stp").is_some());
+        assert!(h.widget("#1 · Drill · TASK_STEP").is_some());
+        h.step(&json!({"widget":"assigned_action_method · #3 · APPLIED_ACTION_METHOD_ASSIGNMENT"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("items · #5 · H2 · PROPERTY_DEFINITION").is_some());
+        assert!(h.widget("items · #4 · H1 · PROPERTY_DEFINITION").is_none());
+        assert!(h.widget("items · Cannot resolve #6 in this file").is_some());
+        h.step(&json!({"widget":"#2"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("#2 · Drill · TASK_STEP").is_some());
+        assert!(h.widget("assigned_action_method · #3 · APPLIED_ACTION_METHOD_ASSIGNMENT").is_none());
+    }
+
+    #[test]
+    fn step_relationships_keep_the_return_edge_and_the_condition_as_data() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let reply = json!({"path":"part.step","step_tasks":[
+            {"id":1,"kind":"TASK_STEP","text":{"name":"Check"},"references":{},"issues":[]},
+            {"id":2,"kind":"LOOPING_ELEMENT","text":{"name":"Rework"},"references":{},"issues":[]},
+            {"id":3,"kind":"SERIAL_ACTION_METHOD","text":{},"references":{"relating_method":[1],"related_method":[2]},"issues":[]},
+            {"id":4,"kind":"SERIAL_ACTION_METHOD","text":{},"references":{"relating_method":[2],"related_method":[1]},"cycle":"loop_return","issues":[]},
+            {"id":5,"kind":"RELATIONSHIP_CONDITION","text":{"condition_description":"solid.box"},"references":{"applicable_relationships":[4]},"issues":[]}
+        ]});
+        h.app.finish_command("file.insert_step", &Ok(reply));
+        let before = h.app.session.revision;
+        h.app.messages.open = true;
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:section:STEP work instructions 1 · part.step"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget":"related_method · #4 · SERIAL_ACTION_METHOD"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("Loop return").is_some());
+        assert!(h.widget("#2 Rework → #1 Check").is_some());
+        assert!(h.widget("relating_method · #2 · Rework · LOOPING_ELEMENT").is_some());
+        assert!(h.widget("related_method · #1 · Check · TASK_STEP").is_some());
+        h.step(&json!({"widget":"applicable_relationships · #5 · RELATIONSHIP_CONDITION"})).unwrap();
+        h.frames(2);
+        assert!(h.widget("condition_description · solid.box").is_some());
+        assert_eq!(h.app.session.revision, before);
     }
 }
