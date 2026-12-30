@@ -121,6 +121,7 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
+    ("crates/engine/src/cmd/timeline_rebuild.rs:triangles_of", "mesh bodies: hands an imported mesh body's own triangles to solidcore; a B-rep body has none"),
     (
         "crates/engine/src/version_compare.rs:display_triangles",
         "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",

@@ -108,6 +108,13 @@ fn rebuild_as_timeline_names_what_it_cannot_explain() {
     let answer = form(&h).shown.as_ref().unwrap().answer.clone().unwrap();
     assert_eq!(answer.check.status, TimelineMatch::NotChecked);
     assert!(!answer.check.proposal.unresolved.is_empty() && !form(&h).ready(&h.app));
+    // The faces that show the axis are lit, and none that is not explained.
+    let lit = h.app.highlighted();
+    assert!(!lit.is_empty(), "the axis's faces are lit");
+    for sel in &lit {
+        let Sel::Face { body: of, index, .. } = sel else { panic!("not a face: {sel:?}") };
+        assert!(*of == body && answer.check.proposal.unresolved.iter().all(|u| u.face != *index), "{sel:?}");
+    }
 }
 
 /// Coaxial faces of the body do for the body itself: they stay picked, and the axis is theirs.

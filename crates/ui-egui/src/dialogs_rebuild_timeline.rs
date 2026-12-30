@@ -13,7 +13,7 @@ use solidcraft_engine::cmd::timeline_rebuild;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Stop;
-use solidcraft_engine::schema::timeline_rebuild::{CheckedTimeline, DimensionKind, ProposedDimension, SectionPlane, TimelineMatch};
+use solidcraft_engine::schema::timeline_rebuild::{CheckedTimeline, DimensionKind, ProposedDimension, SectionPlane, TimelineMatch, TimelineSource};
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit as ui_kit;
@@ -121,6 +121,17 @@ fn picked(inputs: &[SelInput]) -> Option<Value> {
         _ => {}
     }
     Some(p)
+}
+
+/// The faces that show the axis, lit in place of the whole body: those the section does not
+/// explain stay unlit. `None` until the body is read, and for a mesh, which has no faces.
+pub(crate) fn evidence(kind: &Kind) -> Option<Vec<Sel>> {
+    let Kind::RebuildTimeline(form) = kind else { return None };
+    let proposal = &form.shown.as_ref()?.answer.as_ref().ok()?.check.proposal;
+    let axis = proposal.axis.as_ref().filter(|_| proposal.source == TimelineSource::Exact)?;
+    let shown = axis.faces.iter().filter(|&&f| proposal.unresolved.iter().all(|u| u.face != f));
+    let at = axis.origin;
+    Some(shown.map(|&index| Sel::Face { body: proposal.body.clone(), index, point: Vec3::new(at[0], at[1], at[2]) }).collect())
 }
 
 /// Start reading the body with `params`: beside the window when the app runs work there, else now.
@@ -280,7 +291,7 @@ fn report(host: &mut impl ToolBody, app: &SolveApp, answer: &Result<Arc<Answer>,
     if let Some(mesh) = &check.proposal.mesh {
         let sides = mesh.lands.iter().map(|l| l.directions).min().unwrap_or(0).to_string();
         let off = length(app, mesh.lands.iter().map(|l| l.max_mm).fold(0.0, f64::max));
-        let text = tr!("rebuild_timeline.mesh_support", triangles = &mesh.triangles.to_string(), sides = &sides, off = &off);
+        let text = tr!("rebuild_timeline.mesh_support", triangles = &mesh.triangle_count.to_string(), sides = &sides, off = &off);
         host.show([Field::hint("rebuild_mesh", &text)]);
     }
     if !check.proposal.unresolved.is_empty() {
@@ -343,12 +354,14 @@ pub(crate) fn overlay(painter: &egui::Painter, proj: &Proj, d: &Dialog) {
     let Some(Ok(answer)) = form.shown.as_ref().map(|s| &s.answer) else { return };
     let (t, proposal) = (Tokens::get(), &answer.check.proposal);
     let line = |a: Vec3, b: Vec3| Some([proj.to_screen(a)?, proj.to_screen(b)?]).filter(|l| l.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+    // The axis, a little past the faces that show it, whether or not they close to a section.
+    if let Some([a, b]) = proposal.axis.as_ref().and_then(|a| a.ends).map(|e| e.map(|[x, y, z]| Vec3::new(x, y, z)))
+        && let Some(l) = line(a - (b - a) * 0.15, b + (b - a) * 0.15)
+    {
+        painter.extend(ui_kit::dashed_line(&l, painter.clip_rect(), Stroke::new(1.5, t.accent), 9.0, 4.0));
+    }
     if let Some(plane) = proposal.plane.as_ref().map(frame) {
         let at = |p: [f64; 2]| plane.to_world(Vec2::new(p[0], p[1]));
-        let length = proposal.section.iter().map(|p| p[1]).fold(0.0, f64::max);
-        if let Some(l) = line(at([0.0, -0.15 * length]), at([0.0, 1.15 * length])) {
-            painter.extend(ui_kit::dashed_line(&l, painter.clip_rect(), Stroke::new(1.5, t.accent), 9.0, 4.0));
-        }
         let corners: Option<Vec<egui::Pos2>> = proposal.section.iter().map(|p| proj.to_screen(at(*p))).collect();
         if let Some(mut corners) = corners.filter(|c| c.iter().all(|p| p.x.is_finite() && p.y.is_finite())) {
             corners.extend(corners.first().copied());

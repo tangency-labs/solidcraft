@@ -7,13 +7,10 @@
 //! is [`cad_geom::turned`]'s. The new design is made by commands, in a session of its own, and
 //! given out only when it matches: the design the body is in is never changed.
 
-use std::sync::Arc;
-
-use cad_geom::turned::{self, Axis, Edge, Face, HalfSection, Only, Shape, Size, Suggested, Tolerance, Why};
+use cad_geom::turned::{self, Axis, Edge, Face, HalfSection, Only, Shape, Size, Suggested, Tolerance, Triangles, Why};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, ModelBody};
-use solidcraft_geom::Mesh;
 use solidcraft_kernel::{Body, FaceSurface};
 
 use super::CommandSpec;
@@ -81,7 +78,7 @@ struct Source {
     body: ModelBody,
     faces: Vec<Face>,
     /// A mesh body's own triangles.
-    mesh: Option<Arc<Mesh>>,
+    mesh: Option<Triangles>,
     tol: Tolerance,
 }
 
@@ -164,18 +161,24 @@ fn target(s: &Session, given: Option<String>, cmd: &str) -> Result<ModelBody> {
     state.body(&name).cloned().ok_or_else(|| bad(cmd, format!("no body `{name}`")))
 }
 
+/// A mesh body's own triangles, for solidcore to read.
+fn triangles_of(body: &ModelBody) -> Option<Triangles> {
+    super::mesh::own_triangles(body).map(|mesh| Triangles { corners: mesh.positions.clone(), sides: mesh.triangles.clone() })
+}
+
 fn read(s: &Session, given: Option<String>, tolerance: Option<f64>, cmd: &str) -> Result<Source> {
     if tolerance.is_some_and(|t| !(1e-4..=1.0).contains(&t)) {
         return Err(bad(cmd, "`tolerance` must be 0.0001 to 1 mm"));
     }
     let body = target(s, given, cmd)?;
-    let mesh = super::mesh::own_triangles(&body);
+    let mesh = triangles_of(&body);
     let refused = |why: String| bad(cmd, format!("`{}`: {why}", body.name));
     let (faces, tol) = match &mesh {
         // A fitted axis and area are as near as the fit.
         Some(mesh) => {
             let length = tolerance.unwrap_or(0.05);
-            let fitted = solidcraft_doc::reconstruct_mesh(mesh, length);
+            let (corners, sides) = mesh.parts();
+            let fitted = solidcraft_doc::reconstruct_mesh(corners, sides, length);
             cancelled(cmd)?;
             let fitted = fitted.map_err(|e| refused(format!("no surfaces could be fitted to the mesh: {e}")))?;
             (faces_of(&fitted, cmd).map_err(refused)?, Tolerance { length, angle: 1e-3, area: 1e-2 })
@@ -250,10 +253,10 @@ fn xyz(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn candidate(s: &Suggested) -> AxisCandidate {
+fn candidate(of: &[Face], s: &Suggested) -> AxisCandidate {
     let mut faces = [s.cylinders.as_slice(), s.planes.as_slice()].concat();
     faces.sort_unstable();
-    AxisCandidate { origin: xyz(s.axis.origin), dir: xyz(s.axis.direction), share: s.share, faces }
+    AxisCandidate { origin: xyz(s.axis.origin), dir: xyz(s.axis.direction), share: s.share, ends: turned::stretch(of, s).map(|e| e.map(xyz)), faces }
 }
 
 fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
@@ -277,8 +280,8 @@ fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
         ready: false,
         why: None,
         tolerance: tol.length,
-        axes: suggested.iter().map(candidate).collect(),
-        axis: axis.as_ref().map(candidate),
+        axes: suggested.iter().map(|a| candidate(faces, a)).collect(),
+        axis: axis.as_ref().map(|a| candidate(faces, a)),
         plane: None,
         section: Vec::new(),
         dimensions: Vec::new(),
@@ -288,7 +291,7 @@ fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
     let Some(axis) = axis else {
         reply.why = Some(if suggested.is_empty() {
             match mesh {
-                Some(m) => format!("no cylinder could be fitted to its {} triangles: it is not turned, or has too few sides", m.triangles.len()),
+                Some(_) => "no cylinder could be fitted to its triangles: it is not turned, or has too few sides".into(),
                 None => "it has no cylindrical face to suggest an axis".into(),
             }
         } else {
@@ -408,8 +411,8 @@ fn set_values(dimensions: &mut [ProposedDimension], values: std::collections::BT
     Ok(())
 }
 
-fn mesh_support(section: &HalfSection, mesh: &Mesh, tol: f64, dimensions: &[ProposedDimension]) -> MeshSupport {
-    let support = turned::support(section, &mesh.positions, tol);
+fn mesh_support(section: &HalfSection, mesh: &Triangles, tol: f64, dimensions: &[ProposedDimension]) -> MeshSupport {
+    let support = turned::support(section, &mesh.corners, tol);
     let named = |land: usize| {
         let faces = section.lands.get(land).map(|l| &l.faces);
         dimensions.iter().find(|d| Some(&d.faces) == faces).map(|d| d.id.clone()).unwrap_or_default()
@@ -418,11 +421,11 @@ fn mesh_support(section: &HalfSection, mesh: &Mesh, tol: f64, dimensions: &[Prop
         .iter()
         .map(|s| MeshLand { dimension: named(s.land), directions: s.directions, largest_gap_deg: s.gap.to_degrees(), rms_mm: s.rms, max_mm: s.most })
         .collect();
-    let cuts = turned::angular_cuts(section, &mesh.positions, &mesh.triangles, CUTS)
+    let cuts = turned::angular_cuts(section, mesh, CUTS)
         .into_iter()
         .map(|c| MeshCut { angle_deg: c.angle.to_degrees(), max_off_mm: c.off.is_finite().then_some(c.off), covered: c.covered })
         .collect();
-    MeshSupport { triangles: mesh.triangles.len(), lands, cuts, enough: support.iter().all(turned::Support::enough) }
+    MeshSupport { triangle_count: mesh.count(), lands, cuts, enough: support.iter().all(turned::Support::enough) }
 }
 
 /// The new design with its body's name, and what came of comparing the two; no design where there
@@ -480,7 +483,7 @@ fn checked(s: &Session, plan: Plan, cmd: &str) -> Result<(Option<(Session, Strin
     // A mesh's facets lie inside the round between their corners.
     let sag = source.mesh.as_ref().map_or(0.0, |m| {
         let of = |s: &turned::Support| section.lands.get(s.land).map_or(0.0, |l| s.sag(l.radius));
-        turned::support(&section, &m.positions, source.tol.length).iter().map(of).fold(0.0, f64::max)
+        turned::support(&section, &m.corners, source.tol.length).iter().map(of).fold(0.0, f64::max)
     });
     let allowed = near + sag;
     let (same, most) = super::compare::agree(cmd, &source.body, body, allowed)?;

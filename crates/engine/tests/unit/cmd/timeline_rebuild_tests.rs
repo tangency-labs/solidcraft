@@ -89,6 +89,9 @@ fn a_stepped_shaft_from_step_is_rebuilt_as_a_sketch_and_a_revolve() {
     let plan = run(&mut s, "inspect.propose_timeline", json!({"kinds": ["turned"]}));
     assert!(plan["ready"] == true && plan["source"] == "exact" && plan["unresolved"] == json!([]), "{plan}");
     assert!((plan["axis"]["share"].as_f64().unwrap() - 1.0).abs() < 1e-9, "every face is evidence: {plan}");
+    let mut ends: Vec<f64> = plan["axis"]["ends"].as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap()).collect();
+    ends.sort_by(f64::total_cmp);
+    assert!(ends[0].abs() < 1e-6 && (ends[1] - 18.0).abs() < 1e-6, "{plan}");
     has_the_shafts_dimensions(&plan, 1e-6);
     let check = run(&mut s, "inspect.check_timeline", json!({}));
     assert!(check["status"] == "matches" && check["differs"] == json!([]), "{check}");
@@ -135,7 +138,7 @@ fn stl(n: u32, from: u32) -> Vec<u8> {
     let at = |i: u32, k: usize| {
         let a = TAU * f64::from(i % n) / f64::from(n);
         let [r, z] = outline[k % 6];
-        [r * a.cos(), r * a.sin(), z]
+        [r * cad_geom::det::cos(a), r * cad_geom::det::sin(a), z]
     };
     let mut triangles = Vec::new();
     for i in from..n {
@@ -181,7 +184,7 @@ fn a_stepped_shaft_from_a_mesh_is_rebuilt_with_what_its_triangles_show() {
     assert!(plan["ready"] == true && plan["source"] == "mesh", "{plan}");
     has_the_shafts_dimensions(&plan, 0.05);
     let mesh = &plan["mesh"];
-    assert_eq!((mesh["triangles"].as_u64(), mesh["enough"].as_bool()), (Some(96 * 12), Some(true)));
+    assert_eq!((mesh["triangle_count"].as_u64(), mesh["enough"].as_bool()), (Some(96 * 12), Some(true)));
     for land in mesh["lands"].as_array().unwrap() {
         assert!(land["directions"] == 96 && (land["largest_gap_deg"].as_f64().unwrap() - 3.75).abs() < 1e-3, "{land}");
     }

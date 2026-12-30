@@ -129,6 +129,9 @@ pub struct AxisCandidate {
     pub dir: [f64; 3],
     /// The share of the body's area on faces about it, 0 to 1.
     pub share: f64,
+    /// Where those faces begin and end along it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends: Option<[[f64; 3]; 2]>,
     /// The faces that show it: its cylinders and square planes.
     pub faces: Vec<usize>,
 }
@@ -213,7 +216,7 @@ pub struct MeshCut {
 /// How well a mesh shows the section.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct MeshSupport {
-    pub triangles: usize,
+    pub triangle_count: usize,
     pub lands: Vec<MeshLand>,
     /// The mesh cut by half-planes evenly about the axis.
     pub cuts: Vec<MeshCut>,

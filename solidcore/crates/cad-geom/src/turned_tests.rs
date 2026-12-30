@@ -361,7 +361,14 @@ fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
         assert!((one.sag(6.0) - 6.0 * (1.0 - (PI / 24.0).det_cos())).abs() < 1e-9);
     }
     // Each cut runs through the middles of the sides, so the ⌀12 land is the farthest off.
-    let cuts = angular_cuts(&s, &corners, &triangles, 12);
+    let cuts = angular_cuts(
+        &s,
+        &Triangles {
+            corners: corners.clone(),
+            sides: triangles.clone(),
+        },
+        12,
+    );
     assert_eq!(cuts.len(), 12);
     for c in &cuts {
         assert!(
@@ -380,9 +387,16 @@ fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
         && one.directions == 20
         && (one.gap - 5.0 * TAU / 24.0).abs() < 1e-9));
     assert!(
-        angular_cuts(&s, &corners, &some, 12)
-            .iter()
-            .any(|c| c.off.is_infinite() && c.covered == 0.0)
+        angular_cuts(
+            &s,
+            &Triangles {
+                corners: corners.clone(),
+                sides: some.clone()
+            },
+            12
+        )
+        .iter()
+        .any(|c| c.off.is_infinite() && c.covered == 0.0)
     );
 }
 
@@ -397,6 +411,9 @@ fn picked_points_say_which_axis_is_meant() {
         1e-6,
         0.0
     ));
+    // Its faces run from one end of the shaft to the other.
+    let ends = stretch(&faces, one).unwrap();
+    assert!((ends[0].len() < 1e-9) && (ends[1] - Vec3::new(0.0, 0.0, 18.0)).len() < 1e-9);
     // On the middle of a mesh's facet, 24 round.
     assert!(holds_points(
         &faces,

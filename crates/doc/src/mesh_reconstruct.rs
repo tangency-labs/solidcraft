@@ -74,13 +74,13 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     }
 }
 
-/// The solid Convert Mesh's Reconstruct makes of `mesh` within `tolerance` (mm), for reading its
+/// The solid Convert Mesh's Reconstruct makes of a mesh within `tolerance` (mm), for reading its
 /// surfaces: nothing is added to a design.
 ///
 /// # Errors
 /// As for the conversion.
-pub fn reconstruct_mesh(mesh: &solidcraft_geom::Mesh, tolerance: f64) -> Result<Body, KernelError> {
-    reconstruct(&mesh.positions, &mesh.triangles, tolerance).map(|r| r.body)
+pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<Body, KernelError> {
+    reconstruct(positions, triangles, tolerance).map(|r| r.body)
 }
 
 /// The fitter's solid as a body, with what was read of the mesh.

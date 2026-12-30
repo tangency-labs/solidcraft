@@ -443,6 +443,17 @@ pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfS
     })
 }
 
+/// The part of its axis beside the faces that show `candidate`; `None` with no rim to say.
+#[must_use]
+pub fn stretch(faces: &[Face], candidate: &Suggested) -> Option<[Vec3; 2]> {
+    let shown = candidate.cylinders.iter().chain(&candidate.planes);
+    let rims = shown
+        .filter_map(|&i| faces.get(i))
+        .flat_map(|f| f.rim.iter());
+    let ends = reach(rims.map(|p| candidate.axis.section_point(*p).y))?;
+    Some(ends.map(|along| candidate.axis.origin + candidate.axis.direction * along))
+}
+
 /// The least and the most of `values`; `None` for none, or one that is not finite.
 fn reach(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
     let [lo, hi] = values.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| {
@@ -796,14 +807,33 @@ pub struct Cut {
     pub covered: f64,
 }
 
+/// A mesh's own triangles: its corners, and three of them for each.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Triangles {
+    /// Where the corners are.
+    pub corners: Vec<Vec3>,
+    /// Each triangle's corners, by index.
+    pub sides: Vec<[u32; 3]>,
+}
+
+impl Triangles {
+    /// How many there are.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.sides.len()
+    }
+
+    /// The corners, and each triangle's three of them.
+    #[must_use]
+    pub fn parts(&self) -> (&[Vec3], &[[u32; 3]]) {
+        (&self.corners, &self.sides)
+    }
+}
+
 /// `count` half-planes evenly about the axis, each with the mesh's cut against the outline.
 #[must_use]
-pub fn angular_cuts(
-    section: &HalfSection,
-    corners: &[Vec3],
-    triangles: &[[u32; 3]],
-    count: usize,
-) -> Vec<Cut> {
+pub fn angular_cuts(section: &HalfSection, mesh: &Triangles, count: usize) -> Vec<Cut> {
+    let (corners, triangles) = mesh.parts();
     let Some(frame) = section.plane() else {
         return Vec::new();
     };

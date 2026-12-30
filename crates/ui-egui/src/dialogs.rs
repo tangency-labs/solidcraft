@@ -3338,6 +3338,9 @@ impl Dialog {
         if let Some(faces) = self.shell_faces(s) {
             return faces.to_vec();
         }
+        if let Some(faces) = crate::dialogs_rebuild_timeline::evidence(&self.kind) {
+            return faces;
+        }
         // A tool feature's Target Bodies are lit only while that input is the one being picked:
         // lit the rest of the time, the whole target drew blue over the sketch being extruded
         // (owner, 0.67). The preview tints only the material the feature adds.
@@ -3357,6 +3360,7 @@ impl Dialog {
     pub fn highlight_key(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(&self.items()).unwrap_or_default().hash(&mut h);
+        serde_json::to_string(&crate::dialogs_rebuild_timeline::evidence(&self.kind)).unwrap_or_default().hash(&mut h);
         self.active.hash(&mut h);
         h.finish()
     }
