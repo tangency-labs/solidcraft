@@ -3314,13 +3314,22 @@ fn spun_profile_of_a_perforated_plate_is_one_line() {
 
 #[test]
 fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
+    check_tilted_toothed_wheel_radius(200);
+}
+
+#[test]
+fn spun_profile_of_a_smaller_tilted_toothed_wheel_stays_inside_its_outer_radius() {
+    check_tilted_toothed_wheel_radius(60);
+}
+
+fn check_tilted_toothed_wheel_radius(teeth: u16) {
     use cad_values::Vec2;
     use solidcraft_sketch::Shape;
 
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let pitch = std::f64::consts::TAU / 200.0;
-    let points: Vec<_> = (0..200)
+    let pitch = std::f64::consts::TAU / f64::from(teeth);
+    let points: Vec<_> = (0..teeth)
         .flat_map(|i| {
             [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
                 let angle = (f64::from(i) + offset) * pitch;
