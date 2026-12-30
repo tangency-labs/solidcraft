@@ -706,6 +706,35 @@ fn a_point_on_a_thin_plates_hole_names_the_rim_it_lies_on() {
     assert_eq!(rims.len(), 2, "{rims:?}");
 }
 
+/// A point on an edge that winds many times finds that edge (#42580): a spring of twelve turns, 8
+/// apart, with a 4 × 4 square section. Every edge is asked for at points of its own curve, so the
+/// point is on that edge, and the edge beside it on the section is 4 away.
+#[test]
+fn a_point_on_a_springs_edge_finds_it_on_any_turn() {
+    use solidcraft_doc::drawing::dimension::EdgePick;
+    let mut s = Session::default();
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 12, "pitch": 8, "section": "square", "section_size": 4}));
+    let state = s.model.state();
+    let [spring] = &state.bodies[..] else { panic!("one spring") };
+    let mut names = BTreeSet::new();
+    let mut winding = 0;
+    for index in 0..spring.body.edge_count() {
+        let by_index = s.doc.edge_reference(&s.model, &EdgePick::Index { body: spring.name.clone(), index }, &[]).unwrap();
+        assert!(names.insert(by_index.name.clone()), "two edges are called {}", by_index.name);
+        let curve = spring.body.edge_curve(index).unwrap();
+        let [t0, t1] = curve.interval();
+        let at = |t: f64| curve.point(t0 + (t1 - t0) * t).unwrap();
+        winding += usize::from((at(1.0).z - at(0.0).z).abs() > 90.0);
+        for step in 0..23 {
+            let on = at((f64::from(step) + 0.6) / 23.0);
+            let by_point = s.doc.edge_reference(&s.model, &EdgePick::Point(on), &[]).unwrap_or_else(|e| panic!("edge {index} at {on:?}: {e}"));
+            assert_eq!(by_point.name, by_index.name, "edge {index} at {on:?}");
+        }
+    }
+    // The section's four corners each run from end to end, 12 turns of 8.
+    assert_eq!(winding, 4, "{names:?}");
+}
+
 /// A round edge the view sees edge-on is drawn as a line, and its length is that line's (#19950):
 /// a Ø10 boss's end circle on the box's right side spans 10 up the sheet; a half Ø10 rod along the
 /// box's top shows its end half circle 5 high, its top between its two ends; and a 4 mm fillet's

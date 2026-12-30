@@ -5416,18 +5416,19 @@ fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle,
 }
 
 /// How far `at` (in the body's own frame) is from edge `edge` of `body`, on the edge's exact curve
-/// between its ends. The edge where a round face closes on itself, a cylinder's seam, is measured
-/// too: the kernel's plain distance leaves it out, its closest point does not. `None` for an edge
-/// the kernel can't measure. A stopped query is an error, never an edge that isn't there.
+/// between its ends: the kernel's closest point, a search of the whole edge, so the right turn of a
+/// spring's edge is found, and it measures a round face's seam too. A body that search can't take
+/// (one another kernel holds) is asked for the plain distance. `None` for an edge neither measures.
+/// A stopped query is an error, never an edge that isn't there.
 fn edge_off(body: &solidcraft_kernel::Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
     use solidcraft_kernel::KernelError;
-    match solidcraft_kernel::edge_distance(body, edge, at) {
-        Ok(Some(off)) => return Ok(Some(off)),
+    match solidcraft_kernel::edge_closest_point(body, edge, at) {
+        Ok(Some(foot)) => return Ok(Some(foot.dist(at))),
         Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
         Ok(None) | Err(_) => {}
     }
-    match solidcraft_kernel::edge_closest_point(body, edge, at) {
-        Ok(foot) => Ok(foot.map(|q| q.dist(at))),
+    match solidcraft_kernel::edge_distance(body, edge, at) {
+        Ok(off) => Ok(off),
         Err(e @ KernelError::Stopped(_)) => Err(e.into()),
         Err(_) => Ok(None),
     }
