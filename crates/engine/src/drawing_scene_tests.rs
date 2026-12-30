@@ -4806,6 +4806,7 @@ fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
         closed: false,
         width_mm: 0.25,
         pattern: dashed.then(|| Dashes { lengths_mm: vec![1.0, 2.0], phase_mm: 0.0 }),
+        layer: None,
     };
     let mut items: Vec<_> = (0..2048).map(|i| stroke(f64::from(i) + 100., true)).collect();
     items[0] = stroke(1.0, true);
