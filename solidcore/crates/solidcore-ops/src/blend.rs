@@ -5243,6 +5243,27 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     }
 }
 
+/// `blended` with what `join` adds to it, tried as `path`; as it was made where that is nothing or
+/// fails, what it failed with forgotten.
+///
+/// # Errors
+/// A stop of `join`, or [`Error::ChangedMeanwhile`].
+fn filled_or_as_made(
+    blended: Blended,
+    path: &'static str,
+    join: impl FnOnce(&Blended) -> Result<Option<Blended>>,
+) -> Result<Blended> {
+    let failed = crate::session::failed_so_far();
+    match crate::attempts::run_opt(path, || join(&blended)) {
+        Ok(Some(filled)) => Ok(filled),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::failure_back(failed);
+            Ok(blended)
+        }
+    }
+}
+
 /// [`blend_impl`], each path it tries recorded ([`crate::attempts`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_tried(
@@ -5281,16 +5302,21 @@ fn blend_impl_tried(
     }
     // (not upstream, #38112) mitred equal chamfers of a corner whose third edge was chamfered
     // before: what the concave one's fill lacks past that earlier flat, planned on the body as
-    // it is now and joined on once they are made ([`fill_past_flat`]). With such a fill both are
+    // it is now and joined on once they are made ([`fill_past_flat`]); and (#41953) what the fill
+    // of a round or chamfer lacks under a face that rises beside its end. With such a fill both are
     // made on a copy, installed at the end: a stop between them leaves `body` as it came in
-    let past_flats = if kind == Blend::Chamfer
-        && corners == Corners::Filled
-        && setbacks.is_empty()
-        && options.chamfer_corner == ChamferCorner::Mitre
-    {
-        fill_past_flat::plan(body, order, edges, sizes)?
-    } else {
-        None
+    let sought = match kind {
+        Blend::Round => Some(fill_past_flat::Sought::Rounds),
+        Blend::Chamfer => Some(fill_past_flat::Sought::Chamfers {
+            mitred: options.chamfer_corner == ChamferCorner::Mitre,
+        }),
+        _ => None,
+    };
+    let past_flats = match sought {
+        Some(sought) if corners == Corners::Filled && setbacks.is_empty() => {
+            fill_past_flat::plan(body, order, edges, sizes, sought)?
+        }
+        _ => None,
     };
     // (not upstream, #41764) constant rounds of an inside corner's edge that ends on two flats,
     // one at each wall's foot: what each round lacks between the flat it is made to end on and
@@ -5572,26 +5598,25 @@ fn blend_impl_tried(
         },
         made => made,
     };
-    if let (Ok(blended), Some(planned)) = (&made, &past_flats) {
-        let failed = crate::session::failed_so_far();
-        let made = match crate::attempts::run_opt("ops.blend.fill_past_flat", || {
-            fill_past_flat::join(body, blended, &planned.fills, options)
-        }) {
-            Ok(Some(filled)) => filled,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e);
+    if past_flats.is_some() || to_mitres.is_some() {
+        if let Ok(blended) = &made {
+            let mut blended = blended.clone();
+            if let Some(planned) = &past_flats {
+                blended = filled_or_as_made(blended, "ops.blend.fill_past_flat", |blended| {
+                    fill_past_flat::join(body, blended, &planned.fills, options)
+                })?;
             }
-            // the chamfers as they were made
-            Ok(None) | Err(_) => {
-                crate::session::failure_back(failed);
-                blended.clone()
+            if let Some(planned) = &to_mitres {
+                blended = planned.filled_on(body, given, blended, options)?;
             }
-        };
-        planned.install(given)?;
-        return Ok(made);
-    }
-    if let (Ok(blended), Some(planned)) = (&made, &to_mitres) {
-        return planned.finish(given, blended.clone(), options);
+            // (one pick may lack both: all is made on the first one's copy)
+            match (&past_flats, &to_mitres) {
+                (Some(planned), _) => planned.install(given)?,
+                (None, Some(planned)) => planned.install(given)?,
+                (None, None) => {}
+            }
+            return Ok(blended);
+        }
     }
     // (not upstream, tangency-labs/solidcraft#38459) rounds of one chord length that the kernel
     // fails to build, where they are a rolling ball's: the ball's

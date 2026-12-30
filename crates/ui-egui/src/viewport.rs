@@ -137,6 +137,7 @@ pub(crate) struct ViewScenes {
     instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
+    leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
 }
 
 #[cfg(test)]
@@ -215,6 +216,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
+        std::mem::swap(&mut self.leader_ends, &mut vp.leader_ends);
     }
 }
 
@@ -298,6 +300,11 @@ pub struct ViewportState {
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
+    /// The model annotations whose leader ends behind the model, kept as `origin_hidden` is.
+    pub(crate) leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
+    /// How often they were worked out.
+    #[cfg(test)]
+    pub(crate) leader_end_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
@@ -984,6 +991,15 @@ impl Proj {
         }
         let t = nearest - (b.diagonal() * 0.01 + 1.0);
         if t.is_finite() && t < 0.0 { (o + d * t, d) } else { (o, d) }
+    }
+
+    /// How far to move the screen point `p` that [`Proj::to_screen`] gives a point of the model, each way, for
+    /// the [`Proj::ray`] through it to run past that point on that side. Four roundings to an f32 are between the
+    /// two: the offset in the view, its sum with the view's corner, the move, and the offset again. Each is off
+    /// by at most half of `f32::EPSILON` of a number no larger than `p` and the corner together, so by two of
+    /// it in all. The third is for the steps in f64, whose rounding is far smaller.
+    fn rounding(&self, p: Pos2) -> egui::Vec2 {
+        (p.to_vec2().abs() + self.rect.min.to_vec2().abs()) * (3.0 * f32::EPSILON)
     }
 }
 
@@ -2923,7 +2939,7 @@ impl CameraRest {
 /// each shown body's screen-space error from its box on screen, or from the part of a long heavy
 /// body the view shows ([`crate::display_lod::seen`]), refinements planned off the UI thread and
 /// swapped in when ready. Keeps repainting while refinements are being planned.
-fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
+fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, paint: Rect) {
     #[cfg(test)]
     if app.viewport.suspend_refinement {
         return;
@@ -2938,6 +2954,8 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let camera = crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point());
     let wait = app.viewport.lod_rest.wait(camera, crate::now_ms());
     if wait > 0.0 {
+        // But nothing is drawn coarser than chosen meanwhile.
+        leave_coarser_rests(app, proj, paint, q);
         ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 5));
         return;
     }
@@ -2945,6 +2963,11 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scene_key(app).hash(&mut h);
     camera.hash(&mut h);
+    for edge in [paint.left(), paint.top(), paint.right(), paint.bottom()] {
+        edge.to_bits().hash(&mut h);
+    }
+    let moved = joint_motions::moved_bodies(app);
+    moved.hash(&mut h);
     let view = h.finish();
     // While refinements are being planned, the view standing still: only collect finished ones.
     if view == app.viewport.lod_view {
@@ -2964,25 +2987,22 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let st = crate::open_meshing::shown_world(app);
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
-    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
     let bounds = body_bounds(app, &st);
     let known = lod_bodies(app, &st, &bounds);
+    let moved: std::collections::HashSet<usize> = moved.into_iter().collect();
     let mut candidates = Vec::new();
     let mut edge_steps = Vec::new();
-    for ((b, (_, bx)), &(id, refined)) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()) {
+    for (i, ((b, (_, bx)), &(id, refined))) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()).enumerate() {
         if !refined {
             continue;
         }
         let shown = app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name);
-        let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
-        let on_screen = match on_picture {
-            Some(r) => r.intersects(proj.rect).then(|| f64::from(r.width().max(r.height())) * ppp),
-            // A corner behind the eye: the view is inside or right by the box.
-            None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
-        };
-        let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, &lens);
-        let whole = on_picture.is_some_and(|r| proj.rect.contains_rect(r));
-        let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, &lens, &volume) };
+        let LodView { mut err_px, mut seen, .. } = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, shown);
+        // Drawn moved from the place this looks at: the chosen level, not a plan of a part.
+        if seen.1.is_some() && moved.contains(&i) {
+            (err_px, seen) = (0.0, (0.0, None));
+        }
         candidates.push(crate::display_lod::Candidate { body: b, id, err_px, seen, triangles: None });
         // Its edges' tolerance, from the nearest it can come to the eye as the view orbits: on or
         // off the screen alike, so orbiting needs no new edges (#16265 measured them).
@@ -3006,6 +3026,77 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     app.viewport.lod_patch = patch;
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+}
+
+/// What a view shows of one body, as the refinement asks it.
+struct LodView {
+    /// Something of it may be in the picture.
+    in_picture: bool,
+    err_px: f64,
+    seen: (f64, Option<crate::display_lod::Near>),
+}
+
+/// The view `proj` of the body `b` with the box `bx`, seen through the lens with its volume and the
+/// pixels per point, in the picture painted over `paint`; `shown`: it is drawn at all.
+fn lod_view(
+    proj: &Proj,
+    (lens, volume, ppp, paint): (&crate::display_lod::Lens, &cad_geom::view_part::ViewVolume, f64, Rect),
+    q: solidcraft_engine::doc::display_quality::DisplayQuality,
+    b: &solidcraft_engine::doc::ModelBody,
+    bx: &solidcraft_engine::geom::Aabb3,
+    shown: bool,
+) -> LodView {
+    let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
+    let on_screen = match on_picture {
+        Some(r) => r.intersects(paint).then(|| f64::from(r.width().max(r.height())) * ppp),
+        // A corner behind the eye: the view is inside or right by the box.
+        None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
+    };
+    let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, lens);
+    let whole = on_picture.is_some_and(|r| paint.contains_rect(r));
+    let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, lens, volume) };
+    LodView { in_picture: on_screen.is_some(), err_px, seen }
+}
+
+/// While the camera moves nothing is planned, and each body keeps its step, but for one whose rest is
+/// coarser than the chosen level: once the view shows more of it than its box holds, it is drawn at
+/// the chosen level. So is one that a drag draws moved on the GPU, whose box stays where the drag
+/// began (#42225 review). `paint` is all the picture covers, which may be more than the view's own
+/// rectangle. Costs nothing while no body has such a rest.
+pub(crate) fn leave_coarser_rests(app: &mut SolveApp, proj: &Proj, paint: Rect, q: solidcraft_engine::doc::display_quality::DisplayQuality) {
+    let coarser = app.viewport.lod.lock().map(|l| l.coarser_rests(q)).unwrap_or_default();
+    if coarser.is_empty() {
+        return;
+    }
+    // The bodies the picture is drawn from, and which of them it draws moved.
+    let drag_layer::DrawnFrom { world: st, boxes: bounds, moved } = drag_layer::drawn_from(app).unwrap_or_else(|| {
+        let world = crate::open_meshing::shown_world(app);
+        let boxes = body_bounds(app, &world);
+        drag_layer::DrawnFrom { world, boxes, moved: joint_motions::moved_bodies(app).into_iter().collect() }
+    });
+    let ppp = f64::from(app.viewport.pixels_per_point());
+    let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
+    let known = lod_bodies(app, &st, &bounds);
+    let mut views = Vec::with_capacity(coarser.len());
+    for (i, ((b, (_, bx)), (id, _))) in st.bodies.iter().zip(bounds.iter()).zip(&known.bodies).enumerate() {
+        if !coarser.contains(id) || !app.body_drawn(&b.name) {
+            continue;
+        }
+        if moved.contains(&i) {
+            views.push((*id, None));
+            continue;
+        }
+        let view = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, true);
+        if view.in_picture {
+            views.push((*id, view.seen.1));
+        }
+    }
+    if app.viewport.lod.lock().is_ok_and(|mut l| l.leave_coarser_rests(q, &views)) {
+        // The step is chosen again once the camera rests, also where it was chosen last.
+        app.viewport.lod_view = 0;
+        drag_layer::refinement_changed(app);
     }
 }
 
@@ -12011,6 +12102,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.gpu.map(|g| g.tess).hash(&mut h);
     app.session.active_component.hash(&mut h);
     app.session.active_occurrence_path.hash(&mut h);
+    // The saved tolerance zone adds its colours to the palette kept with the feedback.
+    crate::model_gdt::zone_key(app).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     app.ui.use_body_styles.hash(&mut h);
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
@@ -12955,6 +13048,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 sc.line(span[0].to_f32(), span[1].to_f32(), col, 1.6, true);
             }
         }
+        // The tolerance zone of the frame being edited.
+        crate::model_gdt::light_zone(app, &mut sc);
         // Where the open dialog's construction point will land: the same star, drawn bolder so it
         // stands out on the picked path. It follows the dialog's values, a Position along a path
         // too (#17154).
@@ -14684,7 +14779,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
-        update_refinement(app, ui.ctx(), &proj);
+        update_refinement(app, ui.ctx(), &proj, paint.union(rect));
+    } else {
+        // All but the plans of a part, which are for the view and the place the drag began in.
+        let q = crate::prefs::drawn_quality(app);
+        leave_coarser_rests(app, &proj, paint.union(rect), q);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
     if cfg!(target_arch = "wasm32") && !layered && !occlusion {
@@ -16513,7 +16612,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     paint_weld_spot(app, &painter, &proj);
-    crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_annotations::draw(app, &painter, &proj, navigating);
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
@@ -17682,7 +17781,9 @@ struct OriginHiddenCache {
     hidden: bool,
 }
 
-fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
+/// What decides, with the model, whether a body covers a point of the view: the view itself, what is
+/// shown and how, the sections, and where a joint drag has its bodies.
+pub(crate) fn body_cover_key(app: &SolveApp, proj: &Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -17692,6 +17793,8 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
+    // A body at 0% hides nothing.
+    display_opacity_key(app).hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
@@ -17718,7 +17821,7 @@ fn origin_hidden_for_frame(app: &SolveApp, proj: &Proj, ctx: &egui::Context, nav
             .and_then(|cache| cache.as_ref().filter(|c| std::sync::Arc::ptr_eq(&c.state, &st)).map(|c| c.hidden))
             .unwrap_or(false);
     }
-    let key = origin_hidden_key(app, proj);
+    let key = body_cover_key(app, proj);
     if let Ok(cache) = app.viewport.origin_hidden.lock()
         && let Some(kept) = cache.as_ref()
         && std::sync::Arc::ptr_eq(&kept.state, &st)
@@ -17755,10 +17858,154 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     #[cfg(test)]
     app.viewport.origin_hidden_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (o, d) = proj.ray(at);
-    let t_origin = -o.dot(d);
-    let slack = scene_pick_slack(app);
-    if t_origin <= slack {
-        return false;
+    let t_at = cad_geom::vector::distance_along(Vec3::ZERO.into(), o.into(), d.into());
+    let covered = ray_covered(app, (o, d), t_at, scene_pick_slack(app), None, &|_, _| true, feedback);
+    if covered.is_none() {
+        // Wait to paint the dot until its occlusion is known.
+        app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    covered.unwrap_or(true)
+}
+
+/// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
+/// body's name in the scene and its index there, with the unit `normal` at `at`) or of an edge, that
+/// reaches to the points `sign` on screen. A sign is hidden when a body, or a section's cut face, is in
+/// front of all of them and all round `at`: one on a face or an edge at the model's outline is seen,
+/// half over the body and half beside it or all of it over the body. Wireframe draws no faces, so
+/// nothing is hidden. None while a large body's pick index is still being built.
+///
+/// The facets of a curved face lie off it by up to the mesh's tolerance, and what borders on the face, like
+/// the front round a hole, is drawn up to them. That alone is looked for where the view draws `at` on them,
+/// which zoomed in can be farther from `at` than the sign reaches; anything else is where the sign is.
+pub(crate) fn sign_covered(
+    app: &SolveApp,
+    proj: &Proj,
+    at: Vec3,
+    sign: &[Pos2],
+    on: Option<(&str, usize)>,
+    normal: Option<Vec3>,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    if uniform_wireframe(app) || sign.is_empty() {
+        return Some(false);
+    }
+    // No more than rounding: a sheet face is covered by the other side of its own thin sheet.
+    let slack = 1e-6 * (1.0 + scene_radius(app));
+    // The sign lies flat on the screen: each of its points is as deep as the plane through `at`
+    // parallel to the screen. In perspective the rays to its other points do not run beside the one to
+    // `at`, so the point of such a ray nearest `at` is in front of that plane or behind it.
+    let Some(depth) = Plane::from_normal(at, proj.cam.back()) else { return Some(false) };
+    let covered = |point: Pos2, asked: Asked| {
+        let (o, d) = proj.ray(point);
+        let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
+        let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
+        Some(ray_covered(app, (o, d), t_at, slack, on, asked, feedback)? || cut_face_covers(app, (o, d), t_at - slack, asked))
+    };
+    for point in sign {
+        if !covered(*point, &|_, _| true)? {
+            return Some(false);
+        }
+    }
+    // `at` is on the model. Where that is the outline of what is in front of it, the ray to it goes along
+    // the border of a face there, and rounding alone says whether it meets the face. So it is hidden only
+    // when the rays that pass it by no more than rounding, on every side, meet something too.
+    let drawn = match on.zip(normal) {
+        Some((on, normal)) => on_facet(app, at, on, normal, feedback)?,
+        None => at,
+    };
+    let (Some(end), Some(facet)) = (proj.to_screen(at), proj.to_screen(drawn)) else { return Some(true) };
+    let round = |end: Pos2, asked: Asked| {
+        let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
+        let mut hidden = [false; 4];
+        for (hidden, beside) in hidden.iter_mut().zip([round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()]) {
+            *hidden = covered(beside, asked)?;
+        }
+        Some(hidden)
+    };
+    let beside = on.map(|on| (on.0, faces_beside(app, on)));
+    let borders =
+        |body: &str, face: Option<u32>| beside.as_ref().is_some_and(|(name, faces)| *name == body && face.is_none_or(|face| faces.contains(&face)));
+    let rest = |body: &str, face: Option<u32>| !borders(body, face);
+    let by_borders = round(facet, &borders)?;
+    // The outline of another part with the same hole goes through the same point of the facet.
+    let mut by_rest = round(facet, &rest)?;
+    let outline = by_rest.contains(&true) && by_rest.contains(&false);
+    if !outline && facet != end {
+        by_rest = round(end, &rest)?;
+    }
+    Some(by_borders.iter().zip(&by_rest).all(|(border, rest)| *border || *rest))
+}
+
+/// Which of the model is asked whether it covers a point: a face of a body, by the body's name in the scene
+/// and its index there, or a section's cut face through the body (None).
+type Asked<'a> = &'a dyn Fn(&str, Option<u32>) -> bool;
+
+/// The faces of the scene's body `body` that the view draws up to the facets of its face `face`: the ones
+/// that share an edge with it, and the face itself.
+fn faces_beside(app: &SolveApp, (body, face): (&str, usize)) -> std::collections::BTreeSet<u32> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((b, face)) = st.body(body).zip(u32::try_from(face).ok()) else { return Default::default() };
+    let (m, _) = b.mesh_in_place();
+    m.edge_faces.iter().filter(|faces| faces.contains(&face)).flatten().copied().chain([face]).collect()
+}
+
+/// Where the view draws `at`, a point of face `face` of the scene's body `body` with the unit normal `normal`
+/// there: on the nearest facet of the face along the normal. `at` itself when the face has no facet within the
+/// mesh's tolerance. None while a large body's pick index is still being built, when `feedback` is given to
+/// ask for another frame.
+fn on_facet(app: &SolveApp, at: Vec3, (body, face): (&str, usize), normal: Vec3, feedback: Option<&egui::Context>) -> Option<Vec3> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((i, b)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == body) else { return Some(at) };
+    let (m, place) = b.mesh_in_place();
+    let place = joint_motions::moved_by(app, i).map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
+    let index = app.viewport.pick_index.of(&m);
+    if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+        return None;
+    }
+    let near = pick_slack(body_bounds(app, &st).get(i).map_or(0.0, |(_, bb)| bb.diagonal()));
+    let step = 1e-6 * (1.0 + scene_radius(app));
+    let own = |_: f64, triangle: usize| m.tri_face.get(triangle).is_some_and(|f| *f as usize == face);
+    let hit = |from: Vec3, way: Vec3| first_kept_mesh_face(&m, index.as_deref(), &place, (from, way), near, step, own).map(|(t, _)| t);
+    Some(cad_geom::ray_frame::nearest_either_way(at, normal, step, hit).unwrap_or(at))
+}
+
+/// Whether a section's cut face through a body that is `asked` is drawn before `t_at` along the view ray
+/// `o + d·t`: the ray comes into what the section keeps inside the body, as a click on the cut face finds it.
+fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64, asked: Asked) -> bool {
+    let section = section_planes(app);
+    let Some((t_cut, _)) = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < t_at) else { return false };
+    let st = crate::open_meshing::shown_world(app);
+    let bounds = body_bounds(app, &st);
+    // A body an Isolate left see-through can be clicked, but neither its faces nor its cut hide anything.
+    let on_ray = |i: usize| bounds.get(i).is_none_or(|(_, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some());
+    let passed: Vec<String> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| (!app.body_drawn(&b.name) || !asked(&b.name, None)) && on_ray(*i))
+        .map(|(_, b)| b.name.clone())
+        .collect();
+    crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cut, true, &passed, &None).is_some()
+}
+
+/// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
+/// face, more than `slack` in front of it. `on` is the face the point lies on, whose facets lie off its
+/// exact surface by up to the mesh's tolerance: of those that near, the nearest to the point is the one it
+/// lies on, and does not cover it. One farther in front does (the near wall of a thin rod, for a point on
+/// its far wall), and so does the same face of another placement of the body. Only the faces `asked` cover
+/// it. None while a large body's pick index is still being built, when `feedback` is given to ask for another
+/// frame.
+fn ray_covered(
+    app: &SolveApp,
+    (o, d): (Vec3, Vec3),
+    t_at: f64,
+    slack: f64,
+    on: Option<(&str, usize)>,
+    asked: Asked,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    if t_at <= slack {
+        return Some(false);
     }
     let st = crate::open_meshing::shown_world(app);
     let bounds = body_bounds(app, &st);
@@ -17768,12 +18015,12 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Bodies whose box the ray misses, or that lie completely behind the camera or behind the
-    // origin along the ray, cannot cover the origin: prune them at the BVH level and test the
-    // remaining candidates nearest-first so an occluder returns immediately.
-    let hit_before_origin = |bb: &solidcraft_engine::geom::Aabb3| {
-        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_origin - slack).map(|(t0, _)| t0)
+    // point along the ray, cannot cover it: prune them at the BVH level and test the remaining
+    // candidates nearest-first so an occluder returns immediately.
+    let hit_before = |bb: &solidcraft_engine::geom::Aabb3| {
+        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_at - slack).map(|(t0, _)| t0)
     };
-    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before_origin(bb).is_some());
+    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before(bb).is_some());
     // The bodies a joint drag moves on the GPU are looked at where the frame draws them, not
     // only where their boxes were.
     near.extend(joint_motions::moved_bodies(app).into_iter().filter(|i| *i < bounds.len()));
@@ -17785,7 +18032,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
             let t0 = if joint_motions::moved_by(app, i).is_some() {
                 f64::NEG_INFINITY
             } else {
-                bounds.get(i).and_then(|(_, bb)| hit_before_origin(bb)).unwrap_or(f64::NEG_INFINITY)
+                bounds.get(i).and_then(|(_, bb)| hit_before(bb)).unwrap_or(f64::NEG_INFINITY)
             };
             (i, t0)
         })
@@ -17800,7 +18047,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let moved = joint_motions::moved_by(app, i);
         if moved.is_none()
             && let Some((_, bb)) = bounds.get(i)
-            && hit_before_origin(bb).is_none()
+            && hit_before(bb).is_none()
         {
             continue;
         }
@@ -17808,26 +18055,39 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let place = moved.map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
         let index = app.viewport.pick_index.of(&m);
         if postpone_triangle_scan(feedback, m.triangles.len(), index.is_some()) {
-            // Wait to paint the dot until its occlusion is known.
-            app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
-            return true;
+            return None;
         }
-        // The nearest kept face along the ray: one at or behind the origin does not hide it.
+        // The face the point lies on, when it is this body's, and how near its facets may be.
+        let own = on.filter(|(body, _)| *body == b.name).map(|(_, face)| {
+            let size = bounds.get(i).map_or(0.0, |(_, bb)| bb.diagonal());
+            (face, pick_slack(size))
+        });
+        // Where the ray last met a kept facet of the point's own face in front of the point.
+        let mut own_facet: Option<f64> = None;
+        // The nearest kept face along the ray: one at or behind the point does not hide it.
         let mut from = 0.0f64;
         for _ in 0..64 {
             let Some((lo, ld)) = local_ray(&place, o + d * from, d) else { break };
-            let Some((dt, _)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
+            let Some((dt, triangle)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let t = from + dt;
-            if t >= t_origin - slack {
+            let off = (t - t_at).abs();
+            let itself = own.is_some_and(|(face, near)| off <= near && m.tri_face.get(triangle).is_some_and(|f| *f as usize == face));
+            if itself && own_facet.is_some_and(|before| off < t_at - before) {
+                return Some(true);
+            }
+            if t >= t_at - slack {
                 break;
             }
-            if kept(o + d * t) {
-                return true;
+            if kept(o + d * t) && asked(&b.name, m.tri_face.get(triangle).copied()) {
+                if !itself {
+                    return Some(true);
+                }
+                own_facet = Some(t);
             }
             from = t + walk_eps;
         }
     }
-    false
+    Some(false)
 }
 
 /// Screen-space dots: the origin point, and hovered or selected body vertices.
@@ -23461,14 +23721,14 @@ mod tests {
             (frame.tris.len(), frame.lines.len(), frame.hidden.len())
         };
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
-        let initial_origin_key = origin_hidden_key(&app, &proj);
+        let initial_origin_key = body_cover_key(&app, &proj);
         let (faces, lines, hidden) = drawn(&app);
         assert!(faces > 0 && lines > 0 && hidden == 0);
         // Equal boxes contribute equal numbers of triangles and edge segments.
         app.run("body.visual_style", json!({"body":"A","style":"wireframe"})).unwrap();
         app.run("body.visual_style", json!({"body":"B","style":"shaded"})).unwrap();
         let mixed = scene_key(&app);
-        assert_ne!(initial_origin_key, origin_hidden_key(&app, &proj));
+        assert_ne!(initial_origin_key, body_cover_key(&app, &proj));
         assert_eq!(drawn(&app), (faces / 2, lines / 2, 0));
         app.run("view.body_styles", json!({"enabled":false})).unwrap();
         assert_ne!(scene_key(&app), mixed);
