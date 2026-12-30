@@ -2713,6 +2713,12 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     let mut sides = std::collections::BTreeSet::new();
     for (f, &p) in pts.iter().enumerate() {
         assert_eq!(b.face_internal_point(&order, f).unwrap(), p, "face {f}");
+        // The same one when it is asked for among others, in the order they are asked.
+        assert_eq!(
+            b.internal_points_of_faces(&order, &[f, 0]).unwrap(),
+            [Some(p), Some(pts[0])],
+            "face {f}"
+        );
         assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
         assert_eq!(
             b.classify_point(p).unwrap(),
@@ -2749,6 +2755,10 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
 
     assert_eq!(b.face_internal_point(&order, 6), Err(Error::Argument));
     assert_eq!(
+        b.internal_points_of_faces(&order, &[0, 6]),
+        Err(Error::Argument)
+    );
+    assert_eq!(
         b.face_internal_point(&order, usize::MAX),
         Err(Error::Argument)
     );
@@ -2764,6 +2774,10 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     token.cancel();
     assert_eq!(
         cancel::within(&token, || b.face_internal_point(&order, 0)),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        cancel::within(&token, || b.internal_points_of_faces(&order, &[0])),
         Err(Error::Cancelled)
     );
     assert_eq!(
@@ -2856,6 +2870,95 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {p:?}");
     }
     assert_eq!(plate_faces.len(), 7);
+}
+
+/// The pieces a split makes of a face keep that face's domain. The 20 lines each way across the
+/// 200 square top of a plate lie 200 / 21 = 9.524 apart, the nearest 4.762 off the middle, so
+/// they pass a piece 4 square in the middle by, which left the whole body without points; its
+/// point now comes from lines across its own outline. The other 8 pieces reach the top's sides
+/// and are met. Every step that asks for a point of the face finds it (#36950), so the points in
+/// the material are one under each of the 14 faces: the 8 pieces round the middle one, that one,
+/// and the plate's other 5.
+#[test]
+fn a_small_piece_split_off_a_large_face_has_an_internal_point() {
+    all_fixes();
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let plane = |origin: [f64; 3], u_axis: [f64; 3], v_axis: [f64; 3]| solidcore_ops::split::Tool {
+        surface: Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        },
+        domain: [[-150.0, 150.0], [-150.0, 150.0]],
+    };
+    let plate = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 10.0]).unwrap();
+    let order = plate.own_order();
+    let top = plate.face_at(&order, [50.0, 50.0, 10.0], 1e-6);
+    let top = top.unwrap().unwrap();
+    let tools = [
+        plane([-2.0, 0.0, 0.0], y, z),
+        plane([2.0, 0.0, 0.0], y, z),
+        plane([0.0, -2.0, 0.0], z, x),
+        plane([0.0, 2.0, 0.0], z, x),
+    ];
+    let (split, made) = solidcore_ops::split::split_faces(&plate, &order, &[top], &tools)
+        .unwrap()
+        .unwrap();
+    assert_eq!(made, [8]);
+    let order = split.own_order();
+    assert_eq!(order.faces.len(), 14);
+    assert_eq!(split.material_points(64).unwrap().len(), 14);
+
+    let points = split.face_internal_points(&order).unwrap();
+    for (f, &p) in points.iter().enumerate() {
+        let on = split.point_on_face(&order, f, p, 1e-6).unwrap();
+        assert!(on.is_some(), "face {f} point {p:?}");
+    }
+    let middle = points
+        .iter()
+        .filter(|p| p[0].abs() < 2.0 && p[1].abs() < 2.0 && near(p[2], 10.0, 1e-6));
+    assert_eq!(middle.count(), 1, "{points:?}");
+}
+
+/// The end a plane cuts on a part has its own outline's domain, not the plane's: the imprint
+/// shrinks it (`update_faces`), so every face of both parts of a bar 4 square cut by a plane 200
+/// wide is met by the plain lines too (`material_points`: 6 of 6). The same for the ring a plane
+/// 4800 wide cuts on a tube 48.3 x 3.2: its point lies in the wall, between 20.95 and 24.15.
+#[test]
+fn an_end_cut_by_a_large_plane_has_an_internal_point() {
+    all_fixes();
+    let cut_at = |b: &Body, at: f64, half: f64| -> [Body; 2] {
+        let tool = solidcore_ops::split::Tool {
+            surface: Surface::Plane {
+                origin: [0.0, 0.0, at],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[-half, half], [-half, half]],
+        };
+        solidcore_ops::split::split_body(b, &tool)
+            .unwrap()
+            .unwrap()
+            .into()
+    };
+    let bar = make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 60.0]).unwrap();
+    for part in cut_at(&bar, 20.0, 100.0) {
+        assert_eq!(part.counts().unwrap()[0], 6);
+        assert_eq!(part.material_points(64).unwrap().len(), 6);
+    }
+
+    let rod = make_cylinder([0.0; 3], 24.15, 1200.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -1.0], 20.95, 1202.0).unwrap();
+    let tube = solidcore_ops::boolean::boolean(rod, bore, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for part in cut_at(&tube, 600.0, 2400.0) {
+        let points = part.face_internal_points(&part.own_order()).unwrap();
+        let cut: Vec<_> = points.iter().filter(|p| near(p[2], 600.0, 1e-6)).collect();
+        assert_eq!(cut.len(), 1, "{points:?}");
+        let r2 = cut[0][0] * cut[0][0] + cut[0][1] * cut[0][1];
+        assert!(r2 > 20.95 * 20.95 && r2 < 24.15 * 24.15, "{r2}");
+    }
 }
 
 /// A tolerant imported-style rim need not lie on either of the surfaces it joins. The exact

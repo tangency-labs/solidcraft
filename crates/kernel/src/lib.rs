@@ -102,9 +102,10 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
     records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
-    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_of_design, step_import_selection_shared,
-    step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
-    step_import_unchecked, step_read_callout_text, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+    set_import_store, set_step_max_bytes, step_check_memory, step_check_uncertainty, step_import, step_import_of_design,
+    step_import_selection_shared, step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers,
+    step_import_shared_with_workers_mode, step_import_unchecked, step_read_callout_text, step_read_pmi, step_with_memory_to_spare,
+    wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -636,6 +637,7 @@ mod bead_names {
         let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], [f64; 3]) -> f64 = bead::chain_place;
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
+        let _: fn(&[&Body], [(Placed, BeadFace); 2], Option<[usize; 2]>) -> Result<Body> = bead::corner_between;
         let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
         let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
         let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;

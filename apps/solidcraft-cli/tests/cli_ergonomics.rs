@@ -440,6 +440,43 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
 }
 
 #[test]
+fn an_out_name_that_cannot_be_written_is_refused_before_the_work() {
+    let scratch = Scratch::new("out-refused-early");
+    let design = parametric_design(&scratch);
+    let good = scratch.0.join("part.stl");
+    // The design is read for neither refusal: one that does not exist is not what is reported.
+    let missing = scratch.0.join("missing.sc");
+    let bad = scratch.0.join("part.xyz");
+    let output = cli().arg("run").arg("--in").arg(&design).arg("--out").arg(&good).arg("--out").arg(&bad).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("part.xyz"));
+    assert!(!good.exists(), "the run wrote one output before refusing the other");
+    for (out, said) in [(scratch.0.join("nowhere").join("view.png"), "there is no folder"), (scratch.0.join("view.jpg"), "ending .png")] {
+        let output = cli().env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&missing).arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(said), "{stderr}");
+    }
+}
+
+#[test]
+fn an_out_name_waits_for_a_script_that_may_install_its_exporter() {
+    let scratch = Scratch::new("out-after-install");
+    let part = scratch.0.join("part.smp");
+    let setup = scratch.0.join("setup.json");
+    // The second spelling is the same command to a JSON reader.
+    for name in ["plugin.install", "plugin\\u002einstall"] {
+        std::fs::write(&setup, format!(r#"[{{"command": "{name}", "params": {{"path": "no-such-plugin"}}}}]"#)).unwrap();
+        for input in [vec!["run".into(), "--in".into(), setup.clone().into_os_string()], vec!["run".into(), setup.clone().into_os_string()]] {
+            let output = cli().args(&input).arg("--out").arg(&part).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains("no-such-plugin") && !stderr.contains("--out"), "{input:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn run_flat_and_curved_faces_control_mesh_export_and_reject_invalid_values() {
     // #25950's strip: a 120 x 3 mm rectangle at a radius of 5.88 m revolved through 45 degrees.
     let dir = Scratch::new("run-face-modes");
