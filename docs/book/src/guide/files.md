@@ -19,7 +19,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
 | STEP XML `.stpx` (AP242 Edition 3) | the assembly: parts, names and positions, with the solids of the STEP files it names in its folder (desktop app and command line) | |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours; the curves of sketches when asked for |
-| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
+| FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else the solids the file shows (tick **Include hidden shapes** to bring in the others too) and its sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
 | Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
 | 3MF, STL, OBJ | mesh bodies | yes |

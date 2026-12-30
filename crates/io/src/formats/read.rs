@@ -45,6 +45,8 @@ pub struct ReadOptions {
     pub reader: StepReader,
     /// Only this body occurrence of a STEP file.
     pub body_index: Option<usize>,
+    /// What becomes of the shapes a FreeCAD file hides.
+    pub hidden: crate::HiddenShapes,
     /// How a STEP file's text is read: as a new import, or as one an older design holds.
     pub step_mode: solidcraft_kernel::StepReadMode,
     /// Millimetres in one of the file's units, for a file that does not say its own.
@@ -59,6 +61,7 @@ impl Default for ReadOptions {
             names: StepNames::default(),
             reader: StepReader::default(),
             body_index: None,
+            hidden: Default::default(),
             step_mode: solidcraft_kernel::StepReadMode::default(),
             mm_per_unit: 1.0,
             max_points: crate::DEFAULT_MAX_POINTS,
@@ -78,6 +81,8 @@ pub struct BrepRead {
     pub feature: StepFeature,
     /// Whether the file says its Y axis is up; `None` when its format can't say.
     pub y_up: Option<bool>,
+    /// The shapes a FreeCAD file hides that were left out ([`ReadOptions::hidden`]).
+    pub left_out: crate::LeftOut,
 }
 
 /// A mesh file read into a MeshImport feature, with its component tree and looks where it has them.

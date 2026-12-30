@@ -5,11 +5,21 @@
 //! into B-rep records instead. Both are read by `crates/cadmpeg`; this route through
 //! `solidcraft_cadmpeg::staged::restate_as_step` until RFC 0021's step 4 removes it.
 
+use solidcraft_cadmpeg::HiddenShapes;
+use solidcraft_cadmpeg::staged::Restated;
+
 /// Restate a FreeCAD or Rhino file (`file` is its name) as STEP text, with the losses
 /// and warnings cadmpeg reported. Panics inside cadmpeg become errors.
 pub fn native_cad_to_step(bytes: &[u8], file: &str) -> Result<(String, Vec<String>), String> {
+    native_cad_restated(bytes, file, HiddenShapes::default()).map(|r| (r.step, r.warnings))
+}
+
+/// [`native_cad_to_step`], with the shapes a FreeCAD file hides as `hidden` asks, and which of
+/// them were left out.
+pub(crate) fn native_cad_restated(bytes: &[u8], file: &str, hidden: HiddenShapes) -> Result<Restated, String> {
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    solidcraft_kernel::guard("cadmpeg import", || to_step(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| match e {
+    solidcraft_kernel::guard("cadmpeg import", || to_step(&name, bytes, hidden).map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| match e
+    {
         solidcraft_kernel::KernelError::Invalid(m) => m,
         e => e.to_string(),
     })
@@ -38,9 +48,9 @@ pub(crate) fn invisible_items(step: &str) -> std::collections::HashSet<u64> {
     out
 }
 
-fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
+fn to_step(name: &str, bytes: &[u8], hidden: HiddenShapes) -> Result<Restated, String> {
     if !crate::NATIVE_CAD_EXTS.contains(&super::super::extension(name).as_str()) {
         return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
     }
-    solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit()).map_err(crate::limits::import_error)
+    solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit(), hidden).map_err(crate::limits::import_error)
 }

@@ -7,14 +7,15 @@ use cadmpeg_ir::report::decode::DecodeReport;
 use cadmpeg_ir::tessellation::Meshed;
 
 use crate::validation::Origin;
-use crate::{ExchangeError, Refused, assembly, decode};
+use crate::{ExchangeError, HiddenShapes, LeftOut, Refused, assembly, decode};
 
-/// What [`records_of`] returns: the records, the decoder's warnings and the bodies refused.
-pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>);
+/// What [`records_of`] returns: the records, the decoder's warnings, the bodies refused, the
+/// records not to be built ([`crate::Imported::unbuilt`]) and the hidden shapes left out.
+pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, Vec<usize>, LeftOut);
 
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
-/// records written by the program `system` names, with what cadmpeg could not bring over: the
-/// body members FreeCAD shows only through its body hidden, the model validated, its bodies traced
+/// records written by the program `system` names, with what cadmpeg could not bring over: a FreeCAD
+/// file's hidden shapes as `hidden` asks ([`decode::settle_freecad`]), the model validated, its bodies traced
 /// ([`traced_records_with`], with `colours`, `shown` and `externals`), and the figures the file states for its parts
 /// checked against them ([`crate::validation::check`]). `limit` is the size limit the decode caps
 /// were scaled with.
@@ -30,21 +31,18 @@ pub(crate) fn records_of(
     colours: bool,
     shown: bool,
     externals: Option<&crate::creo::Externals>,
+    hidden: HiddenShapes,
 ) -> Result<Read, ExchangeError> {
-    decode::hide_binders(&mut ir);
-    decode::fold_freecad_bodies(&mut ir);
+    let mut warnings = Vec::new();
+    let (left_out, kept) = decode::settle_freecad(name, &mut ir, bytes, limit, hidden, true, &mut warnings);
     // A Creo assembly holds no geometry of its own: its parts are in the files it places.
     let placed_files = externals.is_some() && crate::creo::places_files(&ir);
     if !report.geometry_transferred() && !placed_files {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
-    let mut warnings: Vec<String> = report
-        .losses
-        .iter()
-        .map(|l| (l.code.to_string(), l))
-        .filter(|(code, _)| externals.is_none() || code != crate::creo::NOT_OPENED)
-        .map(|(code, l)| format!("{code}: {}", l.message))
-        .collect();
+    let losses = report.losses.iter().map(|l| (l.code.to_string(), l));
+    let losses = losses.filter(|(code, _)| externals.is_none() || code != crate::creo::NOT_OPENED);
+    warnings.extend(losses.map(|(code, l)| format!("{code}: {}", l.message)));
     decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
 
     let product = crate::creo::stem(name).unwrap_or_else(|| name.to_string());
@@ -69,7 +67,8 @@ pub(crate) fn records_of(
             records = solidcraft_kernel::records_noted(records, &imp, notes).map_err(|e| ExchangeError::Unreadable(e.to_string()))?.0;
         }
     }
-    Ok((records, warnings, refused))
+    let unbuilt = origins.iter().enumerate().filter(|(_, origin)| kept.contains(origin.body.as_str())).map(|(i, _)| i).collect();
+    Ok((records, warnings, refused, unbuilt, left_out))
 }
 
 /// [`traced_records_with`], with no Creo assembly's files to read.

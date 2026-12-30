@@ -293,7 +293,7 @@ fn layout(structure: &Structure) -> Layout {
     } else {
         for top in &structure.tops {
             let slot = slot(*top, &mut out.plan);
-            out.plan.places.push(Place { slot, parent: None, transform: IDENTITY, name: None });
+            out.plan.places.push(Place { slot, parent: None, transform: IDENTITY, name: None, hidden: Vec::new() });
             open.push_back((*top, Some(slot)));
         }
     }
@@ -316,7 +316,7 @@ fn layout(structure: &Structure) -> Layout {
                 open.push_back((usage.part, Some(slot)));
                 slot
             });
-            out.plan.places.push(Place { slot, parent, transform: here, name: usage.name.clone() });
+            out.plan.places.push(Place { slot, parent, transform: here, name: usage.name.clone(), hidden: Vec::new() });
         }
     }
     out
@@ -467,7 +467,7 @@ pub(super) fn add(
     files.read.retain(|key, _| used.contains(key));
     // The reader counted what the XML places, and its levels. A part file can be an assembly too, and
     // is there as often as its part.
-    let in_file = |sf: &StepFeature| placements(&Plan::of(&sf.import, false), HashMap::new());
+    let in_file = |sf: &StepFeature| placements(&Plan::of(&sf.import, false, &[]), HashMap::new());
     let in_files: HashMap<&String, Inside> = files.read.iter().filter_map(|(key, sf)| Some((key, in_file(sf.as_ref().ok()?)))).collect();
     let of_part = |keys: &[String]| keys.iter().filter_map(|key| in_files.get(key)).fold(Inside::default(), |all, file| all.with(*file));
     let more = contents.iter().map(|(slot, keys)| (*slot, of_part(keys))).collect();
@@ -660,6 +660,7 @@ impl Build<'_> {
             split_root: None,
             split_files: None,
             surface_bodies,
+            hidden_left_out: None,
             representations,
             step_tasks,
             step_import: None,
@@ -735,7 +736,7 @@ mod tests {
     /// are the pair, a bolt and the 3 in that. A bolt comes first.
     #[test]
     fn placements_in_part_files_count_as_often_as_the_part() {
-        let place = |slot, parent| Place { slot, parent, transform: IDENTITY, name: None };
+        let place = |slot, parent| Place { slot, parent, transform: IDENTITY, name: None, hidden: Vec::new() };
         let mut plan = Plan::default();
         plan.slots.extend([Slot::default(), Slot::default()]);
         plan.places.extend([place(0, None), place(1, None), place(0, Some(1)), place(0, Some(1))]);

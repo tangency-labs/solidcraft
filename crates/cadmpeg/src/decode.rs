@@ -2,15 +2,16 @@
 //! input, and the clean-up the model gets before its bodies are read: the model validated (a FreeCAD compound's loose edges and points left out where they
 //! alone make it invalid), and the program an IGES file names as its writer.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDemand, DecodeDepth, DecodePolicy, Product, ResourceLimits, View};
 use cadmpeg_ir::codec::{Codec, DecodeFailure, DecodeOptions, DecodeResult};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
 use cadmpeg_registry::{DETECTION_PREFIX_LEN, InputCatalog, ResolveSourceError, ResolvedSource, forced_input};
 
-use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format};
+use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format, HiddenShapes, LeftOut, hidden};
 
 /// Caps for hostile input: cadmpeg's tight `service` profile, its caps scaled with the size limit
 /// `limit` (never below `service`) and that limit on the input. The service profile already admits a detailed part's 8 million entities:
@@ -73,16 +74,17 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
     // Both the records and STEP routes validate the model they receive. A FreeCAD
     // file's saved solids must stand on their own if its history cannot rebuild
     // (for example a hole whose profile is a face rather than a sketch).
-    decode_with_fcstd_depth(name, ext, bytes, accepted, limit, DecodeDepth::Geometry)
+    decode_with_fcstd_demand(name, ext, bytes, accepted, limit, DecodeDepth::Geometry.into())
 }
 
-pub(crate) fn decode_with_fcstd_depth(
+/// [`decode`], with what is read of a FreeCAD file.
+pub(crate) fn decode_with_fcstd_demand(
     name: &str,
     ext: &str,
     bytes: &[u8],
     accepted: &[&str],
     limit: u64,
-    fcstd_depth: DecodeDepth,
+    fcstd: DecodeDemand,
 ) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
     let catalog = InputCatalog::with_builtins();
@@ -94,8 +96,8 @@ pub(crate) fn decode_with_fcstd_depth(
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
-    let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
-    let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
+    let demand = if id == "fcstd" { fcstd } else { DecodeDepth::Design.into() };
+    let options = DecodeOptions { demand, policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
         DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
         other => ExchangeError::Unreadable(format!("{name}: {other}")),
@@ -130,19 +132,20 @@ pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
 /// copy of other geometry for sketches to use), which the import leaves out. cadmpeg 0.7.0 hides a
 /// PartDesign body's members itself, a binder in a body among them, but not a binder outside one.
-/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
-pub(crate) fn hide_binders(ir: &mut CadIr) {
+/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`). Returns the binders'
+/// names.
+fn hide_binders(ir: &mut CadIr) -> std::collections::HashSet<String> {
     let binders: std::collections::HashSet<String> = ir
         .native
         .namespace("fcstd")
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
-        .filter(|r| r.field("type_name").and_then(|t| t.as_str().map(|t| t.ends_with("ShapeBinder"))).unwrap_or(false))
+        .filter(|r| r.field("type_name").is_some_and(|t| t.as_str().is_some_and(hidden::is_binder)))
         .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
         .collect();
     if binders.is_empty() {
-        return;
+        return binders;
     }
     let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
     for body in &mut ir.geometry.bodies {
@@ -150,6 +153,36 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
             body.visible = Some(false);
         }
     }
+    binders
+}
+
+/// Settle what a FreeCAD file's import brings in, before the model is checked and read: what the
+/// file hides ([`hidden::mark_hidden`]), its binders left out ([`hide_binders`]), its PartDesign
+/// Bodies folded into the document ([`fold_freecad_bodies`]), and its hidden shapes as `hidden`
+/// asks, `meshes` among them where the import reads those ([`hidden::leave_out`]). Another format's
+/// model is left as it is. The file's `bytes` are read again, under the caps for `limit`, where `ir`
+/// does not say what a file saved without a window hides; if they cannot be, all its shapes come in,
+/// with a warning.
+pub(crate) fn settle_freecad(
+    name: &str,
+    ir: &mut CadIr,
+    bytes: &[u8],
+    limit: u64,
+    hidden: HiddenShapes,
+    meshes: bool,
+    warnings: &mut Vec<String>,
+) -> (LeftOut, HashSet<String>) {
+    let records = hidden::wants_records(ir, hidden).then(|| {
+        let demand = DecodeDemand::at(DecodeDepth::Design).without(Product::ModelingHistory);
+        decode_with_fcstd_demand(name, "fcstd", bytes, &["fcstd"], limit, demand).map(|(_, decoded)| decoded.into_parts().0)
+    });
+    if let Some(Err(why)) = &records {
+        warnings.push(format!("{name}: which of its shapes the file hides could not be read, so all of them are imported: {why}"));
+    }
+    let marked = hidden::mark_hidden(ir, records.as_ref().and_then(|r| r.as_ref().ok()), hidden);
+    let binders = hide_binders(ir);
+    fold_freecad_bodies(ir);
+    hidden::leave_out(name, ir, &binders, &marked, hidden, meshes, warnings)
 }
 
 /// Fold each FreeCAD PartDesign Body back into the document, so a FreeCAD file's solids come in
@@ -158,7 +191,7 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
 /// placement put on each, and a drawing view of it shows its first body; anything else stays as
 /// cadmpeg read it.
-pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
+fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
     use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;

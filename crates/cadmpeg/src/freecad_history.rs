@@ -247,11 +247,13 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
 fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arenas), String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (format, decoded) =
-        crate::decode::decode_with_fcstd_depth(name, &ext, bytes, &ACCEPTED, max_bytes, DecodeDepth::Design).map_err(|e| e.to_string())?;
+        crate::decode::decode_with_fcstd_demand(name, &ext, bytes, &ACCEPTED, max_bytes, DecodeDepth::Design.into()).map_err(|e| e.to_string())?;
     if format != "fcstd" {
         return Err(format!("{format} files carry no feature history to rebuild"));
     }
-    let (ir, _, _) = decoded.into_parts();
+    let (mut ir, _, _) = decoded.into_parts();
+    // As the file's solids are read, so that both agree on what is hidden.
+    crate::hidden::mark_hidden(&mut ir, None, crate::HiddenShapes::LeaveOut);
     let mut arenas = arenas_of(&ir)?;
     arenas.drawings_note = crate::decode::drawings_note(name, &ir);
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.

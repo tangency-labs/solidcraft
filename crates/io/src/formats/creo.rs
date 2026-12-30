@@ -29,7 +29,7 @@ impl FormatReader for Reader {
         // the STEP route cannot follow.
         let records = crate::native_cad_records(file.bytes, file.path).map_err(IoError::Invalid)?;
         let feature = crate::records_import_feature(records, &crate::creo_unversioned(file.path), options.names)?;
-        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
+        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None, left_out: Default::default() })))
     }
 
     fn detects(&self, bytes: &[u8]) -> bool {

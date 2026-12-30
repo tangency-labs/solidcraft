@@ -190,6 +190,7 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
 /// Hover text for a row: what the option does. Text fields already hover their hint.
 fn option_hover_help(param: &str) -> Option<&'static str> {
     Some(match param {
+        "include_hidden" => tr!("import_options.include_hidden_help"),
         "names" => tr!("import_options.names_help"),
         "pmi" => tr!("import_options.pmi_help"),
         "split_to_files" => tr!("import_options.split_to_files_help"),
@@ -550,6 +551,10 @@ mod tests {
         assert_eq!(history.initial, Choice::Choice(1), "the preference's solids-only import is the starting value");
         history.value = Choice::Choice(0);
         assert_eq!(Value::Object(fc.params()), json!({"history": "features"}));
+        let hidden = fc.fields.iter_mut().find(|f| f.param == "include_hidden").expect("hidden shapes are asked for");
+        assert_eq!(hidden.initial, Choice::Bool(false), "left out unless asked for");
+        hidden.value = Choice::Bool(true);
+        assert_eq!(Value::Object(fc.params()), json!({"history": "features", "include_hidden": true}));
 
         for path in ["mesh.stl", "design.solidcraft", "cloud.ply", "notes.txt"] {
             assert!(Values::for_path(path, &[], &none).is_none_or(|v| v.fields.is_empty()), "{path} has nothing to ask");
@@ -597,15 +602,15 @@ mod tests {
         }
     }
 
-    /// Hover help on STEP split rows is in the catalogs, so the tooltip is translated.
+    /// Hover help on the rows that have one is in the catalogs, so the tooltip is translated.
     #[test]
-    fn step_import_options_have_translated_hover_help() {
+    fn import_options_have_translated_hover_help() {
         crate::i18n::install();
         let mut english = std::collections::HashSet::new();
         solidcraft_ui_text::each_english_message(|_, text| {
             english.insert(text.to_string());
         });
-        for param in ["names", "pmi", "split_to_files", "structure"] {
+        for param in ["include_hidden", "names", "pmi", "split_to_files", "structure"] {
             let help = super::option_hover_help(param);
             assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
         }
