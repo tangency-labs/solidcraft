@@ -511,8 +511,8 @@ coil
     Revolutions = coil.turns (Unitless)
     Section size = coil.section_size (Length)
     Start angle = coil.start_angle (Angle)
-    Closed turns at the start = coil.closed_start (Unitless)
-    Closed turns at the end = coil.closed_end (Unitless)
+    Closed start turns = coil.closed_start (Unitless)
+    Closed end turns = coil.closed_end (Unitless)
   expressions: coil.diameter, coil.pitch, coil.turns, coil.section_size, coil.start_angle, coil.closed_start, coil.closed_end, coil.x, coil.y, coil.z, 0, 0, 1
 coil_profile
   inputs:

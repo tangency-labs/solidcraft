@@ -19,7 +19,7 @@ Make a coil: a compression spring, an extension spring body, a helical wire form
 | Section | Circular for round wire, Square for square wire. | Circular for most springs. |
 | Section position | Inside, Center or Outside: where the wire sits on the Diameter. It starts at Center. | Inside when the print gives the OD; Outside when it gives the ID. |
 | Start angle | Where the first turn starts around the axis. 0 deg starts toward +X. | Turn it to line the wire end up with a feature. |
-| Closed turns at the start, Closed turns at the end | How many turns at each end lie against each other, counted among the Revolutions. They start at 0. Over the turn beside them the pitch grows to Pitch. | 1 at each end for a common compression spring. |
+| Closed start turns, Closed end turns | How many turns at each end lie against each other, counted among the Revolutions. They start at 0. Over the turn beside them the pitch grows to Pitch. | 1 at each end for a common compression spring. |
 | Grind ends flat | Shown with closed turns. Cuts each closed end flat, square to the axis, and leaves a quarter of the wire at the tip. Off by default. | A spring that has to stand square on its ends. |
 | Clockwise | Turn the coil the other way, making it left-handed. Off by default. | Only when the print calls for a left-hand spring. |
 | Operation | It starts at New Body. New Body makes a separate body. Join adds it to a body it touches. Cut takes it out. Intersect keeps only the material inside both. | New Body for a spring. |
@@ -30,7 +30,7 @@ Make a coil: a compression spring, an extension spring body, a helical wire form
 2. Set Section position to Inside and Diameter to 0.75 in, so 0.75 in is the outside diameter.
 3. Set Section size to 0.062 in, Revolutions to 8 and Pitch to 0.25 in. Leave Section on Circular.
 4. Click OK. The spring is 0.750 in OD and 2.0 in long (8 × 0.25 in), right-handed.
-5. To close the ends, edit the coil and set Closed turns at the start and Closed turns at the end to 1. Turn on Grind ends flat for a spring that stands on them.
+5. To close the ends, edit the coil and set Closed start turns and Closed end turns to 1. Turn on Grind ends flat for a spring that stands on them.
 
 #### Tips and common mistakes
 

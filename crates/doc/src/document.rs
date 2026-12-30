@@ -3700,11 +3700,11 @@ pub enum FeatureKind {
         /// Closed turns at the end the coil starts from (#24873), counted among `turns`: they climb
         /// hardly more than the wire is high ([`crate::coil_ends`]). None when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[walk(unitless = "Closed turns at the start")]
+        #[walk(unitless = "Closed start turns")]
         closed_start: Option<Expr>,
         /// Closed turns at the end the coil climbs to, as `closed_start`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[walk(unitless = "Closed turns at the end")]
+        #[walk(unitless = "Closed end turns")]
         closed_end: Option<Expr>,
         /// Each closed end ground flat, square to the axis.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
