@@ -13,9 +13,11 @@
 //! point of the piece off the whole cone or sphere, carried on past its face, proves that the two
 //! share no patch beside the sample. The distance to a whole cone or sphere has a closed form,
 //! and its lower bound ([`Cone::misses_by`](crate::surface::cone::Cone::misses_by), [`sphere_distance_lower_bound`]) counts its
-//! rounding. The points looked at are witnesses, not samples of a claim about the points between.
+//! rounding; the rounding of the point itself is bounded from the piece's net ([`point_rounding`])
+//! and added. The points looked at are witnesses, not samples of a claim about the points between.
 
 use super::p2::{Surface, SurfaceKind};
+use super::p8::point_rounding;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -46,9 +48,7 @@ type Piece = [[f64; 2]; 2];
 /// `None` for a kind whose pieces are not told here.
 fn pieces_at(k: &Kernel, s: &Surface, domain: &Extent2d, uv: Point2) -> Result<Option<Vec<Piece>>> {
     let (u, v) = match s.kind() {
-        SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
-            (Vec::new(), Vec::new())
-        }
+        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => (Vec::new(), Vec::new()),
         SurfaceKind::BSpline(b) if is_exact_bspline_definition(s) => (
             b.knots(SurfParamType::U, None)?.0,
             b.knots(SurfParamType::V, None)?.0,
@@ -81,7 +81,8 @@ fn pieces_at(k: &Kernel, s: &Surface, domain: &Extent2d, uv: Point2) -> Result<O
 
 /// Whether `p` is proved to lie farther than `tol` from the whole cone or sphere `s` is part of.
 /// `false` for another kind, and where the bound is not known. The margin of `1e-9` of the
-/// coordinates' size is `Cone::misses_by`'s: it is far above the rounding of evaluating `p`.
+/// coordinates' size is `Cone::misses_by`'s, for the rounding of the distance; `tol` holds the
+/// rounding of `p`.
 fn proved_off(s: &Surface, p: Point3, tol: f64) -> bool {
     match s.kind() {
         SurfaceKind::Cone(c) => c.misses_by(p, tol),
@@ -97,9 +98,10 @@ fn proved_off(s: &Surface, p: Point3, tol: f64) -> bool {
 
 /// Whether the surface `a`, which matches the cone or sphere `b` to second order at `ua`, is
 /// proved to share no patch with it beside that point: every smooth piece of `a` that holds `ua`
-/// has points off `b` ([`proved_off`], [`CLEARLY_OFF`]) towards each of its corners, at one of
-/// [`STEPS`] from there. One point a piece is proof; one towards every corner keeps the sample's
-/// answer where the two stay together to one side. `false` where nothing is proved.
+/// has points off `b` ([`proved_off`], by [`CLEARLY_OFF`] and the point's own rounding) towards
+/// each of its corners, at one of [`STEPS`] from there. One point a piece is proof; one towards
+/// every corner keeps the sample's answer where the two stay together to one side. `false` where
+/// nothing is proved.
 ///
 /// # Errors
 /// The kernel's, evaluating `a`; a cancellation.
@@ -129,7 +131,11 @@ fn apart_beside(
                 let mut off = false;
                 for step in STEPS.iter().rev() {
                     let uv = Point2::new(ua.x + step * su * du, ua.y + step * sv * dv);
-                    off = proved_off(b, a.evaluate_point(k, uv)?, CLEARLY_OFF * tol_3d);
+                    // a kind whose evaluation has no bound proves nothing
+                    let Some(rounding) = point_rounding(k, a, uv)? else {
+                        return Ok(false);
+                    };
+                    off = proved_off(b, a.evaluate_point(k, uv)?, CLEARLY_OFF * tol_3d + rounding);
                     if off {
                         break;
                     }
