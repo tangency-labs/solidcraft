@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -189,7 +190,7 @@ fn a_trim_keeps_the_member_on_each_piece_left() {
     assert_eq!(steel(&mut s), [[0.0, 100.0], [180.0, 270.0], [270.0, 300.0]]);
 
     let mut s = cut();
-    let stroke = json!({"sketch": "S", "points": [[-5, 80], [5, 80], [5, 210], [-5, 210]]});
+    let stroke = json!({"sketch": "S", "points": [[-5, 80], [30, 80], [30, 210], [-5, 210]]});
     let mut dry = stroke.clone();
     dry["dry_run"] = json!(true);
     let dry = run(&mut s, "sketch.trim.path", dry);
