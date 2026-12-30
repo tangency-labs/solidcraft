@@ -647,6 +647,26 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     close(lengths[1], 30.0);
 }
 
+/// The reply names the parameters the shape's own values defined too: a centre's coordinate, the corner
+/// radius of a rounded rectangle.
+#[test]
+fn the_reply_names_the_parameters_the_shape_defined_and_those_of_its_dimensions() {
+    let circle = json!({"center":["cx = 5 mm","cy = 6 mm"],"radius":3});
+    let rounded = json!({"p0":[0,0],"p1":[90,90],"radius":"corner = 5 mm"});
+    for (command, params, dimensions, names) in [
+        ("sketch.circle.center", &circle, json!({"radius":"r = 3 mm"}), json!(["cx", "cy", "r"])),
+        ("sketch.circle.center", &circle, json!({"radius":3}), json!(["cx", "cy"])),
+        ("sketch.rectangle.rounded", &rounded, json!({"width":"wide = 80 mm"}), json!(["corner", "wide"])),
+    ] {
+        let mut s = session();
+        let out = draw(&mut s, command, params.clone(), dimensions);
+        assert_eq!(out["defined"], names, "{command}: {out}");
+        for name in names.as_array().unwrap() {
+            assert!(s.doc.param(name.as_str().unwrap()).is_some(), "{command}: {name}");
+        }
+    }
+}
+
 /// #44118: a circle, a polygon, an ellipse and every slot keep the name of a size typed as `r = 5 mm`,
 /// as a fillet does: the parameter is made, the shape's dimension uses it and follows it. The shape
 /// was drawn and the name dropped without a word.
