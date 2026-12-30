@@ -722,6 +722,50 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// #30321: a frame carries words beside its tolerance: added, edited, taken away, saved and drawn,
+/// while its grammar is checked as before. A frame without them saves as it did.
+#[test]
+fn a_frame_carries_a_text_beside_its_tolerance() {
+    let (mut s, view, top, _) = fixture();
+    let frame = |text: Value, extra: Value| {
+        let mut p =
+            json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.1, "tolerance_text": text});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let added = run(&mut s, FRAME_ADD, frame(json!(" TBD "), json!({})));
+    assert_eq!((added["text"].as_str(), &added["record"]["tolerance_text"]), (Some("⏥ | 0.1 TBD"), &json!("TBD")));
+    let id = added["frame"].clone();
+    let width = |reply: &Value| reply["layout"]["text_box"][1][0].as_f64().unwrap() - reply["layout"]["text_box"][0][0].as_f64().unwrap();
+
+    // The view's copy and the saved design keep it.
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().feature_frames.iter().next().unwrap().tolerance_text, "TBD");
+
+    // An edit of something else leaves it; "" takes it away, and the record is as one that never had it.
+    let moved = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_mm": 0.2}}));
+    assert_eq!(moved["changed"], json!(["zone"]));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+    let cleared = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": ""}}));
+    assert_eq!(cleared["changed"], json!(["tolerance_text"]));
+    assert!(width(&cleared) + 8.0 < width(&moved), "{cleared} {moved}");
+    let plain = run(&mut s, FRAME_INSPECT, json!({"frame": id}));
+    assert_eq!(plain["text"], "⏥ | 0.2");
+    assert!(plain["record"].get("tolerance_text").is_none(), "{plain}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+
+    // The standard still refuses what it did, and a text that reads as the number or isn't in the
+    // lettering is refused.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(refused(&mut s, FRAME_ADD, frame(json!("TBD"), json!({"diameter": true}))).contains("diameter zone"));
+    for text in ["5", "tbd", "🦀"] {
+        assert!(refused(&mut s, FRAME_ADD, frame(json!(text), json!({}))).contains("beside the tolerance"), "{text}");
+        assert!(refused(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": text}})).contains("beside the tolerance"), "{text}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
 /// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
 /// names one feature on the drawing, and the copied frames still name it.
