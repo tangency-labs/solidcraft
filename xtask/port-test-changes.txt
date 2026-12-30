@@ -526,6 +526,7 @@ crates/kernel/src/issue_851_tests.rs::a_ball_as_wide_as_the_round_it_rolls_on_is
 crates/kernel/src/loft_rails_tests.rs::sections_alike_within_a_millionth_share_their_knots_and_build PF4876 the outcome, not the count of knot lines (an internal of how the joint is held)
 crates/kernel/src/loft_rails_tests.rs::sections_of_an_arc_and_a_line_take_rails D6+PF8785 the rail is held to the tolerance ordered, 1e-4 of the sections' diagonal (0.006 mm); main asked 0.001
 crates/kernel/src/matchsurf_tests.rs::a_match_keeps_the_faces_holes_where_they_were unknown scx takes a cut chain's curves in any direction, so head to tail is checked as the loop runs them
+crates/kernel/src/measure.rs::a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain D251 "48019" for an error of 3 mm³ gave digits nobody knows; it is "about 48020"
 crates/kernel/src/mesh_memo_tests.rs::cylinder_face_reaches_the_peak_of_a_traced_rim unknown the edge's curve is read from scx, not from a record
 crates/kernel/src/mesh_memo_tests.rs::face_list_keeps_the_exterior_faces_of_a_partitioned_solid unknown scx counts a shell for each region's side (ruling 2026-12-23, row 14)
 crates/kernel/src/modify_history_tests.rs::a_ball_on_a_corner_shells_or_names_a_thinner_wall_that_builds unknown main expects the refusal, for a gap solidcore leaves open; a shell that builds is as good an answer.

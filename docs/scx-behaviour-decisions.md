@@ -2093,11 +2093,11 @@ these ends only, where Run on was refused.
 ### 251. The message that a body came out differently names the volumes only where they are quickly had (APP-185)
 
 - **Before:** opening a design measured the saved and the rebuilt body for this message to a relative 1e-9, with their areas, moments and merged edges, and always gave both volumes to 0.001 mm³. On the offset walls of a thickened loft that took about 30 s, most of the time the design needed to open.
-- **Now:** only the volume is measured, to a relative 1e-7 and with a fixed amount of work (2^17 units, under a second on such walls), and once for a body in one opening. Where a body needs more, the message says "volumes not compared: the body takes too long to measure", so that nobody reads the volume as unchanged; it still names the face or edge that differs and the numbers of faces, edges and vertices. Decimals the measure's own error does not carry are not printed, and two volumes too close to tell apart are given as one number twice.
+- **Now:** only the volume is measured, to a relative 1e-7 and with a fixed amount of work (2^17 units, under a second on such walls), and once for a body in one opening. Where a body needs more, the message says "volumes not compared: the body takes too long to measure", so that nobody reads the volume as unchanged; it still names the face or edge that differs and the numbers of faces, edges and vertices. Digits the measure's own error does not carry are not printed: from an error of half a cubic millimetre on, the volume is "about" its value in tens, hundreds and so on ("about 8000000 mm³"). Two volumes too close to tell apart are given as one number twice.
 - **Unchanged:** what counts as the same body, and the check of volume and area behind a body found the same, which stays at 1e-9.
 - **Existing designs:** none builds otherwise; only the words change.
 - **Decided:** this port, 2026-12-29.
-- **Tests:** kernel `a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain`; engine `a_body_too_long_to_measure_is_said_to_be_without_volumes`.
+- **Tests:** kernel `a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain`, `a_large_volume_is_said_to_be_about_what_it_is`; engine `a_body_too_long_to_measure_is_said_to_be_without_volumes`.
 
 ### 253. A saved Match on a target turned over by Reverse Normal may come out facing the other way, and says so
 - **SolidCraft's main** (#42459): a new Match takes the side of its target, turned over or not. One saved before 0.77.0 keeps the side of the target's surface, as if the target had not been turned.
