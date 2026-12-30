@@ -52794,8 +52794,20 @@ fn a_bored_ball_s_rim_rounded_up_to_the_ball_s_pole_is_measured() {
 
 /// tangency-labs/solidcraft#38667, as reported: the first ball's rim asked at 9.0723 and reduced
 /// to fit, each size built on the bored ball as `fit: reduce` tries it, ends on a body that
-/// measures. The bore's wall is 0.799 from the ball's pole, which the contact line stops at, so
-/// the size found lies under it and, as 0.75 builds, not under that.
+/// measures. The ball's pole, 0.799 from the bore's wall, is no limit, as the round goes over it
+/// (tangency-labs/solidcraft#41978). The limit is where the rolling ball folds over itself.
+///
+/// Its centre goes round the bore's axis at `e = b + r` and round the origin at `R - r`. At the
+/// rim's far side from the axis of the ball (`t = 0`) it is `z = sqrt((R - r)^2 - (x + e)^2)` up
+/// and its path level, bending by `1 / e` towards the bore and `x / (z e)` up: a direction between
+/// the round's two contacts. The round folds once `r` passes the path's radius of bending there,
+/// `r sqrt(1 + x^2 / z^2) = b + r`, which is at `r = 4.281187`. (The next limit,
+/// where the round's foot runs off the ball's side, would be `(R - x - b) / 2 = 4.42`.) The search tries steps of 0.001, so it ends on 4.281.
+///
+/// The volume is the bored ball's less [`rolled_rim_volume`], within 0.01: the sums' errors (0.003
+/// and, over the bore, 0.0004), the integrator's 1e-8 of 39444 (0.0004) and the round's own
+/// tolerance, 1e-5 over the less than 600 mm^2 it covers (0.006). A size 0.001 off moves the
+/// volume by 0.9.
 #[test]
 fn a_bored_ball_s_rim_reduced_to_the_largest_round_is_measured() {
     use solidcore_ops::session::certifying;
@@ -52817,7 +52829,7 @@ fn a_bored_ball_s_rim_reduced_to_the_largest_round_is_measured() {
     };
     let asked = 9.0723;
     let Err(refused) = round(asked) else {
-        panic!("a round of {asked} builds past the ball's pole")
+        panic!("a round of {asked} builds past the fold")
     };
     let search = largest_that_fits(asked, named(&refused), FIT_CANDIDATES, round, |e| match e {
         Error::TooLarge { .. } => FitRefusal::TooLarge { named: named(e) },
@@ -52826,30 +52838,29 @@ fn a_bored_ball_s_rim_reduced_to_the_largest_round_is_measured() {
     .unwrap();
     let (r, body) = search.found.expect("a size that fits");
     let case = format!("reduced to {r}");
-    assert!((0.75..x - small + 1e-9).contains(&r), "{case}");
-    let bored = off_centre_bored_ball_volume(big, small, x, r);
-    is_the_bored_ball_less_its_rim(&body, bored, small, r, &case);
+    let folds = |r: f64| {
+        let up2 = (big - r).powi(2) - (x + small + r).powi(2);
+        r * (1.0 + x * x / up2).sqrt() > small + r
+    };
+    assert!(!folds(r) && folds(r + 0.001), "{case}");
+    assert!(body.is_manifold_solid().unwrap(), "{case}");
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{case}: {report}");
+    let volume = body
+        .mass_properties(1e-8)
+        .unwrap_or_else(|e| panic!("{case}: not measured: {e:?}"))
+        .volume;
+    let (bored, _) = off_centre_bored_ball_volume(big, small, x, r);
+    let want = bored - rolled_rim_volume(big, small, x, r, true);
+    assert!((volume - want).abs() < 0.01, "{case}: {volume}, not {want}");
 }
 
 /// The volume of a ball of radius `big` about the origin joined with a boss of radius `small`
 /// along z at `x`, from z = 0 up to `height` (past the ball), its edge on the ball rounded by `r`.
 ///
 /// The ball, and over each point of the boss's disc what stands above the ball, `height -
-/// sqrt(R^2 - |p|^2)`: by the midpoint rule in polar coordinates about the boss's axis.
-///
-/// The round fills, over each point `p` outside the boss up to the round's contact line on the
-/// ball, from the ball up to the rolling ball. That one touches both from outside: its centre is
-/// `e = b + r` from the boss's axis and `R + r` from the origin, so at the angle `t` round the
-/// axis at `c(t)`, of height `sqrt((R + r)^2 - x^2 - e^2 - 2 x e cos t)`. Over `p`, `d(t)` from
-/// `c(t)` in plan, the lowest of its undersides `c_z(t) - sqrt(r^2 - d(t)^2)` bounds the round
-/// (ternary search over the `t` with `d(t) < r`). There the point lies on the ball's own arc of
-/// contact, between the directions to the boss (level, to its axis) and to the big ball (to the
-/// origin); past the second `p` is past the contact line, and nothing is filled. The points stand
-/// at `b + r s^2` from the axis, equal steps of `s`, as the round meets the boss upright.
-///
-/// The error of the midpoint rule falls to a quarter with each doubling. For the ball below at
-/// 2.157, 25, 50 and 100 steps each way fill 22.24108, 22.22693 and 22.22339, so 100 are off by
-/// about a third of the last difference, 0.0012.
+/// sqrt(R^2 - |p|^2)`: by the midpoint rule in polar coordinates about the boss's axis. The round
+/// adds [`rolled_rim_volume`].
 fn ball_with_a_rounded_boss_volume(big: f64, small: f64, x: f64, height: f64, r: f64) -> f64 {
     let (rings, turns) = (400, 400);
     let mut boss = 0.0;
@@ -52862,27 +52873,54 @@ fn ball_with_a_rounded_boss_volume(big: f64, small: f64, x: f64, height: f64, r:
         }
     }
     boss *= small / f64::from(rings) * 2.0 * PI / f64::from(turns);
+    4.0 / 3.0 * PI * big * big * big + boss + rolled_rim_volume(big, small, x, r, false)
+}
 
-    let (e, reach) = (small + r, big + r);
+/// What a round of radius `r` adds at the foot of a boss of radius `small` along z at `x` on a
+/// ball of radius `big` about the origin, or, `inside`, takes off the rim of a bore there.
+///
+/// It lies over each point `p` outside the boss or bore up to the round's contact line on the
+/// ball, between the ball and the rolling ball. That one touches both, a boss's from outside and a
+/// bore's from inside the big ball: its centre is `e = b + r` from the axis and `R + r` or `R - r`
+/// from the origin, so at the angle `t` round the axis at `c(t)`, of height
+/// `sqrt((R +- r)^2 - x^2 - e^2 - 2 x e cos t)`. Over `p`, `d(t)` from `c(t)` in plan, the lowest of
+/// its undersides `c_z(t) - sqrt(r^2 - d(t)^2)`, or the highest of its tops, bounds the round
+/// (ternary search over the `t` with `d(t) < r`). There the point lies on the ball's own arc of
+/// contact, between the directions to the wall (level, to its axis) and to the big ball's surface
+/// (along the line through the origin); past the second `p` is past the contact line, and nothing
+/// is filled or taken. The points stand at `b + r s^2` from the axis, equal steps of `s`, as the
+/// round meets the wall upright, and at `b + 2 r s^2` inside, where the contact line is farther
+/// out: `(x + b + r) R / (R - r) - x` at most, which is `b + 2 r` at `r = (R - x - b) / 2`.
+///
+/// For the boss below at 6.49, 100, 200 and 400 steps each way fill 170.33632, 170.32883 and
+/// 170.32696: the difference falls to a quarter with each doubling, so 400 are off by about a third
+/// of the last one, 0.0006. For the bore below at 4.281 they take 960.67594, 960.66460 and
+/// 960.66033: it falls to 0.38 of itself, as the round is about to fold there, so 400 are off by
+/// about 0.6 of the last one, 0.003.
+fn rolled_rim_volume(big: f64, small: f64, x: f64, r: f64, inside: bool) -> f64 {
+    // the side of the big ball the rolling ball is on, and how far out from the wall to look
+    let (side, width) = if inside { (-1.0, 2.0 * r) } else { (1.0, r) };
+    let (e, reach) = (small + r, big + side * r);
     let centre = |t: f64| {
         let level = reach * reach - x * x - e * e - 2.0 * x * e * det::cos(t);
-        [x + e * det::cos(t), e * det::sin(t), level.sqrt()]
+        [x + e * det::cos(t), e * det::sin(t), level.max(0.0).sqrt()]
     };
-    let steps = 100;
+    let steps = 400;
     let mut round = 0.0;
     for i in 0..steps {
         let s = (f64::from(i) + 0.5) / f64::from(steps);
-        let from_boss = small + r * s * s;
-        // (`from_boss` times its step, `2 r s ds`)
-        let weight = 2.0 * r * s / f64::from(steps) * from_boss;
-        let widest = (from_boss * from_boss + e * e - r * r) / (2.0 * from_boss * e);
+        let from_axis = small + width * s * s;
+        // (`from_axis` times its step, `2 width s ds`)
+        let weight = 2.0 * width * s / f64::from(steps) * from_axis;
+        let widest = (from_axis * from_axis + e * e - r * r) / (2.0 * from_axis * e);
         let span = det::acos(widest.min(1.0));
         for j in 0..steps {
             // half the turn: the part is its own mirror image in y
             let a = PI * (f64::from(j) + 0.5) / f64::from(steps);
+            // (upside down for a bore, whose round is under the rolling ball's top)
             let underside = |t: f64| {
-                let gap = from_boss * from_boss + e * e - 2.0 * from_boss * e * det::cos(t - a);
-                centre(t)[2] - (r * r - gap).max(0.0).sqrt()
+                let gap = from_axis * from_axis + e * e - 2.0 * from_axis * e * det::cos(t - a);
+                side * centre(t)[2] - (r * r - gap).max(0.0).sqrt()
             };
             let (mut lo, mut hi) = (a - span, a + span);
             for _ in 0..40 {
@@ -52896,91 +52934,74 @@ fn ball_with_a_rounded_boss_volume(big: f64, small: f64, x: f64, height: f64, r:
             let t = 0.5 * (lo + hi);
             let c = centre(t);
             let p = [
-                x + from_boss * det::cos(a),
-                from_boss * det::sin(a),
-                underside(t),
+                x + from_axis * det::cos(a),
+                from_axis * det::sin(a),
+                side * underside(t),
             ];
             let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
             let to_point = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
-            let to_boss = [-det::cos(t), -det::sin(t), 0.0];
-            let to_ball = c.map(|q| -q / reach);
-            // the boss's side of the direction to the big ball
+            let to_wall = [-det::cos(t), -det::sin(t), 0.0];
+            let to_ball = c.map(|q| -side * q / reach);
+            // the wall's side of the direction to the big ball's surface
             let before_contact =
-                dot(to_point, to_boss) - dot(to_boss, to_ball) * dot(to_point, to_ball) > 0.0;
-            let ball = (big * big - p[0] * p[0] - p[1] * p[1]).sqrt();
-            if before_contact && p[2] > ball {
-                round += (p[2] - ball) * weight;
+                dot(to_point, to_wall) - dot(to_wall, to_ball) * dot(to_point, to_ball) > 0.0;
+            let ball = (big * big - p[0] * p[0] - p[1] * p[1]).max(0.0).sqrt();
+            let thick = side * (p[2] - ball);
+            if before_contact && thick > 0.0 {
+                round += thick * weight;
             }
         }
     }
-    4.0 / 3.0 * PI * big * big * big + boss + 2.0 * PI / f64::from(steps) * round
+    2.0 * PI / f64::from(steps) * round
 }
 
-/// tangency-labs/solidcraft#38667's review: a ball with a joined boss, the edge between them asked
-/// at 6.49 and reduced to fit as `fit: reduce` does it, to the largest size whose body can be
-/// measured. The largest that builds, 2.164, runs 2.2e-4 beside the ball's pole, which the contact
-/// line stops at, the boss's wall being `x - b = 2.16424` from it; 2.157 measured before the round
-/// could get that near, so the size found is no smaller.
+/// tangency-labs/solidcraft#38667's review: a ball with a joined boss, the edge between them
+/// rounded by 6.49, past the ball's pole, which is `x - b = 2.16424` from the boss's wall. The pole
+/// is no end of the ball (tangency-labs/solidcraft#41978), and nothing else ends the round there:
+/// the rolling ball lies outside the ball, and touches the boss at most
+/// `sqrt((R + r)^2 - (x - b - r)^2) = 28.53` up, under its top at 35.77. So it builds at the size
+/// asked, and beside the pole, at 2.157 and 2.164, as before.
 ///
 /// Its volume is the rolling ball's ([`ball_with_a_rounded_boss_volume`]) within 0.01: the sum's
-/// error (0.0012 and, over the boss, 0.0002), the integrator's 1e-8 of 48849 (0.0005) and the
-/// round's own tolerance, 1e-5 over the less than 200 mm^2 it covers (0.002). A size 0.001 off
-/// moves the volume by 0.02.
+/// error (0.0006 and, over the boss, 0.0002), the integrator's 1e-8 of 48997 (0.0005) and the round's
+/// own tolerance, 1e-5 over the less than 800 mm^2 it covers (0.008). A size 0.001 off moves the
+/// volume by 0.045 at 6.49, and by 0.02 beside the pole.
 #[test]
-fn a_ball_s_boss_is_rounded_at_the_largest_size_that_measures() {
+fn a_ball_s_boss_is_rounded_past_the_ball_s_pole() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::session::certifying;
-    use solidcore_ops::{
-        largest_that_serves, make_sphere, with_estimated_sizes, BooleanOp, FitRefusal,
-        FIT_CANDIDATES,
-    };
-    all_fixes();
+    use solidcore_ops::{make_sphere, BooleanOp};
     let (big, small, x) = (22.35870875625092, 6.386892203272083, 8.551133663576195);
     let height = 35.773934010001476;
-    let asked = 6.492724380912335;
-    let round = |r: f64| -> Result<Body, Error> {
-        let ball = make_sphere([0.0; 3], big)?;
-        let boss = make_cylinder([x, 0.0, 0.0], small, height)?;
-        let body = boolean(ball, boss, BooleanOp::Union)?.unwrap();
-        let rim = [x, small, (big * big - x * x - small * small).sqrt()];
-        let picked = [edge_at(&body, rim)];
-        let chain = tangent_chain(&body, None, &picked, &[], 2.0_f64.to_radians())?.members;
-        certifying(false, || {
-            with_estimated_sizes(|| blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled))
-        })?;
-        Ok(body)
-    };
-    let named = |e: &Error| match e {
-        Error::TooLarge { size, .. } if *size > 0.0 => Some(*size),
-        _ => None,
-    };
-    let Err(refused) = round(asked) else {
-        panic!("a round of {asked} builds past the ball's pole")
-    };
-    let search = largest_that_serves(
-        asked,
-        named(&refused),
-        FIT_CANDIDATES,
-        round,
-        |e| match e {
-            Error::TooLarge { .. } => FitRefusal::TooLarge { named: named(e) },
-            _ => FitRefusal::Failed,
-        },
-        |body| Ok(body.mass_properties(1e-8).is_ok()),
-    )
-    .unwrap();
-    let (r, body) = search.found.expect("a size that fits");
-    let case = format!("reduced to {r}");
-    assert!(r >= 2.157 - 1e-9 && r < x - small, "{case}");
-    assert!(body.is_manifold_solid().unwrap(), "{case}");
-    let report = body.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{case}: {report}");
-    let volume = body
-        .mass_properties(1e-8)
-        .unwrap_or_else(|e| panic!("{case}: not measured: {e:?}"))
-        .volume;
-    let want = ball_with_a_rounded_boss_volume(big, small, x, height, r);
-    assert!((volume - want).abs() < 0.01, "{case}: {volume}, not {want}");
+    std::thread::scope(|s| {
+        for r in [2.157, 2.164, 6.492724380912335] {
+            s.spawn(move || {
+                all_fixes();
+                let case = format!("rounded by {r}");
+                let ball = make_sphere([0.0; 3], big).unwrap();
+                let boss = make_cylinder([x, 0.0, 0.0], small, height).unwrap();
+                let body = boolean(ball, boss, BooleanOp::Union).unwrap().unwrap();
+                let rim = [x, small, (big * big - x * x - small * small).sqrt()];
+                let picked = [edge_at(&body, rim)];
+                let chain = tangent_chain(&body, None, &picked, &[], 2.0_f64.to_radians())
+                    .unwrap()
+                    .members;
+                certifying(false, || {
+                    blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                })
+                .unwrap_or_else(|e| panic!("{case}: does not build: {e:?}"));
+                assert!(body.is_manifold_solid().unwrap(), "{case}");
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let volume = body
+                    .mass_properties(1e-8)
+                    .unwrap_or_else(|e| panic!("{case}: not measured: {e:?}"))
+                    .volume;
+                let want = ball_with_a_rounded_boss_volume(big, small, x, height, r);
+                assert!((volume - want).abs() < 0.01, "{case}: {volume}, not {want}");
+            });
+        }
+    });
 }
 
 /// tangency-labs/solidcraft#38667's third part: one rim of a ball of radius 32.139, bored by
