@@ -307,6 +307,35 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
 }
 
 #[test]
+fn a_report_is_never_written_over_a_design() {
+    let dir = Scratch::new("report-over-design");
+    let design = parametric_design(&dir);
+    let saved = std::fs::read(&design).unwrap();
+    let d = design.to_str().unwrap();
+    for args in [
+        vec!["script", d, "--out", d],
+        vec!["eval", d, "--json-out", d],
+        vec!["run", "--in", d, "--json-out", d],
+        vec!["check", d, "--json-out", d],
+        vec!["export-snapshot", d, "--out", d],
+        vec!["icon", "--out", d],
+        vec!["run", "--in", d, "--profile-out", d],
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("which this would replace"), "{args:?}: {message}");
+        assert_eq!(std::fs::read(&design).unwrap(), saved, "{args:?} changed the design");
+    }
+    for name in ["x.sc", "x.SCPRT", "x.scasm", "x.solidcraft", "x.scdwg", "x.scdwgt"] {
+        let file = dir.0.join(name);
+        let output = cli().args(["icon", "--out"]).arg(&file).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("which this would replace"), "{name}");
+        assert!(!file.exists(), "{name}");
+    }
+}
+
+#[test]
 fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
     let dir = Scratch::new("render-existing");
     let design = parametric_design(&dir);
@@ -408,6 +437,43 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
     let run = cli().arg("run").arg(&json_script).arg("--quiet").output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     assert!(planted.exists(), "a .json script runs its file.export");
+}
+
+#[test]
+fn an_out_name_that_cannot_be_written_is_refused_before_the_work() {
+    let scratch = Scratch::new("out-refused-early");
+    let design = parametric_design(&scratch);
+    let good = scratch.0.join("part.stl");
+    // The design is read for neither refusal: one that does not exist is not what is reported.
+    let missing = scratch.0.join("missing.sc");
+    let bad = scratch.0.join("part.xyz");
+    let output = cli().arg("run").arg("--in").arg(&design).arg("--out").arg(&good).arg("--out").arg(&bad).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("part.xyz"));
+    assert!(!good.exists(), "the run wrote one output before refusing the other");
+    for (out, said) in [(scratch.0.join("nowhere").join("view.png"), "there is no folder"), (scratch.0.join("view.jpg"), "ending .png")] {
+        let output = cli().env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&missing).arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(said), "{stderr}");
+    }
+}
+
+#[test]
+fn an_out_name_waits_for_a_script_that_may_install_its_exporter() {
+    let scratch = Scratch::new("out-after-install");
+    let part = scratch.0.join("part.smp");
+    let setup = scratch.0.join("setup.json");
+    // The second spelling is the same command to a JSON reader.
+    for name in ["plugin.install", "plugin\\u002einstall"] {
+        std::fs::write(&setup, format!(r#"[{{"command": "{name}", "params": {{"path": "no-such-plugin"}}}}]"#)).unwrap();
+        for input in [vec!["run".into(), "--in".into(), setup.clone().into_os_string()], vec!["run".into(), setup.clone().into_os_string()]] {
+            let output = cli().args(&input).arg("--out").arg(&part).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains("no-such-plugin") && !stderr.contains("--out"), "{input:?}: {stderr}");
+        }
+    }
 }
 
 #[test]
@@ -809,6 +875,9 @@ fn a_recipe_uses_a_draft_angle_and_a_plane_origin_written_as_text() {
             assert!((v - volume).abs() < 0.01, "{angle}, flipped {flipped}: {v}");
         }
     }
+    // One value in place of three is refused, not taken for the origin.
+    let output = run_with_stdin(&["run", "-"], &box_recipe(json!("5 mm"), &[]).to_string());
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     for origin in [json!([0, 0, 5]), json!([0, 0, "5 mm"]), json!([0, "0 mm", "2 mm + 3 mm"])] {
         let (_, low, high) = built(&box_recipe(origin.clone(), &[]));
         assert!((low - 5.0).abs() < 1e-6 && (high - 15.0).abs() < 1e-6, "{origin}: {low} to {high}");
@@ -831,6 +900,10 @@ fn a_recipe_names_a_value_it_cannot_use() {
         (hole(round(json!([0, 0, "1"])), json!([5, 0, 5])), "`H`: `axis`"),
         (hole(round(json!([0, 0, 1])), json!(["5 mm", 0, 5])), "`H`: `position`"),
         (json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": helix}]}), "`P`: `fit_points`"),
+        (
+            json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": [null, [5, 0, 0]]}]}),
+            "`P`: `fit_points`",
+        ),
     ] {
         std::fs::write(&file, box_recipe(json!([0, 0, 0]), std::slice::from_ref(&feature)).to_string()).unwrap();
         let output = cli().arg("recipe").arg(&file).output().unwrap();

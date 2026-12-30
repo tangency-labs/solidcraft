@@ -3260,6 +3260,28 @@ fn an_intersect_takes_away_a_body_its_tool_only_touches_and_says_so() -> crate::
     Ok(())
 }
 
+/// #41980: an Intersect that names no body takes away a pin its ring clears by 0.001 mm, and does
+/// not say that the two touch; a pin of the hole's own radius, which it does touch, is named. The
+/// ring, 10 mm to the middle of its 2 mm tube, keeps what lies in the 5 x 10 x 10 mm block beside
+/// the pin both times.
+#[test]
+fn an_intersect_does_not_say_that_a_ring_touches_a_pin_it_clears() -> crate::Result<()> {
+    let mut kept = Vec::new();
+    for (radius, touches) in [(7.999, false), (8.0, true)] {
+        let mut s = crate::session();
+        s.execute("solid.cylinder", &json!({"radius":radius,"height":10,"base":[0,0,-5],"body_name":"Pin"}))?;
+        s.execute("solid.box", &json!({"length":5,"width":10,"height":10,"corner":[10,-5,-5],"operation":"new","body_name":"Block"}))?;
+        let r = s.execute("solid.torus", &json!({"major":10,"minor":2,"operation":"intersect"}))?;
+        let said = r.get("warning").and_then(Value::as_str).unwrap_or_default();
+        assert_eq!(said.contains("only touches"), touches, "radius {radius}: {r}");
+        assert_eq!(s.model.state().bodies.len(), 1, "radius {radius}");
+        kept.push(volume(&s, "Block"));
+    }
+    // The part of the ring past x = 10 between y = -5 and 5, by numerical integration.
+    assert!(kept.iter().all(|v| (v - 48.4296).abs() < 1e-3), "{kept:?}");
+    Ok(())
+}
+
 /// #38620: Split Body with a closed tool parts a block along the tip of its notch as a cut does.
 /// The block is the 10 x 4 x 3 one of the test above, its notch's tip along the middle of the
 /// bottom face up to y = 2. The tool is a box round the open end, y < 1. The part inside it is
@@ -9753,6 +9775,66 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
         let state = s.model.state();
         assert_eq!(state.bodies.len(), 1, "{case}");
         let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// Two balls of radius 40 on one centre, turned against each other, each less a wedge between two
+/// planes through Z, joined: the ball less what the two wedges have in common, an angle `w` of it,
+/// `2/3 r^3 (2 pi - w)`. In the first the wedges have nothing in common; in the second the first
+/// wedge ends 2.12 round and the other begins at a quarter turn. A piece's outline between its two
+/// poles was put on the ball so that it turned the wrong way, and both joins were refused ("edge
+/// endpoints within face domain") until #42891.
+#[test]
+fn joined_ball_pieces_whose_outlines_run_between_the_poles() {
+    let (r, pi) = (40.0_f64, std::f64::consts::PI);
+    let piece = |name: &str, axis: [f64; 3], x_dir: [f64; 3], from: f64, turn: f64| {
+        let far: Vec<[f64; 2]> = (0..4)
+            .map(|k| {
+                let (sin, cos) = (from + turn * f64::from(k) / 3.0).det_sin_cos();
+                [10.0 * r * cos, 10.0 * r * sin]
+            })
+            .collect();
+        let points: Vec<[f64; 2]> = std::iter::once([0.0, 0.0]).chain(far).chain([[0.0, 0.0]]).collect();
+        let (half, wedge) = (format!("P{name}"), format!("W{name}"));
+        [
+            ("sketch.create", json!({"name": half, "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": axis}})),
+            ("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]})),
+            ("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": half, "axis": {"origin": [0, 0, 0], "dir": axis}, "angle": "360 deg", "operation": "new", "body_name": name}),
+            ),
+            ("sketch.create", json!({"name": wedge, "plane": {"origin": [0, 0, -5.0 * r], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.line", json!({"points": points, "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": wedge, "distance": 12.0 * r, "operation": "cut", "targets": [name]})),
+        ]
+    };
+    let upright = [0.0, 0.0, 1.0];
+    for (case, a, b, common) in [
+        (
+            "nothing in common",
+            piece("A", upright, [0.5269143652613679, -0.8499183794231124, 0.0], 3.5556777209626493, 2.5504692118657735),
+            piece("B", [0.0, 0.6, 0.8], [0.5139462985906663, 0.6862578883958788, -0.5146934162969091], pi / 2.0, pi / 3.0),
+            0.0,
+        ),
+        (
+            "wedges that overlap",
+            piece("A", upright, [0.4848226239535749, -0.8746124989403995, 0.0], 0.0, 2.1203443646676083),
+            piece("B", [0.6, 0.0, 0.8], [-0.6797915707841364, 0.5272028491998426, 0.5098436780881024], pi / 2.0, pi / 3.0),
+            2.1203443646676083 - pi / 2.0,
+        ),
+    ] {
+        let mut s = crate::session();
+        let join = ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        for (command, params) in a.into_iter().chain(b).chain([join]) {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let want = 2.0 / 3.0 * (r * r * r) * (2.0 * pi - common);
         let got = volume(&s, "A");
         assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
     }
