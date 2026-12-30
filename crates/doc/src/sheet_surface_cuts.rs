@@ -3944,7 +3944,9 @@ fn lost_slot(sk: &SurfaceSheet, dev: &Development, out: &SurfaceSheet, (joint, s
     let JointKind::Bend(bend) = &j.kind else { return None };
     let p = if side == 0 { j.a.panel } else { j.b.panel };
     let (from, place) = (dev.placements.get(j.a.panel).copied().flatten()?, dev.placements.get(p).copied().flatten()?);
-    let (start, stop) = (from.point(j.a.origin + j.a.dir * bend.ends.near.0), from.point(j.a.origin + j.a.dir * bend.ends.near.1));
+    // Where the bend ends on this panel's side: at a torn end the two sides differ.
+    let ends = if side == 0 { bend.ends.near } else { bend.ends.far };
+    let (start, stop) = (from.point(j.a.origin + j.a.dir * ends.0), from.point(j.a.origin + j.a.dir * ends.1));
     let at_end = |trim: &&Trim| {
         let [a, b] = trim.line;
         let at = (a + b) * 0.5;

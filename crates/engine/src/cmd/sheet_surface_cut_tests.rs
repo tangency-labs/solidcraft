@@ -795,7 +795,7 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
 #[test]
 fn a_cut_level_with_a_bend_reliefs_floor_is_cut() {
     let each_mm = 2.0 + PI / 4.0 * (4.0_f64.det_powi(2) - 2.0_f64.det_powi(2)) + 22.0;
-    let cuts = [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0), (0.0, 20.0), (-5.0, 20.0)];
+    let cuts = [(3.0, 20.0), (0.5, 10.0), (3.9, 40.0), (3.99, 20.0), (0.0, 20.0), (-5.0, 20.0)];
     for ((from, to), extruded) in cuts.into_iter().flat_map(|cut| [(cut, false), (cut, true)]) {
         for floor in [35.0, 35.0 + 1e-6] {
             let what = format!("{from} to {to}, y {floor}, extruded {extruded}");

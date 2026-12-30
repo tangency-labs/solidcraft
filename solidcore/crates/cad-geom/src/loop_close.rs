@@ -390,8 +390,9 @@ pub fn without_runs_along(segs: Vec<Seg2>, outline: &[Region2], tol: f64) -> Vec
 /// wall and one face with it), and what lies beside it is open already: closed along the boundary
 /// in one piece, the loop would run over that stretch and back, two areas joined by nothing.
 ///
-/// A part's probe point lies left of the middle of its longest segment, by `step` or by a quarter
-/// of that segment where it is shorter. A chain with no such stretch, or that runs along the
+/// A part's probe point lies left of the middle of its longest segment, by `step`, by a quarter of
+/// that segment or half way to what else bounds the part there, whichever is least: a part can be
+/// narrower than `step`. A chain with no such stretch, or that runs along the
 /// boundary all the way, comes back as it is, with its own probe.
 #[must_use]
 pub fn parted_by_runs(
@@ -400,10 +401,10 @@ pub fn parted_by_runs(
     tol: f64,
     step: f64,
 ) -> Vec<OpenChain> {
-    let edges: Vec<[Vec2; 2]> = boundary_loops(outline)
-        .into_iter()
-        .flatten()
-        .filter_map(|s| match s {
+    let boundary: Vec<Seg2> = boundary_loops(outline).into_iter().flatten().collect();
+    let edges: Vec<[Vec2; 2]> = boundary
+        .iter()
+        .filter_map(|s| match *s {
             Seg2::Line { a, b } => Some([a, b]),
             _ => None,
         })
@@ -461,8 +462,15 @@ pub fn parted_by_runs(
                 .max_by(|s, z| s.length().total_cmp(&z.length()))?;
             let middle = longest.point_at(0.5);
             let along = longest.point_at(0.501) - longest.point_at(0.499);
-            let off = step.min(longest.length() * 0.25) / along.len();
-            let probe = middle + Vec2::new(-along.y, along.x) * off;
+            let left = Vec2::new(-along.y, along.x) * (1.0 / along.len());
+            let ahead = boundary
+                .iter()
+                .chain(segs.iter().filter(|s| !std::ptr::eq(*s, longest)))
+                .map(|s| s.point_at(s.closest_param(middle).clamp(0.0, 1.0)))
+                .filter(|p| left.dot(*p - middle) > tol)
+                .map(|p| p.dist(middle))
+                .fold(f64::INFINITY, f64::min);
+            let probe = middle + left * step.min(longest.length() * 0.25).min(ahead * 0.5);
             (probe.x.is_finite() && probe.y.is_finite()).then_some(OpenChain { segs, probe })
         })
         .collect();
@@ -879,6 +887,19 @@ mod tests {
         for deep in [3.9, 4.1] {
             assert_eq!(parted_by_runs(cut(deep), &notched, 1e-6, 0.05), [cut(deep)]);
         }
+        // A part far narrower than the step keeps its probe inside.
+        let narrow = chain(
+            &[(9.0, 0.0), (9.0, 4.0), (4.99, 4.0), (4.99, 0.0)],
+            (8.0, 1.0),
+        );
+        let parts = parted_by_runs(narrow, &notched, 1e-6, 0.05);
+        let closed = close_chains(&parts, &notched, 1e-3).unwrap();
+        let mut areas: Vec<f64> = closed.loops.iter().map(area).collect();
+        areas.sort_by(f64::total_cmp);
+        assert!(
+            areas.len() == 2 && (areas[0] - 0.04).abs() < 1e-9 && (areas[1] - 12.0).abs() < 1e-9,
+            "{areas:?}"
+        );
     }
 
     /// A probe outside the loop it closes refuses it: a point in the sheet away from the notch,
