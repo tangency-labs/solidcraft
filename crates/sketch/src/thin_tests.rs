@@ -1238,6 +1238,65 @@ fn walls_that_cross_or_meet_have_round_ends_and_corners() {
     }
 }
 
+/// The box around a wall's outlines: least x and y, greatest x and y.
+fn reach(wall: &WallProfile) -> [f64; 4] {
+    let segs = wall.regions.iter().flat_map(|(r, _)| &r.outer.segs);
+    let b = segs.fold(solidcraft_geom::Aabb2::default(), |b, s| b.union(&s.bounds()));
+    [b.min.x, b.min.y, b.max.x, b.max.y]
+}
+
+/// #36496 review: a T whose stem, 25 long, starts in the middle of a bar 40 long. The stem's start
+/// is no free end, so it stays straight and nothing reaches past the bar's far side; the other
+/// three ends are round, half circles of radius 2. The wall is 4 wide, `inside` of it above the bar
+/// and left of the stem: it covers the bar, the stem past the bar's upper side and three half
+/// circles.
+#[test]
+fn the_stem_of_a_t_has_no_round_end_on_the_bar() {
+    let tee = [line([-20.0, 0.0], [20.0, 0.0]), line([0.0, 0.0], [0.0, 25.0])];
+    for (inside, outside) in [(4.0, 0.0), (3.0, 1.0), (1.0, 3.0), (0.0, 4.0)] {
+        let wall = shaped(&tee, inside, outside, WallEnds::Round, WallCorners::Mitre);
+        assert_eq!((wall.regions.len(), wall.rounds.len()), (1, 3), "{inside} {outside}");
+        for (got, want) in reach(&wall).into_iter().zip([-22.0, -outside, 22.0, 27.0]) {
+            close(got, want);
+        }
+        close(covered(&wall), 160.0 + 4.0 * (25.0 - inside) + 6.0 * PI);
+        let mut free: Vec<[f64; 2]> = wall.rounds.iter().map(|r| [r.at.x, r.at.y]).collect();
+        free.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(free, [[-20.0, 0.0], [0.0, 25.0], [20.0, 0.0]]);
+    }
+}
+
+/// The same with a stem that ends on an arc: the upper half of a circle of radius 20, the wall 3
+/// inside and 1 outside it (radii 17 to 21), and a line from its top down to (0, -5), 1 to its left
+/// and 3 to its right. Nothing reaches past radius 21. The wall covers half the ring, the stem below
+/// radius 17 (x from -1 to 3) and three half circles of radius 2.
+#[test]
+fn a_stem_that_ends_on_an_arc_has_no_round_end_there() {
+    let curves = [vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI }], line([0.0, 20.0], [0.0, -5.0])];
+    let wall = shaped(&curves, 3.0, 1.0, WallEnds::Round, WallCorners::Mitre);
+    assert_eq!((wall.regions.len(), wall.rounds.len()), (1, 3));
+    for (got, want) in reach(&wall).into_iter().zip([-21.0, -7.0, 21.0, 21.0]) {
+        close(got, want);
+    }
+    let under = |x: f64| 0.5 * (x * (17.0 * 17.0 - x * x).sqrt() + 17.0 * 17.0 * (x / 17.0).det_asin());
+    close(covered(&wall), 76.0 * PI + 20.0 + under(3.0) - under(-1.0) + 6.0 * PI);
+}
+
+/// Where a stem's straight end would touch the bar in one point, its round stays and joins them: a
+/// stem out from the top of an arc whose wall lies inside it, and one that slants off a line whose
+/// wall lies below it. The round, 2 deep, does not reach through the 4 of the bar.
+#[test]
+fn a_stem_that_would_hang_on_a_point_keeps_its_round() {
+    let arc = [vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI }], line([0.0, 20.0], [0.0, 45.0])];
+    let slant = [line([20.0, 0.0], [-20.0, 0.0]), line([0.0, 0.0], [20.0, 20.0])];
+    for (curves, bottom) in [(&arc, -2.0), (&slant, -4.0)] {
+        assert_eq!(shaped(curves, 4.0, 0.0, WallEnds::Square, WallCorners::Mitre).regions.len(), 2);
+        let wall = shaped(curves, 4.0, 0.0, WallEnds::Round, WallCorners::Mitre);
+        assert_eq!((wall.regions.len(), wall.rounds.len()), (1, 4));
+        close(reach(&wall)[1], bottom);
+    }
+}
+
 /// Nearly a whole circle of radius 10, 2 thick, its ends 1.5 apart: square ends leave it open,
 /// round ones of radius 1 meet, and the wall closes into a ring.
 #[test]

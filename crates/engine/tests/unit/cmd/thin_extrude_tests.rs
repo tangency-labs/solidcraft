@@ -1056,6 +1056,35 @@ fn a_round_ended_wall_tapers() {
     assert_eq!(body_count(&mut s), 1);
 }
 
+/// #36496 review: the stem of a T starts in the middle of the bar, so its end there is not free and
+/// stays straight. The bar, 40 long, lies above its line (`inside`, y from 0 to 4), the stem, 25
+/// long, to the left of its own; the plan is the bar, the stem past it (4 x 21) and three half disks
+/// of radius 2, and does not reach below y = 0. With 3 inside and 1 outside it reaches down to -1.
+#[test]
+fn the_stem_of_a_t_stays_straight_on_the_bar() {
+    use std::f64::consts::PI;
+    for (side, bottom, stem) in [(json!({"side": "inside"}), 0.0, 84.0), (json!({"side": "two_sides", "thickness": 3, "thickness2": 1}), -1.0, 88.0)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["bar"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 25]], "ids": ["stem"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "Path", "thin": true, "thickness": 4, "distance": 10, "name": "Wall", "wall_ends": "round"});
+        p.as_object_mut().unwrap().extend(side.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", p);
+        no_errors(&s, &side.to_string());
+        assert_eq!(body_count(&mut s), 1, "{side}");
+        close(volume(&mut s), (160.0 + stem + 6.0 * PI) * 10.0);
+        let least = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["min"][1].as_f64().unwrap_or(f64::NAN);
+        assert!((least - bottom).abs() < 1e-6, "{side}: {least} for {bottom}");
+        // The three free ends are half cylinders under their own names, the stem's start is none.
+        let faces = wall_faces(&s);
+        let round: Vec<&str> = faces.iter().filter(|(_, shape)| shape.is_some()).map(|(name, _)| name.as_str()).collect();
+        assert_eq!(round, ["F2:wall:bar:end", "F2:wall:bar:start", "F2:wall:stem:end"], "{side}");
+    }
+}
+
 /// #36496 review: a circle of the sketch that the wall's round end happens to run along is not one
 /// of its curves, so the end keeps its name: a line from (0, 0) to (30, 0), 4 thick, and a circle
 /// of radius 2 about its start.

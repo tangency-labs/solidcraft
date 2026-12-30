@@ -34,6 +34,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::loop_corner::{arc_holds, arc_started_at, curve_ends_at, semicircle, side_round};
+use cad_geom::plate_layout::seg_distance;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
@@ -432,8 +433,22 @@ fn union_wall(chains: &[(usize, &Chain)], shape: &WallShape, stray: f64, placed:
     ends.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.angle().total_cmp(&b.2.angle())));
     for group in ends.chunk_by(|a, b| a.0 == b.0) {
         if let [end] = group {
-            if shape.ends == WallEnds::Round {
-                let (from, to) = (end.1 + end.2.perp() * end.3, end.1 - end.2.perp() * end.4);
+            let (from, to) = (end.1 + end.2.perp() * end.3, end.1 - end.2.perp() * end.4);
+            let others = || bands.iter().enumerate().filter(|(k, _)| *k != end.5).map(|(_, band)| band);
+            // An end on another of the wall's curves, as the stem of a T has it, is no free end: a
+            // round there would reach out of the far side of a wall that lies beside its curve.
+            let stays_straight = || {
+                others().find(|band| seg_distance(&band.seg, end.1) <= MERGE_TOL).is_some_and(|band| {
+                    // But where a corner of the straight end hangs short of that wall, above an arc that
+                    // bends away or a line met at a slant, only the round joins the two.
+                    let hangs = |corner: Vec2| {
+                        let on = band.seg.point_at(band.seg.closest_param(corner));
+                        (on - corner).dot(end.2) < -MERGE_TOL && !others().any(|other| other.contains(corner))
+                    };
+                    ![from, to].into_iter().any(hangs)
+                })
+            };
+            if shape.ends == WallEnds::Round && !stays_straight() {
                 let arc = semicircle(from, to);
                 boundary.push(arc);
                 rounds.push(WallRound { arc, at: end.1, end: true });
