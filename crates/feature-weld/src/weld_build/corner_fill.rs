@@ -84,8 +84,8 @@ impl Arm {
     }
 
     /// It on the part moved by `by`, near the origin, without the digits lost where it lay: of a place read `by` off the origin the last
-    /// digits, 8 of the smallest steps there are at that size, say nothing. Read 14 m off (steps of 3e-12), SM10's axes stood 2.3e-13
-    /// apart in height and its radii 4e-13, and what lies inside two such bends the kernel refuses.
+    /// digits, 8 of the smallest steps there are at that size, say nothing. With them SM10, 14 m off, was refused: what lies inside
+    /// both bends is made of two solids whose far ends lie on each other, and whether the kernel makes it hangs on the last digits.
     fn moved(&self, by: P3) -> Self {
         let lost = 8.0 * f64::EPSILON * by.into_iter().fold(1.0_f64, |most, at| most.max(at.abs()));
         let mut steps = 1.0_f64;
