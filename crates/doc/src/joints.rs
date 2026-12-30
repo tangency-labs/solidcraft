@@ -6501,7 +6501,7 @@ mod tests {
     #[test]
     fn named_origin_ids_survive_renaming_saving_and_deletion() {
         let mut doc = Document::default();
-        let origin = JointOrigin::new(0, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let origin = JointOrigin::new(0, Snap::Point { slot_faces: None, point: Vec3::ZERO, z: None, x: None });
         doc.assembly.origins.push(NamedOrigin { id: 0, name: "Seat".into(), origin: origin.clone(), export_frame: false });
         doc.ensure_origin_ids().unwrap();
         let id = doc.assembly.origins[0].id;
@@ -6547,7 +6547,7 @@ mod tests {
         let forward = joint(Snap::BetweenFaces { a: wall("F2:left"), b: wall("F2:right"), snap: Some(Box::new(sketch.clone())) });
         let reverse = joint(Snap::BetweenFaces { a: wall("F2:right"), b: wall("F2:left"), snap: Some(Box::new(sketch)) });
         assert_eq!(seed_key(&forward).unwrap(), seed_key(&reverse).unwrap());
-        assert!(seed_key(&joint(Snap::Point { point: Vec3::ZERO, z: None, x: None })).is_err());
+        assert!(seed_key(&joint(Snap::Point { slot_faces: None, point: Vec3::ZERO, z: None, x: None })).is_err());
         assert_ne!(AmalgamSeed::SavedOrigin { origin: 27 }.key().unwrap(), AmalgamSeed::SavedOrigin { origin: 28 }.key().unwrap());
     }
 
@@ -6557,7 +6557,7 @@ mod tests {
         let joint = |snap| crate::AlignFrame::Origin { origin: Box::new(JointOrigin::new(0, snap)) };
         let wall = |face: &str| FacePick { face: face.into(), pick: Vec3::ZERO };
         for (snap, key) in [
-            (Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top".into()), x: None }, "face:F2:top"),
+            (Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top".into()), x: None, mesh_centre: false }, "face:F2:top"),
             (Snap::Edge { pick: Vec3::ZERO, edge: Some("F2:left|F2:top".into()), face: None, corner: None, axis: None }, "edge:F2:left|F2:top|"),
         ] {
             let error = seed_key(&joint(snap.clone())).unwrap_err().to_string();

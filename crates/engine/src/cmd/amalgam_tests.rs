@@ -169,7 +169,7 @@ fn a_tag_edit_refuses_a_seat_on_another_component() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
-    let snap = solidcraft_doc::joints::Snap::Point { point: cad_values::Vec3::ZERO, z: None, x: None };
+    let snap = solidcraft_doc::joints::Snap::Point { slot_faces: None, point: cad_values::Vec3::ZERO, z: None, x: None };
     let origin = Box::new(solidcraft_doc::joints::JointOrigin::new(occurrence, snap));
     for seat in [AlignFrame::SketchPoint { sketch: solidcraft_doc::SketchId(sketch), point: "o".into() }, AlignFrame::Origin { origin }] {
         let before = s.doc.to_json();
@@ -525,6 +525,7 @@ fn amalgamate_follows_saved_origins_and_accepts_between_faces() {
     let named = s.doc_mut().assembly.origins.iter_mut().find(|o| o.id == origin).unwrap();
     named.name = "Moved seat".into();
     named.origin.snap = solidcraft_doc::joints::Snap::Point {
+        slot_faces: None,
         point: cad_values::Vec3::new(38.0, 25.0, 10.0),
         z: Some(cad_values::Vec3::Z),
         x: Some(cad_values::Vec3::X),

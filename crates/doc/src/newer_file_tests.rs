@@ -105,7 +105,7 @@ fn an_unknown_change_leaves_an_older_designs_joint_origins_where_they_were() {
     use crate::joints::{JointOrigin, NamedOrigin, Snap};
     let mut original = design();
     let snap = Snap::FaceCenter { pick: cad_values::Vec3::new(0.0, 0.0, 5.0), face: None, x: None, mesh_centre: false };
-    original.assembly.origins.push(NamedOrigin { name: "Seat".into(), origin: JointOrigin::new(0, snap), export_frame: false });
+    original.assembly.origins.push(NamedOrigin { id: 0, name: "Seat".into(), origin: JointOrigin::new(0, snap), export_frame: false });
     let marked = |d: &Document| matches!(d.assembly.origins[0].origin.snap, Snap::FaceCenter { mesh_centre: true, .. });
     let mut file = saved(&original);
     for (format, pending, want) in [(98, json!([]), true), (98, json!(["a-later-change"]), true), (FORMAT, json!(["a-later-change"]), false)] {
