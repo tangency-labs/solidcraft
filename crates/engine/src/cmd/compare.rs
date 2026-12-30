@@ -840,6 +840,23 @@ fn is_identical(c: &compare::Comparison, gaps: [Gaps; 2]) -> bool {
     c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0 && gaps == [Gaps::default(); 2]
 }
 
+/// Whether two bodies' surfaces lie within `tolerance` mm of each other everywhere, and how far
+/// apart they are at most.
+pub(super) fn agree(cmd: &str, a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, tolerance: f64) -> Result<(bool, f64)> {
+    let own = CompareOptions::default();
+    let surfaces = [Surface::of(a), Surface::of(b)];
+    let max = surfaces.each_ref().map(|s| if s.mesh_body.is_some() { own.max_points } else { MAX_POINTS });
+    let options = CompareOptions { tolerance, spacing: 0.5, ..own };
+    let each = |n: usize, job: &(dyn Fn(usize) + Sync)| {
+        let jobs: Vec<usize> = (0..n).collect();
+        solidcraft_kernel::for_each_on_threads(&jobs, 16, |i| job(*i));
+    };
+    let Some((c, _, gaps)) = compare_surfaces(cmd, surfaces.each_ref(), max, &options, &each)? else {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    };
+    Ok((is_identical(&c, gaps), c.a_to_b.max.max(c.b_to_a.max)))
+}
+
 fn deviation(d: &compare::Deviation) -> Deviation {
     Deviation { max_mm: d.max, mean_mm: d.mean, at: d.at.into(), area_beyond_mm2: d.beyond_area, area_mm2: d.area, points: d.points }
 }

@@ -255,6 +255,7 @@ pub mod tab_views;
 pub mod tab_windows;
 pub mod terminals;
 pub mod timeline_clipboard;
+pub mod timeline_rebuild;
 pub mod tolerance_stack;
 pub mod ui_prefs;
 pub mod undercuts;

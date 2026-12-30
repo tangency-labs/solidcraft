@@ -570,6 +570,7 @@ mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
+pub mod timeline_rebuild;
 mod tolerance_stack;
 mod undercuts;
 mod varying_size;
@@ -1146,6 +1147,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(clipboard::COMMANDS.iter());
     v.extend(sketch_clipboard::COMMANDS.iter());
     v.extend(script::COMMANDS.iter());
+    v.extend(timeline_rebuild::COMMANDS.iter());
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());

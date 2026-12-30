@@ -412,6 +412,7 @@ const FILE_COMMANDS: &[&str] = &[
     "drawing.save_file",
     "drawing.template.import",
     "drawing.template.save",
+    "import.rebuild_timeline",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",

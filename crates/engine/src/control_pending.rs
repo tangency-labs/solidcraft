@@ -94,6 +94,10 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     if id == "file.export_parts" {
         return if params.get("dry_run").and_then(Value::as_bool) == Some(true) { Effect::ReadsOnly } else { Effect::WritesFile };
     }
+    // The rebuilt design is saved to `path`, or opens in a tab.
+    if id == "import.rebuild_timeline" {
+        return if params.get("path").is_some_and(|p| !p.is_null()) { Effect::WritesFile } else { Effect::Changes };
+    }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {

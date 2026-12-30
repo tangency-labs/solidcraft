@@ -112,6 +112,7 @@ mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
 pub mod model_ref;
+pub use mesh_reconstruct::reconstruct_mesh;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
