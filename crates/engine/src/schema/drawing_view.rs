@@ -160,9 +160,10 @@ impl From<&HiddenBody> for HiddenBodyParam {
 }
 
 impl SnapshotParams {
-    pub fn settings(&self) -> ViewSettings {
+    /// The view's settings, looking along `view`: what its `view` names in the design.
+    pub fn settings(&self, view: ViewDirection) -> ViewSettings {
         ViewSettings {
-            view: self.view.0,
+            view,
             scale: self.scale.map(|s| s.0),
             visual_style: self.visual_style.0,
             reference_style: self.reference_style.0,
@@ -176,10 +177,35 @@ impl SnapshotParams {
 // Each parameter type below reads as the type it wraps, so the contract accepts exactly what the
 // view's settings do; it is there for its schema.
 
-/// Which way the view looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
-#[serde(transparent)]
-pub struct ViewParam(pub ViewDirection);
+/// Which way the view looks: a direction of its own, or the one a named view of the design has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewParam {
+    Toward(ViewDirection),
+    /// The name of one of the design's named views, as `view.save` keeps them.
+    Saved(String),
+}
+
+impl Default for ViewParam {
+    fn default() -> Self {
+        ViewParam::Toward(ViewDirection::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ViewParam, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Saved {
+            saved: String,
+        }
+        let value = Value::deserialize(d)?;
+        if let Ok(Saved { saved }) = Saved::deserialize(&value) {
+            return Ok(ViewParam::Saved(saved));
+        }
+        let direction = ViewDirection::deserialize(value).map_err(|e| serde::de::Error::custom(format!("{e}, or {{saved: a named view's name}}")))?;
+        Ok(ViewParam::Toward(direction))
+    }
+}
 
 impl JsonSchema for ViewParam {
     fn schema_name() -> Cow<'static, str> {
@@ -189,10 +215,11 @@ impl JsonSchema for ViewParam {
         let names: Vec<Value> = NamedView::ALL.iter().filter_map(|v| serde_json::to_value(v).ok()).chain([json!("iso")]).collect();
         let vector = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         json_schema!({
-            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given).",
+            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given); or {saved}: the way the design's named view of that name looks now, without its zoom or perspective.",
             "anyOf": [
                 {"type": "string", "enum": names},
-                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false}
+                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false},
+                {"type": "object", "properties": {"saved": {"type": "string"}}, "required": ["saved"], "additionalProperties": false}
             ]
         })
     }

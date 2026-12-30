@@ -1287,7 +1287,9 @@ impl Drawing {
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
+        require(contents.is_empty(), || {
+            "a broken view can only have linear and angle dimensions for now: remove its other annotations and sketches first".into()
+        })
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
@@ -1317,7 +1319,10 @@ impl Drawing {
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
     /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
+    /// One of a pictorial view is refused in its own words: nothing is projected from it.
     pub fn can_detail(&self, parent: u64) -> Result<()> {
+        let pictorial = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Pictorial { .. }));
+        require(!pictorial, || "not supported yet: a detail view of a pictorial view; one of a base view that looks the same way works".into())?;
         self.can_make_from(parent)
     }
 
