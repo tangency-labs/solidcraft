@@ -112,11 +112,18 @@ fn measured() -> (Drawing, [u64; 3]) {
 
 #[test]
 fn reading_dimensions_together_keeps_order_and_repeated_ids() {
-    let (d, [a, b, c]) = measured();
+    let (mut d, [a, b, c]) = measured();
+    // With no model all three references are lost. Give them distinct text to expose a reordered or repeated result.
+    for dimension in d.dimensions.iter_mut() {
+        let label = format!("dim-{}", dimension.id);
+        Arc::make_mut(dimension).override_text = Some(label);
+    }
     let (doc, model) = (Document::default(), Model::default());
     let read = |ids: &[u64]| doc.resolve_dimensions(&model, &d, ids);
     let ids = [c, b, b, a, c];
     let separate: Vec<_> = ids.iter().flat_map(|id| read(&[*id]).unwrap()).collect();
+    let labels: Vec<_> = separate.iter().map(|r| r.text.as_deref().unwrap()).collect();
+    assert_eq!(labels, ids.map(|id| format!("dim-{id}")));
     assert_eq!(read(&ids).unwrap(), separate);
     assert!(read(&[a, b, 0, c]).is_err());
 }
