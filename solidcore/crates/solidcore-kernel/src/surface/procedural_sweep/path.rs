@@ -669,7 +669,8 @@ impl PathMotion {
     /// The net's parameter at each section: the skin's own. A piece skinned with G1
     /// rescaling has parameters in `[0, 1]` that are the averaged normalised chord lengths of
     /// the sections' control points (`interp_params`, in homogeneous coordinates); a piece
-    /// along which an end of the profile stays put is skinned at the path's parameters
+    /// along which an end of the profile stays put, or whose net that rescaling would fold,
+    /// is skinned at the path's parameters
     /// (`SweepTrace::path_parameters`). The pieces are joined with their parameters shifted
     /// to follow one another, the first unshifted. The map is data (the bound holds for any),
     /// so where the net's own is not these (a wall whose domain does not end where the pieces

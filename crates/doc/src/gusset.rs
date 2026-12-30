@@ -56,18 +56,18 @@ const MAX_LOOPS: usize = 4096;
 const MAX_PIECES: usize = 65536;
 
 /// Resolve the certified support and reconstruct its finite material from trimmed face loops.
-fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Result<SupportData> {
+fn face(doc: &Document, st: &ModelState, component: u64, support: &Support) -> Result<SupportData> {
     let PlaneRef::Face { anchor: Some(anchor), .. } = &support.plane else { return Err(invalid("gusset support must be an attached face")) };
     if member(doc, st, &support.plane)? != support.member {
         return Err(invalid("gusset support's member identity changed"));
     }
-    let plane = doc.resolve_face_anchor(anchor, f.component, st)?;
+    let plane = doc.resolve_face_anchor(anchor, component, st)?;
     let body = st.body(&anchor.target.body).ok_or_else(|| invalid("gusset support body disappeared"))?;
     if body.body.face_count() > 4096 {
         return Err(invalid("gusset support exceeds the 4096-face limit"));
     }
     let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
-    let to_author = anchor.source_to_author(doc, f.component, body)?;
+    let to_author = anchor.source_to_author(doc, component, body)?;
     let to_source = crate::mat_inverse(&to_author).ok_or_else(|| invalid("gusset support placement is not invertible"))?;
     let tolerance = body.body.planar_edges_tolerance().clamp(1e-9, 1e-3);
     let topology = body.body.topology();
@@ -120,6 +120,33 @@ pub(crate) fn length(v: f64, positive: bool, refusal: &str) -> Result<f64> {
     Ok(v)
 }
 
+fn side(placement: Placement) -> geometry::Placement {
+    match placement {
+        Placement::Center => geometry::Placement::Center,
+        Placement::Positive => geometry::Placement::Positive,
+        Placement::Negative => geometry::Placement::Negative,
+    }
+}
+
+/// The sizes `wanted` with each leg and the thickness made no larger than fits on `supports`,
+/// for a gusset added to `component` in the design as it is in `st` (#36486). `None` when smaller
+/// ones don't help.
+///
+/// # Errors
+/// Supports no gusset stands on.
+pub fn largest_sizes(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    supports: [&Support; 2],
+    wanted: geometry::Dimensions,
+    placement: Placement,
+) -> Result<Option<geometry::Dimensions>> {
+    let [a, b] = supports;
+    let (a, b) = (face(doc, st, component, a)?, face(doc, st, component, b)?);
+    solidcraft_feature_frames::frames_route::gusset_largest_sizes([&a, &b], wanted, side(placement)).map_err(geometry_error)
+}
+
 /// Validate persistent supports and create the operation's independent plate in the author frame.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
     let FeatureKind::FrameGusset { supports, leg1, leg2, thickness, relief, clip, offset, placement } = &f.kind else {
@@ -129,7 +156,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     if a.plane == b.plane {
         return Err(invalid("select two different support faces"));
     }
-    let (a, b) = (face(doc, st, f, a)?, face(doc, st, f, b)?);
+    let (a, b) = (face(doc, st, f.component, a)?, face(doc, st, f.component, b)?);
     let refusal = "gusset sizes must be 0.01…1e6 mm; offsets must be finite and within 1e6 mm";
     let value = |e: &Expr, positive| length(crate::eval::val(vals, e, Kind::Length)?, positive, refusal);
     let dimensions = geometry::Dimensions {
@@ -140,12 +167,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         clip: value(clip, false)?,
         offset: value(offset, false)?,
     };
-    let placement = match placement {
-        Placement::Center => geometry::Placement::Center,
-        Placement::Positive => geometry::Placement::Positive,
-        Placement::Negative => geometry::Placement::Negative,
-    };
-    let prepared = solidcraft_feature_frames::frames_route::gusset_prepare([&a, &b], dimensions, placement).map_err(geometry_error)?;
+    let prepared = solidcraft_feature_frames::frames_route::gusset_prepare([&a, &b], dimensions, side(*placement)).map_err(geometry_error)?;
     let mut bodies = solidcraft_kernel::extrude(&prepared.plane, &[prepared.profile], prepared.start, prepared.end)?;
     let body = bodies.pop().filter(|_| bodies.is_empty()).ok_or_else(|| invalid("gusset must be one solid"))?;
     let name = gusset_name(st, f);
