@@ -2449,7 +2449,7 @@ mod native {
         let spot = s.selection[0].clone();
         assert!(s.is_face_spot(&spot));
         s.execute("plugin.run", &args(json!([spot]))).unwrap();
-        assert_eq!(s.selection, [spot.clone()]);
+        assert_eq!(s.selection, std::slice::from_ref(&spot));
         assert!(!s.is_face_spot(&spot));
 
         // Select All can hold every body with an empty list of named picks.
