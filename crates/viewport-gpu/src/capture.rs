@@ -372,7 +372,7 @@ impl Capturer {
             res?
         };
         state.active_sequences.push(seq_key);
-        let template = frame_with_slot_at(scene, &Camera::default(), [width, height], seq_key, slot, None, origin);
+        let template = frame_with_slot(scene, &Camera::default(), [width, height], seq_key, slot, None, origin);
         Ok(CaptureSequence { capturer, seq_key, origin, radius: scene.radius, transparent: scene.transparent, width, height, template, targets })
     }
 
@@ -776,7 +776,7 @@ fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
 }
 
 /// Pick a nearby origin for a retained sequence scene when its finite bounds sit far from zero.
-fn scene_origin_for_bounds(scene: &Scene) -> Vec3 {
+pub fn scene_origin_for_bounds(scene: &Scene) -> Vec3 {
     let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
     for m in &scene.meshes {
         for p in &m.mesh.positions {
@@ -804,10 +804,12 @@ fn frame(scene: &Scene, cam: &Camera, size: [u32; 2], key: u64, access: Option<A
 }
 
 fn frame_at(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, access: Option<AccessMap>, origin: Vec3) -> Frame {
-    frame_with_slot_at(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene, origin)))), access, origin)
+    frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene, origin)))), access, origin)
 }
 
-fn frame_with_slot_at(
+/// Build a camera frame using the caller's upload slot so a model view can navigate
+/// a captured scene without rebuilding its geometry each time.
+pub fn frame_with_slot(
     scene: &Scene,
     cam: &Camera,
     [width, height]: [u32; 2],

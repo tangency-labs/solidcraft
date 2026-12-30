@@ -883,6 +883,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             ],
         ),
         Item::sep(),
+        row("export_scad", tr!(app, "file_menu.openscad"), "", "export", shown),
         row("export_json", tr!(app, "file_menu.design_json"), "", "export", shown),
     ];
     let plugin_exports = crate::plugin_slots::export_slots(app)
@@ -1043,6 +1044,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
+        "export_scad" => FileAction::Export("scad").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
@@ -1270,6 +1272,13 @@ pub(crate) fn download_design(app: &mut SolveApp) {
 }
 
 pub(crate) fn export(app: &mut SolveApp, ext: &str) {
+    // These formats write bodies, and `file.export` refuses them without one: say so before
+    // asking for options or a file, in its words. Not SDF: it writes the links and joints too,
+    // as URDF and MJCF do, so a design without bodies has something to export.
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm") && app.session.model.state().bodies.is_empty() {
+        app.set_status("nothing to export: the design has no bodies", true);
+        return;
+    }
     match ext {
         // MJCF is saved as the usual `.xml`, which alone does not name the format.
         "mjcf" => export_as(app, "xml", Some("mjcf")),
@@ -5188,6 +5197,40 @@ mod header_report_tests {
         assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
     }
 
+    /// A format that writes bodies is refused on a design with none before anything is asked, in
+    /// the words `file.export` refuses it with.
+    #[test]
+    fn an_export_with_no_bodies_to_write_is_refused_before_anything_is_asked() {
+        let mut h = crate::scenario::Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = asked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            seen.set(seen.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        for ext in ["step", "igs", "obj", "glb", "usd", "3dm"] {
+            h.app.status = None;
+            crate::toolbar::export(&mut h.app, ext);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{ext}: no file asked for");
+            assert!(h.app.dialog.is_none(), "{ext}: no options asked for");
+            let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(said, Some(("nothing to export: the design has no bodies".to_string(), true)), "{ext}");
+            let refused = h.app.session.execute("file.export", &json!({"path": h.dir.join(format!("empty.{ext}"))})).unwrap_err().to_string();
+            assert!(refused.contains("nothing to export: the design has no bodies"), "{ext}: {refused}");
+        }
+        // SDF writes a model of a design without bodies, so its options are asked for as before.
+        crate::toolbar::export(&mut h.app, "sdf");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::SdfExport(_))));
+        let model = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &h.dir.join("empty").to_string_lossy());
+        h.app.session.execute("file.export", &model).unwrap();
+        assert!(h.dir.join("empty").join("model.sdf").is_file());
+        h.app.dialog = None;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        crate::toolbar::export(&mut h.app, "step");
+        assert_eq!(asked.get(), 1, "with a body the file is asked for, as before");
+    }
+
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
     /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
     /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
@@ -5635,7 +5678,7 @@ mod header_report_tests {
                 || item.id.starts_with("file.insert_")
                 || matches!(
                     item.id.as_str(),
-                    "export_json" | "export_iges" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
+                    "export_json" | "export_iges" | "export_scad" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
                 )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
@@ -7448,6 +7491,35 @@ mod dropdown_tests {
         h.frames(3);
         assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
         assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
+    }
+
+    /// A large icon's tooltip says what the command does under its name, as its row in the list does: with a
+    /// shortcut, without one, and in another language (#33801).
+    #[test]
+    fn a_grid_icons_tooltip_shows_the_commands_help() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains(expected),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        for (language, grid) in [("en", false), ("en", true), ("de", true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.call("ui.prefs", json!({"language": language, "ribbon_icon_grid": grid}));
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            for id in ["solid.extrude", "solid.dome"] {
+                let at = crate::scenario::handle_at(&format!("dropdown:{id}")).expect(id);
+                h.step(&json!({"move":[at.x, at.y]})).unwrap();
+                h.frames(60);
+                let help = h.app.tr_by_id(&format!("help.{id}")).to_owned();
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &help)), "{language}, large icons {grid}: {id} shows {help:?}");
+            }
+        }
     }
 
     /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
@@ -9987,6 +10059,35 @@ mod ribbon_label_tests {
             assert_eq!(ja.label(comp.label), "新規コンポーネント");
         });
         output.textures_delta.clear();
+    }
+
+    /// #22947: in a Chinese interface the ribbon's tab labels read centred in their tabs. A Chinese
+    /// face leads the row with a metrics box taller than its glyphs, so centring that box alone
+    /// leaves the glyphs high.
+    #[test]
+    fn chinese_ribbon_tab_labels_read_centred_in_their_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "zh".into();
+        h.app.home.open = false;
+        crate::fonts::setup_fonts_for(&h.ctx, "zh", &h.app.preferences.ui_font);
+        h.frames(3);
+        for tab in crate::workspace::TABS {
+            let tab_rect = crate::scenario::rect_of(&format!("toolbar_tab:{tab}")).unwrap_or_else(|| panic!("{tab} is drawn"));
+            let label = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if tab_rect.contains(text.pos + text.galley.size() / 2.0) => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{tab}'s label"));
+            // A capital in the label's font, laid out alone: where its ink sits in a row.
+            let font = label.galley.job.sections[0].format.font_id.clone();
+            let job = egui::text::LayoutJob::single_section("H".to_owned(), egui::TextFormat::simple(font, Color32::WHITE));
+            let probe = h.ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let ink = label.pos.y + probe.mesh_bounds.center().y;
+            assert!((ink - tab_rect.center().y).abs() <= 0.5, "{tab}: the label's ink at {ink}, the tab's middle at {}", tab_rect.center().y);
+        }
     }
 }
 
