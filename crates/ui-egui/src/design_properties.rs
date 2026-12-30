@@ -170,7 +170,7 @@ fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
     match result {
         Ok(_) => true,
         Err(e) => {
-            d.refuse(e);
+            d.refuse(if d.edits_component() { crate::i18n::tr_engine_error(&e) } else { e });
             false
         }
     }
@@ -1706,14 +1706,34 @@ mod tests {
         let i = super::part_keys().position(|k| k == "bom_quantity").unwrap();
         assert_eq!(d.fields[i], "span");
         let before = h.app.session.undo.len();
-        for bad in ["missing_span", "span * span", "90 deg"] {
+        let _language = solidcraft_ui_text::scope("de");
+        let bounds = tr!("bom.amount.error.range", lower = "0", upper = "1e9");
+        let mass_volume = tr!("bom.amount.error.mass_volume").to_string();
+        let angle = tr!("ui.angle");
+        for (bad, expected) in [
+            ("missing_span", tr!("bom.amount.error.parameter", name = "missing_span")),
+            ("span * span", tr!("bom.amount.error.area").to_string()),
+            ("90 deg", tr!("bom.amount.error.unit", unit = angle)),
+            ("span + 90 deg", tr!("bom.amount.error.incompatible", first = tr!("ui.length"), second = angle)),
+            ("0", bounds.clone()),
+            ("1000000001", bounds),
+            ("50 g", mass_volume.clone()),
+            ("span * span * span", mass_volume),
+        ] {
             d.fields[i] = bad.into();
             let reason = crate::bom_panel::quantity_preview(&h.app.session.doc, bad).unwrap_err();
             assert!(!reason.is_empty());
+            assert_eq!(reason, expected, "{bad}");
             if bad == "missing_span" {
                 assert!(reason.contains(bad), "{reason}");
             }
+            // New Component removes the command prefix before showing its diagnostic.
+            let error = h.app.session.execute("component.create", &json!({"virtual":true,"bom_quantity":bad})).unwrap_err().to_string();
+            let detail = error.strip_prefix("invalid parameters for `component.create`: ").unwrap();
+            assert_eq!(crate::i18n::tr_diagnostic(detail), expected, "{error}");
+            assert_eq!(crate::i18n::tr_engine_error(&error), expected, "{error}");
             assert!(!super::apply(&mut h.app, &mut d));
+            assert_eq!(d.error.as_deref(), Some(expected.as_str()), "{bad}");
             assert_eq!(h.app.session.undo.len(), before);
         }
         d.fields[i] = "2 * span".into();

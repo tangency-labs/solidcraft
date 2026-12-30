@@ -157,7 +157,7 @@ pub(crate) fn quantity_preview(doc: &solidcraft_engine::doc::Document, expressio
     metadata::check_text(metadata::BOM_QUANTITY, expression)
         .and_then(|()| bom::amount(doc, expression))
         .map(amount_label)
-        .map_err(|e| crate::i18n::tr_diagnostic(&e.to_string()))
+        .map_err(|e| crate::i18n::tr_quantity_error(&e.to_string()))
 }
 
 /// As in the CSV, a count alone needs no additional quantity. An explicit null is different.
@@ -440,19 +440,29 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         widths
     });
     let m = |idx: usize| manual.get(idx).copied().flatten();
-    // Give placements room in a narrow panel. The description still takes the spare width.
-    let description_min = if available < t.form_card_width { t.control_height } else { ui_kit::ContentWidth::label(ui, "Description") + t.space_4 };
-    let columns = vec![
+    let description_min = ui_kit::ContentWidth::label(ui, "Description") + t.space_4;
+    let placements = tr!("bom.column.placements");
+    let short = tr!("bom.column.quantity");
+    let mut columns = vec![
         ui_kit::Column::new(tr!("bom.column.item"), 0.0).min_content_width(item_width.min(t.control_height * 2.0)).manual_width(m(0)),
         ui_kit::Column::new("Part number", 0.0).min_content_width(part_width.min(available * 0.3)).manual_width(m(1)),
         ui_kit::Column::new("Description", 1.0).flex().min_content_width(description_min).manual_width(m(2)),
-        ui_kit::Column::new(tr!("bom.column.placements"), 0.0).min_content_width(count_width.min(t.control_height * 2.0)).manual_width(m(3)),
+        ui_kit::Column::new(placements, 0.0).min_content_width(count_width.min(t.control_height * 2.0)).manual_width(m(3)),
+    ];
+    // Keep Description readable. If the first four columns would scroll the count out
+    // of view, use the previous Qty width and explain what it counts on hover.
+    let table_width = available.min((ui.clip_rect().right() - ui.cursor().left() - t.space_12 * 2.0).max(0.0));
+    let compact = ui_kit::table_min_width(ui, &columns) > table_width;
+    if compact && let Some(count) = columns.last_mut() {
+        *count = ui_kit::Column::new(short, 0.0).min_content_width(count_width.min(t.control_height * 2.0)).manual_width(m(3));
+    }
+    columns.extend([
         ui_kit::Column::new(tr!("ui.quantity"), 0.0).min_content_width(qty_width).manual_width(m(4)),
         ui_kit::Column::new(tr!("bom.column.revision"), 0.0).min_content_width(rev_width.min(cap)).manual_width(m(5)),
         ui_kit::Column::new(tr!("bom.column.definition"), 0.0).min_content_width(def_width.min(cap)).manual_width(m(6)),
         ui_kit::Column::new("Material", 0.0).min_content_width(mat_width.min(cap)).manual_width(m(7)),
         ui_kit::Column::new(tr!("ui.design_properties.finish"), 0.0).min_content_width(finish_width.min(cap)).manual_width(m(8)),
-    ];
+    ]);
     let keys = COLUMN_KEYS.to_vec();
     // Every column stays reachable: a narrow panel scrolls the table sideways.
     // Inline labels retain native text selection and copying; only parent items pick a part.
@@ -471,9 +481,15 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
         }
     };
     ui.scope(|ui| {
-        ui.set_max_width(available.min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
+        ui.set_max_width(table_width);
         ui_kit::table_custom(ui, "bom", &columns, tr!("manage.empty"), |ui, table| {
-            table.headers_resizable(ui, width_key, |_, _| false);
+            table.headers_resizable(ui, width_key, |ui, column| {
+                if compact && column == 3 {
+                    ui_kit::text(ui, short, ui_kit::Text::Inline).backing_on_hover_text(placements);
+                    return true;
+                }
+                false
+            });
             for (i, row) in rows.iter().enumerate() {
                 let editable = row["components"].as_array().is_some_and(|c| !c.is_empty());
                 let picked = editable && d.picked == Some(i);
@@ -944,14 +960,15 @@ mod tests {
             let content = solidcraft_ui_registry::count_of("dialog:table:bom:content_width").unwrap() as f32;
             assert!(viewport.width() <= width, "the card stays inside the panel: {viewport:?}");
             assert!(content + 1.0 >= viewport.width(), "the table is never narrower than its card: {width}, {content}, {viewport:?}");
-            for column in ["Placements", "Quantity", "Rev", "Definition"] {
+            let count_heading = if width <= 280.0 { "Qty" } else { "Placements" };
+            for column in [count_heading, "Quantity", "Rev", "Definition"] {
                 assert!(solidcraft_ui_registry::rect_of(&format!("dialog:column:bom:{column}")).is_some(), "{column} stays reachable at {width}");
             }
             let item = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Item").unwrap();
             let picker = solidcraft_ui_registry::rect_of("dialog:list:0").unwrap();
             assert!(item.contains_rect(picker), "the item picker fits its cell");
             assert!((item.right() - picker.right()).abs() < 1.0, "item numbers align to the right");
-            let placements = solidcraft_ui_registry::rect_of("dialog:table:bom:0:cell:Placements").unwrap();
+            let placements = solidcraft_ui_registry::rect_of(&format!("dialog:table:bom:0:cell:{count_heading}")).unwrap();
             let value = solidcraft_ui_registry::rect_of("dialog:inline:12").unwrap();
             assert!((placements.right() - value.right()).abs() < 1.0, "count is right aligned: {placements:?}, {value:?}");
             let other = solidcraft_ui_registry::rect_of("dialog:inline:34").unwrap();
@@ -960,7 +977,7 @@ mod tests {
             let mut truncated_description = false;
             for shape in &painted {
                 if let egui::Shape::Text(text) = &shape.shape {
-                    if text.galley.text() == "Description" && width >= 420.0 {
+                    if text.galley.text() == "Description" {
                         assert!(!text.galley.elided, "the Description header keeps its full label");
                     }
                     if text.galley.text().starts_with("Socket head cap screw") {
@@ -1058,8 +1075,11 @@ mod tests {
                 let [x, y] = h.widget(label).unwrap();
                 assert!(panel.contains(egui::pos2(x as f32, y as f32)), "{label} stays inside the whole panel at {width}");
             }
-            let placements = solidcraft_ui_registry::rect_of("dialog:column:bom:Placements").unwrap();
+            let count_heading = if width == 280 { "Qty" } else { "Placements" };
+            let placements = solidcraft_ui_registry::rect_of(&format!("dialog:column:bom:{count_heading}")).unwrap();
             assert!(viewport.expand(1.0).contains_rect(placements), "the placement count is visible at panel width {width}");
+            let count = solidcraft_ui_registry::rect_of("dialog:inline:3").unwrap();
+            assert!(count.left() >= placements.left() - 1.0 && count.right() <= placements.right() + 1.0, "three plate placements fit at {width}");
             let part = solidcraft_ui_registry::rect_of("dialog:column:bom:Part number").unwrap();
             assert!(viewport.expand(1.0).contains_rect(part), "part numbers are visible at panel width {width}");
             if width == 900 {

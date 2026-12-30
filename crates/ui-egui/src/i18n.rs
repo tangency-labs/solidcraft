@@ -240,6 +240,58 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// The two component commands name the field. The dialog strips the command prefix,
+/// while the live preview gets the underlying DocError directly.
+fn bom_quantity_hint(locale: Locale, text: &str) -> Option<String> {
+    let detail = text
+        .strip_prefix("invalid parameters for `component.create`: ")
+        .or_else(|| text.strip_prefix("invalid parameters for `component.metadata.set`: "))
+        .unwrap_or(text);
+    bom_quantity_reason(locale, detail.strip_prefix("`bom_quantity`: ")?)
+}
+
+pub(crate) fn tr_quantity_error(reason: &str) -> String {
+    bom_quantity_reason(solidcraft_ui_text::locale(), reason).unwrap_or_else(|| tr_diagnostic(reason))
+}
+
+/// Match only messages produced by bom::amount and its expression evaluator. Keep
+/// names, bounds and compound dimensions verbatim. Other diagnostics retain their own wording.
+fn bom_quantity_reason(locale: Locale, reason: &str) -> Option<String> {
+    let dimension = |kind: &str| match kind {
+        "a length" => Some(tr!(locale, "ui.length")),
+        "an angle" => Some(tr!(locale, "ui.angle")),
+        "an area" => Some(tr!(locale, "Area")),
+        "a mass" => Some(tr!(locale, "Mass")),
+        "a volume" => Some(tr!(locale, "Volume")),
+        _ => None,
+    };
+    match reason {
+        "not supported yet: area quantities" => return Some(tr!(locale, "bom.amount.error.area").into()),
+        "not supported yet: mass and volume quantities" => return Some(tr!(locale, "bom.amount.error.mass_volume").into()),
+        _ => {}
+    }
+    if let Some(bounds) = reason.strip_prefix("a quantity is above ")
+        && let Some((lower, upper)) = bounds.split_once(" and at most ")
+        && [lower, upper].iter().all(|n| n.parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        return Some(tr!(locale, "bom.amount.error.range", lower = lower, upper = upper));
+    }
+    if let Some(kind) = reason.strip_prefix("a quantity is a number of pieces or a length, not ") {
+        let unit = dimension(kind).or_else(|| kind.strip_prefix("a value in "))?;
+        return Some(tr!(locale, "bom.amount.error.unit", unit = unit));
+    }
+    let expression = reason.strip_prefix("expression: ")?;
+    if let Some(name) = expression.strip_prefix("unknown parameter `").and_then(|s| s.strip_suffix('`'))
+        && !name.is_empty()
+        && !name.contains('`')
+    {
+        return Some(tr!(locale, "bom.amount.error.parameter", name = name));
+    }
+    let operands = expression.strip_prefix("cannot add ").or_else(|| expression.strip_prefix("cannot subtract "))?;
+    let (a, b) = operands.split_once(" and ")?;
+    Some(tr!(locale, "bom.amount.error.incompatible", first = dimension(a)?, second = dimension(b)?))
+}
+
 /// Only the hint after the body's name is translated. The name itself may be
 /// identical to the English hint, and the kernel's explanation follows it.
 fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
@@ -781,7 +833,7 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
-        if let Some(message) = tessellation_hint(self, text) {
+        if let Some(message) = bom_quantity_hint(self, text).or_else(|| tessellation_hint(self, text)) {
             return message;
         }
         if let Some(message) = airfoil_binary_hint(self, text) {
@@ -1013,7 +1065,7 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = tessellation_hint(locale, text) {
+    if let Some(message) = bom_quantity_hint(locale, error).or_else(|| tessellation_hint(locale, text)) {
         return message;
     }
     if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
@@ -1284,6 +1336,27 @@ mod tests {
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn bom_quantity_diagnostics_keep_names_and_bounds_and_leave_unrelated_errors_alone() {
+        install();
+        let _language = scope("de");
+        let message = "`bom_quantity`: expression: unknown parameter `span_42`";
+        assert_eq!(super::tr_diagnostic(message), "Unbekannter Parameter `span_42`.");
+        let range = super::tr_diagnostic("`bom_quantity`: a quantity is above 0 and at most 1e9");
+        assert!(range.contains("größer als 0") && range.contains("1e9"), "{range}");
+        let compound = super::tr_quantity_error("a quantity is a number of pieces or a length, not a value in length^-3·mass");
+        assert!(compound.contains("Stückzahl") && compound.contains("length^-3·mass"), "{compound}");
+        for other in [
+            "expression: unknown parameter `span_42`",
+            "`bom_quantity`: expression: division by zero",
+            "invalid parameters for `other`: `bom_quantity`: not supported yet: area quantities",
+            "`bom_quantity`: a quantity is above ground and at most level",
+        ] {
+            assert_eq!(super::tr_diagnostic(other), other);
+            assert_eq!(super::tr_engine_error(other), other);
+        }
     }
 
     #[test]
