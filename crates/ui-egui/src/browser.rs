@@ -4991,11 +4991,24 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
 }
 
-/// Whether a saved section is on show: the section has its planes, and they cut (or come back
-/// with the hidden Analysis folder).
+/// The eye is on only if every plane saved as visible cuts now or returns with
+/// the Analysis folder. A removed plane is absent from both live lists.
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
-    let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
+    let s = &app.session;
+    let Some(saved) = s.doc.saved_sections.iter().find(|x| x.name == name) else { return false };
+    let mut visible = saved.planes.iter().filter(|p| !p.hidden).peekable();
+    visible.peek().is_some()
+        && visible.all(|p| {
+            s.section.iter().chain(&s.section_hidden).any(|c| {
+                // A slot can be reused. Attached planes follow their source even when
+                // the view moves a part away from its position in the design.
+                let matches = match s.section_sources.get(&c.id) {
+                    Some(&source) => p.attachment.is_some() && source == (saved.id, p.id) && s.section_slices.get(&c.id).copied() == p.slice,
+                    None => p.attachment.is_none() && crate::dialogs::same_plane(app, c, p),
+                };
+                matches && section_plane_shown(app, c.id)
+            })
+        })
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.
@@ -6577,7 +6590,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
+    let window = painter.ctx().viewport_id();
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -6610,7 +6624,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
-    crate::dim_view::set_model_drawn(drawn);
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, drawn);
 }
 
 /// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
@@ -6689,7 +6703,9 @@ pub(crate) fn sketch_dims(
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
-        let col = if failing.contains(&c.id) {
+        let col = if annotation && crate::model_gdt::dimension_picked(app, id, &c.id) {
+            tk.accent
+        } else if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)

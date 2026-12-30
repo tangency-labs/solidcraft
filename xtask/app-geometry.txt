@@ -538,7 +538,7 @@ crates/engine/src/cmd/face.rs:face_groups dot=1
 crates/engine/src/cmd/face.rs:face_is_planar dot=1
 crates/engine/src/cmd/face.rs:sketch_of_face dot=1
 crates/engine/src/cmd/face.rs:sketch_of_faces dot=1
-crates/engine/src/cmd/features.rs:Session::mirror_meets cross=2,dot=1,normalized=2
+crates/engine/src/cmd/features.rs:Session::mirror_contact cross=2,dot=1,normalized=2
 crates/engine/src/cmd/features.rs:auto_operation_in dot=2
 crates/engine/src/cmd/features.rs:axis_dir_form normalized=1
 crates/engine/src/cmd/features.rs:axis_line_exprs normalized=1
@@ -609,7 +609,6 @@ crates/engine/src/cmd/print_face.rs:turn_down components=1,cross=4,dot=1
 crates/engine/src/cmd/render.rs:scene triangles=1
 crates/engine/src/cmd/render/staging.rs:backdrop components=2
 crates/engine/src/cmd/render/transmission.rs:certify_box triangles=2
-crates/engine/src/cmd/section.rs:change dot=1
 crates/engine/src/cmd/section.rs:plane normalized=1
 crates/engine/src/cmd/sheet.rs:bend_note normalized=1
 crates/engine/src/cmd/silhouette.rs:outline dot=5,triangles=2
