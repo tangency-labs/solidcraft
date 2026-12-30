@@ -57,6 +57,18 @@ pub struct HeldMesh {
 /// and vertices it has and how they bound each other, with no geometry. The router numbers it
 /// into the record's canonical order (`docs/native-brep.md`, "Canonical order") by walking it,
 /// so a kernel's ids and the order of these lists never reach a name.
+///
+/// No edge of a solid is used more than twice. A kernel that keeps one edge where more faces meet
+/// lists it as several, each with an id of its own:
+///
+/// 1. Where two solids touch along an edge, each has its own copy of the edge and of its end
+///    vertices, also when the kernel keeps both in one shell.
+/// 2. Where one solid touches itself along an edge, the faces are paired across the material: each
+///    wedge has an edge of its own. If a face would then lie on two of these edges, the faces are
+///    paired across the empty space instead, as long as that avoids it. The end vertices stay
+///    shared.
+/// 3. In a sheet, the first two uses keep the edge, and every further one has a boundary edge of
+///    its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeldTopology {
     /// The regions, the infinite region first.
@@ -1996,11 +2008,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The closed solid with the faces `faces`, which may touch itself. Where four faces meet along a
-    /// straight edge, each two of them around one wedge of material get an edge of their own, or all
-    /// four use one edge: who counts an edge's faces has to expect four. Where faces meet at a point
-    /// in groups that share no edge, each group gets a vertex of its own. A face whose loops meet at
-    /// a vertex has them as one loop through it. Held by this kernel, without a history:
-    /// [`HeldSewn::from`] says what its faces were made from. `None`: the router runs solidcore's.
+    /// straight edge, each two of them around one wedge of material get an edge of their own. Where
+    /// faces meet at a point in groups that share no edge, each group gets a vertex of its own. A face
+    /// whose loops meet at a vertex has them as one loop through it. Held by this kernel, without a
+    /// history: [`HeldSewn::from`] says what its faces were made from. `None`: the router runs
+    /// solidcore's.
     fn sew_touching(&self, _faces: &[crate::op_values::FaceSpec]) -> Option<Result<HeldSewn, BackendError>> {
         None
     }

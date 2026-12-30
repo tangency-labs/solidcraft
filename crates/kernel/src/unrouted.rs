@@ -1718,6 +1718,70 @@ mod tests {
         });
     }
 
+    /// The straight upright edges of `b` over (`x`, `y`): for each the faces it bounds, once for each
+    /// use, and its end vertices, in order.
+    fn upright_edges(b: &Body, x: f64, y: f64) -> Vec<(Vec<usize>, Vec<u32>)> {
+        let over = |p: &Vec3| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+        let edges = b.edge_faces_and_points();
+        let at = edges.iter().enumerate().filter(|(_, (_, points))| !points.is_empty() && points.iter().all(over));
+        at.map(|(e, _)| {
+            let mut ends = b.topology().edge_vertices(e).expect("its ends").to_vec();
+            ends.sort_unstable();
+            (b.topology().edge_uses(e).into_iter().flatten().map(|u| u.face as usize).collect(), ends)
+        })
+        .collect()
+    }
+
+    /// Runs `check` on solidcore and in work on solidcore behind another kernel's interface.
+    fn on_both_kernels(check: impl Fn(&str)) {
+        check("solidcore");
+        #[cfg(feature = "backend-loopback")]
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel)).run(|| check("loopback"));
+    }
+
+    /// Two solids touching along an edge each have an edge and end vertices of their own there: two
+    /// blocks have 24 edges and 16 vertices, not 23 and 14 ([`solidcraft_kernel_api::HeldTopology`]).
+    #[test]
+    fn two_solids_touching_along_an_edge_share_neither_it_nor_its_ends() {
+        on_both_kernels(|on| {
+            let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+            let boxed = |a: Vec3, b: Vec3| crate::box_solid(a, b).expect("a box");
+            let cut = |a: &Body, b: &Body| crate::boolean(a, b, BoolOp::Cut).expect("cut").expect("something left");
+            // Two opposite quarters cut off a slab.
+            let slab = boxed(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0));
+            let made = cut(&slab, &boxed(v(10.0, -1.0, -1.0), v(21.0, 10.0, 11.0)));
+            let made = cut(&made, &boxed(v(-1.0, 10.0, -1.0), v(10.0, 21.0, 11.0)));
+            assert_eq!((made.shell_count(), made.face_count(), made.edge_count(), made.vertex_count()), (2, 12, 24, 16), "{on}");
+            let edges = upright_edges(&made, 10.0, 10.0);
+            assert_eq!(edges.len(), 2, "{on}: {edges:?}");
+            assert!(edges[0].1.iter().all(|end| !edges[1].1.contains(end)), "{on}: {edges:?}");
+            assert!(edges[0].0.iter().all(|face| !edges[1].0.contains(face)), "{on}: {edges:?}");
+        });
+    }
+
+    /// Where a solid touches itself along an edge and a face lies on both sides of it, the faces are
+    /// paired so that none lies on both new edges ([`solidcraft_kernel_api::HeldTopology`]): a blind
+    /// hole whose wall touches a block's side from inside gives one edge to the side alone and one to
+    /// the wall alone, with the same ends. Paired by wedges, the side would lie on both.
+    #[test]
+    fn a_face_on_both_sides_of_a_touch_lies_on_one_of_its_edges() {
+        on_both_kernels(|on| {
+            let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+            let block = crate::box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).expect("a box");
+            let hole = crate::cylinder(v(10.0, 15.0, 2.0), v(0.0, 0.0, 1.0), 5.0, 9.0).expect("a round body");
+            let made = crate::boolean(&block, &hole, BoolOp::Cut).expect("cut").expect("something left");
+            assert_eq!(made.shell_count(), 1, "{on}");
+            let edges = upright_edges(&made, 10.0, 20.0);
+            assert_eq!(edges.len(), 2, "{on}: {edges:?}");
+            // The block's side is the one flat face there; the hole's wall is round.
+            let flat = |k: usize| edges[k].0.iter().map(|&f| made.planar_face(f).is_some()).collect::<Vec<_>>();
+            let mut sides = [flat(0), flat(1)];
+            sides.sort_unstable();
+            assert_eq!(sides, [vec![false; 2], vec![true; 2]], "{on}: {edges:?}");
+            assert_eq!(edges[0].1, edges[1].1, "{on}: the ends stay shared");
+        });
+    }
+
     /// A kernel that takes none of them: work on it is refused each, and solidcore makes none.
     #[test]
     fn boundaries_and_patches_a_kernel_does_not_take_are_refused_in_its_work() {
