@@ -420,8 +420,7 @@ fn assert_ends_on_the_floor_and_the_foot(how: Blend, degrees: f64, r: f64, far_s
         in_from_side
     };
     let edge = edge_at(&b, [5.0, y, 6.0]);
-    blend(&b, how, &[edge], &[r], &[], Corners::Filled)
-        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+    blend(&b, how, &[edge], &[r], &[], Corners::Filled).unwrap_or_else(|e| panic!("{at}: {e:?}"));
     assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
     assert_eq!(b.solid_count().unwrap(), 1, "{at}");
     assert_eq!(b.counts().unwrap()[0], 15, "{at}: faces");

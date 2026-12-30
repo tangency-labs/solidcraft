@@ -359,8 +359,8 @@ fn rail_end_on_ring(
     }
     let from = (contact - ring.centre).dot(ring.axis);
     let half = square.sqrt();
-    let ends = [ring.rise - half, ring.rise + half]
-        .map(|height| contact + d * ((height - from) / climb));
+    let ends =
+        [ring.rise - half, ring.rise + half].map(|height| contact + d * ((height - from) / climb));
     one_on_edge(k, target, ends, n)
 }
 
@@ -387,15 +387,8 @@ fn one_on_edge(
         if ends.iter().any(|e| e.distance(at) <= tol) {
             return Ok(None);
         }
-        let dropped = curve.drop_point(
-            k,
-            &interval,
-            at,
-            None,
-            tol,
-            None,
-            SolverOperation::Minimize,
-        )?;
+        let dropped =
+            curve.drop_point(k, &interval, at, None, tol, None, SolverOperation::Minimize)?;
         if dropped.success && dropped.distance <= tol {
             if on_n.is_some() {
                 return Ok(None);
@@ -621,10 +614,9 @@ pub(super) fn end_across_faces(
     else {
         return Ok(None);
     };
-    let (Some(next_edge), Some(on_wall)) = (
-        eu1::edge(target, next_use)?,
-        eu1::radial(target, next_use)?,
-    ) else {
+    let (Some(next_edge), Some(on_wall)) =
+        (eu1::edge(target, next_use)?, eu1::radial(target, next_use)?)
+    else {
         return Ok(None);
     };
     let Some(wall) = eu1::face(target, on_wall)? else {

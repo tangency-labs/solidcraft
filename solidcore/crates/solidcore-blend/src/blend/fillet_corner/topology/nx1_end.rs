@@ -2705,13 +2705,12 @@ impl FilletCorner {
                 split_vertex = Some(fs);
                 // tangent_side[1]: the rib's end is the tangent end, its start on the wall; so is
                 // the start of one whose first contact line ends on the wall (#44195)
-                let (first_face, second_face) = if tangent_side[1]
-                    || across.is_some_and(|across| across.side == 0)
-                {
-                    (Some(se.wall), end_face)
-                } else {
-                    (end_face, Some(se.wall))
-                };
+                let (first_face, second_face) =
+                    if tangent_side[1] || across.is_some_and(|across| across.side == 0) {
+                        (Some(se.wall), end_face)
+                    } else {
+                        (end_face, Some(se.wall))
+                    };
                 vec![(start, Some(fs), first_face), (Some(fs), end, second_face)]
             }
             None => vec![(short0.or(start), short1.or(end), None)],
