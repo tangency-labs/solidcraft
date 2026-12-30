@@ -883,8 +883,8 @@ fn a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made() {
 /// the closed 2 mm shell of [`block_lofted_to_a_cylinder`] that only the rules for a touching wall
 /// build: both refusals are marked for the preview's certified pass (#29568). A kernel that needs
 /// no such rules shows the body at once. Either pass shows the body OK makes: never the other
-/// one, and no refusal where OK builds. The loft's walls are fitted, within 0.00001 mm, so the
-/// volumes are held to 0.01 mm³.
+/// one, and no refusal where OK builds. The volumes are held to 0.01 mm³: over both sides of the
+/// first shell's walls, 2 · 18521 / 3.279 = 11300 mm², that is a millionth of a mm.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_preview_leaves_the_rules_for_a_touching_wall_to_its_certified_pass() {
