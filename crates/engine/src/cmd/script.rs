@@ -700,7 +700,7 @@ script_fields! {
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, measurements,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -783,6 +783,7 @@ fn timeline_steps(
         (doc.assembly.clash_review.is_empty(), "clash decisions and the saved clash check (assembly.clash_review.set, .save_check)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
+        (doc.measurements.is_empty(), "kept measurements (measurement.add)"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
         (doc.material_contacts.is_empty(), "material contact properties (material.contact)"),

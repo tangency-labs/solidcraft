@@ -1106,6 +1106,24 @@ fn export_tool_writes_the_curves_of_sketches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `export` passes `face_ids` to `file.export`, called directly and as a batch step (#30354).
+#[test]
+fn export_tool_numbers_the_faces_of_a_glb() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mcp-face-ids-{}.glb", std::process::id()));
+    let numbered = || std::fs::read(&path).unwrap().windows(8).any(|w| w == b"_FACE_ID");
+    let asked = json!({"path": path.to_string_lossy(), "face_ids": true});
+    tool(&mut s, "export", asked.clone());
+    assert!(numbered());
+    tool(&mut s, "export", json!({"path": path.to_string_lossy()}));
+    assert!(!numbered());
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": asked}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert!(numbered());
+    let _ = std::fs::remove_file(&path);
+}
+
 /// `format` accepts every format the extension does: iges, igs and stp were refused (#11806).
 #[test]
 fn export_tool_format_argument_accepts_iges() {

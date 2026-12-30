@@ -22,8 +22,13 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.showAllBodies" => {
             // Bodies, placements and the Bodies folders and groups only, in one step: hidden
-            // sketches, construction items and joints stay hidden (#22707).
-            let _ = app.run("browser.visibility", json!({ "folder": "bodies", "visible": true }));
+            // sketches, construction items and joints stay hidden (#22707). On components, those in them
+            // alone (#42087).
+            let mut shown = json!({ "folder": "bodies", "visible": true });
+            if let Some(paths) = p.get("paths") {
+                shown["paths"] = paths.clone();
+            }
+            let _ = app.run("browser.visibility", shown);
         }
         "ui.isolate" if p.get("welds").is_some() => crate::browser::isolate_welds(app, &ids_of(p, "welds").unwrap_or_default()),
         "ui.isolate" => {

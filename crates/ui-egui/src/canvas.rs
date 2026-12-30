@@ -258,7 +258,16 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
-        Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
+        // The arrow starts where the walls do, at the start offset.
+        Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, .. }) => {
+            let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
+            // From Object starts them at the object's level first.
+            let from = normal
+                .and_then(|n| cad_values::Plane::from_normal(at, n))
+                .and_then(|plane| reference_height(app, d, ObjectEnd::From, &plane, at))
+                .unwrap_or(0.0);
+            (normal.map_or(at, |n| at + n * (from + offset)), normal)
+        }
         // The way the first copy goes: Flip turns the arrow round (#8523).
         // A reopened pattern whose first direction is no origin axis keeps it only in `dir1`,
         // as the second keeps `dir2`; a picked direction comes first.
@@ -807,12 +816,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             let steps = crate::dialogs_move::increments(app, &d);
             let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
             if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
+                dragged = crate::dialogs_move::handle_value_field(app, &d, g.handle).is_some();
                 released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -899,7 +908,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
                 };
                 if let Some(g) = drag {
-                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);
+                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(app, &mut d, g.handle);
                     released = dragged && g.done;
                     if spatial {
                         let pos = ui.input(|input| {
@@ -918,7 +927,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                         sketch_move_drag(app, &mut d, &t, g, grid_ctx);
                     }
                 } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
-                    released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                    released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
                 }
             }
             crate::gizmo::give_way(false);
@@ -1161,7 +1170,7 @@ fn sketch_move_drag(
     g: crate::gizmo::Drag,
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) {
-    crate::dialogs_move::show_handle_value(d, g.handle);
+    crate::dialogs_move::show_handle_value(app, d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);
@@ -1302,16 +1311,22 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     Some((base + n * off, if d.reverse { -n } else { n }))
 }
 
+/// The part of a reference's axis Section Analysis draws: none of it in the half cut away.
+pub(crate) fn section_axis(app: &SolveApp, d: &Dialog, (o, axis): (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
+    let (a, b) = crate::viewport::axis_span(app, &crate::viewport::view_bounds(app), o, axis);
+    crate::view_pick::section_kept_part(&crate::viewport::section_preview_cuts(app, d), a, b)
+}
+
 /// Draw the inferred axes even before a plane exists. The arrow into the retained
 /// half-space follows Keep. Only the confirmed frame owns the drag handles.
 fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
     use crate::dialogs::section::{self, Reference};
     let t = Tokens::get();
-    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
     let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
-        Some(Reference::Axis((o, axis))) => {
-            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
-            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+        Some(Reference::Axis(line)) => {
+            if let Some((a, b)) = section_axis(app, d, line)
+                && let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b))
+            {
                 painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
             }
         }

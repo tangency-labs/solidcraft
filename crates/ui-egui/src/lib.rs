@@ -151,6 +151,7 @@ mod export_held_tests;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
+mod follow_sketch;
 #[cfg(test)]
 mod font_literals_tests;
 pub(crate) mod font_preview;
@@ -199,6 +200,7 @@ pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
+mod kept_measurements;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
 #[cfg(test)]
@@ -375,6 +377,7 @@ pub mod open_elsewhere;
 pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
+mod parameter_hover;
 pub mod params_dialog;
 pub mod parts_gallery;
 pub mod parts_library;
@@ -1164,6 +1167,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// The kept measurements as the Measure window lists them ([`kept_measurements`]).
+    kept_measurements: kept_measurements::Kept,
     /// The drawing views being drawn on workers (see [`drawing_jobs`]).
     drawing_jobs: Vec<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
@@ -1406,6 +1411,9 @@ pub struct SolveApp {
     pub disk_prompt: bool,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
+    /// The servers an action needs are being looked up, before the question about them.
+    #[cfg(not(target_arch = "wasm32"))]
+    network_look: network_prompt::Look,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
@@ -1830,6 +1838,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            kept_measurements: Default::default(),
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
@@ -1945,6 +1954,8 @@ impl SolveApp {
             writable_check: None,
             disk_prompt: false,
             network_prompt: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            network_look: Default::default(),
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
@@ -3850,7 +3861,7 @@ impl SolveApp {
     /// ([`linked_source::insert_design_options`]).
     pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
-        request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
+        request.picked = true;
         request.note = note;
         request.choose_configuration = true;
         request.tab = Some(self.docs.active_tab());
@@ -5765,7 +5776,9 @@ impl SolveApp {
                 }
             }
         }
-        if let Some(d) = &self.dialog {
+        if let Some(lit) = kept_measurements::lit(self) {
+            v.extend(lit.iter().cloned());
+        } else if let Some(d) = &self.dialog {
             v.extend(d.highlighted(&self.session));
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
@@ -7021,11 +7034,14 @@ impl SolveApp {
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        network_prompt::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
@@ -7627,6 +7643,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            network_prompt::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {

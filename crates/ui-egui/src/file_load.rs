@@ -97,6 +97,8 @@ pub struct Request {
     pub options: serde_json::Map<String, Value>,
     /// Network servers the user allowed for this one request ("Allow once", `network_prompt`).
     pub allow_hosts: Vec<String>,
+    /// The person picked [`Request::path`] for this one request: its server is allowed for it too.
+    pub(crate) picked: bool,
     /// The saved design this request is for, when it must not run on another: one shown in its
     /// place by the time the request starts drops it.
     pub design: Option<String>,
@@ -158,6 +160,13 @@ pub struct Request {
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
 }
 
+/// The servers allowed for a request ([`Request::host_sources`]). On Windows this reads the folders
+/// on the way to a picked file, so it is for the thread that reads the file.
+fn allowed_hosts((mut hosts, picked): (Vec<String>, Option<String>)) -> Vec<String> {
+    hosts.extend(picked.and_then(|path| solidcraft_engine::io::vfs::network_host(&path)));
+    hosts
+}
+
 impl Request {
     /// The folders the design this request opens reads its links again within later, by itself:
     /// those of a model that reaches files only through the app ([`Request::app_only`]), none for
@@ -175,6 +184,7 @@ impl Request {
             scope: solidcraft_engine::io::vfs::current_scope(),
             options: Default::default(),
             allow_hosts: Vec::new(),
+            picked: false,
             design: None,
             chat_turn: None,
             app_only: false,
@@ -198,6 +208,10 @@ impl Request {
             confined_active_design: false,
             ticket: None,
         }
+    }
+    /// What [`allowed_hosts`] needs of this request: the servers it names and the file picked for it.
+    fn host_sources(&self) -> (Vec<String>, Option<String>) {
+        (self.allow_hosts.clone(), self.picked.then(|| self.path.clone()))
     }
     fn request_cancelled(&self) -> bool {
         self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
@@ -1077,7 +1091,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         if request.choose_configuration {
             request.choose_configuration = false;
             let rows = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
-                solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || {
+                solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(request.host_sources()), || {
                     crate::insert_design_options::read(&request.path, app.session.path.as_deref())
                 })
             });
@@ -1119,7 +1133,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Insert => app.insert_path_with(&request.path, &request.options, request.mesh).map(|()| Value::Null),
             Kind::InsertDesign => {
                 let (command, params) = request.command();
-                let r = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let r = solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(request.host_sources()), || app.run(command, params));
                 if r.is_ok() {
                     app.fit_view();
                     if request.note.is_none()
@@ -1172,7 +1186,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             }
             Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
                 let (command, params) = request.command();
-                let result = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let result = solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(request.host_sources()), || app.run(command, params));
                 if request.kind == Kind::ChangeConfiguration
                     && let Ok(result) = &result
                 {
@@ -1489,6 +1503,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         scope,
         options,
         allow_hosts: Vec::new(),
+        picked: false,
         design: None,
         chat_turn: req.chat_turn,
         app_only: req.app_only,
@@ -1746,7 +1761,7 @@ fn start(app: &mut SolveApp) {
     let (preview_tx, preview_rx) = std::sync::mpsc::channel();
     let (command, params) = request.command();
     let scope = request.scope.clone();
-    let allow_hosts = request.allow_hosts.clone();
+    let host_sources = request.host_sources();
     let thumbnail = request.kind == Kind::Open;
     let choose_configuration = request.choose_configuration;
     let export = request.kind.exports();
@@ -1826,7 +1841,7 @@ fn start(app: &mut SolveApp) {
         }
         // Servers allowed once hold for this request only, on this worker thread.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            solidcraft_engine::io::vfs::allowing_hosts(&allow_hosts, || {
+            solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(host_sources), || {
                 if let Some(batch) = sheet_batch {
                     compute_sheet_batch(scratch, &batch, scope, &worker_progress)
                 } else {
