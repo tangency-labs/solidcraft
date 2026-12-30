@@ -690,10 +690,9 @@ fn coaxial_screw_radius_upper(k: &Kernel, b: &Brep, face: FaceId) -> Result<Opti
     let Some(surface) = face2::surface(b, face)? else {
         return Ok(None);
     };
-    let Some(sweep) = surface.procedural_sweep() else {
+    let Some(definition) = surface.kept_sweep() else {
         return Ok(None);
     };
-    let definition = sweep.definition();
     let Some(screw) = definition.screw() else {
         return Ok(None);
     };
@@ -708,6 +707,17 @@ fn coaxial_screw_radius_upper(k: &Kernel, b: &Brep, face: FaceId) -> Result<Opti
         return Ok(None);
     }
     let domain = face2::uv_domain(b, face)?;
+    if definition.is_label() {
+        let SurfaceKind::BSpline(net) = surface.kind() else {
+            return Ok(None);
+        };
+        return Ok(crate::query::face::p1::probe(
+            crate::surface::procedural_sweep::cylinder_section::net_radius_upper(
+                k, net, definition, &domain,
+            ),
+        )?
+        .flatten());
+    }
     let (shift, scale, swapped) = definition.definition_map();
     let across = if swapped {
         domain.v_interval()
