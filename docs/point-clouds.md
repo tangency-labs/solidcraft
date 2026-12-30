@@ -31,8 +31,10 @@ after the turn.
 
 ## Reloading
 
-A cloud remembers where its file was (`source`, the absolute path it was inserted from), so a
-file that changed can be read again: **Reload from file** in the Edit Point Cloud card, or
+A cloud remembers where its file was (`source`), so a file that changed can be read again. The
+open design has the whole path; a saved one names the file from the design's own folder, as a
+link does, or keeps the whole path for a file on another drive or server. To read it again, use
+**Reload from file** in the Edit Point Cloud card, or
 `pointcloud.reload`. The points, colours, segments, triangles and properties are replaced; the
 name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.

@@ -836,7 +836,7 @@ mod tests {
         std::fs::rename(&project, &moved).unwrap();
         layered(&moved.join("scans").join("scan.ply"), 5, false);
         let mut opened = Session::default();
-        opened.execute("file.open", &json!({"path": moved.join("design.sc")})).unwrap();
+        opened.execute("doc.open", &json!({"path": moved.join("design.sc")})).unwrap();
         let r = opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
         assert_eq!(r["points"].as_u64(), Some(5));
 
@@ -846,7 +846,7 @@ mod tests {
         let path = d.join("old.sc");
         std::fs::write(&path, solidcraft_io::write_design_container(&old).unwrap()).unwrap();
         let mut opened = Session::default();
-        opened.execute("file.open", &json!({"path": path})).unwrap();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
         opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
         opened.execute("file.save", &json!({"path": path})).unwrap();
         assert_eq!(saved(&path), "elsewhere/scans/scan.ply", "its next save names it from its folder");
@@ -856,7 +856,7 @@ mod tests {
         opened.doc_mut().point_clouds[0].source = foreign.into();
         opened.execute("file.save", &json!({"path": path})).unwrap();
         assert_eq!(saved(&path), foreign);
-        opened.execute("file.open", &json!({"path": path})).unwrap();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
         assert_eq!(opened.doc.point_clouds[0].source, foreign);
         let _ = std::fs::remove_dir_all(d);
     }

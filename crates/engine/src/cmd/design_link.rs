@@ -250,17 +250,20 @@ pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str
     }
 }
 
-/// Whether `path` is whole on a system other than this one: a drive's path off Windows, or one from
-/// the root on it. It names no file here and keeps its spelling, for the system it is from.
-fn whole_elsewhere(path: &str) -> bool {
-    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
-    !Path::new(path).is_absolute() && (drive || path.starts_with(['/', '\\']))
+/// Whether the path of a point cloud's file stays as it is spelled: none, or one that is whole on a
+/// system other than this one (a drive's path off Windows, one from the root on it), which names no
+/// file here. In a browser they all do: it can't read a desktop design's files, and its own names
+/// say nothing about anyone's folders.
+fn cloud_path_stays(path: &str) -> bool {
+    let drive = matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    let elsewhere = !Path::new(path).is_absolute() && (drive || path.starts_with(['/', '\\']));
+    cfg!(target_arch = "wasm32") || path.is_empty() || elsewhere
 }
 
 /// The file of a point cloud as the design keeps it in memory: a path relative to the design's
 /// folder is made whole against it. `None`: it stays as it is.
 fn whole_cloud(design: Option<&str>, source: &str) -> Option<String> {
-    if source.is_empty() || whole_elsewhere(source) || !Path::new(source).is_relative() {
+    if cloud_path_stays(source) || !Path::new(source).is_relative() {
         return None;
     }
     base_dir(design)?;
@@ -270,7 +273,7 @@ fn whole_cloud(design: Option<&str>, source: &str) -> Option<String> {
 /// The file of a point cloud of a design saved at `from` as its file at `to` keeps it: relative to
 /// its folder, as a link's path, where the two share a root. `None`: it stays as it is.
 fn kept_cloud(source: &str, from: Option<&str>, to: &str) -> Option<String> {
-    if source.is_empty() || whole_elsewhere(source) {
+    if cloud_path_stays(source) {
         return None;
     }
     Some(rebase(source, from, to)).filter(|kept| kept != source)
