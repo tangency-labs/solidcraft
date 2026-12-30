@@ -66,8 +66,8 @@ const PIECE_HEIGHT: f64 = 0.1;
 const MOST_PIECES: usize = 262_144;
 /// The most pieces of all curved faces of a body together, which are held at once.
 const MOST_PIECES_BODY: usize = 1_048_576;
-/// The steps that a line across a curved face counts as. The kernel takes 0.1 to 0.6 ms to cut
-/// one to the face's outline, where a million steps take 3 to 6 ms.
+/// The steps that a line across a curved face counts as. The kernel takes 0.06 to 0.3 ms to cut
+/// one to the face's outline, where a million steps take about 6 ms: this counts each as the slowest.
 const LINE_STEPS: u32 = 50_000;
 /// The part of a curved face that its pieces must cover; they may cover as much too much.
 const COVERED: f64 = 0.98;
