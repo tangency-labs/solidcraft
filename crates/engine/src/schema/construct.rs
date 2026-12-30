@@ -37,11 +37,12 @@ pub struct AttachmentParams {
 }
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
-/// edge.
+/// edge, or of a modelled thread.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisThroughCylinderParams {
-    /// The face or circular edge whose axis it is. Any line works: a straight edge or sketch
+    /// The face or circular edge whose axis it is, or any face or helical edge of a modelled
+    /// thread, which gives the thread's axis. Any line works: a straight edge or sketch
     /// line, X, Y, Z or a construction axis gives itself.
     pub face: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
