@@ -211,15 +211,20 @@
   "case": "25734-shell-d-plate-with-a-round-along-its-arc-bottom-edge",
   "expected": {
     "body_count": 1,
-    "method": "no closed form is known for the round's ends, where it runs out on the flat sides at the 153 degree corners, so only the outcome, the validity and the count are graded. The shell exists: the plate is 20 mm tall and at least 32.5 mm across, and the round's 3 mm radius is twice the wall, so its offset keeps a 1.5 mm radius; the same plate builds at walls of 1 and 0.375 mm, with rounds of r1, 3.5 and 4 at 1.5 mm, and with straight sides in place of the arc. The result is one closed solid",
+    "method": "plate less hollow, each by its sections. c = 8.203125, R = 18.203125, r = 3, t = 1.5, L = 32.5. A section is the straight part, 2 h (X - c), and left of x = c the strip |y - 16.25| <= h inside a circle of radius q about the arc's centre: h sqrt(q^2 - h^2) + q^2 asin(h / q), or the half disc pi q^2 / 2 where q <= h. Plate: h = 16.25, X = L; q = R - r + r sin a at z = r (1 - cos a) for a from 0 to pi / 2, then q = R up to z = 20: 25689.540779850. Where q < h, below z = 0.19, the half disc ends on the plane x = c in the round's flat end faces, 1.046875 wide. Hollow: h = 14.75, X = 31; q = R - r + (r - t) sin a at z = r - (r - t) cos a, then q = 16.703125 up to z = 20; q is above h throughout, so nothing of the end faces is left: 20148.877298301. The integrals over a by Simpson's rule, split where q = h. V = 5540.663481549",
     "outcome": "solid",
-    "source": "invariants",
+    "source": "analytic",
     "sources": [
       "tangency-labs/solidcraft#25734"
     ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "volume_mm3": 5540.663481548614,
     "what": "a 32.5 mm square closed on its left by an arc bulging 10 (radius 18.203, centre (8.203, 16.25)), extruded 20, the arc face's bottom edge rounded r3, shelled 1.5 mm with the top open. SMLib refuses it as 'an edge of the wall closes to nothing (a thin crest)', though no part of the body is under 20 mm thick; with the round at r3 a wall of 1 or 0.375 mm builds and 0.75 or 0.5 mm fails with a bare status 1001; rounds of r1, 3.5 and 4 build at 1.5 mm, r2 and 2.5 do not, and the same plate with straight sides in place of the arc builds (robustness fuzzer seed 288)"
   },
   "expressible": true,
+  "gallery_note": "The round runs past the plate's corners and ends on each straight side in a flat with three edges, 1.05 mm wide and 0.19 mm high. The 1.5 mm wall uses these flats up: inside, the floor, the round and the side wall meet in one point.",
   "operation_expressible": true,
   "outcome": {
     "engine_error": "step 7 (solid.shell): invalid input: shell: a wall of 1.5 mm does not fit: an edge of the wall closes to nothing, where the wall is as thick as the part is there (a thin crest or ridge, for example); a wall of 0.375 mm builds",
