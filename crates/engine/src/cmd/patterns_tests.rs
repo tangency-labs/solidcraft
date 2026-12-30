@@ -362,6 +362,19 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
 }
 
+#[test]
+fn mirror_preview_distinguishes_a_touch_from_a_crossing_in_either_pick_order() {
+    use super::MirrorContact;
+    let mut s = Session::default();
+    for (name, x) in [("Half", 0), ("Whole", -5)] {
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name}));
+    }
+    let contact = |bodies: &[&str]| s.mirror_contact(&json!({"bodies":bodies,"plane":"YZ"})).unwrap();
+    assert_eq!(contact(&["Half"]), Some(MirrorContact::Touching));
+    assert_eq!(contact(&["Half", "Whole"]), Some(MirrorContact::Crossing));
+    assert_eq!(contact(&["Whole", "Half"]), Some(MirrorContact::Crossing));
+}
+
 /// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
 /// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
 /// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
@@ -9523,7 +9536,10 @@ fn a_mirrored_combine_follows_the_part_of_its_tool_and_target_moved_later() {
     let (one, _, _) = pockets(&mut s, "BoxB");
     assert!(rel(one, 16000.0 - 150.0) < 1e-9, "the Combine alone leaves {one}");
     let r = run(&mut s, "solid.mirror", json!({"features": ["PegCut"], "plane": "MirrorPlane"}));
-    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    // Its tool is read in a moved part's frame, where its history is not known yet, so BoxB loses
+    // its own here, and the mirror says that and nothing else (#37227).
+    let told = r["warning"].as_str().is_none_or(|w| w.starts_with("this feature can't tell where the faces of BoxB came from") && !w.contains(';'));
+    assert!(r["error"].is_null() && told, "{r}");
     let (v, _, got) = pockets(&mut s, "BoxB");
     assert!(rel(v, 15800.0) < 1e-9 && got.len() == 1 && near(got[0].1, [5.0, 7.5, 25.0]), "before the move: {v} {got:?}");
     run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [4, 0, 0]}));
