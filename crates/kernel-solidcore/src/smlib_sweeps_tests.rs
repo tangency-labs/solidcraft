@@ -1823,7 +1823,8 @@ fn a_closed_sweep_past_three_lost_runs_is_the_same_wherever_the_path_starts() {
 
 /// The path (0, 0), (40, 0), (40, 5), (70, 35) with its last run going on into an arc of radius 30
 /// that turns 45 degrees to the left or to the right, from both ends. The 5 mm piece is lost at
-/// 8.54 on the left, far from the arc.
+/// 8.54 on the left, far from the arc. The line before the arc is drawn as one, and in two with a
+/// point close to the corner.
 ///
 /// The straight part's area is that of
 /// [`a_wide_sweep_meets_the_surviving_runs_after_a_short_offset_run_disappears`]; the arc adds its
@@ -1849,18 +1850,20 @@ fn a_wide_sweep_past_a_short_run_meets_a_run_that_bends_further_on() {
             };
             let ring = 0.5 * turn * (radius * radius - (radius - left * width) * (radius - left * width)) * left;
             let want = (straight + ring) * height;
-            for mirror in [1.0, -1.0] {
+            let one = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0]];
+            let two = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [42.0, 7.0], [70.0, 35.0]];
+            for (mirror, drawn) in [(1.0, &one[..]), (-1.0, &one[..]), (1.0, &two[..]), (-1.0, &two[..])] {
                 let at = |q: Vec2| Vec3::new(q.x, mirror * q.y, 0.0);
-                let corners = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0]].map(|q| at(q.into()));
+                let corners: Vec<Vec3> = drawn.iter().map(|q| at(Vec2::from(*q))).collect();
                 let angle = mirror * left * turn;
                 let arc = |a: Vec3, angle: f64| crate::PathSeg::Arc { a, center: at(center), axis: Vec3::Z, angle };
                 let mut on: Vec<_> = corners.windows(2).map(|p| crate::PathSeg::Line { a: p[0], b: p[1] }).collect();
-                on.push(arc(corners[3], angle));
+                on.push(arc(at(Vec2::new(70.0, 35.0)), angle));
                 let mut back = vec![arc(at(end), -angle)];
                 back.extend(corners.windows(2).rev().map(|p| crate::PathSeg::Line { a: p[1], b: p[0] }));
                 let profile = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, height), Vec2::new(0.0, height)]));
                 for (way, path, origin, x) in [("on", on, corners[0], Vec3::Y * mirror), ("back", back, at(end), at(side))] {
-                    let row = format!("width {width}, left {left}, mirror {mirror}, {way}");
+                    let row = format!("width {width}, left {left}, mirror {mirror}, {} lines, {way}", corners.len() - 1);
                     let b = crate::sweep(&Plane { origin, x, y: Vec3::Z }, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
                     let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
                     close(measured.volume, want, 1e-6, &row);

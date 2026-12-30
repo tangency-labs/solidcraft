@@ -273,6 +273,21 @@ pub struct MitreCut {
     pub near_plane: bool,
 }
 
+impl MitreCut {
+    /// The lowest and the highest coordinates of the outline's corners on `plane`.
+    #[must_use]
+    pub fn extent(&self) -> [Vec2; 2] {
+        let start = [Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN)];
+        let corners = self.outline.segs.iter().map(Seg2::start);
+        corners.fold(start, |[low, high], q| {
+            [
+                Vec2::new(low.x.min(q.x), low.y.min(q.y)),
+                Vec2::new(high.x.max(q.x), high.y.max(q.y)),
+            ]
+        })
+    }
+}
+
 /// An arc of a [`Step`]: its angle at the end nearer the corner, the angle it turns by going
 /// away from the corner, and 1 where its centre lies on the inside of the corner, else -1.
 #[derive(Clone, Copy, Debug)]
@@ -751,8 +766,8 @@ impl LostRuns {
             .iter()
             .enumerate()
             .map(|(i, spans)| OffsetRun {
-                first: spans.first().and_then(straight),
-                last: spans.last().and_then(straight),
+                first: line_at_end(spans, 0).as_ref().and_then(straight),
+                last: line_at_end(spans, 1).as_ref().and_then(straight),
                 beside: beside(i),
                 passes: [
                     spans.first().map(PathSpan::start),
@@ -1556,6 +1571,30 @@ pub fn one_line(spans: &[PathSpan]) -> Option<PathSpan> {
     spans.iter().all(on_it).then_some(PathSpan::Line { a, b })
 }
 
+/// The first segment of `spans` (`end` 0) or the last (`end` 1), with those next to it that are
+/// drawn along the same line ([`one_line`]).
+fn line_at_end(spans: &[PathSpan], end: usize) -> Option<PathSpan> {
+    let is_line = |span: &&PathSpan| matches!(span, PathSpan::Line { .. });
+    let lines = if end == 0 {
+        spans.iter().take_while(is_line).count()
+    } else {
+        spans.iter().rev().take_while(is_line).count()
+    };
+    let joined = (2..=lines).rev().find_map(|n| {
+        one_line(if end == 0 {
+            spans.get(..n)?
+        } else {
+            spans.get(spans.len().checked_sub(n)?..)?
+        })
+    });
+    let outer = if end == 0 {
+        spans.first()
+    } else {
+        spans.last()
+    };
+    joined.or_else(|| outer.copied())
+}
+
 /// Whether `line` is a straight run through `at` that a path coming from `before` turns into at a
 /// corner: `false` where `at` lies beside it, or where `before` runs on into it (within 1e-3 rad).
 #[must_use]
@@ -2152,7 +2191,8 @@ mod tests {
 
     /// The path (0, 0), (40, 0), (40, 5), (70, 35) with its last run going on into an arc after
     /// 21 sqrt(2), or the first one coming out of an arc at x = 10: the lost run's place is far from
-    /// both, so each end is cut as beside the straight run.
+    /// both, so each end is cut as beside the straight run, also where the straight part is drawn
+    /// in several lines with a point close to the corner.
     #[test]
     fn a_run_that_bends_further_on_is_met_on_its_line() {
         let first = [line([0.0, 0.0], [40.0, 0.0])];
@@ -2164,6 +2204,17 @@ mod tests {
         ];
         let into_arc = [
             line([40.0, 5.0], [61.0, 26.0]),
+            arc([61.0, 26.0], [51.0, 36.0], 0.5),
+        ];
+        let out_of_arc_in_lines = [
+            arc([0.0, 10.0], [10.0, 10.0], FRAC_PI_2),
+            line([10.0, 0.0], [38.0, 0.0]),
+            line([38.0, 0.0], [40.0, 0.0]),
+        ];
+        let into_arc_in_lines = [
+            line([40.0, 5.0], [41.0, 6.0]),
+            line([41.0, 6.0], [43.0, 8.0]),
+            line([43.0, 8.0], [61.0, 26.0]),
             arc([61.0, 26.0], [51.0, 36.0], 0.5),
         ];
         let one = |runs: [&[PathSpan]; 3], kept: usize, side: CornerSide| {
@@ -2189,6 +2240,13 @@ mod tests {
                 [&first[..], &middle[..], &into_arc[..]],
                 [&out_of_arc[..], &middle[..], &last[..]],
                 [&out_of_arc[..], &middle[..], &into_arc[..]],
+                [&first[..], &middle[..], &into_arc_in_lines[..]],
+                [&out_of_arc_in_lines[..], &middle[..], &last[..]],
+                [
+                    &out_of_arc_in_lines[..],
+                    &middle[..],
+                    &into_arc_in_lines[..],
+                ],
             ] {
                 let (also, found) = one(runs, kept, side);
                 assert_eq!(also, extends, "{side:?}");

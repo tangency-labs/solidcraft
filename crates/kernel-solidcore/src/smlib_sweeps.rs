@@ -1829,11 +1829,7 @@ mod imp {
         let Some(lost) = lost.filter(|l| l.is_square(section)) else { return false };
         lost.adjustments(&lost_reach(lost, section, pieces)).into_iter().any(|change| {
             let (MitreAdjustment::Remove(prism) | MitreAdjustment::Add(prism)) = change;
-            let (mut low, mut high) = (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN));
-            for q in prism.outline.segs.iter().map(Seg2::start) {
-                low = Vec2::new(low.x.min(q.x), low.y.min(q.y));
-                high = Vec2::new(high.x.max(q.x), high.y.max(q.y));
-            }
+            let [low, high] = prism.extent();
             let Plane { origin, x, y } = prism.plane;
             let around = MitreBox { at: origin, u: x, v: y, n: prism.direction, u0: low.x, u1: high.x, v0: low.y, v1: high.y, depth: prism.height };
             segments_overlap_mitre_box(plane, pieces, route, range.clone(), &around)
