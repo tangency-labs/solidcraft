@@ -671,6 +671,12 @@ pub struct FilletSolver {
     pub edge_blend_factor: f64,
     /// `m_pSurfaces`.
     pub surfaces: [Option<OffsetSurfaceSlot>; 2],
+    /// Original face offset surfaces replaced by `FilletSession::end_round_on_outline`
+    /// (one per rail, `Some` only where an outline support replaced that rail's face), so
+    /// refusal-size bisection evaluates smaller trial radii on the original faces (or their
+    /// own outline supports at the trial radius) rather than on the requested radius's fixed
+    /// outline support.
+    pub(crate) outline_original_surfaces: [Option<OffsetSurfaceSlot>; 2],
     /// `m_dOrientations` (not initialised upstream; `1.0` here, see [`FilletSolver::new`]).
     pub orientations: [f64; 2],
     /// `m_pFGForSurfaces`.
@@ -963,6 +969,7 @@ impl FilletSolver {
             tangency_tolerance,
             edge_blend_factor: 1.0,
             surfaces: [None, None],
+            outline_original_surfaces: [None, None],
             orientations: [1.0, 1.0],
             fg_for_surfaces: None,
             lent_geometry: None,
