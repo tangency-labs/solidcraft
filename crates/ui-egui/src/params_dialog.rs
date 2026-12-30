@@ -1403,19 +1403,18 @@ fn band_at(
 /// Mirror the edit being typed into the dialog's drafts, then apply one gesture's edits as one
 /// undo step: expressions in one `parameters.change` (or held for Apply), then units, comments,
 /// renames and pasted new rows.
-fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, out: ui_kit::GridOutput) {
+fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, rows: &[&Row], salt: &str, mut out: ui_kit::GridOutput) {
     let find = |name: &str| rows.iter().copied().find(|r| r.name == name);
     let typing_here = d.typing.as_ref().is_some_and(|(s, ..)| s == salt);
-    // A draft refused before and typed again is no new edit: a save asks about it all the same.
+    // A draft refused before and typed again is no new edit: a save gives it to the design all the
+    // same, since only the change itself tells whether it is still refused (`width * 2` in `width`).
     if out.editing.is_none()
+        && out.edits.is_empty()
         && ui_kit::typed_left(ctx)
         && let Some(r) = d.typing.as_ref().filter(|(s, _, col, _)| s == salt && *col == EXPRESSION).and_then(|(_, name, ..)| find(name))
-        && let Some(draft) = d.editing.get(&r.name).cloned()
-        && !draft.trim().is_empty()
-        && !is_text_param(r)
-        && let Err(error) = check_cached(app, d, &draft, &r.unit)
+        && let Some(draft) = d.editing.get(&r.name).filter(|draft| **draft != r.expression && d.applying.get(&r.name) != Some(*draft))
     {
-        ui_kit::refuse_typed(ctx, &error);
+        out.edits.push(ui_kit::Edit::Set { row: ui_kit::RowRef::Existing(r.name.clone()), col: EXPRESSION, text: draft.clone() });
     }
     match &out.editing {
         Some((name, col, _)) if matches!(*col, EXPRESSION | COMMENT) => {
@@ -2060,6 +2059,9 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         && let Err(error) = &live
     {
         ui_kit::refuse_typed(ui.ctx(), error);
+    } else if left_row && has_draft(d) && (blank || d.new_name.trim().is_empty()) {
+        // Not a parameter yet: a save would leave out what is typed.
+        ui_kit::refuse_typed(ui.ctx(), tr!("parameters.grid_new_needs"));
     }
     if discard || abandoned {
         d.clear_add();

@@ -4238,6 +4238,20 @@ fn ctrl_s_in_a_value_box_in_the_view_saves_what_is_typed() {
     h.settle();
     assert_eq!(plate_height(&h), 8.0);
     assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+    // Long enough after the first click to be no double-click.
+    h.frames(60);
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    crate::feature_dims::set_text("12 +");
+    h.step(&json!({"key":"S","cmd":true})).unwrap();
+    h.frames(6);
+    h.settle();
+    let error = h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("The design was not saved"));
+    assert!(error, "{:?}", h.app.status);
+    assert!(crate::feature_dims::editing(), "a refused value stays in its box");
+    assert_eq!(plate_height(&h), 8.0);
+    crate::feature_dims::cancel();
 
     let mut h = line([20., 0.]);
     h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();

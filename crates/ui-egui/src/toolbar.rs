@@ -5941,7 +5941,8 @@ mod header_report_tests {
     /// instead of being written with the old one.
     #[test]
     fn ctrl_s_with_an_unreadable_value_says_so_and_saves_nothing() {
-        for (save_as, live) in [(false, true), (true, true), (false, false)] {
+        // `width * 2` can be read, but not as the value of `width` itself.
+        for (save_as, live, typed) in [(false, true, "12 +"), (true, true, "12 +"), (false, false, "12 +"), (false, true, "width * 2")] {
             let (mut h, path) = saved_with_parameters();
             h.app.preferences.parameters_apply_live = live;
             h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
@@ -5951,9 +5952,9 @@ mod header_report_tests {
             // Typed a second time over the refused draft, it is refused again.
             for time in ["first", "second"] {
                 h.app.status = None;
-                type_over(&mut h, "param:width", "12 +");
+                type_over(&mut h, "param:width", typed);
                 save_key(&mut h, save_as);
-                assert!(status_error(&h).starts_with("The design was not saved"), "{time}, live {live}: {:?}", h.app.status);
+                assert!(status_error(&h).starts_with("The design was not saved"), "{typed}, {time}, live {live}: {:?}", h.app.status);
                 let banner = h.app.params.as_ref().unwrap().banner().unwrap_or_default();
                 assert!(banner.starts_with("The design was not saved"), "the window over the message says it too: {banner}");
                 assert_eq!(std::fs::read(&path).unwrap(), bytes, "{time}, live {live}: the file is as it was");
@@ -5962,6 +5963,26 @@ mod header_report_tests {
             assert!(h.app.session.is_dirty());
             assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
         }
+    }
+
+    /// #42084: a new parameter without a name is no parameter yet: the save says so instead of
+    /// leaving it out, and with a name it is saved.
+    #[test]
+    fn ctrl_s_with_an_unnamed_new_parameter_says_so_and_saves_nothing() {
+        let (mut h, path) = saved_with_parameters();
+        h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+        h.frames(2);
+        let bytes = std::fs::read(&path).unwrap();
+        type_over(&mut h, "param:new:expression", "25 mm");
+        save_key(&mut h, false);
+        assert!(status_error(&h).starts_with("The design was not saved"), "{:?}", h.app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
+        assert_eq!(h.app.params.as_ref().unwrap().new_expr, "25 mm", "what was typed stays in the row");
+        type_over(&mut h, "param:new:name", "depth");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("depth").unwrap().expr, "25 mm");
     }
 
     /// #42084: Ctrl+Shift+S in a box is Save As with the value being typed.
@@ -6015,6 +6036,37 @@ mod header_report_tests {
         assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
     }
 
+    /// #42084: a value typed in a box left before Ctrl+S, and still computing, is waited for too.
+    #[test]
+    fn ctrl_s_waits_for_the_value_of_a_box_left_before() {
+        for cancelled in [false, true] {
+            let (mut h, path) = saved_with_parameters();
+            h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+            h.frames(3);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+            type_over(&mut h, "param:width", "15 mm");
+            h.step(&json!({"click":{"handle":"param:other"}})).unwrap();
+            h.frames(2);
+            assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+            assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+            h.step(&json!({"key":"S","cmd":true})).unwrap();
+            h.frames(6);
+            assert_eq!(saved_width(&path), "10 mm", "still waiting");
+            let bytes = std::fs::read(&path).unwrap();
+            if cancelled {
+                let serial = h.app.deferred.as_ref().unwrap().serial;
+                crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+                until_in(&mut h);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "neither value is saved");
+            }
+            drop(release);
+            until_in(&mut h);
+            assert_eq!(saved_width(&path), if cancelled { "10 mm" } else { "15 mm" }, "{:?}", h.app.status);
+        }
+    }
+
     /// #42084: in a sketch tool's second value box, the keyboard is back in that box after the save.
     #[test]
     fn ctrl_s_in_a_sketch_tools_second_box_hands_the_keyboard_back_to_it() {
@@ -6054,10 +6106,22 @@ mod header_report_tests {
         h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
         h.step(&json!({"start":"solid.extrude"})).unwrap();
         h.settle();
-        type_over(&mut h, "dialog:Distance", "12 +");
-        save_key(&mut h, false);
-        assert!(status_error(&h).starts_with("The design was not saved"), "{:?}", h.app.status);
-        assert!(h.app.session.is_dirty());
+        for typed in ["12 +", "12 +,", "10 mm; 12 +"] {
+            h.app.status = None;
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(status_error(&h).starts_with("The design was not saved"), "{typed}: {:?}", h.app.status);
+            assert!(h.app.session.is_dirty(), "{typed}");
+        }
+        // A pattern's spacing list and a ratio are typed in boxes of the same kind.
+        for typed in ["10 mm; 20 mm;", "1:16", "12,5 mm"] {
+            h.app.session.doc_mut().name.push('2');
+            assert!(h.app.session.is_dirty());
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(!h.app.session.is_dirty(), "{typed}: {:?}", h.app.status);
+        }
+        h.app.session.doc_mut().name.push('2');
         type_over(&mut h, "dialog:Distance", "12 mm");
         let field = h.ctx.memory(|memory| memory.focused());
         save_key(&mut h, false);

@@ -47,8 +47,16 @@ pub(crate) fn key(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(as_new) = pressed else { return };
     let design = app.session.uid;
     // A save still waiting for another box's value becomes this one, which waits for both.
-    let (changes, refused) =
+    let (mut changes, refused) =
         app.save_typed.take().filter(|asked| asked.design == design).map(|asked| (asked.changes, asked.refused)).unwrap_or_default();
+    // So is a value typed in a box left before, whose change still computes or waits its turn.
+    let running = app.deferred.as_ref().map(|job| (&job.command.0, job.serial));
+    let queued = app.deferred_queue.iter().map(|(id, _, serial)| (id, *serial));
+    for (id, serial) in running.into_iter().chain(queued) {
+        if id == "parameters.change" && !changes.contains(&serial) {
+            changes.push(serial);
+        }
+    }
     app.save_typed = Some(SaveTyped { as_new, design, window: ctx.viewport_id(), stage: Stage::Typing, changes, refused });
     ctx.request_repaint();
 }
@@ -136,13 +144,25 @@ fn hand_back(ctx: &egui::Context, field: Option<egui::Id>) {
     }
 }
 
-/// Why the expression left in the open command's box has no value, if it has none. A list or a
-/// ratio (`1:16`) is not one expression: only the command can read it.
+/// Why the text left in the open command's box can't be read, if it can't. A list (`10 mm; 20 mm`)
+/// or a ratio (`1:16`) is not one expression: each of its values is read by itself.
 fn unreadable(app: &mut SolveApp, text: &str) -> Option<String> {
     let text = text.trim();
-    if (app.dialog.is_none() && app.tool.is_none()) || text.is_empty() || text.contains([':', ',']) {
+    if (app.dialog.is_none() && app.tool.is_none()) || text.is_empty() {
         return None;
     }
+    let why = no_value(app, text)?;
+    // Empty entries between semicolons are dropped, as a spacing list drops them.
+    let reads = text.contains([';', ':', ','])
+        && text.split(';').map(str::trim).filter(|entry| !entry.is_empty()).all(|entry| {
+            no_value(app, entry).is_none()
+                || (entry.contains([':', ',']) && entry.split([':', ',']).all(|value| no_value(app, value.trim()).is_none()))
+        });
+    (!reads).then_some(why)
+}
+
+/// Why the expression `text` has no value, if it has none.
+pub(crate) fn no_value(app: &mut SolveApp, text: &str) -> Option<String> {
     match app.session.execute("expr.evaluate", &json!({"expression": text})) {
         Ok(reply) if reply["ok"].as_bool() == Some(false) => Some(reply["error"].as_str().unwrap_or_default().to_owned()),
         Ok(_) => None,

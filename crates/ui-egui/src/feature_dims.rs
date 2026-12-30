@@ -731,9 +731,18 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                         close = true;
                     } else if r.lost_focus() {
                         // Enter and a save apply; focus going elsewhere (a click outside) leaves it
-                        // as it was.
-                        apply = ui.input(|i| i.key_pressed(egui::Key::Enter)) || crate::ui_kit::typed_left(ui.ctx());
-                        close = true;
+                        // as it was. What a save can't read stays in the box, to be corrected.
+                        let saving = crate::ui_kit::typed_left(ui.ctx());
+                        let changed = edit.text.trim() != edit.opened.trim();
+                        if saving
+                            && changed
+                            && let Some(why) = crate::save_typed::no_value(app, &edit.text)
+                        {
+                            crate::ui_kit::refuse_typed(ui.ctx(), &why);
+                        } else {
+                            apply = saving || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            close = true;
+                        }
                     }
                 });
             });
