@@ -1037,9 +1037,13 @@ impl PathScope {
             }
         }
         if strict_roots {
+            // A supplied spelling follows each surviving root beneath its canonical root, so a narrowed
+            // scope keeps the spelling the caller used (`/base/alias/root/sub` for `/base/real/root/sub`).
             for (supplied, canon) in self.strict_aliases.iter().chain(&other.strict_aliases) {
-                if out.roots.contains(canon) || out.design_roots.contains(canon) {
-                    record_strict_alias(&mut out.strict_aliases, supplied.clone(), canon.clone());
+                for kept in out.roots.iter().chain(&out.design_roots) {
+                    let Ok(rel) = kept.strip_prefix(canon) else { continue };
+                    let rebased = if rel.as_os_str().is_empty() { supplied.clone() } else { supplied.join(rel) };
+                    record_strict_alias(&mut out.strict_aliases, rebased, kept.clone());
                 }
             }
         }
@@ -1274,8 +1278,10 @@ impl PathScope {
         {
             return Err(denied(format!("not allowed for this agent: {why}")));
         }
-        if new && cfg!(windows) && path.split(['/', '\\']).any(|part| !matches!(part, "." | "..") && part.ends_with(['.', ' '])) {
-            return Err(denied("not allowed for this agent: trailing dots or spaces in a future path".into()));
+        // Win32 drops trailing dots and spaces, so `link.json.` opens `link.json`, but the verbatim
+        // lookup used for the symlink check does not. Refused for reads and writes, new or existing.
+        if cfg!(windows) && path.split(['/', '\\']).any(|part| !matches!(part, "." | "..") && part.ends_with(['.', ' '])) {
+            return Err(denied("not allowed for this agent: trailing dots or spaces in a path".into()));
         }
         touched();
         let Some((canon, rel)) = self.match_strict_root(req) else {
@@ -3927,6 +3933,8 @@ mod tests {
             follow_open_design: false,
             read_only: Vec::new(),
             assistant: false,
+            strict_roots: false,
+            strict_aliases: Vec::new(),
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
@@ -4197,6 +4205,17 @@ mod tests {
             let alias_scope = super::PathScope::automation([alias_root.clone()], []).unwrap();
             let narrowed_alias = alias_scope.intersect(&super::PathScope::new([ro.clone()]).without_hidden());
             super::scoped(Some(narrowed_alias), || assert!(super::check(&text(&alias_root.join("visible.step"))).is_ok()));
+
+            // Intersecting keeps only `out` (a descendant of the canonical root): its supplied spelling survives,
+            // while files outside the surviving descendant stay refused.
+            super::write(&text(&ro_nested_rw.join("alias-visible.step")), b"alias").unwrap();
+            let narrowed_descendant = super::PathScope::automation([alias_root.clone()], [])
+                .unwrap()
+                .intersect(&super::PathScope::new([ro_nested_rw.clone()]).without_hidden());
+            super::scoped(Some(narrowed_descendant), || {
+                assert!(super::check(&text(&alias_root.join("out/alias-visible.step"))).is_ok());
+                assert!(denied(super::check(&text(&alias_root.join("in.step")))));
+            });
         }
 
         let expanded = scope
@@ -4234,6 +4253,13 @@ mod tests {
             assert!(denied(super::check_not_read_only(&text(&outside.join("escape.step")))));
             assert!(denied(super::check("")));
             assert!(denied(super::check(&format!("{}\0x", ro.display()))));
+
+            // Windows drops trailing dots and spaces, so `in.step.` reaches `in.step`: refused for reads too.
+            #[cfg(windows)]
+            {
+                assert!(denied(super::check(&format!("{}.", text(&ro.join("in.step"))))));
+                assert!(denied(super::check(&format!("{} ", text(&ro.join("in.step"))))));
+            }
 
             // Symlinks (to outside, to inside, dir, dangling) are all refused.
             #[cfg(unix)]
