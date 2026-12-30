@@ -1487,6 +1487,40 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened() {
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
+/// `slot-mouth-rounds-reduced-0.77.0.sc`, saved by SolidCraft 0.77.0 (`solidcraft-cli run --save`): a
+/// plate 20 x 40 x 10 and a wall 20 x 20 x 10 on its back half, both cut off by the plane x = 0,
+/// the side of a slot. The wall's upright edge there is rounded 2. Then the plate's edge at the slot
+/// and the foot of the wall are rounded 3, set to reduce to fit. 0.77.0 could not end the plate's
+/// round on both the upright's round and the wall behind it (tangency-labs/solidcore#3750), and
+/// made both rounds 2.
+///
+/// The plate's round takes `20 (1 - π/4) r²` before the wall and, behind its front, the integral of
+/// its depth times the upright's round's distance from that front: `(5/3 - π/2) 2³` at r = 2 and
+/// 1.375479751 at r = 3 (Simpson's rule). The round along the foot is `20 - r` long and adds
+/// `(1 - π/4) r²` per length. The design opens as saved and, built again, keeps the radius it was
+/// saved with. An edit of the radius says that the rounds now get the size asked for, and at 3
+/// again they do.
+#[test]
+fn slot_mouth_rounds_reduced_by_0_77_0_open_as_saved_and_get_their_radius_once_edited() {
+    let section = 1.0 - PI / 4.0;
+    let part = 12000.0 - section * 4.0 * 10.0;
+    let rounds = |r: f64, behind: f64| section * r * r * 20.0 + behind - section * r * r * (20.0 - r);
+    let saved = part - rounds(2.0, (5.0 / 3.0 - PI / 2.0) * 8.0);
+    let rebuilt = part - rounds(3.0, 1.375_479_751);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-mouth-rounds-reduced-0.77.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-8, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-8, "built again: {} against {saved}", volume(&mut s));
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Mouth rounds", "set": {"radius": "2.5 mm"}}));
+    assert!(edited["note"].as_str().is_some_and(|n| n.contains("had kept the smaller radius it was saved with")), "{edited}");
+    run(&mut s, "timeline.edit", json!({"feature": "Mouth rounds", "set": {"radius": "3 mm"}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), rebuilt) < 1e-8, "at 3 mm: {} against {rebuilt}", volume(&mut s));
+}
+
 /// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
 /// long and meeting at `corners` equal turns: at a distance x from the wall it stands
 /// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so
@@ -2894,6 +2928,64 @@ fn a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge() 
         assert!((volume - bracket - fill).abs() < 20.0 * 14.0 * 1e-5, "reversed {reversed}: {volume} vs {}", bracket + fill);
         let round = s.model.results.iter().find(|r| r.name == "Foot round").expect("the round");
         assert!(round.error.is_none() && round.warning.is_none(), "{:?} {:?}", round.error, round.warning);
+    }
+}
+
+/// #16948: the reported part, built with the reporter's steps: a cylinder of diameter 45 with an arm
+/// 18 wide, the arm's long bottom edges cut at 30 degrees and the cylinder's at 40, and the edges
+/// between those cuts rounded R15. The fillet of the cylinder's foot on the arm was refused at every
+/// radius: at both its ends the arm's top closes to a point between the foot and the R15 round's
+/// edge. The round now rolls on that edge up to the point and fades out there, with tangent
+/// propagation on or off, at the reported 2 mm and at 3 mm, where it leaves the arm's top before
+/// the last of the picked edges begins.
+///
+/// What each adds is worked out from the dimensions alone, without the kernel: the R15 round's edge
+/// from the ball between the two cuts, then the section turned about the axis where the round
+/// touches the arm's top, and the integral under the balls that touch that edge and the cylinder.
+#[test]
+fn the_foot_of_a_cylinder_on_an_arm_rounds_to_the_points_its_face_closes_to() {
+    for (radius, fill) in [(2.0, 20.051_054_4), (3.0, 43.041_642_7)] {
+        for tangent_chain in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 22.5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 30, "body_name": "Lever"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, -9], [110, -9], [110, 9], [0, 9], [0, -9]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 7.5, "operation": "join"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[65, -9, 0], [65, 9, 0]], "distance": 7.5, "angle": "30 deg"}));
+            run(&mut s, "solid.chamfer", json!({"edges": [[-22.384_828_464, -2.273_643_469, 0]], "distance": 7.5, "angle": "40 deg"}));
+            let between = [[18.097_058_597, -6.827_108_468, 3.736_441_468], [18.097_058_597, 6.827_108_468, 3.736_441_468]];
+            run(&mut s, "solid.fillet", json!({"edges": between, "radius": 15}));
+            let (_, before) = closed_counts(&mut s);
+            // on the circle of radius 22.5, by 24 : 7 : 25 and 15 : 8 : 17
+            let foot = [[21.6, 6.3, 7.5], [19.852_941_176, 10.588_235_294, 7.5], [21.6, -6.3, 7.5], [19.852_941_176, -10.588_235_294, 7.5]];
+            run(&mut s, "solid.fillet", json!({"edges": foot, "radius": radius, "tangent_chain": tangent_chain, "name": "Foot"}));
+            let what = format!("R{radius}, tangent chain {tangent_chain}");
+            assert_eq!(feature_error(&s, "Foot"), None, "{what}");
+            // counted on the part as `the_reported_cylinder_s_foot_is_rounded_to_both_its_points` in
+            // solidcore-ops counts them
+            let (counts, volume) = closed_counts(&mut s);
+            assert_eq!(counts, [16, 37, 23], "{what}");
+            // the solver's fit (1e-5) over the round, at most a quarter circle wide along the foot
+            let bound = 1e-5 * std::f64::consts::FRAC_PI_2 * radius * 1.4 * (22.5 + radius);
+            assert!((volume - before - fill).abs() < bound, "{what}: adds {}, not {fill}", volume - before);
+            if tangent_chain {
+                // taken back and made again, and built again from a design opened with no result
+                run(&mut s, "edit.undo", json!({}));
+                let (_, undone) = closed_counts(&mut s);
+                assert!((undone - before).abs() < 1e-9, "{what}, undone: {undone}");
+                run(&mut s, "edit.redo", json!({}));
+                let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for (again, how) in [(&mut s, "redone"), (&mut opened, "opened")] {
+                    let (counts, volume) = closed_counts(again);
+                    assert_eq!(counts, [16, 37, 23], "{what}, {how}");
+                    assert!((volume - before - fill).abs() < bound, "{what}, {how}: {volume}");
+                }
+            }
+        }
     }
 }
 

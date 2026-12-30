@@ -326,7 +326,7 @@ Tool calls read, write and delete files only inside the server's folders:
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
 after a startup error. On Windows the folder also goes when the server is stopped any other way
-(a client that ends it, a closed terminal), if it is empty then. A nonempty scratch folder is
+(a client that ends it, a closed terminal), if it is empty then and no call named it. A nonempty scratch folder is
 kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
