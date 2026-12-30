@@ -6203,8 +6203,8 @@ mod tests {
         settle(h);
     }
 
-    /// Section Analysis starts while a Form is open. Its dialog takes the view's clicks (an origin
-    /// plane and a point of the design) and Escape, and the cage and its selection stay as they were.
+    /// Section Analysis starts while a Form is open. Its dialog takes the view's clicks (a point of
+    /// the design and an origin axis) and Escape, and the cage and its selection stay as they were.
     #[test]
     fn section_analysis_opens_over_a_form_and_its_dialog_has_the_pointer_and_escape() {
         use solidcraft_engine::Sel;
@@ -6225,12 +6225,14 @@ mod tests {
         assert!(section(&h.app), "Section Analysis opens over the Form: {:?}", h.app.status);
         assert!(open(&h.app));
         let [form, reference] = [Vec3::new(0.0, -10.0, 0.0), Vec3::new(40.0, -10.0, 0.0)].map(|p| proj.to_screen(p).unwrap());
+        // The point first: once the picks give a plane, Section Analysis takes no more of them (#44065).
+        view_click(&mut h, reference);
         view_click(&mut h, form);
         assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]), "the click was the dialog's, not the cage's");
-        view_click(&mut h, reference);
         let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
-        // The origin's XZ plane, through the Form, then the point in the middle of the design's face.
-        assert!(matches!(items.as_slice(), [Sel::Plane { name, .. }, Sel::Vertex { body, .. }] if name == "XZ" && body == "Reference"), "{items:?}");
+        // The point in the middle of the design's face, then the X axis, which runs through the Form at
+        // the second click: together they give the plane Z = 0.
+        assert!(matches!(items.as_slice(), [Sel::Vertex { body, .. }, Sel::Axis { name, .. }] if name == "X" && body == "Reference"), "{items:?}");
         assert!(!cage_is_filled(&mut h.app, &proj), "the dialog's cut opens the cage");
         h.frame_with(crate::test_support::key(egui::Key::Delete));
         h.frame_with(crate::test_support::key(egui::Key::Escape));
