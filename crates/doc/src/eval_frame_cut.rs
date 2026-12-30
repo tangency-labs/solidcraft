@@ -9,8 +9,9 @@ use cad_values::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::Sketch;
 
-use super::{SolvedSketch, frame_corners, pair_lines, path_in_frame, planar_line, trimming, wire_line};
+use super::{SolvedSketch, frame_corners, pair_lines, path_in_frame, planar_line, segments, trimming, wire_line};
 use crate::config::{Column, ConfigTable, MAX_COLUMNS};
+use crate::expr::Value;
 use crate::frame::{self, TrimEnd, TrimTarget};
 use crate::{Document, Feature, FeatureId, FeatureKind, Model, ModelState, PlaneRef};
 
@@ -157,6 +158,16 @@ impl CutFrames {
         let FeatureKind::FrameMember { pairs, .. } = &f.kind else { return None };
         let pair: Vec<_> = pairs.iter().filter(|p| p.id == id).cloned().collect();
         pair_lines(&self.doc, &self.doc.evaluation_values(), f, &self.state, &pair).ok()?.pop().map(|(_, a, b)| (a, b))
+    }
+
+    /// Where the member of `frame` on `line`, which a Trim/Extend works on, runs.
+    fn member_line(&self, vals: &BTreeMap<String, Value>, seen: Option<&Seen>, frame: FeatureId, line: &str) -> Option<(Vec3, Vec3)> {
+        let laid = self.doc.feature(frame.0).and_then(|f| segments(&self.doc, vals, f, &self.state).ok());
+        let there = laid.and_then(|(members, ..)| members.into_iter().find(|m| m.0 == line));
+        there.map(|(_, a, b)| (a, b)).or_else(|| {
+            let [_, now] = seen?;
+            line_of(now, line)
+        })
     }
 
     /// The pieces of `cut` that meet all the members `ids`. The line and they may only pass each other close by, where
@@ -307,12 +318,33 @@ impl CutFrames {
                     }
                 }
                 FeatureKind::FrameTrim { members, to, end, .. } => {
-                    for target in to {
-                        if let TrimTarget::Member { member, .. } = target
-                            && on.is(member.feature, &member.line)
-                        {
-                            member.line = on.cut.kept().to_string();
+                    let is_target = |t: &TrimTarget| matches!(t, TrimTarget::Member { member, .. } if on.is(member.feature, &member.line));
+                    if to.iter().any(is_target) {
+                        // The pieces the trimmed members run at, each once.
+                        let mut met: Vec<String> = Vec::new();
+                        for m in members.iter() {
+                            let piece = self.member_line(&vals, seen.as_ref(), m.feature, &m.line).and_then(|line| on.run_at(seen.as_ref()?, line));
+                            match piece {
+                                Some(piece) if met.iter().any(|p| p == piece) => {}
+                                Some(piece) => met.push(piece.to_string()),
+                                None => lost.push(format!("`{label}` trims to `{}` only: check which piece it has to end at", on.cut.kept())),
+                            }
                         }
+                        if met.is_empty() {
+                            met.push(on.cut.kept().to_string());
+                        }
+                        let each = |t: TrimTarget| -> Vec<TrimTarget> {
+                            let TrimTarget::Member { member, side } = &t else { return vec![t] };
+                            if !is_target(&t) {
+                                return vec![t];
+                            }
+                            let on_piece = |line: &String| TrimTarget::Member {
+                                member: frame::TrimMemberRef { feature: member.feature, line: line.clone() },
+                                side: *side,
+                            };
+                            met.iter().map(on_piece).collect()
+                        };
+                        *to = std::mem::take(to).into_iter().flat_map(each).collect();
                     }
                     let alone = members.len() == 1;
                     let Some(member) = members.iter_mut().find(|m| on.is(m.feature, &m.line)) else { continue };
@@ -386,6 +418,18 @@ impl OnFrame<'_> {
     fn nearest(&self, now: &SolvedSketch, at: Vec3) -> Option<&str> {
         let near = |id: &str| away(now, id, at).unwrap_or(f64::INFINITY);
         self.cut.pieces.iter().min_by(|a, b| near(a).total_cmp(&near(b))).map(String::as_str)
+    }
+
+    /// The piece that the straight member from `a` to `b` runs at, carried on past both its ends.
+    fn run_at(&self, [_, now]: &Seen, (a, b): (Vec3, Vec3)) -> Option<&str> {
+        let (from, to) = (a.lerp(b, -1000.0), a.lerp(b, 1000.0));
+        let off = |id: &str| {
+            line_of(now, id).map_or(f64::INFINITY, |(c, d)| {
+                let (p, q) = solidcraft_geom::mesh_distance::closest_on_segments(from, to, c, d);
+                p.dist(q)
+            })
+        };
+        self.cut.pieces.iter().min_by(|a, b| off(a).total_cmp(&off(b))).map(String::as_str)
     }
 
     /// The piece whose end a Trim/Extend moves, and that end, given the ends it `moved` before the cut and

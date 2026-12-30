@@ -351,6 +351,28 @@ fn a_trim_of_a_member_goes_to_the_piece_with_that_end() {
     assert_eq!((body(&mut s, "Post").y, body(&mut s, "Post (3)").y), ([0.0, 200.0], [200.0, 330.0]));
 }
 
+/// A Trim/Extend whose members run out to a cut one goes on ending at the pieces they run at: with a member at each,
+/// at both.
+#[test]
+fn a_trim_to_a_cut_member_ends_at_the_piece_there() {
+    for (members, both) in [(json!(["Post"]), false), (json!(["Post", "Post (2)"]), true)] {
+        let mut s = Session::default();
+        let posts = [("p", [100.0, 0.0], [100.0, 300.0]), ("q", [-100.0, 0.0], [-100.0, 300.0])];
+        lines(&mut s, "S", &[posts[0], posts[1], ("r", [-200.0, 350.0], [200.0, 350.0])]);
+        let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        run(&mut s, "frame.member", json!({"sketch": "S", "profile": tube, "body_name": "Post", "lines": ["p", "q", "r"]}));
+        run(&mut s, "frame.trim", json!({"members": members, "to": ["Post (3)"], "name": "Fit"}));
+        let ends = |s: &mut Session| (body(s, "Post").y, body(s, "Post (2)").y);
+        let want = ([0.0, 330.0], [0.0, if both { 330.0 } else { 300.0 }]);
+        assert_eq!(ends(&mut s), want);
+        // `Post` is at the piece that gets a new id.
+        let reply = break_at(&mut s, "S", "r", [0, 350]);
+        assert!(warnings(&reply).is_empty(), "{reply}");
+        all_built(&s);
+        assert_eq!(ends(&mut s), want);
+    }
+}
+
 /// Two frames on one line both take its pieces, and a pasted one, which names its bodies by place, keeps the names of
 /// its other members. In a component, and with a material of its own in a configuration, the pieces are what the
 /// member was there.
