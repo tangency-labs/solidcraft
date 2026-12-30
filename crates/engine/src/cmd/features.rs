@@ -2174,6 +2174,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    carry_plastic_rules(s, &pieces);
     let taken_in = taken_in_by_join(s, id, before, &removed);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
@@ -2436,6 +2437,7 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
     let design = s.doc.clone();
+    carry_plastic_rules(s, &pieces);
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
@@ -2481,6 +2483,44 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
     }
+}
+
+/// Give each new piece (`(piece, body)`) the plastic rule of its body ([`take_plastic_rule`]). While a feature is
+/// redefined, a piece it made before is not new: it keeps the rule it has, or none.
+fn carry_plastic_rules(s: &mut Session, pieces: &[(String, String)]) {
+    let had: Vec<String> = s.redefining.and_then(|id| s.doc.feature(id)).into_iter().flat_map(|f| f.stored_body_names()).cloned().collect();
+    for (piece, from) in pieces.iter().filter(|(piece, _)| !had.contains(piece)) {
+        take_plastic_rule(s, piece, from);
+    }
+}
+
+/// Give `to`, a copy or a piece of body `from`, the plastic rule of `from`, unless it has one of its own (#44913). It
+/// gets none where a boss or another plastic feature stands on it already, as in a design made before copies took the
+/// rule: the feature would get another draft. True when it was given.
+pub(crate) fn take_plastic_rule(s: &mut Session, to: &str, from: &str) -> bool {
+    let assigned = &s.doc.plastic.assigned;
+    let Some(rule) = assigned.get(from).filter(|_| !assigned.contains_key(to)).cloned() else { return false };
+    let stands = |f: &solidcraft_doc::Feature| {
+        let (FeatureKind::Boss { body, .. } | FeatureKind::Lip { body, .. } | FeatureKind::SnapFit { body, .. } | FeatureKind::Rest { body, .. }) =
+            &f.kind
+        else {
+            return false;
+        };
+        // One that names no body stands on the one it changed.
+        match (body, s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped)) {
+            (Some(body), _) => body.0 == to,
+            (None, Some(built)) => built.state.body(to).is_some_and(|now| {
+                let before = s.model.state_before(f.id);
+                before.body(to).is_none_or(|was| !was.body.same_shape(&now.body))
+            }),
+            (None, None) => true,
+        }
+    };
+    if s.doc.features.iter().any(stands) {
+        return false;
+    }
+    s.doc_mut().plastic.assigned.insert(to.to_string(), rule);
+    true
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
@@ -2671,6 +2711,10 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
         }
         if let Some(shape) = from.collision_shapes.get(original) {
             doc.collision_shapes.insert(body.clone(), *shape);
+        }
+        // The rule goes by its name: a design without one of that name keeps its active rule.
+        if let Some(rule) = from.plastic.assigned.get(original).filter(|rule| doc.plastic_rule(rule).is_some()) {
+            doc.plastic.assigned.insert(body.clone(), rule.clone());
         }
     }
 }
@@ -6691,6 +6735,15 @@ pub(super) fn copy_keeps_appearance_for(
         // A new copy, or one whose source changed, takes the source's visual style, edge lines,
         // triangle edges and mass setting. A copy rebuilt from the same body keeps its overrides.
         if !same_source {
+            // A copy of another body now has that one's plastic rule, or none.
+            if previous_sources.is_some_and(|prev| prev.contains_key(&copy)) {
+                match s.doc.plastic.assigned.get(&source).cloned() {
+                    Some(rule) => s.doc_mut().plastic.assigned.insert(copy.clone(), rule),
+                    None => s.doc_mut().plastic.assigned.remove(&copy),
+                };
+            } else {
+                take_plastic_rule(s, &copy, &source);
+            }
             let mass = s.doc.mass_choice(&source);
             s.doc_mut().set_mass_choice(&copy, mass);
             if let Some(style) = s.doc.body_visual_styles.get(&source).copied() {
@@ -8414,6 +8467,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
         }
     }
     for (copy, from) in &pairs {
+        take_plastic_rule(s, copy, from);
         let mass = s.doc.mass_choice(from);
         if s.doc.mass_choice(copy) != mass {
             s.doc_mut().set_mass_choice(copy, mass);
@@ -9390,6 +9444,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         carry_looks(s, &pieces);
         carry_painted_faces(s, &before, &pieces, &[])?;
+        carry_plastic_rules(s, &pieces);
     }
     Ok(reply)
 }

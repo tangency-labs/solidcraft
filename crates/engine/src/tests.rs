@@ -3609,6 +3609,7 @@ mod conic_profile_member_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
+mod copied_plastic_rule;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
