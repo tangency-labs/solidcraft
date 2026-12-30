@@ -3135,6 +3135,7 @@ mod tests {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
                     },
                     operation: Operation::NewBody,
@@ -3175,6 +3176,8 @@ mod tests {
         // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
         old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
+        // And its end on a face goes on without a name of its own (`to-object-end-name`).
+        old_kind["extent"]["to_guessed_end"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
         }

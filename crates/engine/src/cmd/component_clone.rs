@@ -1976,6 +1976,7 @@ fn build_to(
         bodies: &bodies,
         parameters: &parameters,
         frozen: &frozen_info_by_body,
+        state: &state,
     };
     let mut left_out_images = Vec::new();
     let mut used_images: BTreeSet<String> = scratch.doc.canvases.iter().map(|c| c.name.clone()).collect();
