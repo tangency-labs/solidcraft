@@ -32,7 +32,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.delete" if item.params.is_some() => crate::delete::request(app, p.clone()),
-        "ui.relinkSource" | "ui.relinkPlacement" => {
+        "ui.relinkSource" | "ui.relinkPlacement" | "ui.replaceFile" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::start(app, component, id_of(p, "occurrence"));
             }

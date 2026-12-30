@@ -57,13 +57,13 @@ fn replace_with_link_on_a_linked_component_names_relink() {
     assert_eq!(s.doc, before, "nothing changed");
     let err = s.execute("component.extract", &json!({"component": first, "path": dir.join("again.sc")})).unwrap_err().to_string();
     assert!(err.ends_with("is linked to a design file already"), "{err}");
-    // Relink Source refuses the link of an imported file, so its refusal does not name it.
+    // Relink Source takes another STEP file for the link of one (#17044), so it is named there too.
     let step = dir.join("block.step");
     step_block(&step, 10);
     run(&mut s, "file.insert_step", json!({"path": step}));
     let imported = *s.doc.links.iter().find(|(_, link)| !link.is_design()).expect("the STEP file is linked").0;
     let err = s.execute("component.replace_with_link", &json!({"component": imported, "with": second})).unwrap_err().to_string();
-    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    assert!(err.ends_with("to point it at another file, use Relink Source (component.relink)"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

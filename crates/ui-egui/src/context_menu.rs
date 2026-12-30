@@ -1345,6 +1345,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
+        items.extend(crate::linked_source::replace_file_item(&app.session.doc, id));
         items.extend(crate::timeline::kept_items(&app.session, id));
     }
     items
@@ -2728,6 +2729,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     let mut own = vec![cmd(app, "component.create", "New Component").with(json!({ "parent": id }))];
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
+    }
+    if let Some(link) = doc.links.get(&id) {
+        own.extend(crate::linked_source::replace_file_item(doc, link.feature));
     }
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));

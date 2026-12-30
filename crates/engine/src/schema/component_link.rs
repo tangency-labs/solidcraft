@@ -557,7 +557,8 @@ pub struct LinkFailure {
 
 /// Replace the source of a linked component with another saved design, for all its occurrences,
 /// keeping their identities and placements, or with `occurrence` for that one only. The design is
-/// read and checked before anything changes; one undo step.
+/// read and checked before anything changes; one undo step. A component linked to a STEP file
+/// takes another STEP file the same way: its Import feature and what is built on it stay.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = relink_schema)]
 pub struct RelinkParams {
@@ -566,7 +567,8 @@ pub struct RelinkParams {
     #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub component: Option<ComponentRef>,
-    /// The saved design to link instead, `.sc` or `.json`.
+    /// The saved design to link instead, `.sc` or `.json`; for a component linked to a STEP file,
+    /// the STEP file to read instead, `.step` or `.stp`.
     #[serde(default, deserialize_with = "path_required", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
     pub path: Option<String>,

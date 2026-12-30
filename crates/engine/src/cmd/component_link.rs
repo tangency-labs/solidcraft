@@ -139,7 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RELINK_CONTRACT)
         .output(output_schema_for::<RelinkResult>)
         .params(
-        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
+        "component: id or name of a linked component; path: a saved design (.sc or .json), or for a component linked to a STEP file the STEP file (.step or .stp) to read instead, such as a newer revision or the same file in another folder: its Import feature stays, with the features, joints and placements that use it, as when component.update_links finds a changed file, and warnings names the features to check, which found their faces by place in the file; only occurrence (one with no other placement beside it) goes with it; configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
     ),
     CommandSpec::new(
         "component.set_link_parameters",
@@ -8255,14 +8255,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.relink";
     let comp = component_key(s, p, "component", cmd)?;
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
-    if !link.is_design() {
-        return Err(bad(
-            cmd,
-            "this is the link of an imported file (STEP or an importer plugin's), not of a design: break the link and insert the new file",
-        ));
+    if link.importer.is_some() {
+        return Err(bad(cmd, "this is the link of a file an importer reads, not of a design or a STEP file: break the link and insert the new file"));
     }
     if !matches!(s.doc.feature(link.feature), Some(f) if f.component == comp && matches!(f.kind, FeatureKind::Import { .. })) {
         return Err(bad(cmd, "the linked bodies are gone; break the link or insert the design again"));
+    }
+    if link.step_names.is_some() {
+        return replace_step_file(s, p, comp, &link);
     }
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "`path` is required"))?;
     let sync = match p.get("names") {
@@ -8334,6 +8334,108 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// `component.relink` of a component linked to a STEP file: its Import feature reads the STEP file
+/// at `path` instead (#17044). The rest is what Update Links does when the file itself changed, so
+/// the bodies, components, placements and what is built on the faces are matched the same way.
+fn replace_step_file(s: &mut Session, p: &Value, comp: u64, link: &DesignLink) -> Result<Value> {
+    let cmd = "component.relink";
+    for key in ["configuration", "configuration_identity", "parameters", "names", "structure", "flexible"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, format!("`{key}` is for a linked design, and this component is linked to a STEP file")));
+        }
+    }
+    if lone_placement(s, p, comp, cmd)?.is_some() {
+        return Err(bad(cmd, "a STEP file is replaced for all placements of its component: leave out `occurrence`"));
+    }
+    let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "`path` is required"))?;
+    if !is_step_source(given) {
+        return Err(bad(cmd, "this component is linked to a STEP file: choose a STEP file (.step or .stp)"));
+    }
+    // A network or device path is judged from its text before the disk is asked anything.
+    link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
+    let file = absolute(Path::new(given));
+    let feature = link.feature;
+    let previous_path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
+    let source = |s: &Session| s.doc.feature(feature).map(|f| f.kind.clone());
+    let old = source(s);
+    let joints_before = snapshot_relink_joints(s, comp, None);
+    let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
+    let path = file.to_string_lossy().into_owned();
+    if link.path != path {
+        if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
+            kept.path.clone_from(&path);
+        }
+        s.revision += 1;
+    }
+    // Session::execute puts the link back with the rest when the file can't be read.
+    let mut updated = update_links_inner(s, &json!({"component": comp}), false, &mut Vec::new()).map_err(|e| match e {
+        _ if is_cancelled() => EngineError::Other(format!("{cmd} cancelled")),
+        EngineError::BadParams { msg, .. } => bad(cmd, msg),
+        e => bad(cmd, e.to_string()),
+    })?;
+    let mut warnings: Vec<String> = match updated.get_mut("warnings").map(Value::take) {
+        Some(Value::Array(said)) => said.into_iter().filter_map(|w| w.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    // The same text from another file leaves the feature as it is but for the file it names.
+    if let Some(FeatureKind::Import { file: named, .. }) = s.doc.feature(feature).map(|f| &f.kind)
+        && *named != path
+        && let Some(FeatureKind::Import { file: named, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind)
+    {
+        *named = path;
+    }
+    let geometry_changed = !old.zip(source(s)).is_some_and(|(old, new)| same_import_source(&old, &new));
+    if geometry_changed {
+        let built_on = features_on_numbered_faces(s, feature);
+        if !built_on.is_empty() {
+            warnings.push(format!(
+                "a STEP file names no faces, so {} found the faces by their place in the file, which the new file can list in another order: check what is built on them",
+                built_on.join(", ")
+            ));
+        }
+    }
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
+    // Update Links has said what the solver reports: it is only given as rows here.
+    let (mut joint_errors, joint_conflicts) = joint_diagnostics(s, &mut Vec::new());
+    let joint_deviations = relink_joint_deviations(s, &joints_before, &mut warnings, &mut joint_errors);
+    let moved_occurrences = relink_moved_occurrences(s, &poses_before, &mut warnings);
+    reply(
+        cmd,
+        RelinkResult {
+            component: comp,
+            previous_component: None,
+            occurrence: None,
+            feature,
+            path: stored(s.path.as_deref(), &file),
+            previous_path,
+            geometry_changed,
+            warnings,
+            joint_errors,
+            joint_conflicts,
+            joint_deviations,
+            moved_occurrences,
+            removed_joints,
+            removed_motion_links,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// The working features of the design that name a face of Import feature `import`, or an edge of
+/// one, by its place in the file (`F<import>:face:<k>`): the file gave its faces no names.
+fn features_on_numbered_faces(s: &Session, import: u64) -> Vec<String> {
+    let numbered = format!("F{import}:face:");
+    let failing = |id: u64| s.model.result(id).is_some_and(|r| r.error.is_some());
+    s.doc
+        .features
+        .iter()
+        .filter(|f| !f.suppressed && !matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) && !failing(f.id))
+        .filter(|f| serde_json::to_string(&f.kind).is_ok_and(|text| text.contains(&numbered)))
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 /// The joints and motion links of the design before a relink, read so the ones it removes can be

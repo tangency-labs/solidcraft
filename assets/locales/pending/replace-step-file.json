@@ -1,0 +1,38 @@
+{
+  "ar": {
+    "ui.replace_file": "استبدال الملف…",
+    "ui.replace_file_done": "تم استبدال الملف."
+  },
+  "de": {
+    "ui.replace_file": "Datei ersetzen…",
+    "ui.replace_file_done": "Datei ersetzt."
+  },
+  "en": {
+    "ui.replace_file": "Replace File…",
+    "ui.replace_file_done": "File replaced."
+  },
+  "fr": {
+    "ui.replace_file": "Remplacer le fichier…",
+    "ui.replace_file_done": "Fichier remplacé."
+  },
+  "he": {
+    "ui.replace_file": "החלפת קובץ…",
+    "ui.replace_file_done": "הקובץ הוחלף."
+  },
+  "ja": {
+    "ui.replace_file": "ファイルを置き換え…",
+    "ui.replace_file_done": "ファイルを置き換えました。"
+  },
+  "ko": {
+    "ui.replace_file": "파일 바꾸기…",
+    "ui.replace_file_done": "파일을 바꿨습니다."
+  },
+  "vi": {
+    "ui.replace_file": "Thay thế tệp…",
+    "ui.replace_file_done": "Đã thay thế tệp."
+  },
+  "zh": {
+    "ui.replace_file": "替换文件…",
+    "ui.replace_file_done": "文件已替换。"
+  }
+}

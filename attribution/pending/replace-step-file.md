@@ -1,0 +1,1 @@
+| assets/locales/pending/replace-step-file.json | SolidCraft contributors | Original labels and translations of the Replace File menu entry and its status line, written with Claude Code; not yet reviewed by speakers | MIT OR Apache-2.0 |
