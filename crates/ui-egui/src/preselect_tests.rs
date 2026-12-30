@@ -9087,7 +9087,7 @@ fn cut_mesh_previews_the_cut_and_makes_the_kept_sides() {
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Level".into(), feature: level }];
     settle(&mut h);
     let found = h.app.preview.mesh_cut.clone().expect("what the cut found");
-    assert_eq!((found.loops, found.cap_triangles, found.open), (1, 0, [0; 4]));
+    assert_eq!((found.loops, found.cap_triangles, found.open), (1, 0, [0; 5]));
     // The sides' two triangles each, divided into three by the cut.
     assert_eq!((found.positive, found.negative), (Some(14), Some(14)));
     assert!(found.rims.iter().all(|rim| rim.closed && rim.points.iter().all(|p| (p.z - 10.0).abs() < 1e-9)));
@@ -9195,7 +9195,7 @@ fn cut_mesh_says_which_contours_it_cannot_fill() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let found = h.app.preview.mesh_cut.clone().unwrap();
-    assert_eq!((found.loops, found.cap_triangles, found.open), (0, 0, [1, 0, 0, 0]));
+    assert_eq!((found.loops, found.cap_triangles, found.open), (0, 0, [1, 0, 0, 0, 0]));
     let (_, open) = crate::dialogs_mesh_cut::report_lines(&found, true);
     assert_eq!(open, ["Contours that end at an opening of the mesh: 1"]);
     h.step(&json!({"key":"Enter"})).unwrap();
