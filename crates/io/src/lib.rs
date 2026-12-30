@@ -393,12 +393,14 @@ pub fn source_commit_set() -> Option<&'static str> {
 
 static EVALUATION_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Records the digest of the source that computes models, for [`evaluation_source`] and the model
-/// and import caches' key. Each program stamps it in its own build script and calls this when it
+/// Records the digest of the source that computes models, for [`evaluation_source`], the model
+/// and import caches' key, and the numbers a saved step holds by. Each program stamps it in its own build script and calls this when it
 /// starts, so an edit to a modelling crate or the root manifest rebuilds the program, not this
 /// crate and every crate above it. The first call wins.
 pub fn set_evaluation_source(source: &'static str) {
     let _ = EVALUATION_SOURCE.set(source);
+    // The number each saved step keeps follows the same digest.
+    solidcraft_kernel::result_versions::set_source(source);
 }
 
 /// The evaluation source digest recorded by [`set_evaluation_source`]: `"unknown"` when no

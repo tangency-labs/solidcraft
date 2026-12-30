@@ -5,10 +5,10 @@
 //!
 //! Every family's number is scx's results epoch (`scx_epoch::EPOCH`, the digest scx keeps of its
 //! own kernel source), its first eight hex digits, mixed with those of the digest of the reader of
-//! bodies saved before scx (`solidcraft_solidcore_compat::SOURCE`), plus [`OWN`], the number of
-//! what this repository's own code round scx makes: any change to scx's source or to that reader's
-//! gives every family another number, and so does a change of our own that raises `OWN`. A saved
-//! result holds only from a build with all three the same. The adapter does
+//! bodies saved before scx (`solidcraft_solidcore_compat::SOURCE`), plus those of the digest of this
+//! repository's own modelling source ([`set_source`]): any change to one of the three gives every
+//! family another number, and nobody has to raise one by hand. A saved result holds only from a
+//! build with all three the same. The adapter does
 //! not mark which families each operation belongs to, so every feature counts as using every
 //! family ([`take_used`]): never a result kept from a build that may make another, at the cost of
 //! replaying a feature that used no kernel operation when scx changes.
@@ -65,27 +65,40 @@ impl Family {
     }
 }
 
-/// Raised with each change of our own code that makes, refuses or names a step's result otherwise on
-/// the same scx. scx's epoch does not see such a change: a design saved by the build before would
-/// keep the old result as this build's, and nothing would be said.
-///
-/// 1: Delete Face no longer takes a face along that keeps a closed rim (decision 245), and an inside
-/// round past both of its legs is refused (decision 256).
-/// 2: regions of one area are listed in another order, and the bodies made of them named by it
-/// (decision 258).
-const OWN: u32 = 2;
+/// The number of this repository's own modelling source: `None` in the lock when that source could
+/// not be hashed, and nothing in it when no program recorded one (a test or an example).
+static SOURCE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
 
-/// This build's number for `family`: [`number`] of scx's results epoch and the reader's digest.
-#[must_use]
-pub fn version(_family: Family) -> u32 {
-    number(scx_epoch::EPOCH, solidcraft_solidcore_compat::SOURCE)
+/// Records the digest of this repository's modelling source, which each program carries and hands on
+/// when it starts (`solidcraft_io::set_evaluation_source`). scx's epoch does not see a change of our
+/// own code: without this a design saved by the build before would keep the old result as this
+/// build's, and nothing would be said. The first call wins.
+pub fn set_source(digest: &str) {
+    let _ = SOURCE.set(digits(digest));
 }
 
-/// The first eight hex digits of `epoch` and of `reader`, combined bit by bit (exclusive or),
-/// plus [`OWN`]: another one of any of the three gives another number.
-fn number(epoch: &str, reader: &str) -> u32 {
-    let first = |digest: &str| digest.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0);
-    (first(epoch) ^ first(reader)).wrapping_add(OWN)
+/// The first eight hex digits of `digest`; `None` when it has none (`"unknown"`).
+fn digits(digest: &str) -> Option<u32> {
+    digest.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok())
+}
+
+/// The first eight hex digits of `epoch` and of `reader`, combined bit by bit (exclusive or), plus
+/// the number `source` of our own modelling source: another one of any of the three gives another
+/// number.
+fn number(epoch: &str, reader: &str, source: Option<u32>) -> u32 {
+    (digits(epoch).unwrap_or(0) ^ digits(reader).unwrap_or(0)).wrapping_add(source.unwrap_or(0))
+}
+
+/// [`version`] for a build whose modelling source has the number `source`.
+fn number_with(source: Option<u32>) -> u32 {
+    number(scx_epoch::EPOCH, solidcraft_solidcore_compat::SOURCE, source)
+}
+
+/// This build's number for `family`: [`number`] of scx's results epoch, the reader's digest and our
+/// own modelling source ([`set_source`]).
+#[must_use]
+pub fn version(_family: Family) -> u32 {
+    number_with(SOURCE.get().copied().flatten())
 }
 
 /// The families some work used, as [`take_used`] gives them.
@@ -144,13 +157,22 @@ pub fn tag(used: Used) -> Vec<(&'static str, u32)> {
 }
 
 /// The families a saved tag names, when every number in it is this build's: a result this build
-/// makes the same. `None` when a family is not this build's number or not known to it.
+/// makes the same. `None` when a family is not this build's number or not known to it, and always
+/// in a program whose own source could not be hashed: it can't tell which build made a result.
 #[must_use]
 pub fn from_tag<'a>(tag: impl IntoIterator<Item = (&'a str, u64)>) -> Option<Used> {
+    held(tag, SOURCE.get().copied())
+}
+
+/// [`from_tag`] with what [`SOURCE`] holds given.
+fn held<'a>(tag: impl IntoIterator<Item = (&'a str, u64)>, source: Option<Option<u32>>) -> Option<Used> {
+    if source == Some(None) {
+        return None;
+    }
     let mut used = Used::default();
-    for (name, number) in tag {
+    for (name, saved) in tag {
         let family = Family::named(name)?;
-        if u64::from(version(family)) != number {
+        if u64::from(number_with(source.flatten())) != saved {
             return None;
         }
         used = used.with(family);
@@ -178,9 +200,27 @@ mod tests {
     #[test]
     fn a_tag_of_a_build_with_another_reader_does_not_hold() {
         let (epoch, reader) = (scx_epoch::EPOCH, solidcraft_solidcore_compat::SOURCE);
-        assert_eq!((reader.len(), number(epoch, reader)), (32, version(Family::Make)));
+        assert_eq!((reader.len(), number(epoch, reader, None)), (32, version(Family::Make)));
         let other = format!("{:08x}{}", u32::from_str_radix(&reader[..8], 16).unwrap() ^ 1, &reader[8..]);
-        assert_eq!(from_tag([("make", u64::from(number(epoch, &other)))]), None);
+        assert_eq!(from_tag([("make", u64::from(number(epoch, &other, None)))]), None);
         assert_ne!(crate::results_key(), crate::results_key_of(&crate::scx_epoch(), &other));
+    }
+
+    /// A change of our own modelling source on the same scx gives every step another number, so a
+    /// result the build before saved is made again; the same source keeps it. A program whose source
+    /// could not be hashed keeps none, not even one with its own number.
+    #[test]
+    fn a_result_holds_only_with_the_same_modelling_source() {
+        let one = digits("0000000a5c").unwrap();
+        let other = digits("fffffff05c").unwrap();
+        assert_eq!((one, other), (10, 0xffff_fff0));
+        let saved = |source| [("blend", u64::from(number_with(source)))];
+        let blend = Some(Used::default().with(Family::Blend));
+        assert_eq!(held(saved(Some(one)), Some(Some(one))), blend);
+        assert_eq!(held(saved(Some(one)), Some(Some(other))), None, "our source changed");
+        assert_eq!(held(saved(Some(other)), Some(Some(other))), blend, "past the largest number");
+        assert_eq!(digits("unknown"), None);
+        assert_eq!(held(saved(None), Some(None)), None, "the source could not be hashed");
+        assert_eq!(held(saved(None), None), blend, "no program: a test");
     }
 }

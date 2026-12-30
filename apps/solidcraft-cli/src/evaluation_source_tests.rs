@@ -15,6 +15,12 @@ fn the_cache_key_covers_every_crate_the_model_is_computed_from() {
         let prefix = format!("{name} = {{ path = \"crates/");
         workspace.lines().find_map(|l| l.strip_prefix(prefix.as_str())?.split('"').next().map(str::to_string))
     };
+    // `cad-values = { path = "solidcore/crates/cad-values" }`: the folder of one outside `crates/` and `vendor/`, which is keyed whole.
+    let elsewhere = |name: &str| {
+        let prefix = format!("{name} = {{ path = \"");
+        let dir = workspace.lines().find_map(|l| l.strip_prefix(prefix.as_str())?.split('"').next())?;
+        (!["crates/", "vendor/", "../"].iter().any(|at| dir.starts_with(at))).then(|| dir.to_string())
+    };
     let keyed: Vec<&str> = env!("SOLIDCRAFT_EVALUATION_CRATES").split(',').collect();
     // The display crates are deliberately not keyed (see `EVALUATION_CRATES`): the cache holds
     // the kernel-encoded bodies and the placement shares, and the display plans are derived on
@@ -34,6 +40,13 @@ fn the_cache_key_covers_every_crate_the_model_is_computed_from() {
         );
         let mut built_with = false;
         for line in read(root.join("crates").join(&krate).join("Cargo.toml")).lines() {
+            // A crate of this repository outside `crates/` (scx lies beside it, and its epoch stands for it).
+            if built_with && let Some(dir) = line.split([' ', '.']).next().and_then(elsewhere) {
+                assert!(
+                    crate::evaluation_source_script::EVALUATION_OUTSIDE.contains(&dir.as_str()),
+                    "{dir} computes models: add it to EVALUATION_OUTSIDE in apps/solidcraft-cli/evaluation_source.rs"
+                );
+            }
             if line.starts_with('[') {
                 built_with = line.ends_with("dependencies]") && !line.contains("dev-dependencies");
             } else if built_with && let Some(dir) = line.split(" = ").next().filter(|n| n.starts_with("solidcraft-")).and_then(folder) {
@@ -73,6 +86,9 @@ fn evaluation_source_hashes_disk_tree_without_git() {
     }
     for f in build_script::EVALUATION_FILES {
         put(f, "// evaluation file\n");
+    }
+    for dir in build_script::EVALUATION_OUTSIDE {
+        put(&format!("{dir}/src/lib.rs"), "pub struct Point;\n");
     }
     put("vendor/winit/src/lib.rs", "pub fn window() {}\n");
     put("vendor/egui-wgpu/src/lib.rs", "pub fn ui_only() {}\n");
@@ -115,6 +131,7 @@ fn evaluation_source_hashes_disk_tree_without_git() {
         ("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc_v2\";\n".to_string(), "pub const CRATE: &str = \"doc\";\n".to_string()),
         ("crates/kernel/src/lib.rs", "pub const CRATE: &str = \"kernel2\";\n".into(), "pub const CRATE: &str = \"kernel\";\n".into()),
         (".cargo/config.toml", "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n".into(), "// evaluation file\n".into()),
+        ("solidcore/crates/cad-values/src/lib.rs", "pub struct Point2;\n".into(), "pub struct Point;\n".into()),
         ("vendor/winit/src/lib.rs", "pub fn window_v2() {}\n".into(), "pub fn window() {}\n".into()),
         ("Cargo.lock", lock_v("0.41.0", "0.10.10"), lock_v("0.41.0", "0.10.9")),
         ("Cargo.toml", manifest_v("0.41.0", 2), manifest_v("0.41.0", 3)),
@@ -176,6 +193,9 @@ mod evaluation_scope {
         fs::create_dir_all(&root).unwrap();
         for krate in build_script::EVALUATION_CRATES {
             write(&root, &format!("crates/{krate}/src/lib.rs"), "pub fn x() {}\n");
+        }
+        for dir in build_script::EVALUATION_OUTSIDE {
+            write(&root, &format!("{dir}/src/lib.rs"), "pub struct Point;\n");
         }
         write(&root, "apps/solidcraft-cli/evaluation_source.rs", "pub fn stamp() {}\n");
         write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");

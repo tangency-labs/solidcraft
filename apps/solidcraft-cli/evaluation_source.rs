@@ -9,6 +9,9 @@
 //! model. Without `.git` (Docker, Nix or a source archive), the same inputs are hashed from disk;
 //! `"unknown"` only when part of that source cannot be read, which never trusts a cache.
 //!
+//! The number each saved step holds by follows the same digest (`solidcraft_kernel::result_versions`),
+//! so a change of our own modelling code makes every saved step again.
+//!
 //! Stamped into each program crate (`solidcraft-cli` and `solidcraft-web`, with the desktop app
 //! taking the CLI's) and handed to `solidcraft_io::set_evaluation_source` at start-up, just as
 //! `build_stamp.rs` does for `SOLIDCRAFT_COMMIT`. Keeping this out of `crates/io/build.rs` means
@@ -70,6 +73,9 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
 /// The other files the saved model depends on, relative to the workspace root.
 pub(crate) const EVALUATION_FILES: &[&str] =
     &["apps/solidcraft-cli/evaluation_source.rs", "crates/io/src/design/native_cache.rs", ".cargo/config.toml"];
+/// The crates outside `crates/` that the modelling crates are built from (points, planes and the
+/// like), relative to the workspace root. scx is not one: its own epoch stands for it.
+pub(crate) const EVALUATION_OUTSIDE: &[&str] = &["solidcore/crates/cad-values"];
 /// What under `vendor/` does not compute models: notes, and the interface's renderer.
 pub(crate) const VENDOR_OUTSIDE: &[&str] = &["README.md", "egui-wgpu"];
 /// Test-only directories under a crate: `tests/`, `benches/`, `examples/` and `goldens/`. They
@@ -78,7 +84,7 @@ const DIRECTORY_OUTSIDE: &[&str] = &["tests", "benches", "examples", "goldens"];
 
 fn evaluation_paths() -> Vec<String> {
     let mut paths: Vec<String> = EVALUATION_CRATES.iter().map(|c| format!("crates/{c}")).collect();
-    paths.extend(EVALUATION_FILES.iter().map(|f| (*f).to_string()));
+    paths.extend(EVALUATION_FILES.iter().chain(EVALUATION_OUTSIDE).map(|f| (*f).to_string()));
     paths
 }
 
@@ -313,7 +319,7 @@ pub(crate) fn watched(root: &Path) -> Vec<String> {
             paths.push(format!("crates/{c}"));
         }
     }
-    paths.extend(EVALUATION_FILES.iter().map(|f| (*f).to_string()));
+    paths.extend(EVALUATION_FILES.iter().chain(EVALUATION_OUTSIDE).map(|f| (*f).to_string()));
     paths.extend(["vendor", "Cargo.lock", "Cargo.toml"].map(String::from));
     paths.sort();
     paths.dedup();
