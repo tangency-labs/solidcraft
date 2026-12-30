@@ -47,6 +47,21 @@ impl Settings {
     fn saved_memory(&self) -> Option<egui::Memory> {
         self.kv.get(EGUI_MEMORY).and_then(|m| ron::from_str::<egui::Memory>(m).ok())
     }
+
+    /// The scale of the monitor the main window was on when its size and place were saved.
+    /// [`WindowSettings`](solidcraft_window_gpu::egui_winit::WindowSettings) keeps it to itself.
+    fn saved_scale(&self) -> Option<f32> {
+        #[derive(serde::Deserialize)]
+        struct Window {
+            normal_geometry: Geometry,
+        }
+        #[derive(serde::Deserialize)]
+        struct Geometry {
+            scale_factor: f32,
+        }
+        let window = ron::from_str::<Window>(self.kv.get(WINDOW)?).ok()?;
+        Some(window.normal_geometry.scale_factor).filter(|scale| scale.is_finite() && *scale > 0.0)
+    }
 }
 
 impl eframe::Storage for Settings {
@@ -178,10 +193,11 @@ pub fn run(
     let settings = Settings::open(settings);
     let window_settings =
         if persist_window { eframe::get_value::<solidcraft_window_gpu::egui_winit::WindowSettings>(&settings, WINDOW) } else { None };
+    let saved_scale = settings.saved_scale();
     // In the context before the main window opens: the window's saved size is in points at the
     // saved zoom (#33467).
     let memory = settings.saved_memory();
-    let run_options = RunOptions { viewport, wgpu, renderer, transparent, event_loop_builder, window_settings, surface_host, memory };
+    let run_options = RunOptions { viewport, wgpu, renderer, transparent, event_loop_builder, window_settings, saved_scale, surface_host, memory };
     let failed: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     let failed_in_create = failed.clone();
     let wake = wake.clone();
@@ -236,6 +252,30 @@ mod tests {
         let read = super::Settings::open(Some(path));
         assert_eq!(eframe::Storage::get_string(&read, "key").as_deref(), Some("value"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #19251: the scale the window's place was saved at is read beside egui-winit's own settings.
+    #[test]
+    fn the_scale_of_the_window_s_monitor_is_read_from_the_settings() {
+        let mut settings = super::Settings { path: None, kv: Default::default() };
+        assert_eq!(settings.saved_scale(), None, "nothing saved");
+        let saved = |scale: &str| {
+            format!(
+                "(normal_geometry:(outer_position_pixels:Some((x:1920.0,y:27.0)),scale_factor:{scale},inner_size_points:(x:960.0,y:600.0)),fullscreen:false,maximized:false)"
+            )
+        };
+        eframe::Storage::set_string(&mut settings, super::WINDOW, saved("3.0"));
+        assert!(
+            eframe::get_value::<solidcraft_window_gpu::egui_winit::WindowSettings>(&settings, super::WINDOW).is_some(),
+            "egui-winit reads the same entry"
+        );
+        assert_eq!(settings.saved_scale(), Some(3.0));
+        for bad in ["0.0", "-1.0", "inf", "NaN"] {
+            eframe::Storage::set_string(&mut settings, super::WINDOW, saved(bad));
+            assert_eq!(settings.saved_scale(), None, "scale {bad}");
+        }
+        eframe::Storage::set_string(&mut settings, super::WINDOW, "(not a window".into());
+        assert_eq!(settings.saved_scale(), None, "an entry that doesn't read");
     }
 
     /// #33467: egui's saved memory, with the interface scale's zoom in it, is read from the
