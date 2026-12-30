@@ -20,7 +20,9 @@ const COMMANDS: [(&str, SideKey); 2] = [("ui.dialog_symmetric", SideKey::Symmetr
 /// What the forms call the option that puts the result on both sides alike.
 const SYMMETRIC: &str = "Symmetric";
 /// What the forms call their switch to the other side.
-const REVERSE: [&str; 5] = ["Reverse Direction", "Reverse", "Flip", "ui.dome_reverse", "constrain.flip"];
+const REVERSE_LABELS: [&str; 3] = ["Reverse Direction", "Reverse", "Flip"];
+/// The same switch in the forms that name it by a message id.
+const REVERSE_IDS: [&str; 5] = ["constrain.flip", "ui.construct_reverse_direction", "ui.construct_reverse_normal", "ui.dome_reverse", "ui.flip"];
 /// The other side as one of the choices of a direction (Surface Extrude).
 const FLIPPED: &str = "Flipped";
 
@@ -100,7 +102,7 @@ fn find(node: &Node, key: SideKey, before_symmetric: &mut Option<String>) -> Opt
     let value = match (key, &field.ty, &field.value) {
         (SideKey::Reverse, ValueType::Bool, ValueData::Bool(on)) => {
             let label = field.label.as_ref()?;
-            REVERSE.iter().any(|name| is(label, name)).then_some(ValueData::Bool(!on))
+            REVERSE_LABELS.iter().chain(&REVERSE_IDS).any(|name| is(label, name)).then_some(ValueData::Bool(!on))
         }
         (_, ValueType::Choice { options, .. }, ValueData::Choice(chosen)) => {
             let named = |name: &str| options.iter().find(|option| is(&option.label, name)).map(|option| &option.id);
