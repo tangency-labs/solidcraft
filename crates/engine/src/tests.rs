@@ -3767,6 +3767,7 @@ mod round_over_two_holes_saved;
 mod round_past_plate_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
+mod round_used_up_side_saved;
 mod rounded_boxes_join;
 mod rounded_end_shell_saved;
 mod rounded_loft_face;
