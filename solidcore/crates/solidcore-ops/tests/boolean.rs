@@ -2706,6 +2706,108 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
     }
 }
 
+/// The area the discs `(x, y, r)` cover together, from the arcs of each that no other covers.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn discs_area(discs: &[[f64; 3]]) -> f64 {
+    let mut area = 0.0;
+    for (i, &[x, y, r]) in discs.iter().enumerate() {
+        let mut cuts = vec![0.0, 2.0 * PI];
+        for (j, &[u, v, s]) in discs.iter().enumerate() {
+            let d = (u - x).hypot(v - y);
+            if i != j && d < r + s && d > (r - s).abs() {
+                let (to, half) = (
+                    (v - y).atan2(u - x),
+                    ((d * d + r * r - s * s) / (2.0 * d * r)).acos(),
+                );
+                cuts.extend([to - half, to + half].map(|a| a.rem_euclid(2.0 * PI)));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let mid = [x + r * (0.5 * (a + b)).cos(), y + r * (0.5 * (a + b)).sin()];
+            let covered = discs
+                .iter()
+                .enumerate()
+                .any(|(j, &[u, v, s])| i != j && (mid[0] - u).hypot(mid[1] - v) < s);
+            if !covered {
+                area += 0.5 * r * (r * (b - a) + x * (b.sin() - a.sin()) - y * (b.cos() - a.cos()));
+            }
+        }
+    }
+    area
+}
+
+/// solidcraft#40877: a plate with two holes that touch, and a round tool whose wall runs exactly
+/// through the line where they touch. The record a body goes through between features writes that
+/// line once per pair of walls. With the seam of one hole's wall on it, those copies were never
+/// joined again, and every cut, intersect and join there was refused. A second hole that ends
+/// inside the plate leaves the line inside the first hole's wall: that one is cut and intersected.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own placement, not ops computing geometry
+fn a_tool_through_the_line_where_two_holes_touch_cuts_intersects_and_joins() {
+    all_fixes();
+    let (first, second) = ([20.0, 15.0, 5.0], [30.0, 15.0, 5.0]);
+    // the seams of the two holes' walls: on the line, on the line in both, away from it
+    for (seams, floor) in [
+        ([0.0, 0.0], 0.0),
+        ([0.0, 180.0], 0.0),
+        ([33.0, 71.0], 0.0),
+        ([0.0, 180.0], 2.0),
+        ([180.0, 0.0], 2.0),
+    ] {
+        let plate = || {
+            let mut body = make_box([0.0; 3], [60.0, 30.0, 5.0]).unwrap();
+            let below = if floor > 0.0 { floor } else { -1.0 };
+            for ([x, y, r], z, seam) in [(first, -1.0, seams[0]), (second, below, seams[1])] {
+                let hole = cylinder_with_seam([x, y, z], r, 6.0 - z, seam);
+                let cut = boolean(body, hole, BooleanOp::Subtract).unwrap();
+                body = round_tripped(&cut.unwrap());
+            }
+            body
+        };
+        for (r, deg) in [(5.0, 90.0f64), (3.0, 53.0), (7.0, 270.0)] {
+            let (s, c) = det::sin_cos(deg.to_radians());
+            let tool = [25.0 + r * c, 15.0 + r * s, r];
+            // the plate's area, and the tool's share of it, below and above the second hole's floor
+            let one = discs_area(&[first]);
+            let two = discs_area(&[first, second]);
+            let low = discs_area(&[first, tool]) - one;
+            let high = discs_area(&[first, second, tool]) - two;
+            let whole = floor * (1800.0 - one) + (5.0 - floor) * (1800.0 - two);
+            for (op, z, h) in [
+                (BooleanOp::Subtract, -1.0, 7.0),
+                (BooleanOp::Subtract, 0.0, 3.0),
+                (BooleanOp::Intersect, -1.0, 7.0),
+                (BooleanOp::Union, 0.0, 5.0),
+                (BooleanOp::Union, 0.0, 8.0),
+            ] {
+                // a join at a line that ends inside a wall is refused (`Cracks::Left`)
+                if op == BooleanOp::Union && floor > 0.0 {
+                    continue;
+                }
+                let (from, to) = (f64::max(z, 0.0), f64::min(z + h, 5.0));
+                let common =
+                    low * (to.min(floor) - from).max(0.0) + high * (to - from.max(floor)).max(0.0);
+                let want = match op {
+                    BooleanOp::Union => whole + PI * r * r * h - common,
+                    BooleanOp::Subtract => whole - common,
+                    BooleanOp::Intersect => common,
+                };
+                let round = cylinder_with_seam([tool[0], tool[1], z], r, h, 90.0);
+                let at = format!("{op:?} {z} {h}, r {r} at {deg}, seams {seams:?}, floor {floor}");
+                let result = boolean(plate(), round, op)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"))
+                    .unwrap();
+                let report = result.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                let got = volume(&result);
+                assert!(near(got, want), "{at}: {got}, closed form {want}");
+            }
+        }
+    }
+}
+
 // ---- #15049: a cut whose profile has a cusp, swept onto a face its line sweeps onto -------
 
 /// The arc of radius `radius` about the x-parallel axis through `center`, from angle `start`
