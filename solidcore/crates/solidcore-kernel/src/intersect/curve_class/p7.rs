@@ -154,7 +154,8 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
 use crate::geom::tol::{
-    eff_zero_ang_rad, scaled_zero, well_off_tol3d, xsect_tol_3d_from_zones, ScaledZero,
+    eff_zero_ang_rad, scaled_zero, seam_near_miss_floor, well_off_tol3d, xsect_tol_3d_from_zones,
+    ScaledZero,
 };
 use crate::intersect::curve_class::p3::{curve_is_degenerate, straight_run_on_line};
 use crate::intersect::curve_class::p5::ClassGeometryMut;
@@ -187,15 +188,6 @@ const OP_FACE: &str = "intersect::curve_class::p7::classify_face_interval";
 const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coincident_edges";
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
-
-/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
-/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
-/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
-/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
-/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
-/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
-/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
-const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
 
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
@@ -761,7 +753,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
     /// and is a near miss only when that gap reaches the threshold too, at least the
-    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// rounding of a solve onto the seam at the vertex's size (`seam_near_miss_floor`,
     /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
@@ -785,12 +777,14 @@ impl<O: ClassObject> CurveClassification<O> {
             None
         };
         let near_miss_dist_3d = EFF_ZERO * 1000.0;
+        // The seam proofs of this call: the ends of the intervals ask about the same few edges.
+        let mut proofs = Vec::new();
         // Only a potentially missed vertex needs the whole-span evidence for
         // its own-edge tolerance; ordinary endpoints require no extra drops.
-        let vertex_misses = |pc: &PointClassification<O>,
-                             t: f64,
-                             end: bool,
-                             own: Option<&CurveInterval<O>>|
+        let mut vertex_misses = |pc: &PointClassification<O>,
+                                 t: f64,
+                                 end: bool,
+                                 own: Option<&CurveInterval<O>>|
          -> Result<bool> {
             if pc.point_class() != PointClassType::Vertex
                 || pc.gap_3d(k, geometry, surface)? < near_miss_dist_3d
@@ -804,19 +798,14 @@ impl<O: ClassObject> CurveClassification<O> {
             // a vertex the surface intersector solved onto the seam is off it by its
             // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
             // conditioning; a large part's vertex is no nearer a miss for that. Past the
-            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
-            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
-            // the vertex's zone tolerance
-            let mut floor = near_miss_dist_3d;
-            if let Some((_, size)) = across {
-                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
-                if solved > floor {
-                    floor = max2(
-                        floor,
-                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
-                    );
+            // fixed floor the floor is some of those roundings at the vertex's size, never
+            // past the vertex's zone tolerance (`seam_near_miss_floor`)
+            let floor = match across {
+                Some((_, size)) => {
+                    seam_near_miss_floor(size, || object_zone_tol_3d(k, geometry, pc.object()))?
                 }
-            }
+                None => near_miss_dist_3d,
+            };
             if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
@@ -827,9 +816,13 @@ impl<O: ClassObject> CurveClassification<O> {
             // control polygon provably leaves the strip beside the seam; a shared
             // boundary's other side is relieved only by the whole-definition proof.
             let own_proof = match own {
-                Some(ivl) => {
-                    self.coincident_span_lies_on_curve(k, geometry, ivl, near_miss_dist_3d)?
-                }
+                Some(ivl) => self.coincident_span_lies_on_curve(
+                    k,
+                    geometry,
+                    ivl,
+                    near_miss_dist_3d,
+                    &mut proofs,
+                )?,
                 None => None,
             };
             let mut on_curve = own.is_some() && own_proof != Some(false);
@@ -848,6 +841,7 @@ impl<O: ClassObject> CurveClassification<O> {
                             geometry,
                             adjacent,
                             near_miss_dist_3d,
+                            &mut proofs,
                         )? == Some(true)
                     {
                         on_curve = true;
@@ -898,12 +892,17 @@ impl<O: ClassObject> CurveClassification<O> {
     /// same native surface definition, never a cached approximation. Unproved
     /// definitions receive no endpoint tolerance relief. `Some(false)` means a control
     /// point of the edge provably lies beyond the strip; `None` means no proof either way.
+    ///
+    /// The proof on a curved surface is about the whole edge, not about `interval`, and can
+    /// spend its whole budget. `proofs` keeps its answer per edge, for calls with the same
+    /// classification, geometry and `threshold`.
     fn coincident_span_lies_on_curve(
         &self,
         k: &Kernel,
         geometry: &impl ClassGeometry<O>,
         interval: &CurveInterval<O>,
         threshold: f64,
+        proofs: &mut Vec<(O, bool)>,
     ) -> Result<Option<bool>> {
         let (Some(curve), Some(surface), Some(object)) = (
             self.curve().and_then(|c| geometry.curve(c)),
@@ -925,28 +924,17 @@ impl<O: ClassObject> CurveClassification<O> {
             }
             match curve.kind() {
                 CurveKind::CrvOnSurf(source) if same_native_surface(source.surface(), surface) => {
-                    for eu in &edge.edgeuses {
-                        let on_surface = crate::topology::edgeuse::p1::face(b, *eu)?
-                            .and_then(|f| b.face(f).ok())
-                            .and_then(|f| f.surface.as_ref())
-                            .is_some_and(|s| std::ptr::eq(s, surface));
-                        if !on_surface {
-                            continue;
-                        }
-                        let Some(trim) = b.edgeuse(*eu)?.uv_trim_curve.as_ref() else {
-                            continue;
-                        };
-                        if native_edge_on_iso(
-                            k,
-                            surface,
-                            source.uv_curve(),
-                            other,
-                            trim,
-                            edge.interval,
-                            threshold,
-                        )? {
-                            return Ok(Some(true));
-                        }
+                    let kept = proofs.iter().find(|(o, _)| *o == object);
+                    let proved = if let Some(&(_, proved)) = kept {
+                        proved
+                    } else {
+                        let uv = source.uv_curve();
+                        let proved = edge_on_seam_iso(k, b, edge, other, surface, uv, threshold)?;
+                        proofs.push((object, proved));
+                        proved
+                    };
+                    if proved {
+                        return Ok(Some(true));
                     }
                 }
                 _ => {}
@@ -1195,7 +1183,8 @@ impl<O: ClassObject> CurveClassification<O> {
         };
         Ok(Some((
             (vertex - point).dot(across).abs(),
-            vertex.max_dimension(),
+            // (#40674: where it lies in the model, also while a boolean has moved it)
+            k.size_in_model(vertex),
         )))
     }
 
@@ -1625,9 +1614,41 @@ impl<O: ClassObject> CurveClassification<O> {
         uv_space_okay: bool,
         face_index: Option<u64>,
     ) -> Result<()> {
+        self.classify_face_interval_mut_cached(
+            k,
+            geometry,
+            index,
+            do_point_classify,
+            face,
+            old_face,
+            uv_space_okay,
+            face_index,
+            None,
+        )
+    }
+
+    /// [`Self::classify_face_interval_mut`] with what the caller keeps of `face` for its points
+    /// (not upstream): the same answers, without a walk over every loop of the face for each.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::classify_face_interval_mut`].
+    #[allow(clippy::too_many_arguments)] // upstream's arguments
+    pub(crate) fn classify_face_interval_mut_cached(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        index: usize,
+        do_point_classify: bool,
+        face: O,
+        old_face: Option<O>,
+        uv_space_okay: bool,
+        face_index: Option<u64>,
+        points: Option<&qf2::FacePointCache>,
+    ) -> Result<()> {
         self.classify_face_interval_with(
             k,
-            &mut Mutable(geometry),
+            &mut Mutable(geometry, points),
             index,
             do_point_classify,
             face,
@@ -1851,7 +1872,8 @@ pub fn set_do_filleting_geometry_mut<O: ClassObject>(
     other: Option<&CurveClassification<O>>,
     todo: u64,
 ) -> Result<()> {
-    set_do_filleting_geometry_with(k, &mut Mutable(geometry), index, this, other, todo, false)
+    let access = &mut Mutable(geometry, None);
+    set_do_filleting_geometry_with(k, access, index, this, other, todo, false)
 }
 
 /// The same operation with an explicitly linked, actual local peer.
@@ -1889,7 +1911,7 @@ pub(super) fn set_do_filleting_geometry_mut_linked<O: ClassObject>(
 ) -> Result<()> {
     set_do_filleting_geometry_with(
         k,
-        &mut Mutable(geometry),
+        &mut Mutable(geometry, None),
         index,
         this,
         Some(other),
@@ -3287,8 +3309,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> FaceQueries<O> for ReadOnly<'_, G> {
 
 /// A mutable adapter: the face queries run on the B-rep that
 /// [`ClassGeometryMut::topology_entity_mut`] resolves the face handle to. A face handle
-/// it cannot resolve falls back to [`ReadOnly`].
-struct Mutable<'g, G>(&'g mut G);
+/// it cannot resolve falls back to [`ReadOnly`]. The second member is what the caller keeps
+/// of the classified face for the points asked of it (not upstream).
+struct Mutable<'g, G>(&'g mut G, Option<&'g qf2::FacePointCache>);
 
 impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
     type Geometry = G;
@@ -3433,13 +3456,16 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf2::point_classify(
+        let r = qf2::point_classify_live_cached(
             k,
-            b,
+            b.into(),
             f,
             uv,
             &mut pc,
             point_classify_options(src_zone_tol_3d, do_xsects, use_uv),
+            None,
+            self.1,
+            None,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_uv)?;
@@ -3473,7 +3499,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf1::point_3d_classify(
+        let r = qf1::point_3d_classify_cached(
             k,
             b,
             f,
@@ -3482,6 +3508,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
             do_xsects,
             &mut pc,
             qf1::Point3dClassifyOptions::default(),
+            self.1,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_3d)?;
@@ -4112,6 +4139,35 @@ fn trim_inside_surface(trim: &Curve, n: &Nurbs) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Whether [`native_edge_on_iso`] proves `edge`, whose curve is `curve`, on the seam
+/// `source_uv` of `surface` along the trim of one of its edge uses on that surface.
+fn edge_on_seam_iso(
+    k: &Kernel,
+    b: &Brep,
+    edge: &crate::topology::Edge,
+    curve: &Curve,
+    surface: &Surface,
+    source_uv: &Curve,
+    threshold: f64,
+) -> Result<bool> {
+    for eu in &edge.edgeuses {
+        let on_surface = crate::topology::edgeuse::p1::face(b, *eu)?
+            .and_then(|f| b.face(f).ok())
+            .and_then(|f| f.surface.as_ref())
+            .is_some_and(|s| std::ptr::eq(s, surface));
+        if !on_surface {
+            continue;
+        }
+        let Some(trim) = b.edgeuse(*eu)?.uv_trim_curve.as_ref() else {
+            continue;
+        };
+        if native_edge_on_iso(k, surface, source_uv, curve, trim, edge.interval, threshold)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A certificate for the ACTUAL stored 3D edge, not merely its isoparametric
@@ -5576,6 +5632,142 @@ mod tests {
             Vec3::new(0.0, 1e-7, 1.0),
         )));
         assert!(cc.has_near_misses(&k, &geo, false).unwrap());
+    }
+
+    #[test]
+    fn the_ends_beside_one_seam_edge_share_its_proof() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        struct SplineSeamGeo {
+            curves: Vec<Curve>,
+            brep: Brep,
+            edge: EdgeId,
+            face: FaceId,
+        }
+
+        impl ClassGeometry<H> for SplineSeamGeo {
+            fn curve(&self, o: H) -> Option<&Curve> {
+                self.curves.get(o.0)
+            }
+            fn surface(&self, _o: H) -> Option<&Surface> {
+                self.brep.face(self.face).ok()?.surface.as_ref()
+            }
+            fn volume(&self, _o: H) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _o: H) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                (o == H(0, K::Edge)).then_some((&self.brep, EntityRef::Edge(self.edge)))
+            }
+            // each vertex is 1e-8 beside its point (0, t, t^2) of the seam
+            fn classification_vertex_point(&self, vertex: H) -> Option<Point3> {
+                let t = [0.0, 0.5, 1.0][vertex.0];
+                Some(Point3::new(1e-8, t, t * t))
+            }
+            fn topology_zone_tol_3d(&self, _object: H) -> Option<f64> {
+                Some(1e-6)
+            }
+        }
+
+        // The seam S(0, v) = (0, v, v^2) of a curved surface, and an edge stored along it with
+        // 200 spans, each a piece of the proof. Its first point is `off` beside the seam.
+        let mut k = Kernel::default();
+        let column =
+            |u: f64| [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]].map(|[y, z]| CPoint::new(u, y, z, NOW));
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(
+                vec![column(0.0).to_vec(), column(1.0).to_vec()],
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            false,
+        ));
+        let mut stored_knots = vec![0.0; 3];
+        stored_knots.extend((1..200).map(|i| f64::from(i) / 200.0));
+        stored_knots.extend([1.0; 3]);
+        let stored = |off: f64| {
+            let mut points: Vec<_> = stored_knots[1..=203]
+                .windows(2)
+                .map(|w| CPoint::new(0.0, 0.5 * (w[0] + w[1]), w[0] * w[1], NOW))
+                .collect();
+            points[0] = CPoint::new(off, 0.0, 0.0, NOW);
+            let curve = NurbCurve::new(points, 2, stored_knots.clone()).unwrap();
+            Curve::from(BSplineCurve::from_nurb(curve, 3, false))
+        };
+        let trim = line([0.0; 3], [0.0, 1.0, 0.0]);
+        let seam = CrvOnSurf::new(&k, trim.clone(), surface.clone(), None, 0).unwrap();
+        let mut brep =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let edge = crate::topology::brep::p1::edges(&brep, None).unwrap()[0];
+        let edgeuse = brep.edge(edge).unwrap().edgeuses[0];
+        let face = crate::topology::edgeuse::p1::face(&brep, edgeuse)
+            .unwrap()
+            .unwrap();
+        brep.face_mut(face).unwrap().surface = Some(surface);
+        brep.edgeuse_mut(edgeuse).unwrap().uv_trim_curve = Some(trim.clone());
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        brep.edge_mut(edge).unwrap().interval = whole;
+        let mut geo = SplineSeamGeo {
+            curves: vec![Curve::from(seam), trim.clone()],
+            brep,
+            edge,
+            face,
+        };
+
+        // Two intervals along that edge, each with a vertex 1e-8 off at both ends.
+        let mut cc = classification(&k, &[0.0, 0.5, 1.0]);
+        cc.set_uv_curve1(Some(H(1, K::Curve)));
+        cc.set_surface1(Some(H(0, K::Surface)));
+        for (i, ends) in [[0.0, 0.5], [0.5, 1.0]].into_iter().enumerate() {
+            let ivl = cc.at_mut(i).unwrap();
+            ivl.mid
+                .set_class_object(PointClassType::Edge, Some(H(0, K::Edge)));
+            ivl.mid.set_gap_3d(0.0);
+            for (j, (pc, t)) in [&mut ivl.start, &mut ivl.end]
+                .into_iter()
+                .zip(ends)
+                .enumerate()
+            {
+                pc.set_class_object(PointClassType::Vertex, Some(H(i + j, K::Vertex)));
+                pc.set_t_param(t, false);
+                pc.set_gap_3d(1e-8);
+            }
+        }
+
+        let mut polls = |run: &dyn Fn(&Kernel) -> bool| {
+            let token = CancelToken::after_polls(u64::MAX);
+            k.cancel = Some(token.clone());
+            assert!(run(&k));
+            token.polls().unwrap()
+        };
+        // On the seam the proof succeeds. With the first point 2e-9 off, past the 1e-9 it is
+        // asked for, it fails, on the last piece it looks at.
+        for (off, on_seam) in [(0.0, true), (2e-9, false)] {
+            geo.brep.edge_mut(edge).unwrap().curve = Some(stored(off));
+            let proof = polls(&|k| {
+                let own = geo.brep.edge(edge).unwrap().curve.as_ref().unwrap();
+                let surface = geo.surface(H(0, K::Surface)).unwrap();
+                let proved = native_edge_on_iso(k, surface, &trim, own, &trim, whole, 1e-9);
+                proved.unwrap() == on_seam
+            });
+            // The four ends are no near misses, for the one proof of their edge.
+            let ends = polls(&|k| !cc.has_near_misses(k, &geo, false).unwrap());
+            assert!(proof >= 200, "{off}: {proof}");
+            assert!(
+                ends < 2 * proof,
+                "{off}: {ends} polls, one proof takes {proof}"
+            );
+        }
     }
 
     #[test]
