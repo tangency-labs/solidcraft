@@ -287,6 +287,7 @@ impl NameCell {
             }
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
+            cell.blend_picks = self.blend_picks.clone();
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone()).blended_at(self.blend_picks.clone());
@@ -1141,7 +1142,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         origin: None,
         cached_construction,
         lineage: None,
-        blend_picks: None,
+        blend_picks: b.names.blend_picks.clone(),
         names: b.names.names.clone(),
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
@@ -2401,8 +2402,9 @@ mod tests {
         st
     }
 
-    /// A fillet with a moved edge gives its body the same names when its change is taken from the
-    /// cache, after an edit to something it does not read (#44699).
+    /// A fillet with a moved edge still knows where its edges are when it comes from the cache
+    /// (#44699): after an edit to something it does not read, which takes its change from there, and
+    /// after that edit is undone, which takes the whole state.
     #[test]
     fn a_cached_fillet_still_knows_where_its_edges_are() {
         let at = |radius: &str| {
@@ -2417,15 +2419,16 @@ mod tests {
             crate::format::read(&doc.to_string()).unwrap()
         };
         let mut model = crate::Model::new();
-        for radius in ["3", "4", "3"] {
+        for (turn, radius) in [("first", "3"), ("second", "4"), ("third", "3")] {
+            let turn = format!("{turn} evaluation, radius {radius}");
             model.evaluate(&at(radius));
-            assert_eq!(model.result(2).unwrap().error, None, "{radius}");
+            assert_eq!(model.result(2).unwrap().error, None, "{turn}");
             let state = model.state();
-            let picks = state.body("Block").unwrap().names.blend_picks().cloned().unwrap_or_else(|| panic!("no edges at radius {radius}"));
-            assert_eq!(picks.feature, 2);
-            assert_eq!(picks.middles.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1]);
+            let picks = state.body("Block").unwrap().names.blend_picks().cloned().unwrap_or_else(|| panic!("no edges: {turn}"));
+            assert_eq!(picks.feature, 2, "{turn}");
+            assert_eq!(picks.middles.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1], "{turn}");
             for ((_, at), y) in picks.middles.iter().zip([0., 300.]) {
-                assert!(at.dist(Vec3::new(500., y, 40.)) < 1e-6, "{at:?}");
+                assert!(at.dist(Vec3::new(500., y, 40.)) < 1e-6, "{turn}: {at:?}");
             }
         }
     }
