@@ -3268,6 +3268,26 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
             }
         }
     }
+    // The curves a released offset follows stay where they are when its distance changes, if the
+    // sketch lets them (#10658).
+    let in_place = sk.points.iter().map(|p| p.pos).eq(drawn.iter().copied());
+    if in_place && let Some(hold) = sk.released_offset_sources(&old) {
+        let mut held = sk.clone();
+        let values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+        let joints = smooth_joints(sk);
+        let mut budget = Budget::full().for_edit(edit_work());
+        if solve_from(&mut held, &hold, None, Analysis::StatusOnly, Some(&values), &mut budget).keeps_orientation()
+            && doubled_joints(&held, &joints).is_empty()
+        {
+            // Nothing is left to move: this solve reads what is free without the hold.
+            let report = solve_with(&mut held, &Hold::default(), None, analysis, None);
+            if report.keeps_orientation() {
+                *sk = held;
+                keep_sides_at_zero(sk, &drawn);
+                return report;
+            }
+        }
+    }
     let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
     let before = stored.is_none().then(|| sk.clone());
     // The joints the stored curves run through smoothly, where there is a path of values to

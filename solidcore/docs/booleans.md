@@ -1204,9 +1204,11 @@ cylinder, the circle the cylinder cuts in the prism's end face also lies in that
 the tolerance of the plate's rim, but not of the prism's, which is tighter, so it was imprinted
 beside the prism's rim, and the plate's rim was asked to stand for both. A curve that runs along an
 edge of one operand, in a face of the other that has an edge the first is defined as between the
-same two points, is now that edge, where the two are proved together within the face's or the
-curve's tolerance plus the larger of the two edges' (`mate_of_own_edge_in_face`,
-`proto_topology/p2.rs`). Both edges get that larger tolerance when they are related.
+same two points, is now that edge, where the two are proved together within the largest of the
+face's, the curve's and the two edges' tolerances (`mate_of_own_edge_in_face`,
+`proto_topology/p2.rs`). The tolerances are not added up: the two rims of a sheet two tolerances
+thick are within such a sum and are still two edges. Both edges get the larger of their two
+tolerances when they are related.
 
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:
