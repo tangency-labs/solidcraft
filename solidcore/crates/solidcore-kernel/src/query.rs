@@ -38,6 +38,7 @@ mod face_surface;
 pub mod faces_continue;
 pub mod farthest_point;
 pub mod flush_contact;
+pub mod isocline;
 pub mod joint_offset;
 pub mod like_features;
 pub mod line_contact;
