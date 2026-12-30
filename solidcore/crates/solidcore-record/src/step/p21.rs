@@ -317,6 +317,11 @@ pub struct Exchange {
     pub description: String,
     /// The DATA sections' entity instances by id.
     pub entities: BTreeMap<u64, Entity>,
+    /// Geometry reads a conversion based unit's factor from the first record of a complex factor,
+    /// as it did before #33773, instead of from the record that holds its value: an inch written
+    /// so then has no size and reads as 1 mm. For the parts of a design saved with that reading,
+    /// which keep their size. [`parse`] leaves it off.
+    pub first_record_factors: bool,
     /// Ids defined more than once (the first definition is kept).
     pub duplicates: Vec<u64>,
     /// Length of the text this exchange was parsed from, in bytes, counted before a leading

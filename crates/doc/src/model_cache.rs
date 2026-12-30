@@ -430,6 +430,7 @@ struct BodyKey {
     support_frame: Option<[[u64; 4]; 4]>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
+    copied_from: Option<(String, u64)>,
 }
 
 impl BodyKey {
@@ -459,6 +460,7 @@ impl BodyKey {
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
+            copied_from: b.copied_from.clone(),
         }
     }
 }
@@ -697,6 +699,9 @@ impl Writer {
         }
         if let Some(from) = &b.split_from {
             r["split_from"] = json!(from);
+        }
+        if let Some(from) = &b.copied_from {
+            r["copied_from"] = json!(from);
         }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
@@ -965,9 +970,10 @@ impl FeatureResult {
     /// the state it left, and a sketch's lost projections), so opening the design takes the
     /// failure as it was instead of running the feature again. A kernel panic is no outcome to
     /// keep (the kernel was replaced after it), and neither a repair's report nor a refusal's list
-    /// of faces is recorded: opening runs those features again, so the list is back.
+    /// of faces is recorded: opening runs those features again, so the list is back. Nor is one
+    /// whose tries ran out of time ([`FeatureResult::tries_cut`]): opening may find time for them.
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none()
+        self.error.is_some() && !self.internal && !self.tries_cut && self.repair.is_none() && self.refused_faces.is_none()
     }
 }
 
@@ -1322,6 +1328,8 @@ impl SavedModel {
             return None;
         }
         let mut kept = SavedModel { records: self.records.clone(), bodies: self.bodies.clone() };
+        // (its weld beads are that build's: this one builds its own, W206)
+        kept.records.as_object_mut()?.remove(crate::weld_beads::RECORDS);
         for r in kept.records.get_mut("features")?.as_array_mut()?.iter_mut().skip(first).filter_map(Json::as_object_mut) {
             r.remove("state");
         }
@@ -1432,6 +1440,9 @@ impl SavedModel {
             // Older saved models keep none: their pieces read as bodies of their own until the
             // design is evaluated again.
             b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
+            // Nor what a pattern or mirror of features copied: its copies then have a material only
+            // where the timeline tells it (`Document::copied_bodies`).
+            b.copied_from = r.get("copied_from").map(decode).transpose().map_err(|_| bad("saved model: copied body"))?;
             b.separated_from = r.get("separated_from").map(decode).transpose().map_err(|_| bad("saved model: separated parent"))?;
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = decode(record).map_err(|_| bad("saved model: round member"))?;
@@ -1590,6 +1601,7 @@ impl SavedModel {
                 b.source_name.as_ref().map(|s| s.len()),
                 b.split_from.as_ref().map(|s| s.len()),
                 b.separated_from.as_ref().map(|(s, _)| s.len()),
+                b.copied_from.as_ref().map(|(s, _)| s.len()),
             ];
             let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
             body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
@@ -2379,6 +2391,7 @@ impl Model {
                 repair: None,
                 lost_projections: None,
                 refused_faces: None,
+                tries_cut: false,
                 ms: 0.0,
                 skipped: false,
                 stale: false,
@@ -2690,6 +2703,7 @@ impl Model {
                     None => None,
                 },
                 refused_faces: None,
+                tries_cut: false,
                 ms,
                 skipped,
                 stale: false,
@@ -3199,6 +3213,7 @@ fn cache_adopted_result(
         repair: r.repair.clone(),
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: r.ms,
         state: r.state.clone(),
         unchecked: None,

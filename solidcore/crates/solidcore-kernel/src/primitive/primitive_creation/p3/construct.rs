@@ -1097,7 +1097,7 @@ impl PrimitiveCreation {
             degree,
             [SkinEnd::Free; 2],
             SkinStarts::default(),
-            false,
+            None,
             new_faces,
             None,
         )
@@ -1121,9 +1121,10 @@ impl PrimitiveCreation {
     /// would undo the caller's chosen correspondence. [`SectionMatch::Turns`] keeps such a
     /// section alone, and starts the others as if they came unmatched.
     ///
-    /// With `leave_out_lines` a wall between curves on one straight line, which has no area, is
-    /// left out, and the walls beside it are made (tangency-labs/solidcraft#32998): for a skin
-    /// without caps, whose walls need not close. Where all of them lie on lines, none is left out.
+    /// With `leave_out_lines` a wall within its distance of one straight line, which has no area,
+    /// is left out, and the walls beside it are made (tangency-labs/solidcraft#32998). Its surface
+    /// goes on the list, after the number of `new_faces` made before it: a cap is bounded by its
+    /// end curve too. Where all walls of a layer lie on lines, none is left out.
     ///
     /// # Errors
     ///
@@ -1142,7 +1143,7 @@ impl PrimitiveCreation {
         degree: usize,
         ends: [SkinEnd; 2],
         starts: SkinStarts,
-        leave_out_lines: bool,
+        mut leave_out_lines: Option<(f64, &mut Vec<(usize, Surface)>)>,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1619,12 +1620,14 @@ impl PrimitiveCreation {
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
-            let lines = if leave_out_lines {
-                Some(a.brep(brep)?.tolerance())
-            } else {
-                None
-            };
+            let mut left_out = Vec::new();
+            let reach = leave_out_lines.as_ref().map(|(d, _)| *d);
+            let lines = reach.zip(Some(&mut left_out));
             a.skin_faces(brep, surface, domain, &vertices, lines, &mut made)?;
+            if let Some((_, all)) = &mut leave_out_lines {
+                let before = new_faces.len();
+                all.extend(left_out.into_iter().map(|(at, wall)| (before + at, wall)));
+            }
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
