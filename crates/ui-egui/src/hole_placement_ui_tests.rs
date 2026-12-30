@@ -570,10 +570,29 @@ fn editing_a_holes_diameter_leaves_it_in_its_part() {
         let after = holes(&mut h);
         let [(now, at, diameter)] = after.as_slice() else { panic!("one hole: {after:?}") };
         assert_eq!(now, body, "the hole stays in its part, at a point: {at_point}");
-        let xyz = vec3_of;
-        assert!(xyz(at).dist(xyz(centre)) < 1e-6 && (diameter - 8.0).abs() < 1e-9, "{before:?} -> {after:?}");
+        assert!(vec3_of(at).dist(vec3_of(centre)) < 1e-6 && (diameter - 8.0).abs() < 1e-9, "{before:?} -> {after:?}");
         assert_eq!(hole(&h).2, follows, "a hole at a sketch point still follows it");
     }
+}
+
+/// A Single hole whose sketch point was deleted opens at its saved place, shown where its part is
+/// now, and not on the part with a face there in its own frame.
+#[test]
+fn a_hole_whose_sketch_point_is_gone_opens_at_its_place_in_its_part() {
+    let mut h = hole_in_the_second_of_two_parts(true);
+    let (id, _, _) = hole(&h);
+    let (sketch, centre) = circle_centre_id(&h);
+    let circle = centre.strip_suffix(".center").expect("a circle's centre");
+    h.app.run("sketch.edit", json!({ "sketch": sketch })).unwrap();
+    h.app.run("sketch.delete", json!({"entities": [circle]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+    let places = face_places(&h);
+    let [(body, at)] = places.as_slice() else { panic!("one place: {places:?}") };
+    assert!(at.dist(Vec3::new(7.0, 9.0, 20.0)) < 1e-6, "the part is 5 mm along -X: {places:?}");
+    assert_eq!(body, "Body2");
 }
 
 fn vec3_of(v: &Value) -> Vec3 {

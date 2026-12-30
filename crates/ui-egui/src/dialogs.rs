@@ -15017,14 +15017,31 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
 }
 
-/// [`face_sel`] of the saved position `p` of hole `f`: on a body the hole cuts, where one has a face
-/// there. The position is in that body's own frame, where a body of another part can have a face at
-/// the same place.
-pub(crate) fn hole_face_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<Sel> {
+/// The pick of the saved position `p` of hole `f`, and its place in the model shown: the face there
+/// of a body the hole cuts. The position is in that body's own frame, where a body of another part
+/// can have a face at the same place: with no face there on its own bodies (an opening), it is the
+/// place alone, not that part's face.
+fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> (Sel, Vec3) {
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
-    let mut own = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name()));
-    own.find_map(|b| face_sel_on(s, Some(&b.name), p)).or_else(|| face_sel(s, p))
+    let own: Vec<&str> = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name())).map(|b| b.name.as_str()).collect();
+    let found = match own.first() {
+        Some(_) => own.iter().find_map(|&name| face_sel_on(s, Some(name), p)),
+        None => face_sel(s, p),
+    };
+    if let Some(Sel::Face { body, index, point }) = found {
+        return (Sel::Face { body, index, point }, point);
+    }
+    let point = own.first().map_or(p, |&name| stored_on(&stored_frames(s), name, p));
+    (Sel::Face { body: String::new(), index: 0, point }, point)
+}
+
+/// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.
+fn hole_sketch_point(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Vec3> {
+    let FeatureKind::Hole { points: Some(sp), .. } = &f.kind else { return None };
+    let st = crate::open_meshing::session_world(s);
+    let ss = st.sketch(sp.sketch.0)?;
+    ss.sketch.point_by_ref(sp.ids.first()?).map(|p| ss.plane.to_world(p.pos))
 }
 
 /// [`face_sel`] of a point already where the model shows it (a saved point a feature's own frame
@@ -16577,12 +16594,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
         // The mounting hole of press-in hardware is edited in the Hardware window, which keeps the hardware.
         hole @ FeatureKind::Hole { hardware: Some(_), position, points, .. } => {
-            let (kind, mut inputs, extra) = crate::dialogs_sheet::for_feature(app, hole)?;
-            if points.is_none()
-                && let Some(input) = inputs.first_mut()
-                && let Some(pick) = hole_face_sel(s, &f, position.0)
-            {
-                input.items = vec![pick];
+            let (kind, mut inputs, mut extra) = crate::dialogs_sheet::for_feature(app, hole)?;
+            // Placed by its saved position: one point picked, or a sketch point that is gone.
+            if points.as_ref().is_none_or(|sp| sp.single) && hole_sketch_point(s, &f).is_none() {
+                let (pick, at) = hole_place_sel(s, &f, position.0);
+                if let Some(input) = inputs.first_mut() {
+                    input.items = vec![pick];
+                }
+                if let Some(single) = extra.get_mut("single_point") {
+                    single["point"] = pt3(at);
+                }
             }
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
@@ -16789,9 +16810,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
-                        // The sketch is read where the model shows it: another part can have a face at
-                        // the same place in its own frame, and must not take the hole.
-                        inp.items = vec![face_sel_shown(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
+                    }
+                    // The sketch is read where the model shows it: another part can have a face at
+                    // the same place in its own frame, and must not take the hole. A place that is
+                    // not the sketch point's is the saved one, in the frame of the hole's body.
+                    let (pick, at) = if hole_sketch_point(s, &f).is_some_and(|p| p.dist(at) < 1e-9) {
+                        (face_sel_shown(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at }), at)
+                    } else {
+                        hole_place_sel(s, &f, at)
+                    };
+                    if let Some(inp) = d.inputs.first_mut() {
+                        inp.items = vec![pick];
                     }
                     d.extra.insert("direction".into(), pt_expr(direction));
                     d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
@@ -16824,7 +16853,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             position.0,
                             axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
                         );
-                        hole_face_sel(s, &f, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
+                        hole_place_sel(s, &f, on_face).0
                     };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
