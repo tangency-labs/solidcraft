@@ -22,9 +22,9 @@ use crate::schema::component::{
     HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams, MirrorComponentsResult, MoveBodiesParams,
     MoveBodiesResult, MoveFeaturesParams, MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
     MoveSketchesToPartsParams, MoveSketchesToPartsResult, NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams,
-    OccurrencePropertiesResult, PasteNewParams, PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult, RenameParams,
-    RenameResult, ReparentItemsParams, ReparentItemsResult, RevertPositionParams, RevertPositionResult, SetColorParams, SetColorResult, UnlockParams,
-    UnlockResult,
+    OccurrencePropertiesResult, PasteNewParams, PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult,
+    RenameOccurrenceParams, RenameOccurrenceResult, RenameParams, RenameResult, ReparentItemsParams, ReparentItemsResult, RevertPositionParams,
+    RevertPositionResult, SetColorParams, SetColorResult, UnlockParams, UnlockResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -51,6 +51,7 @@ const CAPTURE_POSITION_CONTRACT: TypedContract<CapturePositionParams> = TypedCon
 const COPY_CONTRACT: TypedContract<CopyParams> = TypedContract::new();
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const GROUND_CONTRACT: TypedContract<GroundParams> = TypedContract::new();
+const RENAME_OCCURRENCE_CONTRACT: TypedContract<RenameOccurrenceParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 /// How close `occurrence.move` with `until_contact` stops to touching, by default (mm).
 const UNTIL_CONTACT_TOLERANCE: f64 = 0.01;
@@ -367,6 +368,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GROUND_CONTRACT)
         .output(output_schema_for::<GroundResult>)
         .params("occurrence; path?: exact placement (only checked); grounded?: bool (default toggles) → grounded; transform: placement within its parent; moved: names of occurrences whose world placement changed; errors, conflicts: joint issues in the assembly solve"),
+    CommandSpec::new("occurrence.rename", "Rename Instance", crate::checked!("occurrence.rename", rename_occurrence))
+        .icon("rename")
+        .contract(&RENAME_OCCURRENCE_CONTRACT)
+        .output(output_schema_for::<RenameOccurrenceResult>)
+        .params(
+            "occurrence: id or name; name: 1 to 128 characters, trimmed (one another placement or component has takes the next free \
+             number; a bare number or `root` is refused). Names this placement only: its component and the other placements keep \
+             theirs. One inside a component placed more than once has the name in every copy of it. Named `Component:3`, it follows component.rename \
+             again. Refused for a placement a linked design keeps → occurrence, name",
+        ),
     CommandSpec::new("occurrence.reparent", "Move to Component", reparent::reparent).icon("move").params(
         "occurrence; path?: exact placement; parent: component id or name (0 or \"root\" for the design); parent_path?: the parent's \
          placement to place it by (default: its only one, else the active one; every instance of the parent gets it). The placement \
@@ -894,12 +905,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// is not taken twice: the placement gets the first free number instead, as a new one would, since
 /// commands find a placement by its name.
 pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
-    let number = |name: &str| {
-        name.strip_prefix(old)
-            .and_then(|r| r.strip_prefix(':'))
-            .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_string)
-    };
+    let number = |name: &str| placement_number(old, name).map(str::to_string);
     let mut taken: std::collections::HashSet<String> =
         d.occurrences.iter().filter(|o| o.component != id || number(&o.name).is_none()).map(|o| o.name.clone()).collect();
     // `taken` only grows, so every number below `free` stays taken: the search carries on from it.
@@ -941,6 +947,61 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
+}
+
+/// The number of a placement still named after its component (`Block:2` of `Block`), which
+/// follows the component's name; `None` for one with a name of its own.
+fn placement_number<'a>(component: &str, placement: &'a str) -> Option<&'a str> {
+    let number = placement.strip_prefix(component)?.strip_prefix(':')?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
+}
+
+impl Session {
+    /// Whether placement `occurrence` has a name of its own, as an import or `occurrence.rename`
+    /// gives it, which `component.rename` leaves alone.
+    pub fn occurrence_has_own_name(&self, occurrence: u64) -> bool {
+        self.doc
+            .occurrences
+            .iter()
+            .find(|o| o.id == occurrence)
+            .is_some_and(|o| self.doc.components.iter().find(|c| c.id == o.component).is_some_and(|c| placement_number(&c.name, &o.name).is_none()))
+    }
+}
+
+/// `occurrence.rename`: a new name for one placement.
+fn rename_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.rename";
+    let id = occurrence(s, p, cmd)?;
+    // Its name is the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
+    let name = str_(p, "name")
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+        .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
+    let part = s.doc.occurrences.iter().find(|o| o.id == id).filter(|o| o.name != name).map(|o| o.component);
+    // Commands read a number as an id, also one a later placement gets, and `root` as the design.
+    if part.is_some() && (name.parse::<u64>().is_ok() || name.eq_ignore_ascii_case("root")) {
+        return Err(bad(cmd, format!("`{name}` can't name an instance: commands read it as an id. Add a letter or a word to it")));
+    }
+    // They find a placement by its name, or by its component's when that is placed once, so
+    // neither may be another one's.
+    let taken = |n: &str| {
+        part.is_some_and(|part| {
+            s.doc.occurrences.iter().any(|o| o.id != id && o.name == n) || s.doc.components.iter().any(|c| c.id != part && c.name == n)
+        })
+    };
+    let name = if taken(name) { solidcraft_doc::copy_name(name, taken) } else { name.to_string() };
+    let st = s.model.state();
+    let placed = s.doc.body_frames_with_source(&st);
+    let d = s.doc_mut();
+    if let Some(o) = d.occurrences.iter_mut().find(|o| o.id == id) {
+        o.name.clone_from(&name);
+        // A sketch projecting a body of this placement keeps it.
+        super::sketch_project::follow_placed_renames(d, &st, &placed, None);
+    }
+    reply(RenameOccurrenceResult { occurrence: id, name, param_warnings: Vec::new() })
 }
 
 /// `component.delete`: removes a component, or each of a list, with its subcomponents, occurrences
