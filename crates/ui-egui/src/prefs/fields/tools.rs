@@ -16,7 +16,7 @@ macro_rules! tools_preferences {
             /// How large the arrows that drag a value in the view (Extrude, Fillet, Shell and others) are
             /// drawn and how near a press takes them, a multiple of their usual size (#38924). 1 (the
             /// default) is the size they always had.
-            drag_arrow_scale: f32 = 1.0, PAGE_TOOLS, accept(crate::canvas::ARROW_SCALES) => slider("prefs.drag_arrow_size", crate::canvas::ARROW_SCALES, 0.25, |v| format!("{:.0}%", v * 100.0), "prefs:drag_arrow_size");
+            drag_arrow_scale: f32 = 1.0, PAGE_TOOLS, accept(crate::canvas::ARROW_SCALES);
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).
             drive_joints_ghost: bool = true, PAGE_TOOLS => check_id_help("prefs.design_tools.ghost", "prefs.design_tools.ghost_tip");
             /// Dragging Extrude's distance arrow stops at flat faces parallel to the profile over it and
