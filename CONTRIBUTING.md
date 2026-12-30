@@ -17,10 +17,28 @@ Before choosing a task, check the [command inventory](docs/features.md) and
 
 Questions, ideas or want to say what you're working on? Join the [Discord](https://discord.gg/FtU4NQNVDH).
 
+## New kernel work goes in scx
+
+[scx](https://github.com/tangency-labs/scx) will become SolidCraft's default kernel
+([the plan](https://github.com/tangency-labs/solidcraft/issues/42580)). solidcore ships until then, so
+fixes to it are still welcome.
+
+- **Want kernel work, for yourself or your agent?** Start with
+  [scx's ready issues](https://github.com/tangency-labs/scx/issues?q=is%3Aissue+is%3Aopen+label%3A%22state%3A+ready%22)
+  and [how to claim one](https://github.com/tangency-labs/scx/blob/main/docs/15-issue-tracking.md#claim-an-issue).
+  Most of them haven't been checked on scx's latest main, so run the shape first. If it already works, say so
+  on the issue and it gets closed.
+- **Bug fixes to solidcore:** yes, as before, in `solidcore/`.
+- **App work, and anything that isn't tied to one kernel:** yes, as before.
+- **Big new kernel features you haven't started:** please build them in scx.
+- **Big kernel pull requests already open here:** finish them here or move them to scx, your choice.
+
+The next section is for fixes to solidcore and for kernel pull requests that are already open here.
+
 ## Kernel work goes in solidcore/
 
-Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
-surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
+Kernel work in this repository (booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
+surfaces, STEP/IGES import and export, tessellation) goes in `solidcore/`, the vendored solidcore
 kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
@@ -93,10 +111,10 @@ contributors without write access can't push to them. To update one:
 
 ## Get it running (about 10 minutes on a fast machine)
 
-You need [rustup](https://rustup.rs/). The repository pins Rust 1.99.1 in
+You need [rustup](https://rustup.rs/). The repository pins Rust 1.100.1 in
 `rust-toolchain.toml`, the version CI builds with, and rustup installs it with rustfmt, clippy and
 the `wasm32-unknown-unknown` target the first time you run `cargo` here. The code itself builds on
-Rust 1.98 or newer (`rust-version` in Cargo.toml, required by the TypeScript parser in `craft-script`). For the web build
+Rust 1.100 or newer (`rust-version` in Cargo.toml). For the web build
 you also need [`trunk`](https://github.com/trunk-rs/trunk)
 ([documentation](https://trunk-rs.github.io/trunk/)).
 
@@ -613,10 +631,12 @@ correct them freely and it won't put them back.
 
 ## Where help is wanted most
 
-**Kernel speed (slow fillets, booleans, STEP):** report slow cases with a file under the `kernel-perf` label, and put kernel effort into the vendored kernel, [solidcore](https://github.com/tangency-labs/solidcore) ([progress](https://tangency-labs.github.io/solidcore/)). See [#1597](https://github.com/tangency-labs/solidcraft/issues/1597).
+**Kernel speed (slow fillets, booleans, STEP):** report slow cases with a file under the `kernel-perf` label, and send fixes for them to the vendored kernel, [solidcore](https://github.com/tangency-labs/solidcore) ([progress](https://tangency-labs.github.io/solidcore/)). See [#1597](https://github.com/tangency-labs/solidcraft/issues/1597).
 
 See the [`help wanted`](https://github.com/tangency-labs/solidcraft/labels/help%20wanted) and
 [`good first issue`](https://github.com/tangency-labs/solidcraft/labels/good%20first%20issue) labels.
+Bug fixes to solidcore are welcome here; larger new kernel work goes in scx ([New kernel work goes in scx](#new-kernel-work-goes-in-scx)).
+
 In order of how much they'd help users:
 
 1. **Fillet and blend robustness.** Fillets are the vendored kernel's code (`solidcore`).

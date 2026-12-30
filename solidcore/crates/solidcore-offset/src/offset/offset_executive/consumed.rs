@@ -983,7 +983,7 @@ fn cut_neck(
 }
 
 /// The area of the faces `faces` of `b` together.
-fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
+pub(in crate::offset) fn openings_area(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<f64> {
     let mut sum = 0.0;
     for &f in faces {
         sum += crate::mass::integrator::properties::face_area(k, b, f, 1e-10)?;
@@ -999,7 +999,10 @@ fn tolerance_area(b: &Brep) -> f64 {
 
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
-fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+pub(in crate::offset) fn faces_on_planes(
+    b: &Brep,
+    planes: &[Plane],
+) -> Result<Option<Vec<FaceId>>> {
     let mut out = Vec::new();
     for &p in planes {
         let mut any = false;

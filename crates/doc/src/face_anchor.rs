@@ -191,6 +191,15 @@ pub(crate) fn split_piece_of(name: &str, of: &str) -> bool {
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `body` is a piece a join split off the body `of`: by its name ([`split_piece_of`]), or, once
+/// either has another name, by what `state` records of the join (#40814). A piece counts as made by
+/// the feature that made the whole.
+fn is_split_piece(state: &ModelState, body: &ModelBody, of: &str) -> bool {
+    let name = body.definition_name();
+    let same_maker = || state.body(of).is_some_and(|whole| whole.feature == body.feature);
+    name != of && (split_piece_of(name, of) || state.was_split_off(name) && (body.split_from.as_deref() == Some(of) || same_maker()))
+}
+
 fn has_face_reference(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => true,
@@ -230,6 +239,31 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     });
     let found = candidates.next()?;
     candidates.next().is_none().then_some(found)
+}
+
+/// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
+/// name of a linked face's piece is only the name its pieces share.
+fn target_face<'a>(design: &Document, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<(&'a ModelBody, usize)> {
+    let body = state.bodies.iter().find(|b| b.definition_name() == target.body)?;
+    match design.configuration_face_indices(body, target).ok()?.as_slice() {
+        [face] => Some((body, *face)),
+        _ => None,
+    }
+}
+
+/// Whether `new` and `old` are the same face: each lies in the other, and their areas are the same (a
+/// hole that is gone, or a new one, does not show on the outer edge).
+fn same_place(new: (&ModelBody, usize), old: (&ModelBody, usize)) -> bool {
+    let area = |(body, face): (&ModelBody, usize)| body.body.face_area(face).ok().flatten();
+    let same = area(new).zip(area(old)).is_some_and(|(a, b)| (a - b).abs() <= 1e-6 * a.max(b));
+    same && lies_in_face(new, old) && lies_in_face(old, new)
+}
+
+/// Whether every edge of face `new` lies on face `old`.
+fn lies_in_face((new, face): (&ModelBody, usize), (old, whole): (&ModelBody, usize)) -> bool {
+    let edges = new.body.face_edge_polylines(face);
+    let on = |p: &Vec3| old.body.point_lies_on_face(whole, *p, 1e-6).ok().flatten().is_some();
+    !edges.is_empty() && edges.iter().flatten().all(on)
 }
 
 // Each wall of a between-faces origin has its own pick, independent of the inner snap.
@@ -556,7 +590,7 @@ impl Document {
                         let names = crate::naming::face_names(new);
                         let mut named = (0..names.len()).filter(|&index| names.get(index) == Some(&name));
                         let (Some(index), None) = (named.next(), named.next()) else { return Err(missing()) };
-                        let found = match doc.flat_face_target(new, index) {
+                        let found = match crate::merged_side_names::target_on_a_line(doc, after(), new, index) {
                             Ok(found) => found,
                             // A sketch needs a flat face; a face's appearance does not.
                             Err(_) if point.is_none() => doc.strong_face_target(new, index, target.point)?,
@@ -759,9 +793,36 @@ impl Document {
                 }
             }
         }
+        if let Some(design) = doc.filter(|_| linked) {
+            self.rename_attached_outlines(design, before, after());
+        }
         warnings.retain(|warning| !warning.starts_with(OWN_LOOK));
         warnings.extend(flat_lost);
         warnings
+    }
+
+    /// Gives the outline a sketch projected from the face it is on that face's new name, where the
+    /// sketch's attachment has another name now than in `design`: the outline is read only while
+    /// both name the same face (#43684). The attachment is found by its place, which another face of
+    /// the same plane can have taken when the part changed: the outline follows only where the face is
+    /// the one it was, in the same place and of the same size, so it is asked for again otherwise.
+    fn rename_attached_outlines(&mut self, design: &Document, before: &ModelState, after: &ModelState) {
+        for feature in &mut self.features {
+            let FeatureKind::Sketch { plane, sketch } = &mut feature.kind else { continue };
+            let Some(now) = plane_face_anchor(plane).map(|anchor| &anchor.target) else { continue };
+            let Some(FeatureKind::Sketch { plane: was, .. }) = design.feature(feature.id).map(|f| &f.kind) else { continue };
+            let Some(was) = plane_face_anchor(was).map(|anchor| &anchor.target).filter(|was| was.name != now.name) else { continue };
+            let faces = target_face(design, before, was).zip(target_face(design, after, now));
+            if !faces.is_some_and(|(old, new)| same_place(new, old)) {
+                continue;
+            }
+            for link in sketch.links.iter_mut().filter(|link| link.auto_face) {
+                let on_it = matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == was.body);
+                if on_it && link.face_name.as_deref().is_some_and(|name| crate::persistent_name::same_face(name, &was.name)) {
+                    link.face_name = Some(now.name.clone());
+                }
+            }
+        }
     }
 
     /// Compute the canonical face name and unique `FaceCertificate::Imported` for `old_face_name`
@@ -1130,7 +1191,38 @@ impl Document {
         author: u64,
         author_path: &[u64],
     ) -> Result<FaceAnchor> {
-        let target = self.flat_face_target(body, index)?;
+        self.anchor_on(self.flat_face_target(body, index)?, body, index, picked, target_path, author, author_path)
+    }
+
+    /// [`capture_face_anchor`](Self::capture_face_anchor) of the face picked at a point, in the
+    /// body's own coordinates, of `body` in `state`: on a side made from several sketch lines it
+    /// follows the line under the point (#35622).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_face_anchor_at(
+        &self,
+        (state, point): (&ModelState, Vec3),
+        body: &ModelBody,
+        index: usize,
+        picked: &Plane,
+        target_path: &[u64],
+        author: u64,
+        author_path: &[u64],
+    ) -> Result<FaceAnchor> {
+        let target = crate::merged_side_names::target_by_line_at(self, state, body, index, point)?;
+        self.anchor_on(target, body, index, picked, target_path, author, author_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn anchor_on(
+        &self,
+        target: ConfigFaceTarget,
+        body: &ModelBody,
+        index: usize,
+        picked: &Plane,
+        target_path: &[u64],
+        author: u64,
+        author_path: &[u64],
+    ) -> Result<FaceAnchor> {
         let source = self
             .anchor_face_plane(body, index, target.certificate.as_ref(), false)
             .ok_or_else(|| DocError::Invalid("this face has no exact planar source; choose a fixed plane instead".into()))?;
@@ -1147,12 +1239,11 @@ impl Document {
             held: None,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
-        if picked.normal().dot(canonical.normal()) < 1. - 1e-7 || (picked.origin - canonical.origin).dot(canonical.normal()).abs() > 1e-7 {
+        if !canonical.matches_oriented_face(picked.origin, picked.normal(), 1. - 1e-7, 1e-7) {
             return Err(DocError::Invalid("picked plane does not match its exact source face".into()));
         }
-        let delta = picked.origin - canonical.origin;
-        anchor.coordinates = [delta.dot(canonical.x), delta.dot(canonical.y)];
-        anchor.x_axis = [picked.x.dot(canonical.x), picked.x.dot(canonical.y)];
+        let (at, along) = (canonical.to_local(picked.origin), canonical.dir_to_local(picked.x));
+        (anchor.coordinates, anchor.x_axis) = ([at.x, at.y], [along.x, along.y]);
         // A part built against another component uses that assembly context to define its
         // own shape. Moving either occurrence later must not move the sketch inside the part.
         // Root sketches, references inside the same component, and sketches in an assembly on
@@ -1215,7 +1306,9 @@ impl Document {
     /// stays exact.
     ///
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
-    /// face counts.
+    /// face counts. A side whose sketch lines an edit left meeting a hair off straight is not one:
+    /// an attachment is not made on it either, and it can have the name of a line that was not
+    /// picked (#35622).
     ///
     /// On the body a joined mirror's piece merged into, the face is looked for as on the piece. A
     /// construction certificate is the same on a face and on its mirror image, so of the faces it
@@ -1262,11 +1355,18 @@ impl Document {
             self.coplanar_pieces(body, &indices, |_| true)?;
             return Ok((indices, None));
         }
-        if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
-            return self.split_face_indices(body, target).map(|indices| (indices, None));
+        let exact = |indices: Vec<usize>| {
+            let off = |index: &usize| crate::merged_side_names::lies_off_its_lines(self, state, body, *index);
+            if target.certificate == Some(crate::config::FaceCertificate::Lineage) && indices.iter().any(off) {
+                return Err(DocError::Invalid("this face's history is not exact".into()));
+            }
+            Ok((indices, None))
+        };
+        if is_split_piece(state, body, &target.body) {
+            return self.split_face_indices(body, target).and_then(exact);
         }
         let error = match self.configuration_face_indices(body, target) {
-            Ok(indices) => return Ok((indices, None)),
+            Ok(indices) => return exact(indices),
             Err(error) => error,
         };
         // A converted mesh's face that another build named: the one its saved point lies on.
@@ -1339,11 +1439,8 @@ impl Document {
         if own.is_some_and(|body| self.anchored_face_indices(state, body, target).is_ok()) {
             return own;
         }
-        let mut pieces = state.bodies.iter().filter(|body| {
-            body.definition_name() != target.body
-                && split_piece_of(body.definition_name(), &target.body)
-                && self.split_face_indices(body, target).is_ok()
-        });
+        let mut pieces =
+            state.bodies.iter().filter(|body| is_split_piece(state, body, &target.body) && self.split_face_indices(body, target).is_ok());
         match (pieces.next(), pieces.next()) {
             (Some(piece), None) => Some(piece),
             _ => own,
@@ -1351,12 +1448,8 @@ impl Document {
     }
 
     /// [`Document::configuration_face_indices`] on a piece a join split off `target`'s body
-    /// (`Body1 (2)`, [`split_piece_of`]): the same exact certificate, on the piece that took the
-    /// face with it.
+    /// ([`is_split_piece`]): the same exact certificate, on the piece that took the face with it.
     pub(crate) fn split_face_indices(&self, body: &ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
-        if !split_piece_of(body.definition_name(), &target.body) {
-            return Err(DocError::Invalid("configured face definition does not match".into()));
-        }
         let mut on_piece = target.clone();
         on_piece.body = body.definition_name().to_string();
         self.configuration_face_indices(body, &on_piece)

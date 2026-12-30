@@ -895,7 +895,8 @@ pub enum OffsetFailure {
     /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
     /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
     /// or touch along one line: the reflex edge where the sides cross has no offset, and the
-    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// hollow would split under the bosses' shared top, which the offset does not build. (Bosses
+    /// in a row, more than a tolerance past the touch, get a column each instead.) Every
     /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
     /// itself does not (the limit is open). Named only once the shell has been refused.
     BossInsetsPart {
