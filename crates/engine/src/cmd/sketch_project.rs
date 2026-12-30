@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), sketch_target_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "REFERENCE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
-        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}]: section curves (or points) with the sketch plane; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
+        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}, {plane}, {axis}]: section curves (or points) with the sketch plane (a plane gives the line where it crosses it; an axis is projected onto it, as sketch.project does); projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.include_3d", "Include 3D Geometry", crate::checked!("sketch.include_3d", include_cmd))
         .at("SKETCH", "REFERENCE")
@@ -820,7 +820,7 @@ fn sketch_plane_with(
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
-            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_plane_frame(vals, st, plane)?),
+            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_sketch_plane(vals, st, plane)?),
             _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
         },
     }

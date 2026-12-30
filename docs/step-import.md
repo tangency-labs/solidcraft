@@ -66,6 +66,14 @@ displayed shape. For example, hiding a preview mesh does not hide a separate
 exact solid. If the mesh stands in for an unreadable solid, the mesh keeps its
 own layers. Assign the layer to both representations to cover both cases.
 
+## Uncertainty names in AP242 files
+
+In Editions 1 to 4 the STEP reader checks `consistent_uncertainty` WR1 before choosing a distance tolerance for the geometry. Two uncertainty measures in one representation context must have different names, even if they have different values or units. A second context may reuse a name. The import report gives the edition, context and both record numbers. When the context identifies one body directly, its part and placement paths accompany the warning. The reader can still bring in the shape.
+
+A missing measure or unreadable name leaves the comparison indeterminate. The check stops after 64 findings or 16 MiB of names and skips sets larger than 65,536 entries with a warning. A file without a known AP242 edition cannot establish this rule.
+
+With `check_uncertainty: true`, `file.export_step` checks the final Part 21 text, including any PMI and provenance stamp, before writing. A failed or incomplete check leaves the previous file in place. The option defaults to false. It checks the context rule alone. It does not validate item qualifiers, other AP242 rules or the engineering choice of tolerance.
+
 ## Inspect one body from a script
 
 With SolidCraft's STEP reader, pass `body_index` to `file.insert_step` or `doc.open`.
@@ -258,6 +266,8 @@ The I/O library's `step_xml::read_inspections` also works on a single member wit
 
 This read-only profile uses a prefixed `Uos`, unqualified local fields, a single AP242 data container and an explicit local length unit. It checks up to 250,000 elements per member. Duplicate identifiers and missing or external targets fail the inspection read. It does not validate the whole schema, infer inspected items or plans, store inspection data in a design or write XML. Assembly opening remains E3 only.
 
+The inspection reader resolves both prefixes in `xsi:type="dm:NumericalValue"` using the namespace declarations in scope at that element. Aliases for the same namespace work in either order. The reader rejects a number marked as nil or given as a reference, and a unit declared as a different type.
+
 ## IGES
 
 IGES 5.3 files (`.igs`/`.iges`) open, insert and drop the same way: `crates/kernel-solidcore/src/iges_in.rs` (written from the published specification) restates the file as STEP and the STEP reader reads it, so the feature holds STEP text (unless cadmpeg's IGES decoder is chosen, below). Read: manifold solid B-reps (186) with their shells, faces, loops, edge and vertex lists; trimmed (144) and bounded (143) surfaces, and bare B-spline patches, sewn within their owning group into a solid by their shared edges (an open body when they do not close); groups (402 forms 1, 7, 14 and 15), subfigure definitions (308) and instances (408), retaining names, nesting and placements; lines, circular arcs, ellipses, composite curves, rational B-spline curves; planes (108, 190), cylinders, cones, spheres, tori, rational B-spline surfaces, surfaces of revolution and tabulated cylinders; transformation matrices; units; colours (314 and the predefined numbers); body names (name properties, else labels). Not read yet: ruled and offset surfaces, curves on surfaces given only in parameter space. Export (`file.export` to `.igs`) writes each body as a manifold solid B-rep on the same surfaces a STEP export uses, with its name and colour.
@@ -272,7 +282,7 @@ Preferences › General › Import with cadmpeg (`cadmpeg_import`, off by defaul
 
 ### FreeCAD feature history
 
-A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component:
+A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component. That decode is the slowest part of a file with many PartDesign bodies, so it runs once (`NativeHistory`): when the history is not rebuilt, the sketches that come in beside the solids are taken from the same reading. The features:
 
 | FreeCAD | SolidCraft |
 |---|---|

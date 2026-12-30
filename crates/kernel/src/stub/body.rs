@@ -602,6 +602,14 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no edge.
+    pub fn edges_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
+        refused("the edges within reach of a point")
+    }
+
     /// The faces among `among` flush with face `face`: one plane, their outward sides the same way
     /// round.
     ///
@@ -1589,6 +1597,14 @@ impl Body {
     /// Always: the stub build numbers no faces.
     pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
         refused("Body::point_inside_face")
+    }
+
+    /// A point inside each of `faces`, with the outward normal there.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self, _faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        refused("Body::points_inside_faces")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.
