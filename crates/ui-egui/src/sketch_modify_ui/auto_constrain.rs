@@ -149,5 +149,7 @@ pub(crate) fn proposal(s: &solidcraft_engine::Session, params: &Value, preview: 
         let id = s.active_sketch?;
         describe(&preview.before.sketch(id)?.sketch, &preview.after.sketch(id)?.sketch)
     };
-    Some(Proposal { revision: s.revision, params: params.clone(), dof: reply["dof"].as_u64()?, stopped: reply["stopped"] == true, moved, added })
+    // The top-level count tracks planar trials. The final solve includes 3D curves and excludes sliding freedoms.
+    let dof = reply["sketch"]["dof"].as_u64()?;
+    Some(Proposal { revision: s.revision, params: params.clone(), dof, stopped: reply["stopped"] == true, moved, added })
 }

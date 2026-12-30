@@ -465,6 +465,7 @@ impl MovePreview {
             routes: None,
             evaluated: None,
             report: None,
+            auto_constrain: None,
             tapered: Vec::new(),
             grown: None,
             flange_corners: Vec::new(),

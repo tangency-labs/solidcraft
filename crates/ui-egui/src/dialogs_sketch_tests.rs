@@ -1910,6 +1910,22 @@ fn auto_constrain_options_preview_cancel_apply_and_undo() {
 }
 
 #[test]
+fn auto_constrain_options_counts_the_freedom_of_a_free_3d_line() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.run("sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]})).unwrap();
+    let solved = h.app.run("sketch.solve", json!({})).unwrap();
+    assert_eq!(solved["planar_dof"], 0);
+    assert_eq!(solved["dof"], 6);
+
+    h.step(&json!({"start":"sketch.auto_constrain_options"})).unwrap();
+    h.frames_after_preview(5);
+    let preview = h.app.preview.auto_constrain.as_ref().unwrap();
+    assert!(preview.added.is_empty());
+    assert_eq!(preview.dof, 6);
+}
+
+#[test]
 fn auto_constrain_tolerance_uses_design_units_and_rejects_stale_previews() {
     let mut h = Harness::new();
     h.app.run("document.units", json!({"units":"cm"})).unwrap();

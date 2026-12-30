@@ -3086,7 +3086,7 @@ impl SolveApp {
                 }
                 // It gave up with freedom left: the sketch alone doesn't say that more can be had.
                 id if deferred::auto_constrains(id) && v["stopped"] == true => {
-                    let count = v["dof"].as_u64().unwrap_or(0).to_string();
+                    let count = v["sketch"]["dof"].as_u64().or_else(|| v["dof"].as_u64()).unwrap_or(0).to_string();
                     let status = tr!(self, "ui.auto_constrain_stopped", count = &count).to_owned();
                     self.set_localized_status(status, false);
                 }
