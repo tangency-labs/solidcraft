@@ -4689,6 +4689,7 @@ mod native {
             s.plugin_state.grants.insert(
                 "sample".into(),
                 Grants {
+                    commands: None,
                     package_hash: Some(read_package(&f.path()).unwrap().approval),
                     command_groups: BTreeSet::from(["file".into()]),
                     folders: vec![FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true }],
