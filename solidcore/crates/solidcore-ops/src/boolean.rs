@@ -28,7 +28,7 @@ use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{
-    brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType,
+    brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
 };
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
@@ -49,6 +49,7 @@ use solidcore::topology::brep::p3::{
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::p5::transform;
+use solidcore::topology::brep::p9::boundary_reach_of_vertex;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -1559,12 +1560,15 @@ fn finish_or_refute_empty(
     after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => {
-            if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
-                return Ok(Done::Refused(Error::ToolMissed { at }));
+            if let Some(missed) = witnesses.missed(k, &b, primary_orig_slots)? {
+                return Ok(Done::Refused(missed));
+            }
+            if let Some(at) = witnesses.first_kept(k, &b, primary_orig_slots)? {
+                return Ok(Done::Refused(Error::FirstBodyKept { at }));
             }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
-                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward))?,
             })
         }
         Err((Error::Empty, _)) => {
@@ -1661,6 +1665,10 @@ struct WitnessCheck {
 /// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
+/// The most vertices of an intersection that are asked whether the second operand holds them
+/// whatever faces it has ([`Witnesses::first_kept`]): a box's, few enough to cost nothing.
+const FEW_VERTICES: usize = 8;
+
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
@@ -1688,23 +1696,41 @@ impl Witnesses {
         Ok(Self(held, tool))
     }
 
-    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
-    /// inside the material of `result`, a difference or an intersection that holds no face but
-    /// the first operand's own (their slots are those below `primary_orig_slots`; the merge
-    /// gives a face it copies in or splits off a new one). Every point of the second operand's
-    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
-    /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
-    /// came back whole. A result with any other face is not looked at, so a cut that made one
-    /// pays nothing.
-    fn tool_missed(&self, k: &Kernel, result: &Brep, primary_orig_slots: u32) -> Option<[f64; 3]> {
+    /// Not upstream: the refusal of `result`, a difference or an intersection that holds no face
+    /// but the first operand's own (their slots are those below `primary_orig_slots`; the merge
+    /// gives a face it copies in or splits off a new one), where a vertex shows that the operands
+    /// met and the merge took nothing of it ([`Self::tool_missed`], [`Self::leaves_tool`]). A
+    /// result with any other face is not looked at, so a boolean that made one pays nothing.
+    ///
+    /// # Errors
+    /// The kernel's error reading the result's vertices.
+    fn missed(
+        &self,
+        k: &Kernel,
+        result: &Brep,
+        primary_orig_slots: u32,
+    ) -> KernelResult<Option<Error>> {
         if self.1.is_empty()
             || result
                 .faces()
                 .ids()
                 .any(|f| f.index() >= primary_orig_slots)
         {
-            return None;
+            return Ok(None);
         }
+        if let Some(at) = self.tool_missed(k, result) {
+            return Ok(Some(Error::ToolMissed { at }));
+        }
+        let left = self.leaves_tool(k, result)?;
+        Ok(left.map(|at| Error::IntersectionLeavesTool { at }))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
+    /// inside the material of `result` ([`Self::missed`]). Every point of the second operand's
+    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
+    /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
+    /// came back whole.
+    fn tool_missed(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
         self.1
             .iter()
             .zip(locate_points_with_tolerances(k, result, &self.1))
@@ -1718,6 +1744,100 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#31834): a vertex of `result`, an intersection
+    /// ([`Self::missed`]), outside the second operand. The intersection holds no point outside
+    /// either operand, so such a vertex shows that the merge took nothing off the first: a torus
+    /// whose top a block's corner enters by a hair came back whole. The vertex is located past a
+    /// skin ([`skin_reach_3d`]), which the boolean drops: an operand that stands out of the other
+    /// by no more is its intersection with it.
+    ///
+    /// # Errors
+    /// The kernel's error reading the result's vertices.
+    fn leaves_tool(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        // (an intersection asks its first operand's vertices for the second's material; a
+        // difference, for its void)
+        let Some(tool) = self.0.first().filter(|check| check.material) else {
+            return Ok(None);
+        };
+        let points: Vec<([f64; 3], f64)> = vertices(k, result)?
+            .into_iter()
+            .map(|(p, tol)| (p, skin_reach_3d(tol)))
+            .collect();
+        Ok(points
+            .iter()
+            .zip(locate_points_with_tolerances(k, &tool.against, &points))
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#31836): a vertex of `result`, a difference or an
+    /// intersection that holds no face but the first operand's own (as in
+    /// [`Witnesses::tool_missed`]), that lies past twice a skin ([`skin_reach_3d`]) of its
+    /// tolerance on the side of the second operand the operation takes away. All of the result is
+    /// on the other side or on the second operand's boundary, so such a vertex shows the operands
+    /// met and the merge took none of it: a ball that touched a ring all round its hole, both its
+    /// poles clear of the ring, was their intersection whole. An intersection of at most
+    /// [`FEW_VERTICES`] is asked whatever its faces are: the merge can make that ball's face anew.
+    /// A result that is wrong only by a thin band between two walls, at most twice the intersection
+    /// tolerance deep, keeps vertices nearer than that and is let through as before. That depth is
+    /// the default tolerance's also where the operands' own was lowered to tell two walls apart:
+    /// a corner of a thin band is then a hair from the second operand's wall by several times its
+    /// tolerance, and a corner that near proves nothing.
+    ///
+    /// # Errors
+    /// Those of [`vertices`].
+    fn first_kept(
+        &self,
+        k: &mut Kernel,
+        result: &Brep,
+        primary_orig_slots: u32,
+    ) -> KernelResult<Option<[f64; 3]>> {
+        // the first check of either operation holds the second operand
+        let Some(check) = self.0.first() else {
+            return Ok(None);
+        };
+        let few = check.material && result.vertex_list().len() <= FEW_VERTICES;
+        if !few
+            && result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return Ok(None);
+        }
+        let points: Vec<_> = vertices(k, result)?
+            .into_iter()
+            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol.max(ZONE_TOL_3D)))))
+            .collect();
+        let taken = |k: &Kernel, against: &Brep, points: &[([f64; 3], f64)]| {
+            let located = locate_points_with_tolerances(k, against, points);
+            let mut off = Vec::new();
+            for (&point, l) in points.iter().zip(located) {
+                if matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if m != check.material)
+                {
+                    off.push(point);
+                }
+            }
+            off
+        };
+        let off = taken(k, &check.against, &points);
+        if off.is_empty() {
+            return Ok(None);
+        }
+        // The operand kept here shares what the boolean remembers of the faces it splits, and a
+        // point on a ball was then placed outside it: a copy of its own is asked again.
+        let own = brep_copy(k, &check.against)?;
+        Ok(taken(k, &own, &off).first().map(|&(at, _)| at))
     }
 
     /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
@@ -1781,9 +1901,16 @@ impl Witnesses {
     /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
-    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+    ///
+    /// Reading a point can take a ray along the whole of a long wall, and a volume takes a pass
+    /// over every face, so a result that lost a vertex of the operand is let through before either
+    /// ([`can_be_whole`]).
+    ///
+    /// # Errors
+    /// A cancellation while the operand's vertices are looked for or the volumes are measured.
+    fn refute_whole(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let of_result = counts(&result);
         for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
@@ -1791,6 +1918,13 @@ impl Witnesses {
                 && c.shells == result.shells().ids().count()
                 && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
         }) {
+            // (the vertices come first among the points, [`held_points`])
+            let [_, _, vertices] = check.counts;
+            if !can_be_whole(k, &result, check.points.get(..vertices).unwrap_or_default())? {
+                continue;
+            }
+            #[cfg(test)]
+            tests::asked(0);
             // Well outside only: an operand that comes out by about its tolerance can be within
             // that of the right result.
             let wide: Vec<([f64; 3], f64)> = check
@@ -1819,18 +1953,39 @@ impl Witnesses {
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
                 // (the operand itself is what the other check is held against)
                 let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
-                    continue;
+                if let Some((_, c)) = operand {
+                    if !hold_the_same(k, &result, &c.against)? {
+                        continue;
+                    }
                 }
                 if let Some((at, _)) = outside.get(i) {
-                    return Done::Refused(Error::IntersectionKeptOutside {
+                    return Ok(Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
-                    });
+                    }));
                 }
             }
         }
-        Done::Body(result, outward)
+        Ok(Done::Body(result, outward))
     }
+}
+
+/// Not upstream: whether `result` can be the operand with `vertices` whole: `false` only where
+/// one of them lies well off every face of it ([`sm::can_hold_all`]). The faces of an operand that
+/// comes back whole are where they were, so its vertices still lie on them. The vertices
+/// themselves need not be there: the merge deletes an edge it does not need between two faces of
+/// one surface, and a vertex a grazing cut left wide is moved to the middle of its edges' ends
+/// ([`after_boolean`]).
+///
+/// # Errors
+/// A cancellation; a read of the B-rep.
+fn can_be_whole(k: &Kernel, result: &Brep, vertices: &[([f64; 3], f64)]) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(2);
+    let vertices: Vec<(Point3, f64)> = vertices
+        .iter()
+        .map(|&(p, tol)| (p.into(), well_off_tol3d(tol)))
+        .collect();
+    sm::can_hold_all(k, result, &vertices)
 }
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
@@ -1982,8 +2137,16 @@ impl Held {
 /// vertices, and where those lie on the other operand nothing else would tell that the cylinder
 /// was lost (#37969).
 fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
-    let mut points = vertices(k, b)?;
     let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut points = vertices(k, b)?;
+    for (point, &v) in points.iter_mut().zip(b.vertex_list()) {
+        match boundary_reach_of_vertex(k, b, v, body_tol) {
+            Ok(reach) => point.1 = point.1.max(reach),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge's end that does not evaluate says nothing about the point
+            Err(_) => {}
+        }
+    }
     for &e in b.edge_list() {
         let rec = b.edge(e)?;
         let p = match edge::closed_edge_middle(k, b, e) {
@@ -2348,15 +2511,25 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 
 /// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
 /// where that cannot be told.
-fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+///
+/// # Errors
+/// A cancellation.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(1);
     let of = |b: &Brep| {
-        let mut b = b.clone_for_trial_keeping_definitions()?;
-        brep_volume_default(k, &mut b, 1e-6)
+        let volume = b
+            .clone_for_trial_keeping_definitions()
+            .and_then(|mut b| brep_volume_default(k, &mut b, 1e-6));
+        match volume {
+            Err(stop) if stop.is_cancelled() => Err(stop),
+            volume => Ok(volume.ok()),
+        }
     };
-    match (of(a), of(b)) {
-        (Ok(a), Ok(b)) => same_volume(a, b),
-        _ => true,
-    }
+    let (Some(a), Some(b)) = (of(a)?, of(b)?) else {
+        return Ok(true);
+    };
+    Ok(same_volume(a, b))
 }
 
 /// The topology counts an imprint can change: faces, edges, vertices.
@@ -2448,6 +2621,95 @@ mod tests {
     use crate::session::{self, set_failure_hook, Failure};
     use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
+
+    std::thread_local! {
+        static ASKED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+
+    /// Counts what [`Witnesses::refute_whole`] asks on this thread: 0 for an operand's points
+    /// read against the other body, 1 for a pair of volumes measured, 2 for an operand's vertices
+    /// looked for in the result.
+    pub(super) fn asked(what: usize) {
+        ASKED.with(|a| {
+            let mut n = a.get();
+            n[what] += 1;
+            a.set(n);
+        });
+    }
+
+    /// `a` and `b` intersected: the volume, and what [`asked`] counted.
+    fn shared(a: Body, b: Body) -> (f64, [usize; 3]) {
+        ASKED.set([0; 3]);
+        let r = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        (r.volume(1e-8).unwrap(), ASKED.get())
+    }
+
+    fn cut(a: Body, b: Body) -> Body {
+        boolean(a, b, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    /// A 40 x 40 x 5 plate with 3 x 3 round holes of radius 2.
+    fn holed_plate() -> Body {
+        let mut plate = make_box([0.0; 3], [40.0, 40.0, 5.0]).unwrap();
+        for (x, y) in (0..9).map(|n| (n / 3, n % 3)) {
+            let at = [10.0 + 10.0 * f64::from(x), 10.0 + 10.0 * f64::from(y), -1.0];
+            plate = cut(plate, make_cylinder(at, 2.0, 7.0).unwrap());
+        }
+        plate
+    }
+
+    /// An intersection as rich in faces as an operand that lost a vertex of it is let through
+    /// with no point read against the other body and no volume measured: a plate with holes
+    /// trimmed along one side, whose points are many, and a rod laid along the wall of a round
+    /// body, beside which one point's ray is long. One that holds the whole operand reads its
+    /// points, and measures no volume where none of them lies outside.
+    #[test]
+    fn an_intersection_that_lost_a_vertex_reads_no_point_and_measures_no_volume() {
+        all_fixes();
+        let trimmed = make_box([-5.0, -5.0, -5.0], [43.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, looked]) = shared(holed_plate(), trimmed);
+        let holes = 9.0 * std::f64::consts::PI * 4.0 * 5.0;
+        assert!((v - (38.0 * 40.0 * 5.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the plate");
+
+        let round = make_cylinder([0.0; 3], 300.0, 100.0).unwrap();
+        let rod = make_cylinder([-300.0, 0.0, -3.0], 10.0, 106.0).unwrap();
+        let (_, [points, volumes, looked]) = shared(round, rod);
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the rod");
+
+        let around = make_box([-5.0; 3], [50.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, _]) = shared(holed_plate(), around);
+        assert!((v - (8000.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (1, 0));
+    }
+
+    /// A vertex that the merge took away with an edge it did not need is still on the faces of a
+    /// result that is the operand whole, so it does not tell that the result is not; one cut off
+    /// does.
+    #[test]
+    fn a_vertex_merged_away_does_not_tell_that_an_operand_is_not_whole() {
+        all_fixes();
+        let result = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        run_on("test", &[("result", &result)], |k| {
+            read_locked(&result, |b| {
+                let mut all = vertices(k, b)?;
+                assert!(can_be_whole(k, b, &all)?);
+                let tol = all[0].1;
+                let merged = [([4.0, 0.0, 0.0], tol), ([4.0, 7.0, 30.0], tol)];
+                all.extend(merged);
+                assert!(can_be_whole(k, b, &all)?);
+                for off in [2.0 * tol, 0.01] {
+                    let gone = [([4.0, 0.0, -off], tol)];
+                    let whole = off < well_off_tol3d(tol);
+                    assert_eq!(can_be_whole(k, b, &gone)?, whole, "{off} off");
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -3377,7 +3639,10 @@ mod tests {
                 let b = tool.lock();
                 let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
                 let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
-                Ok(Some(w.tool_missed(k, &a, slots.unwrap_or(own))))
+                Ok(Some(match w.missed(k, &a, slots.unwrap_or(own))? {
+                    Some(Error::ToolMissed { at }) => Some(at),
+                    _ => None,
+                }))
             })
             .unwrap()
             .unwrap()
@@ -3394,6 +3659,77 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#31834: an intersection that is the first operand whole is refuted by a vertex of
+    /// its own outside the second, and by none that stands out of it by no more than the skin a
+    /// boolean drops. A difference is not: its first operand lies outside the second.
+    #[test]
+    fn a_whole_first_operand_is_no_intersection_where_it_leaves_the_tool() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool holds the block up to this height, a tenth of the block's length clear of it
+        let left = |top: f64, op: BooleanOp| {
+            let tool = make_box([-0.4, -0.4, -0.4], [4.8, 4.8, top + 0.4]).unwrap();
+            session::run("leaves_tool", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(match w.missed(k, &a, own)? {
+                    Some(Error::IntersectionLeavesTool { at }) => Some(at),
+                    _ => None,
+                }))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for top in [3.0, 4.0 - 1e-4] {
+            let at = left(top, BooleanOp::Intersect).unwrap();
+            assert!((at[2] - 4.0).abs() < 1e-12, "{top}: {at:?}");
+            assert_eq!(left(top, BooleanOp::Subtract), None, "{top}");
+        }
+        for top in [4.0 - 1.9e-5, 4.0, 5.0] {
+            assert_eq!(left(top, BooleanOp::Intersect), None, "{top}");
+        }
+    }
+
+    /// solidcraft#31836: a first operand that comes back whole is refused where its corners stand
+    /// clear of the second, not where they stand a hair outside it, up to twice a skin at the
+    /// default tolerance (4e-5). A finer tolerance of its own, as a boolean gives operands whose
+    /// walls lie a hair apart, doesn't bring that nearer.
+    #[test]
+    fn a_whole_first_operand_a_hair_past_the_second_is_let_through_at_any_tolerance() {
+        all_fixes();
+        let kept = |past: f64, tolerance: f64, op: BooleanOp| {
+            let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+            // the second operand holds all of the block but its top `past`, or that alone
+            let tool = match op {
+                BooleanOp::Subtract => make_box([-1.0, -1.0, 4.0 - past], [6.0, 6.0, 2.0]),
+                _ => make_box([-1.0, -1.0, -1.0], [6.0, 6.0, 5.0 - past]),
+            }
+            .unwrap();
+            session::run("first_kept", |k| {
+                let (mut a, b) = (block.lock(), tool.lock());
+                a.set_tolerance(tolerance);
+                for id in a.vertex_list().to_vec() {
+                    a.vertex_mut(id)?.tolerance = tolerance;
+                }
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.first_kept(k, &a, own)?.is_some()))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            for tolerance in [1e-5, 1.4e-6] {
+                for (past, refused) in [(1.2e-5, false), (3e-5, false), (1e-4, true), (1.0, true)] {
+                    let found = kept(past, tolerance, op);
+                    assert_eq!(found, refused, "{op:?} {past:e} past at {tolerance:e}");
+                }
+            }
+        }
     }
 
     /// solidcraft#37439: two posts on a plate and a bar through both. A result made with a bar that
