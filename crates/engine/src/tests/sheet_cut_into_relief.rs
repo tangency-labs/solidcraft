@@ -293,23 +293,26 @@ fn a_cut_away_from_a_corner_beside_a_bend_leaves_it_to_the_next_flange() {
     }
 }
 
-/// `cut-past-a-corner-beside-a-bend-0.77.0.sc` was saved by SolidCraft 0.77.0: the 2.5 thick sheet above with its
-/// first flange set back 2.5, its end cut off at x = 50, and a flange on the other long side, which reached the
-/// old end at x = 60. It opens as saved and says so; built again, it stops at the cut.
+/// Two designs saved by SolidCraft 0.77.0: the 2.5 thick sheet above with its first flange set back 2.5, its end
+/// cut off at x = 50 by a box or by Combine, and a flange on the other long side, which reached the old end at
+/// x = 60. Each opens as saved and says so; built again, it stops at the cut.
 #[test]
 fn a_cut_past_a_corner_beside_a_bend_saved_by_0_77_0_opens_as_saved_and_stops_at_the_cut_when_rebuilt() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/cut-past-a-corner-beside-a-bend-0.77.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let saved = size(&mut s);
-    assert!((saved[0] - 6546.609839640585).abs() < 1e-3 && (saved[1] - 60.0).abs() < 1e-6, "as saved: {saved:?}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said:?}");
-    assert_eq!(size(&mut s), saved, "kept as saved");
-    run(&mut s, "timeline.use_rebuilt", json!({}));
     let want = 2.5 * 40.0 * 50.0 + (50.0 + 47.5) * flange_section(2.5) - 2.5 * 2.5 * 5.0;
-    let [volume, reach] = size(&mut s);
-    assert!((volume - want).abs() < 1e-6 * want && (reach - 50.0).abs() < 1e-6, "rebuilt: {volume} to {reach}, not {want}");
+    for name in ["cut-past-a-corner-beside-a-bend", "combine-cut-past-a-corner-beside-a-bend"] {
+        let path = format!("{}/src/tests/fixtures/{name}-0.77.0.sc", env!("CARGO_MANIFEST_DIR"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = size(&mut s);
+        assert!((saved[0] - 6546.609839640585).abs() < 1e-3 && (saved[1] - 60.0).abs() < 1e-6, "{name}, as saved: {saved:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{name}: {said:?}");
+        assert_eq!(size(&mut s), saved, "{name}: kept as saved");
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        let [volume, reach] = size(&mut s);
+        assert!((volume - want).abs() < 1e-6 * want && (reach - 50.0).abs() < 1e-6, "{name}, rebuilt: {volume} to {reach}, not {want}");
+        assert_eq!(counts(&mut s), [16, 40, 26], "{name}, rebuilt");
+    }
 }
 
 /// A slot, a bore or a notch that runs into a relief, from the bend's side of it, from its other side or
