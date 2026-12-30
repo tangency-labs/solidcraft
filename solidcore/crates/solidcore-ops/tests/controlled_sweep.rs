@@ -654,7 +654,10 @@ fn walls_of_many_turns_follow_the_twist() {
         let step = turns * TAU / 2047.0;
         let bound = 2.0 * 5.0 / 384.0 * reach * step.powi(4);
         let off = farthest_off_the_twist(turns * TAU);
-        assert!(off <= bound, "{turns} turns: {off:e} off, at most {bound:e}");
+        assert!(
+            off <= bound,
+            "{turns} turns: {off:e} off, at most {bound:e}"
+        );
     }
 }
 
