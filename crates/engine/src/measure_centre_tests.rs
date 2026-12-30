@@ -3,7 +3,7 @@
 //! expected value is worked out by hand from the part's dimensions.
 
 use cad_geom::det::DetMath;
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{UnitVec3, prelude::*};
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec3;
@@ -736,6 +736,46 @@ fn a_slot_cut_in_a_plate_reports_its_sizes_from_an_end() {
     assert!(close(&sl["width"], 8.0, 1e-9) && close(&sl["center_distance"], 20.0, 1e-9) && close(&sl["overall_length"], 28.0, 1e-9), "{r}");
     // The end is a half cylinder: R 4, half a turn.
     assert!(close(&r["radius"], 4.0, 1e-9) && close(&r["angle_deg"], 180.0, 1.0), "{r}");
+}
+
+/// The slot of an end is found on the exact faces and edges, without the display mesh (#42580). A
+/// slot 8 wide runs 5 deep from (20, 20) to (40, 20): its ends are half cylinders of radius 4, and
+/// the end at (20, 20) reaches (16, 20). Open to the side of the plate, with a whole hole of radius 4
+/// below it in line, it has one end only: a hole goes all the way round.
+#[test]
+fn a_slot_is_found_from_its_end_without_the_display_mesh() {
+    use crate::cmd::measure_shape::Shape;
+    for closed in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        if !closed {
+            run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [40, 20, -1], "operation": "cut"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let to = if closed { 40 } else { 80 };
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [20, 20], "p1": [to, 20], "width": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut", "profiles": "all"}));
+        let made = s.model.state().bodies.first().unwrap().body.clone();
+        // One end and the hole, or both ends.
+        let rounds = (0..made.face_count())
+            .filter(|f| matches!(solidcraft_kernel::face_surface(&made, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 4.0).abs() < 1e-9))
+            .count();
+        assert!(rounds >= 2, "{rounds}");
+        let b = solidcraft_doc::ModelBody::new("Plate".into(), made, 1);
+        let centre = Vec3::new(20.0, 20.0, 7.5);
+        let end = Shape::Round { center: centre, axis: UnitVec3::Z, radius: 4.0, angle: PI, planar: false, lo: -2.5, hi: 2.5 };
+        let on = [Vec3::new(20.0, 16.0, 7.5), Vec3::new(16.0, 20.0, 7.5), Vec3::new(20.0, 24.0, 7.5)];
+        let slot = crate::cmd::measure_sel::face_slot(&b, &end, &on);
+        if closed {
+            let slot = slot.unwrap();
+            assert!((slot.width - 8.0).abs() < 1e-9, "{slot:?}");
+            assert!(slot.centres.0.dist(centre) < 1e-9 && slot.centres.1.dist(Vec3::new(40.0, 20.0, 7.5)) < 1e-9, "{slot:?}");
+        } else {
+            assert!(slot.is_none(), "{slot:?}");
+        }
+        assert!(!b.mesh_in_place_made());
+    }
 }
 
 #[test]
