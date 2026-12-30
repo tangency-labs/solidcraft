@@ -1,6 +1,6 @@
 {
   "en": {
-    "ui.path_plane_distance_tip": "How much further along the path the plane lies, from its position. A negative distance goes back towards the start of the path.",
+    "ui.path_plane_distance_tip": "How much further along the path the plane lies, from its position. A negative distance goes back toward the start of the path.",
     "ui.square_to_line_distance_tip": "How far the plane is moved from the point along the line. A negative distance moves it the other way."
   },
   "ar": {
