@@ -5265,6 +5265,13 @@ fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
     solidcraft_engine::doc::ids::decode(added["weld"].as_str().unwrap()).unwrap()
 }
 
+/// Adds an edge indication to the plate's front view: a burr of 0.3 at most on the front bottom edge.
+fn add_edge_indication(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
+    let burr = json!({"limits": {"one": {"sign": "plus", "size_mm": 0.3}}});
+    let added = h.app.run("drawing.edge_indication.add", json!({"view": view, "edge": [50, 0, 0], "at": at, "indication": burr})).unwrap();
+    solidcraft_engine::doc::ids::decode(added["edge_indication"].as_str().unwrap()).unwrap()
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
 /// text drags by: a GD&T feature control frame, a datum feature, a weld symbol and an edge
 /// indication (their leaders still end on the edge they control), a revision table (its anchor
@@ -5280,9 +5287,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
     let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
     let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
-    let burr = json!({"limits": {"one": {"sign": "plus", "size_mm": 0.3}}});
-    let burr = json!({"view": front, "edge": [50, 0, 0], "at": [-60, -40], "indication": burr});
-    let burr = decode(&h.app.run("drawing.edge_indication.add", burr).unwrap(), "edge_indication");
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
@@ -5965,13 +5970,15 @@ fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
 /// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
 /// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
 /// the preview shows goes as far as the release then moves it: the front view with a note (the right
-/// view follows it up and down, the front view's dimension and weld symbol go with it), and the right view with a
-/// note (along its free axis only, the front view and what sits on it staying).
+/// view follows it up and down, the front view's dimension, weld symbol and edge indication go with
+/// it), and the right view with a note (along its free axis only, the front view and what sits on it
+/// staying).
 #[test]
 fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     use solidcraft_engine::doc::drawing::Drawing;
     let (mut h, front) = plate_sheet();
     let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
     let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
@@ -6003,7 +6010,7 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
         for v in [front, right] {
             assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
         }
-        for on_front in [dimension, weld] {
+        for on_front in [dimension, weld, burr] {
             assert!(near(shift(on_front), went(front)), "{what}: {on_front} goes with the front view: {:?}", shift(on_front));
         }
         let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
