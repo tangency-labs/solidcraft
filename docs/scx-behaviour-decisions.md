@@ -2136,7 +2136,9 @@ these ends only, where Run on was refused.
 - **Unchanged:**
   - A round longer than one leg only: the ball rolls over the short leg's end. With legs of 35 and 60, radius 36 gives 15552.663.
   - Chamfers, and rounds given by their chord width, keep their section and are cut off at both ends alike: a chamfer of 36 gives 20440.000, the round with the chord of radius 36 gives 13062.294.
-- **Still built:** a radius up to about 0.4 % larger than the legs (35.15 on legs of 35). scx counts a round as rolled off only when it meets the end at more than 0.25°. The two ends differ there by up to 0.0004 mm.
+- **The rule:** the round is refused where nothing of either face is left, however little the radius is too large: 35.001 on legs of 35 too. Each face is followed by the steps' own history, so another face level with it elsewhere on the part doesn't count.
+- **Except:** where the other face runs on smoothly into the next, for instance a wall into the round of its top edge, the ball may roll on there and the round is right. It is refused only if it also meets the wall at more than 0.25°.
+- **Not asked:** a round scx builds itself (35 on legs of 35 uses both up exactly), and outside edges, where a round past both far edges can be right.
 - **Existing designs:** the same rule: rebuilt, such a round is refused with that message.
-- **Decided:** the port coordinator, 2026-12-30.
-- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
+- **Decided:** the port coordinator and scx, 2026-12-30.
+- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
