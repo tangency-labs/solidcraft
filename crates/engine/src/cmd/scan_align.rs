@@ -419,7 +419,9 @@ fn solve_pairs(p: &Value, pairs: &Value, tol: f64, cmd: &str) -> Result<ScanAlig
         turn_deg: Some(fit.turn_deg),
         within_tolerance: Some(fit.within_tolerance),
         check: Some(fit.check.iter().map(|k| k + 1).collect()),
-        note: (points.len() == 3).then(|| "Three pairs always fit well. Add a fourth to see picking errors.".into()),
+        note: (points.len() == 3).then(|| {
+            "Three pairs can't show which of them is off. A fourth lets each pair be compared with the others. Add one to check your picks.".into()
+        }),
         ..moved_by(fit.column_major, fit.determinant, fit.orthogonality_error)
     })
 }
@@ -1083,7 +1085,7 @@ mod tests {
         assert_eq!(r["within_tolerance"], false);
         // Three pairs in one plane place it, with a word on what they can't show.
         let r = run(&mut s, "scan.align", json!({"cloud": id, "preview": true, "pairs": point_pairs(&PAIR_SCAN[..3], &PAIR_FIXED[..3])}));
-        assert!(r["note"].as_str().unwrap().contains("Add a fourth") && r["pairs"][0].get("rms_without_mm").is_none(), "{r}");
+        assert!(r["note"].as_str().unwrap().contains("can't show which") && r["pairs"][0].get("rms_without_mm").is_none(), "{r}");
     }
 
     /// A part inside a turned and moved subassembly lands on the reference, and only it moves.

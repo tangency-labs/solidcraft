@@ -190,12 +190,10 @@ pub fn fit_pairs(pairs: &[Pair]) -> Result<PairFit, PairFitRefused> {
     if !matrix.iter().flatten().all(|x| x.is_finite()) {
         return Err(PairFitRefused::NotFinite);
     }
-    // Measured about the middles, where the coordinates are smallest and so most exact.
-    let distances: Vec<f64> = moving
-        .points
+    // Measured with the motion as it is given, its rounding included: what a caller will find.
+    let distances: Vec<f64> = pairs
         .iter()
-        .zip(&fixed.points)
-        .map(|(&p, &q)| length(sub(turned(&turn, p), q)))
+        .map(|pair| length(sub(affine::apply_point(&matrix, pair.moving), pair.fixed)))
         .collect();
     let max = distances.iter().copied().fold(0.0, f64::max);
     Ok(PairFit {
@@ -484,6 +482,29 @@ mod tests {
                 fixed.map(|p| vector::add(apply_point(&m, p), scaled([1e4, -3e3, 2e3], size)));
             let fit = fit_pairs(&pairs(&moving, &fixed)).unwrap();
             assert!(fit.max < 1e-9 * size, "{size}: {fit:?}");
+        }
+    }
+
+    #[test]
+    fn distances_are_those_of_the_motion_as_given() {
+        // So far out the coordinates round to about 1.5e-8, and the shift does too.
+        let far = [1.0e8, -7.3e7, 3.1e7];
+        let pairs: Vec<Pair> = [
+            [0.0, 0.0, 0.0],
+            [40.3, 1.1, 0.0],
+            [7.0, 24.7, 3.0],
+            [1.0, 5.0, 10.9],
+        ]
+        .into_iter()
+        .map(|p| Pair {
+            moving: vector::add(p, far),
+            fixed: [p[1] + 3.0, -p[0], p[2] - 0.1 * p[1]],
+        })
+        .collect();
+        let fit = fit_pairs(&pairs).unwrap();
+        for (pair, distance) in pairs.iter().zip(&fit.distances) {
+            let left = length(sub(apply_point(&fit.matrix, pair.moving), pair.fixed));
+            assert_eq!(left.to_bits(), distance.to_bits());
         }
     }
 }

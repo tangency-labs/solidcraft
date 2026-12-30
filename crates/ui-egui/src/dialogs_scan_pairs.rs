@@ -7,10 +7,12 @@
 
 use std::sync::Arc;
 
+use cad_geom::affine;
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::point_cloud::PointCloud;
 use solidcraft_engine::doc::{Document, Mat};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::schema::scan_align::ScanAlignResult;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_intent::form::Readout;
@@ -59,8 +61,9 @@ enum PickedOn {
     /// A body's display triangles and placement. `corner`: for a mesh body, whether the point is
     /// one of its own.
     Body { mesh: Arc<solidcraft_engine::geom::Mesh>, placed: Mat, corner: Option<bool> },
-    /// A cloud's point as the cloud stores it. Where the cloud is placed is read when it is asked.
-    Cloud([f32; 3], Vec3),
+    /// A cloud's point as the cloud stores it, and where a cloud that stays was placed. The scan
+    /// that moves may move meanwhile: its points are read again where they are.
+    Cloud { point: [f32; 3], origin: Vec3, placed: Option<Mat> },
     /// A place with no owner to ask, like the middle of a sketch line: the design.
     Design(Arc<Document>),
     /// A place that is looked up again by its id each time, or never moves.
@@ -68,17 +71,19 @@ enum PickedOn {
 }
 
 impl PickedOn {
-    fn now(s: &Session, sel: &Sel) -> Option<PickedOn> {
+    /// `target`: the cloud that the window moves, if it is one.
+    fn now(s: &Session, target: Option<ObjectId>, sel: &Sel) -> Option<PickedOn> {
         match sel {
             Sel::PointCloudPoint { cloud, index, .. } => {
                 let cloud = s.doc.point_clouds.iter().find(|c| c.id == *cloud)?;
-                Some(PickedOn::Cloud(cloud.points.get(*index)?, cloud.origin))
+                let placed = (target != Some(cloud.id)).then_some(cloud.transform);
+                Some(PickedOn::Cloud { point: cloud.points.get(*index)?, origin: cloud.origin, placed })
             }
             Sel::Vertex { body, point } if !body.is_empty() => {
                 let world = crate::open_meshing::session_world(s);
                 let body = world.body(body)?;
                 let (mesh, placed) = body.mesh_in_place();
-                let is_corner = || mesh.positions.iter().any(|p| solidcraft_engine::doc::apply_point(&placed, *p).dist(*point) <= CORNER);
+                let is_corner = || affine::puts_one_at(&placed, mesh.positions.iter().map(|p| [p.x, p.y, p.z]), [point.x, point.y, point.z], CORNER);
                 let corner = body.body.is_mesh().then(is_corner);
                 Some(PickedOn::Body { mesh, placed, corner })
             }
@@ -93,8 +98,9 @@ impl PickedOn {
         match (self, sel) {
             (PickedOn::Lasting, _) => true,
             (PickedOn::Design(doc), _) => Arc::ptr_eq(doc, &s.doc),
-            (PickedOn::Cloud(point, origin), Sel::PointCloudPoint { cloud, index, .. }) => {
-                s.doc.point_clouds.iter().any(|c| c.id == *cloud && c.origin == *origin && c.points.get(*index) == Some(*point))
+            (PickedOn::Cloud { point, origin, placed }, Sel::PointCloudPoint { cloud, index, .. }) => {
+                let same = |c: &PointCloud| c.origin == *origin && c.points.get(*index) == Some(*point) && placed.is_none_or(|at| at == c.transform);
+                s.doc.point_clouds.iter().any(|c| c.id == *cloud && same(c))
             }
             (PickedOn::Body { mesh, placed, .. }, Sel::Vertex { body, .. }) => crate::open_meshing::session_world(s).body(body).is_some_and(|b| {
                 let (now, at) = b.mesh_in_place();
@@ -147,14 +153,16 @@ pub(crate) fn picking(d: &Dialog, form: &ScanAlignForm) -> bool {
     form.by_pairs && boxes(d).is_some_and(|at| d.active == at || d.inputs.iter().skip(at).take(2).any(|i| i.items.is_empty()))
 }
 
-/// Whether `sel` lies on what the window moves.
-fn moves(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel) -> bool {
+/// Whether `sel` lies on what the window moves: on the scan picked for it, or `anywhere` that goes
+/// along with it. A part's placement is one for all copies of the assembly it stands in, so the
+/// part in another copy moves too.
+fn moves(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel, anywhere: bool) -> bool {
     match (form.target_cloud, sel) {
         (Some(target), Sel::PointCloudPoint { cloud, .. }) => target == *cloud,
         (None, Sel::Vertex { body, .. }) if !body.is_empty() => {
             let targets = occurrence_paths(s, d.inputs.first().map_or(&[], |i| i.items.as_slice()));
             let path = crate::dialogs::body_placement_path(s, body).unwrap_or_default();
-            targets.iter().any(|target| path.starts_with(target))
+            targets.iter().any(|target| if anywhere { target.last().is_some_and(|id| path.contains(id)) } else { path.starts_with(target) })
         }
         _ => false,
     }
@@ -171,7 +179,8 @@ pub(crate) fn refused(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel) 
     if label != SCAN_POINT && label != FIXED_POINT {
         return None;
     }
-    match (label == SCAN_POINT, moves(s, d, form, sel)) {
+    let scan = label == SCAN_POINT;
+    match (scan, moves(s, d, form, sel, !scan)) {
         (true, false) => Some(REFUSALS[0]),
         (false, true) => Some(REFUSALS[1]),
         _ => None,
@@ -220,7 +229,7 @@ pub(crate) fn params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, p: &mut V
         let (from, to) = (now(app, &form.pairs, number, scan)?, now(app, &form.pairs, number, fixed)?);
         // The parts to move can be picked after the points.
         for (sel, on_scan, why) in [(scan, true, "scan_align.err_not_on_scan"), (fixed, false, "scan_align.err_on_scan")] {
-            if moves(&app.session, d, form, sel) != on_scan {
+            if moves(&app.session, d, form, sel, !on_scan) != on_scan {
                 let name = tr!("scan_align.pair_name", number = &shown);
                 return Err(format!("{name}: {}", solidcraft_ui_text::tr_by_id(why)));
             }
@@ -270,6 +279,7 @@ fn sync(app: &SolveApp, d: &mut Dialog) {
     let whole = list.iter().filter(|pair| is_whole(pair)).count();
     let scan_box = boxes(d);
     let Kind::ScanAlign(form) = &mut d.kind else { return };
+    let target = form.target_cloud;
     let draft = &mut form.pairs;
     let filled = list.get(draft.current).is_some_and(is_whole);
     // A whole pair with another point on the scan is done: back to the scan in its new place.
@@ -283,7 +293,7 @@ fn sync(app: &SolveApp, d: &mut Dialog) {
     draft.picked_on.retain(|(sel, _)| sels.contains(sel));
     for sel in sels {
         if !draft.picked_on.iter().any(|(x, _)| *x == sel)
-            && let Some(on) = PickedOn::now(&app.session, &sel)
+            && let Some(on) = PickedOn::now(&app.session, target, &sel)
         {
             draft.picked_on.push((sel, on));
         }

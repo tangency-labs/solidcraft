@@ -235,7 +235,8 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
 a mesh. Pick a place on the scan, then the same place on the reference, and go on until there are
 at least three pairs that are not on one line. **Add Pair** adds more. The scan is shown where it
 is while a pair is being picked, and in its new place once every pair has both points. Nothing
-moves until OK.
+moves until OK. A part that moves along with the scan, like the same part in another copy of its
+assembly, is no reference.
 
 A point of a solid is its exact corner, edge middle or hole centre. A point of a mesh is named
 *mesh corner* or *surface point*, and a point of a cloud is one of its samples: these are as exact
@@ -253,8 +254,8 @@ and none is ever left out without being removed.
 - **Tolerance** (0.1 mm unless set) only decides when the window warns.
 
 Small distances show that the pairs agree with each other. They don't prove that the pairs are the
-right places: three pairs always fit well, and a scan of a shape that looks the same from two sides
-can fit on the wrong one. If something a point was picked on moves or changes while the window is
+right places: three pairs can't show which of them is off, and a scan of a shape that looks the same
+from two sides can fit on the wrong one. If something a point was picked on moves or changes while the window is
 open, the window asks for that pair again.
 
 The command takes the same pairs, in mm:

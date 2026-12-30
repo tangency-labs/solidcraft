@@ -864,6 +864,76 @@ end_header
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #14354: a point on another scan that stays holds only while that scan stays.
+    #[test]
+    fn a_pair_on_another_scan_is_asked_for_again_once_that_scan_moves() {
+        let mut h = Harness::new();
+        let (cloud, dir) = insert_tilted_cloud(&mut h);
+        let (fixed, other_dir) = insert_tilted_cloud(&mut h);
+        h.app.dialog = Some(start_for_cloud(&h.app.session, cloud));
+        switch_method(h.app.dialog.as_mut().unwrap());
+        h.frames(2);
+        let turned = json!({"cloud": fixed, "matrix": [0, -1, 0, 60, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]});
+        h.app.run("pointcloud.edit", turned).unwrap();
+        for index in 0..3 {
+            let mut d = h.app.dialog.take().unwrap();
+            for (cloud, at) in [(cloud, 0), (fixed, 1)] {
+                let point = h.app.session.doc.point_clouds[at].world_point(index).unwrap();
+                d.pick(&h.app.session, Sel::PointCloudPoint { cloud, index, point });
+            }
+            h.app.dialog = Some(d);
+            h.frames(3);
+        }
+        let solved = |h: &Harness| {
+            let Kind::ScanAlign(form) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected ScanAlign") };
+            form.cached.as_ref().unwrap().1.clone()
+        };
+        assert!(solved(&h).unwrap().max_mm.unwrap() < 1e-3, "{:?}", solved(&h));
+        h.app.run("pointcloud.edit", json!({"cloud": fixed, "matrix": [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]})).unwrap();
+        h.frames(2);
+        assert!(solved(&h).unwrap_err().contains("pair 1"), "{:?}", solved(&h));
+        for dir in [dir, other_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// #14354: a part stands in every copy of its assembly at one placement, so aligning it moves
+    /// it in all of them: its other copies are no reference, nor are they the scan that was picked.
+    #[test]
+    fn the_same_part_in_another_copy_of_its_assembly_is_no_reference() {
+        let mut h = Harness::new();
+        let sub = h.app.run("component.create", json!({"name": "Fixture"})).unwrap();
+        let (first, fixture) = (sub["occurrence"].as_u64().unwrap(), sub["component"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": fixture})).unwrap();
+        let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+        let (child, part) = (part["occurrence"].as_u64().unwrap(), part["component"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": part})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 24, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let second = h.app.run("occurrence.copy", json!({"component": fixture, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 80, 0], "body_name": "Stays"})).unwrap();
+
+        let s = &h.app.session;
+        let mut d = build_dialog(None);
+        d.inputs[0].items = vec![Sel::Occurrence { path: vec![first, child] }];
+        switch_method(&mut d);
+        let corner_of = |path: &[u64]| {
+            let world = crate::open_meshing::session_world(s);
+            let on = |b: &&solidcraft_engine::doc::ModelBody| crate::dialogs::body_placement_path(s, &b.name).unwrap_or_default() == path;
+            Sel::Vertex { body: world.bodies.iter().find(on).unwrap().name.clone(), point: Vec3::ZERO }
+        };
+        let (here, copy) = (corner_of(&[first, child]), corner_of(&[second, child]));
+        let stays = Sel::Vertex { body: "Stays".into(), point: Vec3::ZERO };
+        let mut refused = |label: &str, sel: &Sel| {
+            d.active = d.inputs.iter().position(|i| i.label == label).unwrap();
+            let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+            crate::dialogs_scan_pairs::refused(s, &d, form, sel)
+        };
+        let (scan, fixed) = (crate::dialogs_scan_pairs::SCAN_POINT, crate::dialogs_scan_pairs::FIXED_POINT);
+        assert_eq!([&here, &copy, &stays].map(|x| refused(scan, x)), [None, Some("scan_align.err_not_on_scan"), Some("scan_align.err_not_on_scan")]);
+        assert_eq!([&here, &copy, &stays].map(|x| refused(fixed, x)), [Some("scan_align.err_on_scan"), Some("scan_align.err_on_scan"), None]);
+    }
+
     /// #32184: every pick of the dialog, for a cloud or for mesh parts, says on hover what it
     /// is for and what can be picked, and still does after the target is switched.
     #[test]

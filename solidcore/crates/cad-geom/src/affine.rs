@@ -171,6 +171,19 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Whether `m` puts one of `points` within `reach` of `place`: whether a place picked on a placed
+/// mesh is one of its corners, say.
+pub fn puts_one_at(
+    m: &Matrix,
+    points: impl IntoIterator<Item = [f64; 3]>,
+    place: [f64; 3],
+    reach: f64,
+) -> bool {
+    points
+        .into_iter()
+        .any(|p| vector::length(vector::sub(apply_point(m, p), place)) <= reach)
+}
+
 /// How far `point` lies along `direction` from `origin` ([`vector::distance_along`]).
 #[must_use]
 #[inline]

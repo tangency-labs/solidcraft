@@ -4,14 +4,27 @@ use crate::ui_kit;
 use solidcraft_ui_intent::form::Readout;
 
 /// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone.
-fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
+/// `labels`: what the name, the value and the second value are, for rows whose heads tell them apart.
+fn show_stacked(
+    ui: &mut egui::Ui,
+    namespace: &str,
+    labels: Option<[&str; 3]>,
+    wrapped: bool,
+    rows: &[Readout],
+    chosen: &mut Option<usize>,
+    hovered: &mut Option<usize>,
+) {
     for (i, entry) in rows.iter().enumerate() {
         let Readout { key, name, value, secondary, copy_text, selected, copy, flagged } = entry;
         let key = key.as_str();
         let name_alone = wrapped && value.is_empty();
+        let [name_text, value_text] = match labels {
+            Some([name_label, value_label, _]) => [format!("{name_label} {name}"), format!("{value_label}: {value}")],
+            None => [name.clone(), value.clone()],
+        };
         let top = ui.cursor().top();
         if let Some(active) = selected {
-            if ui_kit::list_picker(ui, key, name, *active).clicked() {
+            if ui_kit::list_picker(ui, key, &name_text, *active).clicked() {
                 *chosen = Some(i);
             }
         } else if *copy {
@@ -19,7 +32,7 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
                 let size = solidcraft_theme::Tokens::get().form_close_size;
                 let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
+                    ui_kit::text(ui, &name_text, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
                 });
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
                 let button = ui.push_id(key, |ui| ui_kit::icon_button_at(ui, rect, "copy", solidcraft_ui_text::tr_label("Copy"))).inner;
@@ -29,17 +42,18 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
                 }
             });
         } else {
-            let shown = ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
+            let shown = ui_kit::text(ui, &name_text, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
             if name_alone {
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), shown.rect);
             }
         }
         if !name_alone {
-            let primary = ui_kit::text(ui, value, ui_kit::Text::Report(&format!("{key}_value"), *flagged));
+            let primary = ui_kit::text(ui, &value_text, ui_kit::Text::Report(&format!("{key}_value"), *flagged));
             crate::scenario::publish_rect(&format!("dialog:report:{key}"), primary.rect);
         }
         if let Some(text) = secondary.as_deref() {
-            let sec = ui_kit::text(ui, text, ui_kit::Text::Report(&format!("{key}_secondary"), *flagged));
+            let labelled = labels.map(|[_, _, label]| format!("{label}: {text}"));
+            let sec = ui_kit::text(ui, labelled.as_deref().unwrap_or(text), ui_kit::Text::Report(&format!("{key}_secondary"), *flagged));
             crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), sec.rect);
         }
         let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -62,7 +76,7 @@ pub(super) fn show(
     hovered: &mut Option<usize>,
 ) {
     if wrapped {
-        show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
+        show_stacked(ui, namespace, None, wrapped, rows, chosen, hovered);
         return;
     }
     // A table with heads of its own is narrow (numbers): no room is kept for copy buttons it lacks.
@@ -86,7 +100,8 @@ pub(super) fn show(
         columns.push(ui_kit::Column::new("", 0.0).icon_only());
     }
     if secondary_label.is_some() && ui_kit::table_min_width(ui, &columns) > ui.available_width().min(ui.clip_rect().width()) {
-        show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
+        let labels = heads.zip(secondary_label).map(|([name, value], secondary)| [name, value, secondary]);
+        show_stacked(ui, namespace, labels, wrapped, rows, chosen, hovered);
         return;
     }
     let mut body = |ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>| {
@@ -144,5 +159,43 @@ pub(super) fn show(
         });
     } else {
         ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two numbers in one unit say what they are, also where the table has no room.
+    #[test]
+    fn stacked_rows_keep_the_heads_of_a_table() {
+        let row = Readout {
+            key: "pair_1".into(),
+            name: "1".into(),
+            value: "0.125 mm".into(),
+            secondary: Some("0.250 mm".into()),
+            copy_text: String::new(),
+            selected: None,
+            copy: false,
+            flagged: false,
+        };
+        let shown = |heads: Option<[&str; 2]>, width: f32| {
+            let mut texts = Vec::new();
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_width(width);
+                show(ui, "readouts", "test", heads, Some("Without this pair"), false, std::slice::from_ref(&row), &mut None, &mut None);
+            });
+            output.textures_delta.clear();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            }
+            texts
+        };
+        let heads = Some(["Pair", "Distance"]);
+        assert_eq!(shown(heads, 60.0), ["Pair 1", "Distance: 0.125 mm", "Without this pair: 0.250 mm"]);
+        assert_eq!(shown(None, 60.0), ["1", "0.125 mm", "0.250 mm"]);
+        assert!(shown(heads, 600.0).contains(&"0.125 mm".to_string()), "a wide table has its heads on top");
     }
 }
