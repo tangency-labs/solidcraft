@@ -217,7 +217,7 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
+    let reply = super::clearance::check_clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let point = |v: Option<&Value>| -> Option<Vec3> {
@@ -556,7 +556,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     if positions.len() > MAX_STEPS {
         return Err(bad(CMD, format!("at most {MAX_STEPS} positions: raise `step` or bring `from` and `to` closer")));
     }
-    let cache: Arc<Mutex<PairCache>> = Arc::default();
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache: Arc<Mutex<PairCache>> = Arc::new(Mutex::new(PairCache::keeping_sets()));
     let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
 
     let occurrence = super::joints::occurrence_id(s, p.get("occurrence"), CMD)?;

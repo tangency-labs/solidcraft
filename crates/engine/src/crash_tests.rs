@@ -383,6 +383,14 @@ fn child() {
             end_session();
             println!("CLEAN_READ_ONLY_OK");
         }
+        // A caught failure the caller expects, then another panic inside such a call.
+        "expected" => {
+            let known = |m: &str| m == "no panel 7";
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("no panel 7"))).is_err());
+            assert!(list(&dir).is_empty(), "the expected panic is not a crash");
+            assert!(std::panic::catch_unwind(|| expected::<()>(known, || panic!("another failure 9"))).is_err());
+            println!("EXPECTED_OK");
+        }
         // A second install in the same process: the journal it opens is an orphan.
         "install_twice" => {
             install(dir.clone(), build());
@@ -607,6 +615,17 @@ fn a_panic_outside_commands_is_reported() {
     // What the journal knew: a new design and the box.
     assert_eq!(v["base"], "new");
     assert_eq!(v["recent_commands"][0]["command"], "solid.box");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// #37497: a panic the caller catches and reports itself is not offered as a crash.
+#[test]
+fn an_expected_panic_writes_no_report() {
+    let d = fresh_dir("expected");
+    let (out, ok) = run_child(&d, "expected");
+    assert!(ok && out.contains("EXPECTED_OK"), "{out}");
+    let (_, v) = only_report(&d);
+    assert_eq!(v["message"], "another failure 9");
     let _ = fs::remove_dir_all(&d);
 }
 

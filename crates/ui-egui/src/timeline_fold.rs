@@ -100,6 +100,8 @@ pub(crate) struct History {
     marks: Arc<[Marks]>,
     /// Shown-feature slots matching `strip.from_view` (0..=2 in normal designs).
     from_view_slots: Vec<usize>,
+    /// Those of them whose feature made what is picked in the view (`strip.from_view[1]`).
+    picked_slots: Vec<usize>,
     pub folders: Arc<crate::timeline_folders::Folders>,
     pub view: Arc<View>,
     /// The component whose features the bar shows (`timeline_scope`); none for the whole design.
@@ -661,8 +663,17 @@ pub(crate) fn cached(app: &SolveApp, ui: &egui::Ui, strip: &Strip) -> History {
             }
         }
     };
+    let picked_slots = from_view_slots(&plan, &app.session.doc, [None, strip.from_view[1]]);
     let from_view_slots = from_view_slots(&plan, &app.session.doc, strip.from_view);
-    History { entries: plan.entries.clone(), marks, from_view_slots, folders: plan.folders.clone(), view: plan.view.clone(), within: plan.within }
+    History {
+        entries: plan.entries.clone(),
+        marks,
+        from_view_slots,
+        picked_slots,
+        folders: plan.folders.clone(),
+        view: plan.view.clone(),
+        within: plan.within,
+    }
 }
 
 /// What the History bar shows of the design's features this frame, built afresh without reading
@@ -671,8 +682,9 @@ pub(crate) fn cached(app: &SolveApp, ui: &egui::Ui, strip: &Strip) -> History {
 pub(crate) fn history(app: &SolveApp, strip: &Strip) -> History {
     let plan = build_plan(app, strip.marker);
     let marks: Arc<[Marks]> = if plan.has_folds { Arc::from(marks(app, strip, &plan.view)) } else { Arc::from([]) };
+    let picked_slots = from_view_slots(&plan, &app.session.doc, [None, strip.from_view[1]]);
     let from_view_slots = from_view_slots(&plan, &app.session.doc, strip.from_view);
-    History { entries: plan.entries, marks, from_view_slots, folders: plan.folders, view: plan.view, within: plan.within }
+    History { entries: plan.entries, marks, from_view_slots, picked_slots, folders: plan.folders, view: plan.view, within: plan.within }
 }
 
 /// The folders whose features hold feature `at`, at any depth.
@@ -757,12 +769,13 @@ fn marks(app: &SolveApp, strip: &Strip, view: &View) -> Vec<Marks> {
 
 impl History {
     /// The marks a chip for features `start..end` shows: any of its features' (selected only
-    /// while it is folded).
+    /// while it is folded, also for a feature whose geometry is picked in the view).
     pub(crate) fn inside(&self, start: usize, end: usize, open: bool) -> Marks {
         let marks = self.marks.get(start..end).unwrap_or_default();
+        let held = |slots: &[usize]| slots.iter().any(|&slot| start <= slot && slot < end);
         Marks {
-            selected: !open && marks.iter().any(|m| m.selected),
-            hovered: self.from_view_slots.iter().any(|&slot| start <= slot && slot < end),
+            selected: !open && (marks.iter().any(|m| m.selected) || held(&self.picked_slots)),
+            hovered: held(&self.from_view_slots),
             error: marks.iter().any(|m| m.error),
             warning: marks.iter().any(|m| m.warning),
         }

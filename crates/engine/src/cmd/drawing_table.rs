@@ -161,25 +161,26 @@ fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawi
     let mut table = SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind };
     apply(s, &record, &mut table, request.set, ADD)?;
     // The first row is part of the table's size: it is cleared of the others with the row in it.
-    let add_first = |d: &mut Drawing| -> Result<()> {
+    let add_first = |d: &mut Drawing| -> Result<Vec<String>> {
         if let Some((row, set)) = &first {
+            let format = d.dates;
             let record = Arc::make_mut(&mut d.revisions);
             record.add(None, *row).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
-            super::drawing_revision::apply(record, *row, set, REVISION_TABLE)?;
+            return super::drawing_revision::apply(record, *row, set, format, REVISION_TABLE);
         }
-        Ok(())
+        Ok(Vec::new())
     };
-    let warnings = if overridden { named_rows(s, &record, &mut table, ADD)? } else { Vec::new() };
+    let mut warnings = if overridden { named_rows(s, &record, &mut table, ADD)? } else { Vec::new() };
     if !has_place {
         let mut with_first = record.clone();
         add_first(Arc::make_mut(&mut with_first))?;
         clear_default_place(s, &with_first, &mut table);
     }
     let list = listed(&table);
-    s.edit_drawing(ADD, |d| {
+    warnings.extend(s.edit_drawing(ADD, |d| {
         d.tables.add([Arc::new(table)]);
         add_first(d)
-    })?;
+    })?);
     answer(s, ADD, id, list, warnings)
 }
 
@@ -310,6 +311,24 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The size a new parts list on `sheet` of the open drawing would have, as
+/// `drawing.table.add` makes it with nothing `set`: its first columns and the rows it would read, laid out
+/// in the drawing's font. The placing tool sizes the outline it snaps by this, once when it starts (#32740).
+/// None while a word's font is still being looked for: the tool asks again on a later frame.
+pub fn new_size(s: &Session, sheet: u64) -> Result<Option<Vec2>> {
+    let d = s.drawing(ADD)?.clone();
+    let on = d.sheets.iter().find(|one| one.id == sheet).ok_or_else(|| bad(ADD, format!("the drawing has no sheet {}", ids::encode(sheet))))?;
+    let on = d.resolved_sheet(on).map_err(|error| bad(ADD, error.to_string()))?;
+    let kind = Kind::PartsList(new_list(s, &d, sheet)?);
+    // Not saved, so it needs no id of its own.
+    let table = SheetTable { id: 0, sheet, table: kind.default_table(), place: kind.default_place(), kind };
+    match place(s, &d, &table, drawing_space(&on), &PaperFonts::new(&d.font, &d.language, false)) {
+        Ok(placed) => Ok(Some(placed.layout.outline.size())),
+        Err(Unplaced::Pending) => Ok(None),
+        Err(Unplaced::Failed(why)) => Err(bad(ADD, why)),
+    }
+}
+
 fn corners(rect: Aabb2) -> [f64; 4] {
     [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
 }
@@ -320,6 +339,7 @@ fn warning_word(warning: Warning) -> &'static str {
         Warning::Height => "height",
         Warning::Width => "width",
         Warning::Clipped => "clipped",
+        Warning::TooLong => "too_long",
     }
 }
 

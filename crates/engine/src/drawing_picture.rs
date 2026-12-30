@@ -179,11 +179,16 @@ impl PictureRows {
     /// `picture` of the bodies `whole` holds (every body of the world state, each at its place) on
     /// `grid`, for the columns and rows of `window`.
     pub(crate) fn new(whole: &ProductScene, picture: &ViewPicture, grid: &PixelGrid, window: GridWindow) -> std::result::Result<PictureRows, String> {
-        // Each body's mesh by its place: `drawing_view::shown` and `extract_where` walk the world
-        // state's bodies in the same order.
-        let meshes = picture.bodies.iter().map(|(index, _)| whole.meshes.get(*index).cloned()).collect::<Option<Vec<_>>>();
-        let meshes = meshes.ok_or_else(|| "the model changed while it was drawn".to_string())?;
-        let roles = picture.bodies.iter().map(|(_, role)| *role).collect();
+        // Choose by world index before skipping missing triangles. Each role stays with its body.
+        let mut meshes = Vec::new();
+        let mut roles = Vec::new();
+        for &(index, role) in &picture.bodies {
+            let body = whole.meshes.get(index).ok_or("the model changed while it was drawn")?;
+            if body.mesh.triangle_count() != 0 {
+                meshes.push(body.clone());
+                roles.push(role);
+            }
+        }
         let request = PictureRequest {
             projection: Projection::Ortho { frame: picture.frame, grid: *grid },
             tiles: tiles(window),
@@ -322,8 +327,7 @@ impl Pictures for ViewPictures<'_> {
         let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
         let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
         let scene = self.scenes.get(&picture.view).ok_or_else(|| named("no model for its picture".into()))?;
-        let extract =
-            || crate::product_scene::extract_state(self.session, &scene.world, scene.original.as_deref(), |_| true).map_err(|e| e.to_string());
+        let extract = || crate::product_scene::extract_state(self.session, &scene.world, scene.original.as_deref()).map_err(|e| e.to_string());
         let whole = scene.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
         let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
         let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
