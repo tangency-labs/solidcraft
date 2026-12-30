@@ -2117,9 +2117,9 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             }
             ang(app, angle)?;
             p["angle"] = json!(axis_ang(angle));
-            // A body's edge or round face is kept as a reference, so the turn follows it when an
-            // earlier step moves the body (#17974).
-            if let Some(about) = items(d, 1).first().and_then(turn_about) {
+            // A body's edge or round face (#17974) or a construction axis (#44741) is kept as a
+            // reference, so the turn follows it when an earlier step moves it.
+            if let Some(about) = items(d, 1).first().and_then(|s| turn_about(&app.session, s)) {
                 p["about"] = about;
             }
             // A pivot sends the same direction through that point. The edge or face reference
@@ -2402,9 +2402,16 @@ fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// A picked body edge or face as the reference a Rotate's `about` keeps (#17974).
-fn turn_about(s: &Sel) -> Option<Value> {
+/// A picked body edge or face (#17974) or construction axis (#44741) as the reference a Rotate's
+/// `about` keeps. X, Y and Z and a sketch's lines give none: such a turn keeps its line.
+fn turn_about(session: &solidcraft_engine::Session, s: &Sel) -> Option<Value> {
     match s {
+        Sel::Axis { name, feature } => {
+            let axes = solidcraft_engine::view::construction_axes(session);
+            let world = feature.is_none() && matches!(name.as_str(), "X" | "Y" | "Z");
+            let (id, ..) = axes.iter().filter(|_| !world).find(|(id, n, ..)| feature.map_or(n == name, |f| f == *id))?;
+            Some(json!({"type": "axis", "feature": id}))
+        }
         Sel::Edge { body, point, .. } if !body.is_empty() => Some(json!({"edge": [point.x, point.y, point.z], "body": body})),
         Sel::Face { body, point, .. } if !body.is_empty() => Some(json!({"face": [point.x, point.y, point.z], "body": body})),
         _ => None,
@@ -2448,7 +2455,7 @@ fn kept_axis_message(inputs: &[SelInput], extra: &serde_json::Map<String, Value>
     kept_axis(inputs, extra)?;
     Some(if pivot_changed(inputs, extra) {
         "dialog.move_kept_direction"
-    } else if extra.contains_key("about") {
+    } else if extra.get("about").is_some_and(|about| about["type"] != "axis") {
         "dialog.move_kept_edge"
     } else {
         "dialog.move_kept_axis"
@@ -2933,6 +2940,14 @@ pub fn for_feature(
     }
     d.kind = k;
     d.inputs = inputs(mode);
+    // A turn about a construction axis opens with that axis picked, where it is now (#44741).
+    if mode == ROTATE
+        && let Some(solidcraft_engine::doc::construct::GeoRef::Axis { feature }) = rotate_about
+        && let Some(axis) = doc.feature(feature.0)
+        && let Some(input) = d.inputs.get_mut(1)
+    {
+        input.items = vec![solidcraft_engine::browser_find::construction_sel(axis)];
+    }
     if let Some(origin) = saved_pivot {
         show_saved_pivot(doc, d, origin, mode);
     }

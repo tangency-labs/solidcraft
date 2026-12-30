@@ -592,7 +592,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "bodies: [names]; ",
             "translate?: [x,y,z] (length exprs or numbers, applied after rotation); ",
             "axis?: [x,y,z] (default: world Z with origin, else the body's component's Z, world Z at the root); ",
-            "about?: {edge|face: [x,y,z], body?} (the edge or round face the turn is about, kept as a reference so the turn follows it when an earlier step moves the body; axis gives the turn's sense, and with origin the line used when the edge is not found); ",
+            "about?: {edge|face: [x,y,z], body?} | {axis: construction axis name or id} (the edge, round face or construction axis the turn is about, kept as a reference so the turn follows it when an earlier step moves it; axis gives the turn's sense about an edge or face and must point the way a construction axis does, and with origin the line used when the reference is not found); ",
             "angle?: angle expr; ",
             "origin?: [x,y,z] (length exprs or numbers in world coordinates; default: the body's component's origin, the world origin at the root); ",
             "follow_bodies?: bool (with origin and angle: origin belongs to the bodies, so the turn keeps its place relative to the centre of their bounding box when an earlier step moves them; not used with about, with an origin written with parameters, or when components, placements or bodies of several frames move); ",
@@ -5663,7 +5663,7 @@ fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
     // The first feature's reply, which `feature` names: its name and warning go with it.
     let mut first = Value::Null;
     let (mut bodies, mut warnings) = (None, Vec::new());
-    for p in &about_once(moves) {
+    for p in &about_once(s, moves) {
         let reply = move_body_feature(s, p)?;
         features.push(reply.get("feature").cloned().unwrap_or(Value::Null));
         for (key, list) in &mut lists {
@@ -5837,12 +5837,17 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
 /// a later part would look for the edge where an earlier part has already moved it, and a Move
 /// turning other bodies about an edge it doesn't move would follow that edge when it moves. The
 /// other parts turn about the line they are given.
-fn about_once(moves: &[Value]) -> Vec<Value> {
+fn about_once(s: &Session, moves: &[Value]) -> Vec<Value> {
     let Some(about) = moves.iter().find_map(|p| p.get("about")) else { return moves.to_vec() };
     let holds = |p: &Value| {
         let body = about.get("body").and_then(Value::as_str);
         body.is_some_and(|b| p.get("bodies").and_then(Value::as_array).is_some_and(|l| l.iter().any(|n| n.as_str() == Some(b))))
     };
+    // A construction axis stays where it is when a part turns about it, so every part keeps it,
+    // unless a part also shifts the bodies and takes an axis built on them along.
+    if names_axis(about) && !moves.iter().any(|p| shifts(s, p)) {
+        return moves.to_vec();
+    }
     let keeper = moves.iter().position(holds).unwrap_or(0);
     moves
         .iter()
@@ -5859,18 +5864,60 @@ fn about_once(moves: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The edge or round face of the model a move's turn is about (`about`, #17974), kept so the turn
-/// follows it. It needs `axis` and `angle`: the edge gives the line the move turns about, `axis`
-/// the sense of the turn, and with `origin` the line it turns about when the edge is not found.
-fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
-    let Some(v) = p.get("about") else { return Ok(None) };
-    let Some((geo, ..)) = super::construct::model_axis_param(s, Some(v), cmd)? else {
-        return Err(bad(cmd, "`about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"));
+/// Whether a move shifts its bodies, or can once a parameter changes.
+fn shifts(s: &Session, p: &Value) -> bool {
+    let still = |v: &Value| match v {
+        Value::String(e) => solidcraft_doc::expr::is_literal(e) && typed_value(&s.doc, e, Kind::Length).is_ok_and(|x| x == 0.0),
+        v => v.as_f64() == Some(0.0),
     };
-    if p.get("axis").and_then(direction3).is_none() || p.get("angle").is_none() {
+    p.get("translate").and_then(Value::as_array).is_some_and(|t| !t.iter().all(still))
+}
+
+/// Whether a turn's `about` is `{axis}` or a saved axis, not an edge or face.
+fn names_axis(about: &Value) -> bool {
+    !super::construct::is_model_axis(about) && (about.get("axis").is_some() || str_(about, "type") == Some("axis"))
+}
+
+/// The edge or round face of the model (#17974), or the construction axis (#44741), a move's turn
+/// is about (`about`), kept so the turn follows it. It needs `axis` and `angle`: the reference
+/// gives the line the move turns about, `axis` the sense of the turn, and with `origin` the line
+/// it turns about when the reference is not found.
+fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
+    use solidcraft_doc::construct::GeoRef;
+    let Some(v) = p.get("about") else { return Ok(None) };
+    let geo = match super::construct::model_axis_param(s, Some(v), cmd)? {
+        Some((geo, ..)) => geo,
+        None => turn_axis(s, v, cmd)?,
+    };
+    let Some(axis) = p.get("axis").and_then(direction3).filter(|_| p.get("angle").is_some()) else {
         return Err(bad(cmd, "`about` needs `axis` and `angle`"));
+    };
+    // The turn goes the construction axis's own way, also once it has swung past a right angle,
+    // so an `axis` against it would turn the bodies the other way than it says.
+    if matches!(geo, GeoRef::Axis { .. }) {
+        let (_, along) =
+            solidcraft_doc::construct::model_axis_in(Some(&s.doc), &s.model.state(), &geo, 0).map_err(|e| bad(cmd, format!("`about`: {e}")))?;
+        let first = string_list(cmd, p, "bodies")?.into_iter().next();
+        let frames = s.body_frames();
+        let frame = first.and_then(|b| frames.iter().find(|(_, own, _)| *own == b)).map_or(solidcraft_doc::IDENTITY, |(.., m)| *m);
+        if solidcraft_doc::apply_vector(&frame, axis).dot(along) <= 0.0 {
+            return Err(bad(
+                cmd,
+                "`axis` must point the way the construction axis does: give its direction, and a negative `angle` to turn the other way",
+            ));
+        }
     }
     Ok(Some(geo))
+}
+
+/// The construction axis `about` names, by its name or id or as saved.
+fn turn_axis(s: &Session, v: &Value, cmd: &str) -> Result<solidcraft_doc::construct::GeoRef> {
+    if names_axis(v)
+        && let geo @ solidcraft_doc::construct::GeoRef::Axis { .. } = super::construct::geo(s, Some(v), cmd, "about")?
+    {
+        return Ok(geo);
+    }
+    Err(bad(cmd, "`about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"))
 }
 
 /// What a turn about the bodies' own centre saves (`follow_bodies`): `origin` less the centre of

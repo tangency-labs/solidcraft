@@ -385,6 +385,59 @@ fn rotate_about_a_picked_edge_keeps_the_edge() {
     assert!((b.max - (turned.max + Vec3::new(20.0, 0.0, 0.0))).len() < 1e-6, "{b:?} vs {turned:?}");
 }
 
+/// #44741: Rotate about a picked construction axis keeps the axis: the turned body follows it when
+/// a move of the body it is built on takes it along, the edit opens with the axis picked, and
+/// saving that edit unchanged keeps it. X, Y and Z give no reference.
+#[test]
+fn rotate_about_a_construction_axis_keeps_the_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"})).unwrap();
+    h.app.run("construct.axis.edge", json!({"edge": {"edge": [40, 0, 5]}, "name": "Hinge"})).unwrap();
+    let hinge = h.app.session.doc.features.last().unwrap().id;
+    let (_, _, _, along) = solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|(id, ..)| *id == hinge).unwrap();
+    assert!(along.cross(Vec3::Z).len() < 1e-9, "the hinge stands along Z: {along:?}");
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(ROTATE, &h.app.session.doc);
+        d.inputs = inputs(ROTATE);
+        d.inputs[0].items = vec![Sel::Body { name: "Lid".into() }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+        if let Kind::Move { angle, .. } = &mut d.kind {
+            *angle = "180 deg".into();
+        }
+    }
+    let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(p.get("about").is_none(), "Z is a fixed line: {p}");
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Axis { name: "Hinge".into(), feature: Some(hinge) }];
+    let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(p["about"], json!({"type": "axis", "feature": hinge}), "{p}");
+    h.frames(5);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let turn = h.app.session.doc.features.last().unwrap().id;
+    let lid = |h: &crate::scenario::Harness| h.app.session.model.state().body("Lid").unwrap().mesh().bounds();
+    // Half a turn about x = 40 takes the lid from x 0..10 to 70..80.
+    assert!((lid(&h).min - Vec3::new(70.0, -10.0, 0.0)).len() < 1e-6, "{:?}", lid(&h));
+    // The base moved 5 mm along X before the turn takes the hinge to x = 45, and the lid to 80..90.
+    h.app.run("solid.move", json!({"bodies": ["Base"], "translate": [5, 0, 0], "name": "Shift"})).unwrap();
+    h.app.run("timeline.reorder", json!({"feature": "Shift", "before": turn})).unwrap();
+    h.settle();
+    assert!((lid(&h).min - Vec3::new(80.0, -10.0, 0.0)).len() < 1e-6, "{:?}", lid(&h));
+    let d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    assert!(matches!(d.kind, Kind::Move { mode: ROTATE, .. }));
+    assert_eq!(items(&d, 1), [Sel::Axis { name: "Hinge".into(), feature: Some(hinge) }], "the edit shows the axis");
+    for (command, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    h.settle();
+    let saved = serde_json::to_value(&h.app.session.doc.feature(turn).unwrap().kind).unwrap();
+    assert_eq!(saved["rotate_about"], json!({"type": "axis", "feature": hinge}), "{saved}");
+    assert!((lid(&h).min - Vec3::new(80.0, -10.0, 0.0)).len() < 1e-6, "{:?}", lid(&h));
+}
+
 #[test]
 fn rotate_handle_follows_an_offset_axis_and_preserves_full_turns() {
     for (direction, initial, expected, free) in [(Vec3::new(1.0, 1.0, 1.0), "720 deg", 755.0, false), (-Vec3::Z, "", 37.3, true)] {

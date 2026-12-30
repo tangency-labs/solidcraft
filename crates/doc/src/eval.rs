@@ -44659,7 +44659,8 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
     world
 }
 
-/// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
+/// The line a Move's turn picked on the edge, round face or construction axis `about` turns about
+/// now: where `about`
 /// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
 /// sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
 /// bodies it moves.
@@ -44680,7 +44681,15 @@ fn move_turn_line(
     axis: Vec3,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3)> {
-    let found = construction_state(doc, st, comp).and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
+    // A construction axis is kept in its own component's frame, and read from there (#44741); an
+    // edge or face is found among the bodies as the Move's component has them.
+    let construction = matches!(about, crate::construct::GeoRef::Axis { .. });
+    let what = if construction { "axis" } else { "edge" };
+    let found = if construction {
+        crate::construct::model_axis_in(Some(doc), st, about, comp)
+    } else {
+        construction_state(doc, st, comp).and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp))
+    };
     let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
     let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
     let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
@@ -44689,18 +44698,21 @@ fn move_turn_line(
         None => (o, d),
     });
     match found {
+        // A construction axis has a direction of its own, which the turn keeps to however far the
+        // axis has swung; an edge has none, so it takes the saved axis's.
+        Ok((o, d)) if construction && o.is_finite() && crate::unit_direction(d).is_some() => Ok((o, d)),
         Ok((o, d)) => match solidcraft_kernel::affine::same_sense(d.into(), axis.into()).filter(|_| o.is_finite()) {
             Some(d) => Ok((o, Vec3::from(d))),
-            None => lost_turn_line(origin, axis, "it has no direction".into(), warning),
+            None => lost_turn_line(origin, axis, what, "it has no direction".into(), warning),
         },
-        Err(e) => lost_turn_line(origin, axis, e.to_string(), warning),
+        Err(e) => lost_turn_line(origin, axis, what, e.to_string(), warning),
     }
 }
 
 /// What a Move does when the edge its turn was picked on is not found: it turns about the line
 /// saved when it was picked and says so (#17974). The one place to change to refuse instead.
-fn lost_turn_line(origin: Vec3, axis: Vec3, why: String, warning: &mut Option<String>) -> Result<(Vec3, Vec3)> {
-    append_warning(warning, format!("the edge this turn was picked on was not found ({why}): it turns about where that edge was"));
+fn lost_turn_line(origin: Vec3, axis: Vec3, what: &str, why: String, warning: &mut Option<String>) -> Result<(Vec3, Vec3)> {
+    append_warning(warning, format!("the {what} this turn was picked on was not found ({why}): it turns about where that {what} was"));
     Ok((origin, axis))
 }
 

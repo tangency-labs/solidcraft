@@ -1879,10 +1879,11 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "Direction3")]
     pub axis: Option<Direction3>,
-    /// The edge or round face of the model the turn was picked on, `{edge|face: [x,y,z], body?}`:
-    /// the move keeps turning about it where it is, when an earlier step moves the body
-    /// (#17974). `axis` gives the turn's sense, and with `origin` the line used when the edge
-    /// is not found.
+    /// The edge or round face of the model the turn was picked on, `{edge|face: [x,y,z], body?}`,
+    /// or a construction axis, `{axis: name or id}`: the move keeps turning about it where it is,
+    /// when an earlier step moves it (#17974, #44741). `axis` gives the turn's sense, the
+    /// construction axis's own direction for one, and with `origin` the line used when the
+    /// reference is not found.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GeoRefParam")]
     pub about: Option<GeoRefParam>,

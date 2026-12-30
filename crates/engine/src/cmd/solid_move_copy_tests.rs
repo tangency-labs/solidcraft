@@ -779,6 +779,162 @@ fn a_turn_about_an_edge_of_a_body_in_a_turned_component_is_taken() {
     }
 }
 
+/// The world corners of `body`, exact.
+fn world_box(s: &Session, body: &str) -> (Vec3, Vec3) {
+    let b = s.world_state().unwrap().body(body).expect("the body is in the model").body.exact_bounds().unwrap();
+    (b.min, b.max)
+}
+
+/// #44741's bar, 4 × 40 × 5 mm, and `Hinge`, a construction axis along Z through a sketch point
+/// that the parameter `off` holds 20 mm from the origin along X.
+fn bar_and_hinge() -> Session {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap_or(1);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6, 4], "p1": [10, 44]}));
+    run(&mut s, "sketch.point", json!({"point": [20, 0], "id": "q"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"points": ["origin", "q"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "q"], "type": "distance", "value": "off = 20"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "body_name": "Bar"}));
+    run(
+        &mut s,
+        "construct.axis.normal_to_face",
+        json!({"face": {"face": [8, 24, 5]}, "point": {"type": "sketch_point", "sketch": sketch, "point": "q"}, "name": "Hinge"}),
+    );
+    s
+}
+
+#[test]
+fn a_turn_about_a_construction_axis_follows_the_axis_when_a_dimension_moves_it() {
+    let turn = json!({"bodies": ["Bar"], "axis": [0, 0, 1], "origin": [20, 0, 0], "angle": "90 deg"});
+    let at_20 = (Vec3::new(-24.0, -14.0, 0.0), Vec3::new(16.0, -10.0, 5.0));
+    let at_35 = (Vec3::new(-9.0, -29.0, 0.0), Vec3::new(31.0, -25.0, 5.0));
+    // By name, and as a design keeps it.
+    for saved in [false, true] {
+        let mut s = bar_and_hinge();
+        let hinge = s.doc.find_feature("Hinge").unwrap().id;
+        let mut turn = turn.clone();
+        turn["about"] = if saved { json!({"type": "axis", "feature": hinge}) } else { json!({"axis": "Hinge"}) };
+        run(&mut s, "solid.move", turn);
+        assert!(same_box(world_box(&s, "Bar"), at_20), "{:?}", world_box(&s, "Bar"));
+        run(&mut s, "parameters.change", json!({"name": "off", "expression": "35 mm"}));
+        assert!(same_box(world_box(&s, "Bar"), at_35), "{:?}", world_box(&s, "Bar"));
+        assert_eq!(move1_notes(&s), (None, None));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(same_box(world_box(&reopened, "Bar"), at_35), "{:?}", world_box(&reopened, "Bar"));
+    }
+    // As designs were saved before: the turn keeps its fixed line.
+    let mut s = bar_and_hinge();
+    run(&mut s, "solid.move", turn);
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "35 mm"}));
+    assert!(same_box(world_box(&s, "Bar"), at_20), "{:?}", world_box(&s, "Bar"));
+}
+
+#[test]
+fn a_turn_keeps_its_sense_when_its_construction_axis_swings_past_a_right_angle() {
+    // `Spoke` runs from the origin at the angle `a` in the XY plane. A 10 mm cube is turned a
+    // quarter about it, then `a` goes from 0 to 120 degrees.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "0 deg"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64();
+    run(&mut s, "sketch.point", json!({"point": ["20 mm * cos(a)", "20 mm * sin(a)"], "id": "tip"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = sketch.unwrap_or_else(|| s.doc.features.last().unwrap().id);
+    let tip = json!({"type": "sketch_point", "sketch": sketch, "point": "tip"});
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": tip, "name": "Spoke"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cube"], "axis": [1, 0, 0], "angle": "90 deg", "about": {"axis": "Spoke"}}));
+    let centre = |s: &Session| {
+        let (min, max) = world_box(s, "Cube");
+        (min + max) * 0.5
+    };
+    assert!((centre(&s) - Vec3::new(5.0, -5.0, 5.0)).len() < 1e-6, "{:?}", centre(&s));
+    run(&mut s, "parameters.change", json!({"name": "a", "expression": "120 deg"}));
+    // By hand: k x v + k (k . v) for v = (5, 5, 5) and k = (-1/2, sqrt(3)/2, 0). Turned the other
+    // way the cube would lie above the XY plane.
+    let by_hand = Vec3::new(3.415063509, 4.084936491, -6.830127019);
+    assert!((centre(&s) - by_hand).len() < 1e-6, "{:?}", centre(&s));
+    assert_eq!(move1_notes(&s), (None, None));
+}
+
+#[test]
+fn a_turn_about_a_construction_axis_finds_it_where_its_component_is() {
+    // `Pin`, along Z through x = 20 in a part placed 100 mm along X, so at x = 120 in the world.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root box"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Post"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Pin"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pin = s.doc.find_feature("Pin").unwrap().id;
+    let half =
+        |body: &str, x: f64, about: Value| json!({"bodies": [body], "origin": [x, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": about});
+    run(&mut s, "solid.move", half("Root box", 120.0, json!({"type": "axis", "feature": pin})));
+    let b = world_box(&s, "Root box");
+    assert!(same_box(b, (Vec3::new(230.0, -10.0, 0.0), Vec3::new(240.0, 0.0, 10.0))), "{b:?}");
+    // The part's block, at x 100 to 110, about the design's own axis at x = 20.
+    run(&mut s, "solid.move", half("Block", 20.0, json!({"axis": "Post"})));
+    let b = world_box(&s, "Block");
+    assert!(same_box(b, (Vec3::new(-70.0, -10.0, 0.0), Vec3::new(-60.0, 0.0, 10.0))), "{b:?}");
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).and_then(|r| r.error.clone().or(r.warning.clone())), None, "{}", f.name);
+    }
+}
+
+#[test]
+fn bodies_of_two_components_turned_together_all_follow_the_construction_axis() {
+    // The bar and a block of a turned part, moved by one command: one Move per frame.
+    let mut s = bar_and_hinge();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [60, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let turn = json!({"bodies": ["Bar", "Block"], "origin": [20, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Hinge"}});
+    let reply = run(&mut s, "solid.move", turn);
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(2), "{reply}");
+    let (bar, block) = (world_box(&s, "Bar"), world_box(&s, "Block"));
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "35 mm"}));
+    // Half a turn about an axis 15 mm further along X puts each body 30 mm further.
+    let further = |(min, max): (Vec3, Vec3)| (min + Vec3::new(30.0, 0.0, 0.0), max + Vec3::new(30.0, 0.0, 0.0));
+    assert!(same_box(world_box(&s, "Bar"), further(bar)), "{:?} from {bar:?}", world_box(&s, "Bar"));
+    assert!(same_box(world_box(&s, "Block"), further(block)), "{:?} from {block:?}", world_box(&s, "Block"));
+}
+
+#[test]
+fn a_turn_whose_construction_axis_is_not_there_turns_about_the_saved_line_and_says_so() {
+    let mut s = bar_and_hinge();
+    let hinge = s.doc.find_feature("Hinge").unwrap().id;
+    let turn = json!({"bodies": ["Bar"], "axis": [0, 0, 1], "origin": [20, 0, 0], "angle": "90 deg", "about": {"axis": "Hinge"}});
+    run(&mut s, "solid.move", turn);
+    let turned = world_box(&s, "Bar");
+    run(&mut s, "timeline.suppress", json!({"feature": hinge, "suppressed": true}));
+    let (error, warning) = move1_notes(&s);
+    assert_eq!(error, None);
+    let warning = warning.expect("the move says its axis was not found");
+    assert!(warning.contains("the axis this turn was picked on was not found") && warning.contains("Hinge"), "{warning}");
+    assert!(same_box(world_box(&s, "Bar"), turned), "{:?} vs {turned:?}", world_box(&s, "Bar"));
+}
+
+#[test]
+fn a_move_about_a_construction_axis_refuses_what_it_cannot_follow() {
+    let mut s = bar_and_hinge();
+    let before = s.doc.to_json();
+    for (axis, about, says) in [
+        (json!([0, 0, -1]), json!({"axis": "Hinge"}), "point the way the construction axis does"),
+        (json!([0, 0, 1]), json!({"axis": "Z"}), "or {axis: construction axis name or id}"),
+        (json!([0, 0, 1]), json!({"axis": "Nothing"}), "no axis `Nothing`"),
+        (json!([0, 0, 1]), json!({"type": "axis", "feature": 999}), "`about`"),
+    ] {
+        let e = s.execute("solid.move", &json!({"bodies": ["Bar"], "axis": axis, "angle": "10 deg", "about": about})).unwrap_err().to_string();
+        assert!(e.contains(says), "{about}: {e}");
+    }
+    let e = s.execute("solid.move", &json!({"bodies": ["Bar"], "about": {"axis": "Hinge"}})).unwrap_err().to_string();
+    assert!(e.contains("needs `axis` and `angle`"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "a refused move changes nothing");
+}
+
 #[test]
 fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
     // Regression for #29322: a small extruded closed fit-point spline with a closed-form
