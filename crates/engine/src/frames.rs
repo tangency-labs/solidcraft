@@ -224,7 +224,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         }
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
         // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
-        "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
+        "solid.scale" => &[("origin", Moved), ("about", Picks), ("along", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
         // (`FACE_PICKS_ONLY`).
@@ -2616,7 +2616,7 @@ fn map_local_with_input(
             }
             // A saved reference to scale about (an object with `type`, as Edit Feature gives it
             // back) holds its point in the body's frame already: it is not a new pick.
-            if id == "solid.scale" && *k == "about" && v.get("type").is_some() {
+            if id == "solid.scale" && matches!(*k, "about" | "along") && v.get("type").is_some() {
                 continue;
             }
             // Split Face ignores its plane when it is given a tool face: that plane must not set

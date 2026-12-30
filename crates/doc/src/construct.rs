@@ -1131,6 +1131,53 @@ pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
+/// The direction of a pick a Scale with a factor per axis goes along: a line's or straight edge's,
+/// a flat face's normal, a round face's or edge's axis.
+fn scale_direction(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    let along = || line(ctx, g).map(|(_, d)| d);
+    let across = || plane(ctx, g).map(|p| p.normal());
+    match g {
+        GeoRef::Face { .. } => across().or_else(|_| along()),
+        GeoRef::Plane { .. } | GeoRef::Datum { .. } => along().or_else(|_| across()),
+        _ => along(),
+    }
+    .map_err(|e| match e {
+        DocError::Invalid(_) => bad("this pick has no direction to scale along: pick a straight edge, a line, an axis, or a flat or round face"),
+        e => e,
+    })
+}
+
+/// Which of X, Y and Z (0, 1 and 2) of `component` is nearest to the direction of `g`, either way
+/// along it; the first of two just as near.
+pub fn scale_nearest_axis(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, g: &GeoRef) -> Result<usize> {
+    let d = scale_direction(&Ctx { doc, vals, st, depth: 0, component }, g)?;
+    let [x, y, z] = [d.x.abs(), d.y.abs(), d.z.abs()];
+    const LEVEL: f64 = 1e-9;
+    Ok(if x + LEVEL >= y && x + LEVEL >= z {
+        0
+    } else if y + LEVEL >= z {
+        1
+    } else {
+        2
+    })
+}
+
+/// The three directions a Scale with a factor per axis works along with a pick `g`, as a rotation:
+/// the one `axis` (0, 1 or 2) names of the three it has without the pick (`turn`, or the frame's
+/// X, Y and Z) is turned onto the pick by the least turn, and the other two go with it. A direction
+/// scales the same both ways along it, so the sense of the pick doesn't count.
+pub(crate) fn scale_directions(ctx: &Ctx, g: &GeoRef, axis: usize, turn: Option<&crate::Mat>) -> Result<crate::Mat> {
+    let picked = scale_direction(ctx, g)?;
+    let start = turn.copied().unwrap_or(crate::IDENTITY);
+    let from =
+        start.iter().take(3).nth(axis).map(|row| Vec3::new(row[0], row[1], row[2])).ok_or_else(|| bad("a Scale has three axes: X, Y and Z"))?;
+    let (about, angle) = solidcraft_kernel::affine::same_sense(picked.into(), from.into())
+        .and_then(|to| solidcraft_kernel::affine::turn_between(from.into(), to))
+        .ok_or_else(|| bad("the picked line has no direction"))?;
+    let turned = solidcraft_kernel::affine::rotation([0.0; 3], about, angle).map_err(|e| bad(e.to_string()))?;
+    Ok(crate::mat_mul(&turned, &start))
+}
+
 /// An edge of the model as a line: along a straight edge, or through the centre of a circular
 /// edge along its normal. The edge's curve decides which.
 pub fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {

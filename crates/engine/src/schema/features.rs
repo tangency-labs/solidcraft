@@ -16,6 +16,7 @@ use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
 use super::motion::require;
+use super::sketch_3d::AxisName;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
@@ -1054,6 +1055,10 @@ struct ScaleParamsRaw {
     #[serde(default)]
     about: Option<ScaleAboutParam>,
     #[serde(default)]
+    along: Option<GeoRefParam>,
+    #[serde(default)]
+    along_axis: Option<AxisName>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     participants: Option<StringList>,
@@ -1085,6 +1090,16 @@ pub struct ScaleParams {
     /// face's end), which follows the model. Not with `origin`.
     #[serde(default)]
     pub about: Option<ScaleAboutParam>,
+    /// With `factors`: a straight edge, a sketch line, an axis or a face (a flat face's normal, a
+    /// round face's axis). One of X, Y and Z is turned onto it, and the other two turn with it, so
+    /// a tilted body is scaled along its own sides. It is found again each time the design
+    /// updates. Default: X, Y and Z as they are.
+    #[serde(default)]
+    pub along: Option<GeoRefParam>,
+    /// Which of X, Y and Z goes along `along`. Default: the nearest to it now, which is kept when
+    /// the design updates.
+    #[serde(default)]
+    pub along_axis: Option<AxisName>,
     // Not `FeatureCommon`: a scale makes no body, so `body_name` and `body_names` would do nothing.
     // `participants` stays because `timeline.redefine` passes a feature's own back.
     /// The feature's name in the timeline.
@@ -1109,6 +1124,8 @@ impl<'de> Deserialize<'de> for ScaleParams {
             factors: r.factors,
             origin: r.origin,
             about: r.about,
+            along: r.along,
+            along_axis: r.along_axis,
             name: r.name,
             participants: r.participants,
         })

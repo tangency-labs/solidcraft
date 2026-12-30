@@ -2709,6 +2709,17 @@ pub enum FeatureKind {
         /// and their place in the world.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
         turn: Option<crate::Mat>,
+        /// With `factors`: a picked straight edge, line, axis or face, found again on each
+        /// evaluation. The direction `along_axis` names is turned onto the picked line (a flat
+        /// face's normal, a round face's axis), and the other two turn with it. `None` leaves the
+        /// three where `turn` puts them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along: Option<GeoRef>,
+        /// Which of X, Y and Z (0, 1 and 2) goes along `along`: the one nearest to it when it was
+        /// picked. It is kept, so the factors stay on the sides they were given for when the body
+        /// is turned further before the Scale.
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        along_axis: usize,
         /// A design saved before scaled bodies dropped their thread records keeps them: the scaled
         /// body still carries the records it had. Off in a Scale made now, which drops them and
         /// warns. Set by the format step of `scale-drops-thread-records`, and never by a command.

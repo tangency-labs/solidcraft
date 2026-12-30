@@ -10080,7 +10080,7 @@ impl Feature {
                 }
                 bodies(read)
             }
-            FeatureKind::Scale { bodies: scaled, about: None | Some(crate::ScaleAbout::Centre), .. } => {
+            FeatureKind::Scale { bodies: scaled, about: None | Some(crate::ScaleAbout::Centre), along: None, .. } => {
                 bodies(named(&crate::plain::<String, _>(scaled))?)
             }
             FeatureKind::Combine { target, tools, .. } => {
@@ -12975,7 +12975,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
         }
-        FeatureKind::Move { rotate_about: Some(about), .. } => {
+        FeatureKind::Move { rotate_about: Some(about), .. } | FeatureKind::Scale { along: Some(about), .. } => {
             reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
         }
         FeatureKind::CapturePosition { moves, joints } => {
@@ -45373,7 +45373,7 @@ fn eval_feature_kind(
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
-        FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
+        FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, along, along_axis, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "scaled")?;
@@ -45394,7 +45394,15 @@ fn eval_feature_kind(
             }
             // The turned directions count only when the factors differ: three that are the same
             // are a uniform scale, about the same centre.
-            let along = turn.as_ref().filter(|_| k != [k[0]; 3]);
+            let uneven = k != [k[0]; 3];
+            let turned = match along {
+                Some(pick) if uneven => {
+                    let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component };
+                    Some(crate::construct::scale_directions(&ctx, pick, *along_axis, turn.as_ref())?)
+                }
+                _ => *turn,
+            };
+            let along = turned.as_ref().filter(|_| uneven);
             let o = match about {
                 None => origin.0,
                 Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,

@@ -949,10 +949,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, turn: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, turn: _, along, along_axis: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && body_features.is_empty()
                 && matches!(about, None | Some(ScaleAbout::Centre))
+                && along.is_none()
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }

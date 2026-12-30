@@ -442,7 +442,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("scale")
         .contract(&SCALE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [names]; factor: expr | factors: [x, y, z] exprs; origin?: [x,y,z]"),
+        .params(concat!(
+            "bodies: [names]; factor: expr | factors: [x, y, z] exprs; origin?: [x,y,z]; ",
+            "along?: with factors, {edge | face: [x,y,z]} or a sketch line or axis reference: one of X, Y and Z is turned onto that direction, and the other two turn with it; along_axis?: x|y|z, which one (default the nearest)",
+        )),
     CommandSpec::new("face.delete", "Delete Face", crate::checked!("face.delete", delete_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("delete_face")
@@ -11880,6 +11883,26 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
             },
         }),
     };
+    // The direction one of the three axes is turned onto, found again on each update.
+    let along = match p.get("along") {
+        None | Some(Value::Null) => None,
+        Some(_) if factors.is_none() => return Err(bad(cmd, "`along` needs `factors`: one `factor` scales the same in every direction")),
+        Some(v) => Some(match picked_body(s, v) {
+            Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "along", &body)?,
+            None => super::construct::geo(s, Some(v), cmd, "along")?,
+        }),
+    };
+    let along_axis = match (&along, p.get("along_axis").and_then(Value::as_str)) {
+        (None, _) => 0,
+        (Some(_), Some(name)) => {
+            ["x", "y", "z"].iter().position(|axis| name.eq_ignore_ascii_case(axis)).ok_or_else(|| bad(cmd, "`along_axis` must be x, y or z"))?
+        }
+        // A pick with no direction is refused as the Scale is built, in words for it.
+        (Some(line), None) => {
+            let vals = s.doc.evaluation_values();
+            solidcraft_doc::construct::scale_nearest_axis(&s.doc, &vals, &s.model.state(), s.active_component, line).unwrap_or(0)
+        }
+    };
     add_feature(
         s,
         p,
@@ -11891,6 +11914,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
             factor,
             factors,
             turn: None,
+            along,
+            along_axis,
             keeps_thread_records: false,
         },
     )

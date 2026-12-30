@@ -936,7 +936,15 @@ impl crate::Feature {
                     checked_geo(&p.b, 0)?;
                 }
             }
-            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
+            K::Scale { about, along, .. } => {
+                let base = about.as_ref().and_then(|about| match about {
+                    crate::ScaleAbout::Pick { at } => Some(at),
+                    crate::ScaleAbout::Centre => None,
+                });
+                for geo in base.into_iter().chain(along) {
+                    checked_geo(geo, 0)?;
+                }
+            }
             // A Form Revolve about an edge or face, as a Revolve about one.
             K::Form { definition, .. } => {
                 if let Some(crate::AxisRef::Model { geo }) = definition.pipe.as_deref().and_then(crate::forms::Pipe::axis) {
@@ -1138,8 +1146,14 @@ impl crate::Feature {
                     remap_geo(&mut p.b, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
-            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => {
-                remap_geo(at, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            K::Scale { about, along, .. } => {
+                let base = about.as_mut().and_then(|about| match about {
+                    crate::ScaleAbout::Pick { at } => Some(at),
+                    crate::ScaleAbout::Centre => None,
+                });
+                for geo in base.into_iter().chain(along) {
+                    remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
             }
             // An Align frame's joint origin finds its faces and edges by name, as the feature's
             // own face names are found.

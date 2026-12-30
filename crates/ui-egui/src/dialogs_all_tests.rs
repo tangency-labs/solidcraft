@@ -1713,6 +1713,64 @@ fn scale_takes_a_factor_per_axis() {
     assert!((size(&h) - Vec3::new(30.0, 30.0, 30.0)).len() < 1e-6, "{:?}", size(&h));
 }
 
+/// A Scale per axis takes a direction (#21125): the nearest of X, Y and Z is turned onto the edge
+/// picked, so a turned block grows along its own side and stays a block. Reopened, it shows the
+/// edge and keeps it on OK, and Uniform leaves it out.
+#[test]
+fn scale_per_axis_goes_along_the_edge_picked() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0]})).unwrap();
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    h.app.run("solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "30 deg", "origin": [0, 0, 0]})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    let Kind::Scale { factor_x, per_axis, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *per_axis = true;
+    (*factor_x, *factor_y, *factor_z) = ("2".into(), "1".into(), "1".into());
+    // The middle of the long bottom edge, at 30 degrees.
+    let middle = Vec3::new(75f64.sqrt(), 5.0, 0.0);
+    let index = crate::open_meshing::session_world(&h.app.session)
+        .body(&body)
+        .unwrap()
+        .body
+        .edges(1e-3)
+        .unwrap()
+        .iter()
+        .position(|e| (e.mid - middle).length() < 1e-6)
+        .unwrap();
+    let mut along = SelInput::new(super::SCALE_ALONG, super::SCALE_ALONG_PICKS, false);
+    along.items = vec![Sel::Edge { body: body.clone(), index, point: middle }];
+    d.inputs.push(along);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    let scale = h.app.session.doc.features.last().unwrap().id;
+    let kind = |h: &Harness| serde_json::to_value(&h.app.session.doc.feature(scale).unwrap().kind).unwrap();
+    let saved = kind(&h)["along"].clone();
+    assert_eq!(saved["type"], "edge", "{saved}");
+    // 40 by 10 at 30 degrees: the far end is at 40 cos 30 = sqrt(1200), and the left corner at
+    // -10 sin 30 = -5. Scaled along the design's X the block would lean and reach -10.
+    let ends = |h: &Harness| h.app.session.model.state().bodies[0].mesh().bounds();
+    let box_ = ends(&h);
+    assert!((box_.max.x - 1200f64.sqrt()).abs() < 1e-6 && (box_.min.x + 5.0).abs() < 1e-6, "{box_:?}");
+
+    let mut d = crate::dialogs::for_feature(&h.app, scale, None).unwrap();
+    assert!(d.inputs.iter().any(|i| i.label == super::SCALE_ALONG && matches!(i.items.as_slice(), [Sel::Edge { .. }])), "{:?}", d.inputs);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    assert_eq!(kind(&h)["along"], saved, "OK keeps the edge");
+    if let Kind::Scale { per_axis, factor, .. } = &mut d.kind {
+        (*per_axis, *factor) = (false, "3".into());
+    }
+    d.inputs.retain(|i| i.label != super::SCALE_ALONG);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!(kind(&h).get("along").is_none(), "{}", kind(&h));
+}
+
 /// Scale's base point: with none picked, a new Scale grows the bodies about their centre, not the
 /// world origin; a picked vertex is the point that stays put; reopening the Scale keeps its point.
 #[test]

@@ -573,6 +573,56 @@ fn a_box_or_scale_given_two_ways_that_disagree_is_refused() {
     assert!(e.contains("factor") && e.contains("factors"), "{e}");
 }
 
+/// A scale with a factor per axis goes along a pick (#21125): a block turned by 30 degrees doubled
+/// along its end face's normal, its long edge or a construction axis stays a block, twice as long.
+/// Along the design's X it leans. The face is found again when the turn before it changes.
+#[test]
+fn a_scale_per_axis_goes_along_a_pick() {
+    let turned = |angle: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0]}));
+        let made = run(&mut s, "solid.move", json!({"bodies": ["Body1"], "axis": [0, 0, 1], "angle": angle, "origin": [0, 0, 0]}));
+        (s, made["feature"].as_u64().unwrap())
+    };
+    let at = |x: f64, y: f64, z: f64| {
+        let (cos, sin) = (0.75f64.sqrt(), 0.5);
+        json!([x * cos - y * sin, x * sin + y * cos, z])
+    };
+    // The width along X and Y of a rectangle of 40 by 10 whose long side is at `angle`.
+    let size = |cos: f64, sin: f64| [40.0 * cos + 10.0 * sin, 40.0 * sin + 10.0 * cos];
+    let near = |s: &Session, [x, y]: [f64; 2]| {
+        let b = s.model.state().bodies[0].body.exact_bounds().unwrap().size();
+        assert!((b.x - x).abs() < 1e-6 && (b.y - y).abs() < 1e-6 && (b.z - 5.0).abs() < 1e-6, "{b:?}, not {x} by {y}");
+        assert!((body_volume(s, "Body1") - 2000.0).abs() < 1e-6);
+    };
+    let (cos, sin) = (0.75f64.sqrt(), 0.5);
+    for along in [json!({"face": at(20.0, 5.0, 2.5)}), json!({"edge": at(10.0, 0.0, 0.0)})] {
+        let (mut s, turn) = turned(30.0);
+        run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factors": [2, 1, 1], "about": "centre", "along": along}));
+        near(&s, size(cos, sin));
+        // Turned by 60 instead, where Y is nearer, it is still the long side that doubles.
+        run(&mut s, "timeline.edit", json!({"feature": turn, "set": {"angle": "60"}}));
+        near(&s, size(sin, cos));
+        let saved = s.doc.to_json();
+        assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved);
+    }
+    // Y along the end face doubles the long side too; X, which goes with it, is then its width.
+    let (mut s, _) = turned(30.0);
+    let face = json!({"face": at(20.0, 5.0, 2.5)});
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factors": [1, 2, 1], "along": face, "along_axis": "y"}));
+    near(&s, size(cos, sin));
+    // X stays X, so the block leans: 20 by 10 at 30 degrees, stretched to twice its width in X.
+    let (mut s, _) = turned(30.0);
+    run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factors": [2, 1, 1], "along": {"axis": "X"}}));
+    near(&s, [2.0 * (20.0 * cos + 10.0 * sin), 20.0 * sin + 10.0 * cos]);
+
+    let refused = |s: &mut Session, p: Value| s.execute("solid.scale", &p).unwrap_err().to_string();
+    let e = refused(&mut s, json!({"bodies": ["Body1"], "factor": 2, "along": {"axis": "X"}}));
+    assert!(e.contains("along") && e.contains("factors"), "{e}");
+    let e = refused(&mut s, json!({"bodies": ["Body1"], "factors": [2, 1, 1], "along": {"vertex": [0, 0, 0]}}));
+    assert!(e.contains("direction"), "{e}");
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,

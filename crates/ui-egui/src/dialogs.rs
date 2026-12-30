@@ -278,6 +278,9 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// curves of other sketches (#10484); an edge or a sketch line gives the points where it crosses.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
+/// The row and picks of the direction a per-axis Scale turns its nearest axis onto (#21125).
+const SCALE_ALONG: &str = "Direction";
+const SCALE_ALONG_PICKS: Accept = AXES | EDGES | FACES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
@@ -6573,6 +6576,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     }
     if matches!(d.kind, Kind::Rib { direction: 2, .. }) && index == 1 {
         return Some("growth");
+    }
+    if matches!(d.kind, Kind::Scale { .. }) && d.inputs.get(index).is_some_and(|i| i.label == SCALE_ALONG) {
+        return Some("along");
     }
     if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
@@ -13756,6 +13762,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None if d.extra.contains_key("origin") || d.extra.contains_key("about") => {}
                 None => p["about"] = json!("centre"),
             }
+            // The direction, while the row for it is there (Per axis). An edited Scale keeps the
+            // reference it has (from `extra`) until another pick replaces it.
+            if let Some(x) = d.inputs.iter().find(|i| i.label == SCALE_ALONG).and_then(|i| i.items.first())
+                && !d.extra.contains_key("along")
+            {
+                p["along"] = construct_ref(app, x)?;
+            }
             ("solid.scale", p)
         }
         Kind::OffsetFaces { .. } => {
@@ -14442,6 +14455,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // A saved rib direction belongs only to the matching axis pick.
             if matches!(d.kind, Kind::Rib { .. }) && k == "growth" {
+                continue;
+            }
+            // A uniform Scale has no directions: the one kept from Per axis waits in the dialog.
+            // The axis kept for it goes with the pick it was chosen for.
+            if let Kind::Scale { per_axis, .. } = &d.kind
+                && (k == "along" && !per_axis || k == "along_axis" && !(*per_axis && d.extra.contains_key("along")))
+            {
                 continue;
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
@@ -18267,7 +18287,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Scale { bodies, body_features, origin, about, .. } => {
+        FeatureKind::Scale { bodies, body_features, origin, about, factors, along, along_axis, .. } => {
             let mut d = start("solid.scale")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
@@ -18285,6 +18305,23 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 None => {
                     d.extra.insert("origin".into(), pt3(origin.0));
+                }
+            }
+            if factors.is_some() {
+                let active = d.active;
+                set_object_accepting(&mut d.inputs, &mut d.active, SCALE_ALONG, SCALE_ALONG_PICKS, true);
+                d.active = active;
+                if let (Some(line), Some(input)) = (along, d.inputs.iter_mut().find(|i| i.label == SCALE_ALONG)) {
+                    input.items = match line {
+                        solidcraft_engine::doc::construct::GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+                        line => saved_pick(s, line),
+                    }
+                    .into_iter()
+                    .collect();
+                    if let Ok(v) = serde_json::to_value(line) {
+                        d.extra.insert("along".into(), v);
+                        d.extra.insert("along_axis".into(), json!(["x", "y", "z"].get(*along_axis).unwrap_or(&"x")));
+                    }
                 }
             }
             d

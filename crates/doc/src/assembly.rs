@@ -273,8 +273,9 @@ const TURN_MESSAGE: &str =
 /// shear, NaN, a translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
     // A uniform scale has no directions to keep.
-    if let FeatureKind::Scale { factors: None, turn, .. } = kind {
+    if let FeatureKind::Scale { factors: None, turn, along, along_axis, .. } = kind {
         *turn = None;
+        (*along, *along_axis) = (None, 0);
     }
     let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
         return Ok(());

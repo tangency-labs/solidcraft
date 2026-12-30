@@ -32,7 +32,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 fields.extend([
                     Field::positive("x", "X", factor_x, "").with_quantity(Quantity::Unitless),
                     Field::positive("y", "Y", factor_y, "").with_quantity(Quantity::Unitless),
-                    Field::positive("z", "Z", factor_z, "").with_quantity(Quantity::Unitless),
+                    Field::positive("z", "Z", factor_z, "").with_quantity(Quantity::Unitless).reveals(&[super::SCALE_ALONG]),
                 ]);
             } else {
                 fields.push(Field::positive("uniform", "Scale factor", factor, "").with_quantity(Quantity::Unitless));
