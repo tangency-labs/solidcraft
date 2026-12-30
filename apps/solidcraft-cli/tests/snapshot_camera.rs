@@ -581,6 +581,23 @@ fn a_strict_policy_never_falls_to_the_cpu() {
     assert_eq!((cpu["lands_on"].clone(), cpu["renderer"].clone()), (json!("cpu"), json!("cpu")), "{cpu}");
 }
 
+/// Whether this Linux machine has an EGL library, which OpenGL without a window goes through: one
+/// the loader's cache lists or a directory of `LD_LIBRARY_PATH` holds. Yes where the cache cannot
+/// be read, so that a fault is not taken for a missing library.
+fn egl_installed() -> bool {
+    let library = |name: &str| name.starts_with("libEGL.so");
+    let on_path = std::env::var_os("LD_LIBRARY_PATH").is_some_and(|paths| {
+        let mut files = std::env::split_paths(&paths).filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten();
+        files.any(|file| file.file_name().to_str().is_some_and(library))
+    });
+    // A user's PATH need not hold ldconfig's directory.
+    let cache = ["ldconfig", "/sbin/ldconfig"].into_iter().find_map(|program| {
+        let output = std::process::Command::new(program).arg("-p").output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    on_path || cache.is_none_or(|listed| listed.lines().any(|line| library(line.trim_start())))
+}
+
 /// Linux machines without a Vulkan ICD still find llvmpipe over OpenGL under the software policy (#22109).
 #[test]
 fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
@@ -600,7 +617,7 @@ fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
     let o = command.output().unwrap();
     if !o.status.success() {
         let stderr = String::from_utf8_lossy(&o.stderr);
-        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") {
+        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") || !egl_installed() {
             // Environment lacks OpenGL runtime libraries entirely (e.g. minimal container).
             return;
         }

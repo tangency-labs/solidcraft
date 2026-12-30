@@ -237,6 +237,10 @@ fn json_out_does_not_replace_a_file_the_caller_cannot_write() {
     let out = dir.0.join("measure.json");
     std::fs::write(&out, "previous report\n").unwrap();
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o464)).unwrap();
+    if std::fs::OpenOptions::new().append(true).open(&out).is_ok() {
+        // Root may write any file, whatever its mode: there is no such file here (#44791).
+        return;
+    }
     let output = cli().arg("eval").arg(&script).arg("--json-out").arg(&out).output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "previous report\n");
