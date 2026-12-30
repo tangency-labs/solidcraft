@@ -10,7 +10,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_sketch::Sketch;
 
 use super::{SolvedSketch, frame_corners, pair_lines, path_in_frame, planar_line, segments, trimming, wire_line};
-use crate::config::{Column, ConfigTable, MAX_COLUMNS};
+use crate::config::{Column, ConfigCloneMaps, ConfigTable, MAX_COLUMNS};
 use crate::expr::Value;
 use crate::frame::{self, TrimEnd, TrimTarget};
 use crate::{Document, Feature, FeatureId, FeatureKind, Model, ModelState, PlaneRef};
@@ -601,7 +601,11 @@ fn turn_each_piece(doc: &mut Document, on: &OnFrame<'_>, out: &mut Followed) {
             doc.marker = marker.map(|m| if added.is_ok() && m >= at { m.saturating_add(1) } else { m });
             match added {
                 Ok(id) => {
-                    copy_column(&mut doc.configs, &Column::Suppress(step), Column::Suppress(id));
+                    // The configurations switch it with the step: by a column, and by the rules that drive it.
+                    let maps = ConfigCloneMaps { features: BTreeMap::from([(step, id)]), ..ConfigCloneMaps::default() };
+                    if let Err(e) = doc.configs.clone_targets(&maps) {
+                        out.lost.push(format!("the configurations do not switch the copy of `{label}` that turns `{piece}`: {e}"));
+                    }
                 }
                 Err(e) => out.lost.push(format!("`{label}` turns only `{kept}`: {e}")),
             }
@@ -630,23 +634,29 @@ fn free_name(whole: &str, taken: &mut BTreeSet<String>) -> String {
     name
 }
 
-/// The configurations' own material and appearance of body `from`, for body `to` as well.
-pub fn copy_body_columns(configs: &mut ConfigTable, from: &str, to: &str) {
-    copy_column(configs, &Column::Material(from.to_string()), Column::Material(to.to_string()));
-    copy_column(configs, &Column::Appearance(from.to_string()), Column::Appearance(to.to_string()));
+/// The configurations' own material and appearance of body `from`, for body `to` as well. `false` when the table has
+/// no room for one of them.
+#[must_use]
+pub fn copy_body_columns(configs: &mut ConfigTable, from: &str, to: &str) -> bool {
+    let material = copy_column(configs, &Column::Material(from.to_string()), Column::Material(to.to_string()));
+    copy_column(configs, &Column::Appearance(from.to_string()), Column::Appearance(to.to_string())) && material
 }
 
-/// Column `to` with the cells of `from`, where the table has that one.
-fn copy_column(configs: &mut ConfigTable, from: &Column, to: Column) {
-    let Some(at) = configs.columns.iter().position(|c| c == from) else { return };
-    if configs.columns.contains(&to) || configs.columns.len() >= MAX_COLUMNS {
-        return;
+/// Column `to` with the cells of `from`, where the table has that one. `false` when it has no room for it.
+fn copy_column(configs: &mut ConfigTable, from: &Column, to: Column) -> bool {
+    let Some(at) = configs.columns.iter().position(|c| c == from) else { return true };
+    if configs.columns.contains(&to) {
+        return true;
+    }
+    if configs.columns.len() >= MAX_COLUMNS {
+        return false;
     }
     configs.columns.push(to);
     for row in &mut configs.rows {
         let cell = row.cells.get(at).cloned().unwrap_or_default();
         Arc::make_mut(row).cells.push(cell);
     }
+    true
 }
 
 /// The picked face `plane` is on.
@@ -671,5 +681,22 @@ fn face_of_mut(plane: &mut PlaneRef) -> Option<&mut PlaneRef> {
         | PlaneRef::AtAngle { base, .. }
         | PlaneRef::Flipped { base, .. } => face_of_mut(base),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table with room for one more column takes the material's, and says that the appearance's did not fit.
+    #[test]
+    fn a_full_configuration_table_says_that_a_piece_has_no_column() {
+        let mut configs = ConfigTable { columns: vec![Column::Material("Post".into()), Column::Appearance("Post".into())], ..Default::default() };
+        configs.columns.extend((3..MAX_COLUMNS).map(|n| Column::Param(format!("p{n}"))));
+        assert_eq!(configs.columns.len(), MAX_COLUMNS - 1);
+        assert!(!copy_body_columns(&mut configs, "Post", "Post (2)"));
+        assert_eq!((configs.columns.len(), configs.columns.last()), (MAX_COLUMNS, Some(&Column::Material("Post (2)".into()))));
+        // A body without columns needs none, and the ones there are not made twice.
+        assert!(copy_body_columns(&mut configs, "Rail", "Rail (2)"));
     }
 }

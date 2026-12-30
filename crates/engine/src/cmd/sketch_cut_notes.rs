@@ -43,9 +43,13 @@ impl Watch {
             let followed = frames.follow(doc, sketch, before, after, cuts);
             super::features::give_looks(doc, &followed.bodies);
             for (piece, whole) in &followed.bodies {
-                frame::copy_body_columns(&mut doc.configs, whole, piece);
+                if !frame::copy_body_columns(&mut doc.configs, whole, piece) {
+                    lost.push(format!(
+                        "the configuration table is full: `{piece}` does not take the material or appearance that `{whole}` has there"
+                    ));
+                }
             }
-            lost = followed.lost;
+            lost.extend(followed.lost);
         }
         lost.extend(shorter_sides(doc, sketch, before, after, cuts));
         lost
