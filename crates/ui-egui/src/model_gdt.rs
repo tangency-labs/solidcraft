@@ -582,7 +582,7 @@ fn controls(k: &Tool, inputs: &[SelInput]) -> Option<Value> {
             Some((clicked, point)) if clicked == sel => json!({"face": point}),
             _ => json!({"face": at(point)}),
         },
-        Sel::Edge { point, .. } => json!({"edge": at(point)}),
+        Sel::Edge { point, .. } => json!({"edge": {"edge": at(point)}}),
         _ => json!({"dimension": plane_dimension(sel)?.1}),
     })
 }
@@ -1535,6 +1535,30 @@ mod tests {
         h.app.run(DIMENSION, json!({"sketch": plane, "entities": [{"edge": [24, 15, 30], "body": "Box"}], "text_at": [30, 25]})).unwrap();
         let sketch = &h.app.session.doc.annotations.planes[0].sketch;
         (plane, sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone())
+    }
+
+    /// #44825: with the hole's rim picked as Feature, OK adds the datum and the roundness frame on
+    /// the rim, as the commands take an edge.
+    #[test]
+    fn a_datum_and_a_frame_go_on_a_rim_picked_as_their_feature() {
+        let mut h = Harness::new();
+        let (plane, _) = sized_hole(&mut h);
+        let rim = Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(24.0, 15.0, 30.0) };
+        for (id, at) in [(DATUM, [40.0, 30.0]), (FRAME, [45.0, 20.0])] {
+            let (mut k, mut inputs) = tool(&h, id);
+            inputs[0].items = vec![rim.clone()];
+            k.at = Some(at);
+            k.on = Some(On::Plane(plane));
+            if id == FRAME {
+                let zone = rules::Zone { value_mm: 0.1, shape: rules::ZoneShape::Width, material: None, projected_height_mm: None };
+                k.fields.set_frame(rules::Characteristic::Roundness, &zone, &[]);
+            }
+            run(&mut h.app, &k, &inputs).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let on_rim = |c: &ModelControls| matches!(c, ModelControls::Edge { edge, .. } if edge.body == "Box");
+        let p = &h.app.session.doc.annotations.planes[0];
+        assert!(p.datums.len() == 1 && on_rim(&p.datums[0].controls), "{:?}", p.datums);
+        assert!(p.frames.len() == 1 && on_rim(&p.frames[0].controls), "{:?}", p.frames);
     }
 
     /// #39743: a type chosen before the size dimension is picked stays, one a size takes
