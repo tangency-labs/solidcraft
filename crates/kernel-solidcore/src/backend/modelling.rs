@@ -5,7 +5,7 @@ use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
 use solidcraft_kernel_api::assembly::Assembly;
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, FirstFace, Modelling, Primitive, RevolveSides, ShellNotes, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, FirstFace, Modelling, Primitive, RevolveSides, ShellNotes, Taper, ThickWall, TrimKeep,
 };
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
@@ -57,7 +57,8 @@ impl Modelling for Solidcore {
     }
 
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        crate::ops::boolean(a, b, op)
+        // (the user's own; those of the rounds and the other operations are their own steps)
+        solidcore_ops::session::combining(|| crate::ops::boolean(a, b, op))
     }
 
     fn fillet(&self, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Body> {
@@ -102,6 +103,10 @@ impl Modelling for Solidcore {
 
     fn shell_noted(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, ShellNotes)> {
         crate::polyhedron::shell_noted(body, open, thickness)
+    }
+
+    fn shell_outward(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+        crate::polyhedron::shell_outward(body, open, thickness).map(Some)
     }
 
     fn thicken(&self, sheet: &Body, thickness: f64, symmetric: bool) -> Result<Body> {

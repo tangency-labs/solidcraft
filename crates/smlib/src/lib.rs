@@ -30,6 +30,7 @@ pub use check::CheckReport;
 pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::PointQueries;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;
@@ -200,7 +201,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::{ShellNotes, ShellRules};
+pub use solidcore_ops::offset::{ShellNotes, ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a

@@ -463,7 +463,7 @@ fn hollowing(
 }
 
 /// The coordinate axis farthest from `axis`.
-fn any_square_to(axis: Vec3) -> Vec3 {
+pub(super) fn any_square_to(axis: Vec3) -> Vec3 {
     let (x, y, z) = (axis.x.abs(), axis.y.abs(), axis.z.abs());
     if x <= y && x <= z {
         Vec3::X

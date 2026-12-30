@@ -137,6 +137,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 
 /// Entry points that ask no kernel, so have nothing to say here.
 const NO_KERNEL: &[&str] = &[
+    "of_body",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -220,6 +221,8 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_edge",
     "fillet_variable_chain",
     "fillet_variable_chain_edges",
+    "fillet_variable_chains",
+    "fillet_variable_chains_edges",
     "fillet_measured_chain",
     "fillet_measured_chain_edges",
     "hold_line_radii",
@@ -234,6 +237,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_noted",
     "curved_wall_at_four_face_corner",
+    "rest_of_flat_ends",
     "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
@@ -242,6 +246,8 @@ const ANSWERING: &[&str] = &[
     "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
+    "thicken_with",
+    "faces_touch_at_edge_end",
     "has_rim_joints",
     "offset_solid",
     "merge_faces",
@@ -309,6 +315,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "drop_path",
     "project_curves_with_turns",
     "project_curves_past_face",
     "face_section",
@@ -437,6 +444,8 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains", a.fillet_variable_chains(&[edge.to_vec()], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chains_edges", a.fillet_variable_chains_edges(&[vec![0]], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
@@ -452,6 +461,7 @@ fn every_entry_point_answers() {
     says("shell_faces", a.shell_faces(&[0], 1.0));
     says("shell_faces_noted", a.shell_faces_noted(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
     says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
+    says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
@@ -462,6 +472,8 @@ fn every_entry_point_answers() {
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+    says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
@@ -546,6 +558,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
     says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
