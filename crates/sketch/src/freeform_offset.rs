@@ -710,6 +710,20 @@ impl Sketch {
         Ok(output)
     }
 
+    /// Whether `source_id`, or the root source it is offset from through `freeform_offsets`, is
+    /// a linked reference curve whose span count can change when the model updates (#41430).
+    fn linked_freeform_root(&self, source_id: &str) -> bool {
+        let mut current = source_id;
+        for _ in 0..=MAX_ASSOCIATIONS {
+            if let Some(parent) = self.freeform_offsets.iter().find(|o| o.output == current) {
+                current = parent.source.as_str();
+            } else {
+                return self.curve_index(current).and_then(|i| self.curves.get(i)).is_some_and(|c| c.link.is_some());
+            }
+        }
+        false
+    }
+
     pub(crate) fn refresh_freeform_offsets(&mut self) -> Result<()> {
         self.validate_freeform_offsets()?;
         let mut candidate = self.clone();
@@ -727,16 +741,24 @@ impl Sketch {
             let output = candidate.curve_index(&record.output).ok_or_else(|| bad("offset output vanished"))?;
             let source_pieces = candidate.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
             let mut divisions = record.divisions;
+            let mut rebuilt_linked = false;
             if source_pieces != record.pieces {
                 let lineage = candidate.freeform_offsets.iter().any(|parent| parent.output == record.source);
-                if !lineage || source_pieces < record.pieces || source_pieces % record.pieces != 0 {
+                let divisible = lineage && source_pieces >= record.pieces && source_pieces % record.pieces == 0;
+                if divisible && (source_pieces / record.pieces).is_power_of_two() {
+                    let ratio = source_pieces / record.pieces;
+                    divisions = (record.divisions / ratio).max(1);
+                } else if candidate.linked_freeform_root(&record.source) {
+                    if source_pieces == 0 || source_pieces > MAX_PIECES {
+                        return Err(too_many_pieces(source_pieces, 1, MAX_PIECES));
+                    }
+                    divisions = 1;
+                    rebuilt_linked = true;
+                } else if divisible {
+                    return Err(bad("offset source refinement has incompatible point roles"));
+                } else {
                     return Err(bad("offset source topology changed outside its refinement lineage"));
                 }
-                let ratio = source_pieces / record.pieces;
-                if !ratio.is_power_of_two() {
-                    return Err(bad("offset source refinement has incompatible point roles"));
-                }
-                divisions = (record.divisions / ratio).max(1);
             }
             let (points, pieces, closed) = loop {
                 match geometry(
@@ -770,24 +792,46 @@ impl Sketch {
                 }
                 _ => return Err(bad("offset output was edited; break its association first")),
             };
-            // Refinement never reuses or removes an old node ID. Existing dyadic
-            // roles remain at the same normalized source parameters; new nodes
-            // append to the point table, so dimensions keep their point indices.
-            let old_spans = record.pieces * record.divisions;
-            let new_spans = pieces * divisions;
-            if new_spans < old_spans || new_spans % old_spans != 0 || !(new_spans / old_spans).is_power_of_two() {
-                return Err(bad("offset refinement would change existing normalized point roles"));
-            }
-            let factor = new_spans / old_spans;
-            let mut indices = Vec::with_capacity(points.len());
-            for (role, pos) in points.iter().enumerate() {
-                let index = if role % factor == 0 {
-                    *old_indices.get(role / factor).ok_or_else(|| bad("offset node role vanished"))?
-                } else {
-                    candidate.add_point(*pos, None)?
-                };
-                indices.push(index);
-            }
+            let mut orphans = Vec::new();
+            let indices = if rebuilt_linked {
+                let held_by_constraint = candidate.constraints.iter().any(|k| k.kind.indices().0.iter().any(|p| old_indices.contains(p)));
+                let held_by_group = candidate.groups.iter().any(|g| {
+                    g.open.as_ref().is_some_and(|o| old_indices.iter().any(|p| candidate.points.get(*p).is_some_and(|pt| o.points.contains(&pt.id))))
+                });
+                if held_by_constraint || held_by_group {
+                    return Err(bad("offset source topology changed outside its refinement lineage"));
+                }
+                let mut indices = Vec::with_capacity(points.len());
+                for (role, pos) in points.iter().enumerate() {
+                    let index = match old_indices.get(role).copied() {
+                        Some(existing) => existing,
+                        None => candidate.add_point(*pos, None)?,
+                    };
+                    indices.push(index);
+                }
+                orphans.extend(old_indices.get(points.len()..).unwrap_or_default().iter().copied());
+                indices
+            } else {
+                // Refinement never reuses or removes an old node ID. Existing dyadic
+                // roles remain at the same normalized source parameters; new nodes
+                // append to the point table, so dimensions keep their point indices.
+                let old_spans = record.pieces * record.divisions;
+                let new_spans = pieces * divisions;
+                if new_spans < old_spans || new_spans % old_spans != 0 || !(new_spans / old_spans).is_power_of_two() {
+                    return Err(bad("offset refinement would change existing normalized point roles"));
+                }
+                let factor = new_spans / old_spans;
+                let mut indices = Vec::with_capacity(points.len());
+                for (role, pos) in points.iter().enumerate() {
+                    let index = if role % factor == 0 {
+                        *old_indices.get(role / factor).ok_or_else(|| bad("offset node role vanished"))?
+                    } else {
+                        candidate.add_point(*pos, None)?
+                    };
+                    indices.push(index);
+                }
+                indices
+            };
             for (i, pos) in indices.iter().zip(points) {
                 let p = candidate.points.get_mut(*i).ok_or_else(|| bad("offset output point vanished"))?;
                 p.pos = pos;
@@ -797,6 +841,9 @@ impl Sketch {
                 CurveKind::Spline { pts: indices, control: false, degree: 3, periodic: record.certificate == 2, nurbs: None, handles: Vec::new() };
             candidate.freeform_offsets[record_index].divisions = divisions;
             candidate.freeform_offsets[record_index].pieces = pieces;
+            if !orphans.is_empty() {
+                candidate.remove_points(&orphans);
+            }
         }
         *self = candidate;
         Ok(())

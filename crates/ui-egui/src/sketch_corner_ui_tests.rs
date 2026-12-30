@@ -1261,6 +1261,27 @@ fn trim_and_extend_hovers_follow_the_cursor_and_a_changed_sketch() {
     assert!(near([piece[0].x, piece[1].x], [8.0, 13.0]), "the new line stops it: {piece:?}");
 }
 
+/// #39342: clicking a line made by Offset with Extend lengthens it, and the status line says that
+/// the offset was released, with Undo.
+#[test]
+fn extending_an_offset_line_says_that_the_offset_was_released() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0,0],[30,0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40,-10],[40,20]], "connect": false, "infer": false})).unwrap();
+    h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": "5 mm", "side": [10,10]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.extend"})).unwrap();
+    h.step(&json!({"click":{"world":[26,5,0]}})).unwrap();
+    h.frames(2);
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    assert!(state.sketch(sid).unwrap().sketch.offsets.is_empty(), "{:?}", h.app.status);
+    let status = h.app.status.as_ref().map(|s| format!("{s:?}")).unwrap_or_default();
+    assert!(status.contains("The offset was released"), "{status}");
+    assert!(h.app.status_undo, "the message offers Undo");
+}
+
 /// #3141: the 2-tangent circle tool, clicked on two sides of a rectangle drawn away from the
 /// origin, offers its default radius before it puts the circle in the corner between the clicks.
 /// A typed radius reaches the command, neither path moves the rectangle, and fixed sides work.
@@ -1303,6 +1324,30 @@ fn two_tangent_circle_takes_its_default_or_a_typed_radius_and_moves_nothing() {
         assert!((sk.radius(circle).unwrap() - radius).abs() < 1e-6, "fixed {fixed}: {:?}", sk.radius(circle));
         let after = points(&h);
         assert!(before.iter().zip(&after).all(|(a, b)| a.dist(*b) < 1e-9), "fixed {fixed}: the rectangle moved: {after:?}");
+    }
+}
+
+/// #43711: in an inch design the Radius box of the 2-tangent circle makes the size its preview shows for
+/// a formula too: `5/4` is 1.25 in. The command reads it in millimetres, so the box sends the unit.
+#[test]
+fn two_tangent_circle_takes_a_fraction_typed_in_an_inch_design_in_inches() {
+    for text in ["1.25", "5/4"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-800,0],"p1":[-300,500]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.circle.two_tangent"})).unwrap();
+        h.step(&json!({"click":{"world":[-550,0,0]}})).unwrap();
+        h.step(&json!({"click":{"world":[-800,250,0]}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+        let radii: Vec<f64> = sk.curves.iter().filter_map(|c| if let CurveKind::Circle { r, .. } = c.kind { Some(r) } else { None }).collect();
+        assert!(radii.len() == 1 && (radii[0] - 31.75).abs() < 1e-6, "{text}: {radii:?}, {:?}", h.app.status);
     }
 }
 

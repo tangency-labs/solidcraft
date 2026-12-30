@@ -442,6 +442,20 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
+/// Keeps `item` as the newer of two remembered things, the tracking rule a sketch and a drawing's
+/// Section View tool share: already the newer, nothing changes; the older, the two swap, so going
+/// back does not drop it; anything else drops the older.
+pub(crate) fn remember_recent<T: PartialEq>(newer: &mut Option<T>, older: &mut Option<T>, item: T) {
+    if newer.as_ref() == Some(&item) {
+        return;
+    }
+    if older.as_ref() == Some(&item) {
+        std::mem::swap(newer, older);
+        return;
+    }
+    *older = newer.replace(item);
+}
+
 /// What a tracking guide starts from: a curve's centre or straight-edge midpoint, or, while a
 /// drawing tool waits for a point, a sketch point itself (a line or arc end, a rectangle corner,
 /// a free point; #9105).
@@ -536,17 +550,9 @@ impl Tracking {
             .collect()
     }
 
-    /// Keep `reference` as one of the two remembered references. Hovering the older one swaps
-    /// them, so going back does not drop it. A third, different reference drops the oldest.
+    /// Keep `reference` as one of the two remembered references ([`remember_recent`]).
     fn remember(&mut self, reference: TrackRef) {
-        if self.anchor.as_ref() == Some(&reference) {
-            return;
-        }
-        if self.previous.as_ref() == Some(&reference) {
-            std::mem::swap(&mut self.anchor, &mut self.previous);
-            return;
-        }
-        self.previous = self.anchor.replace(reference);
+        remember_recent(&mut self.anchor, &mut self.previous, reference);
     }
 
     /// Where the horizontal through one reference meets the vertical through the other, when

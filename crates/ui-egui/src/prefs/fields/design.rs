@@ -23,6 +23,10 @@ macro_rules! design_preferences {
             default_projection: Projection = Projection::Third, PAGE_DESIGN;
             /// Units of new designs.
             default_units: String = "mm".into(), PAGE_DESIGN;
+            /// A file of another kind the person opens (STEP, a mesh, a DXF) becomes a design in the units
+            /// of new designs (#43384). Off: in millimetres, as before. Files a program opens are always
+            /// in millimetres unless it says `design_units`.
+            default_units_for_imports: bool = false, PAGE_DESIGN => check_id("prefs.default_units_for_imports");
             /// The folder Save and Save As open in for a design that has never been saved (#5522). Empty:
             /// the folder last used, as before. The desktop app reads it; the web app has no folders.
             designs_folder: String = String::new(), PAGE_DESIGN;
@@ -61,6 +65,9 @@ macro_rules! design_preferences {
             /// The folder export dialogs (File › Export, Save As Mesh, drawings and other saved files)
             /// open in, until another folder is chosen in one (#5522). Empty: the folder last used.
             exports_folder: String = String::new(), PAGE_DESIGN;
+            /// The key that makes steps a tenth as large while `step_values` is on: `alt` (the default),
+            /// `shift` or `ctrl`. Shift makes them ten times larger, or Alt where Shift is the fine key (#37117).
+            fine_step_key: FineStepKey = FineStepKey::default(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
             /// Show submitted Form transforms and their request status beside the viewport.
@@ -167,6 +174,9 @@ macro_rules! design_preferences {
             /// view (`canvas::boxes_shown`). Off: it is typed in the command window only, which takes the
             /// keyboard after a pick instead, and nothing covers the model (#9479).
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
+            /// Says so when an opened drawing's projection isn't `default_projection` (#32695). Off, as
+            /// before: such a drawing opens without a word.
+            warn_other_projection: bool = false, PAGE_DESIGN => check_id("prefs.warn_other_projection");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
             /// With value stepping on, require keyboard focus as well as hover for the wheel.
