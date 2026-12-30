@@ -933,6 +933,80 @@ fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
     }
 }
 
+/// The wall is radius 50, 90 degrees round and 38 high. Its notch's front coordinates are
+/// (-30, 0), (-26, 2), (-27, 0). At the apex, dx travels dx/cos(a) round the cylinder,
+/// a = asin(26/50). The radius-13 corner arc's last end is below z = 0, although much of the
+/// arc is on the face. In developed coordinates every point is exactly 13 from the apex.
+/// The mirrored notch and a radius-4 arc halfway up the wall exercise both directions and
+/// a neighbouring arc whose entire support already fitted on the original wall.
+#[test]
+fn a_cylinders_corner_arc_is_fitted_on_its_support_before_the_face_cuts_it() {
+    use crate::surface::cone::Cone;
+
+    let k = Kernel::default();
+    let mut cylinder = Cone::new_cylinder_bounded(
+        Point3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        50.0,
+        45.0,
+        135.0,
+        38.0,
+        false,
+        false,
+        false,
+    );
+    cylinder.make_nurb(&k).unwrap();
+    let surface = Surface::from(cylinder);
+    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+    let a = det::asin(26.0 / 50.0);
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    for mirror in [-1.0, 1.0] {
+        let around = Vec3::new(mirror * ca, sa, 0.0);
+        let radial = Vec3::new(-mirror * sa, ca, 0.0);
+        let from = (-around * 2.0 + Vec3::Z * (4.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, incoming normal: {e}"));
+        let to = (around * 2.0 - Vec3::Z * (1.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, outgoing normal: {e}"));
+        let turn = det::acos(from.dot(to));
+        let toward = (to - from * from.dot(to))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, turn direction: {e}"));
+        for (height, radius, leaves) in [(2.0, 13.0, true), (19.0, 4.0, false)] {
+            let case = format!("mirror {mirror}, height {height}, radius {radius}");
+            let center = radial * 50.0 + Vec3::Z * height;
+            let arc = geodesic_arc(&k, &surface, &domain, center, from, to, radius, 1e-7)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(arc.worst <= 1e-7, "{case}: {}", arc.worst);
+            for station in 0..=64 {
+                let t = turn * f64::from(station) / 64.0;
+                let direction = from * det::cos(t) + toward * det::sin(t);
+                let angle = radius * direction.dot(around) / 50.0;
+                let want = radial * (50.0 * det::cos(angle))
+                    + around * (50.0 * det::sin(angle))
+                    + Vec3::Z * (height + radius * direction.z);
+                let got = arc
+                    .curve
+                    .evaluate_point(&k, t)
+                    .unwrap_or_else(|e| panic!("{case}, station {station}: {e}"));
+                assert!(
+                    got.distance(want) <= 1e-6,
+                    "{case}, station {station}: {got:?} vs {want:?}"
+                );
+            }
+            if leaves {
+                let end = arc
+                    .curve
+                    .evaluate_point(&k, turn)
+                    .unwrap_or_else(|e| panic!("{case}, last station: {e}"));
+                assert!(end.z < 0.0, "mirror {mirror}: {end:?}");
+            }
+        }
+    }
+}
+
 /// On the sphere of radius 10 the arc of radius 3 about (10, 0, 0) lies on the small circle 0.3
 /// rad round that point (geodesics are great circles): every point 10 from the centre and
 /// `10 cos 0.3` along the x axis. From north (+z) to +y the short way is the quarter.

@@ -104,7 +104,7 @@ pub use stub::import::{
     records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
     set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_of_design, step_import_selection_shared,
     step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
-    step_import_unchecked, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+    step_import_unchecked, step_read_callout_text, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -195,10 +195,10 @@ pub use modelling::{
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, further_ends, kept_ends_to_meet, loft, loft_regions,
     loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
     mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, room_of, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body,
-    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, steps_ahead, steps_alone,
-    steps_left, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume,
-    swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, room_of, rounds_left_on_edges, shell, shell_outward, shell_with_walls,
+    sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+    steps_ahead, steps_alone, steps_left, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts,
+    swept_volume, swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::StepsAhead;

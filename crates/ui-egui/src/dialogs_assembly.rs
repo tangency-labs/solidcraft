@@ -154,7 +154,10 @@ const MOVES: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub enum Asm {
-    FromBodies,
+    FromBodies {
+        /// The features and sketches that built each body go into its component too (#37135).
+        history: bool,
+    },
     NewComponent {
         name: String,
         activate: bool,
@@ -580,7 +583,7 @@ impl JointForm {
 impl Asm {
     pub fn title(&self) -> &'static str {
         match self {
-            Asm::FromBodies => "cmd.component_from_bodies",
+            Asm::FromBodies { .. } => "cmd.component_from_bodies",
             Asm::NewComponent { .. } => "NEW COMPONENT",
             Asm::Joint(j) if j.editing.is_some() => "EDIT JOINT",
             Asm::Joint(j) if j.as_built => "AS-BUILT JOINT",
@@ -611,7 +614,7 @@ impl Asm {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
     let (asm, inputs) = match id {
-        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
+        "component.from_bodies" => (Asm::FromBodies { history: false }, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
         "component.create" => (
             Asm::NewComponent { name: String::new(), activate: true },
             vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
@@ -2228,11 +2231,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
     let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
     let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let mut select_all = false;
             host.show([
                 Field::hint("body_hint", tr!(app, "ui.components_from_bodies_hint")),
                 Field::action("select_all", tr!(app, "ui.select_all"), true, &mut select_all),
+                Field::toggle("history", tr!(app, "ui.components_from_bodies_history"), history)
+                    .with_help(tr!(app, "ui.components_from_bodies_history_hint")),
             ]);
             if select_all && let Some(input) = inputs.first_mut() {
                 // Transfers take definition names, rather than the names of repeated placements.
@@ -4180,12 +4185,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     };
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), sel_items(inputs, 0));
             if bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
             }
-            cmd("component.from_bodies", json!({ "bodies": bodies }))
+            let mut p = json!({ "bodies": bodies });
+            if *history {
+                p["history"] = json!(true);
+            }
+            cmd("component.from_bodies", p)
         }
         Asm::NewComponent { name, activate } => {
             let picked = sel_items(inputs, 0);

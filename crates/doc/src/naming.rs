@@ -2144,6 +2144,29 @@ pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
         .map(|(d, i)| (i, d))
 }
 
+/// The faces that meet at the vertex of `b` nearest `at`, within the body's pick reach; empty when
+/// none is, and for a mesh body. Reads the edges alone and names nothing, so what follows the
+/// pointer can ask it at every frame.
+pub fn faces_at_vertex(b: &ModelBody, at: Vec3) -> Vec<usize> {
+    if b.body.is_mesh() || !at.is_finite() {
+        return Vec::new();
+    }
+    let topology = b.body.topology();
+    let ends = |e: usize| topology.edge_vertices(e).into_iter().flatten().map(|v| v as usize);
+    let used = |e: &usize| !topology.edge_faces(*e).is_empty();
+    let reach = (b.body.size() * 2e-3).max(1e-3);
+    let nearest = (0..topology.edge_count())
+        .flat_map(|e| ends(e).map(move |v| (e, v)))
+        .filter_map(|(e, v)| Some((b.body.vertex_point(v)?.dist(at), e, v)))
+        .filter(|(d, e, _)| d.is_finite() && *d <= reach && used(e))
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, _, vertex)) = nearest else { return Vec::new() };
+    let mut faces: Vec<usize> = (0..topology.edge_count()).filter(|e| ends(*e).any(|v| v == vertex)).flat_map(|e| topology.edge_faces(e)).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    faces
+}
+
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none
 /// does). Resolve against the exact trimmed faces: a display chord can put a point near a round
 /// rim nearer the adjacent wall and save that wall's name instead. A side made from several sketch
