@@ -1815,29 +1815,18 @@ fn a_contour_line_beside_a_tangent_arc_needs_room_for_its_bend_alone() {
     assert!(said.contains("the contour line `l2` is 3.5 mm long, but the bends at its ends need 4 mm"), "{said}");
 }
 
-/// A design whose contour flange has a line too short for its bends, saved with a body by a release
-/// that built one (#44468): opened, that body is kept, and the open says the flange is refused and
-/// why. The U's middle line is 9 long. Its bends of radius 2.5, each taking 2.5 of it, made the
-/// saved body; at the radius 5 the file asks for they need 10. Undo shows the design without it.
+/// #44468: a Z saved by 0.77.0, its middle line 5 long where its two bends need 6.5, so that they
+/// run through each other in the saved body: nothing is left of the middle wall, as if the line were
+/// 6.5 long. Opened, the design keeps that body, and says that the flange is refused and why. Undo
+/// shows the design without it.
 #[test]
-fn a_contour_flange_saved_with_a_line_too_short_for_its_bends_is_kept_and_says_why() {
-    use super::super::open_kept_tests::{opened_both_ways, with_stale_model};
-    let dir = tempfile::tempdir().unwrap();
-    let (s, refused) = bent_lines(&[[0.0, 20.0], [0.0, 0.0], [9.0, 0.0], [9.0, 20.0]], json!({"radius": "2.5 mm"}));
-    assert_eq!(refused, None);
-    let want = bent_volume(49.0, &[(FRAC_PI_2, 2.5, 2.5); 2], 30.0);
-    let saved = s.model.saved(&s.doc).unwrap();
-    let mut doc = (*s.doc).clone();
-    let flange = doc.features.last().unwrap().id;
-    match doc.feature_mut(flange).map(|f| &mut f.kind) {
-        Some(solidcraft_doc::FeatureKind::SheetContour { radius, .. }) => *radius = Some("5 mm".into()),
-        other => panic!("{other:?}"),
-    }
-    let path = with_stale_model(dir.path(), "short-line.sc", &doc, &saved);
-    let why = "the contour line `l2` is 9 mm long, but the bends at its ends need 10 mm";
-    let says_why = |s: &Session| s.model.result(flange).and_then(|r| r.error.as_deref()).is_some_and(|e| e.contains(why));
-    for (mut s, said) in opened_both_ways(&path) {
-        assert!(said.contains("came out differently") && said.contains(why), "{said}");
+fn a_contour_flange_saved_by_0_77_0_with_a_line_too_short_for_its_bends_is_kept_and_says_why() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/contour-short-line-0.77.0.sc");
+    let want = bent_volume(46.5, &[(FRAC_PI_2, 2.5, 2.5), (FRAC_PI_2, 2.5, 4.0)], 30.0);
+    let why = "the contour line `l1` is 5 mm long, but the bends at its ends need 6.5 mm";
+    let says_why = |s: &Session| s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains(why)));
+    for (mut s, said) in super::super::open_kept_tests::opened_both_ways(&path) {
+        assert!(said.contains(why), "{said}");
         assert!(says_why(&s), "{:?}", s.model.results);
         assert_eq!((s.model.state().bodies.len(), s.kept_as_saved().len()), (1, 1), "{said}");
         let got = exact_volume(&s);
