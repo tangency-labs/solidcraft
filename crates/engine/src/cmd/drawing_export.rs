@@ -24,7 +24,7 @@ use crate::drawing_pictures::SheetPictures;
 use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, ViewOmission, sheet_id};
 use crate::params::bad;
 use crate::schema::drawing_check::Finding;
-use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
+use crate::schema::drawing_export::{ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -242,11 +242,10 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             if !DPI.contains(&dpi) {
                 return Err(bad(CMD, "`dpi` is 25 to 2400"));
             }
-            let colour = match (paper, request.colour) {
-                (None, colour) => colour.unwrap_or_default().into(),
-                (Some(paper), None | Some(ExportColour::Rgb)) => PngColour::On(paper),
-                (Some(_), Some(_)) => return Err(bad(CMD, "a blue `paper` is rgb: `grey`, `black_white` and `transparent` are for white paper")),
-            };
+            if request.colour.is_some_and(|colour| !request.paper.takes(colour)) {
+                return Err(bad(CMD, "a blue `paper` is rgb: `grey`, `black_white` and `transparent` are for white paper"));
+            }
+            let colour = paper.map_or_else(|| request.colour.unwrap_or_default().into(), PngColour::On);
             Some(PngOptions { dpi, colour })
         }
         ExportFormat::Dxf => {

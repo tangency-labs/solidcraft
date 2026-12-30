@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_export.blue_paper_note": "Blue paper is always in color. Grayscale, black and white and a transparent background need white paper.",
+    "ui.drawing_export.colour": "Color",
+    "ui.drawing_export.colour_black_white": "Black and white",
+    "ui.drawing_export.colour_grey": "Grayscale",
+    "ui.drawing_export.colour_rgb": "In color",
+    "ui.drawing_export.colour_transparent": "In color, transparent background",
+    "ui.drawing_export.dpi_range": "A picture has {min} to {max} dpi.",
+    "ui.drawing_export.own_each": "Each sheet's own",
+    "ui.drawing_export.page": "Page {number}",
+    "ui.drawing_export.pdf_selected": "One page for each selected sheet, in this order. The drawing keeps its own order.",
+    "ui.drawing_export.pixels": "{width} × {height} pixels",
+    "ui.drawing_export.size": "Size",
+    "ui.drawing_export.started_again": "The choices for the other drawing don't apply here. Choose the sheets for this one.",
+    "ui.drawing_export.too_many_pixels": "At {dpi} dpi a side is longer than {max} pixels. Choose a lower resolution."
+  },
+  "de": {
+    "ui.drawing_export.blue_paper_note": "Blaues Papier ist immer farbig. Graustufen, Schwarzweiß und ein transparenter Hintergrund brauchen weißes Papier.",
+    "ui.drawing_export.colour": "Farbe",
+    "ui.drawing_export.colour_black_white": "Schwarzweiß",
+    "ui.drawing_export.colour_grey": "Graustufen",
+    "ui.drawing_export.colour_rgb": "Farbig",
+    "ui.drawing_export.colour_transparent": "Farbig, transparenter Hintergrund",
+    "ui.drawing_export.dpi_range": "Ein Bild hat {min} bis {max} dpi.",
+    "ui.drawing_export.own_each": "Wie im jeweiligen Blatt",
+    "ui.drawing_export.page": "Seite {number}",
+    "ui.drawing_export.pdf_selected": "Eine Seite je ausgewähltem Blatt, in dieser Reihenfolge. Die Zeichnung behält ihre eigene.",
+    "ui.drawing_export.pixels": "{width} × {height} Pixel",
+    "ui.drawing_export.size": "Größe",
+    "ui.drawing_export.started_again": "Die Auswahl für die andere Zeichnung gilt hier nicht. Wählen Sie die Blätter für diese Zeichnung.",
+    "ui.drawing_export.too_many_pixels": "Bei {dpi} dpi ist eine Seite länger als {max} Pixel. Wählen Sie eine niedrigere Auflösung."
+  }
+}

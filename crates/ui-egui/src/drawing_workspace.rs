@@ -62,6 +62,10 @@ pub struct State {
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
+    /// The session and the drawing the Export panel was last drawn for, and whether it dropped what
+    /// was chosen for another one: said until the next choice.
+    export_of: Option<(u64, u64)>,
+    export_again: bool,
     /// The choices of the last export in this session: the panel opens with them. Kept when the
     /// drawing workspace closes, unlike `export`.
     export_last: Option<export::ExportForm>,
@@ -1910,9 +1914,23 @@ pub(crate) fn inspector_title(app: &SolveApp) -> &str {
 
 pub(crate) fn inspector_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
     let top = ui.next_widget_position().y;
-    let body = egui::ScrollArea::vertical().id_salt("drawing_inspector").min_scrolled_height(0.0).show(ui, |ui| panel_fields(app, ui));
+    let height = scrolled_fields(app, ui, egui::ScrollArea::vertical().id_salt("drawing_inspector").min_scrolled_height(0.0));
+    crate::panel_runtime::report_content_extent(ui, top, height, false);
+}
+
+/// The panel's fields in `area`, scrolled where they don't fit, with Export's buttons held below them.
+/// Returns the height all of it takes.
+fn scrolled_fields(app: &mut SolveApp, ui: &mut egui::Ui, area: egui::ScrollArea) -> f32 {
+    let exporting = app.drawing_workspace.placement.is_none() && app.drawing_workspace.options == Some(Tool::Export);
+    let available = ui.available_height();
+    let action = exporting.then(|| export::footer(app, ui)).flatten();
+    let footer = (available - ui.available_height()).max(0.0);
+    let body = area.show(ui, |ui| panel_fields(app, ui));
     publish_body(&body);
-    crate::panel_runtime::report_content_extent(ui, top, body.content_size.y, false);
+    if action.is_some_and(|action| export::finish(app, action)) {
+        close_panel(app);
+    }
+    body.content_size.y + footer
 }
 
 /// The panel's scrolling body, for scenarios: a click on a Sheet Settings handle scrolled out of it
@@ -1941,8 +1959,7 @@ fn panel_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
     }
     ui.separator();
-    let body = egui::ScrollArea::vertical().show(ui, |ui| panel_fields(app, ui));
-    publish_body(&body);
+    scrolled_fields(app, ui, egui::ScrollArea::vertical());
 }
 
 /// `add` inset by the panel's standard margin, without a frame of its own (the panel draws it).
@@ -1991,9 +2008,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
-        if export::panel(app, ui) {
-            close_panel(app);
-        }
+        export::panel(app, ui);
     } else if placing_dimension(app) {
         dimension::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {

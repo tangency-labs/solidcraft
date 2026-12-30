@@ -1041,7 +1041,7 @@ fn mark_limit(typed: &str) -> Option<f64> {
 }
 
 /// A resolution typed for the sheet's pictures: a number a sheet may have.
-fn picture_dpi(typed: &str) -> Option<f64> {
+pub(super) fn picture_dpi(typed: &str) -> Option<f64> {
     parse_number(typed).filter(|value| (MIN_DPI..=MAX_DPI).contains(value))
 }
 
@@ -1338,6 +1338,19 @@ fn size_name(size: PaperSize) -> String {
         PaperSize::Legal => tr!("ui.drawing_panel.legal").to_owned(),
         other if PaperSize::GOST_EXTENDED.contains(&other) => format!("{other:?}").replace('x', " × "),
         other => format!("{other:?}"),
+    }
+}
+
+/// A sheet's paper in few words: its size's name and which way it lies, a custom size its sides as
+/// they lie.
+pub(super) fn paper_caption(sheet: solidcraft_engine::geom::drawing_sheet::Sheet) -> String {
+    match (sheet.size, sheet.size_mm()) {
+        (SheetSize::Custom { .. }, Ok(size)) => format!("{} × {} mm", size.x, size.y),
+        (SheetSize::Custom { sides_mm: [a, b] }, Err(_)) => format!("{a} × {b} mm"),
+        (SheetSize::Standard(size), _) => {
+            let way = if sheet.orientation == Orientation::Portrait { tr!("ui.drawing_panel.portrait") } else { tr!("ui.drawing_panel.landscape") };
+            format!("{}, {way}", size_name(size))
+        }
     }
 }
 

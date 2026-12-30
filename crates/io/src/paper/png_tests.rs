@@ -119,6 +119,11 @@ fn a_sheet_is_its_size_at_the_dpi_and_records_it() {
     let a0 = scene(p(1189.0, 841.0), vec![]);
     let e = paper_png(&a0.prepare().unwrap(), PngOptions { dpi: 1500.0, colour: PngColour::Grey }, &NoPictures, Vec::new()).unwrap_err();
     assert!(e.to_string().contains("over the limit of 65536 px"), "{e}");
+    // Asked beforehand, the size is the written one and the refusal the same (#44728).
+    assert_eq!(png_pixels(p(210.0, 297.0), 300.0).unwrap(), report.pixels);
+    assert_eq!(png_pixels(p(297.0, 210.0), 50.0).unwrap(), [585, 414], "297 / 25.4 · 50 = 584.6 by 413.4");
+    assert_eq!(png_pixels(p(1189.0, 841.0), 1500.0).unwrap_err().to_string(), e.to_string());
+    assert!(png_pixels(p(210.0, 297.0), 24.0).is_err() && png_pixels(p(210.0, 297.0), f64::NAN).is_err());
 }
 
 /// The line and the fill land on their pixels: the line 10 rows deep round row 50 with round ends

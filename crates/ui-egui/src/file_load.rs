@@ -208,10 +208,10 @@ impl Request {
         format: &'static str,
         files: Vec<(u64, String)>,
         stamp: Option<bool>,
-        lines: serde_json::Map<String, Value>,
+        choices: serde_json::Map<String, Value>,
     ) -> Self {
         let mut request = Self::new(folder, Kind::ExportSheet);
-        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp, lines }));
+        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp, choices }));
         request
     }
     /// It adds what it reads to the active design.
@@ -316,8 +316,9 @@ struct SheetBatch {
     drawing: u64,
     format: &'static str,
     stamp: Option<bool>,
-    /// The line choices each sheet's export takes, as one file's would: `lines` and `line_colours`.
-    lines: serde_json::Map<String, Value>,
+    /// The choices each sheet's export takes, as one file's would: `lines` and `line_colours`, and a
+    /// PNG's `dpi`, `colour` and `paper`.
+    choices: serde_json::Map<String, Value>,
     files: Vec<(u64, String)>,
 }
 
@@ -2389,7 +2390,7 @@ fn compute_sheet_batch(
                 if let Some(stamp) = batch.stamp {
                     params["stamp"] = json!(stamp);
                 }
-                for (key, value) in &batch.lines {
+                for (key, value) in &batch.choices {
                     params[key.as_str()] = value.clone();
                 }
                 match session.execute("drawing.export", &params) {
@@ -5329,7 +5330,7 @@ M30
             .enumerate()
             .map(|(i, sheet)| (sheet.id, folder.join(format!("{}.{}", i + 1, format)).to_string_lossy().into_owned()))
             .collect();
-        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None, lines: Default::default() };
+        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None, choices: Default::default() };
         (session, batch)
     }
 
@@ -5384,7 +5385,7 @@ M30
     #[cfg(not(target_arch = "wasm32"))]
     fn land_batch_for_test(h: &mut crate::scenario::Harness, batch: &SheetBatch, job: Job, progress: Arc<Progress>) -> Value {
         let mut request =
-            Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp, batch.lines.clone());
+            Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp, batch.choices.clone());
         let (sender, response) = std::sync::mpsc::channel();
         request.reply = Some(sender);
         let before = h.app.session.doc.clone();
@@ -5473,7 +5474,7 @@ M30
                 format: batch.format,
                 files: batch.files[..1].to_vec(),
                 stamp: batch.stamp,
-                lines: batch.lines.clone(),
+                choices: batch.choices.clone(),
             };
             assert_batch_replies(failure.partial_result.as_ref().unwrap(), &written, &findings);
             let original_error = failure.text.clone();
