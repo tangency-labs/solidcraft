@@ -1660,9 +1660,12 @@ fn paste_new_takes_left_out_copies_along_where_the_pattern_does_not_pick_their_b
             row["skip_members"] = json!([markers.iter().find(|m| of_block(&m.member.2)).unwrap().member]);
             let id = run(&mut s, "solid.pattern.rectangular", row)["feature"].as_u64().unwrap();
             // As an edit that picks the pin alone leaves it.
-            let FeatureKind::Pattern { bodies, placements, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("a pattern") };
+            let row = s.doc_mut().feature_mut(id).unwrap();
+            let FeatureKind::Pattern { bodies, placements, .. } = &mut row.kind else { panic!("a pattern") };
+            let picked = bodies.clone();
             bodies.remove(0);
             placements.remove(0);
+            row.keep_pattern_names_with_sources(&picked);
             s.refresh();
         }
         let left_out = |s: &Session, component: u64| -> Vec<Vec<u64>> {

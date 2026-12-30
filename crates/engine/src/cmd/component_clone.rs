@@ -2777,22 +2777,27 @@ fn picked_placements_into_copy(
     // A left-out copy with no path may be of a body picked at the design's own root or without a placement.
     let mut at_root: BTreeSet<&str> = BTreeSet::new();
     for (body, path) in picked.iter().zip(placements.iter_mut()) {
-        if let Some(body) = bodies.get(body.as_ref())
+        if bodies.contains_key(body.0.as_str())
             && let Some(new) = copied(path)
         {
             if path.is_empty() {
-                at_root.insert(body);
+                at_root.insert(body.0.as_str());
             }
             *path = new;
         }
     }
-    let FeatureKind::Pattern { pattern, .. } = kind else { return };
+    let (FeatureKind::Pattern { pattern: old, .. }, FeatureKind::Pattern { pattern, .. }) = (old, kind) else { return };
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members: originals, .. }) = old;
     let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
     | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
-    for member in skip_members {
-        if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
-            && bodies.values().any(|new| *new == body.0)
+    for (member, original) in skip_members.iter_mut().zip(originals) {
+        // The body by its old name: a copied one may have taken the new name of one that is gone.
+        if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, .. }) = &original.2
+            && let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2
+            && bodies.contains_key(body.0.as_str())
             && (!path.is_empty() || at_root.contains(body.0.as_str()))
             && let Some(new) = copied(path)
         {
