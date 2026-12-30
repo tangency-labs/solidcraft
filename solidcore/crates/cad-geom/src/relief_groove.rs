@@ -337,26 +337,33 @@ pub fn section(n: &Numbers) -> Result<Section, Refusal> {
     let lift = t1.min(((n.room - width) * sa / ca).max(0.0));
     let start = (big + lift, width + lift * ca / sa);
     // E's tool closes at the shaft's corner on the shoulder's face; the flank of F, G and H meets
-    // the shoulder's face at its top.
-    let close = if form.has_face_depth() {
-        top
-    } else {
-        (big, 0.0)
-    };
+    // the shoulder's face at its top. When custom numbers put `top` inside the shaft (`g < t1`),
+    // step out along `y = 0` to `(big, 0.0)` first so the closing line stays in the air.
+    let step_out = form.has_face_depth() && top.0 < big - tol;
     let mut points = vec![start];
     points.extend(inner);
-    points.push(close);
+    let mut roles = if form.has_floor() {
+        vec![Role::Runout, Role::Floor, Role::Flank]
+    } else {
+        vec![Role::Runout, Role::Flank]
+    };
+    if form.has_face_depth() {
+        points.push(top);
+        if step_out {
+            points.push((big, 0.0));
+            roles.push(Role::Flank);
+        }
+    } else {
+        points.push((big, 0.0));
+    }
+    roles.push(Role::Outside);
     if signed_area(&points) <= 0.0 {
         return Err(Refusal::TooDeep);
     }
-    let roles = if form.has_floor() {
-        vec![Role::Runout, Role::Floor, Role::Flank, Role::Outside]
-    } else {
-        vec![Role::Runout, Role::Flank, Role::Outside]
-    };
     let vec2 = |p: P| Vec2::new(p.0, p.1);
     let tool = Loop2::polygon(&points.iter().map(|p| vec2(*p)).collect::<Vec<_>>());
-    // The finished outline: the runout from the round face, the floor, the round, the flank.
+    // The finished outline: the runout from the round face, the floor, the round, the flank (and
+    // the step out along the shoulder's face when the flank emerges inside the shaft).
     let leaves = (big, width);
     let mut outline = Vec::new();
     if form.has_floor() {
@@ -388,6 +395,12 @@ pub fn section(n: &Numbers) -> Result<Section, Refusal> {
             a: vec2(flank_touch),
             b: vec2(top),
         });
+        if step_out {
+            outline.push(Seg2::Line {
+                a: vec2(top),
+                b: vec2((big, 0.0)),
+            });
+        }
     }
     // Where the outline crosses the shoulder's face going up: on the round, where the round starts
     // on the shaft's side of the face; below the round face otherwise.
@@ -862,6 +875,75 @@ mod tests {
                 assert!(close(least, want, 1e-12), "{least}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Custom F, G and H grooves whose flank meets the shoulder's face inside the shaft (`g < t1`)
+    /// step out along `y = 0` to `(shaft_radius, 0.0)` so the closing `Role::Outside` segment
+    /// stays in the air (`x >= shaft_radius` at both ends) and the finished outline closes to
+    /// `(shaft_radius, 0.0)`.
+    #[test]
+    fn custom_low_flank_closes_through_shaft_corner_in_the_air() {
+        let low_cases = [
+            (Form::F, 15.0, 0.5, 2.0, 10.0, 0.05),
+            (Form::G, 15.0, 0.4, 1.2, 0.0, 0.2),
+            (Form::H, 15.0, 0.8, 2.0, 0.0, 0.05),
+        ];
+        for (form, big, r, t1, f, t2) in low_cases {
+            let n = Numbers {
+                shaft_radius: big,
+                room: 40.0,
+                shoulder_radius: big + 5.0,
+                ..numbers(form, r, t1, f, t2)
+            };
+            let s = made(&n);
+            let g = s.face_height.unwrap();
+            assert!(g < t1, "{form:?}: expected g < t1, got g={g}, t1={t1}");
+            assert_eq!(s.roles.len(), s.tool.segs.len(), "{form:?}");
+            let expected_roles = if form.has_floor() {
+                vec![
+                    Role::Runout,
+                    Role::Floor,
+                    Role::Flank,
+                    Role::Flank,
+                    Role::Outside,
+                ]
+            } else {
+                vec![Role::Runout, Role::Flank, Role::Flank, Role::Outside]
+            };
+            assert_eq!(s.roles, expected_roles, "{form:?}");
+            assert!(close(s.rise, 0.0, 1e-12), "{form:?}: rise");
+            assert!(close(s.reach, 0.0, 1e-12), "{form:?}: reach");
+            let pts: Vec<P> = s
+                .tool
+                .segs
+                .iter()
+                .map(|seg| match seg {
+                    Seg2::Line { a, .. } => (a.x, a.y),
+                    _ => panic!("the tool has only lines"),
+                })
+                .collect();
+            assert!(signed_area(&pts) > 0.0, "{form:?}: not counter-clockwise");
+            for (seg, &role) in s.tool.segs.iter().zip(&s.roles) {
+                if role == Role::Outside {
+                    let Seg2::Line { a, b } = *seg else {
+                        panic!("Outside must be a line");
+                    };
+                    assert!(a.x >= big && b.x >= big, "{form:?}: {a:?}->{b:?}");
+                    assert!(
+                        close(a.x, big, 1e-12) && close(a.y, 0.0, 1e-12),
+                        "{form:?}: {a:?}"
+                    );
+                }
+            }
+            let first = ends(&s.outline[0]);
+            assert!(same(first.from, (big, s.width)), "{form:?}: start");
+            for pair in s.outline.windows(2) {
+                let (a, b) = (ends(&pair[0]), ends(&pair[1]));
+                assert!(same(a.to, b.from), "{form:?}: gap");
+            }
+            let last = ends(s.outline.last().unwrap());
+            assert!(same(last.to, (big, 0.0)), "{form:?}: end {:?}", last.to);
         }
     }
 
