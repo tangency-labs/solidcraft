@@ -430,7 +430,7 @@ pub(in crate::cmd) fn body_names_from(s: &Session, at: usize) -> std::collection
 
 /// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
 /// are given with the feature's own settings.
-fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+pub(in crate::cmd) fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
     let members = match &f.kind {
         FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
         _ => None,
