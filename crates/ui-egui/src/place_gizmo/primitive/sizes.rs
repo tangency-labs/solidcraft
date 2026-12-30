@@ -436,14 +436,14 @@ impl<'a> Shape<'a> {
         self.add_round(["diameter", "radius"], self.centre()?, None, Range::ABOVE_ZERO)
     }
 
-    /// The outside and the top of the ring, which lies flat in its component. The ring stays open:
-    /// the major radius above the minor one.
+    /// The outside and the top of the ring, which lies flat in its component. Either radius may be
+    /// the larger one: a tube as wide as its ring or wider closes the hole.
     fn torus(&mut self) -> Option<()> {
         let (centre, axis) = (self.centre()?, apply_vector(&self.frame, Vec3::Z));
         let (major, minor) = (self.size("major"), self.size("minor"));
         let [outside, top] = ring_walls(centre, axis, (self.side)(centre, Some(axis))?, major, minor);
-        self.add("major", outside, Range { low: minor, ..Range::ABOVE_ZERO });
-        self.add("minor", top, Range { high: major, ..Range::ABOVE_ZERO });
+        self.add("major", outside, Range::ABOVE_ZERO);
+        self.add("minor", top, Range::ABOVE_ZERO);
         Some(())
     }
 }
