@@ -1587,15 +1587,25 @@ impl Body {
     /// and gives a topology to find them by, or imported the body for an operation on it
     /// ([`crate::held::imports`]); `None` otherwise, or for a face past the body's faces.
     pub(crate) fn held_face_ids(&self, kernel: &str, faces: &[usize]) -> Option<Vec<u64>> {
+        self.held_ids(kernel, faces, crate::topology::Numbering::face_id)
+    }
+
+    /// [`Body::held_face_ids`] of edges.
+    pub(crate) fn held_edge_ids(&self, kernel: &str, edges: &[usize]) -> Option<Vec<u64>> {
+        self.held_ids(kernel, edges, crate::topology::Numbering::edge_id)
+    }
+
+    /// The ids kernel `kernel` gives `items` by, `id` reading one of them.
+    fn held_ids(&self, kernel: &str, items: &[usize], id: fn(&crate::topology::Numbering, usize) -> Option<u64>) -> Option<Vec<u64>> {
         let numbering = match &self.record {
             RecordCell::Held(cell) if cell.body.backend().0 == kernel => cell.numbering()?,
             // A body `kernel` imported for an operation on it (solidcore's, or another kernel's):
             // that kernel's ids of its record's faces; none when it did not import it.
             RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) => {
-                return crate::held::imports::of(kernel, &self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
+                return crate::held::imports::of(kernel, &self.record).and_then(|own| items.iter().map(|&i| id(&own.numbering, i)).collect());
             }
         };
-        faces.iter().map(|&f| numbering.face_id(f)).collect()
+        items.iter().map(|&i| id(numbering, i)).collect()
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as

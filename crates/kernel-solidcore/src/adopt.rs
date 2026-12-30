@@ -152,6 +152,32 @@ pub fn wall(made: &solidcraft_kernel_api::HeldWall, kernel: &str) -> Result<(Bod
     }
 }
 
+/// Faces of `body` the registered kernel offset as one sheet
+/// ([`solidcraft_kernel_api::HeldKernel::offset_surface_joined`]), adopted as [`made_from`], with
+/// its notes of what it moved apart naming faces and edges by their indices in `body`.
+///
+/// # Errors
+/// A note names a face or an edge `body` doesn't have, or the history the kernel gives does not
+/// check.
+pub fn joined_offset(
+    made: Arc<dyn HeldBody>,
+    notes: Vec<solidcraft_kernel_api::HeldKeptApart>,
+    kernel: &str,
+    body: &Body,
+) -> Result<(Body, Vec<crate::OffsetKeptApart>)> {
+    let made = made_from(made, body)?;
+    if notes.is_empty() {
+        return Ok((made, Vec::new()));
+    }
+    let every = |count: usize| (0..count).collect::<Vec<_>>();
+    let faces = body.held_face_ids(kernel, &every(body.face_count())).unwrap_or_default();
+    let edges = body.held_edge_ids(kernel, &every(body.edge_count())).unwrap_or_default();
+    let place = |ids: &[u64], id: u64| ids.iter().position(|own| *own == id);
+    let notes = notes.into_iter().map(|note| note.renamed(|f| place(&faces, f), |e| place(&edges, e))).collect::<Option<_>>();
+    let unknown = || crate::KernelError::Failed(format!("the kernel {kernel} names a face or an edge of an offset that its body doesn't have"));
+    Ok((made, notes.ok_or_else(unknown)?))
+}
+
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
 /// (`made`), adopted as [`made_of`], with what solidcore's join keeps on its result: each face's
 /// construction source and whether it is unchecked, from the face of the piece it is (by the

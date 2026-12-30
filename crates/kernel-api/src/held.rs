@@ -1011,6 +1011,11 @@ pub struct HeldPrismEnds {
     pub tip: Vec<u64>,
 }
 
+/// Faces [`HeldKernel::offset_surface_joined`] moved apart though they were asked joined, by the
+/// kernel's ids. A reason of its own a kernel gives as [`crate::OffsetKeptApart::JOIN_FAILED`], with
+/// its words as the cause.
+pub type HeldKeptApart = crate::OffsetKeptApart<u64>;
+
 /// A straight wall a kernel made ([`HeldKernel::straight_wall`]).
 #[derive(Clone, Debug)]
 pub struct HeldWall {
@@ -1532,6 +1537,29 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _distance: f64,
         _tolerance: f64,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The faces `faces` of `body` (ids in its topology, each once) copied out as one surface body,
+    /// each onto its surface's offset by its own distance along its outward normal, as
+    /// [`HeldKernel::offset_surface`], but moved as one sheet: across a sharp edge they share, each
+    /// is extended until the offsets meet, or trimmed where they cross, so they still share the
+    /// edge. Neighbours meeting smoothly are sewn where the two offsets of their edge lie within
+    /// `tolerance`. Faces that share no edge stay apart. The router gives every face the same
+    /// distance today, never zero; a kernel may refuse distances that differ.
+    ///
+    /// Faces that can't be joined so are moved apart, as [`HeldKernel::offset_surface`] moves them,
+    /// and each such group is named in a note, never left out in silence. A kernel that doesn't
+    /// join across sharp edges refuses them by name. Faces that close up make a solid. Held by this
+    /// kernel, with its history over `[body]` (each face the offset of the face it came from).
+    /// `None`: the router runs solidcore's.
+    #[allow(clippy::type_complexity)]
+    fn offset_surface_joined(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[(u64, f64)],
+        _tolerance: f64,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<HeldKeptApart>), BackendError>> {
         None
     }
 

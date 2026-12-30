@@ -393,13 +393,16 @@ pub struct OffsetsCross {
 /// face different ways, or three share an edge), so these faces are offset each on its own, as
 /// [`OffsetCorners::Apart`] moves them. Said with the result, never silently, and never a
 /// refusal of what the face-by-face offset builds.
+///
+/// Faces and edges are named by `Id`: their indices in the body's order, or the ids of the kernel
+/// that holds the body ([`crate::HeldKeptApart`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OffsetKeptApart {
+pub struct OffsetKeptApart<Id = usize> {
     /// The picked faces moved apart, by index in the body's face order.
-    pub faces: Vec<usize>,
+    pub faces: Vec<Id>,
     /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
     /// `EndpointMismatch`, ...), those of a step of it that failed, or
-    /// [`Self::FACE_VANISHES`] (a face its neighbours' offsets trim away, or one turned inside
+    /// [`OffsetKeptApart::FACE_VANISHES`] (a face its neighbours' offsets trim away, or one turned inside
     /// out). The note's text says it in the user's.
     pub defect: String,
     /// The step of the construction that could not join them ("the raw offset surface (S2)",
@@ -407,7 +410,7 @@ pub struct OffsetKeptApart {
     pub stage: Option<String>,
     /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
     /// none for a gap S2's closedness check found, or a face left with nothing. For
-    /// [`Self::JOIN_FAILED`], the error's own words.
+    /// [`OffsetKeptApart::JOIN_FAILED`], the error's own words.
     pub cause: Option<String>,
     /// Beside a gap S2's closedness check found: the kind of the failure that left an unmoved
     /// copy of a face there unextended (`offset_folds`, ...). Context, not the gap's proved
@@ -415,9 +418,27 @@ pub struct OffsetKeptApart {
     pub unextended: Option<String>,
     /// A face of the body beside the gap (the face trimmed away), where the construction names
     /// one.
-    pub face: Option<usize>,
+    pub face: Option<Id>,
     /// The body's edge at the gap, where the construction names one.
-    pub edge: Option<usize>,
+    pub edge: Option<Id>,
+}
+
+impl<Id> OffsetKeptApart<Id> {
+    /// The same note with each face named as `face` names it and each edge as `edge` does. `None`
+    /// where one of them has no name there.
+    pub fn renamed<To>(self, face: impl Fn(Id) -> Option<To>, edge: impl Fn(Id) -> Option<To>) -> Option<OffsetKeptApart<To>> {
+        let Self { faces, defect, stage, cause, unextended, face: beside, edge: at } = self;
+        let faces = faces.into_iter().map(&face).collect::<Option<_>>()?;
+        let beside = match beside {
+            Some(id) => Some(face(id)?),
+            None => None,
+        };
+        let at = match at {
+            Some(id) => Some(edge(id)?),
+            None => None,
+        };
+        Some(OffsetKeptApart { faces, defect, stage, cause, unextended, face: beside, edge: at })
+    }
 }
 
 impl OffsetKeptApart {

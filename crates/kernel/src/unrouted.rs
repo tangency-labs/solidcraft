@@ -709,7 +709,8 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 }
 
 /// [`solidcraft_kernel_solidcore::offset_surface_with`], marking the OffsetFaces operation's
-/// family used, as [`offset_surface`] does.
+/// family used, as [`offset_surface`] does. Asked first of the kernel holding the body, for the
+/// faces as one sheet or, moved apart, as [`offset_surface`] asks; else solidcore's.
 pub fn offset_surface_with(
     body: &Body,
     faces: &[usize],
@@ -717,9 +718,26 @@ pub fn offset_surface_with(
     tolerance: f64,
     corners: OffsetCorners,
 ) -> Result<(Body, Vec<OffsetKeptApart>)> {
-    let _ = which(OpKind::OffsetFaces);
-    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
-    solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners)
+    let op = OpKind::OffsetFaces;
+    let _ = which(op);
+    let picks = || solidcraft_kernel_solidcore::offset_surface_picks(body, faces, distance, tolerance);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let (body_held, kernel) = (*held.first()?, k.backend().0);
+        let ids = adopt::face_ids(body, kernel, &picks().ok()?)?;
+        // Copies of the faces have no corner to join.
+        let made = if corners == OffsetCorners::Apart || distance == 0.0 {
+            k.offset_surface(body_held, &ids, distance, tolerance)?.map(|made| (made, Vec::new()))
+        } else {
+            let faces: Vec<(u64, f64)> = ids.into_iter().map(|id| (id, distance)).collect();
+            k.offset_surface_joined(body_held, &faces, tolerance)?
+        };
+        Some(made.map(|(made, notes)| (made, notes, kernel)))
+    };
+    let adopt = |(made, notes, kernel)| adopt::joined_offset(made, notes, kernel, body);
+    if let Some(made) = crate::surface_ops::held_as(&[body], op.name(), || picks().map(drop), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners))
 }
 
 /// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
