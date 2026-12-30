@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
+use solidcraft_engine::io::vfs;
 use solidcraft_engine::render::image_orientation;
 
 use super::{Gallery, MAX_AGENT_PICTURES, MAX_PICTURE_BYTES, attach, markdown};
@@ -211,11 +212,12 @@ impl Picture {
         }
     }
 
-    /// Read the file of a [`Self::linked`] picture, once.
-    pub(super) fn read(&self, ctx: &egui::Context) {
+    /// Read the file of a [`Self::linked`] picture, once. `folders`: where the agent may read without
+    /// asking.
+    pub(super) fn read(&self, ctx: &egui::Context, folders: &[PathBuf]) {
         if let Source::Kept { path: Some(path), .. } = &self.source {
-            let path = Arc::clone(path);
-            self.fill(ctx, move || read_linked(&path));
+            let (path, folders) = (Arc::clone(path), folders.to_vec());
+            self.fill(ctx, move || read_linked(&path, &folders));
         }
     }
 
@@ -358,9 +360,15 @@ pub(super) fn decode_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
-/// The bytes of a picture file a tool's result links, reduced when they are too big to keep.
-fn read_linked(path: &str) -> Option<Vec<u8>> {
-    let bytes = markdown::readings(path).find_map(|path| attach::read_picture_file(Path::new(&path)))?;
+/// The bytes of a picture file a tool's result links, reduced when they are too big to keep. One
+/// that turns out to be on a network share is read only in `folders`.
+fn read_linked(path: &str, folders: &[PathBuf]) -> Option<Vec<u8>> {
+    let scope = OnceLock::new();
+    let bytes = markdown::readings(path).find_map(|path| {
+        let real = std::fs::canonicalize(path).ok()?;
+        let refused = in_named_share(&real, || scope.get_or_init(|| scope_of(folders))) == Some(false);
+        if refused { None } else { attach::read_picture_file(&real) }
+    })?;
     if bytes.len() <= MAX_PICTURE_BYTES { Some(bytes) } else { attach::reduced(&decode_picture(&bytes)?) }
 }
 
@@ -539,7 +547,7 @@ impl AnswerPictures {
             self.folders.clone_from(&folders);
         }
         self.waiting = false;
-        let unasked = Arc::new(Unasked { folders, resolved: OnceLock::new(), asked: self.asked.clone() });
+        let unasked = Arc::new(Unasked { folders, scope: OnceLock::new(), asked: self.asked.clone() });
         for file in self.answers.values_mut().flat_map(|answer| &mut answer.files).filter(|file| file.found.is_none()) {
             let (found, missing) = (Arc::new(OnceLock::new()), Found::Picture(Picture::missing(&file.path, &file.note)));
             file.found = Some(Arc::clone(&found));
@@ -597,18 +605,35 @@ impl AnswerPictures {
     }
 }
 
+/// `folders` as the agent's commands have them (docs/mcp.md): only one the user named opens the
+/// network share it is on, and one that leads to a share it does not name is left out.
+fn scope_of(folders: &[PathBuf]) -> vfs::PathScope {
+    let temp = std::env::temp_dir();
+    let (temp, given): (Vec<_>, Vec<_>) = folders.iter().cloned().partition(|folder| *folder == temp);
+    let (own, named) = solidcraft_engine::recovery::own_and_named(given);
+    vfs::PathScope::of_agent(own.into_iter().chain(temp), named)
+}
+
+/// Whether the resolved path `real` lies in a folder of `scope`, when it is on a network share;
+/// `None` for a file on this computer.
+fn in_named_share<'a>(real: &Path, scope: impl FnOnce() -> &'a vfs::PathScope) -> Option<bool> {
+    let real = real.to_string_lossy();
+    vfs::network_host(&real).map(|_| scope().check(&real).is_ok())
+}
+
 /// Where a picture file an answer names is drawn without asking.
 struct Unasked {
     folders: Vec<PathBuf>,
-    resolved: OnceLock<Vec<PathBuf>>,
+    scope: OnceLock<vfs::PathScope>,
     asked: HashSet<PathBuf>,
 }
 
 impl Unasked {
     fn look_for(&self, path: &str, note: &str) -> Option<Found> {
         let real = markdown::readings(path).find_map(|path| std::fs::canonicalize(path).ok())?;
-        let folders = self.resolved.get_or_init(|| self.folders.iter().filter_map(|folder| std::fs::canonicalize(folder).ok()).collect());
-        Some(if drawn_unasked(&real, folders, &self.asked) { Found::Picture(Picture::named(&real, path, note)) } else { Found::Asks(real) })
+        let scope = self.scope.get_or_init(|| scope_of(&self.folders));
+        let unasked = drawn_unasked(&real, scope.roots(), &self.asked) || in_named_share(&real, || scope) == Some(true);
+        Some(if unasked { Found::Picture(Picture::named(&real, path, note)) } else { Found::Asks(real) })
     }
 }
 
@@ -638,6 +663,19 @@ mod tests {
         assert!(drawn("/sent/photo.png") && !drawn("/sent/other.png"), "a file sent by path, not its folder");
         assert!(drawn("/home/asked.png") && !drawn("/home/other.png") && !drawn("/home/asked.png/in.png"), "the one path asked for");
         assert!(!drawn("/workshop/a.png"), "a folder's name is not a prefix");
+    }
+
+    /// A path on this computer may still lead to a network share: there only a folder the user named
+    /// counts, as for the agent's commands.
+    #[test]
+    fn a_file_on_a_network_share_is_read_only_in_a_named_folder() {
+        let scope = scope_of(&[std::env::temp_dir()]);
+        for shared in [r"\\?\UNC\nas\private\a.png", r"\\nas\private\a.png"] {
+            assert_eq!(in_named_share(Path::new(shared), || &scope), Some(false), "{shared}");
+        }
+        let local = std::fs::canonicalize(std::env::temp_dir()).unwrap().join("a.png");
+        assert_eq!(in_named_share(&local, || panic!("a file on this computer needs no folder")), None);
+        assert!(drawn_unasked(&local, scope.roots(), &HashSet::new()));
     }
 
     #[test]
@@ -737,7 +775,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("sc-big-linked-{}.bmp", std::process::id()));
         image::DynamicImage::new_rgb8(2200, 1100).save(&file).unwrap();
         assert!(std::fs::metadata(&file).unwrap().len() > MAX_PICTURE_BYTES as u64);
-        let kept = read_linked(&file.to_string_lossy()).unwrap();
+        let kept = read_linked(&file.to_string_lossy(), &[]).unwrap();
         assert!(kept.len() <= MAX_PICTURE_BYTES);
         assert_eq!(upright_size(Cursor::new(kept.as_slice())), Some([2048, 1024]));
         std::fs::remove_file(&file).unwrap();

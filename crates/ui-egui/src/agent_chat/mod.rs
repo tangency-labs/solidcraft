@@ -1445,9 +1445,13 @@ impl AgentChat {
     /// Start reading the pictures that are to come; a new reading of a file that differs takes the
     /// place of the earlier one.
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_pictures(&mut self, ctx: &egui::Context) {
+    fn read_pictures(&mut self, ctx: &egui::Context, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy) {
+        if self.coming.is_empty() {
+            return;
+        }
+        let folders = coding_agent_folders(self, preferences, policy);
         let (coming, read): (Vec<_>, Vec<_>) = std::mem::take(&mut self.coming).into_iter().partition(|(picture, _)| {
-            picture.read(ctx);
+            picture.read(ctx, &folders);
             picture.coming()
         });
         self.coming = coming;
@@ -4197,22 +4201,28 @@ fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
         .any(|root| real.starts_with(&root))
 }
 
+/// The folders and files a coding agent may read without asking in `chat`.
+#[cfg(not(target_arch = "wasm32"))]
+fn coding_agent_folders(chat: &AgentChat, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy) -> Vec<std::path::PathBuf> {
+    let mut folders = bridge_allow_paths(if policy.locks("ai_permissions") { &[] } else { &preferences.agent_allowed_paths });
+    folders.push(std::env::temp_dir());
+    #[cfg(unix)]
+    folders.push("/tmp".into());
+    folders.extend(chat.by_path.iter().cloned());
+    folders
+}
+
 /// The folders and files the chat's agent may read without asking: the pictures its answers name
 /// there are drawn by themselves.
 #[cfg(not(target_arch = "wasm32"))]
 fn picture_folders(app: &SolveApp) -> Vec<std::path::PathBuf> {
-    let (chat, allowed) = (&app.agent_chat, &app.preferences.agent_allowed_paths);
+    let chat = &app.agent_chat;
     if chat.running_kind == Some(agents::Kind::Acp) {
-        let mut folders = bridge_allow_paths(if app.policy.locks("ai_permissions") { &[] } else { allowed });
-        folders.push(std::env::temp_dir());
-        #[cfg(unix)]
-        folders.push("/tmp".into());
-        folders.extend(chat.by_path.iter().cloned());
-        return folders;
+        return coding_agent_folders(chat, &app.preferences, &app.policy);
     }
     let covered =
         |key: &str| agents::mode_in_force(app, &chat.running_id) == agents::Mode::All || agents::always_allowed_in_force(app, &chat.running_id, key);
-    if gate::reads_picture_unasked(covered) { bridge_allow_paths(allowed) } else { Vec::new() }
+    if gate::reads_picture_unasked(covered) { bridge_allow_paths(&app.preferences.agent_allowed_paths) } else { Vec::new() }
 }
 
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
@@ -5176,7 +5186,7 @@ fn poll_background_events(
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    chat.read_pictures(ctx);
+    chat.read_pictures(ctx, preferences, policy);
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
     turn_ended
@@ -5499,7 +5509,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.agent_chat.read_pictures(ctx);
+        app.agent_chat.read_pictures(ctx, &app.preferences, &app.policy);
         if app.agent_chat.transcript_cache.answer_pictures.open() {
             let folders = picture_folders(app);
             app.agent_chat.transcript_cache.answer_pictures.find(ctx, folders);

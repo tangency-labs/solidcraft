@@ -7816,7 +7816,7 @@ fn picture_after(chat: &mut AgentChat, event: Event) -> Picture {
     chat.on_event(event);
     let (ctx, began) = (egui::Context::default(), std::time::Instant::now());
     while !chat.coming.is_empty() && began.elapsed() < std::time::Duration::from_secs(20) {
-        chat.read_pictures(&ctx);
+        chat.read_pictures(&ctx, &Default::default(), &Default::default());
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     agent_pictures(chat).pop().and_then(|mut of| of.pop()).expect("a picture")
@@ -8018,7 +8018,7 @@ fn a_window_picture_that_arrives_cut_is_shown_from_the_one_taken() {
         chat.on_event(tool_event(id, None));
         chat.on_event(Event::CutPicture { id: id.into(), head: file[..file.len() / 2].to_vec() });
         while !chat.coming.is_empty() {
-            chat.read_pictures(&ctx);
+            chat.read_pictures(&ctx, &app.preferences, &app.policy);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         agent_pictures(chat).pop().unwrap()
