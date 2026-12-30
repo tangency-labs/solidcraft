@@ -3668,6 +3668,14 @@ fn wall_of(s: &Session, part: u64) -> (u64, String) {
     (wall.id, named.clone())
 }
 
+/// The sketch of rib or web `id`.
+fn sketch_of(s: &Session, id: u64) -> u64 {
+    match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Rib { sketch, .. } => sketch.0,
+        _ => unreachable!(),
+    }
+}
+
 /// The ribs and webs copied below, each with the volume it adds to the 8000 mm³ plate. A wall in
 /// the sketch plane is 2 thick about z = 0.5, so 1.5 of it stands on the plate and all 2 of it
 /// beside it. Along the normal it is 2 wide and `depth` high, from the sketch down to the plate.
@@ -3745,7 +3753,9 @@ fn a_copied_rib_and_its_original_change_apart() {
                 _ => unreachable!(),
             };
             let before = unmet(&s);
-            s.execute("timeline.redefine", &json!({"feature":id,"params":{"thickness":2}})).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut params = json!({"sketch":s.doc.feature(sketch_of(&s, id)).unwrap().name,"curves":["l1"],"thickness":2});
+            params.as_object_mut().unwrap().extend(wall.as_object().unwrap().clone());
+            s.execute("timeline.redefine", &json!({"feature":id,"command":cmd,"params":params})).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(unmet(&s), before, "{what}");
             assert_eq!(before, if changed == new { vec![part] } else { Vec::new() }, "{what}");
             near(volume(&mut s, changed), 8000.0 + adds);
@@ -3785,7 +3795,7 @@ fn a_copied_rib_keeps_its_pattern_and_goes_into_its_own_design() {
         let (mut s, part) = ribbed_plate("solid.rib", &json!({"depth":5,"operation":operation}));
         run(&mut s, "component.activate", json!({"component":part}));
         let (wall, _) = wall_of(&s, part);
-        run(&mut s, "pattern.rectangular", json!({"features":[wall],"direction":"Y","count":3,"spacing":8}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":[wall],"dir1":[0,1,0],"count1":3,"spacing1":8}));
         run(&mut s, "component.activate", json!({"component":0}));
         let built = volume(&mut s, part);
         near(built, 8000.0 + 3.0 * 20.0 * 5.0 * 1.5);
