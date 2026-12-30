@@ -26,10 +26,13 @@ const ADAPTER_IDENT: &str = "solidcraft_kernel_solidcore";
 /// Why the readers of a file may pass: no kernel is asked to read one yet.
 const READS: &str = "solidcore reads every file; a design on another kernel refuses the body where it would come in";
 
+/// Why the tools of 3D curves may pass.
+const CURVES: &str = "curves with no body, for a split the router runs";
+
 /// The makers the router may pass on as they are: the path the app would call them by, and why.
 pub const ALLOWED: &[(&str, &str)] = &[
-    ("curves3d_on_faces", "curves with no body, for a split the router runs"),
-    ("curves3d_tool", "curves with no body, for a split the router runs"),
+    ("curves3d_on_faces", CURVES),
+    ("curves3d_tool", CURVES),
     ("encoded_identity", "a body's weak identity, which holds no body"),
     ("exact::body_from_exact", "measures the exact exchange: the CLI's `exact_corpus` example"),
     ("iges_import", READS),
@@ -42,6 +45,8 @@ pub const ALLOWED: &[(&str, &str)] = &[
     ("records_import_shared", READS),
     ("records_import_shared_with_workers", READS),
     ("records_noted", READS),
+    ("splitface::curves3d_on_faces", CURVES),
+    ("splitface::curves3d_tool", CURVES),
     ("step_import", READS),
     ("step_import_of_design", READS),
     ("step_import_selection_shared", READS),
@@ -62,6 +67,17 @@ struct Module {
 fn test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("test") || (a.path().is_ident("cfg") && matches!(&a.meta, syn::Meta::List(l) if names(l.tokens.clone(), &|i| i == "test")))
+    })
+}
+
+/// Whether an item is there only in the build without solidcore: its stand-ins hide nothing in the
+/// build that has it.
+fn stub_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| match &a.meta {
+        syn::Meta::List(l) if l.path.is_ident("cfg") => {
+            l.tokens.to_string().chars().filter(|c| !c.is_whitespace()).eq("not(feature=\"solidcore\")".chars())
+        }
+        _ => false,
     })
 }
 
@@ -232,9 +248,9 @@ fn passed_on(router: &[Module], adapter: &Adapter) -> BTreeSet<String> {
         let mut from_adapter = Vec::new();
         for item in &m.items {
             match item {
-                syn::Item::Fn(f) => _ = own.insert(f.sig.ident.to_string()),
-                syn::Item::Mod(x) => _ = own.insert(x.ident.to_string()),
-                syn::Item::Use(u) => {
+                syn::Item::Fn(f) if !stub_only(&f.attrs) => _ = own.insert(f.sig.ident.to_string()),
+                syn::Item::Mod(x) if !stub_only(&x.attrs) => _ = own.insert(x.ident.to_string()),
+                syn::Item::Use(u) if !stub_only(&u.attrs) => {
                     let mut found = Vec::new();
                     leaves(&u.tree, "", &mut found);
                     for (path, name) in found {
@@ -330,7 +346,8 @@ mod tests {
 
     /// Seen: a maker re-exported at the adapter's root, one that gives a struct holding a body, one
     /// that gives an alias of a type of the interface made with a body, one in a public module, and one the router names itself. Not seen: a question, a private
-    /// function, a test's, a maker the router has a facade for and one it names without `pub`.
+    /// function, a test's, a maker the router has a facade for and one it names without `pub`. The stub build's
+    /// stand-ins of the same names (`sew`, `read`) hide none.
     #[test]
     fn a_maker_past_the_router_is_found() {
         let adapter = src(&[
@@ -347,7 +364,9 @@ mod tests {
             ("sew_tests.rs", "pub fn block() -> Body {}"),
             ("prism.rs", "pub fn prism() -> Body {} pub fn planes() -> usize {}"),
         ]);
-        let lib = "pub use solidcraft_kernel_solidcore::*; mod unrouted; pub use unrouted::guarded; pub mod named; use solidcraft_kernel_solidcore::hidden;";
+        let lib =
+            "pub use solidcraft_kernel_solidcore::*; mod unrouted; pub use unrouted::guarded; pub mod named; use solidcraft_kernel_solidcore::hidden;
+             #[cfg(not(feature = \"solidcore\"))] pub use stub::{sew, read};";
         let router = src(&[
             ("lib.rs", lib),
             ("unrouted.rs", "use solidcraft_kernel_solidcore::*; pub fn guarded() -> Vec<Body> {}"),

@@ -157,9 +157,9 @@ pub use stub::validation::{
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, bridge, chamfer_max_why, chamfer_sides_max_why,
     closed_loft, crown_loop_sheet, cut_to_next, dome, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
-    face_split_if_on_face, faces_crossed_from, faceted_boolean, fair_faces, fitted_nurbs_region_sheet, fitted_nurbs_sheet, half_space,
-    half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
-    loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
+    face_split_if_on_face, faces_crossed_from, faceted_boolean, fair_faces, fillet_max_each_removing, fitted_nurbs_region_sheet, fitted_nurbs_sheet,
+    half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips,
+    loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
     mesh_body, nurbs_region_sheet, nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to,
     offset_surface, offset_surface_with, offset_tool, paired_riser_rounds, patch_edges_across, patch_edges_report, patch_path, patch_region,
