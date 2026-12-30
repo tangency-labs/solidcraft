@@ -1236,6 +1236,44 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
 }
 
 #[test]
+fn locked_view_positions_survive_drag_previews_and_parent_moves() {
+    let (mut d, _, [front, right, _, _, _]) = lined();
+    d.locked_view_positions.insert(LockedView(right));
+    let before = d.clone();
+    for (id, break_alignment) in [(front, false), (right, false), (right, true)] {
+        let error = d.move_view(id, Vec2::new(340.0, 162.0), break_alignment).unwrap_err();
+        assert!(error.to_string().contains("locked position"));
+        assert_eq!(d, before);
+    }
+    d.move_view(front, Vec2::new(180.0, 150.0), false).unwrap();
+    d.check_locked_positions(&before).unwrap();
+    assert_eq!(d.view_centre(right).unwrap(), before.view_centre(right).unwrap());
+    d.locked_view_positions.remove(&LockedView(right));
+    d.move_view(right, Vec2::new(340.0, 150.0), false).unwrap();
+    d.check_locked_positions(&before).unwrap();
+    d.locked_view_positions.insert(LockedView(right));
+    assert!(d.check_locked_positions(&before).is_err());
+}
+
+#[test]
+fn locked_view_positions_round_trip_and_leave_with_the_view() {
+    let (mut d, _, front) = front();
+    let old = file(&d);
+    assert!(old.get("locked_view_positions").is_none());
+    assert!(!Drawing::from_value(old).unwrap().position_locked(front));
+    d.locked_view_positions.insert(LockedView(front));
+    let text = d.to_json().unwrap();
+    let read = Drawing::from_json(&text).unwrap();
+    assert!(read.position_locked(front));
+    assert_eq!(read.to_json().unwrap(), text);
+    let bad = refused(&d, |v| v["locked_view_positions"] = json!([ids::encode(front + 1)]));
+    assert!(bad.contains("locked view positions"), "{bad}");
+    d.remove_objects(&d.with_contents(vec![front]));
+    d.validate().unwrap();
+    assert!(file(&d).get("locked_view_positions").is_none());
+}
+
+#[test]
 fn thin_section_hatches_round_trip_by_view_id_and_leave_with_the_section() {
     let (mut d, mut ids, front) = front();
     let section = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());

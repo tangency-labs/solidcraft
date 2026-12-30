@@ -4329,6 +4329,9 @@ impl Session {
             d.refresh_fill_regions(&self.doc, &affected).map_err(|error| params::bad(cmd, error.to_string()))?;
         }
         d.validate().map_err(|e| params::bad(cmd, e.to_string()))?;
+        // Validate the whole staged change. A sheet transfer or a group edit can move a locked
+        // view indirectly, without going through the drag command.
+        d.check_locked_positions(open).map_err(|e| params::bad(cmd, e.to_string()))?;
         if d != **open {
             self.doc_mut().put_drawing(Arc::new(d));
         }
