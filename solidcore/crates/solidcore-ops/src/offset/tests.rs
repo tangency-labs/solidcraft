@@ -19563,13 +19563,13 @@ const SEAM: f64 = 0.6131;
 /// A cylinder of radius `r` and height `h` standing on `base` along z, its seam turned 0.6131 rad
 /// about its axis as SolidCraft's are.
 fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
-    seamed_cylinder(base, r, h, SEAM)
+    cylinder_with_seam_at(base, r, h, SEAM)
 }
 
 /// A cylinder of radius `r` and height `h` standing on `base` along z, its seam at the angle `seam`
 /// about its axis, from +x.
 #[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
-fn seamed_cylinder(base: [f64; 3], r: f64, h: f64, seam: f64) -> Body {
+fn cylinder_with_seam_at(base: [f64; 3], r: f64, h: f64, seam: f64) -> Body {
     let c = make_cylinder([0.0; 3], r, h).unwrap();
     let (s, k) = det::sin_cos(seam);
     c.transform(&[
@@ -20470,7 +20470,7 @@ fn reported_block_wrong(
     let want = outside - hollow;
     let what = format!("wall {wall}, {out:e} proud, seam at {seam}, far {far}");
     let post_x = if far { x - r + out } else { r - out };
-    let post = seamed_cylinder([post_x, post_y, 0.0], r, h, seam);
+    let post = cylinder_with_seam_at([post_x, post_y, 0.0], r, h, seam);
     let (b, o) = sloping_block_joined_with([x, y], z, &post, turn);
     let p = [x / 2.0, y / 2.0, mean];
     let top = [0, 1, 2].map(|j| p[0] * turn[0][j] + p[1] * turn[1][j] + p[2] * turn[2][j]);
