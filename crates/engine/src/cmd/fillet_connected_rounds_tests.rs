@@ -1016,7 +1016,7 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         let (x, y) = (8.018_636_363_540_313_f64, 11.476_126_126_411_692_f64);
         let ear = (16.5 - x) * (y + 5.55) + 4.6 * 11.1;
         let shared = 14.0 * 14.0 * y.det_atan2(x) - x * y;
-        let half_ball = 2.0 / 3.0 * PI * 0.85_f64.powi(3);
+        let half_ball = 2.0 / 3.0 * PI * 0.85 * 0.85 * 0.85;
         let want = 4.0 * (14.0 * 14.0 * PI - shared + ear) - half_ball;
         // a thousandth of the half ball, 1.2862
         assert!((vol - want).abs() < 1e-3 * half_ball, "expected {want} mm³, got {vol}");
