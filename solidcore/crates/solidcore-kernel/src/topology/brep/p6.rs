@@ -2445,7 +2445,13 @@ fn distribute_faceuses(
     // holds now, one side of each of its faces. Upstream fires at the inner shell. Where that is
     // the old one, it still holds the pieces to place: the rays then hit the piece they start on,
     // fail, and leave the split half made, one solid's outside in a shell with another's inside.
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), split.new_shell)?;
+    let as_upstream = k.caches.touching_as_upstream;
+    let closing = if as_upstream {
+        rays.inner
+    } else {
+        split.new_shell
+    };
+    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), closing)?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2461,7 +2467,9 @@ fn distribute_faceuses(
         // and upstream gave up there with the split half made: one solid's outside was left in
         // one shell with the other's inside.
         let fired = quiet_failure(side_of_first_edge(k, brep, ray_ctx, &mut target, fu))?;
-        let region = if let Ok((region, true)) = fired {
+        let region = if as_upstream {
+            fired?.0
+        } else if let Ok((region, true)) = fired {
             region
         } else {
             let mut piece = vec![fu];
@@ -2668,8 +2676,12 @@ fn nest_shells(
             // Not upstream (solidcraft#43775): where the shell touches the inner shell, its point
             // can lie on it, and the ray tells no side: another point of the shell is asked.
             let fired = quiet_failure(fired)?;
-            let on_target = quiet(target.holds_on_boundary(k, brep, point, brep_zone_tol))?;
-            let hit = if fired.is_ok() && on_target != Some(true) {
+            let as_upstream = k.caches.touching_as_upstream;
+            let told = as_upstream
+                || (fired.is_ok()
+                    && quiet(target.holds_on_boundary(k, brep, point, brep_zone_tol))?
+                        != Some(true));
+            let hit = if told {
                 fired?
             } else {
                 let members = brep.shell(shell_id)?.get_faceuses().unwrap_or_default();

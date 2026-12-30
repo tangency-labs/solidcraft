@@ -2664,14 +2664,13 @@ fn is_inner_shell_of_holding(
             // (not upstream) walls that lie on each other: the classification would keep one.
             // Such a ray answers also from a sliver: its crossings fit from region to region,
             // which they don't where one is missed or counted twice.
-            if let Some(crossings) = crossings_at_touching_walls(
-                k,
-                b,
-                ray_face_hits(b, solutions.as_slice())?,
-                source,
-                b.shell(id)?.region,
-                tol,
-            )? {
+            let crossings = if k.caches.touching_as_upstream {
+                None
+            } else {
+                let hits = ray_face_hits(b, solutions.as_slice())?;
+                crossings_at_touching_walls(k, b, hits, source, b.shell(id)?.region, tol)?
+            };
+            if let Some(crossings) = crossings {
                 if crossings.is_empty() {
                     found_solution = false;
                     continue;

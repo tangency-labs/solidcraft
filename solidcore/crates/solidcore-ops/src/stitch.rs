@@ -267,7 +267,9 @@ pub fn stitch_whole(
         }
         // a sewing tried for its order is no refusal of the one that is kept
         let (noted, failed) = (note(), failed_so_far());
-        let whole = unless_stopped(taken_sewn(k, &body, how))?;
+        // and its shells sorted as they were when the designs that name its faces were saved
+        let whole = k.with_touching_shells_as_upstream(|k| taken_sewn(k, &body, how));
+        let whole = unless_stopped(whole)?;
         note_back(noted);
         failure_back(failed);
         let whole = whole.and_then(|r| r.ok()).map(|(whole, _)| whole);
