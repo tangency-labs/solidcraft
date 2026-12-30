@@ -8917,6 +8917,7 @@ fn batch_dry_run_refuses_commands_that_write_part_files() {
         ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
         ("component.save_part", json!({"component": "Plate"})),
         ("component.split_all", json!({})),
+        ("file.export_parts", json!({"folder": dir.path().to_string_lossy()})),
     ] {
         let step = json!({"command": command, "params": params});
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));
@@ -10937,6 +10938,52 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
 }
 
+/// Named checkpoints of a design that is not the one shown: the bookmark is that design's, and the
+/// same name in another design does not replace it.
+#[test]
+fn bridged_checkpoints_belong_to_the_design_they_name() {
+    solidcraft_engine_app::install();
+    use std::sync::{Arc, Mutex};
+    // The tab shown, and the designs each restore reached.
+    let shown = Arc::new(Mutex::new("shown".to_string()));
+    let restored = Arc::new(Mutex::new(Vec::<(Value, Value)>::new()));
+    // The design each checkpoint was taken in.
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (app, log, took) = (shown.clone(), restored.clone(), taken.clone());
+    let next = Mutex::new(0u64);
+    let (addr, _) = scripted_app(move |req| {
+        let target = req["params"]["document"].as_str().map_or_else(|| app.lock().unwrap().clone(), str::to_owned);
+        match (req["method"].as_str(), req["params"]["command"].as_str()) {
+            (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": target, "revision": 1}}),
+            (Some("engine.execute"), Some("edit.checkpoint")) => {
+                took.lock().unwrap().push(target.clone());
+                let mut next = next.lock().unwrap();
+                *next += 1;
+                json!({"ok": true, "result": {"checkpoint": *next}})
+            }
+            (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+                log.lock().unwrap().push((json!(target), req["params"]["params"]["checkpoint"].clone()));
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+
+    tool(&mut s, "checkpoint", json!({"document": "a", "name": "base"}));
+    let made = tool(&mut s, "checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(made["checkpoints"], json!([{"name": "base", "checkpoint": 2}]), "{made}");
+    *shown.lock().unwrap() = "other".to_string();
+    tool(&mut s, "restore_checkpoint", json!({"document": "a", "name": "base"}));
+    tool(&mut s, "restore_checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(*restored.lock().unwrap(), vec![(json!("a"), json!(1)), (json!("b"), json!(2))]);
+
+    // The temporary checkpoint a section view goes back to is that design's too.
+    taken.lock().unwrap().clear();
+    raw_tool(&mut s, "cross_section", json!({"document": "b", "plane": "XY"}));
+    assert_eq!(*taken.lock().unwrap(), vec!["b".to_string()]);
+}
+
 /// A window with two saved designs, A (`tabs[0]`) and B, each with a box made since. The second
 /// value is the front one. What replaces the design behind is refused, as the app refuses it.
 type TwoSaved = std::sync::Arc<std::sync::Mutex<(Vec<Headless>, usize)>>;
@@ -12360,6 +12407,11 @@ fn run_script_builds_with_checked_steps_and_keeps_the_design() {
     assert!(steps[1..].iter().all(|s| s["line"] == 4 && s["command"] == "solid.hole" && s["delta"]["valid"] == true), "{r}");
     assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(5), Some(2)), "{r}");
     assert!(r.get("rolled_back").is_none(), "{r}");
+    // #40563: `steps: false` leaves out the steps that went well and nothing else.
+    let short = tool(&mut Server::new(Box::new(plain_headless())), "run_script", json!({"source": source, "steps": false}));
+    let mut same = r.clone();
+    same["steps"] = json!([]);
+    assert_eq!(short, same);
     let m = tool(&mut s, "measure", json!({}));
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
 }
@@ -12533,9 +12585,41 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
     assert_eq!(r["failed_step"]["line"], 4, "{r}");
     assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    // #40563: `steps: false` lists only that step, and stops there all the same when not allowed.
+    let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "dry_run": true, "steps": false}));
+    assert_eq!((r["steps"].as_array().map(Vec::len), r["commands"].as_u64()), (Some(1), Some(4)), "{r}");
+    assert!(r["steps"][0]["step"] == 4 && r["steps"][0]["delta"]["valid"] == false, "{r}");
+    let r = failed_script(&mut s, json!({"source": breaking, "steps": false}));
+    assert_eq!(r["failed_step"]["line"], 4, "{r}");
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
+/// that step. The block is held 5 mm off the plate by two distances, `G` and `10 mm - G`: at 8 mm
+/// they ask for 8 and 2, 6 mm apart.
+#[test]
+fn run_script_short_step_list_keeps_a_broken_joint() {
+    let source = "for (const [name, corner, size, height] of [['Plate', [0, 0, 0], 100, 10], ['Block', [30, 40, 50], 20, 20]] as any[]) {\n\
+        \x20 component.create({ name });\n\
+        \x20 solid.box({ length: size, width: size, height, corner });\n\
+        \x20 component.activate({ component: 'root' });\n\
+        }\n\
+        occurrence.ground({ occurrence: 'Plate', grounded: true });\n\
+        parameters.add({ name: 'G', expression: '5 mm' });\n\
+        const hold = (name: string, offset: string, z: number) => assembly.constraint.create({ type: 'distance', name, offset,\n\
+        \x20 a: { occurrence: 'Plate', face: [5, 5, 10] }, b: { occurrence: 'Block', face: [31, 41, z] } });\n\
+        hold('D1', 'G', 50);\n\
+        hold('D2', '10 mm - G', 15);\n\
+        parameters.change({ name: 'G', expression: '8 mm' }).mate_warnings.length";
+    let mut s = Server::new(Box::new(plain_headless()));
+    let r = tool(&mut s, "run_script", json!({"source": source, "steps": false}));
+    assert_eq!((r["ok"].as_bool(), r["value"].as_u64()), (Some(true), Some(1)), "{r}");
+    let steps = r["steps"].as_array().unwrap();
+    assert!(steps.len() == 1 && steps[0]["command"] == "parameters.change", "{r}");
+    let warning = steps[0]["delta"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("D2") && warning.contains("6.0000 mm"), "{r}");
 }
 
 /// `dry_run` measures every step and then puts the design back, and never writes a file: a command

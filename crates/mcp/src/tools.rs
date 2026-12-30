@@ -339,6 +339,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
                     "rollback_on_read_error": {"type": "boolean", "description": "Roll back prior edits when a pure read-only step fails (default true; pass false to keep valid edits after a trailing inspect.* error)"},
+                    "steps": {"type": "boolean", "description": "List every step (default true); false lists only steps with a problem or warning; all are still checked, unless `deltas` is false"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
@@ -636,6 +637,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "base_frame": string("usd physics: a joint origin on a part placed in the design itself; that part's link is written about the origin's point, its axes kept (default: the part's own frame)"),
                     "self_collision": {"type": "boolean", "description": "usd physics: whether an articulation's links collide with each other (default: not written, the simulator decides)"},
                     "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
                     "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
@@ -1523,8 +1525,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.set_cancel_flag(cancel);
     }
 
+    /// The design this call names, not the one the app shows: a checkpoint's bookmark, a rollback
+    /// and a picture's restore go by its id and revision.
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
-        self.inner.design_state()
+        self.inner.design_state_of(&self.document)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1536,8 +1540,12 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.disconnect();
     }
 
+    /// In the design this call names, whose checkpoint ids and revision the restore goes by.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.inner.take_internal_checkpoint()
+        if self.inner.in_process() {
+            return self.inner.take_internal_checkpoint();
+        }
+        crate::backend::held_checkpoint_by(|request| self.call("engine.execute", request))
     }
 
     fn save_camera(&mut self) -> Option<Value> {
@@ -2689,6 +2697,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "base_frame",
                     "tendons",
                 ],
             ),
@@ -3123,6 +3132,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "base_frame",
                     "tendons",
                 ],
             ),
@@ -3646,6 +3656,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.export_step"
             | "file.export_stl"
             | "file.export_3mf"
+            | "file.export_parts"
             | "file.export_obj"
             | "file.export_urdf"
             | "file.export_urdf_options"
