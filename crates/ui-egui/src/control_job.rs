@@ -158,6 +158,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_3mf",
     "file.export_mjcf",
     "file.export_obj",
+    "file.export_parts",
     "file.export_sdf",
     "file.export_step",
     "file.export_stl",
@@ -167,6 +168,25 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "frame.export_cope_dxf",
 ];
 
+/// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
+/// refused, so it lands no part drag's release ([`crate::joint_drag::land`]).
+pub(crate) fn refused_export(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    spec_id(id).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id))
+        && scope.zip(params.get("path").and_then(Value::as_str)).is_some_and(|(scope, path)| scope.check_new(path).is_err())
+}
+
+/// Whether `id`, answered on a copy, takes the design with the part where a release still computing
+/// puts it: an export that is not refused. `assembly.propagate` reads the designs on disk.
+fn takes_release(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) && id != "assembly.propagate" && !refused_export(id, params, scope)
+}
+
+/// Whether `req` runs [`refused_export`].
+pub(crate) fn is_refused_export(req: &ControlRequest, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).is_some_and(|(id, params)| refused_export(id, &params, scope))
+}
+
 /// Commands that only read the design, which can take long on a large one (a measure of every
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
@@ -175,6 +195,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
+    "annotation.graphics.read",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
@@ -202,6 +223,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
+    "inspect.undercuts",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -234,6 +256,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
@@ -476,10 +500,12 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.measure"
             | "inspect.check_body"
             | "inspect.machinability"
+            | "inspect.undercuts"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.value_at"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
@@ -585,6 +611,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "doc.info",
     "engine.commands",
     "engine.describe",
+    "annotation.graphics.read",
     "body.list",
     "body.topology",
     "browser.find",
@@ -1577,6 +1604,7 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.faces"
                 | "model.select"
                 | "inspect.machinability"
+                | "inspect.undercuts"
         )
 }
 
@@ -2195,7 +2223,7 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         // A file has the part where a release still computing puts it.
-        if writes_file {
+        if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
         }
         let mut copy = copy_session_for_read(&self.session, id);
@@ -3434,7 +3462,9 @@ fn answer_on_a_copy_for(
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     // A file has the part where a release still computing puts it.
-    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+    if takes_release(id, &params, scope.as_ref())
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
         log::warn!("a dragged part went back: {e}");
     }
     let mut copy = copy_session_for_read(&slot.session, id);
@@ -3976,7 +4006,16 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.undercuts",
+            "inspect.center_of_mass",
+            "inspect.value_at",
+            "assembly.mass_properties",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }

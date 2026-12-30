@@ -403,7 +403,7 @@ fn a_refused_round_names_a_size_that_builds() {
 /// ([`solidcore_ops::blend::session_refusal`]), one case per reason a SolidCraft blend of
 /// boxes and cylinders gives, each the kernel's or ops' own case of that reason
 /// (solidcore's `wr696_fit_sizes.rs`): the L's inner edge past its
-/// wall's top, a square top chamfered across, a bossed can's rim past the boss, both
+/// floor's far edge, a square top chamfered across, a bossed can's rim past the boss, both
 /// edges of a narrow end, a cube's corner. The collapsed offset's is solidcraft-kernel's
 /// `a_ball_as_wide_as_the_round_it_rolls_on_is_refused_saying_why`. ops' thin wall
 /// (`BreaksThrough`) builds with SolidCraft's fixes, and the rest reach SolidCraft only from
@@ -416,18 +416,19 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().det_cos(), r * 100f64.to_radians().det_sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
-        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
-        // reaches 0.14° past it (within the 0.5° angle tolerance), so it does not roll onto the
-        // wall's top edge (r 9 builds by edge contact per wr696_fit_sizes) and still refuses
+        // the floor beside the wall is 18 wide and the wall 8 high over it. Past 8 the round rolls
+        // onto the wall's top edge (tangency-labs/solidcraft#41435: from the first hair past it),
+        // and its rail on the floor runs `sqrt(r^2 - (r - 8)^2) = sqrt(16 r - 64)` from the wall:
+        // to the floor's far edge at r 24.25. At 30 it leaves the floor: refused, naming 24.25 less the margin
         (
             "l_wall",
             union(Shape::Box([0.0; 3], [20.0, 20.0, 2.0]), Shape::Box([0.0; 3], [2.0, 20.0, 10.0])),
             Blend::Round,
             vec![[2.0, 10.0, 2.0]],
-            8.0001,
+            30.0,
             R::RailLeavesFace,
             K::Radius,
-            [7.98, 8.0],
+            [24.23, 24.25],
         ),
         // the chamfers take the whole top of a 10 cube at its depth 5, less the margin, as
         // their distance (a can's rim chamfered across its top builds a cone, #17198). At 5

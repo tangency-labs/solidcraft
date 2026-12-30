@@ -2824,14 +2824,15 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
 
 /// [`reuse_path`], setting `read_only` on the reused session before switching to it when
 /// `read_only` is true so `switch` does not trigger unasked background link updates (#30071).
-/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308).
+/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308), and a
+/// design read-only only for that reason is writable again once its file is (#42728).
 pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bool) -> Result<bool, String> {
     solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
     // Imports create unsaved designs, rather than owning their source file.
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
         return Ok(false);
     }
-    let read_only = read_only || solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
+    let on_disk = solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
     let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
     let index = if matches(&app.session) {
         Some(app.docs.active)
@@ -2858,9 +2859,7 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         let Some(tab_id) = target_tab else {
             return Ok(false);
         };
-        if read_only {
-            set_tab_read_only(app, index);
-        }
+        set_tab_read_only(app, index, read_only, on_disk);
         if let Some(turn) = tool_turn.as_ref() {
             crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, tab_id);
         } else {
@@ -2871,18 +2870,30 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
     if app.file_picker_busy() {
         return Err("finish choosing a file before switching designs".into());
     }
-    if read_only {
-        set_tab_read_only(app, index);
-    }
+    let writable_again = set_tab_read_only(app, index, read_only, on_disk);
     switch(app, index);
+    if writable_again {
+        crate::open_elsewhere::say_writable_again(app);
+    }
     Ok(true)
 }
 
-fn set_tab_read_only(app: &mut SolveApp, index: usize) {
-    if index == app.docs.active || app.docs.slots.is_empty() {
-        app.session.read_only = true;
+/// Set the tab at `index` read-only when the open `asked` for it or its file is read-only `on_disk`.
+/// Otherwise look at the file of a tab that is read-only only for that again; whether the tab just
+/// became writable.
+fn set_tab_read_only(app: &mut SolveApp, index: usize, asked: bool, on_disk: bool) -> bool {
+    let session = if index == app.docs.active || app.docs.slots.is_empty() {
+        &mut app.session
     } else if let Some(slot) = app.docs.slots.get_mut(index).and_then(Option::as_mut) {
-        slot.session.read_only = true;
+        &mut slot.session
+    } else {
+        return false;
+    };
+    if asked || on_disk {
+        session.set_read_only(asked);
+        false
+    } else {
+        session.recheck_read_only()
     }
 }
 
@@ -2987,8 +2998,12 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
-/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab, and so
+/// does a command still computing for that design: a paste into it would land in the other one.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+    if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return false;
+    }
     if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
@@ -3120,9 +3135,9 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 }
 
 /// Both the window command and a queued open answer from the tab they found, which can
-/// be behind the one shown. Keep the path each caller used for its reply. `asked`: the open asked
-/// for read-only itself, so the disk is not given as the reason.
-pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<Value, String> {
+/// be behind the one shown. Keep the path each caller used for its reply. The disk is given as the
+/// reason only when it is: not for a design that an open asked to be read-only.
+pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
     use solidcraft_engine::schema::file::ReusedDesign;
     serde_json::to_value(ReusedDesign {
         path: path.to_owned(),
@@ -3133,7 +3148,7 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<
         reloaded: false,
         dirty: s.is_dirty(),
         read_only: s.read_only,
-        read_only_on_disk: !asked && s.read_only && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
+        read_only_on_disk: s.read_only_on_disk && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
     })
     .map_err(|e| format!("doc.open: {e}"))
 }
@@ -3155,7 +3170,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        return reused_open_reply(s, path, request_read_only);
+        return reused_open_reply(s, path);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -3552,28 +3567,34 @@ pub(crate) fn close_clean_tab(
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
-    // The turn closing the tab it works on goes on in the tab shown after the close, as when it
-    // shows that design first; otherwise the close would wait for the user to confirm it.
+    // The turn moves onto `then_activate` whenever its own request names it (like
+    // `document.activate`), or goes on in the tab shown after closing the tab it worked on.
     if let Some(turn) = own_turn
-        && app.agent_chat.is_busy_on_tab(tab_id)
+        && (activate_after.is_some() || app.agent_chat.is_busy_on_tab(tab_id))
     {
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
         switch(app, new_idx);
     }
+    let active_idx =
+        own_turn.and_then(|t| crate::agent_chat::turn_target_tab(app, t)).and_then(|tab| app.docs.tab_index(tab)).unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3637,10 +3658,15 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
+    let active_idx = crate::agent_chat::dispatching_turn(app)
+        .and_then(|t| crate::agent_chat::turn_target_tab(app, &t))
+        .and_then(|tab| app.docs.tab_index(tab))
+        .unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3751,6 +3777,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         // What it had computing goes with it: the blank design waits for none of it, nor is told
         // which of the closed one's links were broken.
         app.breaking_links.clear();
+        app.pastes.clear();
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
@@ -4571,6 +4598,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         Some("cancel") => answer_disk(app, DiskAnswer::Cancel),
         _ => {}
     }
+    crate::open_elsewhere::recheck_shown(app);
     let tabs: Vec<Value> = tabs_info(app)
         .into_iter()
         .zip(tab_drawings(app))
@@ -5284,10 +5312,11 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(tr!(app, "file.revert_missing", path = &path), true);
         return;
     }
-    let read_only = app.session.read_only;
+    // Read again: a file read-only on disk is seen as it is now, and the design keeps the reason.
+    let read_only = app.session.read_only && !app.session.read_only_on_disk;
     let active = app.docs.active;
     close(app, active, true);
     if read_only {
@@ -8399,14 +8428,14 @@ mod tests {
         h.app.home.open = false;
         let first = h.app.docs.views.active().id;
         let second = view_open(&mut h.app, ViewKind::Model, None, false);
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None });
         h.app.session.colored_components = Some(());
         assert!(view_activate(&mut h.app, first));
         assert!(h.app.session.colored_components.is_none());
         assert_eq!(h.app.session.analysis, None, "the first view never had the analysis");
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         assert!(view_activate(&mut h.app, second));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, first));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
@@ -8418,20 +8447,20 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let source = h.app.docs.views.active().id;
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         h.app.session.colored_components = Some(());
         let other = view_open(&mut h.app, ViewKind::Model, None, false);
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         h.app.session.colored_components = None;
         let copy = view_duplicate(&mut h.app, source).unwrap();
         assert_ne!(copy, source);
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, other));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
         assert!(h.app.session.colored_components.is_none());
         assert!(view_activate(&mut h.app, copy));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
     }
 
     #[test]
@@ -8441,7 +8470,7 @@ mod tests {
         let mut session = solidcraft_engine_app::session();
         session.execute("solid.cylinder", &serde_json::json!({"name": "Cylinder", "radius": 10, "height": 20})).unwrap();
         session.execute("inspect.curvature_comb", &serde_json::json!({"edges": [[10, 0, 20]], "density": 4})).unwrap();
-        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         session.colored_components = Some(());
         session.isocurves = vec![IsoPick { body: "Body1".into(), at: Vec3::ZERO, count: 4 }];
         let before = session.comb().unwrap();
@@ -8458,7 +8487,7 @@ mod tests {
         assert_eq!(comb.density, 4, "the requested comb settings remain available");
         assert_eq!(comb.picks.len(), 1);
         assert!(session.continuity.is_empty());
-        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(session.colored_components.is_some());
         assert_eq!(session.isocurves.len(), 1, "face picks are resolved against the current model");
     }
@@ -10337,7 +10366,7 @@ mod tests {
         h.app.session.path = Some(path.clone());
         revert(&mut h.app);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr"));
         assert!(!said.contains(&stitch), "{said}");
     }
 
@@ -10531,6 +10560,115 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `then_activate` names where the Assistant goes on. It changes the tab shown only when the
+    /// Assistant shows the tabs it opens; a client that is no Assistant turn still shows the one it names.
+    #[test]
+    fn an_assistant_working_behind_does_not_change_the_tab_shown_as_it_closes_one() {
+        for follows in [false, true] {
+            let mut a = app();
+            a.preferences.agent_shared_session = true;
+            a.preferences.agent_follow_opened_tabs = follows;
+            let mut first_bg = Session::default();
+            first_bg.mark_saved();
+            let id_first = first_bg.document_id.clone();
+            open_tab_behind(&mut a, first_bg).unwrap();
+            let tab_first = a.docs.slot(1).expect("first background slot").tab;
+
+            let mut working_bg = Session::default();
+            working_bg.mark_saved();
+            open_tab_behind(&mut a, working_bg).unwrap();
+            let tab_working = a.docs.slot(1).expect("a tab opened behind goes next to the one shown").tab;
+            let shown_tab = a.docs.active_tab();
+
+            a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+            let turn = a.agent_chat.active_turn().unwrap();
+            close_clean_tab(&mut a, tab_working, &json!({"then_activate": id_first}), Some(&turn)).unwrap();
+            assert_eq!(a.docs.current_tab(), if follows { tab_first } else { shown_tab }, "follows {follows}");
+            assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(a.agent_chat.target_tab(), Some(tab_first), "follows {follows}: turn goes on there");
+        }
+        let mut a = app();
+        let mut first_bg = Session::default();
+        first_bg.mark_saved();
+        let id_first = first_bg.document_id.clone();
+        open_tab_behind(&mut a, first_bg).unwrap();
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let extra_tab = a.docs.slot(1).expect("extra background slot").tab;
+        close_clean_tab(&mut a, extra_tab, &json!({"then_activate": id_first}), None).unwrap();
+        assert_eq!(a.session.document_id, id_first, "asked for by a client of its own");
+    }
+
+    #[test]
+    fn an_assistant_closing_behind_with_follow_off_replies_with_its_own_active_document_id() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let id_shown = a.session.document_id.clone();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        let id_working = working_bg.document_id.clone();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        let id_extra = extra_bg.document_id.clone();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let tab_extra = a.docs.slot(1).expect("extra background slot").tab;
+        let tab_working = a.docs.slot(2).expect("working background slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_extra, &json!({"document_id": id_extra}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.session.document_id, id_shown, "shown tab stays untouched");
+        assert_eq!(closed["document_id"], id_working, "reply follows the turn, not the shown tab: {closed}");
+        assert_eq!(closed["active_document_id"], id_working, "reply active_document_id follows the turn: {closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
+    }
+
+    #[test]
+    fn an_assistant_working_behind_closing_another_tab_moves_to_then_activate() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let shown_tab = a.docs.active_tab();
+
+        let mut target_bg = Session::default();
+        target_bg.mark_saved();
+        let id_target = target_bg.document_id.clone();
+        open_tab_behind(&mut a, target_bg).unwrap();
+
+        let mut closing_bg = Session::default();
+        closing_bg.mark_saved();
+        open_tab_behind(&mut a, closing_bg).unwrap();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let tab_working = a.docs.slot(1).expect("working slot").tab;
+        let tab_closing = a.docs.slot(2).expect("closing slot").tab;
+        let tab_target = a.docs.slot(3).expect("target slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_closing, &json!({"then_activate": id_target}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.docs.current_tab(), shown_tab, "shown tab does not move when Follow is off");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(a.agent_chat.target_tab(), Some(tab_target), "turn moves onto then_activate even when closing another tab");
+        assert_eq!(closed["document_id"], id_target, "{closed}");
+        assert_eq!(closed["active_document_id"], id_target, "{closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
     }
 
     /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown

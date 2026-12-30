@@ -419,6 +419,41 @@ fn face_normal_at_answers_through_solidcore() {
     assert_eq!(body.face_normal_at(0, Vec3::new(f64::NAN, 0.0, 0.0)).unwrap(), None);
 }
 
+#[test]
+fn face_normals_at_matches_single_queries_including_invalid_entries() {
+    let body = cube(10.0);
+    let on = Vec3::new(10.0, 3.0, -4.0);
+    let off = Vec3::new(11.0, 3.0, -4.0);
+    assert_eq!(body.face_normals_at(&[]).unwrap(), Vec::<Option<Vec3>>::new());
+    let mut queries: Vec<(usize, Vec3)> = (0..body.record().faces.len()).map(|f| (f, on)).collect();
+    queries.push((0, off));
+    queries.push((99, on));
+    queries.push((0, Vec3::new(f64::NAN, 0.0, 0.0)));
+    queries.push((0, Vec3::new(f64::INFINITY, 0.0, 0.0)));
+    let batched = body.face_normals_at(&queries).unwrap();
+    assert_eq!(batched.len(), queries.len());
+    for ((face, pt), got) in queries.iter().zip(&batched) {
+        let single = body.face_normal_at(*face, *pt).unwrap();
+        match (got, single) {
+            (Some(a), Some(b)) => assert!(a.dist(b) < 1e-12, "face {face}: {a:?} vs {b:?}"),
+            (None, None) => {}
+            other => panic!("face {face} at {pt:?}: {other:?}"),
+        }
+    }
+    assert_eq!(batched.iter().flatten().count(), 1, "{batched:?}");
+
+    // Cancellation propagates as Stopped consistently whether or not the ops form is cached.
+    let stop = crate::Stop::new();
+    stop.stop();
+    let uncached = cube(10.0);
+    let (stopped_uncached, stopped_cached) = stop.within(|| {
+        let token = solidcraft_smlib::stop::token().unwrap();
+        solidcore_ops::cancel::within(&token, || (uncached.face_normals_at(&[(0, on)]), body.face_normals_at(&[(0, on)])))
+    });
+    assert!(matches!(stopped_uncached, Err(crate::KernelError::Stopped(_))), "{stopped_uncached:?}");
+    assert!(matches!(stopped_cached, Err(crate::KernelError::Stopped(_))), "{stopped_cached:?}");
+}
+
 /// Principal curvatures signed by the outward normal, positive round the material: a cylinder
 /// of radius 5 reads [1/5, 0] on its side and 0 on its caps; a bore of radius 5 cut through a
 /// cube reads [0, -1/5]; a torus R20 r5 about z reads [1/5, 1/25] on its outer side, a saddle
@@ -592,4 +627,17 @@ fn a_stopped_job_stops_a_ray() {
     let alone = stop.within(|| body.face_hits_by_ray(o, d));
     assert!(matches!(alone, Err(KernelError::Stopped(_))), "{alone:?}");
     assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
+}
+
+/// A stop reaches the search for a point inside one face too, which calls solidcore-ops directly.
+#[test]
+fn a_stopped_job_stops_a_point_inside_a_face() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    // (asked once first, as for the ray above)
+    let inside = body.point_inside_face(0).unwrap();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let kept = stop.within(|| body.point_inside_face(0));
+    assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
+    assert_eq!(body.point_inside_face(0).unwrap(), inside);
 }
