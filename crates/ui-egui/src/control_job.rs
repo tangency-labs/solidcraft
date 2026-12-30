@@ -5883,6 +5883,7 @@ mod tests {
         let original_bodies = h.app.session.world_state().unwrap().bodies.len();
         let original_gen = h.app.session.doc_revision();
         let original_undo = h.app.session.undo.len();
+        let worker_recomputed_before = h.app.session.model.recomputed;
 
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.preferences.agent_off_thread = true;
@@ -5932,7 +5933,7 @@ mod tests {
         let req = twin.app.offload_control_into(&twin.ctx, req, JobTarget::App).expect("runs synchronously");
         twin.app.run_control(&twin.ctx, req);
         assert_eq!(
-            accepted_recomputed,
+            accepted_recomputed - worker_recomputed_before,
             twin.app.session.model.recomputed - twin_recomputed_before,
             "features evaluated once on the worker, never re-evaluated on the window thread"
         );
