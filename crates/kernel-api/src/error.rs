@@ -317,7 +317,10 @@ mod tests {
             "the operation failed: nothing to repair: SMLib takes the part, its check passes and it has no gaps or holes"
         );
         assert_eq!(words(HealFailure::Stopped.into()), "the operation failed: the heal was stopped");
-        assert_eq!(words(DomeRefusal::Holes.into()), "the operation failed: the face has holes, and a dome takes one outline");
+        assert_eq!(
+            words(DomeRefusal::Holes.into()),
+            "the operation failed: the face has holes, and a dome takes one outline or a ring between two concentric circles"
+        );
         assert_eq!(words(KernelError::Datum(DatumRefusal::ParallelPlanes)), "invalid input: the planes are parallel");
         let fold = |largest, at| words(KernelError::WallFolds { op: "shell".into(), largest, at });
         assert_eq!(

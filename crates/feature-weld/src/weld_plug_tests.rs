@@ -150,6 +150,17 @@ fn convex_and_concave_faces_add_and_take_the_dome() {
     }
 }
 
+/// A pin of radius 4 through the hole of radius 6, its top flush with the plate's: the clearance
+/// round it is a ring of 20 pi, which takes a dome (#24927) of `(pi / 4) A h` for a half ellipse.
+#[test]
+fn the_clearance_round_a_pin_takes_a_convex_face() {
+    let (plate, pin) = (upper(0.0, vec![round_hole()]), turned(4.0, -20.0, 4.0, T));
+    let (at, ring, h) = ([5.0, 0.0, 4.0], 20.0 * PI, 1.5);
+    close(volume(&weld(&plate, &pin, at, X, PlugStyle::default()).unwrap()), ring * T);
+    let convex = PlugStyle { face: PlugFace::Convex { height: h, shape: Some(DomeShape::Elliptical) }, ..PlugStyle::default() };
+    close(volume(&weld(&plate, &pin, at, X, convex).unwrap()), ring * T + PI / 4.0 * ring * h);
+}
+
 #[test]
 fn an_l_shaped_slot_fills_flush_but_takes_no_dome() {
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], -1.0], end: [b[0], b[1], -1.0] };
@@ -279,7 +290,7 @@ fn parts_that_overlap_under_the_hole_are_refused() {
 
 /// F12 ruling (19 Dec, guide TS03): a tab standing through its slot, its top flush with the
 /// plate's and nothing under the slot, is filled round: the clearance through the plate, one body,
-/// flush or partly; convex and concave are refused, as a dome takes one outline.
+/// flush or partly; convex and concave are refused, as no dome takes a ring between two rectangles.
 #[test]
 fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
     let plate = cut(cuboid([-50.0, -45.0, 34.0], [50.0, 45.0, 40.0]), cuboid([-20.8, -3.8, 33.0], [20.8, 3.8, 41.0]));

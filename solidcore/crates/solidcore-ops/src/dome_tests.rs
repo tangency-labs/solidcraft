@@ -307,6 +307,126 @@ fn a_dome_on_a_face_with_a_hole_is_refused() {
     );
 }
 
+/// A tube about the z axis moved to `at`: outer radius 10, bore 4, 12 high. With `turn`, each wall
+/// is four quarters, the bore's turned by that much against the outer ones.
+fn tube(at: [f64; 3], turn: Option<f64>) -> Body {
+    let wall = |r: f64, from: f64, z: f64, h: f64| {
+        let quarter = |i| quarter_arc([at[0], at[1]], r, from + f64::from(i) * FRAC_PI_2, z);
+        prism(&(0..4).map(quarter).collect::<Vec<_>>(), h)
+    };
+    let (outer, bore) = match turn {
+        Some(turn) => (
+            wall(10.0, 0.0, at[2], 12.0),
+            wall(4.0, turn, at[2] - 1.0, 14.0),
+        ),
+        None => (
+            make_cylinder(at, 10.0, 12.0).unwrap(),
+            make_cylinder([at[0], at[1], at[2] - 1.0], 4.0, 14.0).unwrap(),
+        ),
+    };
+    boolean(outer, bore, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #24927: a dome on the end of a tube, between circles of 10 and 4. Its section is a half ellipse
+/// 6 wide and `h` high, of area `(pi / 4) 6 h`, and its centroid goes round at 7: by Pappus the
+/// volume is `(pi / 4) A h` with `A = 84 pi`. The crown is `h` above the rims, which stay. The
+/// rims are one edge each, or four that start at other places round the bore than outside.
+#[test]
+fn a_dome_on_a_ring_is_a_half_ellipse_turned_about_its_axis() {
+    all_fixes();
+    let area = 84.0 * PI;
+    for at in [[0.0; 3], [1000.0, -300.0, 40.0]] {
+        for turn in [None, Some(0.0), Some(0.7)] {
+            for h in [0.5, 3.0, 20.0] {
+                let b = tube(at, turn);
+                let o = order(&b);
+                let top = flat_at(&b, &o, at[2] + 12.0);
+                let domed = dome(&b, &o, top, h, DomeShape::Elliptical, false)
+                    .unwrap_or_else(|e| panic!("{at:?} {turn:?} {h}: {e}"));
+                let exact = area * 12.0 + PI / 4.0 * area * h;
+                let got = volume(&domed);
+                assert!(
+                    (got - exact).abs() <= exact * 1e-9,
+                    "{at:?} {turn:?} {h}: {got} vs {exact}"
+                );
+                assert!((top_z(&domed) - (at[2] + 12.0 + h)).abs() <= 1e-9);
+                assert!(domed.is_manifold_solid().unwrap());
+                domed.check_solid().unwrap();
+            }
+        }
+    }
+}
+
+/// A spherical dome on the ring: the arc through both rims, `h` above them. At half the ring's
+/// width it is a half torus, `pi 3^2 / 2` going round at 7, the same as the elliptical one; lower,
+/// the segment of the circle of radius `r = (3^2 + h^2) / 2h`, of area
+/// `r^2 asin(3 / r) - 3 (r - h)`. Higher it would lean out over the rims, and is refused.
+#[test]
+fn a_spherical_dome_on_a_ring_is_a_piece_of_a_torus() {
+    all_fixes();
+    let b = tube([0.0; 3], None);
+    let o = order(&b);
+    let top = flat_at(&b, &o, 12.0);
+    for h in [1.0_f64, 3.0] {
+        let r = (9.0 + h * h) / (2.0 * h);
+        let segment = r * r * (3.0 / r).asin() - 3.0 * (r - h);
+        let exact = 84.0 * PI * 12.0 + 2.0 * PI * 7.0 * segment;
+        let domed = dome(&b, &o, top, h, DomeShape::Spherical, false).unwrap();
+        let got = volume(&domed);
+        assert!((got - exact).abs() <= exact * 1e-9, "{h}: {got} vs {exact}");
+        assert!((top_z(&domed) - (12.0 + h)).abs() <= 1e-9);
+        domed.check_solid().unwrap();
+    }
+    let err = dome(&b, &o, top, 3.01, DomeShape::Spherical, false).err();
+    assert!(
+        matches!(err, Some(Error::Dome(DomeRefusal::RingTooNarrow))),
+        "{err:?}"
+    );
+}
+
+/// The floor of a round groove 6 deep in a plate, between its walls of radius 10 and 4: the dome
+/// rises into the groove.
+#[test]
+fn a_dome_on_the_floor_of_a_round_groove_rises_between_its_walls() {
+    all_fixes();
+    let plate = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 20.0]).unwrap();
+    let groove = tube([0.0, 0.0, 14.0], None);
+    let b = boolean(plate, groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let floor = flat_at(&b, &o, 14.0);
+    let domed = dome(&b, &o, floor, 3.0, DomeShape::Elliptical, false).unwrap();
+    let area = 84.0 * PI;
+    let exact = 900.0 * 20.0 - area * 6.0 + PI / 4.0 * area * 3.0;
+    let got = volume(&domed);
+    assert!((got - exact).abs() <= exact * 1e-9, "{got} vs {exact}");
+    domed.check_solid().unwrap();
+}
+
+/// A bore 0.5 off the middle, and a second hole in the ring: no exact cap, so both are refused.
+#[test]
+fn a_dome_on_an_uneven_ring_is_refused() {
+    all_fixes();
+    let plate = || make_cylinder([0.0; 3], 10.0, 12.0).unwrap();
+    let drill = |b: Body, x: f64, r: f64| {
+        let hole = make_cylinder([x, 0.0, -1.0], r, 14.0).unwrap();
+        boolean(b, hole, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    for b in [
+        drill(plate(), 0.5, 4.0),
+        drill(drill(plate(), 0.0, 4.0), 7.0, 1.0),
+    ] {
+        let o = order(&b);
+        let top = flat_at(&b, &o, 12.0);
+        let err = dome(&b, &o, top, 2.0, DomeShape::Elliptical, false).err();
+        assert!(
+            matches!(err, Some(Error::Dome(DomeRefusal::Holes))),
+            "{err:?}"
+        );
+    }
+}
+
 #[test]
 fn a_teardrop_top_domed_matches_two_thirds_a_h() {
     all_fixes();

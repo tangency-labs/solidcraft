@@ -10447,6 +10447,41 @@ fn a_dome_on_a_box_top_adds_two_thirds_of_its_base_times_its_height_and_survives
     assert!((body_volume(&loaded, "Stock") - want).abs() < 1e-3, "{}", body_volume(&loaded, "Stock"));
 }
 
+/// #24927: a dome on the ring at the top of a flange's hub, round its bore: outside 30, bore 12, so
+/// the ring is 216 π mm². Its section is a half ellipse 9 wide and `h` high, which adds
+/// `(π / 4) · 216 π · h`. It is kept in a saved design, follows the bore's size, and a hole beside
+/// the middle is refused with the design as it was.
+#[test]
+fn a_dome_on_the_ring_round_a_bore_is_a_half_ellipse_turned_round_it() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"bore","expression":"12 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"diameter":60,"height":8,"body_name":"Flange"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,8],"diameter":30,"height":12,"operation":"join"}));
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,-1],"diameter":"bore","height":30,"operation":"cut"}));
+    let flange = |r: f64| PI * ((900. - r * r) * 8. + (225. - r * r) * 12.);
+    assert!(rel(body_volume(&s, "Flange"), flange(6.)) < 1e-9);
+    run(&mut s, "solid.dome", json!({"body":"Flange","face":[10.5,0,20],"height":12,"name":"Bulge"}));
+    let domed = |r: f64| flange(r) + PI / 4. * PI * (225. - r * r) * 12.;
+    let check = |s: &Session, r: f64| {
+        assert!(s.model.results.iter().all(|f| f.error.is_none()), "{:?}", s.model.results);
+        assert!(rel(body_volume(s, "Flange"), domed(r)) < 1e-9, "{} vs {}", body_volume(s, "Flange"), domed(r));
+        assert!((s.model.state().body("Flange").unwrap().body.exact_bounds().unwrap().max.z - 32.).abs() < 1e-6);
+    };
+    check(&s, 6.);
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 6.);
+    run(&mut s, "parameters.change", json!({"name":"bore","expression":"16 mm"}));
+    check(&s, 8.);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"diameter":30,"height":12,"body_name":"Hub"}));
+    run(&mut s, "solid.cylinder", json!({"base":[2,0,-1],"diameter":12,"height":30,"operation":"cut"}));
+    let before = s.doc.to_json();
+    let e = s.execute("solid.dome", &json!({"body":"Hub","face":[-10,0,12],"height":4}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("a ring between two concentric circles")), "{e:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// `dome-lens-cut-in-half-0.69.0.sc`, saved by the 0.69.0 release CLI: a lens of two arcs of half
 /// chord `c` and rise `s`, its tips rounded `f`, 2 high, with a dome of `h` on it, then everything
 /// at x > 0 cut away. The outline's arcs and rounds are pieces with different end weights, which

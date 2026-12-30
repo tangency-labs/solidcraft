@@ -29,6 +29,13 @@
 //! prove the sign. A span whose coefficients disagree is split in two, down to
 //! [`MAX_SUBDIVISIONS`]; a span still undecided there is refused as not star-shaped.
 //!
+//! On a ring, a face between two circles about one centre, the meridian runs on over the crown,
+//! midway between the rims, and down to the inner rim (#24927): the half ellipse
+//! `(1, 0) (1, h) (m, h) (q, h) (q, 0)` with `q` the inner radius over the outer and
+//! `m = (1 + q) / 2`, or the arc through the rims and the crown. `x` ends at `q`, so at `s = 1`
+//! the cap is the inner circle and there is no pole. By Pappus the elliptical one's volume is
+//! `(pi / 4) A h`.
+//!
 //! The volume of a dome is `(2/3) A h` for any star-shaped outline, because the section at
 //! height `h sin s` is the outline scaled by `cos s` about `C`.
 
@@ -55,7 +62,7 @@ use crate::topology::brep::p4::stitch_faces;
 use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::face::p2 as face_p2;
 use crate::topology::loopuse;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, FaceId, LoopId};
 use crate::{Result, SolidError};
 
 const OP: &str = "topology::brep::dome";
@@ -63,8 +70,33 @@ const OP: &str = "topology::brep::dome";
 /// The relative accuracy the face's centroid is asked for.
 const CENTROID_ACCURACY: f64 = 1e-12;
 
-/// The v-knots of the cap's rational quadratic meridian.
-const MERIDIAN_KNOTS: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+/// The v-knots of a rational quadratic meridian of one span, from the rim to the apex.
+const TO_APEX: [f64; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+/// Those of one of two spans, from the rim over the crown to the inner rim.
+const OVER_CROWN: [f64; 8] = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+
+/// The meridian of a cap: a rational quadratic from the rim, `(1, 0)`.
+struct Meridian {
+    /// Its control points `(x, y, w)`: `x` scales the outline about the centre, `y` is the height
+    /// along the normal.
+    points: Vec<[f64; 3]>,
+    knots: &'static [f64],
+}
+
+impl Meridian {
+    fn to_apex(points: [[f64; 3]; 3]) -> Meridian {
+        Meridian {
+            points: points.to_vec(),
+            knots: &TO_APEX,
+        }
+    }
+
+    /// Whether it ends at an inner rim rather than at the apex.
+    fn has_inner_rim(&self) -> bool {
+        self.points.last().is_some_and(|&[x, ..]| x > 0.0)
+    }
+}
 
 /// A homogeneous control point: its weighted coordinates `H` and its weight `w`.
 type HPoint = ([f64; 3], f64);
@@ -78,7 +110,8 @@ const MAX_SUBDIVISIONS: usize = 8;
 pub struct DomeCap {
     /// The cap as a sheet of one face per smooth run.
     pub sheet: Brep,
-    /// The apex, `h` above the centroid along the outward normal.
+    /// The apex, `h` above the centroid along the outward normal; on a ring, the middle of the
+    /// crown.
     pub apex: [f64; 3],
 }
 
@@ -103,7 +136,7 @@ struct Outline {
     /// The chained outline's pieces, each trimmed to its edge and turned to run on from the one
     /// before.
     pieces: Vec<BSplineCurve>,
-    /// The radius, when the outline is one whole circle about the centroid.
+    /// The radius, when the outline is one whole circle about the centre.
     circle_radius: Option<f64>,
 }
 
@@ -138,20 +171,38 @@ pub fn dome_cap(
     if !planar {
         return Ok(Err(DomeRefusal::NotPlanar));
     }
-    if face_p2::loops(b, f, false, None)?.len() != 1 {
-        return Ok(Err(DomeRefusal::Holes));
-    }
-    let (_area, centre) = face_centroid(k, b, f, CENTROID_ACCURACY)?;
-    let centre = point_of(centre);
+    let ring = match face_p2::loops(b, f, false, None)?.as_slice() {
+        [_] => None,
+        &[one, other] => match ring(k, b, one, other)? {
+            Some(ring) => Some(ring),
+            None => return Ok(Err(DomeRefusal::Holes)),
+        },
+        _ => return Ok(Err(DomeRefusal::Holes)),
+    };
+    let centre = match &ring {
+        Some(ring) => ring.centre,
+        None => point_of(face_centroid(k, b, f, CENTROID_ACCURACY)?.1),
+    };
     let normal = outward_normal(k, b, f)?;
-    let outline = match outline(k, b, f, centre, normal)? {
+    let rim = match &ring {
+        Some(ring) => Some(ring.rim),
+        None => face_p2::loops(b, f, false, None)?.first().copied(),
+    };
+    let Some(rim) = rim else {
+        return Ok(Err(DomeRefusal::OpenOutline));
+    };
+    let outline = match outline(k, b, rim, centre, normal)? {
         Ok(outline) => outline,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let meridian = match shape {
-        DomeShape::Elliptical => elliptical_meridian(height),
-        DomeShape::Spherical => match outline.circle_radius {
-            Some(radius) => spherical_meridian(radius, height),
+    let meridian = match (&ring, shape) {
+        (Some(ring), _) => match ring_meridian(ring, shape, height) {
+            Some(meridian) => meridian,
+            None => return Ok(Err(DomeRefusal::RingTooNarrow)),
+        },
+        (None, DomeShape::Elliptical) => Meridian::to_apex(elliptical_meridian(height)),
+        (None, DomeShape::Spherical) => match outline.circle_radius {
+            Some(radius) => Meridian::to_apex(spherical_meridian(radius, height)),
             None => return Ok(Err(DomeRefusal::SphericalNeedsCircle)),
         },
     };
@@ -168,7 +219,13 @@ pub fn dome_cap(
         };
         let down = meridian_curve(first, centre, normal, &meridian)?;
         let up = meridian_curve(last, centre, normal, &meridian)?;
-        cap_face(k, &mut sheet, surface, &pieces, &up, &down)?;
+        let mut inner = Vec::new();
+        if meridian.has_inner_rim() {
+            for piece in &pieces {
+                inner.push(inner_piece(piece, centre, normal, &meridian)?);
+            }
+        }
+        cap_face(k, &mut sheet, surface, (&pieces, &inner), &up, &down)?;
     }
     sheet.refresh_cached_topology();
     let tol = sheet.tolerance();
@@ -180,19 +237,76 @@ pub fn dome_cap(
     Ok(Ok(DomeCap { sheet, apex }))
 }
 
-/// The outline of the outer loop of `f`, its edges chained in order, each trimmed to its
+/// A face between two circles about one centre.
+struct RingFace {
+    centre: [f64; 3],
+    outer: f64,
+    inner: f64,
+    /// The loop of the outer circle.
+    rim: LoopId,
+}
+
+/// The ring two loops of a planar face bound. `None` when one is no whole circle, or their
+/// centres are apart by more than the body's tolerance.
+fn ring(k: &Kernel, b: &mut Brep, one: LoopId, other: LoopId) -> Result<Option<RingFace>> {
+    let tol = b.tolerance();
+    let (Some((c1, r1)), Some((c2, r2))) = (loop_circle(k, b, one)?, loop_circle(k, b, other)?)
+    else {
+        return Ok(None);
+    };
+    let off = sub(c1, c2);
+    let ((centre, outer, rim), inner) = if r1 >= r2 {
+        ((c1, r1, one), r2)
+    } else {
+        ((c2, r2, other), r1)
+    };
+    if dot(off, off).sqrt() > tol || outer - inner <= tol {
+        return Ok(None);
+    }
+    Ok(Some(RingFace {
+        centre,
+        outer,
+        inner,
+        rim,
+    }))
+}
+
+/// The centre and radius of the circle all edges of a loop lie on. The loop of a face closes, so
+/// they are the whole circle.
+fn loop_circle(k: &Kernel, b: &mut Brep, lp: LoopId) -> Result<Option<([f64; 3], f64)>> {
+    let mut circle: Option<([f64; 3], f64)> = None;
+    for e in loopuse::loop_edges(b, lp)? {
+        let Some(e) = e else {
+            return Ok(None);
+        };
+        let (curve, _) = edge_curve_copy(k, b, e)?;
+        let CurveKind::Ellipse(ell) = curve.kind() else {
+            return Ok(None);
+        };
+        let (centre, radius) = (point_of(ell.position.origin()), ell.radius_x);
+        let slack = radius * RADIUS_SLACK;
+        if (ell.radius_y - radius).abs() > slack {
+            return Ok(None);
+        }
+        let (c, r) = *circle.get_or_insert((centre, radius));
+        let off = sub(centre, c);
+        if dot(off, off).sqrt() > slack || (radius - r).abs() > slack {
+            return Ok(None);
+        }
+    }
+    Ok(circle)
+}
+
+/// The outline of the loop `lp`, its edges chained in order, each trimmed to its
 /// interval and turned to run on from the one before. Refused as not star-shaped when `g` does
 /// not keep one strict sign over every edge.
 fn outline(
     k: &mut Kernel,
     b: &mut Brep,
-    f: FaceId,
+    lp: LoopId,
     centre: [f64; 3],
     normal: [f64; 3],
 ) -> Result<std::result::Result<Outline, DomeRefusal>> {
-    let Some(&lp) = face_p2::loops(b, f, false, None)?.first() else {
-        return Ok(Err(DomeRefusal::OpenOutline));
-    };
     let mut edges = Vec::new();
     for e in loopuse::loop_edges(b, lp)? {
         let Some(e) = e else {
@@ -503,6 +617,48 @@ fn spherical_meridian(radius: f64, height: f64) -> [[f64; 3]; 3] {
     ]
 }
 
+/// The meridian of a dome on a ring: over the crown, `height` above the middle between the rims,
+/// to the inner rim. Its first half is a circle's dome of half the ring's width, moved out to the
+/// middle; the second is its mirror image. `None` for an arc higher than that half width, which
+/// would lean out over the rims.
+fn ring_meridian(ring: &RingFace, shape: DomeShape, height: f64) -> Option<Meridian> {
+    let half = 0.5 * (ring.outer - ring.inner);
+    let middle = 0.5 * (ring.outer + ring.inner);
+    let rise = match shape {
+        DomeShape::Elliptical => elliptical_meridian(height),
+        DomeShape::Spherical if height <= half * (1.0 + RADIUS_SLACK) => {
+            spherical_meridian(half, height)
+        }
+        DomeShape::Spherical => return None,
+    };
+    let place = |side: f64, [x, y, w]: [f64; 3]| [(middle + side * half * x) / ring.outer, y, w];
+    let up = rise.iter().map(|&p| place(1.0, p));
+    let down = rise.iter().rev().skip(1).map(|&p| place(-1.0, p));
+    Some(Meridian {
+        points: up.chain(down).collect(),
+        knots: &OVER_CROWN,
+    })
+}
+
+/// The part of the inner rim beside `piece` of the outer one, over the same parameters.
+fn inner_piece(
+    piece: &BSplineCurve,
+    centre: [f64; 3],
+    normal: [f64; 3],
+    meridian: &Meridian,
+) -> Result<BSplineCurve> {
+    let last = *meridian
+        .points
+        .last()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a meridian without control points"))?;
+    let place = |p: &CPoint| {
+        let (h, w) = homogeneous(p);
+        cap_point(h, w, centre, normal, last)
+    };
+    let points: Vec<CPoint> = piece.control_points()?.iter().map(place).collect();
+    bspline(&points, piece.degree()?, &full_knots(piece)?)
+}
+
 /// The cap surface: the rational tensor product of the outline with the meridian. Row `i` of
 /// the net is the outline's control point `P_i` (weight `w_i`), placed on each meridian point
 /// `j` as `C + x_j (P_i - C) + y_j n`, with weight `w_i w_j`.
@@ -510,7 +666,7 @@ fn cap_surface(
     outline: &BSplineCurve,
     centre: [f64; 3],
     normal: [f64; 3],
-    meridian: &[[f64; 3]; 3],
+    meridian: &Meridian,
 ) -> Result<BSplineSurface> {
     let points = outline.control_points()?;
     let degree = outline.degree()?;
@@ -519,10 +675,8 @@ fn cap_surface(
         .iter()
         .map(|p| {
             let (h, w) = homogeneous(p);
-            meridian
-                .iter()
-                .map(|&m| cap_point(h, w, centre, normal, m))
-                .collect()
+            let row = meridian.points.iter();
+            row.map(|&m| cap_point(h, w, centre, normal, m)).collect()
         })
         .collect();
     let (Some(n), Some(r)) = (points.len().checked_sub(1), knots.len().checked_sub(1)) else {
@@ -531,7 +685,13 @@ fn cap_surface(
             "an outline without control points or knots",
         ));
     };
-    BSplineSurface::from_data(n, 2, degree, 2, r, 5, &rows, &knots, &MERIDIAN_KNOTS)
+    let (Some(m), Some(s)) = (
+        meridian.points.len().checked_sub(1),
+        meridian.knots.len().checked_sub(1),
+    ) else {
+        return Err(SolidError::invalid_input(OP, "a meridian without points"));
+    };
+    BSplineSurface::from_data(n, m, degree, 2, r, s, &rows, &knots, meridian.knots)
 }
 
 fn point_of(p: crate::geom::vector3d::Point3) -> [f64; 3] {
@@ -637,14 +797,15 @@ fn meridian_curve(
     point: &CPoint,
     centre: [f64; 3],
     normal: [f64; 3],
-    meridian: &[[f64; 3]; 3],
+    meridian: &Meridian,
 ) -> Result<BSplineCurve> {
     let (h, w) = homogeneous(point);
     let points: Vec<CPoint> = meridian
+        .points
         .iter()
         .map(|&m| cap_point(h, w, centre, normal, m))
         .collect();
-    bspline(&points, 2, &MERIDIAN_KNOTS)
+    bspline(&points, 2, meridian.knots)
 }
 
 /// A run's pieces joined into one curve over `[0, m]` (the piece `i` on `[i, i+1]`),
@@ -788,13 +949,14 @@ fn uv_line(a: [f64; 2], b: [f64; 2], t0: f64, t1: f64) -> Result<Curve> {
 /// One face of the cap, made from explicit loop uses: a run's pieces along `v = 0`, the meridian
 /// up at the run's end `u = m`, a degenerate pole use with no 3D curve (its neighbours share the
 /// apex vertex, as the STEP reader's collapsed side does), and the meridian down at the run's
-/// start `u = 0`, `v` from 1 to 0. On an outline without corners the two meridians are the same
+/// start `u = 0`, `v` from 1 to 0. On a ring the pieces of the inner rim, back along `v = 1`, take
+/// the pole's place. On an outline without corners the two meridians are the same
 /// curve and become one seam edge.
 fn cap_face(
     k: &mut Kernel,
     b: &mut Brep,
     surface: BSplineSurface,
-    pieces: &[BSplineCurve],
+    (pieces, inner): (&[BSplineCurve], &[BSplineCurve]),
     up: &BSplineCurve,
     down: &BSplineCurve,
 ) -> Result<()> {
@@ -813,14 +975,22 @@ fn cap_face(
     curves.push(Some(Curve::from(up.clone())));
     uvs.push(uv_line([top, 0.0], [top, 1.0], 0.0, 1.0)?);
     orientations.push(OrientType::Same);
-    curves.push(None);
-    uvs.push(uv_line([top, 1.0], [0.0, 1.0], 0.0, 1.0)?);
-    orientations.push(OrientType::Same);
+    if inner.is_empty() {
+        curves.push(None);
+        uvs.push(uv_line([top, 1.0], [0.0, 1.0], 0.0, 1.0)?);
+        orientations.push(OrientType::Same);
+    }
+    for (i, piece) in inner.iter().enumerate().rev() {
+        let (lo, hi) = (i as f64, (i + 1) as f64);
+        curves.push(Some(Curve::from(piece.clone())));
+        uvs.push(uv_line([lo, 1.0], [hi, 1.0], lo, hi)?);
+        orientations.push(OrientType::Opposite);
+    }
     curves.push(Some(Curve::from(down.clone())));
     uvs.push(uv_line([0.0, 0.0], [0.0, 1.0], 0.0, 1.0)?);
     orientations.push(OrientType::Opposite);
     let input = FaceCurvesInput {
-        loops: vec![pieces.len() + 3],
+        loops: vec![curves.len()],
         curves_3d: Some(curves),
         uv_curves: Some(uvs),
         orientations,
@@ -943,7 +1113,7 @@ mod tests {
         }
 
         // Also check the cap surface boundary S(u, 0) stays on each outline piece.
-        let meridian = elliptical_meridian(2.0);
+        let meridian = Meridian::to_apex(elliptical_meridian(2.0));
         let surface = cap_surface(&joined, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], &meridian).unwrap();
         for (i, piece) in pieces.iter().enumerate() {
             for s in 0..=20 {

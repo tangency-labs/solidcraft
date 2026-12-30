@@ -45,7 +45,8 @@
 //!
 //! A dome needs a top outline that is star-shaped about its centre ([`DomeRefusal::NotStar`]): an
 //! L-shaped slot is filled flush or partly, not convex or concave. So is the ring round a part
-//! standing in the hole: a dome takes one outline ([`DomeRefusal::Holes`]).
+//! standing in the hole ([`DomeRefusal::Holes`]), except a round pin in the middle of a round hole,
+//! whose ring takes a convex face.
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -323,7 +324,7 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
             let face = square_face_at(&fill, hole.up, hole.at, level)?.ok_or(PlugRefusal::NoTopFace)?;
             let loops = face_loops(&fill, face);
             // shortcut: the ring round a part standing up through the face (F12) takes no dish, as
-            // the convex face's dome refuses it: a dish cut from the outer outline would dip
+            // the convex face's dome refuses all but a round one: a dish cut from the outer outline would dip
             // lopsided, deepest at the part; upgrade with a crown swept round the ring
             if loops.len() > 1 {
                 return Err(PlugRefusal::Dome(DomeRefusal::Holes));
