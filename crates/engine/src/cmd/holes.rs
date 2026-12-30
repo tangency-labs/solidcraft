@@ -368,6 +368,7 @@ fn body_holes<'a>(
         return Err(format!("more than {MAX_BORES} bores"));
     }
     let mut faces = BodyFaces { thread_seats: seats, ..BodyFaces::of(&b.body) };
+    faces.cones.retain(|c| !taper_thread_crest(c, threads));
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut open: Vec<_> = runs
@@ -386,6 +387,21 @@ fn body_holes<'a>(
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
     });
     Ok(found)
+}
+
+/// Whether cone `c` is the crests of a modelled taper thread (NPT, Rc: 1:16 on the diameter):
+/// that cone is the thread, not a countersink of its hole.
+fn taper_thread_crest(c: &ConeFace, threads: &[(&ThreadInfo, bool)]) -> bool {
+    threads.iter().any(|&(t, modeled)| {
+        let axis = t.axis.vec();
+        modeled
+            && cosine(c.axis, axis).abs() >= PARALLEL
+            && off_line(t.axis_point, axis, c.apex) <= COAXIAL_MM
+            && solidcraft_doc::read_thread(&t.designation)
+                .ok()
+                .and_then(|s| s.taper)
+                .is_some_and(|taper| (c.half - (taper * 0.5).det_atan()).abs() <= 1e-6)
+    })
 }
 
 #[derive(Default)]
