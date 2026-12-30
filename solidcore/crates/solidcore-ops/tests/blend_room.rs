@@ -5666,9 +5666,9 @@ fn area_of(ring: &[[f64; 2]]) -> f64 {
 
 /// Two narrow strips side by side, all three of their edges blended, and a notch that takes the
 /// first edge away over part of its length, both of its pieces picked (tangency-labs/solidcraft#36478,
-/// found in review). A piece's blend runs on under the notch, mostly through what the middle edge's
-/// and the third edge's blends take there. It ends with the piece, as a plain notched edge's does:
-/// the three over the height clear of the notch, the other two beside it.
+/// found in review). The two pieces lie in one line and are both picked, so their blend runs on
+/// across the notch (tangency-labs/solidcraft#42010): all three blends over the whole height, and
+/// beside the notch what lies in its mouth is gone too.
 #[test]
 fn strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge() {
     all_fixes();
@@ -5727,13 +5727,12 @@ fn strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge() {
         // each blend is that of its own corner of the ring, whatever the others leave
         let both =
             |c: &[[f64; 2]], v: usize| within_ring(c, &corner_blended(&ring, v, size, chamfer));
-        let beside = both(&both(&ring, 5), 4);
-        let clear = both(&beside, 0);
+        let clear = both(&both(&both(&ring, 5), 4), 0);
         let [from, to] = across;
         let mouth = [[from, -1.0], [to, -1.0], [to, deep], [from, deep]];
-        let notched = within_ring(&beside, &mouth);
+        let notched = within_ring(&clear, &mouth);
         let high = tall[1] - tall[0];
-        let want = (20.0 - high) * area_of(&clear) + high * (area_of(&beside) - area_of(&notched));
+        let want = 20.0 * area_of(&clear) - high * area_of(&notched);
         let kind = if chamfer {
             Blend::Chamfer
         } else {
@@ -6716,6 +6715,7 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
         }
     }
 }
+
 /// `b` turned by `turn` about the unit axis (2, 3, 6) / 7 through the origin.
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn turned(b: &Body, turn: f64) {
