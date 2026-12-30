@@ -3263,7 +3263,14 @@ impl SurfaceIndex {
     fn contains(&self, p: Vec3) -> bool {
         let (x, y, z) = (self.cell_of(p.x, 0), self.cell_of(p.y, 1), self.cell_of(p.z, 2));
         let Some(cell) = self.cells.get((x * self.res + y) * self.res + z) else { return false };
+        // A cell can hold many triangles much smaller than itself (the rims of holes in a large
+        // plate). A triangle whose box, grown by the tolerance, leaves `p` out is further off than
+        // that, so its distance is not worked out: that was most of the time of a preview (#42198).
+        let beside = |v: f64, a: f64, b: f64, c: f64| v < a.min(b).min(c) - self.tol || v > a.max(b).max(c) + self.tol;
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
+            if beside(p.x, a.x, b.x, c.x) || beside(p.y, a.y, b.y, c.y) || beside(p.z, a.z, b.z, c.z) {
+                return false;
+            }
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
             point_triangle_dist(p, *a, *b, *c) < self.tol
@@ -5025,6 +5032,37 @@ mod tests {
             assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
         }
         assert!(SurfaceIndex::new(&Mesh::default()).is_none());
+    }
+
+    /// #42198: a grid cell that holds many small triangles measures a point only against those
+    /// beside it, and answers as a scan does. 800 triangles of a sheet lie in one cell, as a
+    /// triangle far away makes the grid coarse: a point off the sheet was measured against all 800,
+    /// at every step of a drag.
+    #[test]
+    fn a_crowded_cell_measures_only_the_triangles_beside_the_point() {
+        let mut m = sheet(20, 0.0);
+        let first = m.positions.len() as u32;
+        m.positions.extend([Vec3::new(1000.0, 1000.0, 0.0), Vec3::new(1001.0, 1000.0, 0.0), Vec3::new(1000.0, 1001.0, 0.0)]);
+        m.normals.extend([Vec3::Z; 3]);
+        m.triangles.push([first, first + 1, first + 2]);
+        m.tri_face.push(400);
+        let index = SurfaceIndex::new(&m).unwrap();
+        for k in 0..2000 {
+            let f = k as f64;
+            let p = Vec3::new((f * 0.37).rem_euclid(30.0) - 5.0, (f * 0.61).rem_euclid(30.0) - 5.0, (f * 0.13).rem_euclid(8.0) - 4.0);
+            assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
+        }
+        let measured = |z: f64| {
+            let before = TRIANGLES_MEASURED.with(std::cell::Cell::get);
+            for k in 0..400 {
+                let p = Vec3::new(f64::from(k % 20) + 0.5, f64::from(k / 20) + 0.5, z);
+                assert_eq!(index.contains(p), z == 0.0, "{p:?}");
+            }
+            TRIANGLES_MEASURED.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(measured(5.0), 0, "a point 5 above the sheet, past the tolerance, is beside no triangle");
+        let on = measured(0.0);
+        assert!(on <= 10 * 400, "400 points on the sheet measured {on} triangles, not a few each");
     }
 
     /// How many triangles classifying the faces of a sheet of `n × n` squares, against an old
