@@ -30,6 +30,7 @@ use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p2::edgeuses;
 use solidcore::topology::brep::p5::create_wire_edge_from_curve;
 use solidcore::topology::brep::p7::read_from_file;
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::database_io::FileType;
 use solidcore::topology::face::{p1 as fp1, p2 as face};
 use solidcore::topology::topology::NotifyRecords;
@@ -439,6 +440,7 @@ fn a_refused_refit_leaves_the_edges_other_trim_whole() {
             .unwrap();
         }
         let whole = edge::interval(&b, e).unwrap();
+        let mut owners = Vec::new();
         for &eu in &uses {
             let built = k
                 .with_loose_trim_refit(|k| {
@@ -446,8 +448,24 @@ fn a_refused_refit_leaves_the_edges_other_trim_whole() {
                 })
                 .unwrap();
             built.status.unwrap();
+            let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref();
+            owners.push(trim.and_then(Curve::owner));
         }
         assert_eq!(edge::interval(&b, e).unwrap(), whole, "reversed {reversed}");
+        // a trim that was put back is still its use's, one on each side of the edge
+        assert!(owners.iter().flatten().count() >= 2, "{owners:?}");
+        for (&eu, owner) in uses.iter().zip(&owners) {
+            let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref();
+            assert_eq!(trim.and_then(Curve::owner), *owner, "reversed {reversed}");
+        }
+        // which the body check asks for too (`SmEdgeuse` test 6)
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        let foreign: Vec<_> = check
+            .lines()
+            .into_iter()
+            .filter(|l| l.contains("Test #6 "))
+            .collect();
+        assert!(foreign.is_empty(), "reversed {reversed}: {foreign:?}");
         for &eu in &uses {
             let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
                 continue;

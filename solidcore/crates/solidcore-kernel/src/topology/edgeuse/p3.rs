@@ -2940,10 +2940,8 @@ fn fitted_trim_edge_kept(
     let mut trims = Vec::new();
     for x in crate::topology::edge::edgeuses(b, e, None, None)? {
         if let Some(c) = b.edgeuse(x)?.uv_trim_curve.as_ref() {
-            // (a clone has no owner: it is the use's again once it is put back)
-            let mut kept = c.clone();
-            let _ = kept.set_owner(c.owner(), None);
-            trims.push((x, kept));
+            // (an exact copy: a clone has no owner, and is not the use's once it is put back)
+            trims.push((x, c.snapshot_copy()?));
         }
     }
     let made = create_uv_trim_curve_fitted(k, b, eu, want_deviation, None, Some(fit));
