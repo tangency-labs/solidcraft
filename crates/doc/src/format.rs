@@ -1566,8 +1566,8 @@ fn finish_decode(
         {
             return Err(DocError::Invalid("damaged design: body transfer owner must match its destination".into()));
         }
-        if let Some(frame) = &feature.profile_frame
-            && !crate::is_placement(frame)
+        if feature.profile_places.len() > crate::MAX_PLACEMENT_DEPTH
+            || feature.profile_frame.iter().chain(feature.profile_places.iter().map(|p| &p.placement)).any(|m| !crate::is_placement(m))
         {
             return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid profile frame", feature.name)));
         }

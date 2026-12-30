@@ -6735,6 +6735,150 @@ fn an_extrude_to_a_named_face_of_another_component_keeps_its_length_when_it_move
     assert!(rel(volume(&doc), 1200.0 * 10.0) < 1e-9, "a lower face: {}", volume(&doc));
 }
 
+/// A 40 by 30 sketch in the Skeleton; in the Assembly a Lid with a block and a Case that `kind`
+/// makes from the sketch, up to a point on the block. The Case's body is the last.
+fn case_up_to_a_lid(kind: impl Fn(u64) -> FeatureKind) -> Document {
+    let mut doc = Document::new("case");
+    let [skeleton, assembly] = ["Skeleton", "Assembly"].map(|name| doc.add_component(Some(name), 0).unwrap());
+    let [lid, case] = ["Lid", "Case"].map(|name| doc.add_component(Some(name), assembly).unwrap());
+    let mut add = |kind: FeatureKind, component: u64| {
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = component;
+        id
+    };
+    let mut sk = Sketch::new();
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+    for i in 0..4 {
+        sk.add_line_pts(pts[i], pts[(i + 1) % 4], None).unwrap();
+    }
+    let sketch = add(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, skeleton);
+    let block = FeatureKind::Box {
+        corner: point_expr(Vec3::new(-20.0, -10.0, 10.0)),
+        length: "20".into(),
+        width: "50".into(),
+        height: "30".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    add(block, lid);
+    let kind = kind(sketch);
+    let made = add(kind.clone(), case);
+    doc.feature_mut(made).unwrap().profile_frame = Some(crate::IDENTITY);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let names = crate::face_point_names(&doc, &model.state(), &kind, case).unwrap();
+    assert!(names.iter().any(|n| !n.is_empty()), "{names:?}");
+    doc.feature_mut(made).unwrap().face_names = names;
+    let places = crate::profile_places(&doc, doc.feature(made).unwrap());
+    assert_eq!(places.iter().map(|p| p.component).collect::<Vec<_>>(), [assembly, 0]);
+    doc.feature_mut(made).unwrap().profile_places = places;
+    doc
+}
+
+/// #12040, from its review: a body whose end is on another part of its assembly keeps its size when
+/// the assembly is moved, and when the body's own part is moved in it. A design that didn't keep
+/// where the part stood in the assembly keeps the size at least when the assembly is moved. No
+/// placement is kept with either pick. A model that is evaluated on after each move gives what a
+/// new one does.
+#[test]
+fn a_body_up_to_another_part_of_its_assembly_keeps_its_size_when_either_is_moved() {
+    let revolve = |sketch| FeatureKind::Revolve {
+        sketch: crate::SketchId(sketch),
+        profiles: ProfileSel::All,
+        axis: AxisRef::SketchAxis { axis: "y".into() },
+        angle: "360 deg".into(),
+        operation: Operation::NewBody,
+        targets: vec![],
+        target_features: vec![],
+        angle2: None,
+        symmetric: false,
+        convention: Default::default(),
+        join_profile_arcs: false,
+        join_profile_curves: false,
+        to: Some(crate::FacePick(Vec3::new(0.0, 15.0, 20.0))),
+        to_ref: None,
+    };
+    let extrude = |sketch| {
+        let mut kind = plate_doc().0.features.pop().unwrap().kind;
+        let FeatureKind::Extrude { sketch: from, extent, .. } = &mut kind else { panic!("an extrude") };
+        *from = crate::SketchId(sketch);
+        extent.to = Some(crate::FacePick(Vec3::new(-10.0, 15.0, 10.0)));
+        assert!(extent.picked_placements.is_empty());
+        kind
+    };
+    let quarter_turn = std::f64::consts::FRAC_PI_4 * 40.0 * 40.0 * 30.0;
+    for (name, doc, volume) in [("revolve", case_up_to_a_lid(revolve), quarter_turn), ("extrude", case_up_to_a_lid(extrude), 40.0 * 30.0 * 10.0)] {
+        let moves =
+            [Vec3::new(50.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 4.0), Vec3::new(7.0, 5.0, -3.0)].map(|by| rigid(by, Vec3::ZERO, Vec3::Y, by.y / 10.0));
+        for (moved, places) in [(&["Assembly"][..], true), (&["Case"], true), (&["Case", "Assembly"], true), (&["Assembly"], false)] {
+            let mut doc = doc.clone();
+            if !places {
+                doc.features.last_mut().unwrap().profile_places.clear();
+            }
+            let mut kept = Model::new();
+            let mut check = |doc: &Document, what: &str| {
+                let mut new = Model::new();
+                new.evaluate(doc);
+                kept.evaluate(doc);
+                for model in [&new, &kept] {
+                    assert!(model.results.iter().all(|r| r.error.is_none()), "{name}, {moved:?}, {what}: {:?}", model.results);
+                    let v = measure(&model.state().bodies.last().unwrap().body).unwrap().volume;
+                    assert!(rel(v, volume) < 1e-9, "{name}, {moved:?}, {what}: {v}, not {volume}");
+                }
+            };
+            check(&doc, "as made");
+            for (i, m) in moves.iter().enumerate() {
+                for part in moved {
+                    let id = doc.components.iter().find(|c| c.name == *part).unwrap().id;
+                    let o = doc.occurrences.iter_mut().find(|o| o.component == id).unwrap();
+                    o.transform = crate::mat_mul(m, &o.transform);
+                }
+                check(&doc, &format!("move {}", i + 1));
+            }
+        }
+    }
+}
+
+/// #12040: the end may be on a part inside the sketch's own component. It is read from where the
+/// body's part stood beside the sketch, and a move that this part and the target share is one
+/// between the target and the sketch, which the body follows, also in a model evaluated on.
+#[test]
+fn a_body_up_to_a_part_inside_the_sketchs_component_follows_that_part() {
+    let extrude = |sketch| {
+        let mut kind = plate_doc().0.features.pop().unwrap().kind;
+        let FeatureKind::Extrude { sketch: from, extent, .. } = &mut kind else { panic!("an extrude") };
+        *from = crate::SketchId(sketch);
+        extent.to = Some(crate::FacePick(Vec3::new(-10.0, 15.0, 10.0)));
+        kind
+    };
+    let mut doc = case_up_to_a_lid(extrude);
+    let id = |doc: &Document, name: &str| doc.components.iter().find(|c| c.name == name).unwrap().id;
+    let (skeleton, lid, case) = (id(&doc, "Skeleton"), id(&doc, "Lid"), id(&doc, "Case"));
+    doc.components.iter_mut().find(|c| c.id == lid).unwrap().parent = skeleton;
+    doc.occurrences.iter_mut().find(|o| o.component == lid).unwrap().parent = skeleton;
+    let place = |doc: &mut Document, component: u64, by: Vec3| {
+        doc.occurrences.iter_mut().find(|o| o.component == component).unwrap().transform = rigid(by, Vec3::ZERO, Vec3::Z, 0.0);
+    };
+    let mut kept = Model::new();
+    let mut heights = |doc: &Document| {
+        let mut new = Model::new();
+        new.evaluate(doc);
+        kept.evaluate(doc);
+        [&new, &kept].map(|model| {
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            measure(&model.state().bodies.last().unwrap().body).unwrap().volume / 1200.0
+        })
+    };
+    let near = |found: [f64; 2], height: f64| assert!(found.iter().all(|h| rel(*h, height) < 1e-9), "{found:?}, not {height}");
+    near(heights(&doc), 10.0);
+    place(&mut doc, case, Vec3::new(50.0, 0.0, 4.0));
+    near(heights(&doc), 10.0);
+    place(&mut doc, case, Vec3::new(50.0, 0.0, 4.5));
+    place(&mut doc, lid, Vec3::new(0.0, 0.0, 0.5));
+    near(heights(&doc), 10.5);
+}
+
 /// An extrude To Object on the construction point of another component ends where that component
 /// puts the point, not where the point's numbers fall in the extrude's own, placed component.
 #[test]

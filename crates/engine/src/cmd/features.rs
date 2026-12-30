@@ -1519,6 +1519,15 @@ pub(super) fn cross_component_profile_frame_for(
     solidcraft_doc::is_placement(&consumer_in_lca).then_some(consumer_in_lca)
 }
 
+/// Keeps where feature `id`'s component stands in each component that holds it, beside the frame
+/// its profile was just captured in ([`solidcraft_doc::Feature::profile_places`]).
+pub(super) fn keep_profile_places(s: &mut Session, id: u64) {
+    let Some(places) = s.doc.feature(id).map(|f| solidcraft_doc::profile_places(&s.placed_document(), f)) else { return };
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.profile_places = places;
+    }
+}
+
 /// Where the component `ancestor`, the active component's or above it, is shown: along the
 /// occurrence path the active component was activated at, else at its first placement.
 pub(crate) fn active_ancestor_frame(s: &Session, placed: &solidcraft_doc::Document, ancestor: u64) -> solidcraft_doc::Mat {
@@ -1917,6 +1926,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
+    keep_profile_places(s, id);
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {

@@ -1610,6 +1610,8 @@ fn build_to(
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         let src_comp = brought.get(&old.id).map_or(old.component, |b| b.target_comp);
         f.component = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        // The places name the original's components.
+        f.profile_places.clear();
         // A copied insert made the copy of the component its original made, or nothing copied.
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         // The copy of a record of which piece keeps a body's name (a cut's, #29302, a join's, #37253,

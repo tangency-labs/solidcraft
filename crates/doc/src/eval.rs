@@ -7448,6 +7448,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         requested_kept_names: _,
         split_names,
         profile_frame,
+        profile_places,
         added_by_open,
         plate_face_history,
         network_face_history,
@@ -7500,6 +7501,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *profile_places == b.profile_places
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
@@ -12120,9 +12122,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => &extent.picked_placements,
                 _ => &[],
             };
-            // Its ends are read from where its component stood beside its profile (#12040).
-            if moved_from_profile(doc, f).is_some() && (picked_pins.is_empty() || object_names.iter().flatten().any(String::is_empty)) {
-                "ends beside the captured profile".hash(&mut h);
+            // Once its component has moved, an end is read from where that stood when the feature was
+            // made (#12040): where it stands now in each component that holds it counts too.
+            if (picked_pins.is_empty() || object_names.iter().flatten().any(String::is_empty)) && moved_from_profile(doc, f).is_some() {
+                for holder in doc.component_ancestors(f.component).into_iter().skip(1) {
+                    ("ends beside the captured profile", holder).hash(&mut h);
+                    hash_placement(&doc.component_transform_in(f.component, holder), &mut h);
+                }
+                for place in &f.profile_places {
+                    place.component.hash(&mut h);
+                    hash_placement(&place.placement, &mut h);
+                }
             }
             has_captured_anchor |=
                 hash_object_faces_pinned(doc, f.component, st, object_names.as_deref(), picked_pins, &mut reads, components, &mut h);
@@ -29320,17 +29330,105 @@ fn moved_from_profile(doc: &Document, f: &Feature) -> Option<Mat> {
     moved.then(|| crate::mat_mul(&doc.component_transform(ancestor), &captured))
 }
 
-/// The model the To / From Object picks of `f` are found in: as its component sees it, from where
-/// it stood beside its profile. The body it builds moves whole with the component, so its ends are
-/// read from the same place as its profile (#12040).
+/// Where the component of extrude or revolve `f` stood beside its profile, in each component that
+/// holds it, for [`Feature::profile_places`]: from the nearest up to the one that holds the
+/// sketch's component too. Empty for a feature that needs none, or one that has moved since its
+/// frame was captured. `doc` has the placements as shown.
+pub fn profile_places(doc: &Document, f: &Feature) -> Vec<crate::PickedPlacement> {
+    if !matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. } | FeatureKind::SurfaceExtrude { .. }) {
+        return Vec::new();
+    }
+    let Some(ancestor) = profile_ancestor(doc, f).filter(|_| f.profile_frame.is_some() && moved_from_profile(doc, f).is_none()) else {
+        return Vec::new();
+    };
+    let mut places = Vec::new();
+    for holder in doc.component_ancestors(f.component).into_iter().skip(1) {
+        places.push(crate::PickedPlacement { component: holder, placement: doc.component_transform_in(f.component, holder) });
+        if holder == ancestor {
+            break;
+        }
+    }
+    if places.len() < 2 { Vec::new() } else { places }
+}
+
+/// The nearest component that holds both `f`'s own and that of the sketch it is drawn on.
+fn profile_ancestor(doc: &Document, f: &Feature) -> Option<u64> {
+    let owner = doc.feature(f.kind.constructor_profile_sketch()?)?.component;
+    Some(doc.common_ancestor(f.component, owner))
+}
+
+/// Where the component of `f`, moved since it was made, is read from for an end in a part that one
+/// of the components holding it also holds, below the one that holds the sketch too: that
+/// component, and where `f`'s own stood in it ([`Feature::profile_places`]) on where it stands now.
+/// The two parts can be moved together there, so without the kept places an end is read from where
+/// `f`'s component stands now (#12040).
+fn shared_frames(doc: &Document, f: &Feature) -> Vec<(u64, Mat)> {
+    let Some(ancestor) = profile_ancestor(doc, f) else { return Vec::new() };
+    let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9);
+    let kept = f.profile_places.last().is_some_and(|p| p.component == ancestor && f.profile_frame.is_some_and(|m| close(&m, &p.placement)));
+    let live = doc.component_transform(f.component);
+    doc.component_ancestors(f.component)
+        .into_iter()
+        .skip(1)
+        .take_while(|holder| *holder != ancestor)
+        .map(|holder| {
+            let place = f.profile_places.iter().find(|p| kept && p.component == holder);
+            (holder, place.map_or(live, |p| crate::mat_mul(&doc.component_transform(holder), &p.placement)))
+        })
+        .collect()
+}
+
+/// Where the parts are that an assembly holds together with extrude or revolve `f`'s component, as
+/// `f` reads its ends in them ([`shared_frames`]).
+fn placed_in_shared(doc: &Document, f: &Feature) -> Result<Vec<crate::PickedPlacement>> {
+    let frames = shared_frames(doc, f);
+    let Some((top, _)) = frames.last() else { return Ok(Vec::new()) };
+    let mut inverses = std::collections::HashMap::new();
+    for (holder, frame) in &frames {
+        let inverse = crate::mat_inverse(frame).ok_or_else(|| DocError::Invalid("the feature's component frame is invalid".into()))?;
+        inverses.insert(*holder, inverse);
+    }
+    // Every part that is held, at its first placement.
+    let mut held: std::collections::HashMap<u64, Vec<&crate::Occurrence>> = std::collections::HashMap::new();
+    let mut known = std::collections::HashSet::from([*top]);
+    for o in &doc.occurrences {
+        if known.insert(o.component) {
+            held.entry(o.parent).or_default().push(o);
+        }
+    }
+    // Each with where it stands and the nearest holder it shares with `f`'s component. What that
+    // component holds itself stays in place in it, as it is read without an entry here.
+    let mut placed = Vec::new();
+    let mut open = vec![(*top, doc.component_transform(*top), *top)];
+    let live = crate::mat_inverse(&doc.component_transform(f.component))
+        .ok_or_else(|| DocError::Invalid("the feature's component frame is invalid".into()))?;
+    while let Some((component, at, shared)) = open.pop() {
+        let shared = if component == f.component || inverses.contains_key(&component) { component } else { shared };
+        if component != f.component {
+            let inverse = inverses.get(&shared).unwrap_or(&live);
+            placed.push(crate::PickedPlacement { component, placement: crate::mat_mul(inverse, &at) });
+        }
+        for o in held.remove(&component).unwrap_or_default() {
+            open.push((o.component, crate::mat_mul(&at, &o.transform), shared));
+        }
+    }
+    Ok(placed)
+}
+
+/// The model the To / From Object picks of `f` are found in, as its component sees it. The body it
+/// builds moves whole with the component, so its ends are read from the same place as its profile,
+/// where the component stood when it was made (#12040): beside the sketch's component, and in each
+/// assembly that holds it with the target's ([`shared_frames`]). `pins` are the placements kept with
+/// the picks; they win.
 pub(crate) fn object_state<'a>(
     doc: &Document,
     st: &'a ModelState,
     f: &Feature,
     pins: &[crate::PickedPlacement],
 ) -> Result<std::borrow::Cow<'a, ModelState>> {
-    let frame = moved_from_profile(doc, f).unwrap_or_else(|| doc.component_transform(f.component));
-    state_in_frame_pinned(doc, st, f.component, frame, pins)
+    let Some(from) = moved_from_profile(doc, f) else { return state_in_frame_pinned_to(doc, st, f.component, pins) };
+    let pins: Vec<_> = pins.iter().cloned().chain(placed_in_shared(doc, f)?).collect();
+    state_in_frame_pinned(doc, st, f.component, from, &pins)
 }
 
 /// `at`, where the reference `r` of `f` is as its component stands now, as seen from where the
@@ -29345,9 +29443,14 @@ fn object_beside_profile(doc: &Document, f: &Feature, r: &crate::ObjectRef, at: 
         GeoRef::ConstructPoint { feature } => doc.feature(feature.0).map(|c| c.component),
         _ => None,
     };
-    if owner.is_none_or(|owner| owner == f.component) {
-        return Ok(at);
-    }
+    let Some(owner) = owner.filter(|owner| *owner != f.component) else { return Ok(at) };
+    let shared = doc.common_ancestor(owner, f.component);
+    let from = match shared_frames(doc, f).into_iter().find(|(holder, _)| *holder == shared) {
+        Some((_, frame)) => frame,
+        // A part `f`'s own component holds moves with it.
+        None if shared == f.component => return Ok(at),
+        None => from,
+    };
     let singular = || DocError::Invalid("the feature's component frame is invalid".into());
     let m = crate::mat_mul(&crate::mat_inverse(&from).ok_or_else(singular)?, &doc.component_transform(f.component));
     Ok(match at {

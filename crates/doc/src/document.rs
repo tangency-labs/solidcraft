@@ -8032,6 +8032,14 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
+    /// With `profile_frame`, for an `Extrude`, `Revolve` or `SurfaceExtrude` whose component is
+    /// nested deeper than that common ancestor: where the component stood in each component that
+    /// holds it, from the nearest one up to the ancestor, whose entry is `profile_frame` again
+    /// (entries that don't end with it are not used). An end picked on a part those hold is read
+    /// from there, so it is the same after the assembly of both is moved, and after this part is
+    /// moved in it (#12040). A design without it reads such an end where both parts stand now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_places: Vec<PickedPlacement>,
     /// This Remove was added by opening the design, to take away what this version's rebuild left
     /// beside a body kept as it was saved ([`Document::add_remove_for_open`]). A version that
     /// builds the steps before it otherwise may not leave those bodies, so it takes away the ones
@@ -11656,6 +11664,7 @@ impl Document {
             requested_kept_names: Vec::new(),
             split_names: Vec::new(),
             profile_frame: None,
+            profile_places: Vec::new(),
             added_by_open: None,
             kind,
         };

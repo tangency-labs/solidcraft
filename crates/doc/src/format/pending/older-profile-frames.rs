@@ -5,14 +5,19 @@
 //! and the picks of later features, moved with the component: the body changed its size and lost
 //! faces (#12040).
 //!
-//! This step gives those features the frame they stand in as saved. The design opens with the same
+//! `Feature::profile_places` is new beside it: where the component stood in each component that holds
+//! it, for one nested deeper than the component that also holds the sketch's. An end picked on a part
+//! of the same assembly is read from there. A design that has the frame alone reads such an end where
+//! both parts stand now, as it did.
+//!
+//! This step gives those features the frame they stand in as saved, and the places. The design opens with the same
 //! bodies, and later moves carry them. A design that captured positions in its timeline, or moved
 //! bodies between components, is left as it is: a feature there may have been built from another
 //! place than the saved one. The last release reads the frames as its own designs' and warns about
 //! the newer format number.
 //!
 //! Only placements and a few fields of each feature are read, so a design of any size opens.
-use crate::{Mat, Occurrence};
+use crate::{Mat, Occurrence, PickedPlacement};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 
@@ -69,14 +74,18 @@ fn placed_in(first: &HashMap<u64, &Occurrence>, mut component: u64) -> Vec<(u64,
     chain
 }
 
-/// Where `component` stands in the nearest component that holds it and `owner`. `None` when it
-/// holds `owner` itself, or stands there mirrored.
-fn beside(first: &HashMap<u64, &Occurrence>, component: u64, owner: u64) -> Option<Mat> {
+/// Where `component` stands in each component that holds it, up to the nearest one that holds
+/// `owner` too. `None` when it holds `owner` itself, or stands there mirrored.
+fn beside(first: &HashMap<u64, &Occurrence>, component: u64, owner: u64) -> Option<Vec<PickedPlacement>> {
     let above = placed_in(first, owner);
     let mut m = crate::IDENTITY;
+    let mut places = Vec::new();
     for (at, transform) in placed_in(first, component) {
+        if at != component {
+            places.push(PickedPlacement { component: at, placement: m });
+        }
         if above.iter().any(|(c, _)| *c == at) {
-            return (at != component && crate::is_placement(&m)).then_some(m);
+            return (at != component && places.iter().all(|p| crate::is_placement(&p.placement))).then_some(places);
         }
         m = crate::mat_mul(&transform, &m);
     }
@@ -112,11 +121,18 @@ pub fn text_step(text: &str, _applied: Option<&[String]>) -> crate::Result<Optio
         }
         let sketch = f.sketch.and_then(|s| serde_json::from_str::<u64>(s.get()).ok());
         let Some(owner) = sketch.and_then(|id| owners.get(&id)).filter(|owner| **owner != f.component) else { continue };
-        let Some(frame) = beside(&first, f.component, *owner) else { continue };
+        let Some(places) = beside(&first, f.component, *owner) else { continue };
+        let Some(frame) = places.last().map(|p| p.placement) else { continue };
         // The feature is a slice of the text: its first field starts after its bracket.
         let start = (part.get().as_ptr() as usize).saturating_sub(text.as_ptr() as usize).saturating_add(1);
         let (Some(before), Ok(frame)) = (text.get(copied..start).filter(|t| t.ends_with('{')), serde_json::to_string(&frame)) else { continue };
         out.extend([before, "\"profile_frame\":", frame.as_str(), ","]);
+        if places.len() > 1
+            && f.kind != "surface_revolve"
+            && let Ok(places) = serde_json::to_string(&places)
+        {
+            out.extend(["\"profile_places\":", places.as_str(), ","]);
+        }
         copied = start;
     }
     if copied == 0 {
@@ -169,6 +185,8 @@ mod tests {
         ]));
         let mut expected = v.clone();
         expected["features"][2]["profile_frame"] = json!(at(20.0, 3.0, 0.0));
+        expected["features"][2]["profile_places"] =
+            json!([{"component": 2, "placement": at(0.0, 3.0, 0.0)}, {"component": 0, "placement": at(20.0, 3.0, 0.0)}]);
         // The Assembly holds both the sketch and the Part.
         expected["features"][3]["profile_frame"] = json!(at(0.0, 3.0, 0.0));
         assert_eq!(stepped(&v), Some(expected.clone()));

@@ -1199,6 +1199,45 @@ fn a_part_drawn_up_to_another_components_plane_keeps_its_shape_when_it_moves() {
     }
 }
 
+/// A Revolve up to a point on another part's face, drawn on a sketch outside the assembly that holds
+/// both parts, keeps its size when that assembly is moved, since nothing has moved inside it, and
+/// when its own part is moved there (#12040).
+#[test]
+fn a_revolve_up_to_another_part_keeps_its_size_when_it_or_their_assembly_moves() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Skeleton", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Asm", "parent": "root", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Lid", "parent": "Asm", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -10, 10], "length": 20, "width": 50, "height": 30, "operation": "new", "body_name": "Lid"}));
+    run(&mut s, "component.activate", json!({"component": "Asm"}));
+    run(&mut s, "component.create", json!({"name": "Case", "parent": "Asm", "grounded": false}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Y", "to": [0, 15, 20], "operation": "new", "body_name": "Case"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let quarter_turn = std::f64::consts::FRAC_PI_4 * 40.0 * 40.0 * 30.0;
+    let mut check = |s: &mut Session, what: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Case"]}));
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, quarter_turn) < 1e-9, "{what}: {v}");
+    };
+    check(&mut s, "as made");
+    let moves = [
+        json!({"occurrence": "Asm:1", "translate": [50, 0, 0]}),
+        json!({"occurrence": "Case:1", "translate": [50, 20, 20]}),
+        json!({"occurrence": "Asm:1", "translate": [0, 0, 7], "axis": [1, 0, 0], "angle": "90 deg"}),
+        json!({"occurrence": "Case:1", "translate": [3, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}),
+    ];
+    for by in moves {
+        run(&mut s, "occurrence.move", by);
+        check(&mut s, "moved");
+        run(&mut s, "timeline.compute_all", json!({}));
+        check(&mut s, "rebuilt");
+    }
+}
+
 /// Such an older design opens however large it is: 18 sketches of 5,000 lines take more memory as
 /// JSON values than an older design may.
 #[test]

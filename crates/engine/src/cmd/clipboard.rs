@@ -1079,6 +1079,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(f) = s.doc_mut().feature_mut(pasted.id) {
             f.profile_frame = frame;
         }
+        super::features::keep_profile_places(s, pasted.id);
     }
     for t in &mut turned {
         t.original.clone_expressions(&parameters);

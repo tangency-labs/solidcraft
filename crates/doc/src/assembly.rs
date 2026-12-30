@@ -1742,7 +1742,7 @@ impl Document {
     }
 
     /// Ancestor chain of `component` from itself up to root (bounded by [`MAX_PLACEMENT_DEPTH`]).
-    fn component_ancestors(&self, mut component: u64) -> Vec<u64> {
+    pub(crate) fn component_ancestors(&self, mut component: u64) -> Vec<u64> {
         let mut chain = vec![component];
         for _ in 0..MAX_PLACEMENT_DEPTH {
             let Some(occ) = self.occurrence_of(component) else { break };
