@@ -3839,7 +3839,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     h.app.session.selection = vec![Sel::Face { body: target.clone(), index, point }];
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
-    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false };
+    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false, from_pull: false };
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
     let (command, params) = &commands[0];
@@ -3873,6 +3873,40 @@ fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
     *tangent = true;
     let fields = super::tool_definitions::fields(&mut d).unwrap();
     assert_eq!(fields.iter().find(|field| field.id == "angle").unwrap().help, None);
+}
+
+/// A draft an earlier build on scx saved measures its angle from the pull direction (behaviour decision 262), and its
+/// window says that instead; a draft made since, and a new one, add to the wall's slope. The window sends the same
+/// values for both, and OK keeps the angle as it was meant: 3° from the pull on a wall leaning 5°, 20 x 20 x 20.
+#[test]
+fn an_earlier_drafts_angle_says_it_is_measured_from_the_pull() {
+    let tip = |d: &mut Dialog| super::tool_definitions::fields(d).unwrap().iter().find(|field| field.id == "angle").unwrap().help;
+    for (from_pull, words, degrees) in [(false, "Added to the wall's own slope.", 8.0_f64), (true, "Measured from the pull direction.", 3.0)] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"})).unwrap();
+        for angle in [5, 3] {
+            h.app.run("solid.draft", json!({"faces": [[20, 10, 0.1]], "angle": angle, "neutral": "XY"})).unwrap();
+        }
+        let mut file: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["from_pull"] = json!(from_pull);
+        h.app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let mut d = h.app.dialog.take().unwrap();
+        assert_eq!(tip(&mut d), Some(words));
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert!(commands.iter().all(|(_, params)| !params.to_string().contains("from_pull")), "{commands:?}");
+        for (command, params) in &commands {
+            h.app.run(command, params.clone()).unwrap();
+        }
+        let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 8000.0 - 4000.0 * solidcraft_math::det::DetMath::det_tan(degrees.to_radians());
+        assert!((volume - want).abs() < 1e-6, "from the pull {from_pull}: {volume}, not {want}");
+        let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
+        *tangent = true;
+        assert_eq!(tip(&mut d), None);
+        assert_eq!(tip(&mut Dialog::for_command(&h.app, "solid.draft").unwrap()), Some("Added to the wall's own slope."));
+    }
 }
 
 #[test]

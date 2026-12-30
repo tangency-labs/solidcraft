@@ -205,6 +205,49 @@ fn a_large_design_has_its_drafts_marked_by_who_saved_it() {
     }
 }
 
+/// A rib with a draft and a pull across its sides has another shape since behaviour decision 262 where a build on scx
+/// saved it before: opening it says so by name, whether the file has its saved bodies or not. Nothing is said of one
+/// whose sides stand along the pull, of one without a pull, a draft or an angle, of one saved on solidcore, or once
+/// the design is saved by this build.
+#[test]
+fn a_rib_drafted_from_a_pull_across_its_sides_is_told_of() {
+    let rib = |more: Value| {
+        let mut rib = json!({"type": "rib", "sketch": 1, "curves": ["l1"], "thickness": "2", "draft": "3 deg", "pull": [0, 1, 5]});
+        rib.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        rib
+    };
+    let growth = json!({"type": "vector", "dir": [0, 0, 1]});
+    for (more, plane, told) in [
+        // Along the normal the sides stand along Z; in the plane of the sketch they lie along XY.
+        (json!({"normal": true}), "XY", true),
+        (json!({"normal": true, "web": true}), "XY", true),
+        (json!({"normal": true, "pull": [0, 0, -2]}), "XY", false),
+        (json!({}), "XY", true),
+        (json!({"pull": [1, 2, 0]}), "XY", false),
+        (json!({}), "YZ", false),
+        (json!({"growth": growth}), "XY", true),
+        (json!({"growth": growth, "pull": [0, 0, 3]}), "XY", false),
+        (json!({"normal": true, "pull": null}), "XY", false),
+        (json!({"normal": true, "draft": null}), "XY", false),
+        (json!({"normal": true, "draft": "0 deg"}), "XY", false),
+    ] {
+        let sketch = json!({"type": "sketch", "plane": {"type": "origin", "name": plane}, "sketch": solidcraft_sketch::Sketch::default()});
+        let doc = design(vec![sketch, rib(more.clone())]);
+        let name = doc.features[1].name.clone();
+        for (by, told) in [(By::EarlyScx, told), (By::Release, false), (By::ThisBuild, false)] {
+            let this = matches!(by, By::ThisBuild);
+            let mut file = saved(&doc, by);
+            if !this {
+                file["format_pending"].as_array_mut().unwrap().retain(|n| n != "draft-from-pull");
+            }
+            let opened = open(&file);
+            let said: Vec<&String> = opened.load_warnings.iter().filter(|w| w.contains("test build")).collect();
+            assert_eq!(said.len(), usize::from(told), "{plane} {more}: {said:?}");
+            assert!(said.iter().all(|w| w.starts_with(&format!("{name}: its draft adds"))), "{said:?}");
+        }
+    }
+}
+
 /// So has it its net edits on a sheet loft told by the steps before them (`edit-and-rebuild-loft-net`,
 /// behaviour decision 210): the first was made on the loft's own net, the second on the one the first left.
 #[test]

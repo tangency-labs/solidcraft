@@ -657,8 +657,13 @@ pub fn read(s: &str) -> Result<Document> {
     }
     // Whether its Midsurfaces' saved pairs say which way their sheets face (decision 121).
     let unsaid = !DESIGN.written_with(header.version, header.applied.as_deref(), "midsurface-saved-pair-order");
+    // Whether its ribs' drafts may have been measured from a pull across their sides (decision 262).
+    let ribs_from_pull = DESIGN.predates_change(header.version, header.applied.as_deref(), "draft-from-pull");
     let noted = |mut d: Document| {
         d.midsurface_facing_unsaid = unsaid;
+        if ribs_from_pull {
+            note_ribs_drafted_across(&mut d, s);
+        }
         d
     };
     let parsed_drawings = header.drawings.map(parse_raw_drawings);
@@ -735,6 +740,50 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_as_saved(&mut d, version, applied.as_deref());
     Ok(noted(d))
+}
+
+/// Tell of each rib or web of `d`, read from `text`, whose draft the builds on scx before behaviour decision 262
+/// measured from a pull across its sides: it adds to the lean the sides have from that pull now, another shape. A rib
+/// has no mark that keeps the old one, and a file without its saved bodies has nothing to compare. Along the pull both
+/// are the same, and nothing is said where the sketch is on an origin plane and tells so.
+fn note_ribs_drafted_across(d: &mut Document, text: &str) {
+    use solidcraft_values::Vec3;
+    let normal_of = |sketch: u64| match &d.feature(sketch)?.kind {
+        crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name }, .. } => match name.as_str() {
+            "XY" => Some(Vec3::Z),
+            "XZ" => Some(Vec3::Y),
+            "YZ" => Some(Vec3::X),
+            _ => None,
+        },
+        _ => None,
+    };
+    let across = |f: &crate::Feature| {
+        let crate::FeatureKind::Rib { sketch, draft: Some(angle), pull: Some(pull), normal, growth, .. } = &f.kind else { return false };
+        if angle.trim().trim_end_matches("deg").trim().parse::<f64>().is_ok_and(|a| a == 0.0) {
+            return false;
+        }
+        let small = 1e-9 * pull.0.len();
+        match growth {
+            Some(crate::RibGrowth::Vector { dir }) => pull.0.cross(dir.0).len() > small * dir.0.len(),
+            Some(crate::RibGrowth::Reference { .. }) => true,
+            None if *normal => normal_of(sketch.0).is_none_or(|n| pull.0.cross(n).len() > small),
+            None => normal_of(sketch.0).is_none_or(|n| pull.0.dot(n).abs() > small),
+        }
+    };
+    let told: Vec<String> = d
+        .features
+        .iter()
+        .filter(|f| across(f))
+        .map(|f| {
+            format!(
+                "{}: its draft adds to the lean its sides have from the pull direction, where the test build that saved this design measured it from the pull direction. Its shape may have changed: check it",
+                f.name
+            )
+        })
+        .collect();
+    if !told.is_empty() && crate::former_names::saved_on_scx(text) {
+        d.load_warnings.extend(told);
+    }
 }
 
 /// Whether a design's or a drawing's text may hold a name an earlier opening left waiting, which
