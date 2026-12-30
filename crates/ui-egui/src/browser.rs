@@ -583,15 +583,16 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
     }
 }
 
-/// Lets go of the canvases, joints, motion links and section picked in the Browser. They are no part of the
-/// selection, so a click that replaces the selection calls this too: Delete then takes what was
-/// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+/// Lets go of the canvases, joints, motion links, section and History folders picked. They are no
+/// part of the selection, so a click that replaces the selection calls this too: Delete then takes
+/// what was clicked last, and only that. A picked component is left to the caller: the History bar follows it.
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     let t = &mut app.tree;
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
     t.picked_section = None;
+    t.picked_timeline_groups.clear();
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
