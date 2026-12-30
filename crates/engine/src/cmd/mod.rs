@@ -389,7 +389,7 @@ mod measure_exact;
 mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
-mod measure_shape;
+pub(crate) mod measure_shape;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
