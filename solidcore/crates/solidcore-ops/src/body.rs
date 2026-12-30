@@ -1295,6 +1295,18 @@ impl Body {
     }
 }
 
+/// The UV trims a body is written with: every use on a face without one gets the kernel's own
+/// ([`create_missing_uv_trim_curves`]), then a trim that has slipped along its edge by more than
+/// the record allows is fitted again ([`refit_slipped_uv_trim_curves`]).
+///
+/// # Errors
+/// Those of the two.
+pub fn make_uv_trims_for_a_record(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    create_missing_uv_trim_curves(k, b)?;
+    refit_slipped_uv_trim_curves(k, b)?;
+    Ok(())
+}
+
 /// What an operation tests of a solid operand and requires of its result: every family's
 /// (booleans, blends, sweeps, offsets, splits). An operation's plain call runs under
 /// [`Contract::Closed`]; its `_with` call takes the contract.

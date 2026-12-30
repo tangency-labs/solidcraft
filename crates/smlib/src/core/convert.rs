@@ -814,8 +814,7 @@ pub(crate) fn key_of(e: EntityRef) -> ObjectRef {
 /// A trim that has slipped along its edge by more than the record allows is then fitted again
 /// (#42935), but not for a file's import ([`to_arrays_sampled_trims`]).
 fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
-    solidcore::topology::brep::create_missing_uv_trim_curves(k, b).map_err(sc("GetOrCreateUVTrimCurve"))?;
-    solidcore::topology::brep::refit_slipped_uv_trim_curves(k, b).map_err(sc("RefitSlippedUVTrimCurves"))?;
+    solidcore_ops::body::make_uv_trims_for_a_record(k, b).map_err(sc("GetOrCreateUVTrimCurve"))?;
     let b: &Brep = b;
 
     // the BrepData; its records keep the B-rep's lists' order
