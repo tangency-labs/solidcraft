@@ -70,6 +70,12 @@
 //!   degenerate one is a touching point as upstream). A corrected point of
 //!   `ComputeNextPoint` on a seam the curve runs along is solved again to rounding, and
 //!   the root inside the domain is taken (`root_beside_seam`).
+//! - **Closing a narrow loop** (not upstream, solidcraft#38726). `TestPoint` closes a curve
+//!   where a span passes the trace's start within a tolerance widened by the angle the surfaces
+//!   cross at, which can be more than a loop of near tangent surfaces is wide: a trace from
+//!   beside one of its ends was closed across it. Where the surfaces are proved to cross in one
+//!   loop (`SurfaceIntersector::crosses_once`) a span that runs the other way past the start
+//!   does not close it (`is_point_across_tsect_loop`, part 1).
 //! - **Dead code.** The face edge branch of `FindBoundaryStartPoints`
 //!   (`static constexpr bGWCAddEdgeThroughPoints = FALSE`: target curves beyond the
 //!   four natural boundaries, `ApproximateCurve` of non-B-spline targets, through
@@ -145,8 +151,8 @@ use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
 use super::p1::{
-    compute_curve_type, is_point_on_tsect_curve, IntersectionPointType, SrfIndex,
-    SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
+    compute_curve_type, is_point_across_tsect_loop, is_point_on_tsect_curve, IntersectionPointType,
+    SrfIndex, SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
@@ -4852,6 +4858,17 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             if prev2 != Some(sp)
                 && (landed
                     || is_point_on_tsect_curve(
+                        k,
+                        v.intersector().point(sp)?,
+                        v.intersector().point(p1)?,
+                        v.intersector().point(next)?,
+                        tol,
+                    )?)
+                // (#38726) not across a loop narrower than the widened tolerance, where the
+                // surfaces are proved to cross in one loop
+                && !(start_point.is_some()
+                    && v.intersector().crosses_once
+                    && is_point_across_tsect_loop(
                         k,
                         v.intersector().point(sp)?,
                         v.intersector().point(p1)?,

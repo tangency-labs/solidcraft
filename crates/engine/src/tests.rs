@@ -3399,6 +3399,7 @@ mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod cut_a_hair_off_two_ways;
+mod cut_hole_clips_rod_saved;
 mod cut_join_copies;
 mod cut_round_press_pull_saved;
 mod cylinder_join_lost_saved;
