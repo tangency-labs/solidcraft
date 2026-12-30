@@ -283,6 +283,15 @@ construct.plane.tangent .reference<GeoRef>.plane<Plane>.origin<PointExpr3>.z Len
 construct.plane.tangent .reference<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane.tangent .reference<GeoRef>.point Point3
 construct.plane.tangent .reference<GeoRef>.vertex Point3
+construct.plane.tangent .through<GeoRef>.edge Point3
+construct.plane.tangent .through<GeoRef>.face Point3
+construct.plane.tangent .through<GeoRef>.plane<Plane>.origin PointExpr3
+construct.plane.tangent .through<GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+construct.plane.tangent .through<GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+construct.plane.tangent .through<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+construct.plane.tangent .through<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+construct.plane.tangent .through<GeoRef>.point Point3
+construct.plane.tangent .through<GeoRef>.vertex Point3
 construct.plane.three_points .a<GeoRef>.edge Point3
 construct.plane.three_points .a<GeoRef>.face Point3
 construct.plane.three_points .a<GeoRef>.plane<Plane>.origin PointExpr3

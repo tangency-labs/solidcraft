@@ -3732,8 +3732,8 @@ fn a_tangent_plane_through_a_point_beside_a_cylinder_keeps_the_side_chosen() {
         p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         p
     };
-    run(&mut s, "construct.plane.tangent", with(json!({"name": "Left"})));
-    run(&mut s, "construct.plane.tangent", with(json!({"other_tangent": true, "name": "Right"})));
+    run(&mut s, "construct.plane.tangent", with(json!({"name": "Near"})));
+    run(&mut s, "construct.plane.tangent", with(json!({"other_tangent": true, "name": "Far"})));
     let at = |s: &Session, name: &str, touch: [f64; 3], out: f64| {
         let pl = plane(s, name);
         let (touch, up) = (Vec3::new(touch[0], touch[1], touch[2]), Vec3::Z);
@@ -3741,21 +3741,21 @@ fn a_tangent_plane_through_a_point_beside_a_cylinder_keeps_the_side_chosen() {
         let n = Vec3::new(touch.x, touch.y, 0.0) * (out / 15.0);
         assert!(pl.normal().dist(n) < 1e-9 && pl.normal().dot(up).abs() < 1e-12, "{name} faces {:?}, not {n:?}", pl.normal());
     };
-    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
-    at(&s, "Right", [9.0, -12.0, 5.0], 1.0);
-    for name in ["Left", "Right"] {
+    at(&s, "Near", [9.0, 12.0, 5.0], 1.0);
+    at(&s, "Far", [9.0, -12.0, 5.0], 1.0);
+    for name in ["Near", "Far"] {
         assert!(on_plane(&plane(&s, name), Vec3::new(25.0, 0.0, 5.0)), "{name}");
     }
 
     let edit = with(json!({"other_tangent": true, "reverse": true}));
-    run(&mut s, "timeline.redefine", json!({"feature": "Right", "command": "construct.plane.tangent", "params": edit}));
-    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
+    run(&mut s, "timeline.redefine", json!({"feature": "Far", "command": "construct.plane.tangent", "params": edit}));
+    at(&s, "Far", [9.0, -12.0, 5.0], -1.0);
     let saved = s.doc.to_json();
     assert_eq!((saved.matches("\"through\"").count(), saved.matches("\"other_tangent\"").count()), (2, 1), "each saved only where it is on");
     let mut s = crate::session_new(solidcraft_doc::format::read(&saved).unwrap());
     s.refresh();
-    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
-    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
+    at(&s, "Far", [9.0, -12.0, 5.0], -1.0);
+    at(&s, "Near", [9.0, 12.0, 5.0], 1.0);
 
     let error = |s: &Session, name: &str| {
         let id = s.doc.find_feature(name).unwrap().id;
@@ -3763,22 +3763,22 @@ fn a_tangent_plane_through_a_point_beside_a_cylinder_keeps_the_side_chosen() {
     };
     let to = |x: f64| json!({"feature": "P", "set": {"def.point": {"type": "point", "p": [x, 0, 5]}}});
     run(&mut s, "timeline.edit", to(15.0));
-    at(&s, "Right", [15.0, 0.0, 5.0], -1.0);
-    at(&s, "Left", [15.0, 0.0, 5.0], 1.0);
+    at(&s, "Far", [15.0, 0.0, 5.0], -1.0);
+    at(&s, "Near", [15.0, 0.0, 5.0], 1.0);
     run(&mut s, "timeline.edit", to(14.0));
-    for name in ["Left", "Right"] {
+    for name in ["Near", "Far"] {
         let e = error(&s, name).unwrap_or_else(|| panic!("{name}: no plane through a point inside the cylinder touches it"));
         assert!(e.contains("closer to the cylinder's axis than its surface"), "{name}: {e}");
     }
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!((error(&s, "Left"), error(&s, "Right")), (None, None));
-    at(&s, "Right", [9.0, -12.0, 5.0], -1.0);
-    at(&s, "Left", [9.0, 12.0, 5.0], 1.0);
+    assert_eq!((error(&s, "Near"), error(&s, "Far")), (None, None));
+    at(&s, "Far", [9.0, -12.0, 5.0], -1.0);
+    at(&s, "Near", [9.0, 12.0, 5.0], 1.0);
     // Turned back, the normal changes and the side does not.
     let edit = with(json!({"other_tangent": true}));
-    run(&mut s, "timeline.redefine", json!({"feature": "Right", "command": "construct.plane.tangent", "params": edit}));
-    at(&s, "Right", [9.0, -12.0, 5.0], 1.0);
+    run(&mut s, "timeline.redefine", json!({"feature": "Far", "command": "construct.plane.tangent", "params": edit}));
+    at(&s, "Far", [9.0, -12.0, 5.0], 1.0);
 }
 
 /// The same on a cylinder that leans and lies off the origin, on a round hole's wall from a corner
@@ -3819,7 +3819,7 @@ fn a_tangent_plane_through_a_point_takes_any_round_wall_and_follows_the_point() 
     both(&mut s, "Post", [mid.x, 55.0, mid.z], json!({"construct_point": "Out"}));
     let side = check(&s, "Post", p, c, z, 15.0);
     // Extruded the other way, the planes keep their sides.
-    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"distance": "-10"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Up", "set": {"extent.distance": "-10"}}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(check(&s, "Post", p, c, z, 15.0), side, "the planes changed sides with the extrude's direction");
     // The point moved to the other side of the post takes the planes with it.
