@@ -816,6 +816,74 @@ pub struct ActivateResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Read the active copies of components in the design, in placement order. No temporary
+/// moves, exploded views or motion previews are included.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlacementPageParams {
+    /// At most this many rows (default 1024). Pages can be smaller under memory pressure.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "std::num::NonZeroUsize")]
+    pub limit: Option<std::num::NonZeroUsize>,
+    /// The previous reply's next cursor, unchanged. Omit for the first page.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "PlacementCursor")]
+    pub cursor: Option<PlacementCursor>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementCursor {
+    pub design: craft_plugin::DesignToken,
+    /// Zero-based child positions leading to the next placement.
+    #[serde(deserialize_with = "cursor_slots")]
+    #[schemars(length(min = 1, max = 64))]
+    pub slots: Vec<usize>,
+}
+
+// Reject an oversized cursor while reading it, before allocating an arbitrary number of slots.
+fn cursor_slots<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<usize>, D::Error> {
+    struct Slots;
+    impl<'de> serde::de::Visitor<'de> for Slots {
+        type Value = Vec<usize>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one to 64 child positions")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut slots = Vec::new();
+            while let Some(i) = seq.next_element()? {
+                if slots.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+                    return Err(A::Error::custom("placement cursor too deep"));
+                }
+                slots.push(i);
+            }
+            if slots.is_empty() {
+                return Err(A::Error::custom("empty placement cursor"));
+            }
+            Ok(slots)
+        }
+    }
+    d.deserialize_seq(Slots)
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacedComponent {
+    pub component: u64,
+    /// Occurrence IDs from the root to this copy, inclusive.
+    pub path: Vec<u64>,
+    /// Column-major 4 by 4 transform from the component's frame to the design's.
+    pub world: [[f64; 4]; 4],
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacementPage {
+    pub placements: Vec<PlacedComponent>,
+    /// Null at the end. Continue with this even when the page held fewer rows than requested.
+    pub next: Option<PlacementCursor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// List the components as a tree: each with its bodies, features, sketches, construction planes,
 /// placements and children, the active component and the pending moves. The design is not
 /// changed.

@@ -35,6 +35,7 @@ const CREATE_CONTRACT: TypedContract<CreateParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const FROM_BODIES_CONTRACT: TypedContract<FromBodiesParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
+const PLACEMENTS_CONTRACT: TypedContract<crate::schema::component::PlacementPageParams> = TypedContract::new();
 const PROPERTIES_CONTRACT: TypedContract<PropertiesParams> = TypedContract::new();
 const RENAME_CONTRACT: TypedContract<RenameParams> = TypedContract::new();
 const UNLOCK_CONTRACT: TypedContract<UnlockParams> = TypedContract::new();
@@ -176,6 +177,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "no parameters → in the app window: go back from the linked design edited in place to its assembly, which reads it again; \
              fails while the design has unsaved changes (run file.save first) or something is open in it; asked during the agent's \
              turn it finishes once the turn ends (queued: true); elsewhere nothing changes",
+        ),
+    CommandSpec::new("assembly.placements", "List Assembly Placements", crate::checked!("assembly.placements", placements))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&PLACEMENTS_CONTRACT)
+        .output(output_schema_for::<crate::schema::component::PlacementPage>)
+        .params(
+            "limit?: positive integer (default 1024, at most 4096 rows per reply, fewer under memory pressure), cursor?: previous next. \
+             Active copies in the design, excluding the root, uncaptured moves and previews. Each has a component id, occurrence path \
+             and column-major world matrix. Continue until next is null. Start again after editing, undoing or reopening.",
         ),
     CommandSpec::new("component.list", "List Components", crate::checked!("component.list", list))
         .icon("list")
@@ -815,6 +827,11 @@ fn activate_parent(s: &mut Session, _p: &Value) -> Result<Value> {
     s.active_occurrence_path = (!path.is_empty()).then_some(path);
     s.revision += 1;
     reply(ActivateResult { active: parent, param_warnings: Vec::new() })
+}
+
+fn placements(s: &mut Session, p: &Value) -> Result<Value> {
+    let params = crate::schema::read("assembly.placements", p)?;
+    reply(s.placement_page(params).map_err(|e| bad("assembly.placements", e))?)
 }
 
 /// `component.list`: the design and every component with its bodies, features, sketches,
