@@ -829,6 +829,186 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
     }
 }
 
+/// Whether the last frame painted `text` in the Browser's row `row`: a row's trailing text is not
+/// in the accessibility tree.
+fn painted(h: &Harness, row: &str, text: &str) -> bool {
+    fn has(shape: &egui::Shape, row: Pos2, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text() == text && t.visual_bounding_rect().y_range().contains(row.y),
+            egui::Shape::Vec(list) => list.iter().any(|shape| has(shape, row, text)),
+            _ => false,
+        }
+    }
+    let at = handle_at(&format!("row:{row}")).unwrap_or_else(|| panic!("{row} is listed"));
+    h.shapes.iter().any(|s| has(&s.shape, at, text))
+}
+
+/// #5298: the Parameters folder lists the design's parameters with their values, closed at first,
+/// and a double-click on one types a new value in its row, as one undo step.
+#[test]
+fn a_parameter_is_changed_by_a_double_click_in_the_browser() {
+    let mut h = Harness::new();
+    h.settle();
+    assert!(handle_at("row:parameters").is_none(), "a design without parameters looks as it did");
+    h.app.run("parameters.add", json!({"name":"width","expression":"40 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"height","expression":"width / 3"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"stock","expression":"Aluminium","unit":"text"})).unwrap();
+    h.settle();
+    assert!(handle_at("row:parameters").is_some() && handle_at("row:parameter:width").is_none(), "the folder starts closed");
+    h.step(&json!({"click":{"handle":"row:parameters"}})).unwrap();
+    h.settle();
+    for (row, value) in [("width", "40 mm"), ("height", "13.3333 mm"), ("stock", "Aluminium")] {
+        assert!(painted(&h, &format!("parameter:{row}"), value), "{row} shows {value}");
+    }
+    let typed = |h: &mut Harness, row: &str, text: &str| {
+        h.step(&json!({"click":{"handle":format!("row:parameter:{row}")},"double":true})).unwrap();
+        h.frames(2);
+        assert!(handle_at(&format!("parameter_value:{row}")).is_some(), "a double-click opens the value of {row}");
+        h.step(&json!({"text":text})).unwrap();
+    };
+    let expr = |h: &Harness, name: &str| h.app.session.doc.param(name).unwrap().expr.clone();
+    typed(&mut h, "width", "60 mm");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(expr(&h, "width"), "60 mm");
+    assert!(handle_at("parameter_value:width").is_none(), "Enter closes the field");
+    assert!(painted(&h, "parameter:height", "20 mm"), "the height follows");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(expr(&h, "width"), "40 mm", "one undo step");
+    // Escape gives up what was typed; a value the design refuses stays open.
+    typed(&mut h, "width", "70 mm");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(expr(&h, "width") == "40 mm" && handle_at("parameter_value:width").is_none());
+    typed(&mut h, "width", "nothing_like_it");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(expr(&h, "width") == "40 mm" && handle_at("parameter_value:width").is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    // A text is typed as it is, and a click elsewhere keeps it.
+    typed(&mut h, "stock", "Steel");
+    h.step(&json!({"click":{"handle":"row:Origin"}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.text_param("stock").unwrap().text, "Steel");
+    // The row's menu does the same, and Collapse All closes the folder.
+    let menu = crate::context_menu::items(&h.app, &Target::Parameter { name: "width".into() });
+    crate::context_menu::run_item(&mut h.app, &menu[0], Pos2::ZERO);
+    h.frames(2);
+    assert!(handle_at("parameter_value:width").is_some());
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    h.settle();
+    assert!(handle_at("row:parameter:width").is_none());
+}
+
+/// #5298: a design with the Parameters folder open and the parameters `list` (name, expression,
+/// unit), and a way to type a value in a row.
+fn parameters_folder(list: &[(&str, &str, &str)]) -> Harness {
+    let mut h = Harness::new();
+    for (name, expression, unit) in list {
+        h.app.run("parameters.add", json!({"name":name,"expression":expression,"unit":unit})).unwrap();
+    }
+    h.settle();
+    h.step(&json!({"click":{"handle":"row:parameters"}})).unwrap();
+    h.settle();
+    h
+}
+
+fn type_parameter(h: &mut Harness, row: &str, keys: &[serde_json::Value]) {
+    h.step(&json!({"click":{"handle":format!("row:parameter:{row}")},"double":true})).unwrap();
+    h.frames(2);
+    assert!(handle_at(&format!("parameter_value:{row}")).is_some(), "a double-click opens the value of {row}");
+    for key in keys {
+        h.step(key).unwrap();
+    }
+    h.frames(2);
+}
+
+/// #5298: a text's value keeps the spaces it has, may be emptied, and shows what it is built from.
+#[test]
+fn a_text_parameter_is_kept_as_typed_in_the_browser() {
+    let mut h = parameters_folder(&[("stock", "Steel", "text"), ("width", "40 mm", "mm")]);
+    h.app.run("parameters.change", json!({"name":"stock","expression":"' A '"})).unwrap();
+    h.settle();
+    let revision = h.app.session.revision;
+    type_parameter(&mut h, "stock", &[json!({"key":"Enter"})]);
+    assert_eq!(
+        (h.app.session.doc.text_param("stock").unwrap().text.as_str(), h.app.session.revision),
+        (" A ", revision),
+        "Enter alone changes nothing"
+    );
+    type_parameter(&mut h, "stock", &[json!({"key":"Delete"}), json!({"key":"Enter"})]);
+    assert_eq!(h.app.session.doc.text_param("stock").unwrap().text, "", "a text may be empty");
+    type_parameter(&mut h, "width", &[json!({"key":"Delete"}), json!({"key":"Enter"})]);
+    assert_eq!(h.app.session.doc.param("width").unwrap().expr, "40 mm", "an emptied number stays as it was");
+    let tips = |h: &Harness| crate::browser::parameters::tips(&h.app);
+    assert!(tips(&h).iter().all(String::is_empty), "{:?}", tips(&h));
+    h.app.run("parameters.change", json!({"name":"stock","expression":"\"PART-\" + number(width, 0)"})).unwrap();
+    h.settle();
+    assert!(painted(&h, "parameter:stock", "PART-40"));
+    assert!(tips(&h).iter().any(|tip| tip == "stock = \"PART-\" + number(width, 0)"), "{:?}", tips(&h));
+}
+
+/// #5298: a value typed in the Browser is given up when its row goes out of sight (the design
+/// folded, a search that finds nothing, Render), so the arrows move through the rows again.
+#[test]
+fn a_parameters_value_out_of_sight_is_given_up() {
+    for way in ["design", "folder", "search", "render"] {
+        let mut h = parameters_folder(&[("width", "40 mm", "mm")]);
+        type_parameter(&mut h, "width", &[json!({"text":"no_such_name"}), json!({"key":"Enter"})]);
+        assert!(h.app.tree.parameters.editing(), "a refused value stays open");
+        match way {
+            "design" => crate::browser::toggle(&mut h.app, "c0", true),
+            "folder" => crate::browser::toggle(&mut h.app, "parameters", false),
+            "search" => {
+                h.app.tree.search.show();
+                h.app.tree.search.text = "zzzz".into();
+            }
+            _ => drop(h.call("ui.workspace", json!({"workspace": "render"}))),
+        }
+        h.frames(3);
+        assert!(handle_at("row:parameter:width").is_none(), "{way}: the row is gone");
+        assert!(!h.app.tree.parameters.editing(), "{way}");
+    }
+}
+
+/// #5298: a value typed while another change computes shows in its row, and its field opens again
+/// when it is refused in the end.
+#[test]
+fn a_waiting_parameters_value_comes_back_when_it_is_refused() {
+    for (value, refused, folded) in [("no_such_name", true, false), ("60 mm", false, false), ("no_such_name", true, true), ("60 mm", false, true)] {
+        let mut h = parameters_folder(&[("width", "40 mm", "mm")]);
+        let (job, _hold) = crate::deferred::Deferred::held("parameters.change");
+        let first = job.serial;
+        h.app.deferred = Some(job);
+        type_parameter(&mut h, "width", &[json!({"text":value}), json!({"key":"Enter"})]);
+        assert!(handle_at("parameter_value:width").is_none() && painted(&h, "parameter:width", value), "{value} waits in its row");
+        // The folder may be closed by the time the change has run.
+        if folded {
+            crate::browser::toggle(&mut h.app, "parameters", false);
+            h.frames(2);
+        }
+        crate::operations::cancel(&mut h.app, &format!("history:{first}")).unwrap();
+        for _ in 0..400 {
+            h.frames(1);
+            if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.frames(2);
+        if folded {
+            assert!(!h.app.tree.parameters.editing(), "{value}: nothing is typed out of sight");
+            crate::browser::toggle(&mut h.app, "parameters", false);
+            h.frames(2);
+        }
+        assert_eq!(handle_at("parameter_value:width").is_some(), refused, "{value}");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, if refused { "40 mm" } else { "60 mm" });
+        assert!(painted(&h, "parameter:width", value), "{value} is shown still");
+    }
+}
+
 /// A second click on a Document Settings entry closes the window it opened, the way that
 /// window's own × does, and a third opens it again (#4150): the Units menu, Preferences (a change
 /// made there is put back), Parameters (a value typed but not applied is dropped) and Design

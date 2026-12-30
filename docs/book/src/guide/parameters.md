@@ -20,6 +20,10 @@ the click was not the first of a double-click. Add arithmetic such as `/ 2` to b
 dimension. Press **Enter** to apply the expression or **Escape** to cancel the edit.
 Add and edit user parameters through the existing **Change Parameters** command.
 
+Once a design has parameters of its own, the Browser lists them with their values in a **Parameters**
+folder, the favourites first. Double-click one to type a new value in its row: **Enter** applies it,
+**Escape** gives it up.
+
 <img class="dark-ui" src="../media/parameters/dialog.png" alt="The Parameters dialog, numbered 1 to 5">
 <img class="light-ui" src="../media/parameters/dialog.light.png" alt="The Parameters dialog, numbered 1 to 5">
 

@@ -49,6 +49,8 @@ fn take(app: &SolveApp, out: &mut BTreeSet<String>) {
         Target::HistoryControls,
         Target::Workspace,
         Target::NamedViews,
+        Target::Parameters,
+        Target::Parameter { name: "width".into() },
         Target::ViewGizmo,
         Target::InsertDesign,
         Target::VisualStyle,
