@@ -41,7 +41,10 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 /// surface, an edge use with no pcurve), or a history with fewer faces than the body.
 pub fn body_with_history(assembly: &Assembly, from: &Body, faces: Vec<FaceProv>) -> Result<Body> {
     match which(OpKind::Assemble) {
-        Which::Solidcore => taken(Solidcore.assemble(assembly, Some((from, faces)))),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[from], OpKind::Assemble.name())?;
+            taken(Solidcore.assemble(assembly, Some((from, faces))))
+        }
     }
 }
 
@@ -51,7 +54,10 @@ pub fn body_with_history(assembly: &Assembly, from: &Body, faces: Vec<FaceProv>)
 /// As [`body_with_history`].
 pub fn body(assembly: &Assembly) -> Result<Body> {
     match which(OpKind::Assemble) {
-        Which::Solidcore => taken(Solidcore.assemble(assembly, None)),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[], OpKind::Assemble.name())?;
+            taken(Solidcore.assemble(assembly, None))
+        }
     }
 }
 
@@ -81,7 +87,6 @@ pub fn held_raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: 
 /// Solidcore's refusal; or, when the run refuses solidcore's answers, that the route's kernel did
 /// not import the body.
 fn taken(made: Result<Body>) -> Result<Body> {
-    crate::held_kernel::only_solidcore(&[], OpKind::Assemble.name())?;
     let body = made?;
     match crate::held_kernel::holds(&body, OpKind::Assemble.name()) {
         Some(Err(refused)) => Err(refused),

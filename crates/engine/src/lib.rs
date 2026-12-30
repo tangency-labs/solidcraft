@@ -10013,6 +10013,8 @@ mod format_test_util;
 #[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]
+mod own_kernel_tests;
+#[cfg(test)]
 mod refresh_pattern_tests;
 #[cfg(test)]
 mod snap_tests;
