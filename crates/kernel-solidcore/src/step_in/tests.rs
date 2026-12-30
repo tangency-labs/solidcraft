@@ -16720,23 +16720,21 @@ fn a_face_that_crosses_itself_is_displayed_without_thousands_of_nodes() {
     let volume = measure(part).unwrap().volume;
     assert!(rel(volume, 6.117_569_845_851_798) < 1e-9, "volume {volume}");
     let t = crate::display_tolerance(part.size());
+    // Shown, and still named as a face filled over its own crossing.
+    let (_, stats) = solidcore_tess::plan(part.record(), &t, part.size()).unwrap();
+    let named: Vec<usize> = stats.lenient.iter().map(|f| f.face).collect();
+    assert_eq!(named, [4], "{stats:?}");
+    assert!(stats.unmeshed.is_empty(), "{stats:?}");
     let plan = part.mesh_plan_shared(&t).unwrap();
     let shown = solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&*plan, 9);
     assert!(shown.iter().all(|s| *s), "faces with triangles: {shown:?}");
     let mesh = part.mesh(&t).unwrap();
     assert!(mesh.positions.len() < 500, "{} nodes for nine small faces", mesh.positions.len());
-    // Every side of every triangle is shared by two, by the nodes' places: the crossing face has
-    // the same nodes on its edges as the faces beside it.
-    let at = |i: u32| {
-        let p = mesh.positions[i as usize];
-        [p.x, p.y, p.z].map(|x| (x + 0.0).to_bits())
-    };
-    let mut sides = std::collections::HashMap::new();
-    for t in &mesh.triangles {
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let (a, b) = (at(a), at(b));
-            *sides.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0_usize) += 1;
+    // The crossing face has every node of its edges, as the faces beside it do.
+    for (e, (points, faces)) in plan.edges.iter().zip(&plan.edge_faces).enumerate() {
+        for &f in faces {
+            let fixed = &plan.faces[f as usize].fixed;
+            assert!(points.iter().all(|p| fixed.contains(p)), "face {f} misses a node of edge {e}");
         }
     }
-    assert!(sides.values().all(|n| n % 2 == 0), "open sides: {}", sides.values().filter(|n| *n % 2 == 1).count());
 }
