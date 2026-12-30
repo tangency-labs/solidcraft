@@ -1500,6 +1500,24 @@ pub enum CornerPick {
 const EXTREME_NEEDS_DIRECTION: &str = "a circle's or an arc's outermost point is named only by drawing.dimension.add or a set's new \
                                        targets, on a dimension measured horizontally, vertically or along a direction";
 
+/// What the exact surface of face `index` of `b` makes it, `frame` being the way from the body's own
+/// place into the design's frame ([`Document::reference_shape`]).
+fn face_shape(b: &ModelBody, frame: &Mat, index: usize) -> ReferenceShape {
+    match face_surface_kind(&b.body, index) {
+        FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, .. }) => ReferenceShape::FlatFace(apply_vector(frame, normal.vec())),
+        FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(frame, axis.vec())),
+        FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(frame, axis.vec())),
+        FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
+        FaceSurfaceKind::Analytic(FaceSurface::Torus { axis, .. }) => ReferenceShape::TorusFace(apply_vector(frame, axis.vec())),
+        // A spline surface may be flat: the kernel says, at the face's own tolerance.
+        FaceSurfaceKind::Spline => match b.body.planar_face(index) {
+            Some(plane) => ReferenceShape::FlatFace(apply_vector(frame, plane.normal())),
+            None => ReferenceShape::FreeformFace,
+        },
+        FaceSurfaceKind::Other => ReferenceShape::Unknown,
+    }
+}
+
 impl Document {
     /// The edge `pick` names on `model` (this design's), on a body placed through the occurrences
     /// `path`, as a dimension saves it: its body, the feature that made the body, and its
@@ -1615,6 +1633,13 @@ impl Document {
     /// on one axis are two. `None` where the model has no such radius, for a face that isn't a
     /// cylinder's, and when `reference` isn't found as one face or edge.
     pub fn round_part(&self, model: &Model, reference: Reference<'_>, radius: f64) -> Option<ReferencePart> {
+        let (part, exact, reach) = self.round_size(model, reference)?;
+        ((exact - radius).abs() <= reach).then_some(part)
+    }
+
+    /// The wall or edge [`Document::round_part`] gives, whatever its radius: with that radius and how
+    /// near a size has to come to it.
+    fn round_size(&self, model: &Model, reference: Reference<'_>) -> Option<(ReferencePart, f64, f64)> {
         let (part, _) = self.reference_shape(model, reference)?;
         let state = model.state();
         let b = state.bodies.get(part.body)?;
@@ -1632,7 +1657,26 @@ impl Document {
         } else {
             (false, part.index, wall(part.index)?)
         };
-        ((exact - radius).abs() <= surface_tolerance(b)).then_some(ReferencePart { edge, index, ..part })
+        Some((ReferencePart { edge, index, ..part }, exact, surface_tolerance(b)))
+    }
+
+    /// What the diameter or radius of `reference` itself is on, as [`Document::round_part`] gives it: a
+    /// size read off the model has the model's own number.
+    pub fn round_part_of(&self, model: &Model, reference: Reference<'_>) -> Option<ReferencePart> {
+        self.round_size(model, reference).map(|(part, ..)| part)
+    }
+
+    /// The faces of its body that the one edge `edge` finds on `model` bounds, each by its name (`None`
+    /// where it has none of its own) and with its shape as [`Document::reference_shape`] gives it. A
+    /// seam's face is there once. Empty when the edge isn't found as one edge.
+    pub fn edge_faces(&self, model: &Model, edge: &ModelEdge) -> Vec<(Option<ModelFace>, ReferenceShape)> {
+        let Some((part, _)) = self.reference_shape(model, Reference::Edge(edge)) else { return Vec::new() };
+        let state = model.state();
+        let Some(b) = state.bodies.get(part.body) else { return Vec::new() };
+        let Ok(frame) = self.body_frame_at(b, &edge.path) else { return Vec::new() };
+        let faces: BTreeSet<usize> = b.body.topology().edge_faces(part.index).into_iter().collect();
+        let named = |index| self.face_reference(model, &EdgePick::Index { body: b.name.clone(), index }, &edge.path).ok();
+        faces.into_iter().map(|index| (named(index), face_shape(b, &frame, index))).collect()
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
@@ -1876,20 +1920,7 @@ impl Document {
                 let (body, frame) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
                 let b = lookup.state.bodies.get(body)?;
                 let [index] = *faces_named(b, &face.name).0.as_slice() else { return None };
-                let shape = match face_surface_kind(&b.body, index) {
-                    FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, .. }) => ReferenceShape::FlatFace(apply_vector(&frame, normal.vec())),
-                    FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec())),
-                    FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(&frame, axis.vec())),
-                    FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
-                    FaceSurfaceKind::Analytic(FaceSurface::Torus { axis, .. }) => ReferenceShape::TorusFace(apply_vector(&frame, axis.vec())),
-                    // A spline surface may be flat: the kernel says, at the face's own tolerance.
-                    FaceSurfaceKind::Spline => match b.body.planar_face(index) {
-                        Some(plane) => ReferenceShape::FlatFace(apply_vector(&frame, plane.normal())),
-                        None => ReferenceShape::FreeformFace,
-                    },
-                    FaceSurfaceKind::Other => ReferenceShape::Unknown,
-                };
-                Some((ReferencePart { body, path: self.own_path(b, &face.path), edge: false, index }, shape))
+                Some((ReferencePart { body, path: self.own_path(b, &face.path), edge: false, index }, face_shape(b, &frame, index)))
             }
             Reference::Edge(edge) => {
                 let (body, frame) = lookup.body(&edge.body, edge.origin_feature, &edge.path).ok()?;
@@ -2972,6 +3003,14 @@ pub struct ReferencePart {
     path: Vec<u64>,
     edge: bool,
     index: usize,
+}
+
+impl ReferencePart {
+    /// Whether it is the same face or edge of the part as `other`, on whichever placement of the part
+    /// either was picked.
+    pub fn is_same_feature(&self, other: &ReferencePart) -> bool {
+        (self.body, self.edge, self.index) == (other.body, other.edge, other.index)
+    }
 }
 
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).

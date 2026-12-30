@@ -336,7 +336,8 @@ pub struct ModelChoiceResult {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why_not: Option<String>,
-    /// With `controls`: the rule it doesn't fit the pick by, as `annotation.check` names it. A
+    /// With `controls`: the rule it doesn't fit the pick by, as `annotation.check` (on a drawing
+    /// `drawing.check`) names it. A
     /// `why_not` without a rule is the grammar's: a frame like that is refused. One with a rule is
     /// still accepted.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -30,10 +30,9 @@ use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdi
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
-    ChangeResult, CheckApplicability, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FlatnessInspection,
-    FrameAddParams, FrameEditParams, FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam,
-    ModelPickKind, PlaneAddParams, PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult,
-    StandardParams, StandardResult,
+    ChangeResult, CheckApplicability, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FlatnessInspection, FrameAddParams,
+    FrameEditParams, FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelControlsParam, ModelPickKind, PlaneAddParams, PlaneEditParams,
+    PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
 };
 use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
@@ -723,41 +722,23 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
         ModelPickKind::Size => Feature::DerivedFeatureOfSize,
     };
     let found = choices(standard, feature, request.characteristic.0);
-    let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let needs_datum = found.needs_datum;
     // What the rules say of the pick itself, when it is given.
     let fits = |characteristic: Characteristic, zone: ZoneShape| {
         picked
             .as_ref()
             .map_or_else(Verdict::default, |p| judge(RULES, standard, &Asked { characteristic, zone, on: &p.on, datums: &p.datums, named: p.named }))
     };
-    let round = fits(request.characteristic.0, ZoneShape::Diameter).only(CheckKind::ZoneShape);
-    let option = |name: &str, why: Option<String>| choice(name.into(), why, Verdict::default());
+    let (characteristics, options) = rules::choice_lists(found, request.characteristic.0, fits);
     json(ChoicesResult {
         standard: standard_word(standard).into(),
         shape: picked.as_ref().map(|p| p.on.word()),
-        characteristics: found.characteristics.into_iter().map(|(c, why)| choice(name(c), why, fits(c, ZoneShape::Width))).collect(),
-        options: vec![
-            choice("diameter".into(), found.diameter, round),
-            option("material", found.material),
-            option("projected", found.projected),
-            option("datums", found.datums),
-        ],
-        needs_datum: found.needs_datum,
+        characteristics,
+        options,
+        needs_datum,
         letters: s.doc.annotations.datums_of(component).map(|d| d.letters.clone()).collect(),
         next_letter: s.doc.annotations.next_datum_letter(component),
     })
-}
-
-/// One choice: the grammar's reason against it first, since a frame like that is refused, then the
-/// first rule it breaks, then what couldn't be told.
-fn choice(name: String, refused: Option<String>, verdict: Verdict) -> ModelChoiceResult {
-    let (why_not, rule) = match (refused, verdict.mismatches.into_iter().next()) {
-        (Some(why), _) => (Some(why), None),
-        (None, Some((rule, why))) => (Some(why), Some(rule)),
-        (None, None) => (None, None),
-    };
-    let unchecked = if why_not.is_none() { verdict.unchecked.into_iter().next().map(|(_, why)| why) } else { None };
-    ModelChoiceResult { name, why_not, rule, unchecked }
 }
 
 /// The face, edge or dimension `annotation.choices` is asked about, with the datums a frame on it

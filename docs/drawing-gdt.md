@@ -153,12 +153,14 @@ them only for the same revision. The audit makes no edits.
 
 ## Which tolerances fit a model pick
 
-The grammar above doesn't know what a frame is on. For model annotations, five rules
-do: they read the picked face, edge or dimension and the datum features off the exact
-model (`crates/engine/src/cmd/annotation_rules.rs`). `annotation.choices` with `plane`
-and `controls` gives a type that doesn't fit its `rule` and `why_not`, and
-`annotation.check` lists a frame that doesn't by the same name and reason. Nothing is
-refused: `annotation.frame.add` still takes every frame the grammar allows.
+The grammar above doesn't know what a frame is on. Five rules do, for the model's
+annotations and for a drawing's alike: they read the picked face, edge or dimension and
+the datum features off the exact model (`crates/engine/src/cmd/annotation_rules.rs`).
+`annotation.choices` with `plane` and `controls`, and `drawing.gdt.choices` with `view`
+and `controls` or with a placed `frame`, give a type that doesn't fit its `rule` and
+`why_not`. `annotation.check` and `drawing.check` list a frame that doesn't by the same
+name and reason. Nothing is refused: `annotation.frame.add` and `drawing.gdt.frame.add`
+still take every frame the grammar allows, and a saved frame is only listed.
 
 | Rule | A frame breaks it when |
 |---|---|
@@ -181,6 +183,24 @@ lengths. They are not changed: make the plane and its dimensions again.
 
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
+### On a drawing
+
+A pick in a view is read on the design as that view draws it: its configuration, its
+position and its exploded state (`crates/engine/src/cmd/drawing_gdt_rules.rs`). A
+drawing shows a face that lies along the line of sight as a line, so a picked edge
+stands for the one face beside it that the view sees edge-on: the top front edge of a
+box is its top in a front view and its front in a top view, and a hole's rim seen from
+above is the hole's wall. Where the view sees neither face edge-on, or both, as in an
+isometric view, `drawing.gdt.choices` says so in `unclear`, with what the faces are.
+That is no mismatch: every type stays open, the ones that depend on the face are
+`unchecked`, and `drawing.check` lists the frame under `unchecked`, not as a finding.
+
+A frame of the model keeps its component's standard. `drawing.gdt.choices` lists the
+model's frames on the picked feature in `model_frames`, each with its own `standard` and
+text, and `other_standard` when the drawing uses another one. `drawing.check` lists a
+drawing's frame of the same characteristic there as `other_standard`. Neither frame is
+rewritten or read as the other's standard.
 
 ## Flatness checks on the model
 

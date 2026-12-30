@@ -57,6 +57,21 @@ pub enum FindingKind {
     InvalidFrame,
     /// A datum feature whose letters another datum feature has too.
     DuplicateDatum,
+    /// A form tolerance on a shape it is not the form of, such as flatness on a hole's wall: this and
+    /// the next four are `annotation.check`'s rules, by its names, of a feature control frame.
+    ShapeMismatch,
+    /// A feature control frame that names its own feature as a datum.
+    SelfDatum,
+    /// Parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its
+    /// feature.
+    AngleMismatch,
+    /// A runout with no datum that gives an axis.
+    NoDatumAxis,
+    /// A diameter zone on a feature with no axis.
+    ZoneShape,
+    /// A feature control frame on a feature the model has a frame of the same characteristic on, in
+    /// another standard than the drawing's.
+    OtherStandard,
 }
 
 impl FindingKind {
@@ -79,6 +94,12 @@ impl FindingKind {
         FindingKind::MissingDatum,
         FindingKind::InvalidFrame,
         FindingKind::DuplicateDatum,
+        FindingKind::ShapeMismatch,
+        FindingKind::SelfDatum,
+        FindingKind::AngleMismatch,
+        FindingKind::NoDatumAxis,
+        FindingKind::ZoneShape,
+        FindingKind::OtherStandard,
     ];
 }
 
@@ -206,6 +227,16 @@ pub struct SheetRecords {
     pub views: Vec<ViewRecords>,
 }
 
+/// A rule that couldn't judge a feature control frame, and why: neither a finding nor an all-clear.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Unchecked {
+    /// The rule, by the kind its finding would have.
+    pub rule: FindingKind,
+    pub sheet: String,
+    pub object: CheckedObject,
+    pub why: String,
+}
+
 /// What `drawing.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
@@ -216,6 +247,9 @@ pub struct CheckResult {
     pub findings: Vec<Finding>,
     /// Each kind found, with how many, in the schema's order.
     pub counts: Vec<KindCount>,
+    /// What the rules for feature control frames couldn't judge (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<Unchecked>,
     /// Each feature of the design, in timeline order. Not findings: a script reads the two apart.
     pub coverage: Vec<Coverage>,
     /// Each state found, with how many, in the schema's order.

@@ -24,6 +24,7 @@ pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
+mod gdt_fit;
 pub(crate) mod insert_image;
 mod margins;
 pub(crate) mod note;
@@ -52,6 +53,7 @@ pub struct State {
     note: Option<note::Draft>,
     revision_tag: Option<revision_tag::Draft>,
     gdt: Option<gdt::Draft>,
+    gdt_fit: Option<gdt_fit::Fit>,
     view_edit: Option<panels::ViewEdit>,
     /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
     /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again

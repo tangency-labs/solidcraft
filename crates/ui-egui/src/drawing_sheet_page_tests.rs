@@ -5330,6 +5330,124 @@ fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
     assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
 }
 
+/// The box with a hole through it from the front, its open drawing with a front view at 1:1 on
+/// (140, 180) and that view's id: the hole's rim meets paper (146, 180), the box's top (120, 195).
+fn bored_box_sheet() -> (Harness, Value) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    let hole = json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"});
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    h.app.run("solid.cylinder", hole).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 180]});
+    let front = h.app.run("drawing.view.base", front).unwrap()["view"].clone();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    (h, front)
+}
+
+/// Opens the editor of a new frame that `params` add, and gives its id.
+fn edited_frame(h: &mut Harness, params: Value) -> u64 {
+    let added = h.app.run("drawing.gdt.frame.add", params).unwrap();
+    let frame = solidcraft_engine::doc::ids::decode(added["frame"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "feature_frame", frame);
+    h.frames(6);
+    frame
+}
+
+/// The frame tool says why the type chosen doesn't fit the face picked, as `drawing.gdt.choices` does
+/// (#36558): flatness on a hole's rim, whose wall is round, and none on the box's top, seen as a line.
+/// Cylindricity on the rim fits. Saying it changes neither the drawing nor undo, and Finish still adds
+/// the frame.
+#[test]
+fn the_frame_tool_says_why_a_type_does_not_fit_the_face_picked() {
+    let (mut h, _) = bored_box_sheet();
+    let press = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(4);
+    };
+    let state = |h: &Harness| (h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap().to_json().unwrap());
+    let before = state(&h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let (flatness, cylindricity) = (tr!("ui.drawing_gdt.fit_flatness"), tr!("ui.drawing_gdt.fit_cylindricity"));
+    click_paper(&mut h, 120.0, 195.0);
+    h.frames(4);
+    assert!(h.widget(flatness).is_none(), "the box's top is flat");
+    h.step(&json!({"widget": tr!("ui.drawing_gdt.pick_again")})).unwrap();
+    click_paper(&mut h, 146.0, 180.0);
+    h.frames(4);
+    assert!(h.widget(flatness).is_some(), "the hole's wall isn't");
+    press(&mut h, "drawing:gdt:type");
+    h.step(&json!({"text": "cyl"})).unwrap();
+    h.frames(4);
+    press(&mut h, "drawing:gdt:type:cylindricity");
+    assert!(h.widget(flatness).is_none() && h.widget(cylindricity).is_none(), "cylindricity is for it");
+    press(&mut h, "drawing:gdt:type");
+    h.step(&json!({"text": "flat"})).unwrap();
+    h.frames(4);
+    press(&mut h, "drawing:gdt:type:flatness");
+    assert!(h.widget(flatness).is_some());
+    assert!(state(&h) == before, "the reason is only shown");
+    h.step(&json!({"click": on_screen(230.0, 200.0)})).unwrap();
+    h.frames(4);
+    press_finish(&mut h);
+    let frames = &h.app.session.drawing("drawing.inspect").unwrap().feature_frames;
+    assert_eq!(frames.iter().map(|f| f.characteristic).collect::<Vec<_>>(), [solidcraft_engine::geom::gdt::Characteristic::Flatness]);
+}
+
+/// The panel of a placed frame says when two faces could be what its line stands for, and when the
+/// model has the same type there in another standard, naming both (#36558).
+#[test]
+fn a_placed_frames_panel_names_an_unclear_line_and_another_standard() {
+    let (mut h, front) = bored_box_sheet();
+    let iso = json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [300, 180]});
+    let iso = h.app.run("drawing.view.base", iso).unwrap()["view"].clone();
+    let frame =
+        |view: &Value| json!({"view": view, "controls": {"edge": [20, 0, 30]}, "at": [20, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    edited_frame(&mut h, frame(&iso));
+    assert!(h.widget(tr!("ui.drawing_gdt.fit_unclear")).is_some(), "the isometric view sees neither face edge-on");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+    let on_model = json!({"plane": plane, "controls": {"face": [60, 20, 30]}, "at": [0, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", on_model).unwrap();
+    h.app.run("annotation.standard", json!({"component": 0, "standard": "iso"})).unwrap();
+    h.app.run("drawing.gdt.standard", json!({"standard": "asme"})).unwrap();
+    edited_frame(&mut h, frame(&front));
+    let (model, drawing) = (tr!("ui.drawing_gdt.standard_iso"), tr!("ui.drawing_gdt.standard_asme"));
+    let says = tr!("ui.drawing_gdt.fit_other_standard", model = model, drawing = drawing);
+    assert!(h.widget(&says).is_some(), "{says}");
+    h.app.run("drawing.gdt.standard", json!({"standard": "iso"})).unwrap();
+    h.frames(4);
+    assert!(h.widget(&says).is_none(), "in one standard there is no difference");
+}
+
+/// On a view of another configuration the reason is worked out beside the window (#36558): the panel
+/// is there at once and says it when it is known.
+#[test]
+fn a_reason_in_another_configuration_is_worked_out_beside_the_window() {
+    let (mut h, front) = bored_box_sheet();
+    h.app.run("config.configure", json!({"params": [], "features": ["Hole"]})).unwrap();
+    h.app.run("config.row", json!({"name": "Bored"})).unwrap();
+    h.app.run("config.row", json!({"name": "Plain", "values": {"suppress:Hole": true}})).unwrap();
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"configuration": "Bored"}})).unwrap();
+    let drawing = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().id);
+    h.app.run("drawing.close", json!({})).unwrap();
+    h.app.run("config.activate", json!({"row": "Plain"})).unwrap();
+    h.app.run("drawing.open", json!({"drawing": drawing})).unwrap();
+    settle(&mut h);
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let rim = json!({"view": front, "controls": {"edge": [46, 0, 15]}, "at": [20, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    edited_frame(&mut h, rim);
+    let started = std::time::Instant::now();
+    while h.widget(tr!("ui.drawing_gdt.fit_flatness")).is_none() {
+        assert!(started.elapsed().as_secs() < 60, "the reason never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.frames(1);
+    }
+}
+
 /// Adds a fillet symbol to the plate's front view, its arrow on the front top edge.
 fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
     let side = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});

@@ -113,6 +113,7 @@ pub(crate) mod drawing_export;
 pub mod drawing_file;
 mod drawing_fill;
 pub(crate) mod drawing_gdt;
+mod drawing_gdt_rules;
 mod drawing_hardware_callout;
 mod drawing_image;
 mod drawing_manual_weld;

@@ -2949,3 +2949,36 @@ fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
     let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
     assert!(check_arm(&AngleArm::axis(long)).is_err());
 }
+
+/// The faces an edge bounds, each with its name and shape in the design's frame, wherever the body is
+/// placed. The cylinder of radius 5 from z 0 to z 8 has its top rim between the flat top, facing up its
+/// axis, and the round wall about that axis. The rim's own size is the wall's, with no radius given, and
+/// a flat face has none.
+#[test]
+fn an_edges_faces_come_with_their_shapes_and_a_rims_size_is_its_wall() {
+    for frame in dimension_frames() {
+        let (doc, model, b) = dimension_cylinder(false, frame);
+        let up = apply_vector(&frame, Vec3::Z);
+        // 3, 4, 5: a point of the rim away from the wall's seam.
+        let rim = EdgePick::Point(apply_point(&frame, Vec3::new(3.0, 4.0, 8.0)));
+        let rim = doc.edge_reference(&model, &rim, &[]).unwrap();
+        let faces = doc.edge_faces(&model, &rim);
+        assert_eq!(faces.len(), 2, "{faces:?}");
+        let (mut flat, mut round) = (None, None);
+        for (name, shape) in faces {
+            match shape {
+                ReferenceShape::FlatFace(normal) => flat = Some((name.unwrap(), normal)),
+                ReferenceShape::CylinderFace(axis) => round = Some((name.unwrap(), axis)),
+                other => panic!("{other:?}"),
+            }
+        }
+        let ((flat, normal), (round, axis)) = (flat.unwrap(), round.unwrap());
+        assert!(normal.dist(up) < 1e-9, "{normal:?}");
+        assert!(axis.dist(up).min(axis.dist(-up)) < 1e-9, "{axis:?}");
+        let wall = doc.reference_shape(&model, Reference::Face(&round)).unwrap().0;
+        assert_eq!(doc.round_part_of(&model, Reference::Edge(&rim)), Some(wall.clone()));
+        assert_eq!(doc.round_part_of(&model, Reference::Face(&round)), Some(wall));
+        assert_eq!(doc.round_part_of(&model, Reference::Face(&flat)), None);
+        assert_eq!(round.body, b.name);
+    }
+}
