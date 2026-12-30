@@ -10019,6 +10019,35 @@ mod ribbon_label_tests {
         });
         output.textures_delta.clear();
     }
+
+    /// #22947: in a Chinese interface the ribbon's tab labels read centred in their tabs. A Chinese
+    /// face leads the row with a metrics box taller than its glyphs, so centring that box alone
+    /// leaves the glyphs high.
+    #[test]
+    fn chinese_ribbon_tab_labels_read_centred_in_their_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "zh".into();
+        h.app.home.open = false;
+        crate::fonts::setup_fonts_for(&h.ctx, "zh", &h.app.preferences.ui_font);
+        h.frames(3);
+        for tab in crate::workspace::TABS {
+            let tab_rect = crate::scenario::rect_of(&format!("toolbar_tab:{tab}")).unwrap_or_else(|| panic!("{tab} is drawn"));
+            let label = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if tab_rect.contains(text.pos + text.galley.size() / 2.0) => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{tab}'s label"));
+            // A capital in the label's font, laid out alone: where its ink sits in a row.
+            let font = label.galley.job.sections[0].format.font_id.clone();
+            let job = egui::text::LayoutJob::single_section("H".to_owned(), egui::TextFormat::simple(font, Color32::WHITE));
+            let probe = h.ctx.fonts_mut(|fonts| fonts.layout_job(job));
+            let ink = label.pos.y + probe.mesh_bounds.center().y;
+            assert!((ink - tab_rect.center().y).abs() <= 0.5, "{tab}: the label's ink at {ink}, the tab's middle at {}", tab_rect.center().y);
+        }
+    }
 }
 
 #[cfg(test)]
