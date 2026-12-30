@@ -316,6 +316,8 @@ impl QueryFailure {
 }
 
 impl core::fmt::Display for QueryFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BoundOverflows => f.write_str("the bound overflows the floating range"),
@@ -399,6 +401,8 @@ impl core::fmt::Display for QueryFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a query that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn query(operation: &'static str, failure: QueryFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }

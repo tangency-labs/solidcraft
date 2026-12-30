@@ -149,14 +149,19 @@ impl NewerFile {
     /// Non-default fields preserved under a top-level key, even if the list of notices
     /// was truncated. A newer format number alone says nothing about unread inputs.
     pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
-        fn unread(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
-            match kept {
-                Kept::Field(value) => !looks_default(value) && test(value),
-                Kept::Fields(fields) => fields.values().any(|k| unread(k, test)),
-                Kept::Items(items) => items.iter().any(|(_, k)| unread(k, test)),
-            }
-        }
-        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread(k, &test)))
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread_field(k, &test)))
+    }
+
+    /// The id of the first kept unread field in the list `key` whose record is still in the
+    /// design according to `live`. Records are matched by their `id` anchor; one without an id
+    /// does not count.
+    pub fn unread_live_field_owner(&self, key: &str, live: impl Fn(u64) -> bool, test: impl Fn(&Value) -> bool) -> Option<u64> {
+        let Some(Kept::Fields(fields)) = &self.kept else { return None };
+        let Some(Kept::Items(items)) = fields.get(key) else { return None };
+        items.iter().find_map(|(anchor, kept)| match anchor {
+            Anchor::Id(id) if live(*id) && unread_field(kept, &test) => Some(*id),
+            _ => None,
+        })
     }
 
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
@@ -175,6 +180,33 @@ impl NewerFile {
         self.sections.iter().for_each(|s| strings_in(&s.value, found));
         self.elements.iter().for_each(|(_, v)| strings_in(v, found));
         self.records.iter().for_each(|r| strings_in(&r.value, found));
+    }
+
+    /// Give `found` every string anything kept back holds and the name of every field in it, at any
+    /// depth: some records are kept under a name the user gave.
+    pub fn texts(&self, found: &mut impl FnMut(&str)) {
+        fn kept(k: &Kept, found: &mut impl FnMut(&str)) {
+            match k {
+                Kept::Field(v) => texts_in(v, found),
+                Kept::Fields(m) => m.iter().for_each(|(name, x)| {
+                    found(name);
+                    kept(x, found);
+                }),
+                Kept::Items(l) => l.iter().for_each(|(of, x)| {
+                    // (what an element of that name lost goes to a new one that takes its name)
+                    if let Anchor::Name(name) = of {
+                        found(name);
+                    }
+                    kept(x, found);
+                }),
+            }
+        }
+        if let Some(k) = &self.kept {
+            kept(k, found);
+        }
+        let sections = self.sections.iter().map(|s| &s.value);
+        let left_out = self.elements.iter().map(|(_, v)| v).chain(self.records.iter().map(|r| &r.value));
+        sections.chain(left_out).for_each(|v| texts_in(v, found));
     }
 
     /// Say that a section the reader couldn't finish reading is left out. `empty` is what the
@@ -275,6 +307,19 @@ pub fn strings_in(v: &Value, found: &mut impl FnMut(&str)) {
     }
 }
 
+/// Give `found` every string in `v` and every field's name, at any depth.
+fn texts_in(v: &Value, found: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) => found(s),
+        Value::Array(a) => a.iter().for_each(|x| texts_in(x, found)),
+        Value::Object(o) => o.iter().for_each(|(name, x)| {
+            found(name);
+            texts_in(x, found);
+        }),
+        _ => {}
+    }
+}
+
 /// The first line of a reader's error, without the list of every kind it knows, and without the
 /// `"<noun> file: "` its reader starts it with.
 pub fn short<'a>(why: &'a str, noun: &str) -> &'a str {
@@ -355,6 +400,15 @@ pub fn looks_default(v: &Value) -> bool {
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
+    }
+}
+
+/// A kept field value or its kept children passes `test`.
+fn unread_field(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+    match kept {
+        Kept::Field(value) => !looks_default(value) && test(value),
+        Kept::Fields(fields) => fields.values().any(|k| unread_field(k, test)),
+        Kept::Items(items) => items.iter().any(|(_, k)| unread_field(k, test)),
     }
 }
 
