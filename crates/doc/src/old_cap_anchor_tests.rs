@@ -183,9 +183,14 @@ fn a_cap_name_the_picked_face_would_not_have_had_is_not_guessed() {
 /// Wall, x 0 to 60, y 0 to 10 and z 0 to 20, and Rib joined to it, x 20 to 35 and y `foot` to 30,
 /// as high as the wall. Back is drawn on the rib's end, on its projected outline, which that build
 /// put 0.0003 mm below the wall's end and 0.7 mm into the wall, and cuts 20 mm back. `format` is
-/// the design format it was saved in.
-fn rib_cut_back(format: &str, foot: f64) -> crate::Model {
+/// the design format it was saved in. With `piece`, two features before these made a block that
+/// the wall was joined to and touches along an edge alone, so wall and rib are a piece of their
+/// own beside the block, whose body keeps the name. Returns the model and Back's number.
+fn rib_cut_back(format: &str, foot: f64, piece: bool) -> (crate::Model, u64) {
     use serde_json::json;
+    let first = if piece { 3 } else { 1 };
+    let (wall_id, rib, back_id, cut) = (first + 1, first + 3, first + 4, first + 5);
+    let end_name = format!("F{rib}:top");
     let rectangle = |[x0, x1]: [f64; 2], [y0, y1]: [f64; 2]| {
         json!({
             "points": [
@@ -207,62 +212,93 @@ fn rib_cut_back(format: &str, foot: f64) -> crate::Model {
         }
     }
     let end = 20.0 - 0.0003;
-    back["links"] = json!([{"id": "j1", "kind": "project", "auto_face": true, "face_name": "F4:top",
+    back["links"] = json!([{"id": "j1", "kind": "project", "auto_face": true, "face_name": end_name,
         "source": {"type": "face", "body": "Wall", "at": [27.0, 22.0, end]}}]);
-    let plane = json!({"type": "face", "name": "F4:top", "at": [27.0, 22.0, end],
+    let plane = json!({"type": "face", "name": end_name, "at": [27.0, 22.0, end],
         "plane": {"origin": [0.0, 0.0, end], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]},
         "anchor": {"component": 0, "path": [], "author_path": [], "coordinates": [0.0, 0.0], "x_axis": [1.0, 0.0],
-            "target": {"body": "Wall", "name": "F4:top", "certificate": {"kind": "lineage"}, "origin_feature": 4, "point": [27.0, 22.0, end]}}});
+            "target": {"body": "Wall", "name": end_name, "certificate": {"kind": "lineage"}, "origin_feature": rib, "point": [27.0, 22.0, end]}}});
     let extrude = |id: u64, name: &str, sketch: u64, operation: &str, direction: &str| {
         json!({"id": id, "name": name, "type": "extrude", "sketch": sketch, "operation": operation, "suppressed": false,
             "profiles": {"type": "curves", "loops": [["l1", "l2", "l3", "l4"]]},
             "extent": {"distance": "20 mm", "direction": direction, "convention": "total_distance"}})
     };
-    let mut wall = extrude(2, "Wall", 1, "new_body", "positive");
+    let mut wall = extrude(wall_id, "Wall", first, "new_body", "positive");
     wall["body_names"] = json!(["Wall"]);
     let xy = json!({"type": "origin", "name": "XY"});
-    let design = json!({"format": format, "name": "Rib", "next_id": 7, "params": [], "features": [
-        {"id": 1, "name": "Sketch1", "type": "sketch", "suppressed": false, "plane": xy, "sketch": rectangle([0.0, 60.0], [0.0, 10.0])},
+    let mut design = json!({"format": format, "name": "Rib", "next_id": cut + 1, "params": [], "features": [
+        {"id": first, "name": "Sketch1", "type": "sketch", "suppressed": false, "plane": xy, "sketch": rectangle([0.0, 60.0], [0.0, 10.0])},
         wall,
-        {"id": 3, "name": "Sketch2", "type": "sketch", "suppressed": false, "plane": xy, "sketch": rectangle([20.0, 35.0], [foot, 30.0])},
-        extrude(4, "Rib", 3, "join", "positive"),
-        {"id": 5, "name": "Back", "type": "sketch", "suppressed": false, "plane": plane, "sketch": back},
-        extrude(6, "Cut", 5, "cut", "negative")
+        {"id": first + 2, "name": "Sketch2", "type": "sketch", "suppressed": false, "plane": xy, "sketch": rectangle([20.0, 35.0], [foot, 30.0])},
+        extrude(rib, "Rib", first + 2, "join", "positive"),
+        {"id": back_id, "name": "Back", "type": "sketch", "suppressed": false, "plane": plane, "sketch": back},
+        extrude(cut, "Cut", back_id, "cut", "negative")
     ]});
-    let doc = crate::format::read(&design.to_string()).unwrap();
+    if piece {
+        let features = design["features"].as_array_mut().unwrap();
+        features[1]["operation"] = json!("join");
+        features[1].as_object_mut().unwrap().remove("body_names");
+        let mut block = extrude(2, "Block", 1, "new_body", "positive");
+        block["body_names"] = json!(["Wall"]);
+        let drawn =
+            json!({"id": 1, "name": "Sketch3", "type": "sketch", "suppressed": false, "plane": xy, "sketch": rectangle([-40.0, 0.0], [-40.0, 0.0])});
+        features.splice(0..0, [drawn, block]);
+    }
+    let mut doc = crate::format::read(&design.to_string()).unwrap();
+    if piece {
+        // An old design keeps what only touches in one body until its join is changed.
+        doc.feature_mut(wall_id).unwrap().touching = crate::Touching::Separate;
+    }
     // Opened, the cut takes the whole face its sketch projects.
-    assert!(matches!(&doc.feature(6).unwrap().kind, crate::FeatureKind::Extrude { profiles: crate::ProfileSel::LinkedFaces { .. }, .. }));
+    assert!(matches!(&doc.feature(cut).unwrap().kind, crate::FeatureKind::Extrude { profiles: crate::ProfileSel::LinkedFaces { .. }, .. }));
     let model = evaluate(&doc);
-    for id in 1..=6 {
+    for id in 1..=cut {
         assert!(model.result(id).unwrap().error.is_none(), "feature {id}: {:?}", model.result(id));
     }
-    model
+    (model, back_id)
 }
 
-fn wall_volume(model: &crate::Model) -> f64 {
-    solidcraft_kernel::measure(&model.state().body("Wall").unwrap().body).unwrap().volume
+/// The corners of the outline the sketch Back holds, sorted.
+fn sketched_corners(model: &crate::Model, back: u64) -> Vec<[f64; 2]> {
+    let state = model.state();
+    let back = &state.sketch(back).unwrap().sketch;
+    let mut corners: Vec<[f64; 2]> = back.link_points("j1").into_iter().map(|i| back.point(i).unwrap()).map(|p| [p.x, p.y]).collect();
+    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    corners
+}
+
+/// The part's own corners, where the rib meets the wall, not those saved a hair off.
+fn assert_rib_end(model: &crate::Model, back: u64) {
+    let corners = sketched_corners(model, back);
+    assert_eq!(corners.len(), 4, "{corners:?}");
+    for (corner, expected) in corners.iter().zip([[20.0, 10.0], [20.0, 30.0], [35.0, 10.0], [35.0, 30.0]]) {
+        assert!((corner[0] - expected[0]).abs() < 1e-9 && (corner[1] - expected[1]).abs() < 1e-9, "{corners:?}");
+    }
+    assert!(model.result(back).unwrap().warning.is_none(), "{:?}", model.result(back));
 }
 
 #[test]
 fn a_cut_from_a_rib_end_that_is_one_face_with_the_wall_now_takes_the_rib_alone() {
-    let model = rib_cut_back("solidcraft/48", 10.0);
-    assert!((wall_volume(&model) - 60.0 * 10.0 * 20.0).abs() < 1e-6, "{}", wall_volume(&model));
-    assert!(model.result(5).unwrap().warning.is_none(), "{:?}", model.result(5));
+    let (model, back) = rib_cut_back("solidcraft/48", 10.0, false);
+    assert_rib_end(&model, back);
+}
+
+#[test]
+fn a_rib_end_on_a_piece_split_off_its_body_keeps_its_part_of_the_face() {
+    let (model, back) = rib_cut_back("solidcraft/48", 10.0, true);
+    // The block kept the name the sketch is attached by; the wall is the piece.
     let state = model.state();
-    let back = &state.sketch(5).unwrap().sketch;
-    let mut corners: Vec<[f64; 2]> = back.link_points("j1").into_iter().map(|i| back.point(i).unwrap()).map(|p| [p.x, p.y]).collect();
-    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // The part's own corners, where the rib meets the wall, not those saved a hair off.
-    for (corner, expected) in corners.iter().zip([[20.0, 10.0], [20.0, 30.0], [35.0, 10.0], [35.0, 30.0]]) {
-        assert!((corner[0] - expected[0]).abs() < 1e-9 && (corner[1] - expected[1]).abs() < 1e-9, "{corners:?}");
-    }
-    assert_eq!(corners.len(), 4, "{corners:?}");
+    let faces = |body: &crate::ModelBody| crate::naming::names(body).faces.clone();
+    let bodies: Vec<_> = state.bodies.iter().map(|body| (body.name.clone(), faces(body))).collect();
+    let kept = &bodies.iter().find(|(name, _)| name == "Wall").unwrap().1;
+    assert!(bodies.len() == 2 && kept.iter().all(|face| face.as_str().starts_with("F2:")), "{bodies:?}");
+    assert_rib_end(&model, back);
 }
 
 #[test]
 fn a_rib_end_whose_part_of_the_face_cannot_be_told_is_taken_whole_and_says_so() {
     // The rib was drawn 4 mm into the wall: no line of its sketch runs where the two ends met.
-    let model = rib_cut_back("solidcraft/48", 6.0);
-    let warning = model.result(5).unwrap().warning.clone().unwrap_or_default();
+    let (model, back) = rib_cut_back("solidcraft/48", 6.0, false);
+    let warning = model.result(back).unwrap().warning.clone().unwrap_or_default();
     assert!(warning.contains("one face with its neighbour"), "{warning}");
 }

@@ -35,7 +35,8 @@ pub(super) enum Part {
 /// is attached to the wider face by that face's own name and keeps all of it.
 pub(super) fn sketched_part(doc: &Document, st: &ModelState, plane: &Plane, kind: LinkKind, anchor: &FaceAnchor, resolved: &Resolved) -> Part {
     let (true, LinkKind::Project, Some(face)) = (anchor.old_kernel_frame, kind, resolved.face_index) else { return Part::Whole };
-    let Some(body) = st.body(&anchor.target.body) else { return Part::Whole };
+    // The body `resolved` counts its faces on: a piece split off the attached one may hold the face.
+    let Some(body) = doc.anchored_body(st, &anchor.target) else { return Part::Whole };
     let names = crate::naming::names(body);
     let written = crate::persistent_name::written_now(&anchor.target.name);
     let (Some(now), Some(info)) = (names.faces.get(face), names.info.get(face)) else { return Part::Whole };
