@@ -1489,6 +1489,29 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(false, [false, true]), (1, 1));
 }
 
+/// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given
+/// up only for one that stands and joins.
+#[test]
+fn an_answer_that_joins_nothing_is_tried_with_the_short_line_crossing() {
+    let run = |stands: [bool; 2], joins: [bool; 2]| {
+        let mut ran = 0_usize;
+        settling_short_lines_that_join(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| c.borrow().note_short_line());
+                ran
+            },
+            |&r| stands[r - 1],
+            |&r| joins[r - 1],
+        )
+    };
+    assert_eq!(run([true, true], [false, true]), 2);
+    assert_eq!(run([true, true], [false, false]), 1);
+    assert_eq!(run([true, false], [false, true]), 1);
+    assert_eq!(run([true, true], [true, true]), 1);
+    assert_eq!(run([false, true], [false, false]), 2);
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
@@ -1497,11 +1520,13 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
 ///
 /// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the
 /// crossing and its dip are noted by the test, the pocket having no curved side, and the full check
-/// tells the wrong body. The wall is turned by 2.6 millionths of a radian, so that over the block's
-/// box its plane could meet the side's: by 2, the tolerance would be tightened to tell the two
-/// apart, and the first cut would be right (#32094). The block has 4.5 · 6 · 2.8 = 75.6. The pocket
-/// is 3.375 - 0.45 = 2.925 long, (5.99998 + 5.999972395) / 2 - 1.8 = 4.1999761975 wide on average
-/// and 2.8 - 1.12 = 1.68 deep: 20.638683035. That leaves 54.961316965.
+/// tells the wrong body. The wall is turned by 2.6 millionths of a radian, and the block runs on to
+/// x = -4, so that inside the block's box its plane comes within the tolerance of the side's
+/// (0.00002 - 4.45 · 0.0000026 = 0.0000084 at x = -4): in a block from x = 0 the two would stay
+/// apart, the tolerance would be tightened to tell them apart, and the first cut would be right
+/// (#32094). The block has 8.5 · 6 · 2.8 = 142.8. The pocket is 3.375 - 0.45 = 2.925 long,
+/// (5.99998 + 5.999972395) / 2 - 1.8 = 4.1999761975 wide on average and 2.8 - 1.12 = 1.68 deep:
+/// 20.638683035. That leaves 122.161316965.
 #[test]
 fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
     use crate::boolean::boolean;
@@ -1546,7 +1571,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
             }
         });
         certifying(false, || {
-            let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
+            let block = made([[-4.0, 0.0], [4.5, 0.0], [4.5, 6.0], [-4.0, 6.0]], 0.0, 2.8);
             let wall = [[3.375, 5.999972395], [0.45, 5.99998]];
             let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
             boolean(block, pocket, BooleanOp::Subtract)
@@ -1563,7 +1588,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false, false, true]);
     assert!(valid(&body));
     let got = body.volume(1e-8).unwrap();
-    assert!((got - 54.961_316_965_485).abs() < 1e-10, "{got}");
+    assert!((got - 122.161_316_965_485).abs() < 1e-10, "{got}");
 
     let held = settling_contacts_held(cut, Result::is_ok, wrong, |_, _| false);
     assert!(matches!(held, Err(Error::Empty)));
@@ -1611,7 +1636,9 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
     let below = prism(rectangle([-50.0, 50.0], [-4.0, 0.0]), 0.0, 40.0);
     let above = [[0.0, -1.5e-5], [4.0, 0.0], [4.0, 60.0], [0.0, 60.0]];
     let above = prism(above, 0.0, 40.0);
-    let block = prism(rectangle([0.0, 4.5], [0.0, 6.0]), 0.0, 2.8);
+    // (the block runs on to x = -4, where the pocket's turned wall comes within the tolerance of
+    // its side, as in `a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split`)
+    let block = prism(rectangle([-4.0, 4.5], [0.0, 6.0]), 0.0, 2.8);
     let pocket = [
         [0.45, 1.8],
         [3.375, 1.8],

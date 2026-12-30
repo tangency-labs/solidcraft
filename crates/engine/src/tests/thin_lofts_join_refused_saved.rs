@@ -35,9 +35,9 @@ fn two_thin_lofts_0_69_0_refused_to_join_are_joined() {
     let error = |s: &Session| s.model.results.iter().find(|r| r.name == "Join").unwrap().error.clone();
     assert!(error(&s).is_some(), "0.69.0 refused Join: {:?}", s.model.results);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
+    holds(&mut s, "Undo: as saved", &saved);
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let m = run(&mut s, "inspect.measure", json!({}));
     let b = &m["bodies"][0];

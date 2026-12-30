@@ -144,7 +144,9 @@
 //!   on the face's own B-rep) stay visible for the rest of the classification through
 //!   the private `WithMadeTrimCurves` geometry. The gap caches and these trim curves
 //!   share one snapshot per call, as upstream mutates the one B-rep. The healer shares
-//!   that snapshot across both seam directions before applying its gap-cache values.
+//!   that snapshot across both seam directions before applying its gap-cache values, and
+//!   across the faces of a pass while they write nothing but vertex/face gaps
+//!   ([`CurveOnClassifyCache::finish_heal_face`]).
 //!   `WithMadeTrimCurves` forwards the topology hooks (`topology_entity`,
 //!   `topology_handle(_in)`, `brep_id`, `owner_entity`, the intersector mate) to the
 //!   caller's geometry with the face's B-rep resolved in the snapshot, and is the
@@ -201,8 +203,8 @@ use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId, VertexId,
-    VertexuseId,
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, GapMark, LoopId, LoopuseId,
+    VertexId, VertexuseId,
 };
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
@@ -2921,8 +2923,31 @@ impl CurveOnClassifyCache {
     }
 
     /// The private copy of `b` made on first use, as earlier queries left it.
-    pub(crate) fn snapshot(&mut self, b: &Brep) -> &mut Brep {
-        self.snapshot.get_or_insert_with(|| b.clone_for_query())
+    pub(crate) fn snapshot(&mut self, k: &Kernel, b: &Brep) -> &mut Brep {
+        classification_snapshot(&mut self.snapshot, k, b)
+    }
+
+    /// Copies back to `b` what one face of a healing pass left on the snapshot marked at
+    /// `mark` ([`Brep::mark_gap_writes`]). When that is vertex/face gaps alone, only the gaps
+    /// written are copied and the snapshot, equal to `b` again, stays for the next face.
+    /// Otherwise, and without a mark (the face failed), the whole snapshot is compared
+    /// ([`Self::apply_uv_trim_updates`]) and the next face starts on a new copy. The boundary
+    /// indices are the face's own and never stay.
+    pub(crate) fn finish_heal_face(&mut self, b: &mut Brep, mark: Option<&GapMark>) -> Result<()> {
+        let mut cache = std::mem::take(self);
+        if let (Some(snapshot), Some(mark)) = (&cache.snapshot, mark) {
+            if let Some(ids) = snapshot.gaps_written(mark) {
+                for id in ids {
+                    let gap = snapshot.vertexuse(id)?.vertex_face_gap;
+                    if b.vertexuse(id)?.vertex_face_gap != gap {
+                        b.vertexuse_mut(id)?.vertex_face_gap = gap;
+                    }
+                }
+                self.snapshot = cache.snapshot.take();
+                return Ok(());
+            }
+        }
+        cache.apply_uv_trim_updates(b)
     }
 
     /// Copy back what the classification's lazy queries left on its snapshot that
@@ -2971,6 +2996,19 @@ impl CurveOnClassifyCache {
         }
         Ok(())
     }
+}
+
+/// [`CurveOnClassifyCache::snapshot`] on the cache's field alone: `snapshot`, made from `b`
+/// and counted on first use.
+fn classification_snapshot<'a>(
+    snapshot: &'a mut Option<Brep>,
+    k: &Kernel,
+    b: &Brep,
+) -> &'a mut Brep {
+    snapshot.get_or_insert_with(|| {
+        k.work_counters.add_classification_snapshot();
+        b.clone_for_query()
+    })
 }
 
 /// `pVertex->GetVertexuseOfFace(pFace)->GetVertexFaceGap()->GetLength()`, 0 when the
@@ -3733,15 +3771,12 @@ pub fn curve_on_classify_cached<O: ClassObject>(
     uv_space_okay: bool,
     cache: &mut CurveOnClassifyCache,
 ) -> Result<bool> {
-    if cache.snapshot.is_none() {
-        k.work_counters.add_classification_snapshot();
-    }
     let CurveOnClassifyCache {
         snapshot,
         boundaries,
         eager_boundary,
     } = cache;
-    let snap = snapshot.get_or_insert_with(|| b.clone_for_query());
+    let snap = classification_snapshot(snapshot, k, b);
     let seam_free = cc.seam_hint() == Some((objects.face(f), false));
     let boundary_index = if k.memoize_curve_caches
         && seam_free
@@ -5402,6 +5437,45 @@ pub(crate) mod tests {
             face_uv: Point2::ZERO,
         };
         (f, sibling)
+    }
+
+    #[test]
+    fn heal_snapshot_keeps_sibling_resets_and_discards_untracked_edits() {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let (_, sibling) = with_same_face_sibling(&mut b);
+        let first = VertexuseId::from_index(0);
+        let mut cache = CurveOnClassifyCache::default();
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        crate::topology::vertexuse::calc_vertex_face_gap(&k, snap, first, false, true).unwrap();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_some());
+        assert!(b.vertexuse(first).unwrap().vertex_face_gap.is_init());
+        assert!(!b.vertexuse(sibling).unwrap().vertex_face_gap.is_init());
+
+        // A write outside the gap log still reaches the source through the full scan.
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        snap.vertexuse_mut(first).unwrap().vertex_face_gap.reset();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_none());
+        assert!(!b.vertexuse(first).unwrap().vertex_face_gap.is_init());
+
+        // So does an edge/face gap filled into an empty cache, which no boundary stamp counts.
+        let eu = EdgeuseId::from_index(0);
+        assert!(!b.edgeuse(eu).unwrap().max_edge_face_gap.is_init());
+        let gap = crate::heal::gap::EdgeFaceGap {
+            gap_3d: 2.0,
+            edgeuse: Some(eu),
+            ..crate::heal::gap::EdgeFaceGap::new()
+        };
+        let snap = cache.snapshot(&k, &b);
+        let mark = snap.mark_gap_writes();
+        snap.store_edge_face_gap(eu, gap).unwrap();
+        cache.finish_heal_face(&mut b, Some(&mark)).unwrap();
+        assert!(cache.snapshot.is_none());
+        assert_eq!(b.edgeuse(eu).unwrap().max_edge_face_gap, gap);
     }
 
     #[test]
