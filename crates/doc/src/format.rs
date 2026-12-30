@@ -648,6 +648,12 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 /// written back out as text and validated by the same streaming validator as a current one
 /// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
+    read_within(s, crate::json_budget::MAX_SHARED_VALUE_BYTES)
+}
+
+/// [`read`], where everything opaque the design keeps may take `shared` bytes of memory together
+/// ([`crate::json_budget::share_budget`]).
+fn read_within(s: &str, shared: usize) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
         return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
@@ -674,6 +680,8 @@ pub fn read(s: &str) -> Result<Document> {
         // The file's own fields of these names, if it has them, say nothing.
         let own = marked(s);
         let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
+        // The drawings and the design come out of one budget: they are one file.
+        let _shared = crate::json_budget::share_budget(shared);
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -699,6 +707,7 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
+        keep_stitched_geometry_names(&mut d, header.version);
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -721,6 +730,7 @@ pub fn read(s: &str) -> Result<Document> {
     keep_mesh_centres(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
+    keep_stitched_geometry_names(&mut d, version);
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1272,6 +1282,19 @@ fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String
     if DESIGN.predates_change(version, applied, NAMED_PAST_LIMIT) {
         let past = d.features.iter_mut().skip(crate::naming::MAX_DEPTH - 1);
         past.filter(|f| !matches!(f.kind, crate::FeatureKind::Sketch { .. })).for_each(|f| f.numbered_piece_order = true);
+    }
+}
+
+/// Mark every Stitch of `d`, just read from a design saved before #40540 (format 105 or older),
+/// so its stitched body keeps naming its faces from geometry ([`crate::Feature::geometry_face_names`],
+/// #44858). Designs saved by 0.77.0 (107) and later already hold history names and stay unmarked.
+fn keep_stitched_geometry_names(d: &mut Document, version: u32) {
+    if version <= 105 {
+        for f in &mut d.features {
+            if matches!(f.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+                f.geometry_face_names = true;
+            }
+        }
     }
 }
 
@@ -5046,6 +5069,21 @@ mod tests {
         }]);
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// A design file whose components each keep less than one `metadata` may take is refused when
+    /// together they take more than a design may (#43879).
+    #[test]
+    fn metadata_of_many_components_is_refused_past_one_budget() {
+        let metadata = format!(r#"{{"a.b":[{}]}}"#, vec![r#"{"a":1}"#; 100].join(","));
+        let design = |count: usize| {
+            let components: Vec<String> = (1..=count).map(|id| format!(r#"{{"id":{id},"name":"c{id}","metadata":{metadata}}}"#)).collect();
+            format!(r#"{{"format":"solidcraft/100","params":[],"features":[],"name":"m","components":[{}]}}"#, components.join(","))
+        };
+        assert_eq!(read_within(&design(10), 1 << 20).unwrap().components.len(), 10);
+        assert_eq!(read(&design(50)).unwrap().components.len(), 50);
+        let refused = read_within(&design(50), 1 << 20).unwrap_err().to_string();
+        assert!(refused.contains("memory budget"), "{refused}");
     }
 
     /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level

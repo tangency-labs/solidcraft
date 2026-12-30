@@ -1461,7 +1461,7 @@ One section plane hides its normal's side, and the view keeps what every plane k
 to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
 fixed in the world or follow a reference on a specific part or occurrence.
 
-- **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
+- **In SolidCraft:** `inspect.section` (`plane`, `box`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
   and Turn Off Section View; the Analysis folder's Section 1, Section 2 rows.
 - **Don't use:** cutting plane, clip plane, section view (for the plane).
@@ -1604,9 +1604,10 @@ The place near the cursor that a drawing tool puts the next point on: a sketch p
 of two curves, the midpoint of a line, or the nearest place on a curve.
 
 The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
-point stays on it while the cursor moves.
+point stays on it while the cursor moves. Hold Snap does the same to the one taken,
+until its key comes up or you click.
 
-- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`, `sketch.snap.hold`.
 - **Don't use:** magnet, osnap.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
