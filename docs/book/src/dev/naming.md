@@ -89,6 +89,20 @@ it across Update Links exactly as it would inside the part, and says so when the
 the face. Every linked face still answers to `face:<k>`, so references made before keep finding
 their face by place; Update Links warns about joints that do.
 
+A face the part names otherwise, though it is the same face in the same place (a feature of the
+part deleted and made again as it was names its faces after its new number), is found under its new
+name. For a name the design uses that no face of the body has or answers to any more, Update Links
+looks on the same body for the one face that lies on the same surface, is bounded by the same edges
+and covers a point inside the old face, facing the same way there (a face whose box does not meet
+the old face's, or on another kind of surface, is turned away first); when there is exactly one,
+and the body had no face of its name before, the design's features, named selections and drawings
+that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+only what a copy of it would remap as a face or edge name changes, never a name a person gave a
+feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
+face: what names it still says it is lost. Joints and sketches on a linked
+face are found again by their own picks, on the same surface at the point picked; a sketch's
+projection of the face it sits on takes the name its attachment then has.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
@@ -103,7 +117,11 @@ The feature on which a solid loses its history says so too, on its own row in th
 features never report one.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
-lies on, where it lies on one, as later features' stored names mean.
+lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved
+before #40540 (format 105 or older) is marked `Feature::geometry_face_names` as the design is read
+and names its faces from geometry, preserving the spatial tie order of multi-profile patches and
+positional `F<stitch>:face:<k>` names; Stitches in format 107 and newer stay unmarked and keep
+exact face history.
 
 ## How a reference finds its face again
 
