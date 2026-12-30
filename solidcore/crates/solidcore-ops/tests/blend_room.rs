@@ -6934,3 +6934,48 @@ fn a_round_wider_than_a_leaning_rib_s_side_ends_on_the_plate_at_its_foot() {
         assert!((got - want).abs() < 1e-6, "r {r}: {got} vs {want}");
     }
 }
+
+/// #41101: a block made by the taper extrusion with a step 0.8 wide, its top front edge
+/// chamfered by a hair more than the step builds, the same as with the sweep extrusion.
+/// The chamfer takes `d^2 / 2` along the edge's 11.526.
+#[test]
+fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion() {
+    all_fixes();
+    let pts = [
+        (0.0, 0.0),
+        (11.526, 0.0),
+        (11.526, 0.8),
+        (18.197, 0.8),
+        (18.197, 21.282),
+        (0.0, 21.282),
+    ];
+    let block = (18.197 * 21.282 - (18.197 - 11.526) * 0.8) * 14.177;
+    let d = 0.800_113_461_157_395_9;
+    let want = block - 0.5 * d * d * 11.526;
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        let b = prism(&pts, 14.177);
+        let e = edge_at(&b, [5.763, 0.0, 14.177]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{overflow:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{overflow:?}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{overflow:?}");
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{overflow:?}: volume {got} vs {want}"
+        );
+    }
+}
