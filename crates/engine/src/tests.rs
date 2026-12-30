@@ -7527,6 +7527,23 @@ fn attached_section_picks_one_of_two_outputs_of_the_same_pattern() {
     assert!(!a.stale);
 }
 
+/// `save_plane` is refused, with the view and the saved section left as they were, when there is
+/// nothing for the plane to take the place of.
+#[test]
+fn save_plane_names_a_plane_of_the_saved_section_being_saved() {
+    let mut s = Session::default();
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"save":"One"}));
+    let before = (s.doc.saved_sections.clone(), s.section[0].origin.z);
+    for params in [
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save_plane":1}),
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save":"One","save_plane":2}),
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save":"Other","save_plane":1}),
+    ] {
+        assert!(s.execute("inspect.section", &params).is_err(), "{params}");
+        assert_eq!((s.doc.saved_sections.clone(), s.section[0].origin.z), before, "{params}");
+    }
+}
+
 #[test]
 fn saved_section_follows_the_station_survives_reopen_and_marks_a_lost_support() {
     let mut s = Session::default();

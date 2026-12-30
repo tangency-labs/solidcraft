@@ -210,6 +210,50 @@ fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_compan
     assert!((plane(&h).1 - flipped.1).len() < 1e-9);
 }
 
+/// A saved section of two planes, XY at 10 and XZ at 15: its planes' ids and origins.
+fn saved_pair() -> (Harness, impl Fn(&Harness) -> Vec<(u64, [f64; 3])>) {
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    (h, |h: &Harness| h.app.session.doc.saved_sections[0].planes.iter().map(|p| (p.id, [p.origin.x, p.origin.y, p.origin.z])).collect())
+}
+
+/// Editing one plane of a saved section in the Section card keeps its others.
+#[test]
+fn section_details_keep_the_other_planes_of_a_saved_section() {
+    use crate::ui_kit::DetailValue as V;
+    let (mut h, planes) = saved_pair();
+    let before = planes(&h);
+    let effect = h.app.session.status_items().remove(0);
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "offset", &V::Length { value: 12.0, units: "mm".into(), decimals: 2 }).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    let after = planes(&h);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0].1, [0.0, 0.0, 12.0], "the plane edited");
+    assert_eq!(after[1], before[1], "the plane left alone");
+}
+
+/// So does the Section Analysis dialog, on the section as shown and on one that is not on show.
+#[test]
+fn section_dialog_keeps_the_other_planes_of_a_saved_section() {
+    for shown in [true, false] {
+        let (mut h, planes) = saved_pair();
+        let before = planes(&h);
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "shown {shown}: Save closes the dialog");
+        let after = planes(&h);
+        assert_eq!(after, before, "shown {shown}");
+    }
+}
+
 #[test]
 fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_camera() {
     use crate::ui_kit::{DetailEvent, DetailValue as V};

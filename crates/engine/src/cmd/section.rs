@@ -85,7 +85,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          section and cuts nothing until shown); or folder: false (hide the Analysis folder: the planes on show stop cutting and \
          come back with folder: true; while it is hidden, hide and show change only which planes come back, and a plane added or \
          moved shows it again, with them, and so does adding a plane it would bring back, which adds none); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
-         section of that name too (one plane; replaces a saved section of that name; saved with the design). Each change is one \
+         section of that name too (one plane; replaces a saved section of that name; saved with the design); save_plane?: with \
+         save, the id of the plane of that saved section which this plane takes the place of, its other planes staying. Each change is one \
          undo step; the design is untouched unless `save` is given. \
          follow?: true for a unique named construction plane, {feature,path} for a placed plane or axis, {body,face} or {body,edge} \
          for an exact indexed pick, or {saved,plane} to reuse a support. Requires save. An explicit world plane, x_direction and pivot \
@@ -134,13 +135,23 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None
     };
+    // The saved section's other planes, when `save_plane` says which one this plane takes over.
+    // Resolved before the change, which forgets where the moved plane came from.
+    let over = match p.get("save_plane").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(saved_plane_over(s, save.as_deref(), v)?),
+    };
     let made = change(s, &params)?;
     prune_slices(s);
     if let Some(name) = save {
         let id = made.get("id").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`save` keeps the plane made or moved: give it with `plane`"))?;
         let c = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied().ok_or_else(|| bad(cmd, "no plane to save"))?;
         let slice = s.section_slices.get(&c.id).copied();
-        keep(s, name, vec![SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false, slice, attachment }])?;
+        let kept = SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false, slice, attachment };
+        match over {
+            None => keep(s, name, vec![kept])?,
+            Some(over) => keep_over(s, name, over, kept)?,
+        }
     }
     // A plane on show shows the folder again, with the planes it hid.
     if !s.section.is_empty()
@@ -160,6 +171,46 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         s.status_activated(crate::status_items::StatusId::Section);
     }
     Ok(reply(s, made))
+}
+
+/// The saved section `save` names and its plane `save_plane` names, with where its planes are
+/// on show (section slot, saved plane id).
+struct SavedOver {
+    id: u64,
+    plane: u64,
+    planes: Vec<SavedSectionPlane>,
+    on_show: Vec<(u64, u64)>,
+}
+
+fn saved_plane_over(s: &Session, save: Option<&str>, plane: &Value) -> Result<SavedOver> {
+    let cmd = "inspect.section";
+    let name = save.ok_or_else(|| bad(cmd, "`save_plane` needs `save`"))?;
+    let plane = plane.as_u64().ok_or_else(|| bad(cmd, "`save_plane` must be the id of one of the saved section's planes"))?;
+    let saved = s
+        .doc
+        .saved_sections
+        .iter()
+        .find(|x| x.name == name && x.planes.iter().any(|q| q.id == plane))
+        .ok_or_else(|| bad(cmd, format!("no saved section `{name}` with a plane {plane}")))?;
+    let on_show = s.section_sources.iter().filter(|(_, (id, q))| *id == saved.id && *q != plane).map(|(&slot, &(_, q))| (slot, q)).collect();
+    Ok(SavedOver { id: saved.id, plane, planes: saved.planes.clone(), on_show })
+}
+
+/// Keep `made` in place of one plane of a saved section, the others staying as saved.
+fn keep_over(s: &mut Session, name: String, over: SavedOver, made: SavedSectionPlane) -> Result<()> {
+    let slot = made.id;
+    let made = SavedSectionPlane { id: over.plane, ..made };
+    let planes = over.planes.into_iter().map(|q| if q.id == over.plane { made.clone() } else { q }).collect();
+    keep(s, name, planes)?;
+    // The section on show may number its planes otherwise than the saved one does.
+    s.section_sources.retain(|_, (id, _)| *id != over.id);
+    for (slot, plane) in over.on_show.into_iter().chain([(slot, over.plane)]) {
+        if s.saved_section_plane(over.id, plane).is_some_and(|q| q.attachment.is_some()) {
+            s.section_sources.insert(slot, (over.id, plane));
+        }
+    }
+    s.sync_section_sources();
+    Ok(())
 }
 
 /// Move the planes `ids` names between those on show and the hidden ones.

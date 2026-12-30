@@ -436,6 +436,9 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 params["replace"] = json!(plane.id);
                 // A saved section keeps the plane where the edit leaves it; a slice stays one.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    if let Some(over) = crate::dialogs::saved_plane_of(app, &name, plane.id) {
+                        params["save_plane"] = json!(over);
+                    }
                     params["save"] = json!(name);
                 }
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
@@ -465,6 +468,9 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 // A saved section keeps the plane where the edit leaves it; a slice stays one,
                 // its thickness as edited.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    if let Some(over) = crate::dialogs::saved_plane_of(app, &name, plane.id) {
+                        params["save_plane"] = json!(over);
+                    }
                     params["save"] = json!(name);
                 }
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
