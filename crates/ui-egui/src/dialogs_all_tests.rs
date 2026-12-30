@@ -7825,6 +7825,54 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
 
+/// Behaviour decision 249 (scx D204): on a closed sheet that records no inside the wall goes the way the faces look, so
+/// Reverse Normal turns the side over and a positive thickness can mean inward. The arrow shows the side before OK:
+/// away from the tube's middle circle exactly where the wall that OK builds is the one outside, 2 pi^2 40 (7^2 - 5^2)
+/// for a tube of radius 5 round a circle of 40, and not 2 pi^2 40 (5^2 - 3^2).
+#[test]
+fn thickens_arrow_on_a_closed_tube_shows_the_side_the_wall_goes_to() {
+    use crate::dialogs_surface::Surf;
+    use std::f64::consts::PI;
+    let mut sides = Vec::new();
+    for turned in [false, true] {
+        let mut h = Harness::new();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 40})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"})),
+            ("sketch.circle.center", json!({"center": [40, 0], "radius": 5})),
+            ("sketch.finish", json!({})),
+            ("surface.sweep", json!({"sketch": "Ring", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "Tube"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        if turned {
+            h.app.run("surface.reverse_normal", json!({"body": "Tube"})).unwrap();
+        }
+        h.app.session.selection = vec![Sel::Body { name: "Tube".into() }];
+        let mut thicken = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+        if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+            *thickness = "2".into();
+        }
+        let arrows = crate::canvas::normal_arrows(&h.app, &thicken);
+        assert!(!arrows.is_empty());
+        let outward = |&(at, n): &(Vec3, Vec3)| {
+            let round = (at.x * at.x + at.y * at.y).sqrt();
+            let middle = Vec3::new(at.x * 40.0 / round, at.y * 40.0 / round, 0.0);
+            (at - middle).dot(n) > 0.0
+        };
+        let out = outward(&arrows[0]);
+        assert!(arrows.iter().all(|a| outward(a) == out), "{arrows:?}");
+        h.app.run("surface.thicken", json!({"bodies": ["Tube"], "thickness": 2, "operation": "new_body", "body_name": "Wall"})).unwrap();
+        let built = h.app.run("inspect.measure", json!({"bodies": ["Wall"]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let expected = 2.0 * PI * PI * 40.0 * if out { 24.0 } else { 16.0 };
+        assert!((built - expected).abs() < expected * 1e-6, "turned {turned}, the arrow points out {out}: {built} not {expected}");
+        sides.push(out);
+    }
+    assert_ne!(sides[0], sides[1], "Reverse Normal turns the side over");
+}
+
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
 /// picked point lies on the display mesh slightly off the exact curved surface.
 #[test]

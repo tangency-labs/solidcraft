@@ -747,8 +747,11 @@ pub fn read(s: &str) -> Result<Document> {
 /// has no mark that keeps the old one, and a file without its saved bodies has nothing to compare. Along the pull both
 /// are the same, and nothing is said where the sketch is on an origin plane and tells so.
 fn note_ribs_drafted_across(d: &mut Document, text: &str) {
+    use crate::kernel::directions_parallel;
     use solidcraft_geom::Vec3Geom as _;
     use solidcraft_values::Vec3;
+    // A lean of a millionth of a radian moves a side a metre long by a thousandth of a millimetre.
+    let same = 1e-6;
     let normal_of = |sketch: u64| match &d.feature(sketch)?.kind {
         crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name }, .. } => match name.as_str() {
             "XY" => Some(Vec3::Z),
@@ -763,12 +766,11 @@ fn note_ribs_drafted_across(d: &mut Document, text: &str) {
         if angle.trim().trim_end_matches("deg").trim().parse::<f64>().is_ok_and(|a| a == 0.0) {
             return false;
         }
-        let small = 1e-9 * pull.0.len();
         match growth {
-            Some(crate::RibGrowth::Vector { dir }) => pull.0.cross(dir.0).len() > small * dir.0.len(),
+            Some(crate::RibGrowth::Vector { dir }) => !directions_parallel(pull.0, dir.0, same),
             Some(crate::RibGrowth::Reference { .. }) => true,
-            None if *normal => normal_of(sketch.0).is_none_or(|n| pull.0.cross(n).len() > small),
-            None => normal_of(sketch.0).is_none_or(|n| pull.0.dot(n).abs() > small),
+            None if *normal => normal_of(sketch.0).is_none_or(|n| !directions_parallel(pull.0, n, same)),
+            None => normal_of(sketch.0).is_none_or(|n| !crate::kernel::axis_geom::is_square_to(pull.0, n, same * pull.0.len())),
         }
     };
     let told: Vec<String> = d

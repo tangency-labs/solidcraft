@@ -153,14 +153,15 @@ fn a_thicken_of_a_tube_that_tells_no_inside_saves_no_outside() {
     assert_eq!(step(&s, "Wall").get("closed_outside"), None);
 }
 
-/// Fails with scx 0.4.0, waits for scx PF11954: a tube swept once round has an outside too, as SolidCraft
-/// thickens it. By Pappus the wall between the radii 5 and 7 is 2 pi^2 40 (7^2 - 5^2), the one inside
-/// 2 pi^2 40 (5^2 - 3^2). Until then the wall goes the way the faces look, which on a tube as swept is inward.
+/// Fails with scx 0.5.0, waits for scx PF11954: a tube swept once round looks outward, as in SolidCraft, and the wall
+/// goes the way the faces look, so after Reverse Normal it goes inward (scx D204). By Pappus the wall between the radii
+/// 5 and 7 is 2 pi^2 40 (7^2 - 5^2), the one inside 2 pi^2 40 (5^2 - 3^2). Until then a tube as swept looks inward,
+/// and both come out the other way round.
 #[test]
 fn a_tube_swept_once_round_thickens_outward() {
-    let outside = 2.0 * PI * PI * 40.0 * (49.0 - 25.0);
-    for turned in [false, true] {
+    let (outside, inside) = (2.0 * PI * PI * 40.0 * (49.0 - 25.0), 2.0 * PI * PI * 40.0 * (25.0 - 9.0));
+    for (turned, expected) in [(false, outside), (true, inside)] {
         let s = thickened(tube(), "Tube", turned);
-        assert!(rel(wall(&s), outside) < 1e-6, "turned {turned}: {} not {outside}", wall(&s));
+        assert!(rel(wall(&s), expected) < 1e-6, "turned {turned}: {} not {expected}", wall(&s));
     }
 }

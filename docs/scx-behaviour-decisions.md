@@ -2089,15 +2089,16 @@ Each entry says:
 ### 249. A closed surface taken from a solid thickens to its outside, whichever way its faces look
 - **SolidCraft's main, and the port up to scx 0.3.0:** Thicken grows a surface body to the side its faces look to. In main a positive thickness goes inward after Reverse Normal on a whole closed surface.
 - **Now** (scx 0.4.0, PF11450, scx's D196): on a closed surface that knows which space it encloses, a positive thickness goes outward and a negative one inward. A solid's faces sewn into a surface know it.
-- **Not yet** (scx PF11954): a surface that was swept or revolved into itself doesn't know its inside. There Thicken still follows the faces, and Reverse Normal still turns the side over, as on an open surface.
-- **Reverse Normal** is refused on a closed surface taken from a solid, in every scx version so far (0.1.0, 0.3.0 and the 0.4.0 candidate were tried). Regular SolidCraft turns it. scx will allow it, with the inside kept (PF12274).
+- **A surface swept or revolved into itself** doesn't record an inside. There Thicken follows its faces, as on an open surface and as in SolidCraft's main, also after Reverse Normal (Brett, 2026-12-30, scx D204). So a positive thickness can go inward; the arrow on each face in the Thicken window shows the side before OK. Saved designs need no rule for it.
+- **Not yet** (scx PF11954): such a surface looks inward as made on scx, and outward in main.
+- **Reverse Normal** is refused on a closed surface taken from a solid, in every scx version so far (0.1.0, 0.3.0 and the 0.4.0 candidate were tried). Regular SolidCraft turns it. scx will allow it, with the inside kept (PF12274): a positive thickness still goes outside then (Brett, 2026-12-30, scx D207), and Reverse Normal will say so and name the negative thickness for the other side.
 - **For users:** on such a surface the sign of the thickness chooses the side: negative goes inward.
 - **For later:** a surface of this kind with faces turned over also thickens to its outside. No command makes one yet, as Reverse Normal is refused.
 - **Example:** the six faces of a 10 mm cube as one surface, thickened by 2: 1744 mm³ outside it; thickened by -2: 784 mm³ inside it.
-- **Existing designs:** a saved Thicken keeps the side it had, through edits too. A new one is saved with the new rule only where every closed surface it thickens knows its inside. So one on a swept tube will not change sides when scx cures PF11954.
+- **Existing designs:** a saved Thicken keeps the side it had, through edits too. A new one is saved with the new rule only where every closed surface it thickens knows its inside.
 - **Known, a design saved by SolidCraft with a swept closed tube:** its faces look outward there and inward in scx, so the wall is rebuilt on the inside, with the message that it came out differently (2 mm on a tube of radius 5 round a circle of radius 40: 18949.64 mm³ saved, 12633.09 mm³ rebuilt). So since scx 0.1.0; belongs to PF11954.
 - **Decided:** the port coordinator, 2026-12-29.
-- **Tests:** engine `a_closed_surface_of_a_solid_thickens_outward_and_a_saved_step_keeps_its_side`, `a_thicken_of_a_tube_that_tells_no_inside_saves_no_outside`, `a_tube_swept_once_round_thickens_outward` (fails until PF11954); kernel `a_closed_sheet_that_records_its_inside_grows_outward`.
+- **Tests:** engine `a_closed_surface_of_a_solid_thickens_outward_and_a_saved_step_keeps_its_side`, `a_thicken_of_a_tube_that_tells_no_inside_saves_no_outside`, `a_tube_swept_once_round_thickens_outward` (fails until PF11954); window `thickens_arrow_on_a_closed_tube_shows_the_side_the_wall_goes_to`; kernel `a_closed_sheet_that_records_its_inside_grows_outward`.
 
 ### 251. The message that a body came out differently names the volumes only where they are quickly had (APP-185)
 

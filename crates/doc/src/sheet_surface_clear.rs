@@ -209,12 +209,15 @@ impl SurfaceSheet {
                 continue;
             }
             told.push(wall);
-            notes.push(format!(
-                "the flange runs through the wall {} at ({:.3}, {:.3}, {:.3}): make it lower, or put it outside",
-                self.wall_name(Some(wall)),
-                at.x,
-                at.y,
-                at.z
+            notes.push(crate::kernel::warned_at(
+                format!(
+                    "the flange runs through the wall {} at ({:.3}, {:.3}, {:.3}): make it lower, or put it outside",
+                    self.wall_name(Some(wall)),
+                    at.x,
+                    at.y,
+                    at.z
+                ),
+                crate::kernel::failure::location::Site::point(at),
             ));
         }
         Ok((changed, notes))

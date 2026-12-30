@@ -3120,7 +3120,8 @@ fn copied_ends(
             };
             if off.abs() > SAME_END {
                 let beside = if off < 0.0 { "short of" } else { "past" };
-                let at = format!("({:.3}, {:.3}, {:.3}), {:.3} mm {beside}", at.x, at.y, at.z, off.abs());
+                let site = crate::kernel::failure::location::Site::point(at);
+                let at = crate::kernel::warned_at(format!("({:.3}, {:.3}, {:.3}), {:.3} mm {beside}", at.x, at.y, at.z, off.abs()), site);
                 // Without a set-back the flange follows a rounded corner on past the straight edge.
                 let note = if had.setback > 0.0 {
                     format!("a copy of {} stops at the end of its edge at {at} where the flange it copies ends", src.name)

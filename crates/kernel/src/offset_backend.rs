@@ -1238,17 +1238,17 @@ fn narrow_strip(b: &Body, e: &scx_local::LocalError, onto: impl FnOnce() -> Opti
     let brep = b.scx().ok()?;
     let zone = brep.resolution().zone().mm();
     let narrow = zone * (1.0 - 1e-6)..=2.0 * zone * (1.0 + 1e-6);
+    let tol = scx_algo::geom::datum::Tolerances::of_model(brep.resolution(), scx_num::units::Length::from_mm(scx_num::tol::MODEL_SIZE_ESTIMATE));
     let mut least: Option<(f64, scx_num::vector3d::Point3)> = None;
     for (moved, new) in onto()? {
         let Surface::Plane(new) = new else { continue };
-        let (origin, up) = (new.frame().origin(), new.frame().z().as_vec());
         for corner in brep.face(moved)?.uses().map(|u| u.start()) {
             for wall in corner.edges().filter(|w| w.fins().all(|f| f.face != moved)) {
                 let end = if wall.start().id() == corner.id() { wall.end() } else { wall.start() };
-                let off = (end.point() - origin).dot(up).abs();
                 for ground in end.edges().flat_map(|x| x.fins()).map(|f| f.face).filter(|g| *g != moved && wall.fins().all(|f| f.face != *g)) {
                     let Some(Surface::Plane(ground)) = brep.face(ground).map(|f| f.surface()) else { continue };
-                    let wide = off / up.cross(ground.frame().z().as_vec()).length();
+                    let Ok(meet) = scx_algo::geom::datum::planes_meet(new.frame(), ground.frame(), &tol) else { continue };
+                    let Some((wide, _)) = scx_num::line::line_point_distance(meet.origin, *meet.direction, end.point()) else { continue };
                     if narrow.contains(&wide) && least.is_none_or(|(w, _)| wide < w) {
                         least = Some((wide, end.point()));
                     }
