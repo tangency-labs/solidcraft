@@ -2841,7 +2841,8 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
                 .filter(|a| a.len() <= 64)
                 .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| bad(cmd, "`path` must list at most 64 occurrence ids"))?;
-            let placement = s.doc.placements().into_iter().find(|(_, at, _)| *at == path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
+            // A known path can be valid even when the bounded walk stops before this copy.
+            let placement = s.doc.path_placement(&path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
             if ids.iter().any(|id| s.doc.feature(*id).is_some_and(|f| f.component != placement.0)) {
                 return Err(bad(cmd, "`path` must be a placement of the features' component"));
             }
@@ -10276,6 +10277,46 @@ mod tests {
         assert!(open.contains(&vis_key), "{open:?}");
         assert!(open.contains(&hid_key), "{open:?}");
         assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
+    }
+
+    /// A path is valid even when a full walk of a repeated module stops before reaching it.
+    #[test]
+    fn feature_visibility_finds_one_path_beyond_the_placement_walk() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name":"Part"}));
+        let feature = run(&mut s, "solid.box", json!({"length":5, "width":5, "height":5, "body_name":"Block"}))["feature"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        let first = part["occurrence"].as_u64().unwrap();
+        let component = part["component"].as_u64().unwrap();
+        let doc = s.doc_mut();
+        let mut path = Vec::new();
+        let mut parent = 0;
+        // The walk descends into the last sibling first. Follow the first child at every level.
+        for _ in 0..5 {
+            let group = doc.add_component(None, parent).unwrap();
+            path.push(doc.occurrences.last().unwrap().id);
+            for _ in 1..10 {
+                doc.add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+            }
+            parent = group;
+        }
+        doc.components.iter_mut().find(|c| c.id == component).unwrap().parent = parent;
+        doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+        for _ in 1..10 {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        path.push(first);
+        assert!(!doc.placements_complete());
+        let hide = json!({"visible":false, "features":[feature], "path":path});
+        let show = json!({"visible":true, "features":[feature], "path":path});
+        assert_eq!(run(&mut s, "browser.visibility", hide)["changed"], 1);
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        let mut invalid = path;
+        invalid[0] = first;
+        assert!(s.execute("browser.visibility", &json!({"visible":true, "features":[feature], "path":invalid})).is_err());
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        assert_eq!(run(&mut s, "browser.visibility", show)["changed"], 1);
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     /// #5099: a feature's bodies show and hide by the feature, in every placement or one.
