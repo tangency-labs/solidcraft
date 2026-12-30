@@ -275,7 +275,7 @@ fn buffer_bytes(m: &Mesh) -> usize {
 }
 
 pub(super) fn kept_buffer_bytes(m: &Mesh) -> usize {
-    buffer_bytes(m) + m.seams.capacity() + m.smooth_edges.capacity() + m.sharp_edges.capacity() + adjacency_bytes(&m.edge_faces)
+    m.heap_bytes()
 }
 
 fn polyline_bytes(edges: &Vec<Vec<Vec3>>) -> usize {
@@ -331,6 +331,7 @@ fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> 
     let adjacency = Arc::get_mut(mesh).map(|m| {
         m.seams = Vec::new();
         m.smooth_edges = Vec::new();
+        m.tangent_edges = Vec::new();
         m.sharp_edges = Vec::new();
         std::mem::take(&mut m.edge_faces)
     });
@@ -340,7 +341,7 @@ fn trim_mesh(mesh: &mut Arc<Mesh>, share: bool) -> Option<(usize, SharedEdges)> 
     }
     // Charge the adjacency even if the original cache already holds it.
     let bytes = adjacency_bytes(faces);
-    let workspace = polyline_bytes(&mesh.edges) + bytes + 3 * mesh.edges.len();
+    let workspace = polyline_bytes(&mesh.edges) + bytes + 4 * mesh.edges.len();
     Some((bytes, SharedEdges { adjacency, workspace }))
 }
 

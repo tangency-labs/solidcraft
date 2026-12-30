@@ -58,10 +58,10 @@ const CHOICES_CONTRACT: TypedContract<ChoicesParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(FRAME_ADD, "Add Feature Control Frame", crate::checked!("drawing.gdt.frame.add", frame_add))
         .icon("new").in_drawing().doc_only().contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<FrameResult>)
-        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → what drawing.gdt.frame.inspect answers for it, its layout on the sheet included. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size; for position or concentricity, a rim (edge) or the wall (face) of a whole round hole or boss is its axis, a feature of size too, saved as controls {axis: {edge|face}}. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls; at: [x, y] the frame's lower-left corner, paper mm from the view's centre; characteristic: straightness|flatness|roundness|cylindricity|line_profile|surface_profile|parallelism|perpendicularity|angularity|position|concentricity|symmetry|circular_runout|total_runout; tolerance_mm; tolerance_text?: words or a mark right after the number, such as TBD (at most 24 capital letters, digits, spaces and . , - / ( ) *, starting with a letter, a bracket or *; the standard's checks don't read it); diameter?: bool; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] primary to tertiary, letters of the drawing's datum features; dry_run? → what drawing.gdt.frame.inspect answers for it, its layout on the sheet included. The drawing's standard (drawing.gdt.standard) and the pick decide what is allowed (drawing.gdt.choices): an edge or a face is a surface, a size dimension a feature of size; for position or concentricity, a rim (edge) or the wall (face) of a whole round hole or boss is its axis, a feature of size too, saved as controls {axis: {edge|face}}. One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Feature Control Frame", crate::checked!("drawing.gdt.frame.edit", frame_edit))
         .icon("edit").in_drawing().doc_only().contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed, and its layout after the change (drawing.gdt.frame.inspect). The frame after the change keeps the add rules: a changed characteristic reads the pick again (a hole's axis for position or concentricity, else the surface it was picked by). One undo step if changed."),
+        .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, tolerance_text? (\"\" removes it), diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed, and its layout after the change (drawing.gdt.frame.inspect). The frame after the change keeps the add rules: a changed characteristic reads the pick again (a hole's axis for position or concentricity, else the surface it was picked by). One undo step if changed."),
     CommandSpec::new(FRAME_INSPECT, "Inspect Feature Control Frame", crate::checked!("drawing.gdt.frame.inspect", frame_inspect))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&FRAME_CONTRACT).output(output_schema_for::<FrameResult>)
         .params("frame: id → the saved record, its text, its reference's status and why it needs attention (a datum letter no datum feature has, a grammar the standard or pick refuses, a lost reference), and where its sheet draws it now, layout: {text_box: [4 corners], its box in paper mm from the sheet's lower-left corner: start and end along its foot, then end and start along its top; leaders: [[[x, y], [x, y]]], from what it controls to its box (none on a dimension); arrows: [{tip, points: the unit direction}]}, or layout_why: why it isn't drawn. Read-only."),
@@ -182,6 +182,13 @@ fn datums(record: &Drawing, given: &[DatumRefParam], cmd: &str) -> Result<Vec<Da
         .collect()
 }
 
+/// The text given to stand beside a tolerance, without spaces around it, or why it can't.
+fn beside_tolerance(text: &str, cmd: &str) -> Result<String> {
+    let text = text.trim();
+    solidcraft_geom::gdt::check_tolerance_text(text).map_err(|e| bad(cmd, e.0))?;
+    Ok(text.to_owned())
+}
+
 fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
     let record = s.drawing(FRAME_ADD)?.clone();
@@ -194,9 +201,10 @@ fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
         material: request.material.and_then(|m| m.modifier()),
         projected_height_mm: request.projected_height_mm,
     };
+    let tolerance_text = beside_tolerance(request.tolerance_text.as_deref().unwrap_or_default(), FRAME_ADD)?;
     let datums = datums(&record, &request.datums, FRAME_ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(FRAME_ADD, e.to_string()))?;
-    let frame = FeatureFrame { id, view, controls, at: request.at, characteristic: request.characteristic.0, zone, datums };
+    let frame = FeatureFrame { id, view, controls, at: request.at, characteristic: request.characteristic.0, zone, tolerance_text, datums };
     check_frame(s, &record, &frame, FRAME_ADD)?;
     let mut probe = (*record).clone();
     probe.feature_frames.add([Arc::new(frame.clone())]);
@@ -239,6 +247,9 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(value) = set.tolerance_mm {
         new.zone.value_mm = value;
     }
+    if let Some(text) = &set.tolerance_text {
+        new.tolerance_text = beside_tolerance(text, FRAME_EDIT)?;
+    }
     if let Some(diameter) = set.diameter {
         new.zone.shape = if diameter { ZoneShape::Diameter } else { ZoneShape::Width };
     }
@@ -256,6 +267,7 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
         ("at", new.at != old.at),
         ("characteristic", new.characteristic != old.characteristic),
         ("zone", new.zone != old.zone),
+        ("tolerance_text", new.tolerance_text != old.tolerance_text),
         ("datums", new.datums != old.datums),
     ] {
         if differs {

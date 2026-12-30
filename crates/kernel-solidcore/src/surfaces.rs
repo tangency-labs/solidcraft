@@ -1298,6 +1298,54 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
     Ok((face, groups))
 }
 
+/// Whether every contact edge between the rounds of `rounded` and the piece picked by `b`
+/// (the solid's extended faces `extended_faces`) lies on `real_faces` (the solid's original
+/// unextended faces). Used when a solid's copied face was extended across a tiny gap so a round
+/// too small to reach the solid's real face is refused instead of ending in air.
+pub fn rounded_parts_land_on_faces(rounded: &Body, a: Vec3, b: Vec3, extended_faces: &Body, real_faces: &Body) -> Result<bool> {
+    rounded.require_brep("rounded parts")?;
+    extended_faces.require_brep("extended faces")?;
+    real_faces.require_brep("real faces")?;
+    let r = rounded.record();
+    let rounds = rounds_of(rounded)?;
+    let pieces = Pieces::of(r, &rounds);
+    let (_, fb) = picks_off_the_rounds(rounded, a, b, &rounds, &pieces)?;
+    let Some(piece_b) = pieces.piece_of(fb) else {
+        return Ok(false);
+    };
+    let ext_ids: Vec<usize> = (0..extended_faces.face_count()).collect();
+    let real_ids: Vec<usize> = (0..real_faces.face_count()).collect();
+    let touch = real_faces.size() * 1e-6 + 1e-9;
+    let mut found_contact = false;
+    for edge in &r.edges {
+        let on_round = edge.uses.iter().any(|u| pieces.piece_of(u.face as usize).is_none());
+        let on_solid = edge.uses.iter().any(|u| pieces.piece_of(u.face as usize) == Some(piece_b));
+        if !(on_round && on_solid) {
+            continue;
+        }
+        found_contact = true;
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(edge.parameters())
+            .map_err(|err| KernelError::Failed(format!("round contact curve: {err}")))?;
+        let [t0, t1] = edge.interval;
+        for step in 0..=8 {
+            let t = t0 + (t1 - t0) * (step as f64 / 8.0);
+            let Some(p) = curve.point(t) else {
+                return Ok(false);
+            };
+            let d_ext = crate::distance::point_closest(p, extended_faces, crate::distance::Members::Faces(&ext_ids))?
+                .ok_or_else(|| KernelError::Failed("round contact: could not measure distance to extended face".into()))?
+                .distance;
+            let d_real = crate::distance::point_closest(p, real_faces, crate::distance::Members::Faces(&real_ids))?
+                .ok_or_else(|| KernelError::Failed("round contact: could not measure distance to solid face".into()))?
+                .distance;
+            if !d_ext.is_finite() || !d_real.is_finite() || d_real > d_ext + touch {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(found_contact)
+}
+
 /// The root of `k`'s set in the union-find forest `up` (each entry its parent, a root its own),
 /// halving the path on the way: each step points an entry at its grandparent.
 fn root(up: &mut [usize], mut k: usize) -> usize {
@@ -2221,11 +2269,16 @@ pub fn stitch_sheets_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Resul
     stitch_using(bodies, tol, Sew::RequestedSheets, false, None)
 }
 
-/// [`stitch`] of the faces a file's import read one by one: in a part with very long edges, the long
-/// ones are sewn by the sampled distance of their trims, which a proof takes minutes for each. The result is checked as any
-/// stitch's.
-pub(crate) fn stitch_imported(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, Sew::Imported, false, None)
+/// [`stitch`] for the faces of a file's solid, as the STEP reader sews them: the sewn body, and
+/// SMLib's check of it where it fails for more than the curves the faces brought. It is the
+/// reader's to say then that the part needs repair, as it says of a part it did not sew. Nothing
+/// is left to the end of the feature that reads the file, so the import is the same inside an
+/// evaluation, outside one, and taken from the import store, which reads and sews nothing.
+///
+/// In a part with very long edges, the long ones are sewn by the sampled distance of their trims,
+/// which a proof takes minutes for each.
+pub(crate) fn stitch_as_read(bodies: &[&Body], tol: f64) -> Result<(Body, Option<solidcraft_smlib::CheckReport>)> {
+    stitch_judged(bodies, tol, Sew::Imported, false, None)
 }
 
 /// Which of the kernel's sewings a stitch runs.
@@ -2242,7 +2295,8 @@ enum Sew {
     /// The Sew command's, for sheets a user sees each side of
     /// ([`stitch_sheets_at_requested_tolerance`]).
     RequestedSheets,
-    /// [`Sew::Construction`] for the faces a file's import read ([`stitch_imported`]).
+    /// [`Sew::Construction`] for the faces a file's import read ([`stitch_as_read`]), which judges the
+    /// check itself.
     Imported,
 }
 
@@ -2332,6 +2386,18 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
 }
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
+    stitch_judged(bodies, tol, sew, stays_surface, rank).map(|(body, _)| body)
+}
+
+/// The stitch, its check judged as the evaluation's mode says, or by the caller
+/// ([`stitch_as_read`]), who alone is given a check that fails.
+fn stitch_judged(
+    bodies: &[&Body],
+    tol: f64,
+    sew: Sew,
+    stays_surface: bool,
+    rank: Option<&[usize]>,
+) -> Result<(Body, Option<solidcraft_smlib::CheckReport>)> {
     let command = matches!(sew, Sew::Requested | Sew::RequestedSheets);
     // Only a limit someone gave is a hard one (#38961).
     let given = tol.is_finite() && tol > 0.0;
@@ -2351,7 +2417,12 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
     // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
     // sweep's or a boolean's does. The other modes check here.
-    let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
+    let mut fails = None;
+    let (body, h) = if matches!(sew, Sew::Imported) {
+        let (body, h, check) = imp::stitched_as_read(&c.brep, &c.unchecked, tol, sew)?;
+        fails = check;
+        (body, h)
+    } else if crate::validation::step() == crate::validation::Step::Defer {
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
         let (body, h, valid) = imp::stitched_deferred(&c, tol, sew, rank.as_deref())?;
@@ -2365,7 +2436,7 @@ fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank:
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
-    Ok(body.with_checked_history(h, &record::counts(bodies)))
+    Ok((body.with_checked_history(h, &record::counts(bodies)), fails))
 }
 
 /// Refuses a stitch's result sewn across a wider gap than a body may have: above a tolerance of
@@ -2471,7 +2542,9 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         Ok(None) | Err(_) => None,
     };
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
-    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
+    // (each refusal's code is read at once: what is tried next may fail in the kernel too, with a
+    // code of its own)
+    let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
@@ -2483,12 +2556,16 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
                 Err(e @ KernelError::Stopped(_)) => return Err(e),
                 Err(missing) => missing,
             };
+            let code = crate::failure::code_for(&missing);
             if let Some(done) = in_runs() {
                 return done;
             }
-            (missing, true)
+            (missing, code, true)
         }
-        Err(refused) => (refused, false),
+        Err(refused) => {
+            let code = crate::failure::code_for(&refused);
+            (refused, code, false)
+        }
     };
     // SMLib may still build with the proofs what it refused without them (a symmetric wall
     // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
@@ -2504,7 +2581,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     }
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
-    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, refused)))
+    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, crate::failure::with_code(refused, code))))
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither
@@ -2629,8 +2706,8 @@ pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, sym
 fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
     let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
     // (a spacing this small is coarsened to give the most points allowed)
-    let asked: Vec<(usize, Vec3)> =
-        sheet.area_samples(1e-3, most)?.points.into_iter().filter(|p| p.area > 0.0).map(|p| (p.face, v3(p.point))).collect();
+    let samples = sheet.area_samples(1e-3, most, solidcraft_kernel_api::AreaPart::ALL)?;
+    let asked: Vec<(usize, Vec3)> = samples.points.into_iter().filter(|p| p.area > 0.0).map(|p| (p.face, v3(p.point))).collect();
     let classes = wall.classify_points(&asked.iter().map(|&(_, at)| at).collect::<Vec<_>>())?;
     let skin: Vec<usize> = (0..wall.face_count()).collect();
     for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
@@ -3015,12 +3092,25 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
+    thicken_opposite_sides_with(body, thickness, |b, t| crate::thicken(b, t, false), |a, b| crate::boolean(a, b, crate::BoolOp::Union))
+}
+
+/// [`thicken_opposite_sides`], each half wall made by `thicken` (to one side, by a signed
+/// thickness) and the two joined by `union` (the router's, for a sheet another kernel holds: that
+/// kernel makes them). A kernel whose histories don't tell the offset faces is refused here, as
+/// solidcore is.
+pub fn thicken_opposite_sides_with(
+    body: &Body,
+    thickness: f64,
+    thicken: impl Fn(&Body, f64) -> Result<Body>,
+    union: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Body, History)> {
     use crate::history::BodyHistory as _;
 
     let half = thickness.abs() / 2.0;
-    let front = crate::thicken(body, half, false)?;
-    let back = crate::thicken(body, -half, false)?;
-    let joined = crate::boolean(&front, &back, crate::BoolOp::Union)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
+    let front = thicken(body, half)?;
+    let back = thicken(body, -half)?;
+    let joined = union(&front, &back)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
     if joined.is_surface() || joined.shell_count() != 1 || joined.material_region_count() != 1 {
         return Err(failed("symmetric Thicken did not join the two half walls into one solid"));
     }
@@ -3074,6 +3164,9 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// faces fails, the picked faces in two or more such components are offset component by
 /// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
 /// in by half its height land exactly on each other, which the stitch refuses (#34218).
+///
+/// One face without a seam has no edge to be sewn to. With an edge shorter than `tolerance` it is
+/// stitched at its own tolerance ([`has_a_short_edge`]).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     offset_faces_sewn(body, picked, distance, tolerance, true, true)
 }
@@ -3099,6 +3192,8 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.with_unchecked(&offsets, &unchecked).canonical()?;
     let tol = tolerance.max(c.brep.tolerance);
+    let alone = picked.len() == 1 && !closes_on_itself(r, picked);
+    let tol = if alone && has_a_short_edge(&c.brep, tol) { c.brep.tolerance } else { tol };
     let (result, h) = match imp::stitched_offsets(&c, tol) {
         Ok(stitched) => stitched,
         Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
@@ -3125,6 +3220,27 @@ fn offset_faces_sewn(body: &Body, picked: &[usize], distance: f64, tolerance: f6
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// Whether one of the faces `picked` of `r` meets itself along an edge, as a full cylinder's side does
+/// along its seam: its offset is sewn there.
+fn closes_on_itself(r: &Brep, picked: &[usize]) -> bool {
+    picked.iter().any(|f| r.edges.iter().any(|e| e.uses.iter().filter(|u| u.face as usize == *f).count() > 1))
+}
+
+/// Whether an edge of the moved face `r` has its two ends apart, by more than the tolerance the face
+/// was made with, and by no more than `tol`. `tol` says how far apart the edges of two faces may lie
+/// and still be one edge; within one face such an edge is no gap to close, and a stitch at `tol` would
+/// make one vertex of its ends. The point of a flat cone turned part of the way opens into such an edge
+/// when it moves outward: by 0.1 at a half angle of 89° into an arc of radius 0.0017. An arc within the
+/// face's own tolerance is still a point.
+fn has_a_short_edge(r: &Brep, tol: f64) -> bool {
+    let end = |v: u32| r.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+    let ends = r.edges.iter().filter_map(|e| {
+        let [a, b] = e.vertices;
+        Some([end(a)?, end(b)?])
+    });
+    cad_geom::close_points::joined_within(ends, r.tolerance, tol)
 }
 
 /// [`offset_faces`] after the stitch of all the moved faces failed on `e`: the picked faces in
@@ -4363,6 +4479,14 @@ pub fn loft_sheet_square_ends(
 /// order does not tell which of several lines is theirs: all refused as invalid input, naming the
 /// reason. Stopped work is [`KernelError::Stopped`].
 pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(loft_sheet_cut_back(body, sections, keep)?, body, &[]))
+}
+
+/// [`loft_sheet_relimited`] with its history over `[body]`, not carried back to what `body` was
+/// made from.
+pub(crate) fn loft_sheet_cut_back(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
     let curves = sections.iter().map(section_curves).collect::<Result<Vec<_>>>()?;
     // A section's curves by `steps` steps along each.
     let sample = |section: usize, steps: usize| {
@@ -4379,10 +4503,7 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
     // loft runs out and back through one place) would be sewn to itself there, which is refused.
     let sew = walls.len() > 1;
     let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
-    let step = sheet_of(pieces, sew, &[body])?;
-    // A loft through sketch sections is made from no operand bodies: its history names profile
-    // segments, which the composed history keeps.
-    Ok(record::after(step, body, &[]))
+    sheet_of(pieces, sew, &[body])
 }
 
 /// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
@@ -6065,26 +6186,57 @@ mod imp {
     /// else the check refuses is the stitch's own.
     fn checked_stitched(input: &SmBrep, sewn: &SmBrep, what: &'static str, h: Option<&crate::history::History>) -> Result<Brep> {
         let check = sewn.check_stitched(CheckLevel::All).map_err(sm(what))?;
-        if !check.is_valid() {
-            let carried = match (input.to_native(), h) {
-                (Ok(input), Some(h)) => crate::validation::carried_curve_faults_of_stitch(
-                    &sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))?,
-                    Some(h),
-                    &[&input],
-                    &check.to_string(),
-                ),
-                // the input's record or the stitch's history could not be proven: nothing says
-                // the faults were carried in
-                _ => Ok(false),
-            };
-            match carried {
-                Ok(true) => {}
-                Ok(false) => return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}"))),
-                // a cancelled local check is a cancellation, not a refusal
-                Err(cancelled) => return Err(sm(what)(cancelled)),
-            }
+        if !check.is_valid() && !only_carried(input, sewn, &check, what, h)? {
+            return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
         }
         sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
+    }
+
+    /// Whether `check`, which fails `sewn`, fails it only for curve faults `input` already has
+    /// ([`checked_stitched`]).
+    fn only_carried(
+        input: &SmBrep,
+        sewn: &SmBrep,
+        check: &solidcraft_smlib::CheckReport,
+        what: &'static str,
+        h: Option<&crate::history::History>,
+    ) -> Result<bool> {
+        match (input.to_native(), h) {
+            (Ok(input), Some(h)) => crate::validation::carried_curve_faults_of_stitch(
+                &sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))?,
+                Some(h),
+                &[&input],
+                &check.to_string(),
+            )
+            // a cancelled local check is a cancellation, not a refusal
+            .map_err(sm(what)),
+            // the input's record or the stitch's history could not be proven: nothing says
+            // the faults were carried in
+            _ => Ok(false),
+        }
+    }
+
+    /// The record `r` sewn by SMLib at `tol` for [`super::stitch_as_read`], its check run here:
+    /// a result it passes is kept as checked ([`kept_as_checked`]), and one it fails for more
+    /// than curve faults `r` already has comes with that check. `unchecked`: the faces of `r` that
+    /// are unproved, as in [`stitched_with`].
+    pub(super) fn stitched_as_read(
+        r: &Brep,
+        unchecked: &[usize],
+        tol: f64,
+        sew: Sew,
+    ) -> Result<(Body, Option<History>, Option<solidcraft_smlib::CheckReport>)> {
+        let (mut passed, mut fails) = (None, None);
+        let (body, h) = stitched_with(r, unchecked, tol, sew, None, |input, sewn, h| {
+            let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            if check.is_valid() {
+                passed = Some(check);
+            } else if !only_carried(input, sewn, &check, "stitch", h)? {
+                fails = Some(check);
+            }
+            Ok(())
+        })?;
+        Ok((kept_as_checked(body, passed), h, fails))
     }
 
     /// The record `r` sewn by SMLib at `tol`, its check (`Brep::check_stitched`, on the result as
@@ -8717,6 +8869,50 @@ mod tests {
             // takes one off at the other
             let solid = thicken(&sheet, 1.0, false).unwrap();
             assert!(rel(measure(&solid).unwrap().volume, 150.0) < 1e-9, "{what}: {}", measure(&solid).unwrap().volume);
+        }
+    }
+
+    /// A loft from a regular outline (corners 20 out) to a circle 40 above it, thickened by 1
+    /// (#41241). Beside a corner the two walls touch at the circle, and there the crossing of their
+    /// offsets turned onto its other branch: from seven sides to a circle of radius 12 or 17 the
+    /// wall was refused for that kink. The fast run still refuses it, for the certified run that
+    /// follows, which takes the rules for touching walls. The issue's own loft, from a hexagon
+    /// inwards, is built by the usual rules.
+    ///
+    /// The volumes are the walls' slabs by Steiner's formula: ended at the mirror planes through
+    /// the edges inwards, and with the wedges d^2 tan(theta / 2) along each edge outwards.
+    #[test]
+    fn a_loft_from_corners_to_a_circle_thickens() {
+        use crate::validation::{Validation, check_kept, validating};
+        for (sides, radius, t, want, fast) in
+            [(6, 15.0, -1.0, 4136.198, true), (7, 12.0, 1.0, 4021.9873 + 76.5068, false), (7, 17.0, 1.0, 4604.4210 + 68.7290, false)]
+        {
+            let what = format!("{sides} sides to {radius}, by {t}");
+            let corner = |i: usize| {
+                let a = std::f64::consts::TAU * (i % sides) as f64 / sides as f64;
+                Vec2::new(20.0 * cad_geom::det::cos(a), 20.0 * cad_geom::det::sin(a))
+            };
+            let outline = (0..sides).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
+            let circle = Loop2::circle_from(Vec2::ZERO, radius, 0.0).segs;
+            let joins = [vec![false; sides], (0..circle.len()).map(|i| i > 0).collect()];
+            let shape = LoftShape { homogeneous_spacing: true, steady_halves: true, ..LoftShape::default() };
+            let secs = [(Plane::XY, outline), (Plane::XY.offset(40.0), circle)];
+            let sheet = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+            let built = |rigor| {
+                crate::with_rigor(rigor, || {
+                    validating(Validation::EachFeature, || {
+                        let made = thicken(&sheet, t, false)?;
+                        check_kept(&made).map(|()| made)
+                    })
+                    .0
+                })
+            };
+            let quick = built(crate::rigor::Rigor::Fast);
+            assert_eq!(quick.is_ok(), fast, "{what}: {:?}", quick.err());
+            let solid = built(crate::rigor::Rigor::Certified).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((solid.validity(), solid.face_count()), (vec![], 4 * sides), "{what}");
+            let volume = measure(&solid).unwrap().volume;
+            assert!(rel(volume, want) < 2e-5, "{what}: {volume}");
         }
     }
 

@@ -179,6 +179,9 @@ pub struct FeatureFrame {
     pub at: [f64; 2],
     pub characteristic: Characteristic,
     pub zone: Zone,
+    /// Words or a mark beside the tolerance value ([`gdt::check_tolerance_text`]); empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tolerance_text: String,
     /// Primary, secondary and tertiary, as many as it has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<DatumReference>,
@@ -214,6 +217,7 @@ impl FeatureFrame {
             characteristic: self.characteristic,
             feature: self.controls.feature(),
             zone: self.zone.clone(),
+            tolerance_text: self.tolerance_text.clone(),
             datums: self.datums.clone(),
         }
     }
@@ -410,6 +414,7 @@ impl Drawing {
             for datum in &f.datums {
                 check_letters(&datum.identifier)?;
             }
+            gdt::check_tolerance_text(&f.tolerance_text).map_err(|e| crate::DocError::Invalid(e.0.into()))?;
             require(f.zone.value_mm.is_finite() && f.zone.projected_height_mm.is_none_or(f64::is_finite), || {
                 "its tolerance is a finite number".into()
             })
@@ -515,7 +520,7 @@ pub struct Choices {
 pub fn choices(standard: Standard, feature: Feature, characteristic: Characteristic) -> Choices {
     let probe = |characteristic: Characteristic, zone: Zone, datums: bool| {
         let datums = if datums { vec![DatumReference { identifier: "A".into(), material: None }] } else { Vec::new() };
-        gdt::Frame { standard, characteristic, feature, zone, datums }.validate().err().map(|e| e.0.to_string())
+        gdt::Frame { standard, characteristic, feature, zone, tolerance_text: String::new(), datums }.validate().err().map(|e| e.0.to_string())
     };
     let plain = Zone { value_mm: 0.1, shape: gdt::ZoneShape::Width, material: None, projected_height_mm: None };
     let round = Zone { shape: gdt::ZoneShape::Diameter, ..plain.clone() };
