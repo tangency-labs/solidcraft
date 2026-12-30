@@ -2932,6 +2932,64 @@ mod tests {
                 .is_none());
         }
 
+        // a seam the curve crosses between two stations cuts it in two, and loses none of it
+        let mut cut = 0;
+        for i in 0..24 {
+            let turn = f64::from(i) * std::f64::consts::PI / 12.0;
+            let (across, along) = (
+                Vec3::new(det::cos(turn), det::sin(turn), 0.0),
+                Vec3::new(-det::sin(turn), det::cos(turn), 0.0),
+            );
+            let turned = Surface::from(Cone::new_bounded(
+                Vec3::new(0.0, 0.0, -2.0),
+                across,
+                along,
+                7.0,
+                3.0,
+                0.0,
+                360.0,
+                4.0,
+                false,
+                false,
+                false,
+            ));
+            let domain = turned.natural_uv_domain_with_nurb(&k).unwrap();
+            let section = wall
+                .offset_screw_end_section(&k, &wall_domain, &turned, &turned, &domain, within, true)
+                .unwrap()
+                .unwrap();
+            let mut pieces: Vec<_> = section
+                .curves_3d
+                .iter()
+                .map(Curve::natural_interval)
+                .collect();
+            pieces.sort_by(|a, b| a.min().total_cmp(&b.min()));
+            for pair in pieces.windows(2) {
+                assert!(
+                    (pair[0].max() - pair[1].min()).abs() < 1e-9,
+                    "seam at {turn}: {pieces:?}"
+                );
+            }
+            let radii = [
+                section
+                    .curves_3d
+                    .iter()
+                    .map(|c| radius_of(c.evaluate_point(&k, c.natural_interval().min()).unwrap()))
+                    .fold(f64::INFINITY, f64::min),
+                section
+                    .curves_3d
+                    .iter()
+                    .map(|c| radius_of(c.evaluate_point(&k, c.natural_interval().max()).unwrap()))
+                    .fold(0.0, f64::max),
+            ];
+            assert!(
+                radii[0] < 4.3 && radii[1] > 5.7,
+                "seam at {turn}: {radii:?}"
+            );
+            cut += usize::from(pieces.len() > 1);
+        }
+        assert!(cut > 0, "no seam crossed the curve");
+
         // a cone beside the axis is left to the general intersection
         let beside = Surface::from(Cone::new_bounded(
             Vec3::new(0.01, 0.0, -2.0),
