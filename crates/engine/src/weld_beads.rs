@@ -4659,9 +4659,9 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
         let held = s.weld_beads.lock().unwrap();
         held.built[&id].beads.as_ref().unwrap()[0].body.volume_at(1e-9).unwrap()
     };
-    let is = |s: &Session, wanted: f64| {
+    let holds = |s: &Session, wanted: f64, when: &str| {
         let _ = s.weld_beads();
-        assert!((volume(s) - wanted).abs() < 1e-3, "{}, not {wanted}", volume(s));
+        assert!((volume(s) - wanted).abs() < 1e-3, "{when}: {}, not {wanted}", volume(s));
     };
     let mut theirs = older.beads_to_save();
     theirs[0].weld = id;
@@ -4672,7 +4672,7 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
     assert!(early[0].as_saved && early[0].bodies.len() == 1);
 
     let first = open(&theirs, false);
-    is(&first, 640.0);
+    holds(&first, 640.0, "opened");
     let news = first.take_weld_news();
     assert!(matches!(&news[..], [WeldNews::AsSaved(name, _)] if name == "W1"), "{news:?}");
     // (this version's own file, the bead in it another's: as when it was first opened)
@@ -4681,38 +4681,38 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
         // the status compares them where no view has drawn them yet
         let told = opened.execute("weld.status", &json!({})).unwrap().to_string();
         assert!(told.contains("came out differently") && told.contains("Use Rebuilt Body"), "{told}");
-        is(&opened, 640.0);
+        holds(&opened, 640.0, "in the status");
         assert_eq!(opened.rebuilt_to_use(), ["W1"]);
         let used = opened.execute("timeline.use_rebuilt", &json!({"bodies": ["W1"]})).unwrap();
         assert_eq!(used["bodies"], json!(["W1"]));
-        is(&opened, 360.0);
+        holds(&opened, 360.0, "the rebuilt one used");
         assert!(opened.rebuilt_to_use().is_empty() && !opened.beads_to_save()[0].as_saved);
         let told = opened.execute("weld.status", &json!({})).unwrap().to_string();
         assert!(!told.contains("came out differently"), "{told}");
         opened.execute("edit.undo", &json!({})).unwrap();
-        is(&opened, 640.0);
+        holds(&opened, 640.0, "undone");
         assert_eq!(opened.rebuilt_to_use(), ["W1"]);
         opened.execute("edit.redo", &json!({})).unwrap();
-        is(&opened, 360.0);
+        holds(&opened, 360.0, "redone");
     }
 
     // a part put on the end of the base (at x 12), clear of the bead (to x 8): this version's bead takes its place,
     // which is said
     let mut beside = open(&theirs, false);
-    is(&beside, 640.0);
+    holds(&beside, 640.0, "before a part is put beside it");
     beside.take_weld_news();
     let near = json!({"length":4,"width":10,"height":4,"corner":[12,-5,2],"operation":"new","body_name":"Near"});
     beside.execute("solid.box", &near).unwrap();
-    is(&beside, 360.0);
+    holds(&beside, 360.0, "a part put beside it");
     let news = beside.take_weld_news();
     assert!(matches!(&news[..], [WeldNews::BuiltAgain(name, _)] if name == "W1"), "{news:?}");
 
     // an edit of the weld builds it here: throat 5, 5 x 5 x 40
     let mut edited = open(&theirs, false);
-    is(&edited, 640.0);
+    holds(&edited, 640.0, "before the edit");
     (weld["size"], weld["replace"]) = (json!({"a":5}), json!(id));
     edited.execute("weld.create", &weld).unwrap();
-    is(&edited, 1000.0);
+    holds(&edited, 1000.0, "edited");
     assert!(edited.rebuilt_to_use().is_empty());
 
     let saved = s.weld_beads.lock().unwrap().built[&id].beads.clone().unwrap();
