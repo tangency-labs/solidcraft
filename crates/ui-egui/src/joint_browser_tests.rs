@@ -591,38 +591,48 @@ fn joint_origin_browser_menu_leaves_a_joint_of_the_same_name_alone() {
     assert!(h.app.session.doc.assembly.origins.is_empty());
 }
 
-/// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
-fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
+/// The drawn row markers, by placement label, for one kind of indicator.
+fn row_markers(prefix: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for (name, _) in solidcraft_ui_registry::rects("row_badge:") {
-        if let Some((badge, row)) = name.trim_start_matches("row_badge:").split_once(':') {
-            out.entry(row.to_string()).or_default().push(badge.to_string());
+    for (name, _) in solidcraft_ui_registry::rects(prefix) {
+        if let Some((marker, row)) = name.trim_start_matches(prefix).split_once(':') {
+            out.entry(row.to_string()).or_default().push(marker.to_string());
         }
     }
     out
 }
 
-/// A placement that can still move shows the free badge where a grounded one shows its pin
-/// (#33827): the hinged part can turn, the glued one and the grounded one can't, and a part
-/// with no joint at all is free. Grounding the hinged part swaps its badge for the pin.
+/// A placement that can still move shows the free badge (#33827). Its separate lock control
+/// reflects grounding: the hinged part can turn, the glued one cannot, and the grounded one
+/// shows a closed lock. A part with no joint at all is free.
 #[test]
 fn a_placement_that_can_still_move_shows_the_free_badge() {
     let mut h = harness();
-    let badges = |h: &mut Harness| {
+    let indicators = |h: &mut Harness| {
         h.frames(2);
-        let all = row_badges();
-        ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+        let rows = |prefix| {
+            let all = row_markers(prefix);
+            ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+        };
+        (rows("row_badge:"), rows("row_grounding:"))
     };
+    let (badges, locks) = indicators(&mut h);
     let none: Vec<String> = Vec::new();
-    assert_eq!(badges(&mut h), [vec!["pin".to_string()], vec!["free".to_string()], none.clone(), none]);
+    assert_eq!(badges, [none.clone(), vec!["free".to_string()], none.clone(), none.clone()]);
+    assert_eq!(locks, [vec!["lock".to_string()], vec!["lock-open".to_string()], vec!["lock-open".to_string()], none]);
     assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "B:1")), Some(&1), "a hinge leaves one turn");
 
     crate::test_support::grounded_boxes(&[("D", 90)], |id, p| h.app.run(id, p).unwrap());
-    assert_eq!(badges(&mut h)[3], ["free"], "a placement with no joint is free");
+    let (badges, locks) = indicators(&mut h);
+    assert_eq!(badges[3], ["free"], "a placement with no joint is free");
+    assert_eq!(locks[3], ["lock-open"]);
     assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "D:1")), Some(&6));
 
     h.app.run("occurrence.ground", json!({"occurrence": "B:1", "grounded": true})).unwrap();
-    assert_eq!(badges(&mut h)[1], ["pin"], "grounding the hinged part swaps its badge for the pin");
+    let (badges, locks) = indicators(&mut h);
+    assert!(badges[1].is_empty(), "grounding removes the free badge");
+    assert_eq!(locks[1], ["lock"], "grounding closes the hinged part's lock");
+    assert!(!crate::joint_symbols::free_placements(&h.app.session).contains_key(&occurrence(&h, "B:1")));
 }
 
 /// Each placement has a Joints folder listing the joints that attach it, beside the placement
