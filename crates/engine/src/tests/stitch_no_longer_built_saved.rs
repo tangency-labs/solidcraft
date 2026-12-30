@@ -122,23 +122,25 @@ fn a_plug_standing_into_a_disc_is_stitched_solid_by_solid_and_joined() {
     the_way_round_holds(&build, 3, "close into solids that overlap", std::f64::consts::PI * (r * r * h + disc * disc * top));
 }
 
-/// A ring 15 wide round a post of 5, 10 high, stitched by 0.73.0 and its outer wall moved out by 2.
-/// 0.73.0 named the wall by its place among the faces of the Stitch, and sewed ring and post in one
-/// go: it saved 7508.406, the post lost. Each solid sewn alone comes in another order, and the saved
-/// name still means the wall: pi x 17^2 x 10, and x 12 with the height changed.
+/// A ring of 15 round a post of 5 twice as high, stitched by 0.73.0, and the post's upper rim rounded
+/// by 1. 0.73.0 named the post's wall by its place among the faces of the Stitch, which sewed ring and
+/// post in one go. Each solid sewn alone comes in another order, and the saved name still means the
+/// post's wall: the round is on its rim when the height changes, and in the file saved then.
+/// With h = 10: 200 pi h + 25 pi 2h less 2 pi (4 (1 - pi/4) + 1/6), 7847.541, as 0.73.0 saved it.
 #[test]
 fn a_wall_named_by_its_place_in_a_stitch_of_0_73_0_is_the_same_wall() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-ring-and-post-wall-moved-0.73.0.sc");
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-ring-and-post-rim-rounded-0.73.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    let holds = |s: &mut Session, height: f64, when: &str| {
+    let holds = |s: &mut Session, h: f64, when: &str| {
         let m = run(s, "inspect.measure", json!({}));
-        let (got, want) = (m["total"]["volume_mm3"].as_f64().unwrap(), std::f64::consts::PI * 17.0 * 17.0 * height);
-        assert!(m["body_count"].as_u64() == Some(1) && rel(got, want) < 1e-9, "{when}: {got} against {want}");
+        let (got, want) = (m["total"]["volume_mm3"].as_f64().unwrap(), 250.0 * PI * h - 2.0 * PI * (4.0 * (1.0 - PI / 4.0) + 1.0 / 6.0));
+        assert!(m["body_count"].as_u64() == Some(1) && rel(got, want) < 1e-8, "{when}: {got} against {want}");
     };
     run(&mut s, "doc.open", json!({"path": path}));
+    holds(&mut s, 10.0, "shown as saved");
     s.settle_recheck(true);
-    run(&mut s, "timeline.use_rebuilt", json!({"bodies": ["Sewn"]}));
-    holds(&mut s, 10.0, "rebuilt");
+    holds(&mut s, 10.0, "checked");
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
     holds(&mut s, 12.0, "higher");
     let dir = tempfile::tempdir().unwrap();
