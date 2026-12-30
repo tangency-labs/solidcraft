@@ -3571,17 +3571,12 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
-            // The bends' ends the panel no longer runs on past: a corner there went whole.
-            let mut ended: Vec<(usize, bool)> = Vec::new();
             let slotted = match dev.placements.get(p).copied().flatten() {
                 Some(place) if !own.is_empty() => {
                     let gone: Vec<Region2> = own.iter().map(|g| place.region(g)).collect();
                     let back = place.inverse();
                     from_panels.extend(gone.iter().cloned());
-                    let corners = slots.corners_with(&gone, Some(p), tol)?;
-                    ended.extend(corners.iter().filter_map(|corner| corner.end));
-                    let corners = corners.iter().map(|corner| &corner.region);
-                    let met = slots.gone_with(&gone, Some(p), tol)?.into_iter().chain(corners).map(|slot| back.region(slot));
+                    let met = slots.gone_with(&gone, Some(p), tol)?.into_iter().map(|slot| back.region(slot));
                     match met.collect::<Vec<_>>() {
                         met if met.is_empty() => own.clone(),
                         met => union(own.iter().cloned().chain(met).collect(), tol).map_err(|e| e.to_string())?,
@@ -3605,17 +3600,34 @@ fn onto_panels(
                 left if slotted == own => (own, left),
                 left => match cut(&own)? {
                     joined if parts(&joined) < parts(&left) => (own, joined),
-                    _ => (slotted.clone(), left),
+                    _ => (slotted, left),
                 },
             };
             match left {
                 Left::Kept(kept, origins, parted) => {
+                    // The corners beside the panel's bends that go with the cut, where they part nothing
+                    // more from the panel: taken with it, so that the panel's new edge is one.
+                    let place = dev.placements.get(p).copied().flatten();
+                    let gone: Vec<Region2> = place.iter().flat_map(|place| own.iter().map(|g| place.region(g))).collect();
+                    let corners = slots.corners_with(&gone, Some(p), tol)?;
+                    let taken: Vec<Region2> = place.iter().flat_map(|place| corners.iter().map(|c| place.inverse().region(&c.region))).collect();
+                    let without = match taken.is_empty() {
+                        true => None,
+                        false => {
+                            let own = union(own.iter().cloned().chain(taken).collect(), tol).map_err(|e| e.to_string());
+                            or_as_before(own.and_then(|own| cut(&own)))?
+                        }
+                    };
+                    let (kept, origins, parted) = match without {
+                        Some(Left::Kept(kept, origins, apart)) if apart.len() <= parted.len() => {
+                            // With nothing left of a flange's set-back at a bend's end, a later flange
+                            // closes the corner with it as with one that runs to the panel's end.
+                            out.kept_ends.retain(|end| !corners.iter().any(|corner| corner.end == Some(*end)));
+                            (kept, origins, apart)
+                        }
+                        _ => (kept, origins, parted),
+                    };
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
-                    // With nothing left of a flange's set-back there, a later flange closes the corner
-                    // with it as with one that runs to the panel's end.
-                    if own == slotted {
-                        out.kept_ends.retain(|end| !ended.contains(end));
-                    }
                     let parted = match parted.is_empty() {
                         true => parted,
                         false => without_cuts(
@@ -3939,9 +3951,9 @@ fn past_cut(regions: &[Region2], gone: &[Region2], tol: f64) -> std::result::Res
     Ok(left)
 }
 
-/// The sheet's `cuts`, those past the first `known` with the slots and corners that go with them (see
-/// [`Slots::gone_with`] and [`Slots::corners_with`]), each slot with every cut that runs into it: a
-/// slot can lie between two of them, and the flat's booleans take no two cuts that only share an
+/// The sheet's `cuts`, those past the first `known` with the slots and the corners that go with them
+/// (see [`Slots::gone_with`] and [`Slots::corners_with`]), each slot with every cut that runs into it:
+/// a slot can lie between two of them, and the flat's booleans take no two cuts that only share an
 /// edge. `from_panels`: what the same cut took of the panels themselves, in the flat. A cut that takes
 /// a whole flange off takes its bend as a cut of the sheet's, and what the panel runs on past the
 /// bend's ends from the panel.
@@ -3959,35 +3971,51 @@ fn cuts_with_slots(
         return Ok(cuts.to_vec());
     }
     let gone: Vec<Region2> = from_panels.iter().cloned().chain(read.iter().filter_map(|cut| Some(place(cut)?.region(&cut.region)))).collect();
+    let mut out = cuts.to_vec();
+    join_cuts(&mut out, known, &slots.gone_with(&gone, None, tol)?, dev, tol)?;
+    // The corners beside bends that go with them, or none where they can't be joined.
     let corners = slots.corners_with(&gone, None, tol)?;
-    let with: Vec<&Region2> = slots.gone_with(&gone, None, tol)?.into_iter().chain(corners.iter().map(|corner| &corner.region)).collect();
+    let corners: Vec<&Region2> = corners.iter().map(|corner| &corner.region).collect();
+    let mut with_corners = out.clone();
+    Ok(match or_as_before(join_cuts(&mut with_corners, known, &corners, dev, tol))? {
+        Some(()) => with_corners,
+        None => out,
+    })
+}
+
+/// Joins each of the regions `with` of the flat to every one of the sheet's `cuts` past the first
+/// `known` that it meets.
+fn join_cuts(cuts: &mut Vec<Cut>, known: usize, with: &[&Region2], dev: &Development, tol: f64) -> std::result::Result<(), String> {
+    if with.is_empty() {
+        return Ok(());
+    }
     // Two regions that share a stretch of edge, or overlap, lose length of outline when joined.
     let meet = |g: &Region2, s: &Region2| -> std::result::Result<bool, String> {
         let apart = perimeter(std::slice::from_ref(g)) + perimeter(std::slice::from_ref(s));
         let joined = union(vec![g.clone(), s.clone()], tol).map_err(|e| e.to_string())?;
         Ok(apart - perimeter(&joined) > tol * 100.0)
     };
-    let mut out: Vec<Cut> = cuts.iter().take(known).cloned().collect();
+    let read = cuts.split_off(known.min(cuts.len()));
     for cut in read {
-        let Some(place) = place(cut) else {
-            out.push(cut.clone());
+        let Some(place) = dev.placements.get(cut.panel).copied().flatten() else {
+            cuts.push(cut);
             continue;
         };
         let back = place.inverse();
         let mut met = vec![cut.region.clone()];
-        for slot in &with {
+        for slot in with {
             let here = back.region(slot);
             if meet(&cut.region, &here)? {
                 met.push(here);
             }
         }
         if met.len() == 1 {
-            out.push(cut.clone());
+            cuts.push(cut);
         } else {
-            out.extend(union(met, tol).map_err(|e| e.to_string())?.into_iter().map(|region| Cut { panel: cut.panel, region }));
+            cuts.extend(union(met, tol).map_err(|e| e.to_string())?.into_iter().map(|region| Cut { panel: cut.panel, region }));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Marks where the cut that made `out` of `sk` left material past a bend's
