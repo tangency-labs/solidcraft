@@ -1,14 +1,15 @@
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_doc::{Mat, apply_point};
+use solidcraft_doc::{IDENTITY, Mat, apply_point, mat_mul};
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use super::{
-    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, Outlines, member_pair, reach_box,
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, INTERSECTED, MEASURED, Member, MemberKey, Outlines, member_pair,
+    reach_box,
 };
 use crate::{Result, Session};
 
@@ -1296,8 +1297,14 @@ thread_local! {
 
 fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
     let before = measured();
-    let fresh =
-        ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default(), cleared: Default::default() };
+    let fresh = ContactGeometry {
+        bodies: g.bodies.clone(),
+        pairs: g.pairs.clone(),
+        step: g.step,
+        measured: Default::default(),
+        cleared: Default::default(),
+        shared: Default::default(),
+    };
     let answer = check(&fresh);
     REF_MEASURED.with(|c| c.set(c.get() + measured() - before));
     MEASURED.with(|c| c.set(before));
@@ -1411,10 +1418,10 @@ fn checks_on_random_drives_match_fresh_measurements() {
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 
-/// Frames the same to the bit are answered from the last measure. Changed frames give the
-/// same answer or refusal as a fresh query, including on malformed transforms.
+/// Frames that leave a pair as it stood are answered from the last measure. Changed frames give
+/// the same answer or refusal as a fresh query, including on malformed transforms.
 #[test]
-fn only_frames_the_same_to_the_bit_reuse_a_measure() {
+fn only_frames_that_leave_a_pair_as_it_stood_reuse_a_measure() {
     let (s, g) = rig();
     let clean = g.frames(&s).unwrap();
     let post = g.bodies.iter().position(|b| b.path.last() == Some(&occurrence(&s, "Post"))).unwrap();
@@ -1532,6 +1539,68 @@ fn still_pairs_are_measured_once_over_a_drive() {
     assert_eq!(ref_measured(), 2 * steps as usize);
     assert_eq!(measured(), 2);
     assert!(measured() * 10 <= ref_measured());
+}
+
+/// A plate with a post standing 5 deep in it, carried round by a hinge: the pair moves in
+/// the world at every step and never against itself, so it is measured and intersected once, with
+/// the answers of a fresh check. Lifted out along the post by a slider, it is measured at every step.
+#[test]
+fn a_pair_carried_together_is_measured_once() {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([-100.0, -100.0, -20.0], [100.0, 100.0, -10.0], "new")]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+    part(&mut s, "Table", &[block([20.0, -20.0, 0.0], [60.0, 20.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([35.0, -5.0, 5.0], [45.0, 5.0, 25.0], "new")]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base", "b": "Table", "at": at, "name": "Turn"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Table", "b": "Post", "at": at, "name": "Lift"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Table", "Post"]}));
+    let g = ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    let check = |s: &Session, volume: f64, what: &str| {
+        let new = g.hits(s, &mut 0, usize::MAX, true).unwrap();
+        let old = uncached(&g, |fresh| fresh.hits(s, &mut 0, usize::MAX, true)).unwrap();
+        assert_eq!((new.0.len(), new.1), (old.0.len(), old.1), "{what}");
+        assert_eq!(new.0.len(), usize::from(volume > 0.0), "{what}");
+        assert!((g.pair_volume(0, &s.doc, &mut 9).unwrap() - volume).abs() < 1e-6, "{what}");
+    };
+    let intersected = || INTERSECTED.with(Cell::get);
+    let (depths, volumes) = (measured(), intersected());
+    for k in 0..12 {
+        run(&mut s, "joint.drive", json!({"joint": "Turn", "value": format!("{} deg", 17 * k)}));
+        check(&s, 500.0, &format!("turned {k} times"));
+    }
+    assert_eq!((measured() - depths, intersected() - volumes), (1, 1), "carried");
+    let (depths, volumes) = (measured(), intersected());
+    for lift in [1.0, 2.0, 3.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Lift", "value": lift}));
+        check(&s, 100.0 * (5.0 - lift), &format!("lifted {lift}"));
+    }
+    assert_eq!((measured() - depths, intersected() - volumes), (3, 3), "lifted");
+}
+
+/// Two frames count as carried together only for one rigid motion of both, never for a stretch, a
+/// move of one alone, or a number that is not finite.
+#[test]
+fn only_one_rigid_motion_of_both_carries_a_pair() {
+    let turn = |deg: f64, at: [f64; 3]| solidcraft_kernel::affine::rotation(at, [1.0, 2.0, 3.0], deg.to_radians()).unwrap();
+    let (a, b) = (turn(20.0, [5.0, 0.0, 0.0]), turn(-70.0, [0.0, 300.0, 9.0]));
+    let by = |m: &Mat| (mat_mul(m, &a), mat_mul(m, &b));
+    let carried = |to: &(Mat, Mat)| super::carried_together((&a, &b), (&to.0, &to.1));
+    assert!(carried(&(a, b)));
+    assert!(carried(&by(&turn(133.0, [400.0, -20.0, 7.0]))));
+    let mut stretch = IDENTITY;
+    stretch[0][0] = 1.5;
+    assert!(!carried(&by(&stretch)));
+    let mut off = b;
+    off[3][0] += 1e-6;
+    assert!(!carried(&(a, off)));
+    for bad in [f64::NAN, f64::INFINITY, 1e300] {
+        let mut m = b;
+        m[3][1] = bad;
+        assert!(!carried(&(a, m)), "{bad}");
+        assert!(!super::carried_together((&a, &m), (&by(&turn(9.0, [0.0; 3])).0, &m)), "{bad}");
+    }
 }
 
 // ---- Pair gaps ----

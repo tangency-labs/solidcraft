@@ -449,11 +449,13 @@ pub(super) struct ContactGeometry {
     measured: Measured,
     /// Where [`ContactGeometry::overlaps`] last decided each pair of bodies and found it clear.
     cleared: Cleared,
+    /// What [`ContactGeometry::bodies_volume`] last found each pair of bodies to share, and where.
+    shared: SharedVolumes,
 }
 
 /// How deep two bodies (by index) were last measured passing into each other, with the frames
-/// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
-/// the same solids and give the same answer again.
+/// that placed them then. A geometry's bodies never change, so frames that place the two as they
+/// stood to each other ([`carried_together`]) give the same answer again.
 type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>;
 
 /// For pairs of bodies (by index) decided and found clear, where they were last.
@@ -479,6 +481,10 @@ pub(crate) struct ClearPairs {
     bodies: Vec<solidcraft_kernel::WeakBodyIdentity>,
     pairs: HashMap<(usize, usize), ClearAt>,
 }
+
+/// The volume two bodies (by index) were last found to share, with the frames that placed them
+/// then, reused as [`Measured`] is. An intersection that failed is not kept.
+type SharedVolumes = RefCell<HashMap<(usize, usize), (Mat, Mat, f64)>>;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ContactDepth {
@@ -555,6 +561,20 @@ fn same_bits(x: &Mat, y: &Mat) -> bool {
 /// far from the origin errs towards checking a pair (an intersection more), never towards skipping one.
 fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
     p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+}
+
+/// Whether frames `to` place two bodies as `from` did but for one rigid motion of both: neither
+/// moved, or one carries the other (a carriage and the screws in it). How deep the two pass into
+/// each other, and the volume they share, are then the same. Compared with the tolerance of
+/// [`placed_otherwise`]; `false` when it can't be told.
+fn carried_together(from: (&Mat, &Mat), to: (&Mat, &Mat)) -> bool {
+    if same_bits(from.0, to.0) && same_bits(from.1, to.1) {
+        return true;
+    }
+    let (Some(a_from), Some(a_to)) = (mat_inverse(from.0), mat_inverse(to.0)) else { return false };
+    let finite = |m: &Mat| m.iter().flatten().all(|v| v.is_finite());
+    let (p, q) = (mat_mul(&a_from, from.1), mat_mul(&a_to, to.1));
+    finite(&p) && finite(&q) && !placed_otherwise(&p, &q) && solidcraft_kernel::affine::is_rigid(&mat_mul(to.0, &a_from), 1e-9, 1e-9)
 }
 
 /// The occurrences that `welds` ([`Document::weld_joints`]) tie to those of `jointed` that are not
@@ -826,11 +846,13 @@ impl ContactGeometry {
                 step: f64::INFINITY,
                 measured: Measured::default(),
                 cleared: Cleared::default(),
+                shared: SharedVolumes::default(),
             });
         }
         let mut step = f64::INFINITY;
         let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
-        let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), cleared: Cleared::default() };
+        let mut out =
+            Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), cleared: Cleared::default(), shared: SharedVolumes::default() };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs = BTreeSet::new();
         for set in sets {
@@ -940,7 +962,14 @@ impl ContactGeometry {
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
         let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(&a.0, &b.0));
         self.pairs = kept;
-        ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step, measured: Measured::default(), cleared: Cleared::default() }
+        ContactGeometry {
+            bodies: self.bodies.clone(),
+            pairs: taken,
+            step: self.step,
+            measured: Measured::default(),
+            cleared: Cleared::default(),
+            shared: SharedVolumes::default(),
+        }
     }
 
     /// The diagonal of the box the bodies fill in `s`: past it, a part moving in a straight
@@ -1662,6 +1691,7 @@ impl ContactGeometry {
             step: self.step,
             measured: Measured::default(),
             cleared: Cleared::default(),
+            shared: SharedVolumes::default(),
         }
     }
 
@@ -1694,7 +1724,9 @@ impl ContactGeometry {
     }
 
     /// The exact shared volume of bodies `ia` and `ib` placed as in `doc`: 0 when their boxes
-    /// are apart, else one intersection taken from `booleans`.
+    /// are apart, else one intersection taken from `booleans`. Bodies that stand to each other as
+    /// they stood when they were last intersected ([`carried_together`]) are not intersected again,
+    /// and count against `booleans` all the same.
     fn bodies_volume(&self, (ia, ib): (usize, usize), doc: &Document, booleans: &mut usize, max_booleans: usize) -> std::result::Result<f64, String> {
         let (Some(ba), Some(bb)) = (self.bodies.get(ia), self.bodies.get(ib)) else {
             return Ok(0.0);
@@ -1707,13 +1739,25 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        intersection_volume((&ba.body, fa), (&bb.body, fb))
-            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
+        let known =
+            self.shared.try_borrow().ok().and_then(|m| m.get(&(ia, ib)).filter(|(xa, xb, _)| carried_together((xa, xb), (&fa, &fb))).map(|k| k.2));
+        if let Some(volume) = known {
+            return Ok(volume);
+        }
+        #[cfg(test)]
+        INTERSECTED.with(|c| c.set(c.get() + 1));
+        let volume = intersection_volume((&ba.body, fa), (&bb.body, fb))
+            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))?;
+        if let Ok(mut m) = self.shared.try_borrow_mut() {
+            m.insert((ia, ib), (fa, fb, volume));
+        }
+        Ok(volume)
     }
 
-    /// Bracket the depth of the bodies of pair `i` in the given placement. A
-    /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
-    /// as it was then (a part held still while another moves): its work is counted all the same.
+    /// Bracket the depth of the bodies of pair `i` in the given placement. A pair whose bodies
+    /// stand to each other as they stood when it was last measured ([`carried_together`]) is
+    /// answered as it was then (two parts held still while another moves, or a part and the one
+    /// that carries it): its work is counted all the same.
     fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
@@ -1722,7 +1766,7 @@ impl ContactGeometry {
         let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
         if let Some((depth, cost)) = self.measured.try_borrow().ok().and_then(|m| {
             m.get(&(*a, *b))
-                .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
+                .filter(|(xa, xb, depth, _)| depth.tolerance.to_bits() == tol.to_bits() && carried_together((xa, xb), (fa, fb)))
                 .map(|k| (k.2, k.3))
         }) {
             if cost > budget.saturating_sub(*work) {
@@ -2345,6 +2389,8 @@ thread_local! {
 thread_local! {
     /// Pairs [`ContactGeometry::depth`] measured on the exact bodies (tests).
     static MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// Pairs of bodies [`ContactGeometry::bodies_volume`] intersected (tests).
+    static INTERSECTED: Cell<usize> = const { Cell::new(0) };
     /// Pairs of bodies [`ContactGeometry::flat_pair`] made flat parts of where they stand (tests).
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
     /// Whether every search on curved faces is taken as out of steps, with half the gap found (tests).
