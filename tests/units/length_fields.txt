@@ -650,6 +650,12 @@ joint.edit .translate_world Point3
 markup.add .at Point3
 markup.edit .at Point3
 mesh.convert .tolerance LengthExpr
+mesh.cut .plane<SketchPlane>.face Point3
+mesh.cut .plane<SketchPlane>.origin PointExpr3
+mesh.cut .plane<SketchPlane>.origin<PointExpr3>.x LengthExpr
+mesh.cut .plane<SketchPlane>.origin<PointExpr3>.y LengthExpr
+mesh.cut .plane<SketchPlane>.origin<PointExpr3>.z LengthExpr
+mesh.cut .plane<SketchPlane>.origin<PointExpr3>[] LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3
 mesh.section_stack .plane<SketchPlane>.origin PointExpr3
