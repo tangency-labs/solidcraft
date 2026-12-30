@@ -3607,6 +3607,20 @@ fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
     assert!(!folder.exists(), "{}", folder.display());
 }
 
+/// #42749: the scratch folder is let go for a call that names it, however deep in its arguments and
+/// in whatever case, and for no other call.
+#[test]
+fn only_a_call_that_names_the_scratch_folder_has_it_let_go() {
+    let dir = std::path::Path::new("temp").join("solidcraft-mcp-12-ab34");
+    let names = |args: Value| crate::names_folder(&args, &dir);
+    assert!(names(json!({"path": "C:\\Temp\\solidcraft-mcp-12-ab34\\part.png"})));
+    assert!(names(json!({"commands": [{"command": "file.save_as", "params": {"path": "c:/temp/SOLIDCRAFT-MCP-12-AB34/part.sc"}}]})));
+    assert!(names(json!({"script": "save('/tmp/solidcraft-mcp-12-ab34/part.sc')"})));
+    assert!(!names(json!({"path": "C:\\Temp\\solidcraft-mcp-13-ab34\\part.png", "width": 320})));
+    assert!(!names(json!({"source": "model"})));
+    assert!(!names(json!(null)));
+}
+
 /// A picture the app is still drawing when its call returns keeps its folder: the app saves it
 /// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
 /// that succeeds; one whose call failed for good goes at once.
