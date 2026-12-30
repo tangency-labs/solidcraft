@@ -979,12 +979,13 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
 /// The ways a refused selection may still heal, asked after every other,
 /// [`delete_faces_grown`]'s larger selections included, so none that heals without them changes:
 /// the outline of a flat face made anew ([`heal_rebounding`]), the openings closed on the faces
-/// they lie in ([`heal_openings`]), and a chamfer all the way round
-/// ([`heal_ring_of_chamfers`]). `None` where none heals; a stop is passed on, and so is
+/// they lie in ([`heal_openings`]), a chamfer all the way round
+/// ([`heal_ring_of_chamfers`]) and a step between two parallel tops levelled
+/// ([`heal_level_step`]). `None` where none heals; a stop is passed on, and so is
 /// the refusal of a pick whose gap would close over a hole ([`clear_of_the_rest`], #39189), which the
-/// two last ways check too.
+/// later ways check too.
 fn heal_last(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
-    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 3] = [heal_rebounding, heal_openings, heal_ring_of_chamfers];
+    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 4] = [heal_rebounding, heal_openings, heal_ring_of_chamfers, heal_level_step];
     if stopped() {
         // the refusal is the stop
         return Ok(None);
@@ -1056,6 +1057,67 @@ fn heal_ring_of_chamfers(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         Some(healed) => without_slits(body, clear_of_the_rest(body, healed)?),
         None => Ok(None),
     }
+}
+
+/// The riser of a step between two parallel flat tops, picked alone (#44293). Neither top can
+/// run on across the gap, as both are beside it at different heights, so no loop of the gap lies
+/// on a neighbour's plane. The lower top moves out to the higher one's plane, which levels the
+/// step as the planar healer does where the riser is picked with other faces. `None` where the
+/// selection is not such a riser, or the move does not take off exactly the picked faces.
+fn heal_level_step(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::shared_brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let Some(neighbours) = neighbours_of(&rec, &del) else { return Ok(None) };
+    let plane = |f: usize| match surf_of(&rec, f) {
+        Some(Surf::Plane { n, d }) => Some((n, d)),
+        _ => None,
+    };
+    let tol = body.size().max(1e-9) * 1e-7;
+    let same_way = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-9;
+    // The riser: flat faces on one plane.
+    let Some(risers) = del.iter().map(|&f| plane(f)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let Some(&(n, d)) = risers.first() else { return Ok(None) };
+    if !risers.iter().all(|&(m, e)| same_way(n, m) && (d - e).abs() <= tol) {
+        return Ok(None);
+    }
+    // The tops: the only two neighbours square to the riser that face the same way, at two
+    // heights.
+    let square: Vec<(usize, Vec3, f64)> =
+        neighbours.iter().filter_map(|&f| plane(f).map(|(m, e)| (f, m, e))).filter(|(_, m, _)| m.dot(n).abs() < 1e-9).collect();
+    let pairs: Vec<((usize, Vec3, f64), (usize, f64))> = square
+        .iter()
+        .flat_map(|&low| square.iter().filter(move |high| same_way(low.1, high.1) && high.2 - low.2 > tol).map(move |high| (low, (high.0, high.2))))
+        .collect();
+    let [((low, up, from), (_, to))] = pairs[..] else { return Ok(None) };
+    // The riser reaches from the one top to the other, no further.
+    let spans = del.iter().all(|&f| {
+        crate::offset::face_edges(&rec, f)
+            .into_iter()
+            .filter_map(|e| rec.edges.get(e as usize))
+            .flat_map(|e| e.vertices)
+            .filter_map(|v| rec.vertices.get(v as usize))
+            .map(|v| up.dot(Vec3::from(v.point)))
+            .all(|h| h >= from - tol && h <= to + tol)
+    });
+    // (a piece of the lower top joined to it, as Split Face leaves, would move with it)
+    if !spans || crate::offset::with_same_surface(body, &[low]) != [low] {
+        return Ok(None);
+    }
+    let Some(healed) = crate::offset_faces_numbered(body, &[low], to - from)? else { return Ok(None) };
+    let Some(history) = healed.history() else { return Ok(None) };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    if !(0..rec.faces.len()).all(|f| del.contains(&f) != kept.contains(&f)) {
+        return Ok(None);
+    }
+    clear_of_the_rest(body, healed).map(Some)
 }
 
 /// The heal of a selection that takes every edge round a flat face it keeps (the six cones of a
@@ -7777,4 +7839,5 @@ mod tests {
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
     }
+
 }
