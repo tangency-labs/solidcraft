@@ -431,6 +431,42 @@ fn a_value_that_places_another_part_is_refused() {
     }
 }
 
+/// A position that has the number already: no expression is rewritten and there is no undo step.
+#[test]
+fn a_zero_where_it_is_already_changes_nothing() {
+    for (kind, unit, held) in [("slider", "mm", "offset"), ("revolute", "deg", "angle")] {
+        let parameters = [("gap", format!("12 {unit}")), ("rest", format!("0 {unit}"))];
+        let mut s = arm_at(kind, true, &parameters, Some(json!(["rest"])));
+        run(&mut s, "joint.edit", json!({"joint": "J", held: "gap / 2"}));
+        for typed in ["gap / 2".to_string(), format!("(gap / 2) + 30 {unit}")] {
+            let (before, steps) = (s.doc.clone(), s.undo.len());
+            let r = run(&mut s, "joint.set_zero", json!({"joint": "J"}));
+            assert!(near(r["shift"].as_f64().unwrap(), 0.0), "{r}");
+            assert_eq!(s.doc, before, "{kind}");
+            assert_eq!(s.undo.len(), steps, "{kind}");
+            let exprs = &s.doc.assembly.joints[0].exprs;
+            assert_eq!(if kind == "slider" { &exprs.offset } else { &exprs.angle }.as_deref(), Some(typed.as_str()));
+            // The next round starts from a zero that was set.
+            run(&mut s, "joint.drive", json!({"joint": "J", "value": 30}));
+            run(&mut s, "joint.set_zero", json!({"joint": "J"}));
+        }
+    }
+}
+
+/// The shift is written as the number it is: 15, not the 14.999999999999998 that 15 degrees are
+/// after a turn into radians and back.
+#[test]
+fn a_shift_is_written_without_rounding_digits() {
+    for deg in [15, 60] {
+        let mut s = arm_at("revolute", true, &[("gap", "12 deg".into()), ("rest", format!("{deg} deg"))], Some(json!(["rest"])));
+        run(&mut s, "joint.edit", json!({"joint": "J", "angle": "gap / 2"}));
+        run(&mut s, "joint.set_zero", json!({"joint": "J"}));
+        let exprs = &s.doc.assembly.joints[0].exprs;
+        assert_eq!(exprs.value(0), Some(format!("(rest) - {deg} deg").as_str()));
+        assert_eq!(exprs.angle.as_deref(), Some(format!("(gap / 2) + {deg} deg").as_str()));
+    }
+}
+
 /// What has no place for the shift is refused, unchanged, with the reason and another way.
 #[test]
 fn refusals_say_why_and_what_to_do_instead() {

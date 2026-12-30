@@ -89,8 +89,14 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
 
     let before = crate::cmd::motion::positions(s);
     let st = s.model.state();
-    let done = s.doc_mut().shift_joint_zero(&st, id, index, by).map_err(|e| bad(cmd, e.to_string()))?;
-    if let Some((values, exprs)) = s.pending_joint_bases.get_mut(&id) {
+    // The position has that number already: nothing to write, and no undo step.
+    let done = match shift == 0.0 {
+        true => joints::ZeroShifted::default(),
+        false => s.doc_mut().shift_joint_zero(&st, id, index, by).map_err(|e| bad(cmd, e.to_string()))?,
+    };
+    if shift != 0.0
+        && let Some((values, exprs)) = s.pending_joint_bases.get_mut(&id)
+    {
         joints::shift_saved_values(values, exprs, index, by, angle);
     }
     let sol = resolve(s);

@@ -58,7 +58,14 @@ impl PartialEq for ZeroShifts {
 
 /// `x` (radians or mm) as expressions and commands write it: degrees or mm.
 fn shown(x: f64, angle: bool) -> f64 {
-    if angle { x.to_degrees() } else { x }
+    written(if angle { x.to_degrees() } else { x })
+}
+
+/// `x` without the rounding that a turn into radians and back, or a sum, leaves on it: 15 is
+/// written as 15, not as 14.999999999999998.
+fn written(x: f64) -> f64 {
+    let rounded = (x * 1e10).round() / 1e10;
+    if rounded.is_finite() { rounded } else { x }
 }
 
 /// The expression and the shift in `(expression) + 5 mm` (or `- 5 mm`), the form
@@ -97,10 +104,10 @@ pub fn shifted_expression(expr: &str, shift: f64, angle: bool) -> String {
     let unit = if angle { "deg" } else { "mm" };
     let expr = crate::expr::without_formula_marker(expr).trim();
     let (base, total) = match split_shift(expr, unit) {
-        Some((base, before)) => (base.trim(), before + shift),
-        None => (expr, shift),
+        Some((base, before)) => (base.trim(), written(before + shift)),
+        None => (expr, written(shift)),
     };
-    if total.abs() < 1e-9 && base != expr {
+    if total.abs() < 1e-9 {
         return base.to_string();
     }
     let sign = if total < 0.0 { '-' } else { '+' };
@@ -116,7 +123,8 @@ impl Shift {
     /// The new number for `x`. One within rounding of zero is zero.
     fn number(&self, x: f64) -> f64 {
         let v = x - self.by;
-        if v.abs() < 1e-12 { 0.0 } else { v }
+        // The shift is rounded to 1e-10.
+        if v.abs() < 1e-10 { 0.0 } else { v }
     }
 
     fn expr(&self, e: &mut Option<String>) -> bool {
@@ -143,7 +151,7 @@ impl Shift {
     fn bound(&self, v: &mut serde_json::Value) {
         let by = shown(self.by, self.angle);
         if let Some(x) = v.as_f64() {
-            *v = serde_json::json!(x - by);
+            *v = serde_json::json!(written(x - by));
         } else if let Some(e) = v.as_str() {
             *v = serde_json::Value::String(shifted_expression(e, -by, self.angle));
         }
