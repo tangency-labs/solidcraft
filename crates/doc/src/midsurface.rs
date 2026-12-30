@@ -7444,7 +7444,7 @@ pub fn sides_turned_at(
 ///
 /// With them, the sides to save: those saved, and for a pair with none the side its sheet faces now, or
 /// [`SheetSide::Unknown`] where it has no sheet or its pieces face apart. A side that the sheets joined to
-/// it overrule stays: it holds again once they are apart.
+/// it overrule stays: it holds again once they are apart. In a closed body the side out of it is saved.
 ///
 /// # Errors
 /// Stopped work.
@@ -7461,6 +7461,8 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         built.notes.push(format!("the side saved for {unread} of its {} sheets could not be read: check which way they face", sides.len()));
     }
     let mut shown: Vec<Option<SheetSide>> = vec![None; sides.len()];
+    // The pairs of closed bodies.
+    let mut outward: HashSet<usize> = HashSet::new();
     let mut against: Vec<[usize; 2]> = Vec::new();
     let mut unturned = false;
     for place in 0..built.bodies.len() {
@@ -7477,15 +7479,16 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
             let saved = sides.get(pair).filter(|saved| saved.is_said())?;
             Some((pair, *saved != side))
         };
+        let closed = !body.is_surface();
         let mut turn: Vec<Vec3> = Vec::new();
         let mut over_too: HashSet<usize> = HashSet::new();
         let mut overruled: Vec<[usize; 2]> = Vec::new();
-        // The faces of a closed body face out of it.
-        for group in facing_together(body).into_iter().filter(|_| body.is_surface()) {
+        for group in facing_together(body) {
             let said: Vec<(usize, bool)> = group.iter().filter_map(over).collect();
             let others = said.iter().filter(|(_, over)| *over).count();
             let first = said.iter().min_by_key(|(pair, _)| *pair).is_some_and(|(_, over)| *over);
-            let turning = 2 * others > said.len() || (2 * others == said.len() && first);
+            // The faces of a closed body face out of it, whatever was saved.
+            let turning = !closed && (2 * others > said.len() || (2 * others == said.len() && first));
             overruled.extend(said.iter().filter(|(_, over)| *over != turning).filter_map(|(pair, _)| made.asked.get(*pair)));
             if turning {
                 turn.extend(group.iter().filter_map(|f| faces.get(*f)).map(|face| face.at));
@@ -7500,6 +7503,9 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         }
         for (f, (pair, side)) in faces.iter().enumerate().filter_map(|(f, face)| Some((f, face.of()?))) {
             let side = if turned && over_too.contains(&f) { side.other() } else { side };
+            if closed {
+                outward.insert(pair);
+            }
             if let Some(slot) = shown.get_mut(pair) {
                 *slot = Some(if slot.is_none_or(|had| had == side) { side } else { SheetSide::Unknown });
             }
@@ -7513,8 +7519,12 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         against.dedup();
         built.notes.push(format!("the sheets of faces {against:?} face the other way than saved, as the sheets joined to them do"));
     }
-    let now = |(saved, shown): (&SheetSide, Option<SheetSide>)| if saved.is_said() { *saved } else { shown.unwrap_or(SheetSide::Unknown) };
-    let sides = sides.iter().zip(shown).map(now).collect();
+    let now = |(pair, (saved, shown)): (usize, (&SheetSide, Option<SheetSide>))| match shown {
+        Some(shown) if !saved.is_said() || outward.contains(&pair) => shown,
+        None if !saved.is_said() => SheetSide::Unknown,
+        _ => *saved,
+    };
+    let sides = sides.iter().zip(shown).enumerate().map(now).collect();
     Ok((built, sides))
 }
 
