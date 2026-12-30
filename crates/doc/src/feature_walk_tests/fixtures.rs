@@ -528,6 +528,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "mesh_fill_holes",
             json!({"type": "mesh_fill_holes", "body": "B", "holes": [[1.0, 2.0, 3.0]], "tolerance": "mesh_fill_holes.tolerance", "max_edges": 300}),
         ),
+        ("mesh_remove_region", json!({"type": "mesh_remove_region", "body": "B", "inside": "B", "tolerance": "mesh_remove_region.tolerance"})),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),
     ]

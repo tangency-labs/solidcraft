@@ -343,5 +343,6 @@ import
 mesh_convert
 mesh_reduce
 mesh_fill_holes
+mesh_remove_region
 mesh_import
 repair

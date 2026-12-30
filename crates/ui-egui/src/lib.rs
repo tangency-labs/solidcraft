@@ -103,6 +103,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_mesh_fill;
+pub mod dialogs_mesh_region;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -3102,6 +3103,15 @@ impl SolveApp {
                         );
                     }
                 }
+                "mesh.remove_region" => {
+                    if let Some(count) = v.get("triangles_removed").and_then(Value::as_u64) {
+                        self.set_status(
+                            solidcraft_ui_text::Locale::for_language(&self.preferences.language)
+                                .format("mesh_region.done", &[("count", &count.to_string())]),
+                            false,
+                        );
+                    }
+                }
                 "mesh.fill_holes" => {
                     if let (Some(closed), Some(open)) =
                         (v.get("filled_count").and_then(Value::as_u64), v.get("left_open_count").and_then(Value::as_u64))
@@ -5265,6 +5275,7 @@ impl SolveApp {
                         FeatureKind::MeshConvert { .. } => language.text("ui.feature_kind.mesh_convert"),
                         FeatureKind::MeshReduce { .. } => language.text("ui.feature_kind.mesh_reduce"),
                         FeatureKind::MeshFillHoles { .. } => language.text("cmd.mesh_fill_holes"),
+                        FeatureKind::MeshRemoveRegion { .. } => language.text("cmd.mesh_remove_region"),
                         FeatureKind::Repair { .. } => language.text("ui.feature_kind.repair"),
                         FeatureKind::Align { .. } => language.text("ui.feature_kind.align"),
                         FeatureKind::BodyTransfer { .. } => language.text("ui.feature_kind.body_transfer"),

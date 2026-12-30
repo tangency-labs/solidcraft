@@ -241,6 +241,7 @@ mesh_export	false
 mesh_fill_holes	false
 mesh_import	false
 mesh_reduce	false
+mesh_remove_region	false
 min_radius	false
 mirror	false
 motion_link	false

@@ -1,5 +1,6 @@
 //! Fill Holes: closes flat holes of a mesh body in a copy beside it.
 
+use cad_geom::mesh_holes::{FlatFill, Hole};
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::mesh_fill::{MAX_EDGES, Outcome, Plan, Wanted, plan, why_open};
@@ -19,10 +20,25 @@ use crate::{
 /// The most holes a reply lists of each kind; the counts are of all.
 const LISTED: usize = 200;
 
+/// A hole closed in a mesh that stands at `frame`, as a reply gives it.
+fn closed_hole(frame: &Mat, hole: &Hole, fill: &FlatFill) -> MeshHoleFilled {
+    MeshHoleFilled {
+        at: apply_point(frame, hole.center).into(),
+        edges: hole.edges,
+        triangles: fill.facets.len(),
+        area_mm2: fill.area,
+        rim_off_plane_mm: fill.off,
+    }
+}
+
+/// The holes `filled` in a mesh that stands at `frame`, as many as a reply lists.
+pub(super) fn closed_holes(frame: &Mat, filled: &[(Hole, FlatFill)]) -> Vec<MeshHoleFilled> {
+    filled.iter().take(LISTED).map(|(hole, fill)| closed_hole(frame, hole, fill)).collect()
+}
+
 /// The mesh body named `given`, its name in the design and where it stands, when the active
 /// component may add to it.
-fn mesh_named(s: &Session, given: &str) -> Result<(Body, String, u64, Mat)> {
-    let cmd = "mesh.fill_holes";
+pub(super) fn mesh_named(s: &Session, given: &str, cmd: &str) -> Result<(Body, String, u64, Mat)> {
     let name = s.own_body_name(given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
     let state = s.model.state();
     let source = state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
@@ -42,13 +58,13 @@ fn mesh_named(s: &Session, given: &str) -> Result<(Body, String, u64, Mat)> {
 /// # Errors
 /// No such mesh body, or one the active component can't add to.
 pub fn mesh_to_fill(s: &Session, body: &str) -> Result<(Body, Mat)> {
-    mesh_named(s, body).map(|(mesh, _, _, frame)| (mesh, frame))
+    mesh_named(s, body, "mesh.fill_holes").map(|(mesh, _, _, frame)| (mesh, frame))
 }
 
 pub(super) fn fill_holes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "mesh.fill_holes";
     let given = target(s, p, cmd)?;
-    let (mesh, body, owner, frame) = mesh_named(s, &given)?;
+    let (mesh, body, owner, frame) = mesh_named(s, &given, cmd)?;
     let holes = named(p, &frame).map_err(|why| bad(cmd, why))?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.1 mm".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
@@ -97,24 +113,17 @@ fn report(result: &mut Value, plan: &Plan, frame: &Mat, tolerance: f64) {
     let (mut filled, mut left) = (Vec::new(), Vec::new());
     let (mut filled_count, mut left_count) = (0usize, 0usize);
     for (hole, outcome) in &plan.holes {
-        let at: [f64; 3] = apply_point(frame, hole.center).into();
         match (outcome, why_open(outcome, tolerance)) {
             (Outcome::Filled(fill), _) => {
                 filled_count += 1;
                 if filled.len() < LISTED {
-                    filled.push(MeshHoleFilled {
-                        at,
-                        edges: hole.edges,
-                        triangles: fill.facets.len(),
-                        area_mm2: fill.area,
-                        rim_off_plane_mm: fill.off,
-                    });
+                    filled.push(closed_hole(frame, hole, fill));
                 }
             }
             (_, why) => {
                 left_count += 1;
                 if left.len() < LISTED {
-                    left.push(MeshHoleLeft { at, edges: hole.edges, reason: why.unwrap_or_default() });
+                    left.push(MeshHoleLeft { at: apply_point(frame, hole.center).into(), edges: hole.edges, reason: why.unwrap_or_default() });
                 }
             }
         }

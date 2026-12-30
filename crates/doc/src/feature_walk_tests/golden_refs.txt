@@ -364,6 +364,8 @@ mesh_reduce
   remap_bodies: body
 mesh_fill_holes
   remap_bodies: body
+mesh_remove_region
+  remap_bodies: body, inside
 mesh_import
 repair
   remap_bodies: body

@@ -3958,3 +3958,198 @@ fn filling_holes_rejects_wrong_requests_and_leaves_the_design() {
         assert_eq!(s.doc.to_json(), before, "{params}");
     }
 }
+
+/// A 40 x 24 x 10 mm block mesh "Mesh" with a 6 x 6 x 2 mm pad in the middle of its top: 9672 mm3.
+fn block_with_a_pad() -> Session {
+    let mut facets = box_facets([0.; 3], [40., 24., 10.]);
+    facets.retain(|f| !f.iter().all(|p| p[2] == 10.));
+    let outer = [[0., 0., 10.], [40., 0., 10.], [40., 24., 10.], [0., 24., 10.]];
+    let inner = [[17., 9., 10.], [23., 9., 10.], [23., 15., 10.], [17., 15., 10.]];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        facets.extend([[outer[i], outer[j], inner[j]], [outer[i], inner[j], inner[i]]]);
+    }
+    let mut pad = box_facets([17., 9., 10.], [23., 15., 12.]);
+    pad.retain(|f| !f.iter().all(|p| p[2] == 10.));
+    facets.extend(pad);
+    mesh_of_facets(&facets)
+}
+
+/// A box body from `corner`, named `name`.
+fn tool_box(s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]) {
+    run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}));
+}
+
+/// #14357: an 8 x 8 x 4 mm box round the pad, 0.5 mm above the block's top, takes the pad's top
+/// and walls (10 triangles) out whole; the 6 x 6 mm opening is closed level with the top, so the
+/// block is 9600 mm3. The scan and the box stay. A box that stands on the top does the same.
+#[test]
+fn a_pad_is_taken_off_a_flat_top() {
+    for bottom in [10.5, 10.] {
+        let mut s = block_with_a_pad();
+        assert!((mesh_volume(&s, "Mesh") - 9672.).abs() < 1e-6);
+        tool_box(&mut s, "Region", [16., 8., bottom], [8., 8., 4.]);
+        let reply = run(&mut s, "mesh.remove_region", json!({"body": "Mesh", "inside": "Region"}));
+        assert_eq!((&reply["body"], &reply["triangles_removed"], &reply["closed"]), (&json!("Mesh Cleaned"), &json!(10), &json!(true)), "{reply}");
+        assert_eq!(
+            (&reply["filled_count"], &reply["filled"][0]["edges"], &reply["filled"][0]["at"]),
+            (&json!(1), &json!(4), &json!([20., 12., 10.]))
+        );
+        assert!(reply["filled"][0]["rim_off_plane_mm"].as_f64().unwrap() < 1e-9);
+        assert!((reply["estimated_area_mm2"].as_f64().unwrap() - 36.).abs() < 1e-9);
+        let check = |s: &Session| {
+            assert!((mesh_volume(s, "Mesh") - 9672.).abs() < 1e-6, "the scan stays as it was");
+            assert!((mesh_volume(s, "Mesh Cleaned") - 9600.).abs() < 1e-6, "{}", mesh_volume(s, "Mesh Cleaned"));
+            let state = s.model.state();
+            assert!(state.body("Region").is_some());
+            let (positions, _) = state.body("Mesh Cleaned").unwrap().body.triangle_mesh().unwrap();
+            assert_eq!(positions.len(), 12, "the pad's corners are gone");
+            assert!(positions.iter().all(|p| p.z <= 10.));
+        };
+        check(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().body("Mesh Cleaned").is_none());
+        run(&mut s, "edit.redo", json!({}));
+        check(&s);
+        check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+}
+
+/// A raised ring, 12 x 12 mm outside and 4 x 4 mm inside, as a letter O: the top inside it stays
+/// as it was, and the fill between, 144 - 16 = 128 mm2, joins it, so the block is 9600 mm3 and
+/// closed.
+#[test]
+fn a_raised_ring_is_taken_off_and_what_it_encloses_stays() {
+    let mut facets = box_facets([0.; 3], [40., 24., 10.]);
+    facets.retain(|f| !f.iter().all(|p| p[2] == 10.));
+    let square = |x: f64, y: f64, side: f64, z: f64| [[x, y, z], [x + side, y, z], [x + side, y + side, z], [x, y + side, z]];
+    let (block, outer, inner) =
+        ([[0., 0., 10.], [40., 0., 10.], [40., 24., 10.], [0., 24., 10.]], square(14., 6., 12., 10.), square(18., 10., 4., 10.));
+    let (high, low) = (square(14., 6., 12., 12.), square(18., 10., 4., 12.));
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        for [a, b, c, d] in [
+            [block[i], block[j], outer[j], outer[i]],
+            [outer[i], outer[j], high[j], high[i]],
+            [high[i], high[j], low[j], low[i]],
+            [low[i], low[j], inner[j], inner[i]],
+        ] {
+            facets.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    facets.extend([[inner[0], inner[1], inner[2]], [inner[0], inner[2], inner[3]]]);
+    let mut s = mesh_of_facets(&facets);
+    assert!((mesh_volume(&s, "Mesh") - 9856.).abs() < 1e-6);
+    tool_box(&mut s, "Region", [13., 5., 10.5], [14., 14., 4.]);
+    let reply = run(&mut s, "mesh.remove_region", json!({"body": "Mesh", "inside": "Region"}));
+    assert_eq!((&reply["triangles_removed"], &reply["filled_count"], &reply["closed"]), (&json!(24), &json!(1), &json!(true)), "{reply}");
+    assert_eq!(reply["filled"][0]["edges"], json!(8), "four round it and four round the island");
+    assert!((reply["estimated_area_mm2"].as_f64().unwrap() - 128.).abs() < 1e-9);
+    assert!((mesh_volume(&s, "Mesh Cleaned") - 9600.).abs() < 1e-6);
+}
+
+/// The pad on a round bar of 40 mm: the opening's rim follows the bar, so it can't be closed flat,
+/// and the design stays as it was. The pad covers four of 48 sides, 30 degrees, so its rim is
+/// some of the 20 - 20 cos 15° = 0.68 mm off that lie between the middle and the ends.
+#[test]
+fn a_pad_on_a_round_bar_is_refused_with_the_distance() {
+    let at = |i: usize, x: f64, raised: bool| {
+        let turn = 2. * PI * (i % 48) as f64 / 48.;
+        let r = if raised { 22. } else { 20. };
+        [x, r * turn.det_sin(), r * turn.det_cos()]
+    };
+    let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| [[a, b, c], [a, c, d]];
+    let mut facets = Vec::new();
+    let on_pad = |i: usize, j: usize| i < 4 && j == 1;
+    let xs = [0., 10., 20., 30.];
+    for i in 0..48 {
+        for j in 0..3 {
+            let (x, y) = (xs[j], xs[j + 1]);
+            facets.extend(quad(at(i + 1, x, on_pad(i, j)), at(i, x, on_pad(i, j)), at(i, y, on_pad(i, j)), at(i + 1, y, on_pad(i, j))));
+        }
+        facets.push([[0., 0., 0.], at(i, 0., false), at(i + 1, 0., false)]);
+        facets.push([[30., 0., 0.], at(i + 1, 30., false), at(i, 30., false)]);
+        if i < 4 {
+            facets.extend(quad(at(i, 10., false), at(i, 10., true), at(i + 1, 10., true), at(i + 1, 10., false)));
+            facets.extend(quad(at(i + 1, 20., false), at(i + 1, 20., true), at(i, 20., true), at(i, 20., false)));
+        }
+    }
+    facets.extend(quad(at(0, 10., false), at(0, 20., false), at(0, 20., true), at(0, 10., true)));
+    facets.extend(quad(at(4, 20., false), at(4, 10., false), at(4, 10., true), at(4, 20., true)));
+    let mut s = mesh_of_facets(&facets);
+    assert!(s.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+    // Over the pad, turned with it: a box from its top's middle inwards by less than its height.
+    let (y, z) = ((PI / 12.).det_sin(), (PI / 12.).det_cos());
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [15, 20.8 * y, 20.8 * z], "x_dir": [1, 0, 0], "y_dir": [0, z, -y]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-6, -6.5], "p1": [6, 6.5]}));
+    let sketch = run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"sketch": sketch["sketch"], "distance": 5, "operation": "new", "body_name": "Region"}));
+    let region = made["created_bodies"][0].as_str().unwrap().to_owned();
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.remove_region", &json!({"body": "Mesh", "inside": region})).unwrap_err().to_string();
+    assert!(refused.contains("away from flat, more than the 0.1 mm allowed"), "{refused}");
+    let off: f64 = refused.split(" mm away").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(off > 0.2 && off < 0.69, "{refused}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The box in the design and the mesh in a component of its own, moved: the region is where the
+/// box stands, and the copy where the scan stands. Moving the box makes the step again.
+#[test]
+fn the_region_is_where_the_box_stands_beside_a_moved_scan() {
+    let path = std::env::temp_dir().join(format!("solidcraft-region-placed-{}.stl", std::process::id()));
+    run(&mut block_with_a_pad(), "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}));
+    std::fs::remove_file(path).unwrap();
+    let scan = s.model.state().bodies[0].name.clone();
+    s.doc_mut().body_offsets.insert(scan.clone(), solidcraft_doc::rigid(Vec3::new(100., 3., 0.), Vec3::ZERO, Vec3::Z, 0.));
+    s.refresh();
+    let bounds = |s: &Session, name: &str| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds()
+    };
+    let low = bounds(&s, &scan).min;
+    s.active_component = 0;
+    s.active_occurrence_path = None;
+    tool_box(&mut s, "Away", [16., 8., 10.5], [8., 8., 4.]);
+    let missed = s.execute("mesh.remove_region", &json!({"body": scan, "inside": "Away"})).unwrap_err().to_string();
+    assert!(missed.contains("no triangle of the mesh is inside"), "{missed}");
+    tool_box(&mut s, "Region", [low.x + 16., low.y + 8., low.z + 10.5], [8., 8., 4.]);
+    let reply = run(&mut s, "mesh.remove_region", json!({"body": scan, "inside": "Region"}));
+    assert_eq!((&reply["triangles_removed"], &reply["closed"]), (&json!(10), &json!(true)));
+    let at: [f64; 3] = serde_json::from_value(reply["filled"][0]["at"].clone()).unwrap();
+    assert!(Vec3::from(at).dist(low + Vec3::new(20., 12., 10.)) < 1e-4, "{at:?}");
+    let copy = reply["body"].as_str().unwrap();
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert!((mesh_volume(s, copy) - 9600.).abs() < 1e-2, "{}", mesh_volume(s, copy));
+        assert!(bounds(s, copy).min.dist(low) < 1e-6);
+    }
+}
+
+#[test]
+fn removing_a_region_rejects_wrong_requests_and_leaves_the_design() {
+    let mut s = block_with_a_pad();
+    tool_box(&mut s, "All", [-5., -5., -5.], [50., 50., 50.]);
+    tool_box(&mut s, "Away", [100., 0., 0.], [5., 5., 5.]);
+    tool_box(&mut s, "Half", [16., 8., 11.], [4., 8., 0.5]);
+    run(&mut s, "solid.cylinder", json!({"base": [20, 12, 10.5], "radius": 4.5, "height": 4, "body_name": "Round"}));
+    let before = s.doc.to_json();
+    for (params, why) in [
+        (json!({"body": "Mesh"}), "inside"),
+        (json!({"body": "Mesh", "inside": " "}), "inside must name"),
+        (json!({"body": "Mesh", "inside": "Missing"}), "no body `Missing`"),
+        (json!({"body": "Mesh", "inside": "Mesh"}), "another body than the mesh"),
+        (json!({"body": "All", "inside": "Away"}), "not a mesh body"),
+        (json!({"body": "Mesh", "inside": "All"}), "the whole mesh is inside"),
+        (json!({"body": "Mesh", "inside": "Away"}), "no triangle of the mesh is inside"),
+        (json!({"body": "Mesh", "inside": "Round"}), "solid with flat faces"),
+        // It takes some of the pad's walls and leaves others: the rim goes up and down the pad.
+        (json!({"body": "Mesh", "inside": "Half"}), "can't be closed flat"),
+        (json!({"body": "Mesh", "inside": "Half", "tolerance": "-1 mm"}), "tolerance"),
+    ] {
+        let refused = s.execute("mesh.remove_region", &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{params}: {refused}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+}

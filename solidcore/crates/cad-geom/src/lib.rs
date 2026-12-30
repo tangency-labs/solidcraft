@@ -91,6 +91,7 @@ pub mod loop_match;
 pub mod mass;
 pub mod mesh_facet;
 pub mod mesh_holes;
+pub mod mesh_region;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod moved_end;

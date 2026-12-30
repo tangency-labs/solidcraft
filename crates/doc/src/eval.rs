@@ -10083,6 +10083,10 @@ impl Feature {
             // scan can take minutes, and any change before it, even deleting an unused
             // construction point, converted it again (#29661).
             FeatureKind::MeshConvert { body, .. } => bodies(named(std::slice::from_ref(&body.0))?),
+            FeatureKind::MeshRemoveRegion { body, inside, .. } => {
+                let read = named(&[body.0.clone(), inside.0.clone()])?;
+                bodies(with_overlapping_bodies(st, read, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
+            }
             FeatureKind::MeshReduce { body, .. } | FeatureKind::MeshFillHoles { body, .. } => {
                 bodies(with_overlapping_bodies(st, named(std::slice::from_ref(&body.0))?, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
             }
@@ -10726,6 +10730,7 @@ fn local_geometric_naming(f: &Feature) -> bool {
             | FeatureKind::MeshImport { .. }
             | FeatureKind::MeshReduce { .. }
             | FeatureKind::MeshFillHoles { .. }
+            | FeatureKind::MeshRemoveRegion { .. }
     )
 }
 
@@ -12195,6 +12200,18 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = copy_body_name(st, f, 0, &crate::mesh_fill::copy_name(body));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
+        // The region is read where it stands beside the mesh, which may be in another component.
+        FeatureKind::MeshRemoveRegion { body, inside, .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, inside);
+            if let Some(st) = st {
+                let name = copy_body_name(st, f, 0, &crate::mesh_region::copy_name(body));
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
             } else {
                 reads.all = true;
@@ -45791,6 +45808,10 @@ fn eval_feature_kind(
                 body,
                 &crate::mesh_fill::Wanted { holes: holes.as_deref(), tolerance, max_edges: *max_edges },
             )
+        }
+        FeatureKind::MeshRemoveRegion { body, inside, tolerance } => {
+            let tolerance = val(vals, tolerance, Kind::Length)?;
+            crate::mesh_region::evaluate(doc, f, st, body, inside, tolerance)
         }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;

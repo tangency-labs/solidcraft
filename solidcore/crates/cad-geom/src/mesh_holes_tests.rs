@@ -3,10 +3,31 @@ use std::collections::HashMap;
 
 // An ear clipping good enough for these outlines; the app passes its kernel's planar mesher.
 fn ears(points: Vec<[f64; 2]>) -> Option<Triangulated> {
+    ears_round(&[points])
+}
+
+// Also round islands, each joined to the outline by a cut between their nearest corners.
+fn ears_round(outlines: &[Vec<[f64; 2]>]) -> Option<Triangulated> {
+    let points: Vec<[f64; 2]> = outlines.concat();
+    let mut left: Vec<usize> = (0..outlines[0].len()).collect();
+    let mut from = left.len();
+    for island in &outlines[1..] {
+        let own = from..from + island.len();
+        from = own.end;
+        let far = |k: usize, i: usize| {
+            let ([ax, ay], [bx, by]) = (points[left[k]], points[i]);
+            (ax - bx) * (ax - bx) + (ay - by) * (ay - by)
+        };
+        let pairs = (0..left.len()).flat_map(|k| own.clone().map(move |i| (k, i)));
+        let (k, i) = pairs.min_by(|a, b| far(a.0, a.1).total_cmp(&far(b.0, b.1)))?;
+        let mut cut: Vec<usize> = (i..own.end).chain(own.start..=i).collect();
+        cut.push(left[k]);
+        let after = left.split_off(k + 1);
+        left.extend(cut.into_iter().chain(after));
+    }
     let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
-    let mut left: Vec<usize> = (0..points.len()).collect();
     let mut out = Vec::new();
     while left.len() > 2 {
         let n = left.len();
@@ -211,6 +232,54 @@ fn a_rim_off_its_plane_is_refused_with_the_distance() {
     assert!((0.5..1.0).contains(&off), "{off}");
     let fill = s.fill(1.0).remove(0).unwrap();
     assert_eq!(fill.off, off);
+}
+
+// A square ring open round a 4 mm square of the face, as a letter O leaves it: one fill goes round
+// the island and joins it, with 24 + 8 corners and 32 triangles, and the cube is whole again.
+#[test]
+fn a_fill_goes_round_the_islands_in_its_hole() {
+    let ring = |i: usize, j: usize| (2..8).contains(&i) && (2..8).contains(&j);
+    let mut s = cube(|i, j| ring(i, j) && !square(i, j));
+    let found = s.holes();
+    let all: Vec<usize> = (0..found.len()).collect();
+    let mut edges: Vec<usize> = found.iter().map(|h| h.edges).collect();
+    edges.sort_unstable();
+    assert_eq!(edges, [8, 24]);
+    let grouped = with_islands(&s.points, (&found, &all), 0.1);
+    assert_eq!(grouped.len(), 1);
+    assert_eq!((grouped[0].len(), found[grouped[0][0]].edges), (2, 24));
+    let fill = |s: &Shape, groups: &[Vec<usize>]| {
+        fill_round_islands(
+            &s.points,
+            &s.triangles,
+            (&found, groups),
+            0.1,
+            |outlines| ears_round(&outlines),
+            || false,
+        )
+        .unwrap()
+    };
+    let fills = fill(&s, &grouped);
+    let flat = fills[0].as_ref().unwrap();
+    assert_eq!(flat.facets.len(), 32);
+    assert!((flat.area - (144.0 - 16.0)).abs() < 1e-9, "{}", flat.area);
+    // The other way round it is no fill.
+    let turned = vec![grouped[0].iter().rev().copied().collect::<Vec<_>>()];
+    assert!(fill(&s, &turned)[0].is_err());
+    s.triangles.extend(flat.facets.clone());
+    assert!(s.holes().is_empty());
+    assert!((s.volume() - 8000.0).abs() < 1e-9);
+
+    // An island 1 mm lower is none of this hole's.
+    let lower = |i: u32| {
+        let on = found.iter().find(|h| h.edges == 8).unwrap();
+        on.rim.contains(&i)
+    };
+    let points: Vec<Vec3> = (0u32..)
+        .zip(&s.points)
+        .map(|(i, &p)| if lower(i) { p - Vec3::Z } else { p })
+        .collect();
+    assert_eq!(with_islands(&points, (&found, &all), 0.1).len(), 2);
 }
 
 #[test]

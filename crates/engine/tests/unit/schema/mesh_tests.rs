@@ -4,7 +4,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    MeshConvertParams, MeshFillHolesParams, MeshFillHolesResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
+    MeshConvertParams, MeshFillHolesParams, MeshFillHolesResult, MeshReduceParams, MeshReduceResult, MeshRemoveRegionParams, MeshRemoveRegionResult,
+    MeshSectionStackParams, MeshSectionStackResult,
 };
 use crate::Sel;
 use crate::schema::features::FeatureResult;
@@ -223,5 +224,23 @@ fn fill_holes_schema_and_reply() {
         [json!({"body": "Mesh", "unknown": 1}), json!({"body": "Mesh", "holes": [{"at": [1, 2]}]}), json!({"body": "Mesh", "holes": [{"edge": 1}]})]
     {
         assert!(!crate::schema::issues("mesh.fill_holes", &wrong).is_empty(), "{wrong}");
+    }
+}
+
+#[test]
+fn remove_region_schema_and_reply() {
+    assert_keys(input_schema_for::<MeshRemoveRegionParams>(), &["body", "inside", "name", "participants", "tolerance"]);
+    let mut s = crate::tests::mesh_convert::subdivided_box();
+    s.param_check = ParamCheck::Warn;
+    // Inside one facet of the top.
+    s.execute("solid.box", &json!({"corner": [5, 4, 11.9], "length": 0.2, "width": 0.2, "height": 1, "body_name": "Region"})).unwrap();
+    let reply = s.execute("mesh.remove_region", &json!({"body": "Mesh", "inside": "Region", "tolerance": "0.05 mm"})).unwrap();
+    let schema = output_schema_for::<MeshRemoveRegionResult>();
+    let schema = schema.as_value();
+    assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
+    assert!(reply.get("param_warnings").is_none());
+    assert_eq!((&reply["triangles_removed"], &reply["filled_count"], &reply["closed"]), (&json!(1), &json!(1), &json!(true)));
+    for wrong in [json!({"body": "Mesh"}), json!({"body": "Mesh", "inside": "Region", "unknown": 1}), json!({"inside": 5})] {
+        assert!(!crate::schema::issues("mesh.remove_region", &wrong).is_empty(), "{wrong}");
     }
 }

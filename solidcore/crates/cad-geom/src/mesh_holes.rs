@@ -72,8 +72,8 @@ pub struct FlatFill {
     pub off: f64,
 }
 
-/// A planar triangulation: the points of one counter-clockwise outline to the points used, the
-/// outline's first and in order, and counter-clockwise triangles over them.
+/// A planar triangulation of outlines, a counter-clockwise one and those of the islands in it: the
+/// points used, the outlines' own first and in order, and counter-clockwise triangles over them.
 pub type Triangulated = (Vec<[f64; 2]>, Vec<[u32; 3]>);
 
 // Between two looks at whether to stop.
@@ -251,10 +251,13 @@ fn seen_along(normal: Vec3) -> impl Fn(Vec3) -> [f64; 2] {
 }
 
 // A hole on its way to being filled.
-struct Work<'a> {
-    rim: &'a [u32],
+struct Work {
+    // The corners of the rim and then of each island's, and where each of those ends.
+    rim: Vec<u32>,
+    ends: Vec<usize>,
     plane: RimPlane,
-    ring: Ring<[f64; 2]>,
+    // The rim, then the islands'.
+    rings: Vec<Ring<[f64; 2]>>,
     low: Vec3,
     high: Vec3,
     // How near the plane a corner off the rim lies in it: as near as the rim itself, or for one
@@ -266,7 +269,7 @@ struct Work<'a> {
     blocked: bool,
 }
 
-impl Work<'_> {
+impl Work {
     fn apart(&self, low: Vec3, high: Vec3) -> bool {
         low.x > self.high.x
             || low.y > self.high.y
@@ -276,8 +279,31 @@ impl Work<'_> {
             || high.z < self.low.z
     }
 
+    // Whether the fill lies over a point: inside the rim and outside every island.
     fn holds(&self, p: Vec3) -> bool {
-        self.ring.contains(seen_along(self.plane.normal)(p))
+        let p = seen_along(self.plane.normal)(p);
+        let mut rings = self.rings.iter();
+        rings.next().is_some_and(|rim| rim.contains(p)) && !rings.any(|island| island.contains(p))
+    }
+
+    // Whether two places on the rims are next to each other on one of them.
+    fn neighbours(&self, i: usize, j: usize) -> bool {
+        let mut from = 0;
+        for &end in &self.ends {
+            if i < end && j < end {
+                let last = end - from - 1;
+                return i >= from && j >= from && matches!(i.abs_diff(j), d if d == 1 || d == last);
+            }
+            from = end;
+        }
+        false
+    }
+
+    // The corners of the rim, then of each island's.
+    fn loops(&self) -> impl Iterator<Item = &[u32]> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        let runs = starts.zip(self.ends.iter().copied());
+        runs.filter_map(|(from, end)| self.rim.get(from..end))
     }
 
     // Notes whether a triangle that comes near the hole lies in it or passes through it.
@@ -307,8 +333,7 @@ impl Work<'_> {
                     }
                 }
                 (Some(i), Some(j)) => {
-                    let last = self.rim.len().saturating_sub(1);
-                    if i.abs_diff(j) != 1 && i.abs_diff(j) != last {
+                    if !self.neighbours(i, j) {
                         self.chords.insert((v.min(w), v.max(w)));
                         // Farther in than rounding, for a chord along a straight run.
                         let middle = (p + q) * 0.5;
@@ -324,13 +349,16 @@ impl Work<'_> {
     // Whether a point is off the sides of the rim by more than rounding.
     fn inward(&self, p: Vec3) -> bool {
         let [x, y] = seen_along(self.plane.normal)(p);
-        self.ring.edges().all(|(&[ax, ay], &[bx, by])| {
-            let (ux, uy) = (bx - ax, by - ay);
-            let along = ((x - ax) * ux + (y - ay) * uy) / (ux * ux + uy * uy);
-            let along = along.clamp(0.0, 1.0);
-            let (dx, dy) = (x - ax - along * ux, y - ay - along * uy);
-            dx * dx + dy * dy > self.round * self.round
-        })
+        self.rings
+            .iter()
+            .flat_map(Ring::edges)
+            .all(|(&[ax, ay], &[bx, by])| {
+                let (ux, uy) = (bx - ax, by - ay);
+                let along = ((x - ax) * ux + (y - ay) * uy) / (ux * ux + uy * uy);
+                let along = along.clamp(0.0, 1.0);
+                let (dx, dy) = (x - ax - along * ux, y - ay - along * uy);
+                dx * dx + dy * dy > self.round * self.round
+            })
     }
 }
 
@@ -345,9 +373,83 @@ pub fn fill_flat(
     triangulate: impl Fn(Vec<[f64; 2]>) -> Option<Triangulated>,
     stopped: impl Fn() -> bool,
 ) -> Option<Vec<Result<FlatFill, NoFill>>> {
-    let mut work: Vec<Result<Work<'_>, NoFill>> = Vec::with_capacity(chosen.len());
-    for &i in chosen {
-        work.push(start(positions, holes.get(i), tolerance));
+    let alone: Vec<Vec<usize>> = chosen.iter().map(|&i| vec![i]).collect();
+    let one = |outlines: Vec<Vec<[f64; 2]>>| triangulate(outlines.into_iter().next()?);
+    fill_round_islands(
+        positions,
+        triangles,
+        (holes, &alone),
+        tolerance,
+        one,
+        stopped,
+    )
+}
+
+/// The holes of `chosen` (indices of `holes`), each with those that are the borders of islands
+/// in it: pieces of the mesh level with its rim, within `tolerance`, such as the inside of a
+/// letter O that was taken out of a flat face. An island belongs to the smallest hole round it.
+#[must_use]
+pub fn with_islands(
+    positions: &[Vec3],
+    (holes, chosen): (&[Hole], &[usize]),
+    tolerance: f64,
+) -> Vec<Vec<usize>> {
+    let looked: Vec<_> = chosen
+        .iter()
+        .filter_map(|&i| {
+            let hole = holes.get(i)?;
+            let work = start(positions, &[hole], tolerance).ok()?;
+            Some((i, hole, work))
+        })
+        .collect();
+    let mut within: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut islands = HashSet::new();
+    for (i, island, own) in &looked {
+        let points: Option<Vec<Vec3>> = island.rim.iter().map(|&c| at(positions, c)).collect();
+        let Some(points) = points else { continue };
+        let Some(&first) = points.first() else {
+            continue;
+        };
+        let holding = looked.iter().filter(|(_, hole, work)| {
+            let height = |p: &Vec3| (*p - work.plane.origin).dot(work.plane.normal).abs();
+            hole.size > island.size
+                && !work.apart(first, first)
+                && work.plane.normal.dot(own.plane.normal) < 0.0
+                && points
+                    .iter()
+                    .all(|p| height(p) <= tolerance.max(work.round))
+                && work.holds(first)
+        });
+        if let Some((hole, ..)) = holding.min_by(|a, b| a.1.size.total_cmp(&b.1.size)) {
+            within.entry(*hole).or_default().push(*i);
+            islands.insert(*i);
+        }
+    }
+    let alone = chosen.iter().filter(|i| !islands.contains(*i));
+    let with = alone.map(|&i| {
+        let mut group = vec![i];
+        group.extend(within.remove(&i).unwrap_or_default());
+        group
+    });
+    with.collect()
+}
+
+/// [`fill_flat`] for holes with islands: each of `chosen` is a hole and the borders of the islands
+/// in it, as [`with_islands`] gives them. The fill goes round the islands and joins them.
+/// `triangulate` gets the outline of the hole and then those of its islands.
+pub fn fill_round_islands(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    (holes, chosen): (&[Hole], &[Vec<usize>]),
+    tolerance: f64,
+    triangulate: impl Fn(Vec<Vec<[f64; 2]>>) -> Option<Triangulated>,
+    stopped: impl Fn() -> bool,
+) -> Option<Vec<Result<FlatFill, NoFill>>> {
+    let mut work: Vec<Result<Work, NoFill>> = Vec::with_capacity(chosen.len());
+    for group in chosen {
+        let group: Option<Vec<&Hole>> = group.iter().map(|&i| holes.get(i)).collect();
+        let group = group.ok_or(NoFill::NoArea);
+        work.push(group.and_then(|group| start(positions, &group, tolerance)));
     }
     look_in(positions, triangles, &mut work, &stopped)?;
     let mut fills = Vec::with_capacity(work.len());
@@ -359,8 +461,8 @@ pub fn fill_flat(
             if w.blocked {
                 return Err(NoFill::InTheWay);
             }
-            let outline = w.ring.to_vec();
-            let filled = triangulate(outline).ok_or(NoFill::Crossed)?;
+            let outlines = w.rings.iter().map(|ring| ring.to_vec()).collect();
+            let filled = triangulate(outlines).ok_or(NoFill::Crossed)?;
             let triangles = checked(&w, filled)?;
             let area = triangles
                 .iter()
@@ -379,33 +481,41 @@ pub fn fill_flat(
     Some(fills)
 }
 
-fn start<'a>(
-    positions: &[Vec3],
-    hole: Option<&'a Hole>,
-    tolerance: f64,
-) -> Result<Work<'a>, NoFill> {
-    let hole = hole.ok_or(NoFill::NoArea)?;
-    if let Some(fault) = hole.fault {
+// A hole, first, and the islands in it.
+fn start(positions: &[Vec3], group: &[&Hole], tolerance: f64) -> Result<Work, NoFill> {
+    let hole = group.first().ok_or(NoFill::NoArea)?;
+    if let Some(fault) = group.iter().find_map(|hole| hole.fault) {
         return Err(NoFill::Rim(fault));
     }
-    let plane = rim_plane(positions, hole).ok_or(NoFill::NoArea)?;
+    let mut plane = rim_plane(positions, hole).ok_or(NoFill::NoArea)?;
     let round = 1e-7 * hole.size;
+    let flat = seen_along(plane.normal);
+    let mut around = Aabb3::EMPTY;
+    let (mut rim, mut ends, mut rings) = (Vec::new(), Vec::new(), Vec::new());
+    for hole in group {
+        let points: Vec<Vec3> = hole.rim.iter().filter_map(|&c| at(positions, c)).collect();
+        for &p in &points {
+            plane.off = plane.off.max((p - plane.origin).dot(plane.normal).abs());
+            around.add(p);
+        }
+        rim.extend_from_slice(&hole.rim);
+        ends.push(rim.len());
+        rings.push(Ring::new(points.into_iter().map(&flat).collect()));
+    }
     // Rounding alone refuses no rim, at a tolerance of nothing.
     if plane.off.max(round) > tolerance.max(round) {
         return Err(NoFill::Off(plane.off));
     }
-    let flat = seen_along(plane.normal);
-    let points: Vec<Vec3> = hole.rim.iter().filter_map(|&c| at(positions, c)).collect();
     let grown = Vec3::new(1.0, 1.0, 1.0) * (plane.off + round);
-    let around: Aabb3 = points.iter().copied().collect();
     Ok(Work {
-        rim: &hole.rim,
-        plane,
-        ring: Ring::new(points.into_iter().map(flat).collect()),
+        rim,
+        ends,
+        rings,
         low: around.min - grown,
         high: around.max + grown,
         near: plane.off + round,
         round,
+        plane,
         chords: HashSet::new(),
         blocked: false,
     })
@@ -417,7 +527,7 @@ const SLICES: usize = 256;
 fn look_in(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
-    work: &mut [Result<Work<'_>, NoFill>],
+    work: &mut [Result<Work, NoFill>],
     stopped: &impl Fn() -> bool,
 ) -> Option<()> {
     let mut places: HashMap<u32, (usize, usize)> = HashMap::new();
@@ -472,18 +582,19 @@ fn look_in(
     Some(())
 }
 
-// The fill as corners of the mesh: over the rim's own points, each triangle turning left, with
-// each side of the rim once and every other side twice, once each way, and none the mesh has.
-fn checked(w: &Work<'_>, filled: Triangulated) -> Result<Vec<[u32; 3]>, NoFill> {
+// The fill as corners of the mesh: over the rims' own points, each triangle turning left, with
+// each side of a rim once and every other side twice, once each way, and none the mesh has.
+fn checked(w: &Work, filled: Triangulated) -> Result<Vec<[u32; 3]>, NoFill> {
     let (points, triangles) = filled;
     let count = w.rim.len();
-    if points.len() != count || triangles.len() + 2 != count {
+    // One triangle more on each side for every island the fill goes round.
+    if points.len() != count || triangles.len() + 2 != count + 2 * (w.rings.len() - 1) {
         return Err(NoFill::Crossed);
     }
     let mut sides: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut fill = Vec::with_capacity(triangles.len());
     for t in triangles {
-        let [Some(&p), Some(&q), Some(&r)] = t.map(|i| w.ring.get(i as usize)) else {
+        let [Some(&p), Some(&q), Some(&r)] = t.map(|i| points.get(i as usize)) else {
             return Err(NoFill::Crossed);
         };
         let turns = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
@@ -498,7 +609,7 @@ fn checked(w: &Work<'_>, filled: Triangulated) -> Result<Vec<[u32; 3]>, NoFill> 
         }
         fill.push([a, b, c]);
     }
-    for (&a, &b) in around(w.rim) {
+    for (&a, &b) in w.loops().flat_map(around) {
         if !sides.remove(&(a, b)) {
             return Err(NoFill::Crossed);
         }

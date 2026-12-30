@@ -499,6 +499,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// A copy of a mesh with its flat holes closed.
             MeshFillHoles(Box<crate::dialogs_mesh_fill::FillForm>),
+            /// A copy of a mesh without what lies in a box, closed flat.
+            MeshRemoveRegion(Box<crate::dialogs_mesh_region::RegionForm>),
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
             /// command: the body's reach along the plane's normal.
@@ -1475,13 +1477,16 @@ fn computes_on_ok(d: &Dialog) -> bool {
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does
 /// any feature edit, with a live preview or without. Results wait until a later frame before
-/// adoption, keeping the computing state visible. Convert Mesh, Reduce Mesh and Fill Holes have no preview of the result
+/// adoption, keeping the computing state visible. Convert Mesh, Reduce Mesh, Fill Holes and Remove Region have no preview of the result
 /// but take seconds on a large mesh: computed on the window thread, the window froze until they
 /// were done; beside it, the window goes on and Cancel stops them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. } | Kind::MeshFillHoles(_)) && d.editing.is_none() {
+    if !computes_on_ok(d)
+        && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. } | Kind::MeshFillHoles(_) | Kind::MeshRemoveRegion(_))
+        && d.editing.is_none()
+    {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;
@@ -1962,6 +1967,7 @@ impl Dialog {
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.fill_holes" => crate::dialogs_mesh_fill::start(s),
+            "mesh.remove_region" => crate::dialogs_mesh_region::start(s),
             "mesh.section_stack" => Dialog::new(
                 Kind::MeshSectionStack { from: String::new(), to: String::new(), spacing: length_default(s, "1"), extrude: false },
                 vec![SelInput::new("Mesh body", BODIES, false), SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
@@ -5624,6 +5630,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
         Kind::MeshFillHoles(_) => "mesh_fill.title",
+        Kind::MeshRemoveRegion(_) => "mesh_region.title",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
         Kind::Construct { title, .. } => title,
         Kind::ConstructAuto { command: "construct.plane", .. } => "cmd.construct.plane",
@@ -13504,6 +13511,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::MeshFillHoles(form) => {
             need(0, "the mesh body")?;
             crate::dialogs_mesh_fill::command(d, form)?
+        }
+        Kind::MeshRemoveRegion(form) => {
+            need(0, "the mesh body")?;
+            need(1, "the region")?;
+            crate::dialogs_mesh_region::command(d, form)?
         }
         Kind::Remove => {
             need(0, "bodies")?;

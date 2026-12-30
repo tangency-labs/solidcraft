@@ -268,3 +268,43 @@ pub struct MeshFillHolesResult {
     /// The new mesh is closed.
     pub closed: bool,
 }
+
+/// Take what lies in a box out of a mesh, in a copy beside it, and close the opening flat.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshRemoveRegionParams {
+    /// Mesh body name; omitted or blank uses the selected body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A box, or another convex solid with flat faces, round what to take out. Triangles that cross
+    /// its walls go whole.
+    pub inside: String,
+    /// How far the rim of an opening may be from flat. Default: 0.1 mm.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// What `mesh.remove_region` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshRemoveRegionResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The new mesh body.
+    pub body: String,
+    /// How many triangles were taken out.
+    pub triangles_removed: usize,
+    /// The openings closed, the first 200 of them.
+    pub filled: Vec<MeshHoleFilled>,
+    /// How many openings were closed.
+    pub filled_count: usize,
+    /// The area of the added triangles, which was not measured but made up.
+    pub estimated_area_mm2: f64,
+    /// The new mesh is closed.
+    pub closed: bool,
+}

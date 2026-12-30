@@ -813,6 +813,10 @@ mesh_fill_holes
   inputs:
     Tolerance = mesh_fill_holes.tolerance (Length)
   expressions: mesh_fill_holes.tolerance
+mesh_remove_region
+  inputs:
+    Tolerance = mesh_remove_region.tolerance (Length)
+  expressions: mesh_remove_region.tolerance
 mesh_import
 repair
   inputs:

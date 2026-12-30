@@ -40,6 +40,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     crate::dialogs_mesh_fill::registration,
+    crate::dialogs_mesh_region::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",

@@ -54,7 +54,7 @@ pub(crate) fn copy_name(body: &str) -> String {
     format!("{body} Filled")
 }
 
-fn at(p: Vec3) -> String {
+pub(crate) fn at(p: Vec3) -> String {
     // No minus before a nought.
     let round = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
     format!("({}, {}, {})", round(p.x), round(p.y), round(p.z))
@@ -85,7 +85,7 @@ fn three_digits(x: f64) -> String {
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }
 
-fn stopped_or<T>(made: Option<T>) -> Result<T> {
+pub(crate) fn stopped_or<T>(made: Option<T>) -> Result<T> {
     made.ok_or_else(|| kernel::KernelError::Stopped("filling holes cancelled".into()).into())
 }
 

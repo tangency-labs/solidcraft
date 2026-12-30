@@ -5264,6 +5264,17 @@ pub enum FeatureKind {
         /// Holes with more edges stay open, such as the border of a scan. Not for `holes`.
         max_edges: usize,
     },
+    /// A copy of a mesh without the triangles that reach into another body, a box or another
+    /// convex solid with flat faces, its openings closed flat (`format/pending/mesh-remove-region.rs`).
+    /// Both bodies stay as they are.
+    MeshRemoveRegion {
+        body: BodyName,
+        /// The solid that takes up the region.
+        inside: BodyName,
+        /// How far an opening's rim may be from flat.
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+    },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
         /// Source file name (display only).
@@ -7117,6 +7128,7 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::MeshFillHoles { .. } => "MeshFillHolesFeature",
+            FeatureKind::MeshRemoveRegion { .. } => "MeshRemoveRegionFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
@@ -7239,6 +7251,7 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => "mesh_convert",
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
             FeatureKind::MeshFillHoles { .. } => "mesh_fill_holes",
+            FeatureKind::MeshRemoveRegion { .. } => "mesh_remove_region",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
@@ -7362,6 +7375,7 @@ impl FeatureKind {
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
             "MeshFillHolesFeature" => "mesh_fill_holes",
+            "MeshRemoveRegionFeature" => "mesh_remove_region",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
@@ -7499,6 +7513,7 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::MeshFillHoles { .. } => DefaultFeatureKind::FillHoles,
+            FeatureKind::MeshRemoveRegion { .. } => DefaultFeatureKind::RemoveRegion,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
@@ -7772,6 +7787,7 @@ define_default_feature_kinds!(
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
     FillHoles => ("FillHoles", "feature_name.FillHoles", Some("cmd.mesh_fill_holes")),
+    RemoveRegion => ("RemoveRegion", "feature_name.RemoveRegion", Some("cmd.mesh_remove_region")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );

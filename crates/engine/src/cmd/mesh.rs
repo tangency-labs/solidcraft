@@ -13,8 +13,8 @@ use super::{
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::mesh::{
-    MeshConvertParams, MeshFillHolesParams, MeshFillHolesResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
-    SkippedSection,
+    MeshConvertParams, MeshFillHolesParams, MeshFillHolesResult, MeshReduceParams, MeshReduceResult, MeshRemoveRegionParams, MeshRemoveRegionResult,
+    MeshSectionStackParams, MeshSectionStackResult, SkippedSection,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const MESH_FILL_HOLES_CONTRACT: TypedContract<MeshFillHolesParams> = TypedContract::new();
+const MESH_REMOVE_REGION_CONTRACT: TypedContract<MeshRemoveRegionParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
 /// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
@@ -47,6 +48,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_FILL_HOLES_CONTRACT)
         .output(output_schema_for::<MeshFillHolesResult>)
         .params("body?: mesh body name (default: the selected mesh body); holes?: [{at: [x, y, z]}], a point in mm near the middle of each hole to close (default: every flat hole of at most max_edges edges); tolerance?: length expression, how far a hole's rim may be from flat (default 0.1 mm); max_edges?: whole number, not for holes that are named (default 300); name?: feature name. Closes flat holes over their own corners in a separate mesh `<body> Filled` beside the original, which stays as it is. A hole whose rim is farther from flat, branches or crosses itself, or that has triangles of the mesh in it, is refused when named and otherwise left open, with the reason → filled, left_open, closed."),
+    CommandSpec::new("mesh.remove_region", "Remove Region", crate::checked!("mesh.remove_region", super::mesh_region::remove_region)).begins_edit()
+        .icon("mesh_remove_region")
+        .contract(&MESH_REMOVE_REGION_CONTRACT)
+        .output(output_schema_for::<MeshRemoveRegionResult>)
+        .params("body?: mesh body name (default: the selected mesh body); inside: name of a box, or another convex solid with flat faces, round what to take out; tolerance?: length expression, how far the rim of the opening may be from flat (default 0.1 mm); name?: feature name. Takes every triangle that reaches into the solid out of a separate mesh `<body> Cleaned` beside the original and closes the opening flat over its own corners. Triangles go whole, so what stays is as it was. Refused, with the reason, when the opening can't be closed flat or the solid holds none or all of the mesh. Both bodies stay as they are → triangles_removed, filled, estimated_area_mm2, closed."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
