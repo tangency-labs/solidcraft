@@ -2062,7 +2062,7 @@ impl Drawing {
             controls(&mut Arc::make_mut(w).controls, f);
         }
         for e in self.edge_indications.iter_mut() {
-            name(&mut Arc::make_mut(e).edge.body, renames);
+            edge(&mut Arc::make_mut(e).edge, f);
         }
     }
 }
