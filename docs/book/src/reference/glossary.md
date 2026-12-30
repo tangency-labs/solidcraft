@@ -559,7 +559,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -781,6 +782,17 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Don't use:** position, balloon number, find number; index.
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
+
+### kept measurement
+
+A measurement saved with the design by what it measures, not by its number, and measured again
+each time it is read. It is lost when a face, an edge or a body it measures is deleted.
+
+- **In SolidCraft:** `measurement.add`, `measurement.list`, `measurement.edit`,
+  `measurement.delete`; the `measurements` design-file key.
+- **Don't use:** dimension (that drives a sketch or stands on a drawing).
+- **Elsewhere:** saved measurement, persistent measurement.
+- **For translators:** "kept" in the sense of remembered, not of held to a value.
 
 ### key parameter
 
@@ -1596,8 +1608,9 @@ a standard size.
 
 ### standard steel size
 
-A named steel section from a published standard, such as the channel `RSC 203x89` or the hollow
-section `SHS 100x100x5`, that a frame member can be made of without typing its dimensions.
+A named steel section from a published standard, such as the channel `RSC 203x89`, the beam
+`IPE 200` or the hollow section `SHS 100x100x5`, that a frame member can be made of without typing
+its dimensions.
 
 Its frame profile carries the standard's dimensions; a taper flange channel's flanges slope by its
 flange slope.
