@@ -1,1 +1,0 @@
-offset: what a moved face has past the one it crosses is left out of a joined Surface Offset, or the faces move apart with a note (#43256)

@@ -40,27 +40,33 @@ fn chained_path(path: &WeldPath, sketch: &solidcraft_sketch::Sketch) -> WeldPath
 }
 
 /// Tangent Chain on a weld picked on parts (FO44): each edge picked brings every edge of its part
-/// that runs on from it smoothly ([`crate::ModelBody::curve_chain`]), added to its pick group by
+/// that runs on from it smoothly ([`crate::ModelBody::curve_chain`]; a fillet's [`fillet_chain`]), added to its pick group by
 /// part, index and middle, as the Weld panel adds them while picking. An edge already picked is
-/// not added again, so the panel's own list comes back as it is.
+/// not added again, so the panel's own list comes back as it is. A fillet's faces are swapped for
+/// the foot edge they name first, where that edge runs on ([`crate::weld_build::chain_face_picks`]).
 pub fn chain_edge_picks(s: &mut WeldSettings, state: &ModelState) {
     if !s.tangent_chain {
         return;
     }
+    let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    crate::weld_build::chain_face_picks(s, &parts);
+    let fillet = s.weld_type == "fillet";
     for picks in s.picks.values_mut() {
         let mut more: Vec<WeldPick> = Vec::new();
         for pick in picks.iter().filter(|p| p.edge.is_some()) {
             let (Some(name), Some(index)) = (&pick.body, pick.index) else { continue };
             let Some(body) = state.body(name).filter(|b| !b.body.is_mesh()) else { continue };
-            for i in body.curve_chain(index).into_iter().skip(1) {
+            let chain = if fillet { fillet_chain(state, name, index) } else { body.curve_chain(index).into_iter().map(|i| (i, None)).collect() };
+            for (i, open) in chain.into_iter().skip(1) {
                 let taken = |p: &WeldPick| p.body.as_ref() == Some(name) && p.index == Some(i);
                 if picks.iter().chain(&more).any(taken) {
                     continue;
                 }
-                let Ok(Some(mid)) = solidcraft_kernel::edge_middle(&body.body, i) else { continue };
+                let middle = || solidcraft_kernel::edge_middle(&body.body, i).ok().flatten().map(|mid| [mid.x, mid.y, mid.z]);
+                let Some(at) = open.or_else(middle) else { continue };
                 more.push(WeldPick {
                     point: None,
-                    edge: Some([mid.x, mid.y, mid.z]),
+                    edge: Some(at),
                     face: None,
                     body: Some(name.clone()),
                     index: Some(i),
@@ -74,7 +80,17 @@ pub fn chain_edge_picks(s: &mut WeldSettings, state: &ModelState) {
     }
 }
 
-/// A seam clicked at the two ends of a run of sketch curves (SE16, Alexander 18 Dec): the seam
+/// The edges Tangent Chain brings a fillet with edge `index` of part `name`, that one first: the edges it runs on into that
+/// lie on a joint and are not wholly under another part, each with a place on it open to a bead
+/// ([`crate::weld_build::open_edges`]). For the Weld panel's picks and a command's alike.
+pub fn fillet_chain(state: &ModelState, name: &str, index: usize) -> Vec<(usize, Option<[f64; 3]>)> {
+    let chain = state.body(name).map_or_else(|| vec![index], |body| body.curve_chain(index));
+    let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let own = parts.iter().position(|(part, _)| *part == name).unwrap_or(parts.len());
+    crate::weld_build::open_edges(chain, own, &parts)
+}
+
+/// A seam clicked at the two ends of a run of sketch curves (SE16, AlexanderMech 18 Dec): the seam
 /// follows those curves, as one picked as its path does, its clicks kept to name the sheet. Each
 /// click within [`ON_CURVE_END`] of a curve's end; the curves met end to end from one click to the
 /// other, each drawn (not construction) curve of one sketch once. Left as it is for any other
