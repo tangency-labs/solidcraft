@@ -190,7 +190,7 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
 #[test]
 fn every_band_is_finite_with_a_source() {
     let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, b: Some(8.0) };
-    for family in [Family::Iso, Family::IsoAluminium, Family::Aws] {
+    for family in [Family::Iso, Family::IsoAluminium, Family::Aws, Family::NoLimits] {
         for joint in JOINTS {
             for deviation in Deviation::ALL {
                 for level in [Level::B, Level::C, Level::D] {
@@ -199,7 +199,7 @@ fn every_band_is_finite_with_a_source() {
                     assert!(finite(b.silent) && b.outside.is_none_or(finite) && b.refused_past.is_none_or(finite), "{joint:?} {deviation:?}");
                     assert!(b.outside.is_none_or(|o| o >= b.silent), "{joint:?} {deviation:?}: outside below silent");
                     assert!(b.refused_past.is_none_or(|r| r >= b.silent), "{joint:?} {deviation:?}: refused within silent");
-                    assert!(!b.source.is_empty(), "{joint:?} {deviation:?}");
+                    assert!(!b.source.is_empty() && !b.last.is_empty(), "{joint:?} {deviation:?}");
                 }
             }
         }
@@ -226,10 +226,87 @@ fn keys_and_families() {
     assert_eq!(Family::of("aws_a2_4_2020"), Family::Aws);
     assert_eq!(Family::of("iso2553_2019_a"), Family::Iso);
     assert_eq!(Family::of("iso2553_2019_b"), Family::Iso);
+    // #40780: a symbol standard without limits of its own gives none, never ISO's, whatever the quality
+    for unknown in ["jis_z_3021", "gb_t_324", "gost_2_312", ""] {
+        assert_eq!(Family::of(unknown), Family::NoLimits, "{unknown}");
+        for quality in [None, Some("ISO 5817-B"), Some("ISO 10042-B")] {
+            assert_eq!(Family::of_weld(unknown, quality), Family::NoLimits, "{unknown} {quality:?}");
+        }
+    }
     // the weld's quality picks ISO 10042's rows in an ISO document only
     assert_eq!(Family::of_weld("iso2553_2019_a", Some("ISO 10042-B")), Family::IsoAluminium);
     assert_eq!(Family::of_weld("iso2553_2019_a", Some("ISO 5817-B")), Family::Iso);
     assert_eq!(Family::of_weld("iso2553_2019_a", None), Family::Iso);
     assert_eq!(Family::of_weld("aws_a2_4_2020", Some("ISO 10042-C")), Family::Aws);
     assert_eq!(Level::default(), Level::C);
+}
+
+/// #40780: a design accepts its welds by its symbols' standard's limits, as before, or by ISO 5817
+/// or AWS D1.1 whatever the symbols. ISO 10042 for an aluminium weld's quality goes with ISO's, and
+/// each choice is told as its document and level.
+#[test]
+fn the_design_s_choice_picks_the_limits_whatever_the_symbols() {
+    use crate::weld::WeldSettings;
+    use crate::weld_acceptance::Acceptance::{self, AwsD11, FromSymbols, Iso5817};
+    let (iso_b, aluminium) = (Some("ISO 5817-B"), Some("ISO 10042-D"));
+    for (symbols, quality, by_symbols, by_iso) in [
+        ("iso2553_2019_a", None, (Family::Iso, Some("ISO 5817 C")), (Family::Iso, "ISO 5817 C")),
+        ("iso2553_2019_b", iso_b, (Family::Iso, Some("ISO 5817 B")), (Family::Iso, "ISO 5817 B")),
+        ("iso2553_2019_a", aluminium, (Family::IsoAluminium, Some("ISO 10042 D")), (Family::IsoAluminium, "ISO 10042 D")),
+        ("aws_a2_4_2020", iso_b, (Family::Aws, Some("AWS D1.1")), (Family::Iso, "ISO 5817 B")),
+        ("aws_a2_4_2020", aluminium, (Family::Aws, Some("AWS D1.1")), (Family::IsoAluminium, "ISO 10042 D")),
+        ("jis_z_3021", None, (Family::NoLimits, None), (Family::Iso, "ISO 5817 C")),
+        ("jis_z_3021", aluminium, (Family::NoLimits, None), (Family::IsoAluminium, "ISO 10042 D")),
+    ] {
+        for (acceptance, want) in [(FromSymbols, by_symbols), (Iso5817, (by_iso.0, Some(by_iso.1))), (AwsD11, (Family::Aws, Some("AWS D1.1")))] {
+            let s = WeldSettings { symbol_standard: symbols.into(), quality: quality.map(str::to_owned), acceptance, ..WeldSettings::default() };
+            assert_eq!((s.family(), s.judged_by()), want, "{symbols} {quality:?} {acceptance:?}");
+            let sizes = Sizes { a: Some(5.0), ..Sizes::default() };
+            let gap = |d| s.tolerance(Joint::Fillet, d, sizes, Level::C);
+            assert_eq!(gap(Deviation::Gap), tolerance(want.0, Joint::Fillet, Deviation::Gap, sizes, Level::C), "{symbols} {acceptance:?}");
+            // the choice is the design's: a weld is saved without it
+            assert!(!serde_json::to_string(&s).unwrap().contains("acceptance"));
+        }
+    }
+    for a in Acceptance::ALL {
+        assert_eq!(Acceptance::named(a.name()), Some(a));
+        assert_eq!(serde_json::to_value(a).unwrap(), a.name());
+    }
+    assert_eq!((Acceptance::named("iso2553"), Acceptance::default()), (None, FromSymbols));
+    // a type these limits don't judge names none, and none is asked for
+    let spot = WeldSettings { weld_type: "spot".into(), acceptance: Iso5817, ..WeldSettings::default() };
+    assert_eq!((spot.is_judged(), spot.judged_by()), (false, None));
+}
+
+/// #40780: a limit is told with its document and the level it was read at. The gap that refuses a
+/// fillet is level D's, whatever the weld's own level; its silent one is the weld's level's.
+#[test]
+fn a_band_names_its_document_and_level() {
+    let sizes = Sizes { t: 10.0, a: Some(5.0), b: Some(8.0), ..Sizes::default() };
+    for (family, document) in [(Family::Iso, "ISO 5817:2023 "), (Family::IsoAluminium, "ISO 10042:2018 ")] {
+        for (level, name) in [(Level::B, "level B"), (Level::C, "level C"), (Level::D, "level D")] {
+            for (joint, deviation) in [
+                (Joint::Fillet, Deviation::Gap),
+                (Joint::Fillet, Deviation::Convexity),
+                (Joint::Fillet, Deviation::Concavity),
+                (Joint::Butt, Deviation::Misalignment),
+                (Joint::Edge, Deviation::Misalignment),
+            ] {
+                let b = tolerance(family, joint, deviation, sizes, level).unwrap();
+                assert!(b.source.starts_with(document) && b.source.ends_with(name), "{joint:?} {deviation:?} {level:?}: {}", b.source);
+                let last = if deviation == Deviation::Concavity { name } else { "level D" };
+                assert!(b.last.starts_with(document) && b.last.ends_with(last), "{joint:?} {deviation:?} {level:?}: {}", b.last);
+            }
+        }
+    }
+    // AWS D1.1 has no such levels; with no limits chosen no document is named and nothing is outside
+    let aws = tolerance(Family::Aws, Joint::Fillet, Deviation::Concavity, sizes, Level::C).unwrap();
+    assert!(aws.source.starts_with("AWS D1.1") && !aws.source.contains("ISO"), "{}", aws.source);
+    for joint in [Joint::Fillet, Joint::Butt, Joint::Edge] {
+        for deviation in Deviation::ALL {
+            let Some(b) = tolerance(Family::NoLimits, joint, deviation, sizes, Level::C) else { continue };
+            assert_eq!((b.outside, b.refused_past), (None, None), "{joint:?} {deviation:?}");
+            assert!(!b.source.contains("5817") && !b.source.contains("D1.1") && !b.source.contains("10042"), "{joint:?} {deviation:?}: {}", b.source);
+        }
+    }
 }

@@ -100,12 +100,36 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
         Err(e @ FilletRefusal::GapPastStandard { gap, limit, .. }) => {
             assert!((gap - 3.0).abs() < 1e-6 && (limit - d).abs() < 1e-9, "{e:?}");
             assert!(e.to_string().contains(&format!("close it by {:.2}", 3.0 - d)), "{e}");
+            assert!(e.to_string().contains("past ISO 5817:2023") && e.to_string().contains("level D"), "{e}");
         }
         other => panic!("{other:?}"),
     }
     // AWS: past 5 mm
     let p = parts(5.5, 40.0);
     assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
+}
+
+/// #40780: ISO symbols with AWS D1.1's limits, and the other way round. A 3 mm gap is past ISO 5817
+/// level D for these legs and within AWS D1.1's 5 mm: which one decides is the design's choice, not
+/// the symbols'. With symbols of a standard that has no limits here it is built, whatever its size
+/// within reach, and no document is named.
+#[test]
+fn the_design_s_limits_judge_the_gap_not_its_symbols() {
+    use crate::weld_acceptance::Acceptance;
+    let by = |symbols: &str, acceptance| WeldSettings { symbol_standard: symbols.into(), acceptance, ..WeldSettings::default() };
+    let p = parts(3.0, 40.0);
+    let j = joint(&p, DEFAULT_REACH_MM);
+    let aws_limits = by("iso2553_2019_a", Acceptance::AwsD11);
+    let w = weld(&p, &j, &aws_limits).unwrap();
+    check(&w, 9.0, "ISO symbols, AWS D1.1's limits");
+    assert!(matches!(w.notices.as_slice(), [FilletNotice::Gap { band: 1.6, standard, .. }] if standard.starts_with("AWS D1.1")), "{:?}", w.notices);
+    let refused = weld(&p, &j, &by("aws_a2_4_2020", Acceptance::Iso5817)).unwrap_err();
+    assert!(matches!(refused, FilletRefusal::GapPastStandard { .. }), "{refused:?}");
+    assert!(refused.to_string().contains("past ISO 5817:2023") && refused.to_string().contains("level D"), "{refused}");
+    let w = weld(&p, &j, &by("jis_z_3021", Acceptance::FromSymbols)).unwrap();
+    check(&w, 9.0, "no limits");
+    let told = w.notices[0].to_string();
+    assert!(!told.contains("ISO") && !told.contains("AWS") && told.contains("from 6.00 to 9.00 mm"), "{told}");
 }
 
 #[test]

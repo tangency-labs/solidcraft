@@ -208,7 +208,7 @@ mod tests {
         let mut s = Session::default();
         let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
         let schema = serde_json::to_value(output_schema_for::<WeldDesignStandard>()).unwrap();
-        assert_keys(input_schema_for::<WeldDesignStandardParams>(), &["clear", "standard"]);
+        assert_keys(input_schema_for::<WeldDesignStandardParams>(), &["clear", "limits", "standard"]);
         let r = s.execute("weld.standard", &json!({})).unwrap();
         assert_eq!(r["standard"], json!(null), "{r}");
         assert!(conforms(&schema, &schema, &r), "{r}");
@@ -306,6 +306,133 @@ mod tests {
         assert_eq!(standards, ["iso2553_2019_a", "iso2553_2019_a"], "the undo step restores every weld");
         assert_eq!((s.doc.welds[0].settings.size_by_leg, s.doc.welds[0].settings.size.get("a").copied()), (false, Some(5.0)), "and its throat");
         assert_eq!(s.doc.welds.iter().map(|w| w.symbol.clone()).collect::<Vec<_>>(), symbol_before, "and its symbol");
+    }
+    /// A design with two fillets of 6 mm legs under ISO 2553 symbols: W1's web hangs `gap` over its
+    /// base, W2's stands on its own.
+    fn two_fillets_one_apart(gap: f64) -> Session {
+        let mut s = Session::default();
+        let hung = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"6 mm"},"size_by_leg":true}));
+        let web = s.doc.features[1].id;
+        s.execute("timeline.edit", &json!({"feature": web.to_string(), "set": {"corner": [-4, -20, 8.0 + gap]}})).unwrap();
+        s.execute("weld.create", &hung).unwrap();
+        let on = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z":"6 mm"},"size_by_leg":true}));
+        s.execute("weld.create", &on).unwrap();
+        s
+    }
+    /// What `weld.status` says of each weld: its status and its notices.
+    fn told(s: &mut Session) -> Vec<(String, Vec<String>)> {
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        let texts = |w: &serde_json::Value| w["notices"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap().to_owned()).collect();
+        reply["welds"].as_array().unwrap().iter().map(|w| (w["status"].as_str().unwrap().to_owned(), texts(w))).collect()
+    }
+    /// #40780: the limits a design's welds are accepted by are chosen apart from their symbols. ISO
+    /// symbols with AWS D1.1's limits: a gap of 1.5 mm, past ISO 5817 level C's 1.35 mm for these
+    /// legs, is within AWS D1.1's 1.6 mm. The reply names that weld and not the one whose parts touch,
+    /// no symbol changes, and one undo step brings the old judgement back.
+    #[test]
+    fn weld_limits_are_chosen_apart_from_the_symbols() {
+        use solidcraft_doc::weld_acceptance::Acceptance;
+        let mut s = two_fillets_one_apart(1.5);
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldDesignStandard>()).unwrap();
+        let read = s.execute("weld.standard", &json!({})).unwrap();
+        assert_eq!(read, json!({"standard": null, "limits": "from_symbols"}));
+        assert!(saved(&s).get("weld_acceptance").is_none(), "not saved while the symbols decide");
+        let by_iso = told(&mut s);
+        assert!(by_iso[0].1.iter().any(|n| n.contains("past the 1.35 mm ISO 5817:2023") && n.contains("level C")), "{by_iso:?}");
+        assert_eq!(by_iso[1], ("built".to_owned(), Vec::new()));
+        let (doc, undo) = (s.doc.clone(), s.undo.len());
+
+        let r = s.execute("weld.standard", &json!({"limits":"aws_d1_1"})).unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        let w1 = s.doc.welds[0].id;
+        assert_eq!(
+            r,
+            json!({"standard": null, "limits": "aws_d1_1", "changed": [{"id": w1, "number": "W1", "limits": "AWS D1.1", "out_of_tolerance": false}]})
+        );
+        assert_eq!(told(&mut s), [("built".to_owned(), Vec::new()), ("built".to_owned(), Vec::new())]);
+        for (new, old) in s.doc.welds.iter().zip(&doc.welds) {
+            assert_eq!((&new.symbol, &new.settings.symbol_standard), (&old.symbol, &old.settings.symbol_standard), "the symbols stay");
+        }
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert_eq!(saved(&s)["weld_acceptance"], "aws_d1_1");
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!((back.weld_acceptance, &back.welds), (Acceptance::AwsD11, &s.doc.welds), "read back, each weld with its copy");
+        // set again, or read: no undo step and no weld judged otherwise
+        for again in [json!({"limits":"aws_d1_1"}), json!({})] {
+            assert_eq!(s.execute("weld.standard", &again).unwrap(), json!({"standard": null, "limits": "aws_d1_1"}));
+        }
+        assert_eq!(s.undo.len(), undo + 1);
+        for wrong in [json!({"limits":"iso2553"}), json!({"limits":""}), json!({"limits":5817})] {
+            assert!(s.execute("weld.standard", &wrong).is_err(), "{wrong}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((s.doc.weld_acceptance, &s.doc.welds), (Acceptance::FromSymbols, &doc.welds));
+        assert_eq!(told(&mut s), by_iso, "judged as before");
+        // with the limits named, other symbols change no judgement; with the symbols deciding they do
+        s.execute("weld.standard", &json!({"limits":"iso5817"})).unwrap();
+        let r = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        assert_eq!(r, json!({"standard": "aws_a2_4_2020", "limits": "iso5817"}));
+        assert_eq!(told(&mut s), by_iso);
+        let r = s.execute("weld.standard", &json!({"limits":"from_symbols"})).unwrap();
+        assert_eq!((&r["changed"][0]["number"], &r["changed"][0]["limits"]), (&json!("W1"), &json!("AWS D1.1")), "{r}");
+    }
+    /// #40780: the other way round, AWS symbols accepted by ISO 5817. A 3 mm gap AWS D1.1 takes with
+    /// longer legs is past ISO 5817 level D: the reply names the weld, with the limit, the document and
+    /// the level, as `weld.status` does after. Symbols of a standard with no limits here leave the weld
+    /// built and not judged, and never ISO 5817's.
+    #[test]
+    fn weld_limits_name_the_welds_now_out_of_tolerance() {
+        let mut s = two_fillets_one_apart(1.0);
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let web = s.doc.features[1].id;
+        s.execute("timeline.edit", &json!({"feature": web.to_string(), "set": {"corner": [-4, -20, 11]}})).unwrap();
+        let (doc, by_aws) = (s.doc.clone(), told(&mut s));
+        assert!(by_aws[0].0 == "built" && by_aws[0].1.iter().any(|n| n.contains("past the 1.60 mm AWS D1.1")), "{by_aws:?}");
+        let r = s.execute("weld.standard", &json!({"limits":"iso5817"})).unwrap();
+        let [changed] = &r["changed"].as_array().unwrap()[..] else { panic!("{r}") };
+        assert_eq!((&changed["number"], &changed["limits"], &changed["out_of_tolerance"]), (&json!("W1"), &json!("ISO 5817 C"), &json!(true)), "{r}");
+        let why = changed["why"][0].as_str().unwrap();
+        assert!(why.contains("gap 3.00 mm is past ISO 5817:2023") && why.contains("level D (2.27)"), "{why}");
+        assert_eq!(told(&mut s)[0].0, "failed");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((&s.doc.welds, told(&mut s)), (&doc.welds, by_aws), "one undo brings the judgement back");
+
+        for weld in &mut s.doc_mut().welds {
+            weld.settings.symbol_standard = "jis_z_3021".into();
+        }
+        let none = told(&mut s);
+        for (status, notices) in &none {
+            assert!(status == "built" && notices.iter().any(|n| n.contains("No limits chosen")), "{none:?}");
+            assert!(notices.iter().all(|n| !n.contains("5817") && !n.contains("D1.1")), "{none:?}");
+        }
+        s.execute("weld.standard", &json!({"limits":"iso5817"})).unwrap();
+        let r = s.execute("weld.standard", &json!({"limits":"from_symbols"})).unwrap();
+        for (at, name) in ["W1", "W2"].into_iter().enumerate() {
+            let weld = &r["changed"][at];
+            assert_eq!((&weld["number"], &weld["limits"], &weld["out_of_tolerance"]), (&json!(name), &json!(null), &json!(false)), "{r}");
+            assert!(matches!(&weld["why"].as_array().unwrap()[..], [why] if why.as_str().unwrap().contains("No limits chosen")), "{r}");
+        }
+    }
+    /// #40780: the choice is the design's, so a weld made, edited or copied after it is judged by it
+    /// too, and what the panel tries out as well.
+    #[test]
+    fn every_weld_command_keeps_the_design_s_limits() {
+        use solidcraft_doc::weld_acceptance::Acceptance::AwsD11;
+        let mut s = Session::default();
+        s.execute("weld.standard", &json!({"limits":"aws_d1_1"})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"}}));
+        let id = s.execute("weld.create", &p).unwrap()["id"].clone();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[56,-20,8],"operation":"new","body_name":"Web 2"})).unwrap();
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[30,-20,0],"operation":"new","body_name":"Base 2"})).unwrap();
+        s.execute("weld.copy", &json!({"id":id,"parts":{"Web0":"Web 2","Base0":"Base 2"},"offset":[60,0,0]})).unwrap();
+        s.execute("weld.edit", &json!({"ids":[id],"set":{"quality":"ISO 5817-B"}})).unwrap();
+        let mut again = p.clone();
+        again["replace"] = id.clone();
+        again["size"] = json!({"z":"5 mm"});
+        s.execute("weld.create", &again).unwrap();
+        assert_eq!(s.doc.welds.iter().map(|w| w.settings.acceptance).collect::<Vec<_>>(), [AwsD11; 2]);
+        assert_eq!(s.doc.welds.iter().map(|w| w.settings.judged_by()).collect::<Vec<_>>(), [Some("AWS D1.1"); 2]);
     }
     /// AlexanderMech and the review on #29347: under AWS a throat becomes the leg that keeps it at the
     /// weld's own joint angle and with its own face, on a switch and for a new weld; joints at

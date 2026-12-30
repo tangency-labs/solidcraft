@@ -131,6 +131,34 @@ mod weld_tests {
         let old = crate::format::read(&serde_json::to_string(&Document::new("Old")).unwrap()).unwrap();
         assert!(old.welds.is_empty());
     }
+    /// #40780: the limits a design's welds are accepted by are saved once, on the design, and only when
+    /// they are not the symbols' own; read back, each weld has its copy. A choice this build does not
+    /// know leaves the symbols deciding, as a design saved before the choice does.
+    #[test]
+    fn weld_acceptance_is_saved_once_when_set_and_read_leniently() {
+        use crate::weld_acceptance::Acceptance::{self, AwsD11, FromSymbols, Iso5817};
+        let mut doc = Document::new("Welds");
+        doc.welds = vec![record(), crate::weld::WeldRecord { id: 43, number: 2, ..record() }];
+        let plain = serde_json::to_string(&doc).unwrap();
+        assert!(!plain.contains("weld_acceptance") && !plain.contains("from_symbols"), "{plain}");
+        let each = |d: &Document| d.welds.iter().map(|w| w.settings.acceptance).collect::<Vec<Acceptance>>();
+        for choice in [Iso5817, AwsD11] {
+            doc.accept_welds_by(choice);
+            let text = serde_json::to_string(&doc).unwrap();
+            assert_eq!(text.matches(choice.name()).count(), 1, "{text}");
+            let back = crate::format::read(&text).unwrap();
+            assert_eq!((back.weld_acceptance, each(&back)), (choice, vec![choice; 2]));
+            assert_eq!(back.welds, doc.welds);
+        }
+        doc.accept_welds_by(FromSymbols);
+        assert_eq!(serde_json::to_string(&doc).unwrap(), plain, "as before it was ever set");
+        for unknown in [serde_json::json!("en_1090"), serde_json::json!(5817), serde_json::Value::Null] {
+            let mut v: serde_json::Value = serde_json::from_str(&plain).unwrap();
+            v["weld_acceptance"] = unknown;
+            let back = crate::format::read(&v.to_string()).unwrap();
+            assert_eq!((back.weld_acceptance, each(&back)), (FromSymbols, vec![FromSymbols; 2]), "{v}");
+        }
+    }
     /// A symbol moved in the 3D view (T309) is saved with its weld and read back; one never moved
     /// saves nothing; a place out of range is refused when read.
     #[test]

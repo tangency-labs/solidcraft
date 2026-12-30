@@ -548,6 +548,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
         ("component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": true}), "links from mirrored parts to their sources"),
         ("design_notes.record", json!({"on": true}), "design notes"),
         ("weld.standard", json!({"standard": "aws_a2_4_2020"}), "weld standard"),
+        ("weld.standard", json!({"limits": "iso5817"}), "weld limits"),
         ("weld.symbol.look", json!({"look": {"line_width": 2}}), "weld symbol appearance"),
     ] {
         run(&mut s, command, params);

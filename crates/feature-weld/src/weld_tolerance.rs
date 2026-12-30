@@ -217,6 +217,11 @@ fn accuracy() -> Band {
     band(ACCURACY, None, "proposed: the accuracy of a built bead", true)
 }
 
+/// [`accuracy`] where no limits are chosen: past it the parts' fit is told, by no document.
+fn unjudged() -> Band {
+    band(ACCURACY, None, "the accuracy of a built bead", true)
+}
+
 /// ISO 13920:1996 4.2 Table 2, class B, by the shorter leg: ±45′ to 400 mm, ±30′ to 1000, ±20′ above.
 fn angle(l: Option<f64>) -> Band {
     let minutes = match l.unwrap_or(0.0) {
@@ -344,7 +349,7 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
             }
             // shortcut: AWS's 8 mm for parts 75 mm or thicker on backing is not read, add it when backing is modelled
             Family::Aws => Band { refused_past: Some(AWS_FILLET_GAP_MAX), ..band(AWS_FILLET_GAP_SILENT, None, AWS_GAP, false) },
-            Family::NoLimits => accuracy(),
+            Family::NoLimits => unjudged(),
         },
         (J::Fillet, D::Tilt | D::Drift | D::Misalignment) => return None,
         // a convex face (ISO 5817 / ISO 10042 503, AWS D1.1 Table 7.9 Schedule C): silent within
@@ -411,7 +416,7 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
                     let v = (0.1 * t).min(3.0);
                     band(v, Some(v), "AWS D1.1:2025 7.21.3 (2000: 5.22.3)", edge)
                 }
-                Family::NoLimits => accuracy(),
+                Family::NoLimits => unjudged(),
             }
         }
         (J::Edge, D::Gap) => Band { refused_past: reach, ..band(0.1 * t, None, "proposed: TWI's 10 % of t for thin-sheet fusion joints", true) },

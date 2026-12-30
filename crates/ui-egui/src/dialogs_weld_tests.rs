@@ -1243,6 +1243,56 @@ fn a_design_s_weld_standard_starts_the_panel_over_the_preference() {
     assert_eq!(standard(&app), "iso2553_2019_b");
 }
 
+/// #40780: the symbol's window chooses whose limits accept the design's welds, beside the symbols'
+/// standard. The choice is the design's at once, in one undo step; the status line names the weld it
+/// judges otherwise and the hint the document and level that judge this one. The panel stays open on
+/// its weld, whose symbol keeps its standard.
+#[test]
+fn the_symbol_window_chooses_the_design_s_weld_limits() {
+    use solidcraft_engine::doc::weld_acceptance::Acceptance;
+    let mut h = crate::scenario::Harness::new();
+    let id = tee_weld(&mut h.app, 0);
+    h.app.run("weld.edit", json!({"ids": [id], "set": {"size": {"z": 6}, "size_by_leg": true}})).unwrap();
+    // the web hangs 1.5 mm over the base: past ISO 5817 level C for these legs, within AWS D1.1
+    let web = h.app.session.doc.features[1].id;
+    h.app.run("timeline.edit", json!({"feature": web.to_string(), "set": {"corner": [-4, -20, 1.5]}})).unwrap();
+    edit(&mut h.app, id);
+    h.settle();
+    let panel = |h: &mut crate::scenario::Harness, change: fn(&mut crate::weld_panel::WeldPanelState)| {
+        let d = h.app.dialog.as_mut().expect("the Weld panel is open");
+        assert!(d.error.is_none(), "{:?}", d.error);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        change(&mut state.panel);
+        (state.panel.limits, state.panel.symbol_standard.clone())
+    };
+    assert_eq!(panel(&mut h, |state| state.symbol_open = true).0, Acceptance::FromSymbols);
+    h.settle();
+    let undo = h.app.session.undo.len();
+    let hint = |by: &str| format!("This weld is judged by {by}. The choice counts for all welds of the design.");
+    assert!(h.widget(&hint("ISO 5817 C")).is_some(), "the document and level now");
+    for (choice, by, told) in [
+        (Acceptance::AwsD11, "AWS D1.1", "Within tolerance now: W1 (AWS D1.1)."),
+        (Acceptance::Iso5817, "ISO 5817 C", "Out of tolerance now: W1 (ISO 5817 C)."),
+    ] {
+        h.step(&json!({"click": {"handle": format!("weld:symbol:limits:{}", choice.name())}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.weld_acceptance, choice);
+        assert_eq!(panel(&mut h, |_| ()), (choice, "iso2553_2019_a".to_owned()));
+        assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some(told));
+        assert!(h.widget(&hint(by)).is_some(), "{by}");
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one step a choice");
+    h.app.dialog = None;
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.weld_acceptance, Acceptance::AwsD11);
+    // symbols of a standard with no limits here: the weld says so and nothing else of a limit
+    h.app.session.doc_mut().accept_welds_by(Acceptance::FromSymbols);
+    h.app.session.doc_mut().welds[0].settings.symbol_standard = "jis_z_3021".into();
+    h.app.run("weld.status", json!({})).unwrap();
+    let said: Vec<_> = built_notices(&h.app, Some(id)).into_iter().map(|n| n.message).collect();
+    assert_eq!(said, ["ui.weld.notice.no_limits"]);
+}
+
 /// A row of spots by command, 10 mm in from the long edge of the upper of two sheets (100 x 40 x 2), by
 /// `rule` (its count `n` or its pitch `e`), the lower sheet picked under it: its identity.
 fn spot_row_weld(h: &mut crate::scenario::Harness, rule: &Value) -> u64 {

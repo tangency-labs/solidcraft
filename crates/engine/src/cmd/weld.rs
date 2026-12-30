@@ -1131,8 +1131,10 @@ fn judgements(s: &Session, ids: &[u64], cmd: &str) -> Result<Vec<Judgement>> {
         let (out, why) = match w.status {
             WeldStatus::Built => {
                 let notices = w.built.map(|b| b.notices).unwrap_or_default();
-                let told = notices.iter().filter(|n| n.past_limits() || **n == WeldNotice::NoLimits);
-                (notices.iter().any(WeldNotice::past_limits), told.map(ToString::to_string).collect())
+                // with no limits chosen it is not judged, whatever else is told of its parts' fit
+                let judged = !notices.contains(&WeldNotice::NoLimits);
+                let told = notices.iter().filter(|n| if judged { n.past_limits() } else { **n == WeldNotice::NoLimits });
+                (judged && notices.iter().any(WeldNotice::past_limits), told.map(ToString::to_string).collect())
             }
             WeldStatus::NoLongerFits { why, .. }
             | WeldStatus::Ambiguous { why, .. }

@@ -101,7 +101,19 @@ keeps the throat, refuses the switch, named. Every weld switches or none
 does: a weld whose symbol still has no form under the new standard (a deep
 penetration fillet under AWS) refuses the switch, named. Clearing is allowed only in a design with no welds; new welds
 then fall back to the preference. The preference itself reinterprets nothing: each new graphic
-saves `symbol_standard` when it is made. The panel uses the same
+saves `symbol_standard` when it is made.
+
+**Weld limits**, beside the standard in the symbol's window, chooses whose limits accept the
+design's fillet, groove and edge welds (`weld.standard` with `limits`): `from_symbols` (default)
+takes the symbol standard's own, ISO 5817 for ISO 2553 and AWS D1.1 for AWS A2.4; `iso5817` and
+`aws_d1_1` name them whatever the symbols, for an ISO drawing whose welds are accepted by AWS D1.1 or
+the other way round. A quality of `ISO 10042-…` still picks ISO 10042's limits where ISO 5817's
+would judge. Under a symbol standard with no limits here a weld is built with the notice "No limits
+chosen" and not judged; it never falls back to ISO 5817. A change judges the design's welds again:
+the reply's `changed` lists those judged otherwise, with the document and level and what they are
+past, and one undo step takes it back.
+
+The panel uses the same
 convention: ISO A puts the identification line above for arrow side and below
 for other side. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed

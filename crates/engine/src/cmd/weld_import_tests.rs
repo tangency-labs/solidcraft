@@ -29,11 +29,12 @@ fn sources(s: &Session) -> Vec<String> {
 #[test]
 fn imported_points_take_the_design_s_weld_standard() {
     let mut s = sheets();
-    s.execute("weld.standard", &json!({"standard": "aws_a2_4_2020"})).unwrap();
+    s.execute("weld.standard", &json!({"standard": "aws_a2_4_2020", "limits": "iso5817"})).unwrap();
     import(&mut s, THREE, json!({"system": "BIW"})).unwrap();
     assert_eq!(s.doc.welds.len(), 3);
     for weld in &s.doc.welds {
         assert_eq!(weld.settings.symbol_standard, "aws_a2_4_2020", "{} still on its own standard", weld.number);
+        assert_eq!(weld.settings.acceptance.name(), "iso5817", "{}: the design's limits (#40780)", weld.number);
     }
     // a design that names no standard leaves the imports on the record's default
     let mut plain = sheets();

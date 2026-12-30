@@ -1158,6 +1158,26 @@ fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() 
     assert!(volume > flat_volume && hi[1] > 1e-6, "{volume} {flat_volume} {hi:?}");
 }
 
+/// #40780: plates 2 mm apart are past ISO 5817 level B's 0.8 mm and AWS D1.1's 0.8 mm (a tenth of
+/// 8 mm) alike, each named as the document that judges the weld; with no limits chosen there is
+/// nothing they are past.
+#[test]
+fn plates_not_level_are_judged_by_the_weld_s_own_document() {
+    let (parts, faces) = y_groove_dropped(2.0);
+    let got = weld(&parts, &faces, &flat()).unwrap();
+    for (family, document) in [(Family::Iso, Some("ISO 5817 level B")), (Family::Aws, Some("AWS D1.1")), (Family::NoLimits, None)] {
+        let notes = got.notes_by(family);
+        let offset: Vec<&str> = offset_notes(&notes).iter().map(|n| n.text.as_str()).collect();
+        match document {
+            Some(document) => {
+                assert!(matches!(offset[..], [one] if one.contains(document) && one.contains("0.80 mm for plates 8.00 mm thick")), "{offset:?}")
+            }
+            None => assert!(offset.is_empty(), "{offset:?}"),
+        }
+    }
+    assert_eq!(got.notes_by(Family::Iso), got.notes());
+}
+
 /// T202: plates of different thickness (8 and 10, an I groove with a gap of 1) whose tops are 1 apart
 /// get no misalignment notice: ISO 5817 measures from the centrelines unless otherwise specified,
 /// and the model specifies where they sit.
