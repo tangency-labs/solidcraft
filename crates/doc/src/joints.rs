@@ -384,7 +384,7 @@ impl XRef {
         }
     }
 
-    fn geometry_names(&self) -> Vec<&String> {
+    pub(crate) fn geometry_names(&self) -> Vec<&String> {
         match self {
             Self::Face { face, .. }
             | Self::Planar { planar_face: face, .. }
@@ -2069,6 +2069,39 @@ fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).ok_or_else(|| DocError::Unknown(format!("occurrence {occ}")))
 }
 
+impl Document {
+    /// Can a different occurrence move without changing any of these solved origins?
+    /// This checks the frame on each part. The caller must also keep the parts' own
+    /// placements and the model geometry fixed.
+    pub fn joint_origins_are_local(&self, st: &ModelState) -> bool {
+        let owners = LazyCell::new(|| self.occurrences.iter().map(|o| (o.id, o.component)).chain([(0, 0)]).collect::<HashMap<_, _>>());
+        let groups = LazyCell::new(|| bodies_by_component(self, st));
+        let bodies = |comp| groups.get(&comp).into_iter().flatten().copied();
+        let mut checked = HashSet::new();
+        self.assembly.joints.iter().flat_map(|j| [&j.a, &j.b]).all(|o| {
+            if !o.inside.is_empty() {
+                return false;
+            }
+            match &o.snap {
+                Snap::Point { .. } | Snap::Frame { .. } | Snap::Edge { .. } => true,
+                Snap::SketchPoint { x, .. } => !matches!(x, Some(XRef::Face { .. })) && !o.snap.helper_alignment(),
+                Snap::FaceCenter { face: None, x: None | Some(XRef::Dir(_)), .. }
+                | Snap::CircleCenter { face: None, x: None | Some(XRef::Dir(_)), .. } => true,
+                Snap::FaceCenter { .. } | Snap::CircleCenter { .. } => {
+                    // A named face (including an alignment face) can be found on another
+                    // part. Only a hit under the component's own bodies rules that out.
+                    // A missing, evicted or whole-model entry cannot prove independence.
+                    let Some(&comp) = owners.get(&o.occurrence) else { return false };
+                    !checked.insert((comp, format!("{:?}", o.snap)))
+                        || local_origin_key(self, comp, o, &bodies)
+                            .is_some_and(|(key, kept)| matches!(st.origin_frames.get(&key, &kept), Some(Ok(_))))
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
 /// A snap's pick point moved onto its named face of `component` (an error when the face is gone:
 /// a joint must not quietly attach elsewhere).
 fn named_pick(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: Option<&str>) -> Result<Vec3> {
@@ -2378,11 +2411,19 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+    local_origin_key(doc, component_of(doc, o.part()).ok()?, o, bodies_for)
+}
+
+fn local_origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    comp: u64,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
-    let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
     for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4989,7 +5030,7 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
-    match placed::expand(doc, st) {
+    let mut sol = match placed::expand(doc, st) {
         Some(expanded) => {
             // It is solved with copies as occurrences: which of the design's own stay is not told for it.
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
@@ -5000,7 +5041,20 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             let asm = carried.as_ref().unwrap_or(&doc.assembly);
             placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
         }
+    };
+    // A placement alone is asked for in every drag, and shows no why.
+    if analysis != Analysis::Placement
+        && held.is_empty()
+        && let Some(hint) = flip_that_fits(doc, st, &sol)
+    {
+        for (_, _, why) in &mut sol.conflicts {
+            why.push_str(&hint);
+        }
+        for detail in &mut sol.conflict_details {
+            detail.message.push_str(&hint);
+        }
     }
+    sol
 }
 
 /// [`solve_holding_with_analysis`] for the joints and motion links of `asm`, as it has them:
@@ -5022,6 +5076,25 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         collapsed.fold(&mut sol, analysis);
     }
     sol
+}
+
+/// Where turning over the Flip of the one joint in conflict makes all joints fit, what to add to
+/// its why. Two faces that look the same way are mated by turning one part over, which the joints
+/// made before may not allow, and the gap the solver left then names an angle and not Flip
+/// (#15317). The joints are solved again with that Flip the other way, so it is said only where
+/// it is so, and only for `sol`, a solve of `doc` with nothing held.
+pub fn flip_that_fits(doc: &Document, st: &ModelState, sol: &Solution) -> Option<String> {
+    let [(id, _, why)] = sol.conflicts.as_slice() else { return None };
+    // The why may name Flip already: a revolute joint's hint ([`unclosable_hint`]), or this one.
+    if !sol.errors.is_empty() || why.contains("Flip") {
+        return None;
+    }
+    let mut turned = doc.active_assembly().into_owned();
+    let joint = turned.assembly.joints.iter_mut().find(|j| j.id == *id)?;
+    joint.flip = !joint.flip;
+    let to = if joint.flip { "on" } else { "off" };
+    let fits = solve_holding_with_analysis(&turned, st, &Held::new(), Analysis::Placement);
+    (fits.conflicts.is_empty() && fits.errors.is_empty()).then(|| format!("; the joints fit with this joint's Flip turned {to}"))
 }
 
 /// What [`build`] laid out that the solve on it reads and does not change.
