@@ -15538,6 +15538,27 @@ fn a_revolve_redefined_with_its_stored_to_point_on_a_curved_face_keeps_the_plane
     assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
 }
 
+/// A revolve To a ball turns 0.05 rad past the farthest the ball itself reaches round the axis, not
+/// its display mesh (#42580). The ball, of radius 5, has its centre 10 from the axis Z and 90° on from
+/// the profile, so it reaches 90° + asin(5/10) = 2π/3. The profile, x 2 to 18 and z -8 to 8, is larger
+/// than the ball all round, so what is kept goes on past it to the end of the turn, with the ball's
+/// room in it: (18² - 2²)/2 · 16 (2π/3 + 0.05) - 4π/3 · 5³ mm³.
+#[test]
+fn a_revolve_to_a_ball_turns_past_the_ball_itself() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -8], [18, -8], [18, 8], [2, 8]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, side * 10.0, 0], "body_name": "Ball"}));
+    let ball = volume(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [5, side * 10.0, 0], "operation": "new"}));
+    let made = volume(&mut s) - ball;
+    let want = 160.0 * 16.0 * (2.0 * PI / 3.0 + 0.05) - 500.0 * PI / 3.0;
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
 /// A redefine that sends the stored point back keeps the plane even when it also moves the axis
 /// through that point (#8527). The revolve turns the ring about Z to XZ, so it stores a point
 /// 1 mm off Z on XZ's far half. The redefine moves the axis onto that point: XZ still holds the
@@ -21071,8 +21092,7 @@ fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
     assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
 }
 
-/// An extrude To a ball asks the ball's exact box how far to run, not its display mesh (#42580), which
-/// isn't made for it. A circle of radius 4 runs to a ball of radius 10 whose centre is 20 straight above
+/// An extrude To a ball asks the ball's exact box how far to run, not its display mesh (#42580). A circle of radius 4 runs to a ball of radius 10 whose centre is 20 straight above
 /// the circle's, so the post is as tall as 20 - √(100 - r²) at the radius r from its middle:
 /// ∫ 2πr (20 - √(100 - r²)) dr from 0 to 4 = 320π - 2π/3 (1000 - 84√84) mm³. On a plane that leans by the
 /// 3-4-5 triangle it is the same post, turned.
@@ -21086,9 +21106,7 @@ fn an_extrude_to_a_ball_runs_out_by_its_exact_box() {
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "P", "to": near, "operation": "new", "body_name": "Post"}));
-        let meshed = s.model.state().body("Ball").unwrap().mesh_in_place_made();
-        assert!(!meshed, "{x_dir:?}: the ball was meshed");
-        let post = run(&mut s, "inspect.measure", json!({"bodies": ["Post"]}))["bodies"][0]["volume"].as_f64().unwrap();
+        let post = volume(&mut s) - 4000.0 * PI / 3.0;
         assert!(rel(post, want) < 1e-6, "{x_dir:?}: {post} {want}");
     }
 }

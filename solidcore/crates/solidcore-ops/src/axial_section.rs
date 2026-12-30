@@ -6,6 +6,7 @@ pub use solidcore::geom::axial_section::AxisSpread;
 use solidcore::geom::axial_section::{
     self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
 };
+use solidcore::geom::axial_turn::AxialTurn as KAxialTurn;
 use solidcore::geom::vector3d::Vec3;
 use solidcore_record::brep::Surface;
 
@@ -241,6 +242,49 @@ pub fn spread_about_axis(
     let points: Vec<Vec3> = points.iter().map(|&p| vec(p)).collect();
     let normals: Vec<Vec3> = normals.iter().map(|&n| vec(n)).collect();
     k::spread_about_axis(vec(axis_point), vec(axis_dir), &points, &normals)
+}
+
+/// How far round an axis a body goes from a given side (the kernel's [`KAxialTurn`]).
+#[derive(Clone, Copy, Debug)]
+pub struct AxialTurn(KAxialTurn);
+
+impl AxialTurn {
+    /// About the line through `on` along `axis`, from the side `towards` lies on
+    /// ([`KAxialTurn::new`]).
+    #[must_use]
+    pub fn new(on: [f64; 3], axis: [f64; 3], towards: [f64; 3]) -> Option<Self> {
+        KAxialTurn::new(vec(on), vec(axis), vec(towards)).map(Self)
+    }
+
+    /// The angle of `p` ([`KAxialTurn::turn_to`]).
+    #[must_use]
+    pub fn turn_to(&self, p: [f64; 3]) -> Option<f64> {
+        self.0.turn_to(vec(p))
+    }
+
+    /// The greatest angle at which a curve stops rising, its ends not counted
+    /// ([`KAxialTurn::along_curve`]).
+    pub fn along_curve(
+        &self,
+        range: [f64; 2],
+        mut point: impl FnMut(f64) -> Option<[f64; 3]>,
+    ) -> Option<f64> {
+        self.0.along_curve(range, |t| point(t).map(vec))
+    }
+
+    /// The places at which a surface stops rising, each with its angle
+    /// ([`KAxialTurn::over_surface`]).
+    pub fn over_surface(
+        &self,
+        domain: [[f64; 2]; 2],
+        mut point: impl FnMut([f64; 2]) -> Option<[f64; 3]>,
+    ) -> Vec<(f64, [f64; 3])> {
+        let found = self.0.over_surface(domain, |uv| point(uv).map(vec));
+        found
+            .into_iter()
+            .map(|(angle, p)| (angle, [p.x, p.y, p.z]))
+            .collect()
+    }
 }
 
 /// `count` points `radius` from the line through `axis_point` along `axis_dir`, at `level` along
