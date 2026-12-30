@@ -13529,6 +13529,55 @@ fn a_hole_drills_only_the_body_it_names() {
     }
 }
 
+/// #44853: `face_body` says which of two touching bodies a hole's position was picked on. The hole
+/// goes into that body's face, in its frame, and isn't limited to that body as with `body`.
+#[test]
+fn a_hole_goes_into_the_face_of_its_face_body_where_two_bodies_touch() {
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
+    // A is 20 x 30 x 10 mm and B, as large, stands on it: apart as parts, or both in the root.
+    // A 5 mm hole 4 mm deep takes pi * 2.5^2 * 4 mm^3 from the body picked, down from z = 10 into
+    // A or up into B. The other stays whole.
+    let (full, drilled) = (6000.0, 6000.0 - PI * 2.5 * 2.5 * 4.0);
+    for parts in [true, false] {
+        for (name, other) in [("A", "B"), ("B", "A")] {
+            let mut s = Session::default();
+            for (part, z) in [("A", 0), ("B", 10)] {
+                let mut block = json!({"length": 20, "width": 30, "height": 10, "operation": "new", "body_name": part});
+                if parts {
+                    let made = run(&mut s, "component.create", json!({"name": part, "parent": "root", "grounded": false}));
+                    run(&mut s, "component.activate", json!({"component": part}));
+                    run(&mut s, "solid.box", block);
+                    run(&mut s, "component.activate", json!({"component": "root"}));
+                    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [0, 0, z]}));
+                } else {
+                    block["corner"] = json!([0, 0, z]);
+                    run(&mut s, "solid.box", block);
+                }
+            }
+            if parts {
+                run(&mut s, "component.activate", json!({"component": name}));
+            }
+            let hole = json!({"position": [10, 15, 10], "diameter": 5, "depth": 4, "face_body": name, "name": "H"});
+            run(&mut s, "solid.hole", hole.clone());
+            let check = |s: &Session, when: &str| {
+                assert!(rel(vol(s, name), drilled) < 1e-9, "{when}, parts {parts}, {name}: {}", vol(s, name));
+                assert!(rel(vol(s, other), full) < 1e-9, "{when}, parts {parts}, {other}: {}", vol(s, other));
+                assert!(s.doc.find_feature("H").unwrap().participants.is_empty(), "{when}: not limited to {name}");
+            };
+            check(&s, "made");
+            // As OK in the Hole window sends it, with no body chosen to drill.
+            let mut params = hole;
+            params.as_object_mut().unwrap().remove("name");
+            params["targets"] = json!([]);
+            run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params, "world": true}));
+            check(&s, "edited");
+            params["face_body"] = json!("Nowhere");
+            let e = s.execute("solid.hole", &params).unwrap_err().to_string();
+            assert!(e.contains("Nowhere"), "{e}");
+        }
+    }
+}
+
 /// #7520 (history): a hole made with a body hidden stores the bodies it drills, so it replays
 /// the same way: volumes match exactly after a save and reopen, a rebuild from scratch, undo and
 /// redo, showing the hidden body, renaming bodies and editing an earlier feature.

@@ -4187,6 +4187,46 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
     }
 }
 
+/// A hole picked on a face that another part touches goes into the part picked, new and when it is
+/// edited: the place alone lies on both, and the part first in the model took the hole (#44853).
+#[test]
+fn a_hole_in_a_face_that_another_part_touches_stays_in_the_part_picked() {
+    let mut h = crate::scenario::Harness::new();
+    // The lid is lower than the block, so only in the assembly has it a face at the hole's place.
+    for (part, height) in [("Lid", 12), ("Block", 20)] {
+        h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": part})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        if part == "Lid" {
+            let lid = occ(&h.app, "Lid");
+            h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [0, 0, 20]})).unwrap();
+        }
+    }
+    h.settle();
+    let holes = |h: &mut crate::scenario::Harness| {
+        let found = h.app.run("inspect.holes", json!({})).unwrap();
+        let of = |hole: &Value| (hole["body"].as_str().unwrap().to_string(), hole["diameter"].as_f64().unwrap());
+        found["holes"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let top = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(12.0, 9.0, 20.0)).expect("the block's top");
+    h.app.session.selection = vec![top];
+    h.app.start("solid.hole");
+    h.frames(4);
+    for (typed, edit) in [("6", false), ("8", true)] {
+        if edit {
+            let id = h.app.session.doc.features.last().expect("the hole").id;
+            h.app.edit_feature(id);
+            h.frames(4);
+        }
+        let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().expect("the hole dialog").kind else { panic!("the hole dialog") };
+        *diameter = typed.into();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(holes(&mut h), [("Block".to_string(), typed.parse().unwrap())], "edited: {edit}");
+    }
+}
+
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
 /// edge again where it is shown: the saved axis was looked up at a point already in the world and
 /// placed a second time, so OK on an unchanged form picked another edge and turned the copies

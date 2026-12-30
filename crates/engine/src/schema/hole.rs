@@ -196,6 +196,12 @@ pub struct HoleParams {
     /// bodies they make are among those named. A name that no body has is refused.
     #[serde(default)]
     pub body: Option<String>,
+    /// The body whose face the position was picked on, where faces of several bodies meet there:
+    /// the point is read in that body's frame, and the hole goes into its face unless `direction`
+    /// or the bodies to drill say otherwise. Unlike `body`, it doesn't limit which bodies are
+    /// drilled. `body` wins when both are given. A name that no body has is refused.
+    #[serde(default)]
+    pub face_body: Option<String>,
     /// Sketch points: a point inside a body starts its hole at the body's surface whatever plane
     /// the sketch lies on, as designs saved before #11538 drilled. Set on those holes, so they stay
     /// as they were when edited. Default: false.

@@ -38,6 +38,7 @@ fn schemas_and_the_key_check_agree() {
             "diameter",
             "direction",
             "ease_out",
+            "face_body",
             "far",
             "fit",
             "flip",
@@ -137,7 +138,7 @@ fn every_key_drills_and_replies_with_feature_result() {
     };
     let calls = [
         json!({"position": [10, 10, 20], "diameter": 4, "depth": 5, "type": "drilled", "tip_angle": "118 deg", "name": "H",
-               "targets": ["Plate"], "body": "Plate", "old_surface_start": false, "mirror_outward": false}),
+               "targets": ["Plate"], "body": "Plate", "face_body": "Plate", "old_surface_start": false, "mirror_outward": false}),
         json!({"position": ["5 mm", "5", "20"], "direction": [0, 0, -1], "diameter": "3 mm", "depth": "", "measure_from": "entry_face",
                "participants": ["Plate"]}),
         json!({"position": {"x": 30, "y": 20, "z": 20}, "clearance": "M4", "fit": "close", "head": "ISO 4762", "head_gap": "0.5 mm",

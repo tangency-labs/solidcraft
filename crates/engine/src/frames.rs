@@ -219,9 +219,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
-        "solid.hole" | "sheet.hardware" => {
-            &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
-        }
+        "solid.hole" | "sheet.hardware" => &[
+            ("position", Pick),
+            ("references", Picks),
+            ("direction", PrimitiveAxis),
+            ("body", Body),
+            ("face_body", Body),
+            ("targets", Body),
+            ("participants", Body),
+        ],
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
         // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],

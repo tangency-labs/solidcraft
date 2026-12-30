@@ -414,6 +414,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
             "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets`, `target_features` or `participants` it is the only body drilled; when those given leave it out it is refused); ",
+            "face_body?: body name (whose face, where faces of several bodies meet at `position`; read in that body's frame as `body`, but it doesn't limit the bodies drilled); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
             feature_common_doc!(),
@@ -9287,6 +9288,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         }
     }
     let body = hole_body(s, p, cmd)?;
+    let face_body = str_(p, "face_body").filter(|b| !b.trim().is_empty());
+    if let Some(name) = face_body.filter(|name| s.model.state().body(name).is_none()) {
+        return Err(bad(cmd, format!("`face_body`: there is no body `{}`", brief(name))));
+    }
     let depth = expr(p, "depth");
     // A depth that is given but not read (a number past the range of numeric parameters, or a
     // bad text) is never "no depth": that would drill through all, or call the position off the
@@ -9357,11 +9362,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
                 // names the bodies it drills goes by the face of one of them where one passes
                 // through the position, never that of a body touching it there (#12066). A `body`
-                // is the one the position was picked on, so its face decides among them (#36994).
+                // is the one the position was picked on, so its face decides among them (#36994); a
+                // `face_body` decides where no body to drill is named (#44853).
                 let named = match &body {
                     Some(body) => vec![body.clone()],
                     None => match string_list(cmd, p, "participants")? {
-                        v if v.is_empty() => string_list(cmd, p, "targets")?,
+                        v if v.is_empty() => match string_list(cmd, p, "targets")? {
+                            v if v.is_empty() => face_body.map(str::to_string).into_iter().collect(),
+                            v => v,
+                        },
                         v => v,
                     },
                 };
