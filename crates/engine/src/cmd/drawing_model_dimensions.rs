@@ -501,7 +501,7 @@ fn sketch_measure(
         }
         ConstraintKind::Radius { c: curve, value } | ConstraintKind::Diameter { c: curve, value } => {
             let diameter = matches!(c.kind, ConstraintKind::Diameter { .. });
-            let tried = round(*curve)?.into_iter().map(|edge| Measure::new(DimensionKind::Radial { edge, diameter }, value.abs()));
+            let tried = round(*curve)?.into_iter().map(|edge| Measure::new(DimensionKind::Radial { edge, diameter, linear: None }, value.abs()));
             chain(tried.collect()).ok_or_else(|| lost("its circle's edges give nothing to measure".into()))
         }
         ConstraintKind::Angle { a, b, value, .. } => {
@@ -738,7 +738,7 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: 
         if let Some(index) = found {
             let pick = EdgePick::Index { body: body.name.clone(), index };
             let edge = s.doc.edge_reference(&s.model, &pick, &[]).map_err(|e| (SkipReason::NotFound, e.to_string()))?;
-            let mut measure = Measure::new(DimensionKind::Radial { edge, diameter }, expected);
+            let mut measure = Measure::new(DimensionKind::Radial { edge, diameter, linear: None }, expected);
             let wall = (round != Round::Fillet)
                 .then(|| {
                     (0..topology.face_count()).find(|&i| {

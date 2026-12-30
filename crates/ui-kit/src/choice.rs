@@ -1078,12 +1078,12 @@ pub fn popup_list_with_icons(
     chosen
 }
 
-/// Compact draggable library thumbnail, retaining the caller's distinct payload type.
-/// Tokens: space_16, radius_sm, border.
+/// Draggable library thumbnail, wide enough to tell similar colours apart, retaining the caller's
+/// distinct payload type. Tokens: space_16, radius_sm, border.
 pub fn color_thumbnail<T: Send + Sync + 'static>(ui: &mut Ui, id: egui::Id, color: egui::Color32, tip: &str, payload: T) -> egui::Response {
     let t = Tokens::get();
     ui.dnd_drag_source(id, payload, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, t.space_16), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16 * 2.0, super::row_height() - t.space_2), egui::Sense::hover());
         ui.painter().rect(rect, t.radius_sm, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     })
     .response
