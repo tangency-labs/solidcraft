@@ -1,0 +1,1 @@
+blend: two walls about one axis, each in two halves and one turned a hair, meet in their whole circle when a round or chamfer joins or cuts them (solidcore #3807)
