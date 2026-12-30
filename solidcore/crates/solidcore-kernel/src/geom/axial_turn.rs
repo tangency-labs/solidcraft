@@ -2,20 +2,24 @@
 //! the angle about the axis turns back, found on the exact curve or surface.
 //!
 //! The angle jumps from a whole turn to none where a body crosses the direction it is measured
-//! from, so its greatest value over a body says nothing there. What a body has is places where the
-//! angle stops rising: its corners, places along an edge and places inside a face. Two neighbouring
-//! places are compared by the turn from one to the other, which knows no jump.
+//! from. A curve or a surface that crosses it goes all the way up to it on its far side, so it goes
+//! a whole turn. Any other goes as far as the greatest angle at an end of it or at a place where
+//! the angle stops rising: along an edge or inside a face. Two neighbouring places are compared by
+//! the turn from one to the other, which knows no jump.
 
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
 use crate::math::PI;
 
+/// A whole turn.
+pub const WHOLE: f64 = 2.0 * PI;
 /// Angles this near a whole turn are none: a place on the direction itself, off by rounding.
 const ROUND: f64 = 1e-9;
-/// The steps a curve is searched in.
-const CURVE_STEPS: usize = 96;
-/// The steps a surface is searched in, each way.
-const SURFACE_STEPS: usize = 16;
+/// A curve or a surface that goes to within this of a whole turn goes a whole turn. Measured there and
+/// not at the direction itself, on which a body often starts, its cap's edges on it but for rounding.
+const SHORT: f64 = 1e-3;
+/// The steps a spline is searched in over each span between two knots, where they are not too many.
+const SPAN_STEPS: usize = 4;
 /// The most times a search moves or halves its step.
 const MOVES: usize = 400;
 
@@ -25,6 +29,8 @@ pub struct AxialTurn {
     on: Point3,
     axis: Vec3,
     from: Vec3,
+    /// The direction [`SHORT`] of a whole turn.
+    last: Vec3,
 }
 
 impl AxialTurn {
@@ -39,22 +45,33 @@ impl AxialTurn {
         let axis = axis.unitize().ok()?;
         let flat = towards - on;
         let from = (flat - axis * flat.dot(axis)).unitize().ok()?;
-        Some(Self { on, axis, from })
+        let last = from * det::cos(SHORT) - axis.cross(from) * det::sin(SHORT);
+        Some(Self {
+            on,
+            axis,
+            from,
+            last,
+        })
     }
 
     /// The angle of `p`, from none up to a whole turn (radians). `None` on the axis, where there is
     /// none, and for a point that is not finite.
     #[must_use]
     pub fn turn_to(&self, p: Point3) -> Option<f64> {
+        self.turn_from(self.from, p)
+    }
+
+    /// The angle of `p` from the unit direction `from` square to the axis.
+    fn turn_from(&self, from: Vec3, p: Point3) -> Option<f64> {
         let w = p - self.on;
-        let (x, y) = (w.dot(self.from), w.dot(self.axis.cross(self.from)));
+        let (x, y) = (w.dot(from), w.dot(self.axis.cross(from)));
         let on_axis = !(x * x + y * y > 1e-24 * w.length_squared().max(1.0));
         if on_axis || !(x.is_finite() && y.is_finite()) {
             return None;
         }
         let a = det::atan2(y, x);
-        let a = if a < 0.0 { a + 2.0 * PI } else { a };
-        Some(if a > 2.0 * PI - ROUND { 0.0 } else { a })
+        let a = if a < 0.0 { a + WHOLE } else { a };
+        Some(if a > WHOLE - ROUND { 0.0 } else { a })
     }
 
     /// The turn from `p` to `q`, less than half a turn either way; none when either is on the axis.
@@ -67,48 +84,63 @@ impl AxialTurn {
         det::atan2(self.axis.dot(p.cross(q)), p.dot(q))
     }
 
-    /// The greatest angle at which the curve `point` over `range` stops rising, its ends not
+    /// Whether the way from `p` to `q` crosses the direction [`SHORT`] of a whole turn.
+    fn crosses(&self, p: Point3, q: Point3) -> bool {
+        let (Some(a), Some(b)) = (self.turn_from(self.last, p), self.turn_from(self.last, q))
+        else {
+            return false;
+        };
+        let on = self.between(p, q);
+        (on > 0.0 && b < a) || (on < 0.0 && b > a)
+    }
+
+    /// How far the curve `point` goes between its ends, searched from its places at the parameters
+    /// `stations` ([`stations`]): [`WHOLE`] when it goes to within [`SHORT`] of a whole turn or a
+    /// place can't be read, else the greatest angle at which it stops rising, its ends not
     /// counted. `None` when it only rises or only falls.
     pub fn along_curve(
         &self,
-        range: [f64; 2],
+        stations: &[f64],
         mut point: impl FnMut(f64) -> Option<Point3>,
     ) -> Option<f64> {
-        let [start, end] = range;
-        let step = (end - start) / CURVE_STEPS as f64;
-        let at = |i: usize| start + step * i as f64;
-        let samples: Vec<Option<Point3>> = (0..=CURVE_STEPS).map(|i| point(at(i))).collect();
+        let (Some(&start), Some(&end)) = (stations.first(), stations.last()) else {
+            return None;
+        };
+        let read: Option<Vec<Point3>> = stations.iter().map(|t| point(*t)).collect();
+        let Some(read) = read else {
+            return Some(WHOLE);
+        };
+        if read
+            .iter()
+            .zip(read.iter().skip(1))
+            .any(|(p, q)| self.crosses(*p, *q))
+        {
+            return Some(WHOLE);
+        }
         let mut best: Option<f64> = None;
-        for (i, sample) in samples.iter().enumerate() {
-            let Some(p) = *sample else { continue };
-            let beside = [i.checked_sub(1), Some(i + 1)]
-                .map(|j| j.and_then(|j| samples.get(j)).copied().flatten());
-            if beside.iter().flatten().any(|q| self.between(p, *q) > 0.0) {
+        for (i, (p, t)) in read.iter().zip(stations).enumerate() {
+            let beside = read.iter().take(i + 2).skip(i.saturating_sub(1));
+            if beside.into_iter().any(|q| self.between(*p, *q) > 0.0) {
                 continue;
             }
-            let climb = |t: [f64; 1]| {
-                let [t] = t;
-                (t >= start.min(end) && t <= start.max(end))
-                    .then(|| point(t))
-                    .flatten()
-            };
-            let (t, top) = self.climb([at(i)], p, [step.abs()], &[[1.0], [-1.0]], climb);
-            let inside = t.iter().all(|t| *t != start && *t != end);
-            if inside {
+            let climb = |[t]: [f64; 1]| (t >= start && t <= end).then(|| point(t)).flatten();
+            let step = [step_at(stations, i)];
+            let ([at], top) = self.climb([*t], *p, step, &[[1.0], [-1.0]], climb);
+            if at != start && at != end {
                 best = best.into_iter().chain(self.turn_to(top)).reduce(f64::max);
             }
         }
         best
     }
 
-    /// The places at which the surface `point` over `domain` (`[[u0, u1], [v0, v1]]`) stops rising,
-    /// each with its angle. A face holds only those inside its outline, and what it reaches on the
-    /// outline is its edges' ([`AxialTurn::along_curve`]).
+    /// How far the surface `point` goes, searched from its places at the parameters `us` by `vs`
+    /// ([`stations`]). `None` when a place can't be read. A face holds only the places inside its
+    /// outline, and what it reaches on the outline is its edges' ([`AxialTurn::along_curve`]).
     pub fn over_surface(
         &self,
-        domain: [[f64; 2]; 2],
+        [us, vs]: [&[f64]; 2],
         mut point: impl FnMut([f64; 2]) -> Option<Point3>,
-    ) -> Vec<(f64, Point3)> {
+    ) -> Option<SurfaceTurns> {
         const WAYS: [[f64; 2]; 8] = [
             [1.0, 0.0],
             [-1.0, 0.0],
@@ -119,21 +151,41 @@ impl AxialTurn {
             [-1.0, 1.0],
             [-1.0, -1.0],
         ];
-        let [[u0, u1], [v0, v1]] = domain;
-        let steps = [u1 - u0, v1 - v0].map(|w| w / SURFACE_STEPS as f64);
-        let [du, dv] = steps;
-        let uv = |i: usize, j: usize| [u0 + du * i as f64, v0 + dv * j as f64];
-        let samples: Vec<Vec<Option<Point3>>> = (0..=SURFACE_STEPS)
-            .map(|i| (0..=SURFACE_STEPS).map(|j| point(uv(i, j))).collect())
+        let read: Option<Vec<Vec<Point3>>> = us
+            .iter()
+            .map(|u| vs.iter().map(|v| point([*u, *v])).collect())
             .collect();
-        let mut found = Vec::new();
-        for (i, row) in samples.iter().enumerate() {
-            for (j, sample) in row.iter().enumerate() {
-                let Some(p) = *sample else { continue };
-                let rows = samples.iter().take(i + 2).skip(i.saturating_sub(1));
-                let mut beside =
-                    rows.flat_map(|row| row.iter().take(j + 2).skip(j.saturating_sub(1)).flatten());
-                if beside.any(|q| self.between(p, *q) > 0.0) {
+        let read = read?;
+        let mut turns = SurfaceTurns::default();
+        let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+            (us.first(), us.last(), vs.first(), vs.last())
+        else {
+            return Some(turns);
+        };
+        for (i, (row, u)) in read.iter().zip(us).enumerate() {
+            for (j, (p, v)) in row.iter().zip(vs).enumerate() {
+                let along = row
+                    .get(j + 1)
+                    .zip(vs.get(j + 1))
+                    .map(|(q, v)| (q, [*u, *v]));
+                let next = read
+                    .get(i + 1)
+                    .and_then(|row| row.get(j))
+                    .zip(us.get(i + 1));
+                let across = next.map(|(q, u)| (q, [*u, *v]));
+                for (q, to) in along.into_iter().chain(across) {
+                    if self.crosses(*p, *q) {
+                        turns
+                            .crossings
+                            .push(self.crossing([*u, *v], *p, to, &mut point));
+                    }
+                }
+                let mut beside = read
+                    .iter()
+                    .take(i + 2)
+                    .skip(i.saturating_sub(1))
+                    .flat_map(|row| row.iter().take(j + 2).skip(j.saturating_sub(1)));
+                if beside.any(|q| self.between(*p, *q) > 0.0) {
                     continue;
                 }
                 let climb = |[u, v]: [f64; 2]| {
@@ -141,13 +193,36 @@ impl AxialTurn {
                         .then(|| point([u, v]))
                         .flatten()
                 };
-                let (_, top) = self.climb(uv(i, j), p, steps, &WAYS, climb);
+                let step = [step_at(us, i), step_at(vs, j)];
+                let (_, top) = self.climb([*u, *v], *p, step, &WAYS, climb);
                 if let Some(angle) = self.turn_to(top) {
-                    found.push((angle, top));
+                    turns.tops.push((angle, top));
                 }
             }
         }
-        found
+        Some(turns)
+    }
+
+    /// The place between `a`, where the surface is at `p`, and `b` at which it crosses the direction
+    /// [`SHORT`] of a whole turn.
+    fn crossing(
+        &self,
+        mut a: [f64; 2],
+        mut p: Point3,
+        mut b: [f64; 2],
+        mut point: impl FnMut([f64; 2]) -> Option<Point3>,
+    ) -> Point3 {
+        for _ in 0..50 {
+            let ([au, av], [bu, bv]) = (a, b);
+            let middle = [0.5 * (au + bu), 0.5 * (av + bv)];
+            let Some(m) = point(middle) else { break };
+            if self.crosses(p, m) {
+                b = middle;
+            } else {
+                (a, p) = (middle, m);
+            }
+        }
+        p
     }
 
     /// From `p` at `at`, moves by `step` the way (of `ways`) that turns farthest on, halving the
@@ -189,6 +264,58 @@ impl AxialTurn {
     }
 }
 
+/// Where a surface goes round an axis ([`AxialTurn::over_surface`]).
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceTurns {
+    /// The places at which it stops rising, each with its angle.
+    pub tops: Vec<(f64, Point3)>,
+    /// Places at which it crosses the direction 0.001 short of a whole turn: a face that holds
+    /// one goes a whole turn.
+    pub crossings: Vec<Point3>,
+}
+
+/// The parameters over `range` to search a curve, or a surface one way, from: evenly over each span
+/// between two of `knots` (none for a curve that is no spline), 4 steps or more a span and `least`
+/// in all, its ends included. A spline of so many spans that these would be more than `most` gets
+/// `most` steps, spread evenly over its spans.
+#[must_use]
+pub fn stations([start, end]: [f64; 2], knots: &[f64], least: usize, most: usize) -> Vec<f64> {
+    let (start, end) = (start.min(end), start.max(end));
+    let mut breaks = vec![start];
+    for &knot in knots {
+        if knot < end && breaks.last().is_some_and(|last| knot > *last) {
+            breaks.push(knot);
+        }
+    }
+    breaks.push(end);
+    let spans = breaks.len() - 1;
+    let each = least.div_ceil(spans).max(SPAN_STEPS);
+    let all: Vec<f64> = breaks
+        .iter()
+        .zip(breaks.iter().skip(1))
+        .flat_map(|(a, b)| (0..each).map(move |k| a + (b - a) * (k as f64 / each as f64)))
+        .collect();
+    let mut kept = if all.len() <= most {
+        all
+    } else {
+        let stride = all.len() as f64 / most as f64;
+        (0..most)
+            .filter_map(|k| all.get((k as f64 * stride) as usize).copied())
+            .collect()
+    };
+    kept.push(end);
+    kept
+}
+
+/// The wider of the steps either side of station `i`.
+fn step_at(stations: &[f64], i: usize) -> f64 {
+    let near = stations.iter().take(i + 2).skip(i.saturating_sub(1));
+    near.clone()
+        .zip(near.skip(1))
+        .map(|(a, b)| b - a)
+        .fold(0.0, f64::max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,37 +334,69 @@ mod tests {
     #[test]
     fn a_circle_goes_as_far_as_the_line_that_touches_it() {
         let circle = |t: f64| Some(Vec3::new(5.0 * det::cos(t), 10.0 + 5.0 * det::sin(t), 1.0));
-        let top = about_z().along_curve([0.0, 2.0 * PI], circle).unwrap();
+        let top = about_z()
+            .along_curve(&stations([0.0, 2.0 * PI], &[], 96, 4096), circle)
+            .unwrap();
         assert!((top - 2.0 * PI / 3.0).abs() < 1e-9, "{top}");
         // Its quarter from the far point back towards the start only falls.
-        assert_eq!(about_z().along_curve([0.0, -0.5 * PI], circle), None);
+        assert_eq!(
+            about_z().along_curve(&stations([-0.5 * PI, 0.0], &[], 96, 4096), circle),
+            None
+        );
+        // A place that can't be read might be anywhere.
+        assert_eq!(about_z().along_curve(&[0.0, 1.0], |_| None), Some(WHOLE));
     }
 
-    /// The same circle's centre at 350 degrees: it reaches 20 degrees, past the start. It stops
-    /// rising there, and the jump at a whole turn is not a place it stops.
+    /// The same circle with its centre at 350 degrees goes from 320 to 380: up to the start on its
+    /// far side, so a whole turn. At 329 it stops at 359, and at 31 it goes from 1 to 61.
     #[test]
-    fn a_circle_across_the_start_goes_to_where_it_turns_back() {
-        let a = 350_f64.to_radians();
-        let (x, y) = (10.0 * det::cos(a), 10.0 * det::sin(a));
-        let circle = |t: f64| Some(Vec3::new(x + 5.0 * det::cos(t), y + 5.0 * det::sin(t), 0.0));
-        let top = about_z().along_curve([0.0, 2.0 * PI], circle).unwrap();
-        assert!((top - PI / 9.0).abs() < 1e-9, "{top}");
+    fn a_circle_across_the_start_goes_a_whole_turn() {
+        let at = |degrees: f64| {
+            let a = degrees.to_radians();
+            let (x, y) = (10.0 * det::cos(a), 10.0 * det::sin(a));
+            let circle =
+                |t: f64| Some(Vec3::new(x + 5.0 * det::cos(t), y + 5.0 * det::sin(t), 0.0));
+            about_z()
+                .along_curve(&stations([0.0, 2.0 * PI], &[], 96, 4096), circle)
+                .unwrap()
+        };
+        assert_eq!(at(350.0), WHOLE);
+        assert!(
+            (at(329.0) - 359_f64.to_radians()).abs() < 1e-9,
+            "{}",
+            at(329.0)
+        );
+        assert!(
+            (at(31.0) - 61_f64.to_radians()).abs() < 1e-9,
+            "{}",
+            at(31.0)
+        );
     }
 
     /// A ball of radius 5 with its centre 10 from the axis at 90 degrees, and 7 up it, is seen
-    /// under 30 degrees as the circle is, and touches that plane at its centre's height.
+    /// under 30 degrees as the circle is, and touches that plane at its centre's height. At 350
+    /// degrees it crosses the start, found 0.001 short of it.
     #[test]
     fn a_ball_goes_as_far_as_the_plane_that_touches_it() {
-        let ball = |[u, v]: [f64; 2]| {
-            let r = 5.0 * det::cos(v);
-            Some(Vec3::new(
-                r * det::cos(u),
-                10.0 + r * det::sin(u),
-                7.0 + 5.0 * det::sin(v),
-            ))
+        let us = stations([0.3, 0.3 + 2.0 * PI], &[], 16, 256);
+        let vs = stations([-0.5 * PI, 0.5 * PI], &[], 16, 256);
+        let turns = |degrees: f64| {
+            let a = degrees.to_radians();
+            let (x, y) = (10.0 * det::cos(a), 10.0 * det::sin(a));
+            let ball = |[u, v]: [f64; 2]| {
+                let r = 5.0 * det::cos(v);
+                Some(Vec3::new(
+                    x + r * det::cos(u),
+                    y + r * det::sin(u),
+                    7.0 + 5.0 * det::sin(v),
+                ))
+            };
+            about_z().over_surface([&us, &vs], ball).unwrap()
         };
-        let found = about_z().over_surface([[0.3, 0.3 + 2.0 * PI], [-0.5 * PI, 0.5 * PI]], ball);
+        let found = turns(90.0);
+        assert!(found.crossings.is_empty());
         let (top, at) = found
+            .tops
             .into_iter()
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap();
@@ -245,6 +404,36 @@ mod tests {
             (top - 2.0 * PI / 3.0).abs() < 1e-9 && (at.z - 7.0).abs() < 1e-3,
             "{top} {at:?}"
         );
+        let across = turns(350.0).crossings;
+        assert!(
+            !across.is_empty()
+                && across
+                    .iter()
+                    .all(|p| p.x > 4.0 && (p.y / p.x + 1e-3).abs() < 1e-6),
+            "{across:?}"
+        );
+    }
+
+    /// Four steps a span or more, the least in all, and no more than the most.
+    #[test]
+    fn a_spline_is_searched_from_every_span() {
+        let near = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12)
+        };
+        assert!(near(
+            &stations([1.0, 0.0], &[], 2, 9),
+            &[0.0, 0.25, 0.5, 0.75, 1.0]
+        ));
+        let knots = [0.0, 0.0, 1.0, 1.0, 5.0, 9.0];
+        assert!(near(
+            &stations([0.0, 5.0], &knots, 2, 9),
+            &[0.0, 0.25, 0.5, 0.75, 1.0, 2.0, 3.0, 4.0, 5.0]
+        ));
+        assert_eq!(stations([0.0, 5.0], &knots, 20, 90).len(), 21);
+        assert!(near(
+            &stations([0.0, 5.0], &knots, 2, 4),
+            &[0.0, 0.5, 1.0, 3.0, 5.0]
+        ));
     }
 
     /// No angle on the axis, none a hair before the start, and no direction from a point on the axis.

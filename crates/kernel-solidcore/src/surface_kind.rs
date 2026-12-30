@@ -736,42 +736,83 @@ pub fn faces_about_axis(b: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Resul
     solidcore_ops::axial_section::spread_about_axis(arr(on), arr(dir), &points, &normals).ok_or_else(|| fail("an axis or point that is not usable"))
 }
 
-/// The greatest angle about the line through `on` along `axis` (radians, right-hand rule, from the
-/// side `towards` lies on, up to a whole turn) at which `b` stops rising: at a vertex, along an exact
-/// edge or inside an exact face ([`solidcore_ops::axial_section::AxialTurn`]). 0 when nothing of it
-/// lies off the axis. A body across the side it is measured from is counted by those places too, not
-/// as a whole turn. An edge is searched from 96 steps and a curved face from 16 each way, so a bump
-/// narrower than a step can be missed.
+/// The fewest and the most steps [`farthest_turn_about`] searches an edge from.
+const TURN_EDGE_STEPS: [usize; 2] = [96, 4096];
+/// Those it searches a curved face from, each way.
+const TURN_FACE_STEPS: [usize; 2] = [16, 256];
+
+/// How far `b` goes round the line through `on` along `axis` from the side `towards` lies on: the
+/// greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact face
+/// stops rising ([`solidcore_ops::axial_section::AxialTurn`]). 0 when nothing of it lies off the axis.
+///
+/// A whole turn when a curved face crosses that side, or an edge that is curved or beside a curved
+/// face does: it goes all the way up to it. A flat face with straight edges across it counts by its
+/// corners. A whole turn too when an edge or a face can't be read, so the answer is never short for it.
+///
+/// Edges are searched from 96 steps and curved faces from 16 each way, or from 4 a knot span where
+/// that is more, up to 4096 and 256: a bump narrower than a step can be missed.
 ///
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a mesh body and for an axis or point that is not usable; a stop.
 pub fn farthest_turn_about(b: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    use solidcore_ops::axial_section::{AxialTurn, WHOLE, stations};
     let fail = |why: &str| KernelError::Failed(format!("how far a body goes round an axis: {why}"));
     if b.is_mesh() {
         return Err(fail("a mesh body"));
     }
-    let turn =
-        solidcore_ops::axial_section::AxialTurn::new(arr(on), arr(axis), arr(towards)).ok_or_else(|| fail("an axis or point that is not usable"))?;
+    let turn = AxialTurn::new(arr(on), arr(axis), arr(towards)).ok_or_else(|| fail("an axis or point that is not usable"))?;
     let mut far = (0..b.vertex_count()).filter_map(|v| turn.turn_to(arr(b.vertex_point(v)?))).fold(0.0, f64::max);
+    let record = b.record();
+    let curved: Vec<usize> = (0..record.faces.len())
+        .filter(|f| record.faces.get(*f).is_some_and(|f| !matches!(f.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })))
+        .collect();
+    let beside: std::collections::BTreeSet<usize> = curved.iter().flat_map(|face| face_edge_indices(b, *face)).collect();
+    let [least, most] = TURN_EDGE_STEPS;
     for edge in 0..b.edge_count() {
-        // The angle only rises or only falls along a straight edge.
-        if let Some(curve) = b.edge_curve(edge).filter(|c| c.kind() != crate::EdgeCurveKind::Line) {
-            far = turn.along_curve(curve.interval(), |t| curve.point(t).map(arr)).map_or(far, |a| far.max(a));
+        let Some(curve) = b.edge_curve(edge) else { return Ok(WHOLE) };
+        // A straight edge between flat faces has its ends to say.
+        if curve.kind() == crate::EdgeCurveKind::Line && !beside.contains(&edge) {
+            continue;
+        }
+        let exact = curve.exact();
+        let knots = match exact.as_ref().map(|e| e.parameters()) {
+            Some(Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) => knots.as_slice(),
+            _ => &[],
+        };
+        let from = stations(curve.interval(), knots, least, most);
+        far = turn.along_curve(&from, |t| curve.point(t).map(arr)).map_or(far, |a| far.max(a));
+        if far >= WHOLE {
+            return Ok(WHOLE);
         }
     }
-    let record = b.record();
-    for (face, held) in record.faces.iter().enumerate() {
-        // Nor does it stop rising inside a flat face.
-        if matches!(held.surface, Surface::Plane { .. }) {
-            continue;
+    let [least, most] = TURN_FACE_STEPS;
+    for face in curved {
+        let Some(held) = record.faces.get(face) else { continue };
+        let Ok(surface) = ExactSurface::of(record, face) else { return Ok(WHOLE) };
+        let [u, v] = surface.domain();
+        if !u.iter().chain(&v).all(|x| x.is_finite()) {
+            return Ok(WHOLE);
         }
-        let Ok(surface) = ExactSurface::of(record, face) else { continue };
-        if !surface.domain().iter().flatten().all(|x| x.is_finite()) {
-            continue;
+        let (u_knots, v_knots): (&[f64], &[f64]) = match held.nurbs.as_deref().unwrap_or(&held.surface) {
+            Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. } => (u_knots, v_knots),
+            _ => (&[], &[]),
+        };
+        let (us, vs) = (stations(u, u_knots, least, most), stations(v, v_knots, least, most));
+        let Some((tops, crossings)) = turn.over_surface([&us, &vs], |uv| surface.point(uv).ok()) else { return Ok(WHOLE) };
+        // On the face, not only on its surface; a place that can't be told counts as on it.
+        let on_face = |[x, y, z]: [f64; 3]| match b.point_lies_on_face(face, Vec3::new(x, y, z), record.tolerance) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Err(_) => Ok(true),
+            Ok(found) => Ok(found.is_some()),
+        };
+        for p in crossings {
+            if on_face(p)? {
+                return Ok(WHOLE);
+            }
         }
-        for (angle, [x, y, z]) in turn.over_surface(surface.domain(), |uv| surface.point(uv).ok()) {
-            if angle > far && b.point_lies_on_face(face, Vec3::new(x, y, z), record.tolerance)?.is_some() {
+        for (angle, p) in tops {
+            if angle > far && on_face(p)? {
                 far = angle;
             }
         }
@@ -968,6 +1009,29 @@ mod tests {
         let block = crate::box_solid(Vec3::new(-5.0, 10.0, 0.0), Vec3::new(5.0, 20.0, 3.0)).unwrap();
         assert!((round(&block) - (90.0 + 0.5_f64.det_atan2(1.0).to_degrees())).abs() < 1e-9, "{}", round(&block));
         assert!(farthest_turn_about(&ball, Vec3::ZERO, Vec3::Z, Vec3::Z).is_err());
+    }
+
+    /// Across the side it is measured from, a curved body goes a whole turn and a flat-sided one as
+    /// far as its corners: a cylinder with its centre 10 from Z at 350° whose seam is at 18.3°, off
+    /// that side; a ball there; a block whose corner (10, -5) is at 360° - atan(5/10). The half of the ball beyond
+    /// the plane at 0° doesn't cross it and starts there, up to 350° + 30° = 20°.
+    #[test]
+    fn a_curved_body_across_the_start_goes_a_whole_turn() {
+        let whole = std::f64::consts::TAU;
+        let round = |b: &Body| farthest_turn_about(b, Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let a = 350_f64.to_radians();
+        let centre = Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 0.0);
+        let plane = solidcore_record::Plane { origin: centre, x: Vec3::Y, y: -Vec3::X };
+        let circle = solidcore_record::Region2 { outer: solidcore_record::Loop2::circle(solidcore_record::Vec2::ZERO, 5.0), holes: Vec::new() };
+        let cylinder = crate::extrude(&plane, &[circle], 0.0, 12.0).unwrap().remove(0);
+        assert_eq!(round(&cylinder), whole);
+        let ball = crate::sphere(centre, 5.0).unwrap();
+        assert_eq!(round(&ball), whole);
+        let block = crate::box_solid(Vec3::new(5.0, -5.0, 0.0), Vec3::new(10.0, 5.0, 3.0)).unwrap();
+        assert!((round(&block) - (whole - 0.5_f64.det_atan2(1.0))).abs() < 1e-9, "{}", round(&block));
+        let near = crate::box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 0.0, 20.0)).unwrap();
+        let half = crate::boolean(&ball, &near, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!((round(&half) - 20_f64.to_radians()).abs() < 1e-6, "{}", round(&half).to_degrees());
     }
 
     /// Two like through holes of a plate are one group, a bigger one its own.

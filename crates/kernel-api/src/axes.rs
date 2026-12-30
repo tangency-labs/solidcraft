@@ -102,10 +102,11 @@ pub trait SurfaceAxes: Backend {
     /// How faces `faces` of `body` lie about the line through `on` along `dir`, sampled on their
     /// exact edges and surfaces.
     fn faces_about_axis(&self, body: &Self::Form, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread, Self::Error>;
-    /// The greatest angle about the line through `on` along `axis` (radians, right-hand rule, from
-    /// the side `towards` lies on, up to a whole turn) at which `body` stops rising: at a vertex,
-    /// along an exact edge or inside an exact face. A body across the side it is measured from is
-    /// counted by those places too, not as a whole turn.
+    /// How far `body` goes round the line through `on` along `axis` from the side `towards` lies on:
+    /// the greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact
+    /// face stops rising. A whole turn when a curved face, or an edge that is curved or beside one,
+    /// crosses that side, or when an edge or a face can't be read; a flat face with straight edges
+    /// across it counts by its corners.
     fn farthest_turn_about(&self, body: &Self::Form, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64, Self::Error>;
     /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
     /// `on`, evenly round it. `None` for a number that is not finite or a `dir` of no length.

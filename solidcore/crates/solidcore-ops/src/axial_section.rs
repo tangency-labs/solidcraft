@@ -7,6 +7,7 @@ use solidcore::geom::axial_section::{
     self as k, AxialPiece as KPiece, CommonAxis as KCommonAxis, Revolved as KRevolved,
 };
 use solidcore::geom::axial_turn::AxialTurn as KAxialTurn;
+pub use solidcore::geom::axial_turn::{stations, WHOLE};
 use solidcore::geom::vector3d::Vec3;
 use solidcore_record::brep::Surface;
 
@@ -262,28 +263,31 @@ impl AxialTurn {
         self.0.turn_to(vec(p))
     }
 
-    /// The greatest angle at which a curve stops rising, its ends not counted
-    /// ([`KAxialTurn::along_curve`]).
+    /// How far a curve goes between its ends ([`KAxialTurn::along_curve`]).
     pub fn along_curve(
         &self,
-        range: [f64; 2],
+        stations: &[f64],
         mut point: impl FnMut(f64) -> Option<[f64; 3]>,
     ) -> Option<f64> {
-        self.0.along_curve(range, |t| point(t).map(vec))
+        self.0.along_curve(stations, |t| point(t).map(vec))
     }
 
-    /// The places at which a surface stops rising, each with its angle
-    /// ([`KAxialTurn::over_surface`]).
+    /// How far a surface goes ([`KAxialTurn::over_surface`]): the places at which it stops rising,
+    /// each with its angle, and places at which it comes to a whole turn.
+    #[allow(clippy::type_complexity)]
     pub fn over_surface(
         &self,
-        domain: [[f64; 2]; 2],
+        stations: [&[f64]; 2],
         mut point: impl FnMut([f64; 2]) -> Option<[f64; 3]>,
-    ) -> Vec<(f64, [f64; 3])> {
-        let found = self.0.over_surface(domain, |uv| point(uv).map(vec));
-        found
+    ) -> Option<(Vec<(f64, [f64; 3])>, Vec<[f64; 3]>)> {
+        let found = self.0.over_surface(stations, |uv| point(uv).map(vec))?;
+        let triple = |p: Vec3| [p.x, p.y, p.z];
+        let tops = found
+            .tops
             .into_iter()
-            .map(|(angle, p)| (angle, [p.x, p.y, p.z]))
-            .collect()
+            .map(|(angle, p)| (angle, triple(p)))
+            .collect();
+        Some((tops, found.crossings.into_iter().map(triple).collect()))
     }
 }
 
