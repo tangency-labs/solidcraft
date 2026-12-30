@@ -584,11 +584,12 @@ impl Circle {
         }))
     }
 
-    /// How far `p` lies from the circle's axis.
+    /// How far `p` lies from the circle's axis: the length of the part of `p - centre` square to
+    /// the axis. (Taken as the difference of two squares, `|d|^2 - along^2`, it loses the radius to
+    /// rounding far along the axis: 1.29998 for a point 1e6 along a radius of 1.3.)
     fn off_axis(&self, p: Point3) -> f64 {
         let d = p - self.centre;
-        let along = d.dot(self.axis);
-        (d.dot(d) - along * along).max(0.0).sqrt()
+        (d - self.axis * d.dot(self.axis)).length()
     }
 
     /// The point and the direction of the edge `e`'s curve at the share `s` of its interval.
@@ -703,7 +704,26 @@ const CLEAR: f64 = 0.01;
 
 #[cfg(test)]
 mod tests {
-    use super::smooth_place;
+    use super::{smooth_place, Circle};
+    use crate::math::{Point3, Vec3};
+
+    /// A point on the cylinder through a circle of radius 1.3 about +Z, a million along the axis,
+    /// lies the radius from the axis, to rounding: (0.5, 1.2) is 1.3 from it, the square of its
+    /// distance being 0.25 + 1.44 = 1.69. The difference of the squares, 1e12 + 1.69 - 1e12, gave
+    /// the distance as 1.29998.
+    #[test]
+    fn a_point_far_along_the_axis_lies_the_radius_from_it() {
+        let circle = Circle {
+            centre: Point3::new(0.0, 0.0, 0.0),
+            radius: 1.3,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let off = circle.off_axis(Point3::new(0.5, 1.2, 1.0e6));
+        assert!(
+            (off - circle.radius).abs() <= 1e-12 * circle.radius,
+            "{off}"
+        );
+    }
 
     /// The vertex goes to the quarter farthest from the corners, and nowhere where each has one
     /// or there is none.
