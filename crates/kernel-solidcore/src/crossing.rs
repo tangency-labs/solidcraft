@@ -2,11 +2,13 @@
 //! a kernel that does not read solidcore's record: written by the kernel that holds it, read by the
 //! one an operation is sent to, and its faces and edges matched to the body's own indices by the
 //! ids that cross with it. Nothing is matched by its shape, and what a crossing did not keep is
-//! named.
+//! named. The other way round, solidcore reads a body its kernel gives no record of ([`record_of`]).
 
+use solidcore_record::brep::Brep;
 use solidcraft_kernel_api::{BackendError, HandedOver, HeldKernel, Imported, Item, NeutralBody, NotKept};
 
 use crate::body::{Body, RecordCell};
+use crate::held::HeldCell;
 use crate::{KernelError, Result};
 
 /// A body another kernel read from the neutral model.
@@ -27,13 +29,36 @@ pub(crate) struct Crossed {
 pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Crossed>> {
     let given = match &body.record {
         RecordCell::Held(cell) => match cell.body.to_neutral() {
-            Some(given) => by_index(given.map_err(failed)?, cell.numbering())?,
+            Some(given) => by_index(given.map_err(failed)?, cell.numbering_or_why()?)?,
             None => return Ok(None),
         },
         RecordCell::Ready(_) | RecordCell::Moved(_) => crate::neutral::to_neutral(body)?,
     };
     let Some(read) = solidcraft_kernel_api::asked::bypassed(|| kernel.from_neutral(&given)) else { return Ok(None) };
     matched(given, read.map_err(failed)?, body.face_count(), body.edge_count()).map(Some)
+}
+
+/// The record solidcore makes of the body `cell` holds, from the neutral model its kernel writes, and
+/// what did not cross whole, by the body's indices. `None` where the kernel does not write the model.
+/// The kernel may write the model in any order: the record is put in the order of the body's topology
+/// ([`crate::own_order`]), whose numbers its history and names use, maybe before this.
+///
+/// # Errors
+/// The writing or the reading failed, or the record is not the body its kernel's topology gives.
+pub(crate) fn record_of(cell: &HeldCell) -> Result<Option<(Brep, Vec<NotKept>)>> {
+    let Some(given) = cell.body.to_neutral() else { return Ok(None) };
+    let given = by_index(given.map_err(failed)?, cell.numbering_or_why()?)?;
+    let own = cell.topology().ok_or_else(|| KernelError::Invalid("a body written in the neutral model has no topology".into()))?;
+    let read = crate::neutral::from_neutral(&given)?;
+    let of = |what: &str, pairs: &[(u64, u64)], count: usize| -> Result<Vec<u32>> {
+        let past = |_| KernelError::Invalid(format!("a body read from the neutral model has more {what}s than a record holds"));
+        one_each(what, pairs, count)?.into_iter().map(|i| u32::try_from(i).map_err(past)).collect()
+    };
+    let (faces, edges) = (of("face", &read.faces, own.faces.len())?, of("edge", &read.edges, own.edges.len())?);
+    let record = crate::own_order::in_own_order(read.body.record().clone(), own, &faces, &edges)?;
+    let mut not_kept = given.not_kept;
+    not_kept.extend(read.not_kept);
+    Ok(Some((record, not_kept)))
 }
 
 /// A kernel's failure to write or read a body, a stop kept as one: it says nothing of the body.

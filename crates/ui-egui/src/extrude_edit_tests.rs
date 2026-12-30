@@ -1295,6 +1295,31 @@ fn a_click_on_the_base_dot_keeps_the_sides() {
     }
 }
 
+/// With the arrows at 200 % (#38924), a press beside the base dot, past its usual reach and the
+/// arrow's (6 points each) but inside both larger ones (12), takes one of the two, on every side.
+#[test]
+fn a_press_beside_the_larger_base_dot_takes_the_dot_or_the_arrow() {
+    for offset in [egui::vec2(8.0, 8.0), egui::vec2(8.0, -8.0), egui::vec2(-8.0, 8.0), egui::vec2(-8.0, -8.0)] {
+        for (scale, taken) in [(1.0, false), (2.0, true)] {
+            let mut h = make(json!({"distance":"10 mm"}));
+            h.app.preferences.drag_arrow_scale = scale;
+            open(&mut h);
+            let at = crate::scenario::handle_at("base_dot").expect("the base dot") + offset;
+            h.app.synthetic.push(egui::Event::PointerMoved(at));
+            h.frames(2);
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: h.app.synthetic_mods,
+            });
+            h.frames(2);
+            let held = ["sc_base_dot", "sc_manipulator"].map(|id| h.ctx.is_being_dragged(egui::Id::unique(id)));
+            assert_eq!(held.contains(&true), taken, "at {scale}, {offset:?} from the dot: {held:?}");
+        }
+    }
+}
+
 /// The texts painted in the main value box in the view, left to right.
 fn value_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
