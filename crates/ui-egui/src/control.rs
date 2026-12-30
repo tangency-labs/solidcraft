@@ -479,16 +479,22 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
-/// they were: its client puts back only the design.
+/// can send the steps one by one instead. A dry run (`discard` or `dry_run`) leaves the user's
+/// library picks as they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
-    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
-    let outcome = checked_batch(app, q);
+    let dry = q.discard || q.dry_run;
+    holding_picks(app, dry, |app| checked_batch(app, q))
+}
+
+/// What `run` answers, with the user's library picks as they were before it when it is `dry`.
+fn holding_picks<T>(app: &mut SolveApp, dry: bool, run: impl FnOnce(&mut SolveApp) -> T) -> T {
+    let held = dry.then(|| crate::library_picks::Held::of(&app.preferences));
+    let answer = run(app);
     if let Some(held) = held {
         held.put_back(&mut app.preferences);
         crate::library_picks::sync(&mut app.session, &app.preferences);
     }
-    outcome
+    answer
 }
 
 /// [`batch`], its picks held.
@@ -1497,8 +1503,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
             Err(e) => err(e),
         },
         "engine.execute" | "command" => with(p, |q: params::Execute| {
-            let id = q.command.clone();
-            wrap(execute(app, &id, q.params()))
+            let (id, dry) = (q.command.clone(), q.dry_run);
+            wrap(holding_picks(app, dry, |app| execute(app, &id, q.params())))
         }),
         "engine.batch" => with(p, |q| batch(app, q)),
         "ui.agent_cursor" => ui_agent_cursor(app, p),
@@ -3036,7 +3042,12 @@ fn dispatch_background(
         "ui.view" => with(p, |q: params::View| ui_view_background(session, cam, bg, q)),
         "engine.execute" | "command" => with(p, |q: params::Execute| {
             let id = q.command.clone();
-            wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params()))
+            let held = q.dry_run.then(|| crate::library_picks::Held::of(bg.preferences));
+            let result = execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params());
+            if let Some(held) = held {
+                held.put_back(bg.preferences);
+            }
+            wrap(result)
         }),
         "engine.batch" => with(p, |q: params::Batch| batch_background(session, cam, big_operation, sketch_last_views, bg, q)),
         "engine.script" => script_background(session, cam, big_operation, sketch_last_views, bg, p),
@@ -3317,7 +3328,7 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
+    let held = (q.discard || q.dry_run).then(|| crate::library_picks::Held::of(bg.preferences));
     let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
     });

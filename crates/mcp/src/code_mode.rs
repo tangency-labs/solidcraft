@@ -33,7 +33,7 @@ use solidcraft_engine::schema::ParamCheck;
 use crate::Options;
 use crate::backend::Backend;
 use crate::own_steps::OwnSteps;
-use crate::tools::{CallContext, Expect, Undo, evaluate_expect, exec, step_after, step_before, text_result};
+use crate::tools::{CallContext, Expect, Undo, evaluate_expect, exec_step, step_after, step_before, text_result};
 
 /// The script's thread: QuickJS's stack limit sits well inside it.
 const WORKER_STACK: usize = 16 * 1024 * 1024;
@@ -232,7 +232,7 @@ fn command(
     // Mark before executing because commands such as `sketch.edit` can mutate session state
     // (closing an active sketch) before returning an error, and a JS catch clears `steps.failed`.
     steps.attempted_write |= !is_pure_read(id);
-    let result = exec(b, id, params.clone());
+    let result = exec_step(b, id, params.clone(), mode.dry_run);
     steps.own.ran(b, id, result.is_ok());
     let reply = match result {
         Ok(r) => r,
