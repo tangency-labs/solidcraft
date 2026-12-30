@@ -7649,30 +7649,34 @@ fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
     assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
 }
 
-/// Two fixed points 24 apart, `a` at (-12, 0) and `b` at (12, 0), and a point `p` at (0, 0)
-/// dimensioned from both (in the order `order` gives) with `d`, solved, then both distances
-/// edited to `to`: the sketch as the edit leaves it, its report, and `p`.
-fn midway_between_two_points(d: f64, to: f64, order: [usize; 2]) -> (Sketch, SolveReport, usize) {
+/// Two fixed points at (-`half`, 0) and (`half`, 0), and a point `p` at (0, 0) dimensioned
+/// `half` from both (in the order `order` gives), solved: the sketch, its driving values and `p`.
+fn midway_between_two_points(half: f64, order: [usize; 2]) -> (Sketch, DrivingValues, usize) {
     use ConstraintKind::*;
     let mut sk = Sketch::new();
-    let ends = [sk.add_point(v(-12.0, 0.0), None).unwrap(), sk.add_point(v(12.0, 0.0), None).unwrap()];
+    let ends = [sk.add_point(v(-half, 0.0), None).unwrap(), sk.add_point(v(half, 0.0), None).unwrap()];
     let p = sk.add_point(v(0.0, 0.0), None).unwrap();
     for e in ends {
         sk.add_constraint(Fix { p: e }, None).unwrap();
     }
     for k in order {
-        sk.add_constraint(Distance { p: ends[k], q: p, value: d }, None).unwrap();
+        sk.add_constraint(Distance { p: ends[k], q: p, value: half }, None).unwrap();
     }
     let rep = solve(&mut sk);
     assert!(rep.ok(), "{rep:?}");
     let old = sk.driving_values();
+    (sk, old, p)
+}
+
+/// The sketch of [`midway_between_two_points`] with both distances edited to `to`, solved from
+/// its driving values `old`.
+fn both_distances_to(sk: &mut Sketch, old: &DrivingValues, to: f64) -> SolveReport {
     for c in &mut sk.constraints {
-        if let Distance { value, .. } = &mut c.kind {
+        if let ConstraintKind::Distance { value, .. } = &mut c.kind {
             *value = to;
         }
     }
-    let rep = solve_after_value_edit(&mut sk, &old);
-    (sk, rep, p)
+    solve_after_value_edit(sk, old)
 }
 
 /// #44755: at 12 from both points, `p` is where the two circles of radius 12 touch, the one
@@ -7689,16 +7693,74 @@ fn midway_between_two_points(d: f64, to: f64, order: [usize; 2]) -> (Sketch, Sol
 fn a_point_where_two_distances_touch_moves_off_their_line_when_both_grow() {
     for order in [[0, 1], [1, 0]] {
         for (to, y) in [(12.001_f64, (12.001_f64 * 12.001 - 144.0).sqrt()), (13.0, 5.0)] {
-            let (sk, rep, p) = midway_between_two_points(12.0, to, order);
+            let (mut sk, old, p) = midway_between_two_points(12.0, order);
+            let rep = both_distances_to(&mut sk, &old, to);
             assert!(rep.ok(), "{to}, {order:?}: {rep:?}");
             let at = sk.points[p].pos;
             let held = SOLVE_TOLERANCE * to / y;
             assert!(at.x.abs() < SOLVE_TOLERANCE && (at.y - y).abs() < held, "{to}, {order:?}: {at:?}, not (0, {y})");
         }
-        let (sk, rep, p) = midway_between_two_points(12.0, 11.999, order);
+        let (mut sk, old, p) = midway_between_two_points(12.0, order);
+        let rep = both_distances_to(&mut sk, &old, 11.999);
         assert!(!rep.ok(), "{order:?}: {rep:?}");
         assert_eq!(sk.points[p].pos, v(0.0, 0.0), "{order:?}");
     }
+}
+
+/// The same with the fixed points at (±10000, 0), far from the point between them: the step off
+/// the line reads the residuals' second differences over a step taken from the largest
+/// coordinate they read, the fixed points' too. Taken from the point's own coordinates, near 0,
+/// the step's square was below the rounding of the squared distances, and the edit was refused.
+/// At 10000.001 the point goes to (0, √(10000.001² − 10000²)) = (0, 4.47213596), at 10001 to
+/// (0, √20001); its height is held to the tolerance times d/y, as above. At 9999.999: refused.
+#[test]
+fn a_point_where_two_distances_touch_far_from_their_points_moves_off_their_line() {
+    for (to, y) in [(10_000.001_f64, (10_000.001_f64 * 10_000.001 - 1e8).sqrt()), (10_001.0, 20_001.0_f64.sqrt())] {
+        let (mut sk, old, p) = midway_between_two_points(10_000.0, [0, 1]);
+        let rep = both_distances_to(&mut sk, &old, to);
+        assert!(rep.ok(), "{to}: {rep:?}");
+        let at = sk.points[p].pos;
+        let held = SOLVE_TOLERANCE * to / y;
+        assert!(at.x.abs() < SOLVE_TOLERANCE && (at.y - y).abs() < held, "{to}: {at:?}, not (0, {y})");
+    }
+    let (mut sk, old, p) = midway_between_two_points(10_000.0, [0, 1]);
+    let rep = both_distances_to(&mut sk, &old, 9_999.999);
+    assert!(!rep.ok(), "{rep:?}");
+    assert_eq!(sk.points[p].pos, v(0.0, 0.0));
+}
+
+/// A cancelled solve stops at once ([`crate::cancel`]), also while it samples the residuals to
+/// step off a turning point: the solver checks the token before every trial step. So the edit
+/// from where two distances touch (12 to 13), cancelled at the n-th check of its token, has made
+/// at most one trial step (of the point's two coordinates) more than when cancelled at the
+/// check before, for every n until it is no longer cancelled before its last step; such a
+/// solve that fails leaves the point where it was. (One solve, not repeated without the seed,
+/// which the cancel would stop at another point of its work.)
+#[test]
+fn a_solve_cancelled_while_it_steps_off_a_turning_point_stops_at_once() {
+    use crate::solver::lm_trial_copies;
+    let run = |token: Option<crate::cancel::CancelToken>| {
+        let (mut sk, old, p) = midway_between_two_points(12.0, [0, 1]);
+        let _ = lm_trial_copies::take();
+        let rep = seeded(true, || match &token {
+            Some(token) => crate::cancel::within(token, || both_distances_to(&mut sk, &old, 13.0)),
+            None => both_distances_to(&mut sk, &old, 13.0),
+        });
+        (lm_trial_copies::take().0, rep, sk.points[p].pos)
+    };
+    let (all, rep, _) = run(None);
+    assert!(rep.ok() && all > 0, "{rep:?}");
+    let mut before = 0;
+    for n in 1..=100_000 {
+        let (made, rep, at) = run(Some(crate::cancel::CancelToken::after_polls(n)));
+        assert!(made <= before + 2, "cancelled at check {n}: {made} values stepped, {before} at the check before");
+        if made == all {
+            return;
+        }
+        assert!(rep.ok() || at == v(0.0, 0.0), "cancelled at check {n}: {rep:?} {at:?}");
+        before = made;
+    }
+    panic!("never reached the uncancelled solve's {all} stepped values");
 }
 
 /// Two circles of radius 12 about fixed centres (-12, 0) and (12, 0) touch at the origin, and a

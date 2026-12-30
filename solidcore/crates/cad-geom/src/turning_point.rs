@@ -78,10 +78,11 @@ pub fn moving(null: &[Vec<f64>], moved: &[bool]) -> Vec<Vec<f64>> {
     orthonormalize(&projections, dim)
 }
 
-/// The step `h` of the second differences along a direction of unit length, at coordinates up to
-/// `size` (at least 1): the fourth root of the double's precision of it. It balances the rounding
-/// of the residuals, which the difference divides by `h²`, against the difference's own error, of
-/// order `h²`.
+/// The step `h` of the second differences along a direction of unit length, for residuals
+/// computed from coordinates up to `size` (at least 1), the fixed ones they read as well as those
+/// that move: the fourth root of the double's precision of it. It balances the rounding of the
+/// residuals, which the difference divides by `h²`, against the difference's own error, of order
+/// `h²`.
 pub fn difference_step(size: f64) -> f64 {
     f64::EPSILON.sqrt().sqrt() * size.max(1.0)
 }
@@ -137,9 +138,9 @@ pub fn bend_form(
 }
 
 /// What rounding can make of [`bend`] for second differences over a step `h` of residuals
-/// computed from coordinates up to `size`: each residual off by up to `8 ε size` (the few
-/// operations of a constraint's residual), the three of a second difference by four times that,
-/// divided by `h²`, and weighted by the residuals' sizes.
+/// computed from coordinates up to `size` (as for [`difference_step`], fixed ones included): each
+/// residual off by up to `8 ε size` (the few operations of a constraint's residual), the three of
+/// a second difference by four times that, divided by `h²`, and weighted by the residuals' sizes.
 pub fn bend_rounding(here: &[f64], size: f64, h: f64) -> f64 {
     let rounding = 8.0 * f64::EPSILON * size.max(1.0);
     let weight: f64 = here.iter().map(|r| r.abs()).sum();

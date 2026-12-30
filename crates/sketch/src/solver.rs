@@ -2680,7 +2680,9 @@ fn lm_compute(
 /// the points go up, or right where they move less than half as much up as across
 /// ([`turning_point::direction`]). The directions are those that move the variables the
 /// unaccepted rows read, each the shortest move for what it does to them, so that what the
-/// constraints leave free moves as little as it can.
+/// constraints leave free moves as little as it can. The second differences are taken over a
+/// step scaled to the largest coordinate the residuals read, the constants' too ([`read_size`]):
+/// the scale their rounding has.
 ///
 /// A sketch edited from where its constraints only just hold starts at such a point: a point
 /// midway between two fixed points, at half their spacing from both, has no first-order move
@@ -2688,7 +2690,8 @@ fn lm_compute(
 /// with `x` moved there; `None`, with `x` as it was, where the residuals bend no such way (the
 /// sum of squares is least there: the constraints conflict), where the component has more
 /// variables than the rank analysis takes ([`redundancy::MAX_REDUNDANCY_VARS`]) or more
-/// directions than the eigen solve takes ([`MAX_EIGEN`]), or once `budget` runs out.
+/// directions than the eigen solve takes ([`MAX_EIGEN`]), once `budget` runs out, or once the
+/// solve is cancelled (the token is checked before each evaluation).
 fn turn_off(
     sk: &Sketch,
     lay: &Layout,
@@ -2708,7 +2711,7 @@ fn turn_off(
     }
     let jacobian_work =
         n.saturating_mul(n).saturating_mul(r.len()).saturating_add(evaluation_work.saturating_mul(n.saturating_mul(2).saturating_add(1)));
-    if !within_budget(budget, jacobian_work) {
+    if cancelled() || !within_budget(budget, jacobian_work) {
         return None;
     }
     let (_, j, owner) = local_system(sk, lay, blocks, x, col, n);
@@ -2734,12 +2737,12 @@ fn turn_off(
     if directions.is_empty() || directions.len() > MAX_EIGEN {
         return None;
     }
-    let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
+    let size = read_size(sk, lay, blocks, x);
     let h = turning_point::difference_step(size);
     let mut saved = Vec::new();
     // The residuals a step `t` along `d` from `x`, which is put back as it was.
     let mut at = |x: &mut [f64], d: &[f64], t: f64| -> Option<Vec<f64>> {
-        if !within_budget(budget, evaluation_work) {
+        if cancelled() || !within_budget(budget, evaluation_work) {
             return None;
         }
         let step: Vec<f64> = d.iter().map(|v| v * t).collect();
@@ -2773,7 +2776,7 @@ fn turn_off(
     let mut step: Vec<f64> = e.iter().map(|v| v * t).collect();
     let mut saved = Vec::new();
     while max_abs(&step) > f64::EPSILON * size {
-        if !within_budget(budget, evaluation_work) {
+        if cancelled() || !within_budget(budget, evaluation_work) {
             return None;
         }
         take_step(x, vars, &step, &mut saved);
@@ -2788,6 +2791,33 @@ fn turn_off(
         }
     }
     None
+}
+
+/// The largest coordinate, or radius, `blocks` read at `x`, the constants' as well as the
+/// unknowns' (at least 1): the scale their residuals are rounded at. A free point near the origin
+/// held at distances from points 10000 away has residuals rounded at 10000, not at its own
+/// coordinates.
+fn read_size(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &[f64]) -> f64 {
+    let s = State { sk, lay, x };
+    let mut size = 1.0_f64;
+    for (b, _) in blocks {
+        for r in block_refs(sk, b) {
+            let points = match r {
+                Ref::Point(p) => vec![p],
+                Ref::Curve(c) | Ref::Line(c) | Ref::Round(c) => {
+                    let Some(curve) = sk.curves.get(c) else { continue };
+                    if matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }) {
+                        size = size.max(s.round(c).1.abs());
+                    }
+                    curve.kind.point_ids()
+                }
+            };
+            for p in points {
+                size = size.max(crate::loci::mag(s.p(p)));
+            }
+        }
+    }
+    size
 }
 
 /// Whether the work this solve runs for was cancelled ([`crate::cancel`]).
