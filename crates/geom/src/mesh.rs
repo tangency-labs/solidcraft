@@ -75,21 +75,6 @@ impl Aabb3 {
         }
         Aabb3 { min: self.min.min(o.min), max: self.max.max(o.max) }
     }
-    /// Can points of either box reach farther than `tol` inside the other?
-    /// If one interval contains the other, retain the pair. Otherwise the
-    /// width of their overlap bounds the depth through the facing ends.
-    #[must_use]
-    pub fn may_penetrate(&self, other: &Self, tol: f64) -> bool {
-        let shallow =
-            |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| lo_a <= lo_b && hi_a <= hi_b && solidcraft_math::interval::round_up(hi_a - lo_b) <= tol;
-        ![
-            (self.min.x, self.max.x, other.min.x, other.max.x),
-            (self.min.y, self.max.y, other.min.y, other.max.y),
-            (self.min.z, self.max.z, other.min.z, other.max.z),
-        ]
-        .into_iter()
-        .any(|(a0, a1, b0, b1)| shallow(a0, a1, b0, b1) || shallow(b0, b1, a0, a1))
-    }
     pub fn center(&self) -> Vec3 {
         if self.is_empty() { Vec3::ZERO } else { (self.min + self.max) * 0.5 }
     }

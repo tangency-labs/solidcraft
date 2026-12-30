@@ -3399,7 +3399,6 @@ crates/math/src/rigid.rs:Rigid3::axis_placement cross=1,vector_fn=2
 crates/math/src/rigid.rs:Rigid3::farthest_off components=2
 crates/math/src/rigid.rs:Rigid3::frame cross=1,dot=1,unit=2
 crates/math/src/rigid.rs:Rigid3::matrix vector_fn=1
-crates/math/src/rigid.rs:Rigid3::on_surface cross=1,normalized=1
 crates/math/src/rigid.rs:Rigid3::seen_apart distance=1
 crates/math/src/rigid.rs:Rigid3::vector components=5
 crates/math/src/rigid_match.rs:Reference::checked vector_fn=2

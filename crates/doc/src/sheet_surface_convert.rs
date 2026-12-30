@@ -52,6 +52,7 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
+use scx_num::frame::Frame;
 use solidcraft_geom::prelude::*;
 use solidcraft_math::det::DetMath;
 use solidcraft_values::wire::Arr;
@@ -66,6 +67,7 @@ use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
+use crate::scx_values::{sv, xp, xv};
 use crate::sheet::FlatWork;
 
 use crate::sheet::{BendReliefShape, ReliefShape};
@@ -3740,6 +3742,19 @@ fn moved_at_most(panel: &Panel, was: &Rigid3, is: &Rigid3) -> f64 {
     panel.region.outer.segs.iter().map(far).fold(0.0, f64::max)
 }
 
+/// How far off square to a surface (the slope) the way along it may run in [`surface_frame`].
+const OFF_SQUARE: f64 = 1e-9;
+
+/// The frame at `origin` that runs along `way` on a surface facing `out`: its axes are `way` made
+/// unit length, `out` × `way` and `out`, by scx's [`Frame`]. `None` when either has no length, or
+/// `way` is not square to `out` (scx would take the part of it that is).
+fn surface_frame(origin: Vec3, way: Vec3, out: Vec3) -> Option<Rigid3> {
+    let frame = Frame::new(xp(origin), xv(out), xv(way))?;
+    let seen = frame.dir_to_local(xv(way));
+    let square = seen.z.abs() <= OFF_SQUARE * seen.x;
+    square.then(|| Rigid3 { x: sv(frame.x().as_vec()), y: sv(frame.y().as_vec()), z: sv(frame.z().as_vec()), shift: origin })
+}
+
 /// The panels' `places`, each moved so that the sheet runs on smoothly across every seam: from the
 /// panel of each piece [`fold_onto`] folds it from, which stays, along the seams and bends. A bend
 /// carries the panel past it as it lies.
@@ -3747,7 +3762,7 @@ fn joined_places(panels: &[Panel], joints: &[Joint], places: &[Rigid3]) -> Vec<R
     let frame = |an: &Anchor, place: &Rigid3| -> Option<Rigid3> {
         let surface = &panels.get(an.panel)?.surface;
         let (at, out) = (chart_point(surface, place, an.origin), chart_out(surface, place, an.origin));
-        Rigid3::on_surface(at, chart_way(surface, place, an.origin, an.dir), out)
+        surface_frame(at, chart_way(surface, place, an.origin, an.dir), out)
     };
     let mut roots: Vec<(usize, &Panel, Vec3)> = panels.iter().enumerate().zip(places).map(|((i, p), at)| (i, p, at.shift)).collect();
     roots.sort_by(|(_, p, a), (_, q, b)| {
@@ -6947,6 +6962,22 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    /// The frame runs along the way whatever its length, and faces out; a way of no length, along
+    /// the normal, or leaning off the surface has none.
+    #[test]
+    fn a_surface_frame_runs_along_the_way_and_faces_out() {
+        use super::{Vec3, surface_frame};
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let frame = surface_frame(at, Vec3::new(4.0, 0.0, 0.0), Vec3::Z).unwrap();
+        assert_eq!((frame.x, frame.y, frame.z), (Vec3::X, Vec3::Y, Vec3::Z));
+        assert_eq!(frame.shift, at);
+        for way in [Vec3::ZERO, Vec3::Z, Vec3::new(1.0, 0.0, 1.0), Vec3::new(4.0, 0.0, 4e-8)] {
+            assert!(surface_frame(at, way, Vec3::Z).is_none(), "{way:?}");
+        }
+        // Off square by a rounding of the body's numbers: taken.
+        assert!(surface_frame(at, Vec3::new(4.0, 0.0, 4e-12), Vec3::Z).is_some());
+    }
+
     /// A convert refused at a joint names the edge by its point and faces and says what to do,
     /// never the joint's index in the sheet (#33844: "joint 69: a rip's edge runs against its
     /// panel's outline").
