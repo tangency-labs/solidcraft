@@ -1143,6 +1143,8 @@ fn the_kept_list_measures_again_beside_the_window_and_shows_no_old_number() {
     h.app.run("measurement.add", json!({"name": "To the stop", "value": "distance", "items": items})).unwrap();
     crate::kept_measurements::settle(&mut h);
     assert_painted(&mut h, &["KEPT (4)", "To the stop", "0.300 mm"], &["About 0.300 mm"]);
+    let text = painted_text(&mut h);
+    assert_eq!(text.iter().filter(|s| *s == "0.300 mm").count(), 2, "Stop gap and To the stop: {text:?}");
 
     // A number read off the display mesh is only about right, as the farthest points of these two
     // are, from the plate's corner [60, 0, 0] to the stop's [70.3, 40, 10]: √(10.3² + 40² + 10²).
