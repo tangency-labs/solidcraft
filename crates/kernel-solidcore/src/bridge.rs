@@ -247,7 +247,7 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
         let mut edges: Vec<usize> = beside.iter().map(|&(e, _)| e).collect();
         edges.sort_unstable();
         edges.dedup();
-        let smooth = smooth_all_along(body, &edges, angle)?;
+        let smooth = crate::watch::under_stop(|| smooth_all_along(body, &edges, angle))?;
         chain.extend(beside.into_iter().filter(|(e, to)| smooth.contains(e) && joined.insert(*to)).map(|(_, to)| to));
     }
     Ok(chain)
