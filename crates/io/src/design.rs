@@ -1990,6 +1990,22 @@ pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
     DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
 }
 
+/// The model a design file (`bytes`) keeps, this build's or another's, as the kernel this is called on
+/// computed it: what a rebuild on another kernel is compared with. `None` for a file that keeps none
+/// of that kernel, and for a signed one, whose signature does not cover it.
+pub fn read_kept_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
+    if reader.has_provenance() || !reader.has_model_cache() {
+        return None;
+    }
+    let document = reader.reader.document(max_design()).ok()?;
+    let (manifest, _) = native_cache::read_manifest(&mut reader.reader, &document).ok()?;
+    native_cache::decode_geometry(&mut reader.reader, manifest).ok()
+}
+
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
 /// whether it is signed, its provenance records and, when asked, the signature check, all from
 /// one reading of the file.

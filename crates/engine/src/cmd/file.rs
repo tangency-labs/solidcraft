@@ -2974,7 +2974,7 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
         }));
     }
     let read_only = bool_(p, "read_only").unwrap_or(false);
-    let read = super::open_on_kernel::on_its_kernel(|on| ReadDesign::read(s, p, path, on))?;
+    let read = super::open_on_kernel::on_its_kernel(|| super::open_on_kernel::kept_in(path), |on| ReadDesign::read(s, p, path, on))?;
     let (opened, file) = read;
     // What the open keeps and compares is of the design's own kernel too.
     let runs_on = opened.doc.runs_on.clone();
@@ -4653,7 +4653,8 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         reuse: bool,
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
-        super::open_on_kernel::on_its_kernel(|on| Self::opened_container_on(bytes, path, validation, reuse, on))
+        let saved = || solidcraft_io::read_kept_model(bytes);
+        super::open_on_kernel::on_its_kernel(saved, |on| Self::opened_container_on(bytes, path, validation, reuse, on))
     }
 
     /// [`Self::opened_container_at`], built to run on `on`, whose work this is.

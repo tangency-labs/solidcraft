@@ -121,8 +121,52 @@ fn a_design_opens_on_the_designs_kernel_or_whole_on_solidcore() {
         let steps: Vec<(u64, bool)> = instead.steps.iter().map(|step| (step.feature, step.why.contains("probe"))).collect();
         assert_eq!((s.doc.runs_on.name(), instead.kernel, steps), (Some("solidcore"), "probe", vec![(s.doc.features[1].id, true)]), "{way}");
         assert_eq!((not_the_probes(&s), s.is_dirty()), (vec!["Block".to_owned(), "Post".to_owned()], false), "{way}: whole on solidcore");
+        assert_eq!(instead.bodies, []);
         run(&mut s, "solid.cylinder", json!({"base": [90, 0, 0], "radius": 5, "height": 10, "body_name": "Pin"}));
         assert_eq!(not_the_probes(&s).len(), 3, "{way}: and stays there");
+    }
+}
+
+/// A body that comes out on the designs' kernel in another shape than solidcore saved it with opens the
+/// whole design on solidcore, which then says how it differs. The file here holds a block 30 high and
+/// the model of one 31 high: 6000 and 6200 mm³.
+#[test]
+fn a_body_of_another_shape_opens_the_design_on_solidcore() {
+    let block = |height: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Block"}));
+        s
+    };
+    let (as_drawn, taller) = (block(30.0), block(31.0));
+    let dir = tempfile::tempdir().unwrap();
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    for (saved, other) in [(&as_drawn, false), (&taller, true)] {
+        let model = saved.model.saved(&saved.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&as_drawn.doc, solidcraft_io::DesignCompression::Fast, None, Some(&model));
+        let path = dir.path().join(format!("block-{other}.sc")).to_string_lossy().into_owned();
+        std::fs::write(&path, bytes.unwrap()).unwrap();
+        let opened = |way: &str| {
+            solidcraft_kernel::held_kernel::with_for_designs(probe(), || {
+                let mut s = Session::default();
+                match way {
+                    "doc.open" => drop(run(&mut s, "doc.open", json!({"path": path}))),
+                    "in steps" => {
+                        let steps = crate::OpenSteps::start(&json!({"path": path}), s.validation()).unwrap().unwrap();
+                        steps.finish(&mut s).unwrap();
+                    }
+                    _ => s = Session::opened_container_at(&std::fs::read(&path).unwrap(), &path, Default::default(), true).unwrap().0,
+                }
+                s
+            })
+        };
+        for way in ["doc.open", "in steps", "a script's"] {
+            let s = opened(way);
+            let on = if other { "solidcore" } else { "probe" };
+            assert_eq!(s.doc.runs_on.name(), Some(on), "{way}: {:?}", s.doc.runs_on);
+            let bodies = s.doc.runs_on.instead_of().map(|instead| instead.bodies.clone()).unwrap_or_default();
+            assert_eq!(bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), if other { vec!["Block"] } else { vec![] }, "{way}");
+            assert!(bodies.iter().all(|b| !b.why.is_empty() && b.feature == s.doc.features[0].id), "{way}: {bodies:?}");
+        }
     }
 }
 

@@ -8,11 +8,11 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcraft_doc::kernel_stamp::{CantBuild, RunsOn};
+use solidcraft_doc::kernel_stamp::RunsOn;
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
 use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
 
-use super::super::open_on_kernel::{failing, instead};
+use super::super::open_on_kernel::{Trial, kept_in};
 use super::{OpenChecks, OpenedEvaluation, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
@@ -59,9 +59,8 @@ pub struct OpenSteps {
     /// What to read the design with again, on solidcore, if the designs' own kernel can't build it
     /// ([`super::super::open_on_kernel`]). `None` where it stays on the kernel it is on.
     again: Option<(Value, solidcraft_kernel::Validation)>,
-    /// The design as that kernel builds it, the kernel's name and the steps it can't build, while
-    /// solidcore builds the design.
-    there: Option<(Box<OpenSteps>, &'static str, Vec<CantBuild>)>,
+    /// The design as that kernel builds it, and what it can't do of it, while solidcore builds it.
+    there: Option<(Box<OpenSteps>, Trial)>,
 }
 
 impl OpenSteps {
@@ -73,9 +72,8 @@ impl OpenSteps {
     /// can't build it, as `doc.open` does it.
     pub fn start(p: &Value, validation: solidcraft_kernel::Validation) -> Result<Option<OpenSteps>> {
         let Some(kernel) = for_designs() else { return Self::start_on(p, validation, RunsOn::default()) };
-        let name = kernel.name();
         let mut steps = Self::start_on(p, validation, RunsOn::only(kernel))?;
-        if let Some(steps) = steps.as_mut().filter(|steps| !steps.doc.kernel.as_ref().is_some_and(|saved| saved.is_first(name))) {
+        if let Some(steps) = &mut steps {
             steps.again = Some((p.clone(), validation));
             steps.settle_kernel()?;
         }
@@ -90,20 +88,18 @@ impl OpenSteps {
     /// again to be evaluated on solidcore; once it is, the one of the two that stays is this one.
     fn settle_kernel(&mut self) -> Result<()> {
         while self.done() {
-            if let Some((mut there, kernel, steps)) = self.there.take() {
-                let mut runs_on = self.doc.runs_on.clone();
-                if instead(&self.model, &mut runs_on, kernel, steps) {
-                    Arc::make_mut(&mut self.doc).runs_on = runs_on;
-                } else {
-                    std::mem::swap(self, &mut *there);
+            if let Some((mut there, trial)) = self.there.take() {
+                match trial.settle(&self.model, &there.doc, &there.model, || kept_in(&self.path)) {
+                    Some(runs_on) => Arc::make_mut(&mut self.doc).runs_on = runs_on,
+                    None => std::mem::swap(self, &mut *there),
                 }
                 return Ok(());
             }
             let Some((p, validation)) = self.again.take() else { return Ok(()) };
-            let steps = failing(&self.model);
-            let Some(kernel) = self.doc.runs_on.name().filter(|_| !steps.is_empty()) else { return Ok(()) };
+            let trial = self.doc.runs_on.name().and_then(|kernel| Trial::of(kernel, &self.doc, &self.model, || kept_in(&self.path)));
+            let Some(trial) = trial else { return Ok(()) };
             let Some(here) = Self::start_on(&p, validation, RunsOn::only(WorkKernel::solidcore()))? else { return Ok(()) };
-            self.there = Some((Box::new(std::mem::replace(self, here)), kernel, steps));
+            self.there = Some((Box::new(std::mem::replace(self, here)), trial));
         }
         Ok(())
     }

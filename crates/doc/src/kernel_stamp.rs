@@ -21,22 +21,25 @@ use crate::{Feature, FeatureKind};
 #[derive(Clone, Debug, Default)]
 pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
 
-/// The kernel a design would run on and does not, as it can't build the design whole: the design
-/// runs on solidcore ([`RunsOn::solidcore_instead`]).
+/// The kernel a design would run on and does not, as it can't build the design as it was saved: the
+/// design runs on solidcore ([`RunsOn::solidcore_instead`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InsteadOf {
     /// The kernel's name.
     pub kernel: &'static str,
     /// The steps it can't build and solidcore builds, in the design's order.
-    pub steps: Vec<CantBuild>,
+    pub steps: Vec<Finding>,
+    /// The bodies it gives another shape than they were saved with, each with the feature that made
+    /// it. Looked for only where there is no such step.
+    pub bodies: Vec<Finding>,
 }
 
-/// A step a kernel can't build.
+/// A step a kernel can't build, or a body it gives another shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CantBuild {
+pub struct Finding {
     pub feature: u64,
     pub name: String,
-    /// The kernel's refusal.
+    /// The kernel's refusal, or how the shape differs.
     pub why: String,
 }
 
