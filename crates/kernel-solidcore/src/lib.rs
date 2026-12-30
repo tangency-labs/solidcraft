@@ -85,6 +85,9 @@ mod continuity_order;
 #[cfg(test)]
 mod coplanar_tests;
 mod corner_g2;
+mod crossing;
+#[cfg(test)]
+mod crossing_tests;
 mod curvature_comb;
 mod cylinder_clear;
 #[cfg(test)]
@@ -182,6 +185,7 @@ mod loft_region_tests;
 mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
+mod match_sheet;
 mod matchsurf;
 mod measure;
 mod memory;
@@ -192,6 +196,7 @@ mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
 pub mod native;
+pub mod neutral;
 pub mod numbered;
 pub mod offset;
 mod offset_backend;
@@ -201,6 +206,7 @@ mod offset_curve_tests;
 pub mod ops;
 #[cfg(test)]
 mod outline_tests;
+mod own_order;
 mod par;
 mod pull_side;
 #[cfg(test)]
@@ -323,6 +329,7 @@ pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
+pub use blend::fillet_max_each_removing;
 pub use blend::fillet_max_why;
 pub use blend::fillet_two_distances;
 pub use blend::largest_fit_note;
@@ -337,6 +344,7 @@ pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;
 pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
+pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
 pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
@@ -351,6 +359,7 @@ pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
 pub use blend_variable::fillet_variable_spline;
 pub use blend_variable::fillet_variable_spline_chain;
+pub use blend_variable::fillet_variable_spline_chains;
 pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
@@ -379,6 +388,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::first_support_distance;
 pub use body::leaves_support_edge;
 pub use body::open_stretches_among;
 pub use body::placed_mesh;
@@ -471,6 +481,9 @@ pub use distance::first_overlap;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
 pub use distance::overlap_witness;
+pub use distance::path_closest;
+pub use distance::path_point_closest;
+pub use distance::paths_closest;
 pub use distance::penetration_at;
 pub use distance::pieces_overlap;
 pub use distance::point_closest;
@@ -525,6 +538,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_path;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;
@@ -689,6 +703,8 @@ pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
+/// Variable rounds without the shorter ways past a nearly closed rim's ends, and what it holds.
+pub use solidcore_ops::{NoOtherRunOnsScope, no_other_run_ons};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
@@ -731,6 +747,7 @@ pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::OffsetsCross;
 pub use solidcraft_kernel_api::op_values::ClosedLoftSection;
+pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -895,12 +912,17 @@ pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
-pub use surface_ruled::ruled_surface_with;
+pub use surface_ruled::ruled_surface_noted;
+pub use surface_trim::SecondTrim;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
+pub use surface_trim::cut_to_next;
 pub use surface_trim::extended_to_meet;
 pub use surface_trim::extrude_to_next;
+pub use surface_trim::further_ends;
+pub use surface_trim::kept_ends_to_meet;
 pub use surface_trim::mutual_trim;
+pub use surface_trim::mutual_trim_extending_first;
 pub use surface_trim::mutual_trim_noted;
 pub use surface_trim::mutual_trim_part;
 pub use surface_trim::split_sheet_where_it_cuts;
@@ -959,7 +981,8 @@ pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::unstitch_edges;
 pub use surfaces::{
-    check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams, stitch_distance,
+    check_round_picks, faces_crossed_from, rounded_parts, rounded_parts_land_on_faces, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams,
+    stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;

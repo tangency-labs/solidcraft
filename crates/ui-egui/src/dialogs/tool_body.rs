@@ -24,6 +24,13 @@ pub trait ToolBody {
         false
     }
 
+    /// Present a scrub of an evaluated value and write back the formatted expression.
+    fn scrub_source(&mut self, _key: &str, source: &mut String, draw: impl FnOnce(&mut Self) -> Option<String>) {
+        if let Some(replacement) = draw(self) {
+            *source = replacement;
+        }
+    }
+
     /// Present a note that appears after the user acted, under the row it is about (#34433). A host
     /// whose form scrolls brings it into view on the frame it appears, as a refusal does (#8454,
     /// #10428): under the fold in a short window it would be cut off by the footer.

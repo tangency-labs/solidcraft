@@ -68,9 +68,10 @@
 //! drawing saves (a whole number past it reads, then saves as one the file's check refuses); the
 //! offset and the text place are on paper ([`is_paper_coordinate`]); at most [`MAX_DECIMALS`]
 //! decimals; an override text of 1 to [`MAX_TEXT_BYTES`] bytes; a last good value from 0 to
-//! [`MAX_REAL`]; a model dimension's constraint id or parameter label of 1 to
-//! [`MAX_MODEL_NAME_BYTES`] bytes; at most [`MAX_DIMENSIONS`] dimensions, listed by id. Two
-//! dimensions that show one model dimension aren't refused, so a file a hand edit doubled opens.
+//! [`MAX_REAL`]; a model dimension's constraint id or parameter label, the one it shows and the one
+//! whose tolerance it shows, of 1 to [`MAX_MODEL_NAME_BYTES`] bytes; at most [`MAX_DIMENSIONS`]
+//! dimensions, listed by id. Two dimensions that show one model dimension aren't refused, so a file a
+//! hand edit doubled opens.
 //!
 //! [`Document::resolve_dimensions`] finds what a dimension measures again, strictly: an edge by
 //! its name, or the one edge between the faces it names, never the piece nearest an old pick; a
@@ -104,7 +105,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::centre_mark::MarkCircle;
-use super::coverage::{edge_makers, face_maker};
+use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
@@ -186,10 +187,17 @@ fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, num
     })
 }
 
-/// The lower and the upper limit the text of `d`, measuring `value`, allows as it is printed, in model
+/// The lower and upper limits of `tolerance` as printed on `d`, measuring `value`, in model
 /// millimetres: 25.44 mm printed 25.4 ±0.1 allows 25.3 to 25.5, and each deviation or limit counts as rounded
 /// too. None without a tolerance, or with a fit code, whose limits are ISO 286's.
-fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat, number: &NumberFormat) -> Option<(f64, f64)> {
+fn limits_shown_mm(
+    d: &Dimension,
+    tolerance: Option<&DimensionTolerance>,
+    value: f64,
+    units: &str,
+    format: LengthFormat,
+    number: &NumberFormat,
+) -> Option<(f64, f64)> {
     // The tolerance's own numbers are always decimals, in the default style.
     let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
     let scale = unit_scale(units).0;
@@ -200,7 +208,7 @@ fn limits_shown_mm(d: &Dimension, value: f64, units: &str, format: LengthFormat,
         const PARTS: f64 = 1e9;
         (mm * scale * PARTS).round() / PARTS / scale
     };
-    match d.tolerance.as_ref()? {
+    match tolerance? {
         DimensionTolerance::PlusMinus { plus, minus } => {
             let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
             // One printed after a ± is the upper one.
@@ -365,6 +373,9 @@ pub const MAX_TEXT_BYTES: usize = 1024;
 pub const MAX_CHAIN_POINTS: usize = 64;
 /// The longest constraint id or parameter label a model dimension names, in bytes.
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
+/// How far a dimension's reading may be from the sketch dimension it follows, for each unit of the
+/// value (model millimetres, or radians for an angle), and at least: both come from exact geometry.
+const FOLLOWS: f64 = 1e-6;
 /// The most targets a set of dimensions from one origin measures.
 pub const MAX_SET_TARGETS: usize = 64;
 
@@ -376,6 +387,21 @@ pub use solidcraft_sketch::DimensionTolerance;
 /// text in parentheses, or an exact (basic) one, its text in a box; the one type sketch dimensions
 /// use. Auxiliary and exact dimensions take no tolerance.
 pub use solidcraft_sketch::DimensionRole;
+
+/// What a dimension says beside its value: its tolerance or fit code, and its role. A drawing
+/// dimension's own, or those of the sketch dimension it follows ([`Dimension::tolerance_from`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Annotated {
+    pub tolerance: Option<DimensionTolerance>,
+    pub role: DimensionRole,
+}
+
+impl Annotated {
+    /// Whether it says nothing: no tolerance, and a normal role.
+    pub fn is_plain(&self) -> bool {
+        self.tolerance.is_none() && self.role.is_normal()
+    }
+}
 
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -422,6 +448,12 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
+    /// The sketch dimension whose tolerance and role it shows while it has neither of its own
+    /// (#39134): read from the sketch each time, never copied here, so a change there shows. A
+    /// copied view's dimension keeps it, where `from_model` stays with the first. None for one
+    /// brought in before #39134, which shows only its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_from: Option<ModelDimension>,
     /// How its dimension lines end at the first thing it measures from, over its sheet's end style
     /// ([`super::Drawing::dimension_ends`]): whichever end the view shows on the left. A radius has
     /// this end only, and a diameter's is the rim nearest its text.
@@ -532,6 +564,25 @@ impl ModelDimension {
         match self {
             ModelDimension::Sketch { constraint: name, .. } | ModelDimension::Feature { param: name, .. } => name,
         }
+    }
+
+    /// It in words, for a message: "dimension `c3` of sketch `Plate`".
+    pub fn in_words(&self, doc: &Document) -> String {
+        let (id, what, of) = match self {
+            ModelDimension::Sketch { sketch, .. } => (*sketch, "dimension", "sketch"),
+            ModelDimension::Feature { feature, .. } => (*feature, "parameter", "feature"),
+        };
+        match doc.feature(id) {
+            Some(f) => format!("{what} `{}` of {of} `{}`", self.name(), f.name),
+            None => format!("{what} `{}`", self.name()),
+        }
+    }
+}
+
+impl Dimension {
+    /// Its own tolerance and role, as saved.
+    pub fn own(&self) -> Annotated {
+        Annotated { tolerance: self.tolerance.clone(), role: self.role }
     }
 }
 
@@ -988,7 +1039,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
-                require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
+                require(d.tolerance.is_none() && d.tolerance_from.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
                 require(d.role.is_normal(), || "a chain's members are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
@@ -997,7 +1048,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
-                require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
+                require(d.tolerance.is_none() && d.tolerance_from.is_none(), || "a set shows each target's number, never a tolerance".into())?;
                 require(d.role.is_normal(), || "a set's numbers are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } | DimensionKind::Torus { face } => {
@@ -1059,6 +1110,9 @@ impl Drawing {
         };
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
+        })?;
+        require(d.tolerance_from.as_ref().is_none_or(name_fits), || {
+            format!("the model dimension whose tolerance it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
         solidcraft_sketch::tolerance::check_annotation(d.role, d.tolerance.as_ref(), None, d.kind.is_angle()).map_err(DocError::Invalid)?;
         match &d.override_text {
@@ -1326,6 +1380,11 @@ pub struct Resolved {
     pub label: Option<LabelKind>,
     /// Structured tolerance layout when the dimension displays a tolerance or fit code.
     pub tolerance: Option<ResolvedTolerance>,
+    /// The tolerance and role it shows: its own, else those it follows.
+    pub shows: Annotated,
+    /// What the sketch dimension it follows says beside its value, when it says anything and this
+    /// still reads that dimension ([`Dimension::tolerance_from`]).
+    pub followed: Option<Annotated>,
     /// The second unit's line under a stacked `tolerance` (#22084), which is laid out from its
     /// parts; `text` has it after a line break. None otherwise.
     pub second_line: Option<String>,
@@ -1374,6 +1433,16 @@ pub enum EdgePick {
     Index { body: String, index: usize },
 }
 
+impl EdgePick {
+    /// The point picked, in the design's frame.
+    fn point(&self) -> Option<Vec3> {
+        match self {
+            EdgePick::Point(p) => Some(*p),
+            EdgePick::Index { .. } => None,
+        }
+    }
+}
+
 /// How a command names a line for a virtual sharp intersection: a straight edge (or round edge
 /// seen edge-on) or the axis of a cylinder or cone face, each with its own occurrence path.
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,7 +1486,7 @@ impl Document {
     pub fn edge_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelEdge> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+        let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
@@ -1447,7 +1516,7 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, face) = picker.face(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-        let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+        let name = picker.face_name(b, face, pick);
         let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
     }
@@ -1628,7 +1697,7 @@ impl Document {
     /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
     /// drawing UI alike.
     fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
-        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        let Ok((name, feature, names)) = picker.names(body, &[(edge, None)]) else { return false };
         names.into_iter().next().is_some_and(|name_of_edge| {
             let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
             Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
@@ -1649,7 +1718,7 @@ impl Document {
     fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        let (body, origin_feature, edges) = picker.names(body, &[(edge, pick.point())])?;
         Ok(BodyPoint {
             body,
             origin_feature,
@@ -2321,19 +2390,15 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight = picker
-                    .state
-                    .bodies
-                    .get(body)
-                    .and_then(|b| b.body.try_record().ok()?.edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
-                    .unwrap_or(false);
+                let straight =
+                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
                         "edge {edge} of `{body_name}` isn't straight or circular: give a straight edge or a cylinder or cone axis"
                     )));
                 }
-                let (body, origin_feature, mut names) = picker.names(body, &[edge])?;
+                let (body, origin_feature, mut names) = picker.names(body, &[(edge, pick.point())])?;
                 let name = names.drain(..).next().ok_or_else(|| DocError::Invalid(format!("edge {edge} has no name")))?;
                 Ok(ModelLine::Edge(ModelEdge { body, origin_feature, name, path: path.clone() }))
             }
@@ -2348,7 +2413,7 @@ impl Document {
                         b.name
                     )));
                 }
-                let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
+                let name = picker.face_name(b, face, pick);
                 let name = name.ok_or_else(|| DocError::Invalid(format!("{} of `{}` has no name", crate::face_numbers::face(face), b.name)))?;
                 Ok(ModelLine::Axis(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.clone() }))
             }
@@ -2417,7 +2482,7 @@ impl Document {
                     return Ok(crossing);
                 }
                 match picker.corner_among(*p, found)? {
-                    Some(corner) => corner,
+                    Some((body, edges)) => (body, edges.into_iter().map(|e| (e, Some(*p))).collect()),
                     // No corner of the model: on a section, where an edge crosses its cut.
                     None => {
                         let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
@@ -2437,7 +2502,7 @@ impl Document {
                 if edges.len() != 1 {
                     picker.meeting(body, &edges)?;
                 }
-                (body, edges)
+                (body, edges.into_iter().zip(picks.iter().map(EdgePick::point)).collect())
             }
             CornerPick::Centre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2448,12 +2513,12 @@ impl Document {
                         return Err(refused);
                     }
                 }
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             // Its edge is checked below, as the midpoint will be read.
             CornerPick::Midpoint(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                (body, vec![edge])
+                (body, vec![(edge, pick.point())])
             }
             CornerPick::SlotCentre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
@@ -2461,7 +2526,7 @@ impl Document {
                 let other = other.ok_or_else(|| {
                     DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
                 })?;
-                (body, vec![edge, other])
+                (body, vec![(edge, pick.point()), (other, None)])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
             CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
@@ -2549,25 +2614,31 @@ impl Document {
     /// The outermost point of the one circle or arc edge `at` lies on, least far or farthest along
     /// `along`, when `at` is that point: as a dimension saves it. Edges of bodies `drawn` turns
     /// away are set aside when an edge of a drawn body is there too, as a corner's are (#25952).
+    /// Another edge as near to `at`, such as a cylinder's seam where its rim starts, is passed over
+    /// unless its own outermost point is there too (#36399).
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
-        let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let near = picker.edges_drawn(&EdgePick::Point(at), drawn).ok()?;
         let mut lookup = Lookup::new(self, model);
-        [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
-            let point = BodyPoint {
-                body: body.clone(),
-                origin_feature,
-                edges: edges.clone(),
-                centre: false,
-                end_of_first: None,
-                extreme: Some(side),
-                extreme_along: Some([along.x, along.y, along.z]),
-                path: path.to_vec(),
-            };
-            let found = lookup.extreme(&point, side, Some(along));
-            found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
-        })
+        let mut outermost = near.into_iter().filter_map(|(body, edge)| {
+            let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
+            [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
+                let point = BodyPoint {
+                    body: body.clone(),
+                    origin_feature,
+                    edges: edges.clone(),
+                    centre: false,
+                    end_of_first: None,
+                    extreme: Some(side),
+                    extreme_along: Some([along.x, along.y, along.z]),
+                    path: path.to_vec(),
+                };
+                let found = lookup.extreme(&point, side, Some(along));
+                found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
+            })
+        });
+        let one = outermost.next()?;
+        outermost.next().is_none().then_some(one)
     }
 
     /// Where an edge crosses the cutting plane `plane` at `p`, saved as that crossing: `None` when
@@ -2609,7 +2680,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("{} is where {} edges cross the section's cut", at(&EdgePick::Point(p)), several.len())));
             }
         };
-        let (name, origin_feature, mut names) = picker.names(body, &[e])?;
+        let (name, origin_feature, mut names) = picker.names(body, &[(e, Some(p))])?;
         let edge = ModelEdge { body: name, origin_feature, name: names.remove(0), path: path.to_vec() };
         // It must be found again from its name, as the dimension will read it.
         let point = EdgeCrossing { edge, near: p };
@@ -2666,6 +2737,18 @@ impl Document {
         match &drawing.units {
             Units::Fixed { unit } => unit.as_str(),
             Units::FollowModel => self.units.as_str(),
+        }
+    }
+
+    /// What the model's own dimension `of` says beside its value, as the design has it now: `None`
+    /// when the design no longer has it. A feature's parameter says nothing yet.
+    pub fn annotated(&self, of: &ModelDimension) -> Option<Annotated> {
+        match of {
+            ModelDimension::Sketch { sketch, constraint } => {
+                let dimension = self.sketch(*sketch).ok()?.constraints.iter().find(|c| c.id == *constraint)?;
+                Some(Annotated { tolerance: dimension.tolerance.clone(), role: dimension.role })
+            }
+            ModelDimension::Feature { feature, .. } => self.feature(*feature).map(|_| Annotated::default()),
         }
     }
 
@@ -3290,23 +3373,34 @@ impl<'a> Lookup<'a> {
         };
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (mut text, tolerance, mut warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let own = d.own();
+        let (followed, unfollowed) = match self.followed(d, measured) {
+            Ok(followed) => (followed, None),
+            Err(why) => (None, Some(why)),
+        };
+        let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let (mut text, mut tolerance, mut warnings) = resolve_display(d, shows.tolerance.as_ref(), measured, label, number.as_deref(), units, format);
+        warnings.extend(unfollowed);
+        if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
+            && *theirs != shows
+        {
+            warnings.push(format!("it shows a tolerance or role of its own, not the one of {}", from.in_words(self.doc)));
+        }
         // The second unit goes on a length the text shows: never an angle or a text that hides
         // the number. With a tolerance it shows the limits it allows, after or under the whole text.
-        let mut tolerance = tolerance;
         let mut second_line = None;
         if let (Some(m), Some(kind), Some(shown), Some(alternate)) = (measured, label, number.as_deref(), alternate)
             && kind != LabelKind::Angle
             && !hides_number
             && let Some(nominal) = second(m.value)
         {
-            let second = match limits_shown_mm(d, m.value, units, format, &rules) {
+            let second = match limits_shown_mm(d, shows.tolerance.as_ref(), m.value, units, format, &rules) {
                 None => Some(nominal),
                 Some((lower, upper)) => second_limits(lower, upper, units, alternate, &rules),
             };
             match (second, &mut tolerance) {
                 (None, _) => warnings.push("the second unit's decimals can't show this tolerance inside the first unit's".into()),
-                (Some(second), _) if d.tolerance.is_none() => text = with_second_value(text, shown, d.override_text.as_deref(), &second),
+                (Some(second), _) if shows.tolerance.is_none() => text = with_second_value(text, shown, d.override_text.as_deref(), &second),
                 (Some(second), Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. })) => {
                     // A stacked tolerance is laid out from its parts: the second value goes after
                     // them, or on a line of its own under them.
@@ -3332,10 +3426,12 @@ impl<'a> Lookup<'a> {
         }
         Resolved {
             status,
-            text: text.map(|text| in_role(d.role, text)),
+            text: text.map(|text| in_role(shows.role, text)),
             number,
             label,
             tolerance,
+            shows,
+            followed,
             second_line,
             warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
@@ -3344,6 +3440,39 @@ impl<'a> Lookup<'a> {
             reach,
             measured,
         }
+    }
+
+    /// What the sketch dimension `d` follows says beside its value ([`Dimension::tolerance_from`]),
+    /// `None` when it says nothing or `d` follows none: read from the design's sketch, as it is
+    /// now, and told beside the value as `d` reads it ([`DimensionTolerance::beside`]). A tolerance
+    /// is only that dimension's, so it isn't shown, and why is said, when the sketch has lost the
+    /// dimension or isn't in the model (suppressed), or `d`, reading `measured`, no longer reads its
+    /// value (its diameter shown where the sketch has a radius) or measures what wasn't made from the
+    /// sketch ([`measures_sketched`]).
+    fn followed(&self, d: &Dimension, measured: Option<Measured>) -> std::result::Result<Option<Annotated>, String> {
+        let Some(from @ ModelDimension::Sketch { sketch, constraint }) = &d.tolerance_from else { return Ok(None) };
+        let says =
+            self.doc.annotated(from).ok_or_else(|| format!("{}, whose tolerance it follows, is no longer in the design", from.in_words(self.doc)))?;
+        if says.is_plain() {
+            return Ok(None);
+        }
+        // The value as the model solved it: none where the sketch isn't in the model now.
+        let solved = self.state.sketch(*sketch).and_then(|s| s.sketch.constraints.iter().find(|c| c.id == *constraint));
+        let value = solved
+            .and_then(|c| c.kind.value())
+            .ok_or_else(|| format!("{} isn't in the model now, so that one's tolerance or role isn't shown", from.in_words(self.doc)))?;
+        // The sheet reads a size without the sign a sketch may give it, and between two lines the
+        // angle of the lines, which a sketch's may be half a turn more than.
+        let expected = if d.kind.is_angle() { value.abs().rem_euclid(PI) } else { value.abs() };
+        if measured.is_some_and(|m| (m.value - expected).abs() > FOLLOWS * expected.max(1.0)) {
+            return Err(format!("it no longer reads the value of {}, so that one's tolerance or role isn't shown", from.in_words(self.doc)));
+        }
+        // Another feature's hole of the size, on the same axis, reads that value too.
+        if measured.is_some() && !measures_sketched(self.doc, &d.kind, *sketch, constraint) {
+            let from = from.in_words(self.doc);
+            return Err(format!("it doesn't measure what {from} defines, so that one's tolerance or role isn't shown"));
+        }
+        Ok(Some(Annotated { tolerance: says.tolerance.map(|t| t.beside(value, expected)), role: says.role }))
     }
 
     /// `d` of `drawing` found and measured on `view`, a flat pattern view when it draws a body's flat, else the
@@ -4280,7 +4409,7 @@ impl<'a> Lookup<'a> {
     }
 
     /// The midpoint `point` names (#32542): halfway between the ends of its one named straight edge,
-    /// read exactly from the body's record, never its mesh, so it moves with the edge. A split edge
+    /// read exactly from the body, never its mesh, so it moves with the edge. A split edge
     /// has no one middle: its pieces are listed, and none is chosen.
     fn midpoint(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its midpoint names no edge"))?;
@@ -4738,13 +4867,12 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its record's two
-/// vertices, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
+/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    let record = b.body.try_record().ok()?;
-    let edge = record.edges.get(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
-    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| apply_point(frame, Vec3::from(v.point)));
-    let [Some(start), Some(end)] = edge.vertices.map(vertex) else { return None };
+    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
+    let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])
 }
 
@@ -5056,10 +5184,11 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
     }
 }
 
-/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
+/// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`.
 fn resolve_display(
     d: &Dimension,
+    shown: Option<&DimensionTolerance>,
     measured: Option<Measured>,
     label: Option<LabelKind>,
     number: Option<&str>,
@@ -5067,7 +5196,7 @@ fn resolve_display(
     format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
-    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
+    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, shown) else {
         return (plain_fallback(), None, Vec::new());
     };
     if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
@@ -5320,15 +5449,14 @@ impl<'a> Picker<'a> {
         one_edge(pick, &on)
     }
 
-    /// As [`Picker::edge`], with edges of bodies `drawn` turns away set aside when an edge of a
-    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays. The
-    /// drawn bodies are looked through first, so a hidden body's edge through the point never
-    /// keeps a drawn curve's from being found.
-    fn edge_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<(usize, usize)> {
+    /// Every edge at `pick`, with edges of bodies `drawn` turns away set aside when an edge of a
+    /// drawn body is there too (#25952). When none there are drawn, every edge stays. The drawn
+    /// bodies are looked through first, so a hidden body's edge through the point never keeps a
+    /// drawn curve's from being found.
+    fn edges_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<Vec<(usize, usize)>> {
         let state = Arc::clone(&self.state);
         let shown = self.edges_on(pick, &|i| state.bodies.get(i).is_some_and(|b| drawn(&b.name)))?;
-        let on = if shown.is_empty() { self.edges_on(pick, &|_| true)? } else { shown };
-        one_edge(pick, &on)
+        if shown.is_empty() { self.edges_on(pick, &|_| true) } else { Ok(shown) }
     }
 
     /// Every edge `pick` can name on the bodies `keep` takes: each body's index and the edge's own.
@@ -5503,12 +5631,29 @@ impl<'a> Picker<'a> {
     }
 
     /// Body `body`'s `edges` as a reference names them: the body's name, the feature that made
-    /// it, and each edge's persistent name.
-    fn names(&self, body: usize, edges: &[usize]) -> Result<(String, u64, Vec<String>)> {
+    /// it, and each edge's persistent name: where the point it was picked at is given, by the
+    /// sketch line under it ([`crate::merged_side_names::named_by_line_at`]).
+    fn names(&self, body: usize, edges: &[(usize, Option<Vec3>)]) -> Result<(String, u64, Vec<String>)> {
         let b = self.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let named = BodyEdges::new(b);
-        let names = edges.iter().map(|e| named.name(*e).map(str::to_string).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name"))));
+        let names = edges.iter().map(|(e, at)| {
+            let name = named.name(*e).ok_or_else(|| DocError::Invalid(format!("edge {e} has no name")))?;
+            Ok(at.and_then(|at| self.on_body(b, at)).map_or_else(|| name.into(), |p| crate::merged_side_names::named_by_line_at(b, name, p)))
+        });
         Ok((b.name.clone(), b.feature, names.collect::<Result<_>>()?))
+    }
+
+    /// The name of face `face` of `b`, which `pick` picks, as [`Picker::names`] names an edge.
+    fn face_name(&self, b: &ModelBody, face: usize, pick: &EdgePick) -> Option<String> {
+        match pick.point().and_then(|at| self.on_body(b, at)) {
+            Some(p) => b.picked_face_name(face, p),
+            None => face_names(b).get(face).filter(|n| !n.is_empty()).cloned(),
+        }
+    }
+
+    /// `at`, a point in the design's frame, in the own coordinates of `b`.
+    fn on_body(&self, b: &ModelBody, at: Vec3) -> Option<Vec3> {
+        Some(apply_point(&crate::mat_inverse(&self.doc.body_frame_at(b, self.path).ok()?)?, at))
     }
 }
 
