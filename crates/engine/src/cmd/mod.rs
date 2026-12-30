@@ -57,8 +57,10 @@ macro_rules! planned {
 
 pub mod also_export;
 pub(crate) mod annotation;
+mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
 mod annotation_zone;
@@ -70,6 +72,7 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::bodies_hidden_in;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
 mod check_body;
@@ -84,6 +87,7 @@ mod compare_picture_tests;
 mod component;
 pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::inertia_about::{AboutForm, about_form};
+pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -130,6 +134,7 @@ pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_curves;
+mod export_parts;
 mod export_stamp;
 mod extrude_component;
 mod face;
@@ -188,6 +193,7 @@ pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
+pub use drawing_dimension::followed_tolerance as drawing_followed_tolerance;
 pub use drawing_dimension::picked_extreme as drawing_picked_extreme;
 pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
@@ -196,6 +202,7 @@ pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
+pub use drawing_table::new_size as drawing_table_new_size;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
@@ -204,6 +211,7 @@ pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
+pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
@@ -269,14 +277,15 @@ pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
-pub use file::runs_plugin_importer;
 pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
+pub use file::{becomes_a_new_design, runs_plugin_importer};
 pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use frame_gusset::gusset_largest_sizes;
 pub use frame_rotate_member::{lines_to_touch, member_touching};
 pub use gears::gear_diameters;
 #[doc(hidden)]
@@ -296,8 +305,12 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
+pub use section::BOX_SPACE_MM;
+pub use section::box_around;
+pub use section::box_holds_a_part;
+pub use section::saved_section_box;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
@@ -306,6 +319,7 @@ pub use shaft_spline::SplinePart;
 pub use shaft_spline::SplinePreview;
 pub use shaft_spline::SplineRefusal;
 pub use shaft_spline::shaft_spline_preview;
+pub use sheet::body_paths as flat_pattern_files;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
 pub(crate) use sketch::{finish_model_edit, qualify_selected_sketch_points};
@@ -339,6 +353,7 @@ pub use view_dxf::sketch::exportable as view_dxf_exportable;
 pub use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
+pub(crate) use component_link::LinkedRead;
 pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 pub use design_link::resolve as resolve_design_link_path;
@@ -346,6 +361,7 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::check_export_path;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 pub use file::{save_all_failure, save_all_skip_reason};
@@ -383,7 +399,9 @@ mod measure_exact;
 mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
-mod measure_shape;
+pub(crate) mod measure_shape;
+mod measured_body;
+pub(crate) mod measurements;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
@@ -394,6 +412,7 @@ mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
+pub(crate) mod named_picks;
 mod named_selection;
 mod net_edits;
 mod notes;
@@ -417,6 +436,7 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
@@ -431,9 +451,10 @@ pub(crate) use component::matrix::rigid as rigid_matrix;
 pub(crate) use component::matrix::tolerance as matrix_tolerance;
 pub(crate) use component::matrix::with_exprs as matrix_with_exprs;
 pub(crate) use component::move_vector;
-pub(crate) use measure_sel::measure_items;
+pub(crate) use measure_sel::measure_selections;
 pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
+pub use measurements::NotKept;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;
@@ -452,7 +473,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::batch_request;
+pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -500,7 +521,7 @@ pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::dimensions_holding;
-pub(crate) use sketch::fixed_in_conflict;
+pub(crate) use sketch::held_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
 pub(crate) use sketch::{collapse_reason, round_too_large};
@@ -513,6 +534,7 @@ mod sketch_constraints;
 mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
+mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
 #[doc(hidden)]
@@ -566,6 +588,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod undercuts;
 mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
@@ -636,6 +659,23 @@ pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<c
         .filter(|(id, ..)| !before.contains(id))
         .map(|(joint, name, why)| crate::schema::joints::JointProblem::plain(joint, name, why))
         .collect()
+}
+
+/// Put in a command's `reply` the joints the solve cannot apply now that it could `before` the
+/// command, as `failing_joints`, the field and the words of [`newly_failing_joints`]; nothing when
+/// there are none. Read from what the session's own solve after the command found, so it costs no
+/// solve of its own; `before` costs one, for the first such command after a design is opened.
+pub(crate) fn add_failing_joints(reply: &mut Value, s: &Session, before: &crate::JointIssues) {
+    let broken = s.joint_issues().errors.iter().filter(|(id, _)| !before.errors.contains_key(id));
+    let failing: Vec<_> = broken
+        .filter_map(|(id, why)| {
+            let joint = s.doc.assembly.joints.iter().find(|joint| joint.id == *id)?;
+            Some(crate::schema::joints::JointProblem::plain(*id, joint.name.clone(), why.clone()))
+        })
+        .collect();
+    if let Some(out) = reply.as_object_mut().filter(|_| !failing.is_empty()) {
+        out.insert("failing_joints".into(), serde_json::json!(failing));
+    }
 }
 
 /// [`newly_failing_features`] with the history rolled back: the features after the marker are
@@ -1099,6 +1139,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
+    v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(clash_review::COMMANDS.iter());
@@ -1124,13 +1165,16 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
+    v.extend(measurements::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(kept_body::COMMANDS.iter());
@@ -1167,6 +1211,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
+    v.extend(export_parts::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
