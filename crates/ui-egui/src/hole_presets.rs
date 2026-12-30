@@ -387,7 +387,7 @@ impl Preset {
         opts.head_filled = None;
         opts.recess_record = None;
         opts.clearance_drafts.clear();
-        opts.recess_drafts = Default::default();
+        *opts.recess_drafts = Default::default();
         if let Some(clearance) = &self.clearance {
             opts.clearance_size.clone_from(&clearance.size);
             opts.clearance_fit =
