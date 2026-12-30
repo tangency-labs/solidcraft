@@ -58,6 +58,82 @@ fn a_flange_after_a_cut_into_a_bend_relief_stops_at_the_cut() {
     }
 }
 
+/// A 60 x 40 sheet of thickness `t`, bend radius `t`, with a flange 10 high along y = 0 set back from its
+/// ends by `setback`: the relief beside each end is `t` wide.
+fn sheet_of(t: f64, setback: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": format!("{t} mm"), "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    long_side(&mut s, t, 0.0, setback);
+    s
+}
+
+/// A flange 10 high on the long side at `y`, set back from its ends by `setback`.
+fn long_side(s: &mut Session, t: f64, y: f64, setback: f64) {
+    run(s, "sheet.flange", json!({"type": "edge", "edges": [[20, y, t]], "height": 10, "start_setback": setback, "end_setback": setback}));
+}
+
+/// The square millimetres a flange 10 high adds across its bend: a quarter ring from radius `t` to 2 `t`
+/// and the wall above it, less the sheet the bend replaces.
+fn flange_section(t: f64) -> f64 {
+    std::f64::consts::FRAC_PI_4 * 3.0 * t * t + (10.0 - 2.0 * t) * t - 2.0 * t * t
+}
+
+/// The first body's faces, edges and vertices.
+fn counts(s: &mut Session) -> [u64; 3] {
+    let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+    ["faces", "edges", "vertices"].map(|k| body[k].as_u64().unwrap())
+}
+
+/// A 60 x 40 sheet whose first flange is set back by no more than its relief is wide (the thickness): past
+/// the bend's end there is no slot, the sheet's corner beside the bend is left out. With the end cut off at
+/// x, a flange on the other long side stops at x, before the cut or after it: `t` x (40 x) of sheet, x and
+/// x less the set-back of flange, less the corner at the start, 2 `t` deep (#42857).
+#[test]
+fn a_flange_after_a_cut_past_a_corner_beside_a_bend_stops_at_the_cut() {
+    for (t, setback) in [(1.0, 0.5), (1.0, 0.99), (1.0, 1.0), (2.5, 0.5), (2.5, 2.475), (2.5, 2.5), (2.5, 0.0)] {
+        // The last takes the end of the set-back alone.
+        for x in [50.0, 30.0, 60.0 - setback] {
+            if x == 60.0 {
+                continue;
+            }
+            let want = t * 40.0 * x + (2.0 * x - setback) * flange_section(t) - t * setback * 2.0 * t;
+            let (mut before, mut after) = (sheet_of(t, setback), sheet_of(t, setback));
+            long_side(&mut before, t, 40.0, 0.0);
+            cut_end(&mut before, x);
+            cut_end(&mut after, x);
+            long_side(&mut after, t, 40.0, 0.0);
+            for (what, s) in [("flange first", &mut before), ("cut first", &mut after)] {
+                let [volume, reach] = size(s);
+                assert!((reach - x).abs() < 1e-6, "{t} thick, set back {setback}, cut at {x}, {what}: reach {reach}");
+                assert!((volume - want).abs() < 1e-6 * want, "{t} thick, set back {setback}, cut at {x}, {what}: {volume}, not {want}");
+            }
+            assert_eq!(counts(&mut after), counts(&mut before), "{t} thick, set back {setback}, cut at {x}");
+        }
+    }
+}
+
+/// The end cut off within the set-back of the first flange, then a flange on the new end, set back from its
+/// corners: it runs from corner to corner less its set-backs, as on a sheet drawn with that end (#42857).
+#[test]
+fn a_flange_on_an_end_cut_within_a_set_back_starts_from_the_corner() {
+    for (t, setback, off) in [(1.0, 1.0, 0.5), (2.5, 2.5, 1.25), (2.5, 2.0, 0.5)] {
+        let x = 60.0 - off;
+        let mut s = sheet_of(t, setback);
+        cut_end(&mut s, x);
+        let before = size(&mut s)[0];
+        let back = 3.0 * t;
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[x, 20, t]], "height": 10, "start_setback": back, "end_setback": back}));
+        // It adds its section over its length, less the reliefs beside it: `t` wide and 2.5 `t` deep.
+        let want = (40.0 - 2.0 * back) * flange_section(t) - 2.0 * t * 2.5 * t * t;
+        let adds = size(&mut s)[0] - before;
+        assert!((adds - want).abs() < 1e-6 * before, "{t} thick, set back {setback}, cut at {x}: adds {adds}, not {want}");
+    }
+}
+
 /// A sheet whose long sides have flanges set back 5, its end cut off at a slant from x = 62 to 58,
 /// then a flange set back 8 on that end. The set-back there would count from the bend beside it, not
 /// from the corner (#42768): the flange is refused, or it is the one of the sheet drawn with that end.
@@ -146,6 +222,25 @@ fn a_cut_into_a_bend_relief_saved_by_0_72_0_opens_as_saved_and_stops_at_the_cut_
     cut_end(&mut drawn, 58.0);
     let (got, want) = (size(&mut s), size(&mut drawn));
     assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - 58.0).abs() < 1e-6, "rebuilt: {got:?}, not {want:?}");
+}
+
+/// `cut-past-a-corner-beside-a-bend-0.77.0.sc` was saved by SolidCraft 0.77.0: the 2.5 thick sheet above with its
+/// first flange set back 2.5, its end cut off at x = 50, and a flange on the other long side, which reached the
+/// old end at x = 60. It opens as saved and says so; built again, it stops at the cut.
+#[test]
+fn a_cut_past_a_corner_beside_a_bend_saved_by_0_77_0_opens_as_saved_and_stops_at_the_cut_when_rebuilt() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/cut-past-a-corner-beside-a-bend-0.77.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = size(&mut s);
+    assert!((saved[0] - 6546.609839640585).abs() < 1e-3 && (saved[1] - 60.0).abs() < 1e-6, "as saved: {saved:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    assert_eq!(size(&mut s), saved, "kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    let want = 2.5 * 40.0 * 50.0 + (50.0 + 47.5) * flange_section(2.5) - 2.5 * 2.5 * 5.0;
+    let [volume, reach] = size(&mut s);
+    assert!((volume - want).abs() < 1e-6 * want && (reach - 50.0).abs() < 1e-6, "rebuilt: {volume} to {reach}, not {want}");
 }
 
 /// A slot, a bore or a notch that runs into a relief, from the bend's side of it, from its other side or
