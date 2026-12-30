@@ -1834,6 +1834,10 @@ pub enum PatternResult {
         /// Why the copies were placed once, as free placements, with no pattern feature.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// Each part a Combine had used up a body of, tools not kept: its free copies place a copy
+        /// of it of its own instead, as `occurrence.copy` does. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        independent: Vec<super::component::IndependentPlacement>,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,
