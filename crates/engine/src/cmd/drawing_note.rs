@@ -23,7 +23,7 @@ use super::CommandSpec;
 use super::drawing_dimension::{alone_scene, centre_annotation, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::OnPaper;
-use crate::drawing_note_paper::{note_group, note_tips};
+use crate::drawing_note_paper::{aim, note_group, note_tips};
 use crate::drawing_scene::sheet_note_line_mm;
 use crate::drawing_view::view_on_sheet;
 use crate::params::bad;
@@ -31,7 +31,7 @@ use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_dimension::ArrowResult;
 use crate::schema::drawing_note::{
     AddParams, AnchorParam, BranchParam, BranchResult, BranchesSet, DeleteParams, DeleteResult, EditParams, EditResult, FieldResult, InspectParams,
-    NoteLayoutResult, NoteResult,
+    LeaderAtEdge, NoteLayoutResult, NoteResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -56,7 +56,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there), or {centre: {view, centre: {mark}, {line}, {line_end: {line, end: a or b}} or {circle}}} (a centre \
              annotation of the view by id; its leader ends on the mark's or circle's centre, the line's own end, or the line's middle); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default), picked or nearest, where an edge anchor's leader ends: on the edge's middle, at its `point`, kept as a part of the edge's length, or at the point its view shows nearest the text, found again when the text moves (on a round hole the leader points at its centre; the whole edge counts, also past a detail view's border); branches?: [{edge}, \
              {corner} or {centre: a centre annotation as the anchor names one}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
@@ -143,15 +143,20 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// The anchor `param` names in `record`: a sheet, a view, an edge or a corner of a view's model,
 /// saved by name, an edge's leader ending where `at_edge` says, or a centre annotation of the view, by
 /// id. A note's, and anything else placed as a note is.
-pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge: AtEdge, cmd: &str) -> Result<Anchor> {
+pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge: LeaderAtEdge, cmd: &str) -> Result<Anchor> {
     let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))));
     Ok(match param {
         AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(record, &named, cmd)?),
         AnchorParam::View(view) => Anchor::View(on_view(view.resolve(s, cmd)?)?),
         AnchorParam::Edge { view, edge: picked } => {
             let edge = s.doc.edge_reference(&s.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
+            let (at_edge, nearest) = match at_edge {
+                LeaderAtEdge::Middle => (AtEdge::Middle, false),
+                LeaderAtEdge::Picked => (AtEdge::Picked, false),
+                LeaderAtEdge::Nearest => (AtEdge::Middle, true),
+            };
             let along = super::drawing_balloon::leader_along(s, &edge, &picked.pick, at_edge, cmd)?;
-            Anchor::Edge { view: on_view(view.resolve(s, cmd)?)?, edge, along }
+            Anchor::Edge { view: on_view(view.resolve(s, cmd)?)?, edge, along, nearest }
         }
         AnchorParam::Corner { view, corner } => Anchor::Corner {
             view: on_view(view.resolve(s, cmd)?)?,
@@ -314,7 +319,7 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let resolved = crate::drawing_view::ViewSessions::new(s)
         .read_on(d, &[(id, note.anchor.view().unwrap_or_default())], solidcraft_doc::Document::resolve_notes)
         .map_err(|e| bad(cmd, e.to_string()))?;
-    let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("note {} wasn't read", ids::encode(id))))?;
+    let mut r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("note {} wasn't read", ids::encode(id))))?;
     let state = s.model.state();
     let read = |values: &Values| (values.text(&note.content), fields(values, &note.content));
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
@@ -322,7 +327,11 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     // A hardware callout says what its hole's record says now.
     let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
     // Before `status_words` takes the status: the layout reads the whole reading.
-    let (layout, layout_why) = layout_on_sheet(s, d, note, &r, &text, at);
+    let (layout, layout_why) = layout_on_sheet(s, d, note, &mut r, &text, at);
+    if r.nearest.is_some() && layout.is_none() {
+        // Where it ends hangs on where the view shows its edge and its text.
+        r.anchor.point = None;
+    }
     let (status, why, candidates) = status_words(r.anchor.status);
     let mut warnings = note.anchor.view().map(|view| drawn_warning(s, d, view, note.references())).unwrap_or_default();
     warnings.extend(off_paper(d, note, &text, at));
@@ -380,21 +389,23 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
 /// drawn, its group alone fails the paper scene's checks, or its text still waits for a font.
 /// Inspect's layout ([`layout_on_sheet`]) and the Note tool's preview
 /// ([`crate::drawing_scene::note_preview_scene`]) both read it, so a draft and the note placed from
-/// it are drawn the one way. It measures the view as the dimension's inspect does ([`view_on_sheet`])
-/// and reads the model as it is evaluated.
+/// it are drawn the one way. A leader that ends nearest the text gets its point in `r` ([`aim`]).
+/// It measures the view as the dimension's inspect does ([`view_on_sheet`]) and reads the model as
+/// it is evaluated.
 pub(crate) fn alone_on_view(
     s: &Session,
     d: &Drawing,
     note: &Note,
-    r: &Resolved,
+    r: &mut Resolved,
     text: &str,
     view: u64,
 ) -> std::result::Result<(OnPaper, Vec2, Scene), String> {
     let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
-    let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper =
-        note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), d.view_terminator(view), &PaperFonts::new(&d.font, &d.language, false));
+    let (line_mm, lettering) = (LineKind::Thin.width_mm(on.line_group), PaperFonts::new(&d.font, &d.language, false));
+    aim(note, text, r, &on.frame, line_mm, &lettering);
+    let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
+    let paper = note_group(note, text, &tips, line_mm, d.view_terminator(view), &lettering);
     let alone = alone_scene(&paper, on.centre, on.size)?;
     Ok((paper, on.centre, alone))
 }
@@ -405,7 +416,7 @@ pub(crate) fn alone_on_view(
 /// it, in the sheet's words: its view isn't drawn, or its group alone fails the paper scene's checks;
 /// or its text still waits for a font. A text that can't be set has no box, and a leader too near its
 /// text none, and say why.
-fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
+fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &mut Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
     let (paper, centre) = match note.anchor.view() {
         Some(view) => match alone_on_view(s, d, note, r, text, view) {
             Ok((paper, centre, _)) => (paper, centre),

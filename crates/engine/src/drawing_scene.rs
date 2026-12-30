@@ -3041,10 +3041,13 @@ fn drawn_notes(
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
         let text = note_text(s, d, note, tree);
-        let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
+        let line_mm = LineKind::Thin.width_mm(group);
+        let mut resolved = resolved.clone();
+        crate::drawing_note_paper::aim(note, &text, &mut resolved, &frame, line_mm, lettering);
+        let tips = crate::drawing_note_paper::note_tips(s, d, note, &resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let end = d.sheet_of(&note.anchor).map(|at| d.sheet_terminator(at)).unwrap_or_default();
-        let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), end, lettering);
+        let paper = crate::drawing_note_paper::note_group(note, &text, &tips, line_mm, end, lettering);
         DrawnDimension {
             group: Some(Arc::new(paper.group)),
             fonts: paper.fonts,
@@ -3180,10 +3183,10 @@ pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Sce
     let view = note.anchor.view().ok_or_else(|| bad(ADD, "the note is on no sheet and no view"))?;
     // Read as the sheet reads a note on a view ([`drawn_notes`]), on the copy it was added to.
     let read = ViewSessions::new(&copy).read_on(&d, &[(id, view)], Document::resolve_notes).map_err(|e| bad(ADD, e.to_string()))?;
-    let resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
+    let mut resolved = read.into_iter().next().ok_or_else(|| bad(ADD, "the note wasn't read"))?;
     let state = copy.model.state();
     let text = note_text(&copy, &d, note, &mut Tree::new(&copy.doc, &state));
-    crate::cmd::note_alone_on_view(&copy, &d, note, &resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
+    crate::cmd::note_alone_on_view(&copy, &d, note, &mut resolved, &text, view).map(|(.., scene)| scene).map_err(|why| bad(ADD, why))
 }
 
 /// The revision tag `params` (as `drawing.revision.tag.add` takes them) would add, alone on its

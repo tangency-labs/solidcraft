@@ -12,6 +12,9 @@
 //! - **The content** is the title block's text with fields ([`Content`]), so a sheet's number works
 //!   in a note. It reads what a note can name: never an answer given when a block was placed, or a
 //!   table's row.
+//! - **The nearest place** on its edge (#44663) can end an anchor's leader instead of a saved one: the
+//!   point the view shows nearest the text, so a leader to a round hole points at its centre
+//!   wherever the text is moved to.
 //! - **The branches** (#13059) are more leaders of a note on a view, each to an edge or a corner of
 //!   the view's model, saved by name as the anchor's are. A note on a view alone has its first branch
 //!   as its first leader.
@@ -31,6 +34,7 @@
 
 use std::ops::RangeInclusive;
 
+use cad_geom::seen_edge::SeenEdge;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
@@ -62,13 +66,15 @@ pub enum Anchor {
     /// A view, by its id.
     View(#[serde(with = "crate::ids")] u64),
     /// An edge of a view's model: its leader ends `along` it, as a part of its length from its start
-    /// (#22195), else on its middle.
+    /// (#22195), or a note's `nearest` its text as the view shows the edge (#44663), else on its middle.
     Edge {
         #[serde(with = "crate::ids")]
         view: u64,
         edge: ModelEdge,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         along: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nearest: bool,
     },
     /// A corner or a centre of a view's model: its leader ends there.
     Corner {
@@ -287,8 +293,9 @@ impl Drawing {
                 })?;
             }
             Anchor::View(_) => {}
-            Anchor::Edge { edge, along, .. } => {
+            Anchor::Edge { edge, along, nearest, .. } => {
                 check_edge(edge)?;
+                require(!nearest || along.is_none(), || "its leader ends at one place along its edge or nearest its text, not both".into())?;
                 require(along.is_none_or(|t| (0.0..=1.0).contains(&t)), || {
                     "where its leader ends along its edge is a part of it from 0 to 1".into()
                 })?;
@@ -391,6 +398,10 @@ pub struct Resolved {
     pub anchor: End,
     /// Each branch's, in order.
     pub branches: Vec<End>,
+    /// The edge its anchor's leader ends on nearest the text, when it does ([`Anchor::Edge`]) and the
+    /// edge is found: the text's box and the view say where, so `anchor` has the edge's middle until
+    /// what lays the note out asks for the point ([`SeenEdge::nearest`]).
+    pub nearest: Option<SeenEdge>,
 }
 
 impl Document {
@@ -418,7 +429,12 @@ impl Document {
                     anchor.status = Status::lost(why);
                     anchor.point = None;
                 }
-                Ok(Resolved { anchor, branches: n.branches.iter().map(&mut branch).collect() })
+                let branches = n.branches.iter().map(&mut branch).collect();
+                let nearest = match &n.anchor {
+                    Anchor::Edge { edge, nearest: true, .. } if anchor.point.is_some() => lookup.seen_edge(edge),
+                    _ => None,
+                };
+                Ok(Resolved { anchor, branches, nearest })
             })
             .collect()
     }

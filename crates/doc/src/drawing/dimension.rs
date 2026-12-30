@@ -90,6 +90,7 @@
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
+use cad_geom::seen_edge::SeenEdge;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -3724,6 +3725,20 @@ impl<'a> Lookup<'a> {
             }
             Err(status) => (status, None, false),
         }
+    }
+
+    /// The one edge `edge` names, in the design's frame, to find the point of it a view shows nearest
+    /// a place on paper: exactly for a circle or an arc, else on its polyline. `None` where
+    /// [`Lookup::along`] finds no place on it.
+    pub(super) fn seen_edge(&mut self, edge: &ModelEdge) -> Option<SeenEdge> {
+        let mut found = self.edges(edge).ok().filter(|found| found.whole)?;
+        let circle = self.exact_circle(&found);
+        let (_, line) = found.pieces.drain(..).next()?;
+        let seen = SeenEdge::new(line);
+        Some(match circle {
+            Some(arc) => seen.with_arc(arc.center, arc.axis.into(), arc.start, arc.angle, |p| apply_point(&found.frame, p)),
+            None => seen,
+        })
     }
 
     /// The edges `edge` names: the one edge, or the pieces of it. One piece is that edge, though not

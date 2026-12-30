@@ -42,7 +42,7 @@ fn noted() -> (Drawing, [u64; 3]) {
         name: String::new(),
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
+    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None, nearest: false }];
     let mut added = [0; 3];
     for (anchor, id) in anchors.into_iter().zip(&mut added) {
         *id = d.allocate_id(&mut id_source).unwrap();
@@ -251,7 +251,10 @@ fn an_anchor_moves_to_a_view() {
     let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
     assert_eq!(Anchor::Sheet(1).on_view(9), Anchor::Sheet(1));
     assert_eq!(Anchor::View(1).on_view(9), Anchor::View(9));
-    assert_eq!(Anchor::Edge { view: 1, edge: edge.clone(), along: None }.on_view(9), Anchor::Edge { view: 9, edge, along: None });
+    assert_eq!(
+        Anchor::Edge { view: 1, edge: edge.clone(), along: None, nearest: false }.on_view(9),
+        Anchor::Edge { view: 9, edge, along: None, nearest: false }
+    );
     assert_eq!(Anchor::Sheet(1).view(), None);
     assert_eq!(Anchor::View(2).view(), Some(2));
 }
@@ -325,6 +328,25 @@ fn a_note_points_at_a_centre_annotation_of_its_view() {
     assert_eq!(copy.anchor.on_view(other_view), Anchor::Centre { view: other_view, on: CentreEnd::Mark(elsewhere) });
 }
 
+/// A leader that ends nearest its text saves that, reads back, and stays with the note on another view;
+/// one that doesn't saves nothing of it. It ends at a saved place along the edge or nearest the text, not
+/// both (#44663).
+#[test]
+fn a_leader_that_ends_nearest_its_text_is_saved() {
+    let (mut d, [_, _, id]) = noted();
+    let edge_of = |d: &Drawing| file(d)["notes"].as_array().unwrap().iter().find(|n| n["id"] == ids::encode(id)).unwrap()["anchor"]["edge"].clone();
+    assert_eq!(edge_of(&d).get("nearest"), None);
+    let at = d.notes.index_of(id).unwrap();
+    let Anchor::Edge { nearest, .. } = &mut Arc::make_mut(d.notes.get_mut(at).unwrap()).anchor else { panic!("an edge") };
+    *nearest = true;
+    assert_eq!(edge_of(&d)["nearest"], true);
+    let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(read, d);
+    assert!(matches!(read.notes.by_id(id).unwrap().anchor.on_view(9), Anchor::Edge { view: 9, nearest: true, .. }));
+    let both = refused(&d, |v| note(v, &ids::encode(id))["anchor"]["edge"]["along"] = json!(0.25));
+    assert!(both.contains("not both"), "{both}");
+}
+
 /// A note is on its own sheet, or on its view's; a view the drawing doesn't have is on none.
 #[test]
 fn a_note_is_on_its_sheet_or_its_views() {
@@ -334,7 +356,7 @@ fn a_note_is_on_its_sheet_or_its_views() {
     let second = d.allocate_id(&mut id_source).unwrap();
     d.sheets.insert(0, Arc::new(crate::drawing::Sheet { id: second, name: "Sheet 0".into(), ..(*d.sheets[0]).clone() }));
     let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
-    let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
+    let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None, nearest: false }];
     assert_eq!(anchors.map(|anchor| d.sheet_of(&anchor)), [Some(0), Some(1), Some(1), Some(1)]);
     assert_eq!([Anchor::Sheet(99), Anchor::View(99)].map(|anchor| d.sheet_of(&anchor)), [None, None]);
 }

@@ -252,6 +252,94 @@ fn a_note_on_an_edge_can_end_where_it_was_picked_and_follows_the_edge() {
     ends_at(&grown, [25.0, 0.0, 0.0]);
 }
 
+/// With `at_edge: nearest` a leader on a round rim points at its centre wherever the text is, also once
+/// the text is moved and the round grows; the default stays the edge's middle (#44663).
+#[test]
+fn a_note_on_a_rim_can_point_at_its_centre_wherever_the_text_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    let add = |s: &mut Session, at: [f64; 2], at_edge: &str| {
+        let anchor = json!({"edge": {"view": view, "edge": {"point": [0, 10, 5]}}});
+        run(s, ADD, json!({"anchor": anchor, "at": at, "content": "Ream", "at_edge": at_edge}))
+    };
+    let centre = Vec2::new(150.0, 150.0);
+    // The tip on the rim, `radius` from the centre on the text's side, the leader's last piece in line
+    // with the centre, and `point` the same place in the design.
+    let radial = |reply: &Value, radius: f64| {
+        let leader = reply["layout"]["leaders"][0].as_array().unwrap();
+        let (tip, from) = (xy(&leader[0]) - centre, xy(&leader[1]) - centre);
+        assert!((tip.len() - radius).abs() < 1e-9 && tip.dot(from) > 0.0 && tip.cross(from).abs() < 1e-6, "{reply}");
+        ends_at(reply, [tip.x, tip.y, 5.0]);
+        tip
+    };
+    let places = [[40.0, 0.0], [0.0, 40.0], [-60.0, 0.0], [0.0, -40.0], [40.0, 40.0], [-3.0, 30.0]];
+    let tips = places.map(|at| radial(&add(&mut s, at, "nearest"), 10.0));
+    assert!(tips[0].x > 9.0 && tips[1].y > 9.0 && tips[2].x < -9.0 && tips[3].y < -9.0, "{tips:?}");
+    // Left out, every leader ends at one place, as before, and nothing new is saved.
+    let middle = places.map(|at| add(&mut s, at, "middle"));
+    assert!(
+        middle.iter().all(|reply| reply["point"] == middle[0]["point"] && reply["record"]["anchor"]["edge"].get("nearest").is_none()),
+        "{middle:?}"
+    );
+
+    let id = add(&mut s, [40.0, 0.0], "nearest")["note"].clone();
+    run(&mut s, EDIT, json!({"note": id, "set": {"at": [0, -40]}}));
+    let moved = run(&mut s, INSPECT, json!({"note": id}));
+    assert!(radial(&moved, 10.0).y < -9.0, "{moved}");
+    assert_eq!(moved["record"]["anchor"]["edge"]["nearest"], true, "{moved}");
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "1", "set": {"radius": 20}}));
+    run(&mut s, "drawing.open", drawing);
+    let grown = run(&mut s, INSPECT, json!({"note": id}));
+    assert!(radial(&grown, 20.0).y < -19.0, "{grown}");
+}
+
+/// In a view at 2:1 a leader nearest its text points at the rim's centre too, beside a branch that keeps
+/// its edge's middle, and so does the leader of a note whose one field is empty (#44663).
+#[test]
+fn a_leader_nearest_its_text_reads_the_scale_and_an_empty_text() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1", "position_mm": [150, 150]}))["view"].clone();
+    let centre = Vec2::new(150.0, 150.0);
+    let empty = json!([{"field": {"source": "drawing", "key": "organization"}}]);
+    for (content, branches) in [(json!("Ream"), json!([{"edge": {"point": [0, 10, 0]}}])), (empty, json!([]))] {
+        let anchor = json!({"edge": {"view": view, "edge": {"point": [0, 10, 5]}}});
+        let note = json!({"anchor": anchor, "at": [30, -60], "content": content, "at_edge": "nearest", "branches": branches});
+        let reply = run(&mut s, ADD, note);
+        let leaders = reply["layout"]["leaders"].as_array().unwrap();
+        assert_eq!(leaders.len(), 1 + branches.as_array().unwrap().len(), "{reply}");
+        let (tip, from) = (xy(&leaders[0][0]) - centre, xy(&leaders[0][1]) - centre);
+        assert!((tip.len() - 20.0).abs() < 1e-9 && tip.y < -10.0 && tip.cross(from).abs() < 1e-6, "{reply}");
+        ends_at(&reply, [tip.x / 2.0, tip.y / 2.0, 5.0]);
+    }
+}
+
+/// On a straight edge a leader that ends nearest its text stands square to it, past its end it goes to
+/// the end, and the sheet draws it where the layout says (#44663). The first copy's bottom front edge
+/// runs from (110, 135) to (190, 135) on the sheet.
+#[test]
+fn a_leader_nearest_its_text_meets_a_straight_edge_square() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let anchor = json!({"edge": {"view": ids::encode(view), "edge": {"point": [20, 0, 0], "path": [bracket]}}});
+    let mut add = |at: [f64; 2]| run(&mut s, ADD, json!({"anchor": anchor, "at": at, "content": "Here", "at_edge": "nearest"}));
+    let (below, past) = (add([-60.0, -40.0]), add([-150.0, -40.0]));
+    let (leaders, ..) = laid_out(&below);
+    let (tip, from) = (leaders[0][0], leaders[0][1]);
+    assert!((tip.x - from.x).abs() < 1e-9 && (tip.y - 135.0).abs() < 1e-9 && from.y < tip.y && tip.x > 110.0, "{below}");
+    ends_at(&past, [0.0, 0.0, 0.0]);
+    let sheet = sheet_now(&s);
+    for reply in [&below, &past] {
+        assert_eq!(drawn_parts(&sheet, reply).1, vec![laid_out(reply).0[0][0]], "{reply}");
+    }
+}
+
 /// An edit changes what it is told, once, and an edit with nothing new makes no step. What it belongs
 /// to stays. A view's note goes with its view's copy and delete; a sheet's stays, and is selected and
 /// deleted by its id.
@@ -949,7 +1037,7 @@ fn previews_as_placed(preview: &solidcraft_geom::paper::Group, added: &Value, sh
     assert_eq!(preview.items, drawn_group(sheet, added).items, "the preview is the placed note's group: {added}");
 }
 
-/// A note on a view, an edge (its middle, or where it was picked), a corner, or an edge with two more
+/// A note on a view, an edge (its middle, where it was picked or nearest the text), a corner, or an edge with two more
 /// leaders previews as the sheet draws it once placed and as its layout says it sits (#4896): one
 /// function lays out the draft and the placed note. The edge's middle (40, 0, 0) is at (150, 135).
 #[test]
@@ -966,6 +1054,7 @@ fn a_note_on_a_view_or_its_model_previews_where_it_is_placed() {
             "anchor": {"edge": {"view": v, "edge": on([40, 0, 0], bracket)}}, "at": [60, 40], "content": "Deburr", "align": "centre",
             "branches": [{"corner": on([0, 0, 0], bracket)}, {"corner": on([180, 0, 30], second)}],
         }),
+        json!({"anchor": {"edge": {"view": v, "edge": on([20, 0, 0], bracket)}}, "at": [-60, -40], "content": "Here", "at_edge": "nearest"}),
     ];
     let shown: Vec<_> = cases.into_iter().map(|params| previewed_then_added(&mut s, params)).collect();
     let sheet = sheet_now(&s);

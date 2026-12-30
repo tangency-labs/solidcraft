@@ -119,6 +119,7 @@ pub mod rolling_circle;
 pub mod round_step;
 pub mod run;
 pub mod runs_along;
+pub mod seen_edge;
 pub mod sheet_crossing;
 pub mod sheet_tear;
 pub mod sheet_walls;

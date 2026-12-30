@@ -147,6 +147,29 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
     best.map(|(_, f)| f.clamp(0.0, 1.0))
 }
 
+/// The point of polyline `line` that a flat view shows nearest `to`, where `seen` says where the view
+/// shows a point: of pieces equally near, the first. A piece seen end-on has no length there and
+/// counts as its start. `None` for a line with no points.
+#[must_use]
+pub fn polyline_nearest_seen(line: &[Vec3], seen: impl Fn(Vec3) -> Vec2, to: Vec2) -> Option<Vec3> {
+    let first = *line.first()?;
+    let mut best = (seen(first).dist(to), first);
+    for (a, b) in pieces(line) {
+        let (from, run) = (seen(a), seen(b) - seen(a));
+        let long = run.dot(run);
+        let s = if long > 0.0 {
+            ((to - from).dot(run) / long).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let gap = (from + run * s).dist(to);
+        if gap < best.0 {
+            best = (gap, a + (b - a) * s);
+        }
+    }
+    Some(best.1)
+}
+
 /// Whether a rail that ends at `last` can level off to the end of a path after leaving it at `p`
 /// (heading `t`). `ends` is the path's end point, its heading there and its heading at its start;
 /// `left` is how much of the path lies past `p`, and `step` the spacing of its stations there.
