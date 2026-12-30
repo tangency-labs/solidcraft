@@ -1062,7 +1062,7 @@ pub(crate) fn scaled_box_width(width: f64, scale: f64) -> Option<f64> {
 /// `line` broken between words so that each row holds as many of them as fit in `width`, by what
 /// `measure` says a row takes. A word is never cut: one wider than the box stands on a row of its
 /// own and sticks out. The spaces at a break go; all others stay. With `shrinks`, a longer row can
-/// be the narrower one (letters set closer than some are wide), so the words are asked one by one.
+/// be the narrower one (letters set closer than some are wide), so each word is asked on its own too.
 fn rows_in_box(line: &str, width: f64, shrinks: bool, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
     let most = width * (1.0 + BOX_ROUNDING);
     let mut rows = Vec::new();
@@ -1070,10 +1070,14 @@ fn rows_in_box(line: &str, width: f64, shrinks: bool, mut measure: impl FnMut(&s
     while shrinks || measure(rest)? > most {
         // Where a row could end: at the first space after a word, or with the line.
         let mut after_word = false;
-        let mut end = None;
+        let (mut word, mut end) = (0, None);
         for (at, ch) in rest.char_indices().chain([(rest.len(), ' ')]) {
+            if ch != ' ' && !after_word {
+                word = at;
+            }
             if ch == ' ' && after_word {
-                if measure(rest.get(..at).unwrap_or(rest))? > most {
+                let too_wide = measure(rest.get(..at).unwrap_or(rest))? > most;
+                if too_wide || shrinks && measure(rest.get(word..at).unwrap_or(rest))? > most {
                     end = end.or(Some(at));
                     break;
                 }

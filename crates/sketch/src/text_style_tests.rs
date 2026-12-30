@@ -590,6 +590,8 @@ fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
     // So does one whose row a long word set closer than its letters are wide would make narrower again.
     let close = |text: &str, width: f64| styled(text, &TextStyle { width, letter_spacing: -4.0, ..TextStyle::default() }, None);
     assert_eq!(close("WW iiiiiiiiii", 20.0), close("WW\niiiiiiiiii", 0.0));
+    assert_eq!(close("iiiiiiiiii WW", 20.0), close("iiiiiiiiii\nWW", 0.0));
+    assert_eq!(close("i iiiiiiiiii WW i", 20.0), close("i iiiiiiiiii\nWW\ni", 0.0));
     assert_eq!(close("i WW iiiiiiiiii", 20.0), close("i\nWW\niiiiiiiiii", 0.0));
     // Every line lies inside: centred, both lines are about the box's middle; right, they end at its side.
     let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Center));
