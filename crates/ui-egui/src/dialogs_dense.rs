@@ -2328,6 +2328,22 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     d.mode_drafts.scale_picks = Some(picks.to_vec());
 }
 
+/// The margins of a Bounding Solid were switched between one and one for each side (`was_each_side`
+/// is the choice before): what was typed goes along, back to one margin only while all six agree.
+fn margin_type_switched(kind: &mut Kind, was_each_side: bool) {
+    let Kind::Stock { margin, each_side, sides } = kind else { return };
+    if *each_side == was_each_side || !sides.iter().all(|side| side.trim() == sides[0].trim()) {
+        return;
+    }
+    if *each_side {
+        for side in sides {
+            side.clone_from(margin);
+        }
+    } else {
+        margin.clone_from(&sides[0]);
+    }
+}
+
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
 /// method's own rows: it stays ticked whichever method the Type row or the picks choose.
 fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
@@ -2351,11 +2367,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
     let scale_was = if let Kind::Scale { by, .. } = &d.kind { *by } else { 0 };
+    let had_side_margins = matches!(d.kind, Kind::Stock { each_side: true, .. });
     show_scale_size(app, d);
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was);
         show_scale_size(app, d);
+        margin_type_switched(&mut d.kind, had_side_margins);
+        if let Some(note) = crate::bounding_sides::inward_note(app, d) {
+            render(host, [Field::warning("margin_inward", &note)]);
+        }
         if let Kind::Rib { direction, .. } = &d.kind {
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
         }
@@ -4880,6 +4901,26 @@ mod tests {
         let mut kind = scale("3", 0, ["0.5", "0.5", "0.5"]);
         scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind)[0], "0.5", "Per axis -> Uniform");
+    }
+
+    /// One margin <-> a margin for each side keeps what was typed while the sides agree (#17043).
+    #[test]
+    fn a_margin_type_switch_keeps_the_margin_typed() {
+        let stock =
+            |margin: &str, each_side: bool, sides: [&str; 6]| Kind::Stock { margin: margin.into(), each_side, sides: sides.map(String::from) };
+        let values = |kind: &Kind| match kind {
+            Kind::Stock { margin, sides, .. } => (margin.clone(), sides.clone()),
+            _ => Default::default(),
+        };
+        let mut kind = stock("5", true, ["2"; 6]);
+        margin_type_switched(&mut kind, false);
+        assert_eq!(values(&kind), ("5".into(), ["5"; 6].map(String::from)));
+        let mut kind = stock("5", true, ["1", "2", "2", "2", "2", "2"]);
+        margin_type_switched(&mut kind, false);
+        assert_eq!(values(&kind).1[0], "1", "uneven sides stay");
+        let mut kind = stock("5", false, ["7"; 6]);
+        margin_type_switched(&mut kind, true);
+        assert_eq!(values(&kind).0, "7");
     }
 
     /// Variable and Spline both end at an End Radius: the one typed goes with a switch either

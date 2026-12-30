@@ -356,9 +356,13 @@ crate::dialog_descriptor::dialog_descriptors! {
             distance: String = "2 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"distance": distance});
         Stock("solid.bounding_solid", "STOCK", [("Bodies (all if none)", selection::BODY_OR_FEATURE, true)],
-            FeatureKind::BoundingSolid { margin, .. }) {
+            FeatureKind::BoundingSolid { margin, margins, .. }) {
             margin: String = "2 mm".into() => shown_expr(margin, ValueKind::Length),
-        } => json!({"margin": margin});
+            each_side: bool = false => margins.is_some(),
+            // -X, +X, -Y, +Y, -Z, +Z, as the command takes them (#17043).
+            sides: [String; 6] = std::array::from_fn(|_| "2 mm".into()) => std::array::from_fn(|i| shown_expr(margins.as_ref().map_or(margin, |m| &m[i]), ValueKind::Length)),
+            // The one margin is off the screen with Each side, so nothing typed there may stop OK.
+        } => if *each_side { json!({"margins": sides}) } else { json!({"margin": margin}) };
         Pipe("solid.pipe", "PIPE", [("Path", CURVES | EDGES, true)],
             FeatureKind::Pipe { diameter, wall, operation, .. }) {
             diameter: String = "5 mm".into() => shown_expr(diameter, ValueKind::Length),
@@ -3005,7 +3009,8 @@ impl Dialog {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
             Kind::Pipe { diameter, .. } => ("Diameter", ValueKind::Length, diameter),
-            Kind::Stock { margin } => ("Margin", ValueKind::Length, margin),
+            Kind::Stock { each_side: true, .. } => return None,
+            Kind::Stock { margin, .. } => ("Margin", ValueKind::Length, margin),
             Kind::AnglePlane { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Scale { by: 0, factor, .. } => ("Scale", ValueKind::Unitless, factor),
             Kind::OffsetFaces { distance } => ("Distance", ValueKind::Length, distance),
@@ -11510,9 +11515,6 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
-/// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
-const KEPT_MARGINS: &str = "kept_margins";
-
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
@@ -14698,14 +14700,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
-                continue;
-            }
-            if k == KEPT_MARGINS {
-                if v.get("margin") == m.get("margin")
-                    && let Some(sides) = v.get("margins")
-                {
-                    m.insert("margins".into(), sides.clone());
-                }
                 continue;
             }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
@@ -18505,14 +18499,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             crate::dialogs_shaft_spline::reopen(&mut d, s, &f);
             d
         }
-        FeatureKind::BoundingSolid { bodies, body_features, contents, margin, margins } => {
+        FeatureKind::BoundingSolid { bodies, body_features, contents, .. } => {
             let mut d = start("solid.bounding_solid")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            // A margin for each side (set by a command), while the Margin field is left alone.
-            if let Some(margins) = margins {
-                let sides: Vec<&str> = margins.iter().map(|m| m.as_ref()).collect();
-                d.extra.insert(KEPT_MARGINS.into(), json!({"margin": shown_expr(margin, ValueKind::Length), "margins": sides}));
-            }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_and_feature_sels(bodies, body_features);
             }

@@ -993,6 +993,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    side_margin_arrows(app, ui, painter, proj, &mut d);
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
     weld_corners_view(ui, painter, proj, &mut d);
@@ -3195,6 +3196,24 @@ fn drag_arrow_looked(
     let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
+}
+
+/// The six arrows of a Bounding Solid with a margin for each side (#17043): each stands on the
+/// bodies' own box, in the middle of its side, with its head on the margin's end, and drags that
+/// side's margin out or into the part.
+fn side_margin_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Some(bases) = crate::bounding_sides::arrow_bases(app, d) else { return };
+    let Kind::Stock { sides, .. } = &mut d.kind else { return };
+    let doc = &app.session.doc;
+    let look = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    for (((id, ..), (base, n)), side) in crate::bounding_sides::SIDES.iter().zip(bases).zip(sides) {
+        let Some(l) = crate::length_input::eval(doc, side, ValueKind::Length).ok().filter(|v| v.is_finite()) else { continue };
+        let Some(bs) = proj.to_screen(base) else { continue };
+        let area = egui::Id::unique("sc_side_margin").with(id);
+        if let Some(tip) = drag_arrow_looked(doc, ui, painter, proj, (base, bs, n), (l, true, 0.0, true), area, look, ArrowLook::Plain, side) {
+            crate::scenario::publish_handle(id, tip);
+        }
+    }
 }
 
 /// The Weld panel's From/To arrows (6a), along the straight run its preview's builder told, from

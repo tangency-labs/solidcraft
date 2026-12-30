@@ -314,7 +314,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
-        D::Stock { margin } => vec![margin],
+        D::Stock { margin, sides, .. } => std::iter::once(margin).chain(sides).collect(),
         // A size not typed keeps the bodies' own and stays so.
         D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),
         // An empty Tab and Slot row stands for the command's default and stays so.
@@ -476,13 +476,11 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             }
         }
     }
-    // The field's text an edited feature's kept values go with, reworded as the field is.
-    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
-        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
-            && let Some(text) = value.as_str()
-        {
-            *value = json!(convert(text));
-        }
+    // The radius an edited Fillet's kept edges go with, reworded as the field is.
+    if let Some(value) = extra.get_mut("kept_edge_radii").and_then(|kept| kept.get_mut("radius"))
+        && let Some(text) = value.as_str()
+    {
+        *value = json!(convert(text));
     }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {
         for value in radii {

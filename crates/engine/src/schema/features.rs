@@ -1002,7 +1002,7 @@ pub struct BoundingSolidParams {
     #[serde(default)]
     pub margin: Option<LengthExpr>,
     /// A margin for each side instead of `margin`, in this order: -X, +X, -Y, +Y, -Z, +Z. A
-    /// negative one sets that side into the bodies, but not past their opposite side.
+    /// negative one sets that side into the bodies, but not past the opposite side of the box.
     #[serde(default)]
     pub margins: Option<[LengthExpr; 6]>,
     /// Instead of `bodies`: an envelope of this component, a box around every body placed inside
