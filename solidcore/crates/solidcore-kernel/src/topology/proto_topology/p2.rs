@@ -1902,6 +1902,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 if curve.proved_together(k, &interval, edge_curve, &edge_interval, radius, &[])? {
                     return Ok(Some(edge));
                 }
+                // Two edges that run together into one end are one where the rest is within the sum
+                // of their tolerances; the two rims of a thin sheet are apart at both ends.
+                let point = |c: &Curve, t: f64| c.evaluate_point(k, t);
+                let ends_of_edge = [
+                    point(edge_curve, edge_interval.min())?,
+                    point(edge_curve, edge_interval.max())?,
+                ];
+                let mut meets = false;
+                for t in [interval.min(), interval.max()] {
+                    let p = point(curve, t)?;
+                    meets |= ends_of_edge.iter().any(|q| (p - *q).length() <= along_tol);
+                }
+                let sum = along_tol + max2(own_tolerance, tolerance(edge)?);
+                if meets
+                    && curve.proved_together(k, &interval, edge_curve, &edge_interval, sum, &[])?
+                {
+                    return Ok(Some(edge));
+                }
             }
         }
         Ok(None)
