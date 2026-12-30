@@ -9738,7 +9738,7 @@ fn default_format() -> String {
 }
 /// A placed body's name (`KB (K:2)`, or `"KB"@occ[3/7]` when that would be ambiguous) with its
 /// source body renamed by `renames`; `None` when `name` is not a placement of a renamed body.
-fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
+pub(crate) fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
     if name.ends_with(')') {
         // A source or occurrence name may hold " (" itself: the source is the renamed prefix.
         for (at, _) in name.match_indices(" (") {

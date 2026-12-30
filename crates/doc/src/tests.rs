@@ -490,7 +490,7 @@ mod weld_tests {
         ] {
             assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
         }
-        assert!(WeldSettings { sections: vec![skipped.clone()], ..Default::default() }.validate().is_err(), "no row");
+        assert!(WeldSettings { sections: vec![moved.clone()], ..Default::default() }.validate().is_err(), "no row");
         // pg2-4: a tack's or a spot's are the ones left out, with no row
         for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
             let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();

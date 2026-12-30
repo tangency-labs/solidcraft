@@ -63,6 +63,21 @@ impl PathEnd {
         }
     }
 
+    /// This end taken to shrink to nothing at the path's end, stopped where it is [`TIP`] of its
+    /// size, the smallest [`stations`] lays: how far short of the path's end that is, and the end
+    /// from there on. Along what is left the section has the size it had.
+    #[must_use]
+    pub fn stopped(self) -> (f64, PathEnd) {
+        match self {
+            PathEnd::Square => (0.0, self),
+            PathEnd::Taper(l) => (l * TIP, PathEnd::Taper(l * (1.0 - TIP))),
+            PathEnd::Round(l) => {
+                let wide = crate::det::sqrt(1.0 - TIP * TIP);
+                (l * (1.0 - wide), PathEnd::Round(l * wide))
+            }
+        }
+    }
+
     /// The section's size `d` mm from the tip, and how it grows a mm further on.
     fn size(self, d: f64) -> (f64, f64) {
         match self {
@@ -652,6 +667,15 @@ mod tests {
     /// stretches, and the rounded one runs on smoothly. Ends longer than the path are refused.
     #[test]
     fn the_ends_shrink_to_the_path() {
+        // stopped at the tip's size, an end keeps the size it had: a taper's x / 6 and a quarter
+        // round's sqrt(1 - (1 - x / 6)^2), x from where it comes to nothing
+        for x in [0.5, 2.0, 5.0] {
+            let (off, taper) = PathEnd::Taper(6.0).stopped();
+            assert!((taper.size(x - off).0 - x / 6.0).abs() < 1e-12);
+            let (off, round) = PathEnd::Round(6.0).stopped();
+            let want = (1.0 - (1.0 - x / 6.0) * (1.0 - x / 6.0)).sqrt();
+            assert!((round.size(x - off).0 - want).abs() < 1e-12);
+        }
         let path = [
             PathSpan::Line {
                 a: v(-40.0, 0.0, 0.0),

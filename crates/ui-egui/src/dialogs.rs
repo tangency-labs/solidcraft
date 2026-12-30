@@ -3502,12 +3502,13 @@ impl Dialog {
             let sel = Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() };
             return crate::dialogs_assembly::alignment_accepts(s, self, &sel).then_some(sel);
         }
-        // Only construction tools and Move/Copy's point inputs resolve wire-node references. In
+        // Only construction tools, Move/Copy's point inputs and a weld at points resolve wire-node references. In
         // particular, Hole must not silently freeze a wire node into a face position or accept an
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
             && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !crate::dialogs_weld::takes_points(self)
         {
             return None;
         }

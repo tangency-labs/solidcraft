@@ -3088,6 +3088,81 @@ fn offset_surface_cube_import_is_closed_and_editable() {
     assert!(rel(measure(&result).unwrap().volume, 1000.0 - 40.0 * std::f64::consts::PI) < 1e-3);
 }
 
+/// The unit cube (1 mm) with each of its six planes written as a degree 1 x 1 B-spline patch 4 mm
+/// wide, as some programs write flat faces: every face comes in as a plane facing out of the
+/// cube, in the file's order. Its volume is 1 mm³ and its area 6 mm².
+#[test]
+fn flat_faces_written_as_bsplines_import_as_planes() {
+    let mut entities = cube_entities();
+    // Each face's plane as `cube_entities` places it: a point and the outward normal.
+    let planes: [([i32; 3], [i32; 3]); 6] = [
+        ([0, 0, 0], [0, 0, -1]),
+        ([0, 0, 1], [0, 0, 1]),
+        ([0, 0, 0], [0, -1, 0]),
+        ([1, 0, 0], [1, 0, 0]),
+        ([1, 1, 0], [0, 1, 0]),
+        ([0, 1, 0], [-1, 0, 0]),
+    ];
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let (base, first) = (400 + f * 20, 1000 + f * 10);
+        // u is the normal's coordinates moved round by one, v = n x u: u x v is the normal.
+        let u = [n[1], n[2], n[0]];
+        let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+        for (k, (a, b)) in [(-2, -2), (-2, 2), (2, -2), (2, 2)].into_iter().enumerate() {
+            let p: [i32; 3] = std::array::from_fn(|c| o[c] + a * u[c] + b * v[c]);
+            entities += &format!("#{}=CARTESIAN_POINT('',({}.,{}.,{}.));\n", first + k, p[0], p[1], p[2]);
+        }
+        let plane = format!("#{}=PLANE('',#{});", base + 10, base + 9);
+        assert!(entities.contains(&plane), "{plane}");
+        entities = entities.replace(
+            &plane,
+            &format!(
+                "#{}=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+                base + 10,
+                first,
+                first + 1,
+                first + 2,
+                first + 3
+            ),
+        );
+    }
+    entities += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    entities += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Flat',(#101),#10);\n";
+    let import = step_import(&format!("{HEAD}{entities}{TAIL}")).unwrap();
+    assert_eq!(import.bodies.len(), 1, "{:?}", import.warnings);
+    assert!(import.bodies[0].closed, "{:?}", import.warnings);
+    let body = &import.bodies[0].body;
+    assert_eq!(body.face_count(), 6);
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let Some(crate::FaceSurface::Plane { normal, point }) = crate::face_surface(body, f) else {
+            panic!("face {f}: {:?}", body.record().faces[f].surface)
+        };
+        let [o, n] = [o, n].map(|p| Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+        assert!(normal.vec().dot(n) > 1.0 - 1e-12, "face {f}: {normal:?}");
+        assert!((point - o).dot(n).abs() < 1e-9, "face {f}: {point:?}");
+    }
+    let m = measure(body).unwrap();
+    assert!(rel(m.volume, 1.0) < 1e-6 && rel(m.area, 6.0) < 1e-6, "{} {}", m.volume, m.area);
+}
+
+/// Only a net that is flat and nowhere folded over is a plane: not one with a corner lifted by
+/// 0.001 mm, nor a flat one whose last corner is drawn in past the diagonal, where the patch turns
+/// over (its steps there, (3, -7) along u and (-7, 3) along v, turn clockwise: 3 * 3 - 7 * 7 < 0).
+#[test]
+fn a_bent_or_folded_bspline_net_is_no_plane() {
+    use solidcore_record::brep::Surface;
+    let patch = |last: [f64; 3]| Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![[0.0, 0.0, 5.0], [0.0, 10.0, 5.0]], vec![[10.0, 0.0, 5.0], last]],
+    };
+    let square = super::flat::plane_of(&patch([10.0, 10.0, 5.0]));
+    let Some(Surface::Plane { u_axis, v_axis, .. }) = square else { panic!("a flat square is a plane") };
+    assert_eq!((u_axis, v_axis), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    assert!(super::flat::plane_of(&patch([10.0, 10.0, 5.001])).is_none(), "a lifted corner");
+    assert!(super::flat::plane_of(&patch([3.0, 3.0, 5.0])).is_none(), "a folded patch");
+}
+
 /// The unit cube whose top face has a second bound: one edge along the face run out and back (a
 /// slit of no area), written `.F.` then `.T.` or the other way round. The face is still the whole
 /// top: the solid is closed, six faces, one cubic millimetre.
@@ -15544,7 +15619,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
