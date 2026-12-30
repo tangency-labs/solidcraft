@@ -42,6 +42,7 @@ mod plugin_examples;
 mod python;
 mod raw_files;
 mod render_assets;
+mod router_gaps;
 mod rustfmt;
 mod shared;
 mod skills;
@@ -576,6 +577,8 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     // Kernel modules inside the open maths crates (the T-spline module): only through the router.
     violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
+    // Solidcore's body makers that the router re-exports with no facade of its own.
+    violations.extend(router_gaps::check(&root())?);
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());

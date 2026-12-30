@@ -133,16 +133,17 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next,
-    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces,
-    fitted_nurbs_region_sheet, fitted_nurbs_sheet, half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, closed_loft, crown_loop_sheet, cut_to_next, dome,
+    draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faces_crossed_from, faceted_boolean,
+    fair_faces, fitted_nurbs_region_sheet, fitted_nurbs_sheet, half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism,
     loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1,
     loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined,
     loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, nurbs_region_sheet,
     nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to, offset_surface, offset_surface_with,
-    offset_tool, patch_path, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted,
-    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered,
-    touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
+    offset_tool, paired_riser_rounds, patch_edges_across, patch_edges_report, patch_path, patch_region, planar_regions_boolean_with_history,
+    reduce_mesh, repair, replace_matched_face, rounded_parts, ruled_surface_noted, seam_ends_rejoined, sew, sew_touching_traced, solid_from_faces,
+    split_at_facing_side, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth, thicken_opposite_sides,
+    thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;

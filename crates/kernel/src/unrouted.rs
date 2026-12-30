@@ -685,6 +685,92 @@ pub fn fitted_nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64
     solidcraft_kernel_solidcore::fitted_nurbs_region_sheet(surface, boundaries, tolerance)
 }
 
+// The makers below were called straight in solidcore's adapter. Each is only held to the rule that
+// the body decides, and marks no family, as before: a design that uses one keeps the result tag it
+// is saved with.
+
+/// [`solidcraft_kernel_solidcore::dome`], refused on a body another kernel holds.
+pub fn dome(body: &Body, face: usize, height: f64, shape: DomeShape, reverse: bool) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "dome")?;
+    solidcraft_kernel_solidcore::dome(body, face, height, shape, reverse)
+}
+
+/// [`solidcraft_kernel_solidcore::sew`]: a body made from nothing, so solidcore's work only.
+pub fn sew(faces: &[FaceSpec]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "sew")?;
+    solidcraft_kernel_solidcore::sew(faces)
+}
+
+/// [`solidcraft_kernel_solidcore::solid_from_faces`]: a body made from nothing, as [`sew`].
+pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "solid from faces")?;
+    solidcraft_kernel_solidcore::solid_from_faces(solid)
+}
+
+/// [`solidcraft_kernel_solidcore::sweep_smooth`]: a body made from nothing, as [`sew`].
+pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    crate::held_kernel::only_solidcore(&[], OpKind::Sweep.name())?;
+    solidcraft_kernel_solidcore::sweep_smooth(plane, region, path, tolerance, ends)
+}
+
+/// [`solidcraft_kernel_solidcore::patch_edges_report`], refused on a body another kernel holds.
+pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
+    crate::held_kernel::only_solidcore(&[body], "patch")?;
+    solidcraft_kernel_solidcore::patch_edges_report(body, at, spec)
+}
+
+/// [`solidcraft_kernel_solidcore::patch_edges_across`], as [`patch_edges_report`].
+pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
+    crate::held_kernel::only_solidcore(bodies, "patch")?;
+    solidcraft_kernel_solidcore::patch_edges_across(bodies, at, spec)
+}
+
+/// [`solidcraft_kernel_solidcore::paired_riser_rounds`]. On a body another kernel holds the fillet's
+/// own refusal stands: the pair is solidcore's second try at what it refused.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if crate::held_kernel::only_solidcore(&[body], OpKind::Fillet.name()).is_err() {
+        return Err(refused);
+    }
+    solidcraft_kernel_solidcore::paired_riser_rounds(refused, body, edges, radius, turn)
+}
+
+/// [`solidcraft_kernel_solidcore::rounded_parts`], refused on a body another kernel holds.
+pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)> {
+    crate::held_kernel::only_solidcore(&[body], "rounded parts")?;
+    solidcraft_kernel_solidcore::rounded_parts(body, a, b)
+}
+
+/// [`solidcraft_kernel_solidcore::faces_crossed_from`], refused on a body another kernel holds.
+pub fn faces_crossed_from(
+    solid: &Body,
+    sheet: &Body,
+    at: Vec3,
+    kept: Vec3,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
+    crate::held_kernel::only_solidcore(&[solid, sheet], "faces a seam crosses")?;
+    solidcraft_kernel_solidcore::faces_crossed_from(solid, sheet, at, kept, extend, sides)
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_rejoined`], refused on a body another kernel holds.
+pub fn seam_ends_rejoined(apart: &SeamEndsSetApart, blended: &Body) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[blended], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_rejoined(apart, blended)
+}
+
+/// [`solidcraft_kernel_solidcore::split_at_facing_side`], refused on a body another kernel holds.
+pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, travel: Vec3) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[tool, sheet], OpKind::Split.name())?;
+    solidcraft_kernel_solidcore::split_at_facing_side(tool, sheet, face, near, travel)
+}
+
+/// [`solidcraft_kernel_solidcore::trim_dropped_keep`], refused on a body another kernel holds.
+pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep: TrimKeep) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "trim")?;
+    solidcraft_kernel_solidcore::trim_dropped_keep(body, plane, curves, keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
