@@ -1872,6 +1872,286 @@ fn rib_path_ends_meet_a_round_wall_only_in_contact() {
     }
 }
 
+/// A tray `Tray`, 60 x 40 x 25 with walls and a floor 2 thick: its inside walls stand at x = ±28
+/// and y = ±18, its floor at z = 2. The sketch `R` is left open on the plane z = 12.
+fn tray_with_sketch() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name":"Tray","length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+    run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"R"}));
+    s
+}
+
+/// Draws an arc about `centre` counterclockwise between two angles in degrees.
+fn draw_arc(s: &mut Session, id: &str, centre: [f64; 2], radius: f64, from: f64, to: f64) {
+    let at = |angle: f64| [centre[0] + radius * angle.to_radians().det_cos(), centre[1] + radius * angle.to_radians().det_sin()];
+    run(s, "sketch.arc.three_point", json!({"id":id,"start":at(from),"through":at(0.5 * (from + to)),"end":at(to)}));
+}
+
+/// `base` with the keys of `more` over it.
+fn over(base: &Value, more: &Value) -> Value {
+    let mut p = base.clone();
+    for (key, value) in more.as_object().unwrap() {
+        p[key] = value.clone();
+    }
+    p
+}
+
+/// The area under the upper half of a circle about (`cx`, `cy`) above the line y = `floor`, from
+/// x = `a` to x = `b`.
+fn under_arc(cx: f64, cy: f64, r: f64, floor: f64, a: f64, b: f64) -> f64 {
+    let whole = |x: f64| 0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin());
+    (cy - floor) * (b - a) + whole(b - cx) - whole(a - cx)
+}
+
+/// #36494: an arc of radius 24 about (-16, -14), drawn from 60° to 90°, ends at (-16, 10). Along
+/// its tangent the wall x = -28 is 12 away, along the arc it is met at 120°, 8 pi on. The other end
+/// comes round to the wall y = -18 at asin(-1/6), a different wall. A wall along the normal, 2
+/// thick and 10 high, has the volume of its middle line's length with every square end clear of
+/// the part. One that stops 2 short along the arc is, one along the tangent too.
+#[test]
+fn rib_and_web_continue_an_arc_to_each_ends_own_wall() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    use std::f64::consts::PI;
+    let build = |command: &str, more: Value| {
+        let mut s = tray_with_sketch();
+        draw_arc(&mut s, "a", [-16., -14.], 24., 60., 90.);
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let base = json!({"name":"Wall","sketch":"R","curves":["a"],"thickness":2,"direction":"normal"});
+        let made = s.execute(command, &over(&base, &more));
+        (s, tray, made)
+    };
+    let drawn = 24. * PI / 6.;
+    let start = 24. * (PI / 3. + (1.0_f64 / 6.).det_asin());
+    for command in ["solid.rib", "solid.web"] {
+        for (more, length) in [
+            (json!({"end_mode":"support","end_offset":2}), drawn + 12. - 2.),
+            (json!({"end_mode":"support","end_offset":2,"extension":"tangent"}), drawn + 12. - 2.),
+            (json!({"end_mode":"support","end_offset":2,"extension":"curve"}), drawn + 24. * PI / 6. - 2.),
+            (json!({"end_mode":"distance","end_offset":-5,"extension":"curve"}), drawn + 5.),
+            // A trim is the same either way.
+            (json!({"start_mode":"distance","start_offset":3,"end_mode":"distance","end_offset":-5,"extension":"curve"}), drawn + 2.),
+            (
+                json!({"start_mode":"support","start_offset":4,"end_mode":"support","end_offset":2,"extension":"curve"}),
+                drawn + start - 4. + 24. * PI / 6. - 2.,
+            ),
+            // Extend ends stays with walls in the plane (#36131), so there is nothing to continue.
+            (json!({"extend":true,"extension":"curve"}), drawn),
+        ] {
+            let (mut s, tray, made) = build(command, more.clone());
+            made.unwrap_or_else(|e| panic!("{command} {more}: {e}"));
+            let got = volume(&mut s) - tray;
+            assert!((got - length * 20.).abs() < 1e-4, "{command} {more}: {got} for {}", length * 20.);
+            assert!(s.model.state().body("Tray").unwrap().body.validity().is_empty(), "{command} {more}");
+        }
+        // In contact, the middle line stops on the wall. The wall's outer side goes into it, by the
+        // part of the ring from r = 24 to 25 past 120° that lies this side of it.
+        let (mut s, tray, made) = build(command, json!({"end_mode":"support","extension":"curve"}));
+        made.unwrap();
+        let ring = |r: f64| 0.5 * r * r * (12. / r).det_acos() - 6. * (r * r - 144.).max(0.).sqrt();
+        let buried = ring(25.) - ring(24.) - PI / 3. * 0.5 * (625. - 576.);
+        let got = volume(&mut s) - tray;
+        assert!((got - 10. * (2. * (drawn + 24. * PI / 6.) - buried)).abs() < 1e-4, "{command}: {got}");
+        // On the circle at 110°, and where the tangent would have run.
+        let on = 110_f64.to_radians();
+        let probes = [Vec3::new(-16. + 24. * on.det_cos(), -14. + 24. * on.det_sin(), 7.), Vec3::new(-26., 10., 7.)];
+        let state = s.model.state();
+        assert_eq!(state.body("Tray").unwrap().body.classify_points(&probes).unwrap(), [Inside, Outside], "{command}");
+        // The mirrored copy goes to the opposite wall: as much again.
+        run(&mut s, "solid.mirror", json!({"features":["Wall"],"plane":"YZ"}));
+        let both = volume(&mut s) - tray;
+        assert!((both - 2. * got).abs() < 1e-4, "{command}: {both} for twice {got}");
+    }
+}
+
+/// A Web's curves go on each along its own circle, and a straight one along itself, to the wall
+/// each finds (#36494): the arc above and the same turned half round, and a line along y = 0.
+#[test]
+fn a_web_continues_each_of_its_curves_along_its_own() {
+    use std::f64::consts::PI;
+    let mut s = tray_with_sketch();
+    draw_arc(&mut s, "a", [-16., -14.], 24., 60., 90.);
+    draw_arc(&mut s, "b", [16., 14.], 24., 240., 270.);
+    run(&mut s, "sketch.line", json!({"points":[[-5,0],[5,0]],"ids":["c"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tray = volume(&mut s);
+    run(
+        &mut s,
+        "solid.web",
+        json!({"sketch":"R","curves":["a","b","c"],"thickness":2,"direction":"normal","end_mode":"support","end_offset":2,"extension":"curve"}),
+    );
+    let got = volume(&mut s) - tray;
+    let want = 20. * (2. * (24. * PI / 3. - 2.) + 31.);
+    assert!((got - want).abs() < 1e-4, "{got} for {want}");
+}
+
+/// Where the circle goes on to no wall, or into the rib itself first, the rib is refused with the
+/// reason (#36494), and the design stays as it was.
+#[test]
+fn an_arc_that_reaches_no_wall_or_the_rib_itself_says_so() {
+    use std::f64::consts::PI;
+    let small = |more: Value| {
+        let mut s = tray_with_sketch();
+        draw_arc(&mut s, "a", [0., 0.], 5., 60., 90.);
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let base = json!({"sketch":"R","curves":["a"],"thickness":2,"direction":"normal","extension":"curve"});
+        let made = s.execute("solid.rib", &over(&base, &more)).map(|_| ()).map_err(|e| e.to_string());
+        (volume(&mut s) - tray, made)
+    };
+    let (added, refused) = small(json!({"end_mode":"support"}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("the arc at the end of the rib path meets no support")), "{refused:?}");
+    assert_eq!(added, 0.);
+    let (_, refused) = small(json!({"start_mode":"support"}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("the arc at the start of the rib path meets no support")), "{refused:?}");
+    // Short of a whole turn it is made, past it not.
+    let (added, made) = small(json!({"end_mode":"distance","end_offset":-20}));
+    made.unwrap();
+    assert!((added - 20. * (5. * PI / 6. + 20.)).abs() < 1e-4, "{added}");
+    let (added, refused) = small(json!({"end_mode":"distance","end_offset":-100}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("comes round to the rib's own other end")), "{refused:?}");
+    assert_eq!(added, 0.);
+
+    // A line from (-12, -6) to (10, 0) and a quarter of the circle about the origin from there: it
+    // comes back to the line at 210.5 degrees. A post on the circle before that stops it, one after not.
+    for (post, reached) in [(150_f64, true), (250., false)] {
+        let mut s = tray_with_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[-12,-6],[10,0]],"ids":["l"]}));
+        draw_arc(&mut s, "a", [0., 0.], 10., 0., 90.);
+        run(&mut s, "sketch.finish", json!({}));
+        let at = |angle: f64, z: f64| Vec3::new(10. * angle.to_radians().det_cos(), 10. * angle.to_radians().det_sin(), z);
+        let base = at(post, 1.);
+        run(&mut s, "solid.cylinder", json!({"base":[base.x, base.y, base.z],"axis":[0,0,1],"radius":1,"height":20,"operation":"join"}));
+        let before = volume(&mut s);
+        let made = s.execute(
+            "solid.rib",
+            &json!({"sketch":"R","curves":["l","a"],"thickness":1,"direction":"normal","end_mode":"support","extension":"curve"}),
+        );
+        if reached {
+            made.unwrap();
+            let state = s.model.state();
+            let inside = state.body("Tray").unwrap().body.classify_points(&[at(120., 7.), at(142., 7.), at(170., 7.)]).unwrap();
+            use solidcraft_kernel::PointClass::{Inside, Outside};
+            assert_eq!(inside, [Inside, Inside, Outside]);
+        } else {
+            let why = made.unwrap_err().to_string();
+            assert!(why.contains("runs into the rib itself"), "{why}");
+            assert_eq!(volume(&mut s), before);
+        }
+    }
+}
+
+/// A free curve has no continuation of its own: along the curve an end of one is refused where it
+/// would be lengthened, and only there (#36494). A line goes on the same way with both choices.
+#[test]
+fn a_free_curve_is_not_continued_and_a_line_is_as_before() {
+    let build = |shape: &str, more: Value| {
+        let mut s = tray_with_sketch();
+        let made = match shape {
+            "spline" => run(&mut s, "sketch.spline.fit_point", json!({"points":[[-10,0],[-3,6],[4,2],[12,7]]})),
+            _ => run(&mut s, "sketch.line", json!({"points":[[-10,0],[12,7]]})),
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let base = json!({"sketch":"R","curves":made["curves"],"thickness":2,"direction":"normal"});
+        let made = s.execute("solid.rib", &over(&base, &more)).map(|_| ()).map_err(|e| e.to_string());
+        (volume(&mut s) - tray, made)
+    };
+    let ends = |mode: Value| [json!({"extension":"tangent"}), json!({"extension":"curve"})].map(|choice| over(&mode, &choice));
+    for mode in [json!({"end_mode":"support"}), json!({"start_mode":"support","start_offset":1}), json!({"end_mode":"distance","end_offset":-4})] {
+        let [tangent, curve] = ends(mode.clone());
+        let ((_, made), (added, refused)) = (build("spline", tangent.clone()), build("spline", curve.clone()));
+        made.unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert!(refused.as_ref().is_err_and(|e| e.contains("has no continuation of its own")), "{mode}: {refused:?}");
+        assert_eq!(added, 0.);
+        let ((a, one), (b, other)) = (build("line", tangent), build("line", curve));
+        one.and(other).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert!(a > 0. && a == b, "{mode}: {a} {b}");
+    }
+    for mode in [json!({}), json!({"start_mode":"distance","start_offset":3,"end_mode":"distance","end_offset":2}), json!({"extend":true})] {
+        let [tangent, curve] = ends(mode.clone()).map(|p| build("spline", p));
+        curve.1.unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(tangent.0, curve.0, "{mode}");
+    }
+}
+
+/// The straight tangent is what a design without the choice has, and saves nothing (#36494); the
+/// other choice is saved and read again.
+#[test]
+fn the_extension_of_a_rib_is_saved_only_when_it_follows_the_curve() {
+    for (extension, saved) in [(json!(null), ""), (json!("tangent"), ""), (json!("curve"), "\"extension\":\"curve\"")] {
+        let mut s = tray_with_sketch();
+        draw_arc(&mut s, "a", [-16., -14.], 24., 60., 90.);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"name":"Wall","sketch":"R","curves":["a"],"thickness":2,"direction":"normal","end_mode":"support","end_offset":2});
+        if !extension.is_null() {
+            p["extension"] = extension;
+        }
+        run(&mut s, "solid.rib", p);
+        let kind = &s.doc.find_feature("Wall").unwrap().kind;
+        let written = serde_json::to_value(kind).unwrap();
+        let text = written.to_string();
+        assert!(text.contains(saved) && text.contains("extension") != saved.is_empty(), "{text}");
+        assert_eq!(&serde_json::from_value::<solidcraft_doc::FeatureKind>(written).unwrap(), kind);
+    }
+}
+
+/// In the plane, both ends of a rib go on along the arc about (-16, -4) with Extend ends (#36494):
+/// up to the wall at x = -28 and down to the floor at z = 2, where the rib is all of the area under
+/// the circle, to a sampled arc's error of none. In a round tray its flat end goes on until both of
+/// its faces are in the curved wall. A draft goes on about the middle of the line drawn.
+#[test]
+fn a_rib_in_the_plane_continues_its_arc_into_the_wall_and_the_floor() {
+    let build = |round: bool, more: Value| {
+        let mut s = Session::default();
+        if round {
+            run(&mut s, "solid.cylinder", json!({"body_name":"Tray","radius":30,"height":25}));
+        } else {
+            run(&mut s, "solid.box", json!({"body_name":"Tray","length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+        }
+        run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+        run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"P"}));
+        draw_arc(&mut s, "a", [-16., -4.], 24., 60., 90.);
+        run(&mut s, "sketch.finish", json!({}));
+        let tray = volume(&mut s);
+        let base = json!({"sketch":"P","curves":["a"],"thickness":2,"extend":true,"extension":"curve"});
+        run(&mut s, "solid.rib", over(&base, &more));
+        assert!(s.model.state().body("Tray").unwrap().body.validity().is_empty(), "{more}");
+        volume(&mut s) - tray
+    };
+    // Where the circle comes down to the floor, 6 above its centre.
+    let foot = -16. + 540_f64.sqrt();
+    let flat = 2. * under_arc(-16., -4., 24., 2., -28., foot);
+    for more in [json!({}), json!({"start_mode":"support","end_mode":"support"}), json!({"symmetric":true})] {
+        let got = build(false, more.clone());
+        assert!((got - flat).abs() < 1e-6, "{more}: {got} for {flat}");
+    }
+
+    // Across the rib's thickness, by the middles of strips.
+    let strips = |from: f64, to: f64, f: &dyn Fn(f64) -> f64| {
+        let step = (to - from) / 4000.;
+        (0..4000).map(|k| f(from + (f64::from(k) + 0.5) * step) * step).sum::<f64>()
+    };
+    let round = strips(-1., 1., &|y| under_arc(-16., -4., 24., 2., -(784. - y * y).sqrt(), foot));
+    let got = build(true, json!({}));
+    assert!((got - round).abs() < 1e-4, "{got} for {round}");
+
+    // 2 degrees on both sides, from the middle of the ends drawn toward the floor: across the line
+    // between the rib's own ends.
+    let end = |angle: f64| [-16. + 24. * angle.to_radians().det_cos(), -4. + 24. * angle.to_radians().det_sin()];
+    let ([x0, z0], [x1, z1]) = (end(60.), end(90.));
+    let (dx, dz) = (foot + 28., 2. - end(120.)[1]);
+    let across = [-dz, dx].map(|v| v / (dx * dx + dz * dz).sqrt());
+    let drafted = strips(-28., foot, &|x| {
+        let top = -4. + (576. - (x + 16.) * (x + 16.)).sqrt();
+        let below = (0.5 * (x0 + x1) - x) * across[0] + (0.5 * (z0 + z1) - 0.5 * (top + 2.)) * across[1];
+        (top - 2.) * (2. + 2. * 2_f64.to_radians().det_tan() * below)
+    });
+    let got = build(false, json!({"draft":"2 deg"}));
+    assert!((got - drafted).abs() < 1e-2, "{got} for {drafted}");
+}
+
 /// A rib meets a face that curves across its thickness along both of its faces, not only on its
 /// mid plane (#18261). A tube (outside radius 10, bore 7) stands on a plate; a rib 12 thick on
 /// XZ runs from a line at x = 25 to the tube. On the mid plane the tube is at x = 10, at the

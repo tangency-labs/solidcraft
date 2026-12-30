@@ -1935,6 +1935,83 @@ fn rib_path_ends_reopen_and_omit_hidden_offsets() {
     }
 }
 
+/// What a lengthened end follows is a row only while an end is lengthened, and a choice only where
+/// that end is curved (#36494), which is where the wall built differs with it. It is sent and read
+/// again as `extension`, and the straight tangent sends nothing.
+#[test]
+fn rib_offers_to_follow_the_curve_where_a_curved_end_is_lengthened() {
+    const ROW: &str = "dialog:row:ui.rib_extension";
+    // The arc is about (-16, -14) with a radius of 24, so its circle comes to the wall at x = -28.
+    let tray = || {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]})).unwrap();
+        h.app.run("solid.shell", json!({"thickness":2,"faces":[[0,0,25]]})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":12,"name":"R"})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"id":"a","start":[-16,10],"through":[-9.788343, 9.18222],"end":[-4,6.78461]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-4,6.78461],[10,0]],"ids":["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h
+    };
+    // Whether Curve can be chosen with the ends `modes`, their offsets, the direction `way` and
+    // Extend ends: `None` where there is no such row.
+    let offered = |h: &mut Harness, modes: [(usize, &str); 2], way: usize, extended: bool| {
+        let Some(Kind::Rib { start_mode, start_offset, end_mode, end_offset, direction, extend, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind)
+        else {
+            panic!("a rib's window")
+        };
+        [(*start_mode, *start_offset), (*end_mode, *end_offset)] = modes.map(|(mode, offset)| (mode, offset.to_string()));
+        (*direction, *extend) = (way, extended);
+        h.frames(3);
+        let row = scenario::rect_of(ROW)?;
+        h.step(&json!({"click": [row.right() - 24.0, row.center().y]})).unwrap();
+        h.frames(2);
+        let Some(Kind::Rib { keep_curve, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a rib's window") };
+        Some(std::mem::take(keep_curve))
+    };
+    // From the curve listed first, the wall's ends are the arc's and the line's, or the other way.
+    for (command, curves) in [("solid.rib", ["a", "l"]), ("solid.rib", ["l", "a"]), ("solid.web", ["l", "a"])] {
+        let what = format!("{command} {curves:?}");
+        let mut h = tray();
+        let params = json!({"sketch":"R","curves":curves,"direction":"normal","thickness":2});
+        let wall = h.app.run(command, params.clone()).unwrap();
+        h.app.edit_feature(wall["feature"].as_u64().unwrap());
+        // As drawn, trimmed, and Extend ends along the normal, which lengthens nothing. Along a
+        // direction picked for it the wall has no such choice.
+        assert_eq!(offered(&mut h, [(1, ""), (1, "")], 1, false), None, "{what}");
+        assert_eq!(offered(&mut h, [(2, "2 mm"), (2, "1 mm")], 1, false), None, "{what}");
+        assert_eq!(offered(&mut h, [(0, ""), (0, "")], 1, true), None, "{what}");
+        assert_eq!(offered(&mut h, [(3, ""), (1, "")], 3, false), None, "{what}");
+        for (modes, key) in [([(3, ""), (1, "")], "start_mode"), ([(1, ""), (3, "")], "end_mode")] {
+            let built = ["tangent", "curve"].map(|extension| {
+                let mut h = tray();
+                let mut params = params.clone();
+                (params[key], params["extension"]) = (json!("support"), json!(extension));
+                h.app.run(command, params).unwrap();
+                h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+            });
+            let differs = (built[0] - built[1]).abs() > 1.0;
+            assert_eq!(offered(&mut h, modes, 1, false), Some(differs), "{what} {key}: {built:?}");
+        }
+        assert_eq!(offered(&mut h, [(2, "-2 mm"), (2, "-2 mm")], 1, false), Some(true), "{what}");
+        assert_eq!(offered(&mut h, [(0, ""), (0, "")], 0, true), Some(true), "{what}");
+
+        assert_eq!(offered(&mut h, [(3, ""), (3, "")], 1, false), Some(true), "{what}");
+        let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().last().unwrap().1["params"].clone();
+        assert!(sent(&h).get("extension").is_none(), "{what}");
+        let Some(Kind::Rib { keep_curve, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a rib's window") };
+        *keep_curve = true;
+        assert_eq!(sent(&h)["extension"], "curve", "{what}");
+        h.frames(4);
+        assert_eq!(h.app.preview.error, None, "{what}");
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{what}: OK closed the window");
+        h.app.edit_feature(wall["feature"].as_u64().unwrap());
+        h.frames(4);
+        assert_eq!(sent(&h)["extension"], "curve", "{what}");
+    }
+}
+
 #[test]
 fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     for (command, growth) in [("solid.rib", json!([0, 3, -4])), ("solid.web", json!({"axis":"Slope"}))] {
