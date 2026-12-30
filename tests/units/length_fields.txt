@@ -1861,6 +1861,7 @@ solid.pattern.circular .axis<PatternAxis><AxisLine>.origin<PointExpr3>[] LengthE
 solid.pattern.circular .faces<FaceRefs>[]<FaceRef> Point3
 solid.pattern.circular .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.pattern.path .distance LengthExpr
+solid.pattern.path .distance_formula LengthExpr
 solid.pattern.path .path_edges<PathEdgePoints>[] Point3
 solid.pattern.path .spacing LengthExpr
 solid.pattern.path .start LengthExpr
