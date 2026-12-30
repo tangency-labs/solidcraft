@@ -100,6 +100,27 @@ pub(super) fn edited_motion<'a>(
     body: &'a Brep,
     moved: &[FaceId],
 ) -> Result<Option<&'a ScrewMotion>> {
+    motion_of(body, moved, |a, b| Ok(same_motion(Some(a), Some(b))))
+}
+
+/// [`edited_motion`] where a flank may have been carried along the axis before: its motion then
+/// starts elsewhere on the same axis, no more than `slack` beside it ([`coaxial`]).
+pub(super) fn edited_motion_along<'a>(
+    body: &'a Brep,
+    moved: &[FaceId],
+    slack: f64,
+) -> Result<Option<&'a ScrewMotion>> {
+    motion_of(body, moved, |a, b| {
+        Ok(coaxial(Some(a), Some(b), slack)?.is_some())
+    })
+}
+
+/// The first motion of the flanks among `moved`; `None` where another is not `alike`.
+fn motion_of<'a>(
+    body: &'a Brep,
+    moved: &[FaceId],
+    alike: impl Fn(&ScrewMotion, &ScrewMotion) -> Result<bool>,
+) -> Result<Option<&'a ScrewMotion>> {
     let mut motion = None;
     for &id in moved {
         let Some(next) = body
@@ -112,7 +133,7 @@ pub(super) fn edited_motion<'a>(
             continue;
         };
         if let Some(first) = motion {
-            if !same_motion(Some(first), Some(next)) {
+            if !alike(first, next)? {
                 return Ok(None);
             }
         } else {

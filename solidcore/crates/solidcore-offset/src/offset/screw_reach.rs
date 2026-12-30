@@ -92,11 +92,11 @@ pub(super) fn prepare_offset(
     slides: &mut ChamferSlides,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
     // Inspect the rest of the body only after finding a selected screw family.
-    let Some(motion) = family::edited_motion(body, selected)? else {
+    let slack = body.tolerance() * 1e-3;
+    let Some(motion) = family::edited_motion_along(body, selected, slack)? else {
         return Ok(None);
     };
     let all = crate::topology::brep::p1::faces(body, None)?;
-    let slack = body.tolerance() * 1e-3;
     let mut sources = Vec::new();
     let mut supports = Vec::new();
     let mut rounds = Vec::new();
@@ -534,10 +534,10 @@ fn reach_noting_slides(
     if faces.len() != replacements.len() {
         return Err(bad("thread replacement count does not match its face list"));
     }
-    let Some(edited) = family::edited_motion(body, moved)? else {
+    let slack = body.tolerance() * 1e-3;
+    let Some(edited) = family::edited_motion_along(body, moved, slack)? else {
         return Ok(None);
     };
-    let slack = body.tolerance() * 1e-3;
     let Some(families) = family::collect(k, body, faces, replacements, edited, slack)? else {
         return Ok(None);
     };

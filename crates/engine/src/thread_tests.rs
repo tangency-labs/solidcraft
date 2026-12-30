@@ -7744,13 +7744,14 @@ fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
 /// 5e-4 of itself away from the one before the move.
 ///
 /// A second Offset Face of the carried flank comes last. An offset and a move along the axis commute, so
-/// the volume is that of one flank offset by both distances and carried by the same `z`.
+/// the volume is that of one flank offset by both distances and carried by the same `z`. Then both
+/// flanks are offset at once, by one more distance each.
 #[test]
 fn move_face_carries_a_flank_that_offset_face_moved() {
-    for (designation, width, height, radius, chamfer, distance, rise, want, again, last) in [
-        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.454_72),
-        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80, 0.12, 328_740.538_96),
-        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82, 0.04, 4_872.709_77),
+    for (designation, width, height, radius, chamfer, distance, rise, want, again, last, both, end) in [
+        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.454_72, -0.02, 13_613.112_52),
+        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80, 0.12, 328_740.538_96, -0.05, 328_254.335_42),
+        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82, 0.04, 4_872.709_77, -0.02, 4_865.438_82),
     ] {
         let mut s = Session::default();
         let half = width / 2.0;
@@ -7779,6 +7780,17 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
         run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": again}));
         let got = exact_volume(&s, "Nut");
         assert!((got - last).abs() < 5e-7 * last, "{designation}, offset again: {got} for {last}");
+        let flanks: Vec<String> = {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let names = solidcraft_doc::naming::face_names(nut);
+            let faces = &nut.body.record().faces;
+            (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+        };
+        assert_eq!(flanks.len(), 2, "{designation}: {flanks:?}");
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": flanks, "distance": both}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - end).abs() < 5e-7 * end, "{designation}, both flanks: {got} for {end}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{designation}: {:?}", s.model.results);
     }
 }
