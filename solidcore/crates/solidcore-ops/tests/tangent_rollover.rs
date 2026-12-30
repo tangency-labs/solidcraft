@@ -10189,13 +10189,24 @@ fn a_round_ending_at_one_point_with_an_earlier_round_and_the_end_face_builds() {
 /// the path's curvature vector. c lies r inside the bevel and r inside the front, the round's
 /// cylinder and the bottom in turn: a line, an ellipse and a line. Gauss-Legendre in s, in the
 /// angle about c and exact in the radius, with 60, 150 and 400 steps along each part of the
-/// path: 0.161209, 0.658827 and 2.74724, to a unit of the last digit given.
+/// path: 0.161209, 0.658827 and 2.74724, to a unit of the last digit given. The volumes beside
+/// the larger rounds are the same integral's, with up to 2003 steps, to within 5e-6.
 #[test]
 fn a_bevel_s_edge_rounds_past_a_round_as_large_as_the_bevel() {
     fixes();
     let bevel = 3.0;
-    for off in [0.0, 1e-6, -1e-6] {
-        for (r, want) in [(0.5, 0.161_209), (1.0, 0.658_827), (2.0, 2.747_24)] {
+    let same = [(0.5, 0.161_209), (1.0, 0.658_827), (2.0, 2.747_24)];
+    // a little larger than the bevel its rails end at two balls
+    let larger = [(0.5, 0.161_143), (1.0, 0.658_563), (2.5, 4.378_332)];
+    let largest = [(2.0, 2.439_96), (2.5, 3.894_275)];
+    for (round, cases) in [
+        (bevel, &same[..]),
+        (bevel + 1e-6, &same),
+        (bevel - 1e-6, &same),
+        (1.001 * bevel, &larger),
+        (1.3 * bevel, &largest),
+    ] {
+        for &(r, want) in cases {
             let b = make_box([0.0; 3], [60.0, 40.0, 24.0]).unwrap();
             let step = |kind: Blend, at: [f64; 3], size: f64| {
                 let e = common::nearest_edge(&b, at);
@@ -10203,10 +10214,10 @@ fn a_bevel_s_edge_rounds_past_a_round_as_large_as_the_bevel() {
             };
             step(Blend::Chamfer, [60.0, 20.0, 0.0], 16.0);
             step(Blend::Chamfer, [52.0, 0.0, 8.0], bevel);
-            step(Blend::Round, [18.0, 0.0, 0.0], bevel + off);
+            step(Blend::Round, [18.0, 0.0, 0.0], round);
             let before = b.volume(1e-10).unwrap();
             // on the bevel's line on the front, and on the ellipse at 45 degrees
-            let low = bevel * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let low = round * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
             let edges = [
                 common::nearest_edge(&b, [50.0, 0.0, 6.0 + bevel * std::f64::consts::SQRT_2]),
                 common::nearest_edge(
@@ -10219,13 +10230,13 @@ fn a_bevel_s_edge_rounds_past_a_round_as_large_as_the_bevel() {
                 ),
             ];
             blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
-                .unwrap_or_else(|err| panic!("off {off} r {r}: {err:?}"));
+                .unwrap_or_else(|err| panic!("round {round} r {r}: {err:?}"));
             let report = b.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "off {off} r {r}: {report}");
+            assert!(report.is_valid(), "round {round} r {r}: {report}");
             let removed = before - b.volume(1e-10).unwrap();
             assert!(
                 (removed - want).abs() < 2e-5,
-                "off {off} r {r}: removed {removed}, integral {want}"
+                "round {round} r {r}: removed {removed}, integral {want}"
             );
         }
     }

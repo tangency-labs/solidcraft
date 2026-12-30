@@ -731,6 +731,28 @@ struct Walk {
     far: Section,
 }
 
+impl Walk {
+    /// Whether both rails end at one ball: the walk takes such a pair of ends as one event.
+    fn ends_at_one_ball(&self) -> bool {
+        let [(fixed, _, _), (side, _, _)] = &self.ends;
+        fixed.section == side.section
+    }
+
+    /// Whether a rail crosses a smooth edge that ends at `at` itself.
+    fn crosses_an_edge_of(&self, b: &Brep, at: VertexId) -> Result<bool> {
+        for transfer in &self.transfers {
+            let ends = [
+                edge::start_vertex(b, transfer.edge)?,
+                edge::end_vertex(b, transfer.edge)?,
+            ];
+            if ends.contains(&Some(at)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// The cutting plane against the ball section `section`: the signed distances of the side
 /// foot and of the fixed foot (negative on the start's side), the largest signed distance of
 /// the arc between them, and the crossings strictly between them by `tol`.
@@ -992,8 +1014,12 @@ fn walk_sides(
     };
     let interval = edge::interval(b, inputs.edge)?;
     let middle = curve.evaluate_point(k, interval.evaluate(0.5))?;
-    // the edge's direction toward the end, at the far vertex and at the middle: along a curved
-    // edge the straight line to the end can point back at the far vertex
+    // the direction toward the end: the straight line from the middle, then the edge's own at
+    // the far vertex and at the middle, since along a curved edge that line can point back at
+    // the far vertex. An end only the second walk reaches, or one with both rail ends at one
+    // ball, is planned where the edge ends on the smooth edge a rail crosses. Beside it the end
+    // is left to the trace, which needs no plan
+    let straight = crate::topology::vertex::point(b, at)? - middle;
     let (far_at, sense) = if edge::start_vertex(b, inputs.edge)? == Some(at) {
         (1.0, -1.0)
     } else {
@@ -1012,20 +1038,27 @@ fn walk_sides(
     // that transfers decides
     let mut found: Option<Walk> = None;
     let mut why = NoPlan::FixedSupport;
-    for (fixed, side, side_index) in [(s0, s1, 1_usize), (s1, s0, 0)] {
-        if fixed.quadric.kind != QuadricKind::Plane {
-            continue;
-        }
-        match walk_from(reader, fixed, side, side_index, middle, far_point, toward)? {
-            Ok(walk) => {
-                // where both orders walk to the end neither rail transfers
-                if found.is_none() {
-                    found = Some(walk);
-                }
+    for (toward, along_the_edge) in [([straight; 2], false), (toward, true)] {
+        for (fixed, side, side_index) in [(s0, s1, 1_usize), (s1, s0, 0)] {
+            // the first walk that can give a plan is kept
+            if fixed.quadric.kind != QuadricKind::Plane || found.is_some() {
+                continue;
             }
-            Err(reason) => {
-                if why == NoPlan::FixedSupport || reason != NoPlan::Transfers {
-                    why = reason;
+            match walk_from(reader, fixed, side, side_index, middle, far_point, toward)? {
+                Ok(walk) => {
+                    // a walk without a crossing gives no plan, and can have gone the wrong way
+                    let anywhere =
+                        !along_the_edge && !walk.transfers.is_empty() && !walk.ends_at_one_ball();
+                    if anywhere || walk.crosses_an_edge_of(reader.lazy.get(), at)? {
+                        found = Some(walk);
+                    } else {
+                        why = NoPlan::Transfers;
+                    }
+                }
+                Err(reason) => {
+                    if why == NoPlan::FixedSupport || reason != NoPlan::Transfers {
+                        why = reason;
+                    }
                 }
             }
         }
