@@ -9329,6 +9329,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // onto the face its axis meets and the depths are counted from the position.
     let position_in_component = from_position
         || (measure_from == solidcraft_doc::HoleMeasure::EntryFace && points.is_none() && picked.is_none() && (off_face || unbound_world.is_some()));
+    // Given the body the position was picked on, the others whose faces meet there don't count.
+    let picked = match face_body.filter(|_| points.is_none()) {
+        Some(name) => Some(vec![name.to_string()]),
+        None => picked,
+    };
     let no_face = || {
         bad(cmd, format!("`position` [{}, {}, {}] is not on a face of a body; pick a point on the face to drill", position.x, position.y, position.z))
     };
@@ -9348,6 +9353,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         },
         None => None,
     };
+    // Into the face of the body the position was picked on (#44853). Its faces alone are looked at:
+    // over an opening in it, another body's face can pass through the same point.
+    let supplied_direction = match body.as_deref().or(face_body) {
+        Some(name) if supplied_direction.is_none() && points.is_none() && !from_position => own_face_direction(s, p, cmd, position, name)?,
+        _ => supplied_direction,
+    };
     let (direction_exprs, direction) = match (supplied_direction, &points) {
         (None, Some((sp, _, d))) if !sp.single => (solidcraft_doc::dir_expr(*d), *d),
         (d, _) => match d {
@@ -9362,15 +9373,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
                 // names the bodies it drills goes by the face of one of them where one passes
                 // through the position, never that of a body touching it there (#12066). A `body`
-                // is the one the position was picked on, so its face decides among them (#36994); a
-                // `face_body` decides where no body to drill is named (#44853).
+                // is the one the position was picked on, so its face decides among them (#36994).
                 let named = match &body {
                     Some(body) => vec![body.clone()],
                     None => match string_list(cmd, p, "participants")? {
-                        v if v.is_empty() => match string_list(cmd, p, "targets")? {
-                            v if v.is_empty() => face_body.map(str::to_string).into_iter().collect(),
-                            v => v,
-                        },
+                        v if v.is_empty() => string_list(cmd, p, "targets")?,
                         v => v,
                     },
                 };
@@ -9652,6 +9659,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // further along, past the face, doesn't take them. Stored, so recomputes and
                 // reopening keep the same scope.
                 p["participants"] = json!([body]);
+            } else if let Some(name) = face_body
+                && points.is_none()
+                && !position_in_component
+                && s.model.state().body(name).is_some_and(|b| s.doc.model_body_component(b) != s.active_component)
+            {
+                // The same for the body named as the one picked, over an opening in it too.
+                p["participants"] = json!([name]);
             } else if points.is_none()
                 && !off_face
                 && !position_in_component
@@ -9755,6 +9769,24 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
         }
         _ => Ok(()),
     }
+}
+
+/// The way a hole at `position` goes into the body `name` it was picked on: into that body's own
+/// face there. `None` where it has no face near, or where the bodies to drill leave it out: then
+/// one of theirs decides.
+fn own_face_direction(s: &Session, p: &Value, cmd: &str, position: Vec3, name: &str) -> Result<Option<(solidcraft_doc::DirExpr, Vec3)>> {
+    let named = match string_list(cmd, p, "participants")? {
+        v if v.is_empty() => string_list(cmd, p, "targets")?,
+        v => v,
+    };
+    let features = feature_body_refs(s, p, "target_features", cmd)?;
+    let given = !named.is_empty() || !features.is_empty();
+    if given && !named.iter().any(|b| b == "*" || b == name) && !resolved_body_names(s, &named, &features).iter().any(|b| b == name) {
+        return Ok(None);
+    }
+    let mut st = s.model.state();
+    std::sync::Arc::make_mut(&mut st).bodies.retain(|b| b.name == name);
+    Ok(solidcraft_doc::hole_direction_at(&st, position, &[]).map(|d| (solidcraft_doc::dir_expr(d), d)))
 }
 
 /// A hole's `body` (#36994): the body its position was picked on, and the one it drills when

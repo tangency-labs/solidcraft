@@ -13534,35 +13534,43 @@ fn a_hole_drills_only_the_body_it_names() {
 #[test]
 fn a_hole_goes_into_the_face_of_its_face_body_where_two_bodies_touch() {
     let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
-    // A is 20 x 30 x 10 mm and B, as large, stands on it: apart as parts, or both in the root.
+    // A is 20 x 30 x 10 mm and B, as large, stands on it: both in the root, or as parts, moved
+    // there or made there.
     // A 5 mm hole 4 mm deep takes pi * 2.5^2 * 4 mm^3 from the body picked, down from z = 10 into
     // A or up into B. The other stays whole.
     let (full, drilled) = (6000.0, 6000.0 - PI * 2.5 * 2.5 * 4.0);
-    for parts in [true, false] {
+    for (parts, moved, active) in [(false, false, false), (true, true, true), (true, false, true), (true, true, false), (true, false, false)] {
         for (name, other) in [("A", "B"), ("B", "A")] {
             let mut s = Session::default();
             for (part, z) in [("A", 0), ("B", 10)] {
                 let mut block = json!({"length": 20, "width": 30, "height": 10, "operation": "new", "body_name": part});
-                if parts {
-                    let made = run(&mut s, "component.create", json!({"name": part, "parent": "root", "grounded": false}));
-                    run(&mut s, "component.activate", json!({"component": part}));
-                    run(&mut s, "solid.box", block);
-                    run(&mut s, "component.activate", json!({"component": "root"}));
-                    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [0, 0, z]}));
-                } else {
+                if !moved {
                     block["corner"] = json!([0, 0, z]);
+                }
+                if !parts {
                     run(&mut s, "solid.box", block);
+                    continue;
+                }
+                let made = run(&mut s, "component.create", json!({"name": part, "parent": "root", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": part}));
+                run(&mut s, "solid.box", block);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                if moved && z != 0 {
+                    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [0, 0, z]}));
                 }
             }
-            if parts {
+            if active {
                 run(&mut s, "component.activate", json!({"component": name}));
             }
             let hole = json!({"position": [10, 15, 10], "diameter": 5, "depth": 4, "face_body": name, "name": "H"});
             run(&mut s, "solid.hole", hole.clone());
             let check = |s: &Session, when: &str| {
-                assert!(rel(vol(s, name), drilled) < 1e-9, "{when}, parts {parts}, {name}: {}", vol(s, name));
-                assert!(rel(vol(s, other), full) < 1e-9, "{when}, parts {parts}, {other}: {}", vol(s, other));
-                assert!(s.doc.find_feature("H").unwrap().participants.is_empty(), "{when}: not limited to {name}");
+                let case = format!("{when}, parts {parts}, moved {moved}, active {active}");
+                assert!(rel(vol(s, name), drilled) < 1e-9, "{case}, {name}: {}", vol(s, name));
+                assert!(rel(vol(s, other), full) < 1e-9, "{case}, {other}: {}", vol(s, other));
+                // From the root a hole in a part drills that part alone, as it did before.
+                let limit: &[&str] = if parts && !active { &[name] } else { &[] };
+                assert_eq!(s.doc.find_feature("H").unwrap().participants, limit, "{case}, {name}");
             };
             check(&s, "made");
             // As OK in the Hole window sends it, with no body chosen to drill.
@@ -13571,9 +13579,50 @@ fn a_hole_goes_into_the_face_of_its_face_body_where_two_bodies_touch() {
             params["targets"] = json!([]);
             run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params, "world": true}));
             check(&s, "edited");
+            // Both named to be drilled: still into the face of the one picked.
+            params["targets"] = json!(["A", "B"]);
+            run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params, "world": true}));
+            assert!(rel(vol(&s, name), drilled) < 1e-9 && rel(vol(&s, other), full) < 1e-9, "both named, {name}");
             params["face_body"] = json!("Nowhere");
             let e = s.execute("solid.hole", &params).unwrap_err().to_string();
             assert!(e.contains("Nowhere"), "{e}");
+        }
+    }
+}
+
+/// #44853: over an opening of the body picked, another part's face can lie at the same numbers in
+/// its own frame, however far away it stands. A 10 mm counterbore-like hole, 4 mm deep, over the
+/// 6 mm bore of a 40 x 30 x 20 mm block goes into the block: it takes pi * (5^2 - 3^2) * 4 mm^3.
+#[test]
+fn a_hole_over_an_opening_goes_into_its_face_body_and_no_part_elsewhere() {
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
+    let full = 40.0 * 30.0 * 20.0;
+    let bored = full - PI * 9.0 * 20.0;
+    for order in [["Other", "Block"], ["Block", "Other"]] {
+        for (key, active) in [("face_body", "root"), ("face_body", "Block"), ("body", "root")] {
+            let mut s = Session::default();
+            for part in order {
+                let made = run(&mut s, "component.create", json!({"name": part, "parent": "root", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": part}));
+                // Other's underside is at z = 20, where the block's top is, and 200 mm away.
+                let z = if part == "Other" { 20 } else { 0 };
+                let size = json!({"corner": [0, 0, z], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": part});
+                run(&mut s, "solid.box", size);
+                if part == "Block" {
+                    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6}));
+                }
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                if part == "Other" {
+                    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [200, 0, 0]}));
+                }
+            }
+            run(&mut s, "component.activate", json!({"component": active}));
+            let mut hole = json!({"position": [20, 15, 20], "diameter": 10, "depth": 4});
+            hole[key] = json!("Block");
+            run(&mut s, "solid.hole", hole);
+            let case = format!("{order:?}, {key}, {active} active");
+            assert!(rel(vol(&s, "Block"), bored - PI * 16.0 * 4.0) < 1e-9, "{case}: {}", vol(&s, "Block"));
+            assert!(rel(vol(&s, "Other"), full) < 1e-9, "{case}: {}", vol(&s, "Other"));
         }
     }
 }
