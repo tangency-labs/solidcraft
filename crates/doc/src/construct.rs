@@ -2227,13 +2227,6 @@ fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Optio
     })
 }
 
-fn face_surface_at(ctx: &Ctx, g: &GeoRef) -> Result<FaceSurface> {
-    match touched(ctx, g)? {
-        Touched::Surface(s) => Ok(s),
-        Touched::Face(..) => Err(bad("the face's surface is not a plane, cylinder, cone, sphere or torus")),
-    }
-}
-
 /// The most faces a body may have before a tangent plane placed by a point is read on the picked
 /// face alone: walking the faces joined to it copies the whole body, so a fine faceted import
 /// cannot turn every rebuild into a whole-body walk.
@@ -2388,7 +2381,14 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
                 // A freeform face has its bounds alone, no surface that goes on past them (#36619).
                 Touched::Face(b, face) => {
                     let (meets, at) = nearest_places(b, face, q)?;
-                    let foot = meets.points.get(at?).ok_or(NoNearest::Beside)?;
+                    let at = at.map_err(|why| match why {
+                        // An axis keeps no choice, a point on the face does.
+                        NoNearest::Tied(count) => bad(format!(
+                            "{count} places on the face are equally near to the point: project the point to the face, and put the axis through that one"
+                        )),
+                        why => why.into(),
+                    })?;
+                    let foot = meets.points.get(at).ok_or(NoNearest::Beside)?;
                     Ok((foot.at, foot.across))
                 }
             }

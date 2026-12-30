@@ -4284,6 +4284,12 @@ fn a_point_equally_near_to_two_places_keeps_the_one_chosen() {
     move_layout(&mut s, [-5.0, -5.0]);
     assert!(error_of(&s, "Nearest").contains("2 places"), "{}", error_of(&s, "Nearest"));
     assert_eq!((y(&s, "One"), y(&s, "Two")), (one, two));
+    // An axis has no choice to offer, so it says to take it through a projected point.
+    let why = s.execute("construct.axis.normal_to_face", &picks).unwrap_err().to_string();
+    assert!(why.contains("2 places") && why.contains("project the point"), "{why}");
+    let mut through = picks;
+    through["point"] = json!({"construct_point": "Two"});
+    run(&mut s, "construct.axis.normal_to_face", through);
 }
 
 /// What can't be projected is refused with the reason, and leaves the design as it was.

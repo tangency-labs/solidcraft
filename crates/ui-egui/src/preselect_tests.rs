@@ -8697,20 +8697,25 @@ fn point_projected_to_a_face_offers_both_ways_and_every_crossing() {
     h.frames(2);
     assert!(!shown("Project") && !shown("Place"), "nothing picked yet");
     let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::ConstructionPoint { feature: free }];
+    d.inputs[0].items = vec![Sel::ConstructionPoint { feature: Some(free), name: "Free".into() }];
     d.inputs[1].items = vec![face.clone()];
     wait_feature_preview(&mut h);
     assert!(!shown("Project") && !shown("Place"), "one nearest place, and no sketch");
-    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::ExternalSketchPoint { sketch, id: "p".into() }];
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchPoint { id: format!("{sketch}:p") }];
     wait_feature_preview(&mut h);
     assert!(shown("Project") && !shown("Place"), "a point of a sketch can go along its normal");
-    let nearest = format!("{:?}", h.app.preview.points);
+    let previewed = |h: &crate::scenario::Harness, want: Vec3| {
+        let points = &h.app.preview.points;
+        assert!(points.len() == 1 && points[0].dist(want) < 1e-5, "{points:?}, not {want:?}");
+    };
+    previewed(&h, Vec3::new(10.0, 0.0, 8.0));
     along(&mut h, true);
     assert!(shown("Place"), "in and out of the cylinder");
-    assert_eq!(format!("{:?}", h.app.preview.points), nearest, "the nearer crossing is the first choice");
+    // The nearer crossing is the first choice.
+    previewed(&h, Vec3::new(10.0, 0.0, 8.0));
     h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(1));
     wait_feature_preview(&mut h);
-    assert_ne!(format!("{:?}", h.app.preview.points), nearest);
+    previewed(&h, Vec3::new(-10.0, 0.0, 8.0));
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
     let id = made(&h, Vec3::new(-10.0, 0.0, 8.0));
