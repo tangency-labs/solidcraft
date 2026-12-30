@@ -5721,12 +5721,13 @@ impl SolveApp {
     /// through the model, so one can be picked in the view rather than only in the browser, as
     /// the origin planes are for a plane (#28555).
     pub fn picking_axis(&self) -> bool {
-        self.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & selection::AXES != 0)
+        self.tree.redefine_draft.as_ref().is_some_and(|d| d.attachment_pick == Some(1))
+            || self.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & selection::AXES != 0)
     }
 
     /// Is Create Sketch open, waiting for its plane?
     pub fn picking_sketch_plane(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Sketch))
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Sketch) && d.active == 0)
     }
 
     /// Is a dialog waiting for a plane: Create Sketch, or a dialog whose active input takes origin
@@ -5734,17 +5735,17 @@ impl SolveApp {
     /// shown for it, so they can be picked in the view rather than only in the browser (#2581).
     pub fn picking_plane(&self) -> bool {
         self.picking_sketch_plane()
-            || self.tree.redefine.is_some()
+            || (self.tree.redefine.is_some() && self.tree.redefine_draft.as_ref().is_none_or(|d| d.attachment_pick.is_none()))
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 
-    /// Is the Sketch Project dialog open, picking its geometry? Its pick takes origin planes,
-    /// but Project must not bring hidden origin planes back (#10778): every line a plane
-    /// projects, an origin axis already gives, so the planes only add noise over the geometry
-    /// being picked. Other dialogs that pick a plane keep the reveal ([`Self::picking_plane`],
-    /// #2581).
+    /// Is the Sketch Project or Intersect dialog open, picking its geometry? Their picks take
+    /// origin planes, but they must not bring hidden origin planes back (#10778, #40752): every
+    /// line a plane gives, an origin axis already gives, so the planes only add noise over the
+    /// geometry being picked. Other dialogs that pick a plane keep the reveal
+    /// ([`Self::picking_plane`], #2581).
     pub fn picking_project_geometry(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. }))
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. } | dialogs::Kind::SketchIntersect { .. }))
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
@@ -6766,6 +6767,11 @@ impl SolveApp {
             }
         }
         self.follow_view_request(true);
+        // A second pick sets the top of the view (#38905). Turning to the other side, the view keeps
+        // it up all the way: from straight above to straight below it would tip over on the way.
+        if self.session.selection.len() > 1 {
+            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+        }
         self.home.open = false;
     }
 

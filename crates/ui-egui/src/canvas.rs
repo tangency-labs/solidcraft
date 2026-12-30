@@ -243,6 +243,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (at, along_face.or_else(|| st.body(body).and_then(|b| blend_grow_dir(&b.mesh(), *index, at))))
         }
         Kind::Fillet { .. } | Kind::Shell { .. } => (at, normal.map(|n| -n)),
+        // A thread's length runs along its axis from where it starts, beside the pick (#41268).
+        Kind::Thread { .. } => match crate::dialogs_thread::start(app, d) {
+            Some((start, into)) => (start, Some(into)),
+            None => (at, None),
+        },
         // A hem's handle starts on the centre line of its layer and runs to its tip (#5828).
         Kind::Sheet(crate::dialogs_sheet::Sm::Hem { .. }) => match crate::dialogs_sheet::hem_handle(app, d) {
             Some((start, dir)) => (start, Some(dir)),
@@ -1620,7 +1625,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+    if !d.previews()
+        && let Some((at, n)) = offset_plane_shown(app, d, base, dir)
         && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
@@ -5255,11 +5261,11 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
     // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
     if d.command().is_some_and(crate::dialogs::reversible) {
-        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // A plain Offset Plane has no model preview. Its new plane is drawn from the window's
         // values (`draw`), and its arrow from the same.
         // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
         // screen: the Distance box sits right of the plane's point, so the two never overlap.
-        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        if matches!(d.kind, Kind::OffsetPlane { .. }) && !d.previews() {
             let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
             return shown
                 .and_then(|(at, n)| {

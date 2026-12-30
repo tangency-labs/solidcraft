@@ -118,10 +118,10 @@ fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_th
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
     let state = s.model.state();
-    let mesh = state.body("Box").unwrap().mesh();
-    let ends = |line: &Vec<Vec3>| (line[0], line[line.len() - 1]);
-    let joins = |(p, q): (Vec3, Vec3)| (p.dist(a) < 1e-9 && q.dist(b) < 1e-9) || (p.dist(b) < 1e-9 && q.dist(a) < 1e-9);
-    mesh.edges.iter().position(|line| joins(ends(line))).unwrap()
+    let body = &state.body("Box").unwrap().body;
+    let joins = |[p, q]: [Vec3; 2]| (p.dist(a) < 1e-9 && q.dist(b) < 1e-9) || (p.dist(b) < 1e-9 && q.dist(a) < 1e-9);
+    let ends = |e: usize| body.edge_curve(e).map(|curve| curve.interval().map(|t| curve.point(t).unwrap()));
+    (0..body.edge_count()).position(|e| ends(e).is_some_and(joins)).unwrap()
 }
 
 /// The index of the box's edge whose every point is `radius` from `centre`, as `{body, index}`
@@ -781,6 +781,70 @@ fn a_point_on_a_curved_edge_finds_it_between_its_chords() {
     let (sin, cos) = 45f64.to_radians().det_sin_cos();
     reads(&add(&mut s, view, json!({"radial": {"edge": [75.0 + 5.0 * cos, 0.0, 25.0 + 5.0 * sin]}})), 5.0, "R5.00");
     reads(&add(&mut s, view, json!({"length": {"edge": [74.99, 0, 30]}})), 75.0, "75.00");
+}
+
+/// A point on a hole's rim names that rim however thin the plate is (#42580). The plate is
+/// 400 × 400 × 0.3 with a Ø12 hole through its middle: its rims are circles of radius 6 about
+/// (200, 200), one at z = 0.3 and one at z = 0, so a point on one is 0.3 from the other. That is
+/// less than the chord tolerance the plate is drawn to, a thousandth of its 565.7 diagonal, and it
+/// names the rim it lies on wherever it falls on it. The middle of a 10° chord of a rim is on
+/// neither: 6 (1 - cos 5°) = 0.023 off its own and 0.3 from the other, both within that tolerance,
+/// so it is refused.
+#[test]
+fn a_point_on_a_thin_plates_hole_names_the_rim_it_lies_on() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 400, "width": 400, "height": 0.3, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 2, "base": [200, 200, -1], "axis": "Z", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let mut rims = BTreeSet::new();
+    for z in [0.3, 0.0] {
+        let by_index = json!({"radial": {"edge": {"body": "Box", "index": round_index(&s, [200.0, 200.0, z], 6.0)}}});
+        let rim = add(&mut s, view, by_index)["record"]["kind"]["radial"]["edge"]["name"].clone();
+        for step in 0..12 {
+            let (sin, cos) = (3.3 + 30.0 * f64::from(step)).to_radians().det_sin_cos();
+            let at = json!([200.0 + 6.0 * cos, 200.0 + 6.0 * sin, z]);
+            let across = add(&mut s, view, json!({"radial": {"edge": at}}));
+            reads(&across, 12.0, "⌀12.00");
+            assert_eq!(across["record"]["kind"]["radial"]["edge"]["name"], rim, "{at}");
+        }
+        let middle = 200.0 + 6.0 * 5f64.to_radians().det_cos();
+        let e = refused(&mut s, json!({"view": ids::encode(view), "kind": {"radial": {"edge": [middle, 200.0, z]}}}));
+        assert!(e.contains("is on 2 edges") && e.contains("its body and index"), "{e}");
+        rims.insert(rim.as_str().unwrap().to_string());
+    }
+    assert_eq!(rims.len(), 2, "{rims:?}");
+}
+
+/// A point near the rim of a hole with a pin in it never names the other part's rim (#42580): a
+/// Ø40.2 hole through the middle of a 200 × 200 × 20 block and a Ø40 pin as high as the block, so
+/// their rims lie 0.1 apart on the top face. A point on either rim names that one. The middle of a
+/// 32nd of the hole's rim drawn straight is 20.1 cos 5.625° = 20.003 from the axis: 0.097 off the
+/// hole's rim and 0.003 off the pin's, each within the tolerance its body is drawn to. It is on
+/// neither, and the nearer is the wrong one, so it is refused.
+#[test]
+fn a_point_between_a_pin_and_its_hole_never_names_the_wrong_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 20, "body_name": "Block"}));
+    let hole = json!({"radius": 20.1, "height": 22, "base": [100, 100, -1], "axis": "Z", "operation": "cut", "targets": ["Block"]});
+    run(&mut s, "solid.cylinder", hole);
+    let pin = json!({"radius": 20, "height": 20, "base": [100, 100, 0], "axis": "Z", "operation": "new", "body_name": "Pin"});
+    run(&mut s, "solid.cylinder", pin);
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let at = |radius: f64, turn: f64| {
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        json!([100.0 + radius * cos, 100.0 + radius * sin, 20.0])
+    };
+    let middle = 20.1 * 5.625f64.to_radians().det_cos();
+    for piece in 0..32 {
+        let turn = 11.25 * f64::from(piece) + 5.625;
+        for (radius, body, across, text) in [(20.1, "Block", 40.2, "⌀40.20"), (20.0, "Pin", 40.0, "⌀40.00")] {
+            let rim = add(&mut s, view, json!({"radial": {"edge": at(radius, turn)}}));
+            reads(&rim, across, text);
+            assert_eq!(rim["record"]["kind"]["radial"]["edge"]["body"].as_str(), Some(body), "piece {piece}");
+        }
+        let e = refused(&mut s, json!({"view": ids::encode(view), "kind": {"radial": {"edge": at(middle, turn)}}}));
+        assert!(e.contains("is on 2 edges") && e.contains("its body and index"), "piece {piece}: {e}");
+    }
 }
 
 /// A round edge the view sees edge-on is drawn as a line, and its length is that line's (#19950):

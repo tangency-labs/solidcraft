@@ -16756,6 +16756,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && !crate::wheel_hint::pending(app)
         && !crate::stand_up::note_pending(app)
         && crate::safe_graphics::line(app).is_none()
+        && crate::drawing_workspace::projection_notices(app).is_empty()
         && !usage_notice_pending(app)
     {
         return Vec::new();
@@ -33837,6 +33838,12 @@ mod grid_plane_tests {
         assert!(app.picking_plane(), "Project's pick takes origin planes");
         assert!(origin_planes(&app).is_empty(), "Project leaves hidden origin planes hidden");
         assert!(!origin_axes(&app).is_empty(), "the origin axes stay as today");
+        // #40752: Intersect's pick takes origin planes too, and keeps them hidden as Project does.
+        app.dialog = None;
+        app.start("sketch.intersect");
+        assert!(app.picking_project_geometry() && app.picking_plane(), "Intersect's pick takes origin planes");
+        assert!(origin_planes(&app).is_empty(), "Intersect leaves hidden origin planes hidden");
+        assert!(!origin_axes(&app).is_empty(), "the origin axes are offered, as for Project");
         // Other dialogs that pick a plane keep today's reveal.
         app.dialog = None;
         app.start("solid.mirror");

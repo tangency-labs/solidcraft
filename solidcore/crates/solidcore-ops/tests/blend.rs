@@ -7245,25 +7245,392 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
     a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
 }
 
-/// A radius law smooth inside a rim that turns only where the rim closes is refused, as before, and
-/// the body left as it was: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex
-/// and 2.5 opposite, on a cylinder's rim. It runs along the rim's length. Read on from another
-/// place it has a corner inside the edge, and such a law runs in the edge's parameter, four
-/// rational quarter arcs. Where that parameter is 1/16, a quarter along the first arc, the arc's
-/// point is ((1 - t)^2 + a, t^2 + a), a = sqrt(2) t (1 - t), t = 1/4, by a common factor: 21.60
-/// degrees round, a share of 0.0600 of the rim. The law has 2.1128 there, and the parameter would
-/// give 2.1172, a round that was not asked for.
+/// A radius law smooth inside a rim that turns only where the rim closes builds (#43544), along
+/// the rim's length as the law asked for it: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2
+/// at the vertex and 2.5 opposite, on a cylinder's rim. It was refused. Read on from another place
+/// as it was, in the edge's parameter (four rational quarter arcs), it would not be that law. Where
+/// that parameter is 1/16, a quarter along the first arc, the arc's point is ((1 - t)^2 + a, t^2 +
+/// a), a = sqrt(2) t (1 - t), t = 1/4, by a common factor: 21.60 degrees round, a share of 0.0600
+/// of the rim. The law has 2.1128 there, and the parameter would give 2.1172.
+///
+/// The round leaves the flat top square to the wall, its radius in from the rim, so its edge there
+/// runs through 20 - 2.1128 at 21.60 degrees from the rim's vertex at (20, 0, 60), where it is
+/// started (the law is the same both ways round the rim), not 0.0044 further in. The volume is the
+/// cylinder's less [`balls_take_off`]'s, within the kernel's tolerance over the round's area.
 #[test]
-fn a_smooth_law_that_turns_only_where_a_rim_closes_is_refused() {
+fn a_smooth_law_that_turns_only_where_a_rim_closes_builds_along_the_rim_s_length() {
     all_fixes();
     let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
-    let before = b.to_record().unwrap().0;
+    let rim = edge_at(&b, [0.0, -20.0, 60.0]);
     let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    match rim_round(&b, [0.0, -20.0, 60.0], &knots, &[2.0, 3.0, 2.0]) {
-        Err(Error::LawCornerWhereItCloses { .. }) => {}
-        other => panic!("{other:?}"),
+    fillet_variable_from(&b, rim, [20.0, 0.0, 60.0], 2, &knots, &[2.0, 3.0, 2.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let law = |u: f64| 2.0 + 2.0 * u * (1.0 - u);
+    let want = PI * 400.0 * 60.0 - balls_take_off(20.0, false, &law, &[0.0, 1.0]);
+    let v = volume(&b);
+    let near = 1e-5 * PI * PI * 20.0 * 2.5;
+    assert!((v - want).abs() < near, "{v}, want {want} within {near}");
+    let angle = share_of_the_rim(1.0 / 16.0) * 2.0 * PI;
+    let r = law(share_of_the_rim(1.0 / 16.0));
+    assert!((r - 2.1128).abs() < 1e-4, "{r}");
+    let (k, brep) = kernel_copy(&b);
+    let off = |p: Vec3| {
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                edge_closest_point(&k, &brep, e, p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let edge =
+        Vec3::new(det::cos(angle), det::sin(angle), 0.0) * (20.0 - r) + Vec3::new(0.0, 0.0, 60.0);
+    assert!(off(edge) < 1e-4, "no edge at {edge:?}, {} off", off(edge));
+}
+
+/// The knots and control radii of a smooth radius law as the app makes it: the C1 cubic through
+/// `points` (share of the edge, radius), each with the slope of the chord between its neighbours
+/// (an end's of its own chord), each span a Bezier cubic.
+fn smooth_law(points: &[(f64, f64)]) -> (Vec<f64>, Vec<f64>) {
+    let n = points.len();
+    let slope = |i: usize| {
+        let (a, b) = (points[i.saturating_sub(1)], points[(i + 1).min(n - 1)]);
+        (b.1 - a.1) / (b.0 - a.0)
+    };
+    let (mut knots, mut radii) = (vec![0.0; 4], vec![points[0].1]);
+    for (i, pair) in points.windows(2).enumerate() {
+        let [(t0, r0), (t1, r1)] = [pair[0], pair[1]];
+        let h = t1 - t0;
+        radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
+        knots.extend(if i + 2 == n {
+            vec![1.0; 4]
+        } else {
+            vec![t1; 3]
+        });
     }
-    assert_eq!(b.to_record().unwrap().0, before);
+    (knots, radii)
+}
+
+/// The radius of [`smooth_law`]'s law at the share `u` of the edge: the Bezier cubic of its span.
+fn smooth_radius(points: &[(f64, f64)], radii: &[f64], u: f64) -> f64 {
+    let span = (1..points.len() - 1).filter(|&i| u > points[i].0).count();
+    let (t0, t1) = (points[span].0, points[span + 1].0);
+    let (x, c) = ((u - t0) / (t1 - t0), &radii[3 * span..3 * span + 4]);
+    let y = 1.0 - x;
+    c[0] * y * y * y + 3.0 * c[1] * x * y * y + 3.0 * c[2] * x * x * y + c[3] * x * x * x
+}
+
+/// The parameter of a whole circle (as a share, 0 to 1) at the share `s` of its length: the
+/// inverse of [`share_of_the_rim`], by bisection.
+fn parameter_of_the_rim(s: f64) -> f64 {
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if share_of_the_rim(mid) < s {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// What a rolling-ball round of a circular rim of radius `rim` takes off, between a flat face and
+/// a straight wall square to it, the material inside the rim's circle (a cylinder's top) or
+/// `outside` it (a hole's rim), its radius `law(s)` at the share `s` of the rim's length from its
+/// vertex: the part of the corner that no ball covers, the round being the union of its balls.
+///
+/// In the half plane through the axis at the angle `phi`, the ball at the angle `theta` (its
+/// centre `c = rim -+ r` from the axis, r below the face) is the disk of radius
+/// `sqrt(r^2 - c^2 sin^2(theta - phi))` about `c cos(theta - phi)` from the axis. At the depth `d`
+/// the balls reach the wall's side as far as `rho(d)`: the largest (inside) or least (outside) of
+/// `c cos(theta - phi) +- sqrt(r^2 - (r - d)^2 - c^2 sin^2(theta - phi))` over `theta`, found by
+/// golden section within a fifth of a turn of `phi`. The round takes off the ring between `rho`
+/// and the wall, `|rim^2 - rho^2| / 2` per unit of depth and angle, down to the depth `law(phi)`
+/// of its rail on the wall. Each integral is Gauss-Legendre: the depth after `d = r (1 - cos(pi
+/// t)) / 2`, which smooths the ring's ends, and `phi` between the law's `knots` (shares), where
+/// it is smooth.
+fn balls_take_off(rim: f64, outside: bool, law: &dyn Fn(f64) -> f64, knots: &[f64]) -> f64 {
+    let turn = 2.0 * PI;
+    let side = if outside { 1.0 } else { -1.0 };
+    let reach = |d: f64, phi: f64| {
+        // how far the ball at `theta` reaches towards the wall at the depth `d` (negative where it
+        // does not come down to `d`, the more the further it misses)
+        let towards = |theta: f64| {
+            let r = law((theta / turn).rem_euclid(1.0));
+            let c = rim + side * r;
+            let s = det::sin(theta - phi);
+            let q = r * r - (r - d) * (r - d) - c * c * s * s;
+            let across = if q >= 0.0 { q.sqrt() } else { -(-q).sqrt() };
+            -side * c * det::cos(theta - phi) + across
+        };
+        let g = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let (mut a, mut b) = (phi - turn / 5.0, phi + turn / 5.0);
+        while b - a > 1e-13 {
+            let (x, y) = (b - g * (b - a), a + g * (b - a));
+            if towards(x) > towards(y) {
+                b = y;
+            } else {
+                a = x;
+            }
+        }
+        -side * towards(0.5 * (a + b))
+    };
+    let ring = |s: f64| {
+        let (phi, r) = (s * turn, law(s));
+        let across = |t: f64| {
+            let d = r * (1.0 - det::cos(PI * t)) / 2.0;
+            let rho = reach(d, phi);
+            let area = (side * (rho * rho - rim * rim) / 2.0).max(0.0);
+            area * r * PI * det::sin(PI * t) / 2.0
+        };
+        gauss(&across, 0.0, 1.0, 24, 2) * turn
+    };
+    knots
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| gauss(&ring, w[0], w[1], 32, 2))
+        .sum()
+}
+
+/// A cylinder of radius 20 and height 24 drawn as a circle that starts at the angle `seam`
+/// (degrees), extruded: its wall's seam, and so its top rim's vertex, lies at that angle.
+fn circle_drawn_at(seam: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let (s, c) = if seam == 90.0 {
+        (1.0, 0.0)
+    } else {
+        let a = seam.to_radians();
+        (det::sin(a), det::cos(a))
+    };
+    let circle = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [c, s, 0.0],
+        radius: 20.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    };
+    extrude(
+        &[circle],
+        [0.0, 0.0, 1.0],
+        24.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The closed edge of `b` at `at`, a circle about the z axis, with its vertex's angle and whether
+/// its curve runs counter-clockwise seen from +z: a law laid from the vertex starts there and runs
+/// that way, in the edge's own direction.
+fn rim_vertex(b: &Body, at: [f64; 3]) -> (usize, f64, bool) {
+    let i = edge_at(b, at);
+    let (k, brep) = kernel_copy(b);
+    let e = brep.edge_list()[i];
+    let curve = edge::curve(&brep, e).unwrap().unwrap();
+    let interval = edge::interval(&brep, e).unwrap();
+    let p = curve.evaluate_point(&k, interval.min()).unwrap();
+    let q = curve
+        .evaluate_point(&k, interval.min() + 1e-3 * interval.length())
+        .unwrap();
+    (i, det::atan2(p.y, p.x), p.x * q.y - p.y * q.x > 0.0)
+}
+
+/// Where the round `b` of a circular rim (radius `rim` about the z axis, in the flat face at `z`)
+/// misses its law: the round leaves the flat face square to the wall, each ball touching the face
+/// straight above or below its centre, so its edge there runs `radius(s)` in from the rim's point
+/// at the share `s` of the rim's length from the vertex (out from it round a hole, `outside`), the
+/// vertex at the angle `start` and the law running counter-clockwise or not (`ccw`). Each tenth of
+/// the rim not within 1e-4 of an edge of `b` is named: a law started elsewhere, or run the other
+/// way round, misses where it is not the same both ways.
+fn off_its_law(
+    b: &Body,
+    (rim, z, outside): (f64, f64, bool),
+    (start, ccw): (f64, bool),
+    radius: &dyn Fn(f64) -> f64,
+) -> Vec<String> {
+    let (k, brep) = kernel_copy(b);
+    let off = |p: Vec3| {
+        brep.edge_list()
+            .iter()
+            .map(|&e| {
+                edge_closest_point(&k, &brep, e, p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut misses = Vec::new();
+    for tenth in 1..10 {
+        let s = f64::from(tenth) / 10.0;
+        let angle = start + if ccw { 1.0 } else { -1.0 } * 2.0 * PI * s;
+        let r = radius(s);
+        let from_axis = if outside { rim + r } else { rim - r };
+        let p =
+            Vec3::new(det::cos(angle), det::sin(angle), 0.0) * from_axis + Vec3::new(0.0, 0.0, z);
+        if off(p) > 1e-4 {
+            misses.push(format!("{s}: no edge at {p:?} (r {r}), {} off", off(p)));
+        }
+    }
+    misses
+}
+
+/// A smooth variable round of a whole circular rim builds wherever the rim's seam lies (#43544):
+/// 4 at the vertex, 2.5 halfway round and 4 back, smooth, the issue's, round the top of a cylinder
+/// of radius 20 and height 24 drawn from each of the issue's angles. The law's slopes differ where
+/// the rim closes, and the round joined there in one section was refused at most angles ("the body
+/// is not a closed solid facing out"); built, the round is the same at every angle. It is now
+/// built with the rim's vertex half a turn on, the law read along the rim's length as before.
+///
+/// The volume is the cylinder's less [`balls_take_off`]'s (which does not depend on where the law
+/// starts round the rim), within the kernel's tolerance over the round's area: the rim's length
+/// times a quarter turn of its widest section, 1e-5 pi^2 20 4 = 0.0079. The law lies where it is
+/// laid, from the rim's vertex, where each round is started ([`off_its_law`]: this law is the same
+/// both ways round; the hole's below and those read in the rim's parameter are not).
+#[test]
+fn a_smooth_variable_round_of_a_rim_builds_wherever_its_seam_lies() {
+    all_fixes();
+    let points = [(0.0, 4.0), (0.5, 2.5), (1.0, 4.0)];
+    let (knots, radii) = smooth_law(&points);
+    let law = |u: f64| smooth_radius(&points, &radii, u);
+    let want = PI * 400.0 * 24.0 - balls_take_off(20.0, false, &law, &[0.0, 0.5, 1.0]);
+    let near = 1e-5 * PI * PI * 20.0 * 4.0;
+    let mut failures = Vec::new();
+    for seam in [0.0, 1e-4, 0.001, 1.0, 10.0, 45.0, 90.0, 135.0, 200.0, 300.0] {
+        let b = circle_drawn_at(seam);
+        let a = seam.to_radians();
+        let (rim, start, ccw) = rim_vertex(
+            &b,
+            [20.0 * det::cos(a + 2.0), 20.0 * det::sin(a + 2.0), 24.0],
+        );
+        let vertex = [20.0 * det::cos(start), 20.0 * det::sin(start), 24.0];
+        if let Err(e) = fillet_variable_from(&b, rim, vertex, 3, &knots, &radii) {
+            failures.push(format!("seam at {seam}: {e:?}"));
+            continue;
+        }
+        let v = volume(&b);
+        if !b.check(CheckLevel::All).unwrap().is_valid() || (v - want).abs() > near {
+            failures.push(format!("seam at {seam}: {v}, want {want} within {near}"));
+        }
+        for miss in off_its_law(&b, (20.0, 24.0, false), (start, ccw), &law) {
+            failures.push(format!("seam at {seam}: {miss}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cubic of control radii `c` at `u`.
+fn bezier(c: [f64; 4], u: f64) -> f64 {
+    let v = 1.0 - u;
+    c[0] * v * v * v + 3.0 * c[1] * u * v * v + 3.0 * c[2] * u * u * v + c[3] * u * u * u
+}
+
+/// [`a_smooth_variable_round_of_a_rim_builds_wherever_its_seam_lies`] with a law the round does
+/// not take along the rim's length: 4, 2.5 at 0.3 and 4 back, and 4, 3 at 0.25, 2 at 0.6 and 4
+/// back. Its knot at 0.3 (or 0.6) lies inside a piece of the rim's length the fit holds the law
+/// to, where the law's curvature jumps, so the fit is refused and the law runs in the rim's
+/// parameter, as it did where the round built as it closes. The volume is the cylinder's less
+/// [`balls_take_off`]'s for that law: the radius at the share of the rim's parameter at each
+/// point ([`parameter_of_the_rim`]). Read along the length, the first law would take 0.149 more.
+/// Neither law is the same both ways round, and each lies where it is laid, from the rim's vertex
+/// in the rim's direction ([`off_its_law`]): 2.5 at 0.3 of the rim's parameter, and about 3.2,
+/// not 2.5, at 0.7.
+#[test]
+fn a_smooth_variable_round_in_the_rim_s_parameter_builds_wherever_its_seam_lies() {
+    all_fixes();
+    let near = 1e-5 * PI * PI * 20.0 * 4.0;
+    let mut failures = Vec::new();
+    for points in [
+        vec![(0.0, 4.0), (0.3, 2.5), (1.0, 4.0)],
+        vec![(0.0, 4.0), (0.25, 3.0), (0.6, 2.0), (1.0, 4.0)],
+    ] {
+        let (knots, radii) = smooth_law(&points);
+        let law = |s: f64| smooth_radius(&points, &radii, parameter_of_the_rim(s));
+        // (the law's knots, at the shares of the length their parameters have, and the quarters)
+        let mut cuts = vec![0.0, 0.25, 0.5, 0.75, 1.0];
+        cuts.extend(points.iter().map(|p| share_of_the_rim(p.0)));
+        cuts.sort_by(f64::total_cmp);
+        let want = PI * 400.0 * 24.0 - balls_take_off(20.0, false, &law, &cuts);
+        for seam in [0.0, 1e-4, 1.0, 45.0, 90.0, 200.0] {
+            let what = format!("{points:?}, seam at {seam}");
+            let b = circle_drawn_at(seam);
+            let a = seam.to_radians();
+            let (rim, start, ccw) = rim_vertex(
+                &b,
+                [20.0 * det::cos(a + 2.0), 20.0 * det::sin(a + 2.0), 24.0],
+            );
+            let vertex = [20.0 * det::cos(start), 20.0 * det::sin(start), 24.0];
+            if let Err(e) = fillet_variable_from(&b, rim, vertex, 3, &knots, &radii) {
+                failures.push(format!("{what}: {e:?}"));
+                continue;
+            }
+            let v = volume(&b);
+            if !b.check(CheckLevel::All).unwrap().is_valid() || (v - want).abs() > near {
+                failures.push(format!("{what}: {v}, want {want} within {near}"));
+            }
+            for miss in off_its_law(&b, (20.0, 24.0, false), (start, ccw), &law) {
+                failures.push(format!("{what}: {miss}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A smooth variable round of a hole's rim builds wherever the hole's seam lies: the hole of
+/// radius 20 cut 30 deep into a block 100 square and 40 high by a cylinder turned so its seam lies
+/// at each angle, the rim rounded by the cubic of control radii 3, 2.2, 1.5, 3, a law not the same
+/// both ways round, held to the rim's length (it has no knot inside the rim). The volume is the
+/// block's less the hole and [`balls_take_off`]'s with the material outside the rim, and the law
+/// lies where it is laid, from the rim's vertex in the rim's direction ([`off_its_law`]).
+#[test]
+fn a_smooth_variable_round_of_a_hole_s_rim_builds_wherever_its_seam_lies() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (knots, radii) = (
+        [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        [3.0, 2.2, 1.5, 3.0],
+    );
+    let law = |u: f64| bezier(radii, u);
+    let want =
+        100.0 * 100.0 * 40.0 - PI * 400.0 * 30.0 - balls_take_off(20.0, true, &law, &[0.0, 1.0]);
+    let near = 1e-5 * PI * PI * 20.0 * 3.0;
+    let mut failures = Vec::new();
+    for seam in [0.0, 1.0, 45.0, 135.0, 300.0] {
+        let block = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 40.0]).unwrap();
+        let tool = make_cylinder([0.0, 0.0, 10.0], 20.0, 40.0).unwrap();
+        let a = f64::to_radians(seam);
+        let (c, s) = (det::cos(a), det::sin(a));
+        tool.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let b = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let (rim, start, ccw) = rim_vertex(
+            &b,
+            [20.0 * det::cos(a + 2.0), 20.0 * det::sin(a + 2.0), 40.0],
+        );
+        let vertex = [20.0 * det::cos(start), 20.0 * det::sin(start), 40.0];
+        if let Err(e) = fillet_variable_from(&b, rim, vertex, 3, &knots, &radii) {
+            failures.push(format!("seam at {seam}: {e:?}"));
+            continue;
+        }
+        let v = volume(&b);
+        if !b.check(CheckLevel::All).unwrap().is_valid() || (v - want).abs() > near {
+            failures.push(format!("seam at {seam}: {v}, want {want} within {near}"));
+        }
+        for miss in off_its_law(&b, (20.0, 40.0, true), (start, ccw), &law) {
+            failures.push(format!("seam at {seam}: {miss}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back

@@ -2767,7 +2767,7 @@ impl Document {
         }
         match (self.corner_reference_on(model, pick, path, view, &drawn), pick, along) {
             (Err(why), CornerPick::Point(at), Some(along)) if view.is_none_or(|v| v.cut.is_none()) => {
-                self.extreme_at(model, *at, path, &drawn, along).ok_or(why)
+                self.extreme_at(model, *at, path, &drawn, along)?.ok_or(why)
             }
             (found, _, _) => found,
         }
@@ -2778,9 +2778,9 @@ impl Document {
     /// away are set aside when an edge of a drawn body is there too, as a corner's are (#25952).
     /// Another edge as near to `at`, such as a cylinder's seam where its rim starts, is passed over
     /// unless its own outermost point is there too (#36399).
-    fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
+    fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Result<Option<ModelPoint>> {
         let mut picker = Picker::new(self, model, path);
-        let near = picker.edges_drawn(&EdgePick::Point(at), drawn).ok()?;
+        let near = picker.edges_drawn(&EdgePick::Point(at), drawn)?;
         let mut lookup = Lookup::new(self, model);
         let mut outermost = near.into_iter().filter_map(|(body, edge)| {
             let (body, origin_feature, edges) = picker.names(body, &[(edge, Some(at))]).ok()?;
@@ -2799,8 +2799,8 @@ impl Document {
                 found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
             })
         });
-        let one = outermost.next()?;
-        outermost.next().is_none().then_some(one)
+        let one = outermost.next();
+        Ok(one.filter(|_| outermost.next().is_none()))
     }
 
     /// Where an edge crosses the cutting plane `plane` at `p`, saved as that crossing: `None` when
@@ -5631,15 +5631,15 @@ fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle,
     }
 }
 
-/// One command's picks on the bodies placed through one occurrence path. Each body's edges are
-/// placed in the design's frame once, and only the body picked has its edge names worked out.
+/// One command's picks on the bodies placed through one occurrence path. Each body's place is
+/// worked out once, and only the body picked has its edge names worked out.
 struct Picker<'a> {
     doc: &'a Document,
     state: Arc<ModelState>,
     path: &'a [u64],
-    /// Each body's edges in the design's frame, by its index in `state`; `None` for a mesh body or
-    /// one the path doesn't place.
-    placed: BTreeMap<usize, Option<Vec<Vec<Vec3>>>>,
+    /// Each body's frame in the design's, by its index in `state`; `None` for a mesh body or one
+    /// the path doesn't place.
+    placed: BTreeMap<usize, Option<Mat>>,
 }
 
 impl<'a> Picker<'a> {
@@ -5647,16 +5647,14 @@ impl<'a> Picker<'a> {
         Picker { doc, state: model.state(), path, placed: BTreeMap::new() }
     }
 
-    /// Body `i`'s edges in the design's frame, worked out on first use.
-    fn placed(&mut self, i: usize) -> Option<&Vec<Vec<Vec3>>> {
-        if !self.placed.contains_key(&i) {
-            let b = self.state.bodies.get(i).filter(|b| !b.body.is_mesh());
-            let frame = b.and_then(|b| self.doc.body_frame_at(b, self.path).ok());
-            let lines =
-                b.zip(frame).map(|(b, frame)| b.mesh().edges.iter().map(|line| line.iter().map(|p| apply_point(&frame, *p)).collect()).collect());
-            self.placed.insert(i, lines);
-        }
-        self.placed.get(&i).and_then(Option::as_ref)
+    /// Body `i`'s frame in the design's, worked out on first use; `None` for a mesh body, which has
+    /// no edges to pick, or one the path doesn't place.
+    fn placed(&mut self, i: usize) -> Option<Mat> {
+        let (state, doc, path) = (&self.state, self.doc, self.path);
+        *self.placed.entry(i).or_insert_with(|| {
+            let b = state.bodies.get(i).filter(|b| !b.body.is_mesh())?;
+            doc.body_frame_at(b, path).ok()
+        })
     }
 
     /// The edge `pick` names: its body's index and its own.
@@ -5680,27 +5678,26 @@ impl<'a> Picker<'a> {
         Ok(match pick {
             EdgePick::Index { body, index } => {
                 let b = self.named(body, "edge")?;
-                let count = self.placed(b).map_or(0, Vec::len);
+                let count = self.state.bodies.get(b).map_or(0, |b| b.body.edge_count());
                 require(*index < count, || format!("body `{body}` has no edge {index}"))?;
                 if keep(b) { vec![(b, *index)] } else { Vec::new() }
             }
             EdgePick::Point(p) => {
-                // A point on a curve lies off its chords by up to what the body was meshed to, so
-                // that is looked for only when no edge passes through the point itself.
-                let (mut on, mut curved) = (Vec::new(), Vec::new());
+                // Measured on each edge's exact curve. A point read off a drawn edge lies on a chord
+                // of it, off the curve by up to the chord tolerance the body is drawn to, so the
+                // edges that near are looked for when none passes through the point itself. Which of
+                // several is meant isn't decided by which is nearer: the middle of a hole's chord can
+                // lie on the rim of the pin in it. The caller refuses them all.
+                let (mut on, mut near) = (Vec::new(), Vec::new());
+                let on_it = point_tolerance(*p);
                 for i in (0..self.state.bodies.len()).filter(|i| keep(*i)) {
-                    let meshed_to = self.state.bodies.get(i).map_or(0.0, |b| b.display_tol());
-                    let Some(lines) = self.placed(i) else { continue };
-                    for (e, line) in lines.iter().enumerate() {
-                        let off = line.windows(2).fold(f64::INFINITY, |off, w| if let [a, b] = w { off.min(p.dist_to_segment(*a, *b)) } else { off });
-                        if off <= point_tolerance(*p) {
-                            on.push((i, e));
-                        } else if off <= meshed_to {
-                            curved.push((i, e));
-                        }
+                    let Some(back) = self.placed(i).and_then(|frame| mat_inverse(&frame)) else { continue };
+                    let Some(b) = self.state.bodies.get(i) else { continue };
+                    for (e, off) in b.body.edges_within(apply_point(&back, *p), b.display_tol().max(on_it))? {
+                        if off <= on_it { on.push((i, e)) } else { near.push((i, e)) }
                     }
                 }
-                if on.is_empty() { curved } else { on }
+                if on.is_empty() { near } else { on }
             }
         })
     }
@@ -5825,20 +5822,20 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// Body `body`'s edge `edge` is a circle or an arc: read from the exact curve ([`edge_circle`])
-    /// when it is one, else from its polyline (for a spline-held circle such as where a
-    /// countersink meets its bore, #22308).
+    /// Body `body`'s edge `edge` is a circle or an arc, read from the exact curve ([`edge_circle`]) as
+    /// its centre is ([`Lookup::centre`]): a circle held as a spline too, such as where a countersink
+    /// meets its bore (#22308).
     fn round(&mut self, body: usize, edge: usize) -> Result<()> {
-        let exact = self.state.bodies.get(body).is_some_and(|b| edge_circle(&b.body, edge).is_some());
-        let round = exact || self.placed(body).and_then(|lines| lines.get(edge)).is_some_and(|line| as_circle(line).is_some());
+        let round = self.state.bodies.get(body).is_some_and(|b| edge_circle(&b.body, edge).is_some());
         require(round, || format!("edge {edge} isn't a circle or an arc: a centre is a circle's or an arc's"))
     }
 
     /// Body `body`'s `edges` meet at one point.
     fn meeting(&mut self, body: usize, edges: &[usize]) -> Result<()> {
-        let lines = self.placed(body).map(Vec::as_slice).unwrap_or_default();
-        let ends: Vec<Vec<Vec3>> =
-            edges.iter().filter_map(|e| lines.get(*e)).map(|line| [line.first(), line.last()].into_iter().flatten().copied().collect()).collect();
+        let b = self.placed(body).zip(self.state.bodies.get(body));
+        let ends: Vec<[Vec3; 2]> = b
+            .map(|(frame, b)| edges.iter().filter_map(|e| own_ends(b, *e)).map(|ends| ends.map(|p| apply_point(&frame, p))).collect())
+            .unwrap_or_default();
         match shared_ends(&ends).len() {
             1 => Ok(()),
             0 => Err(DocError::Invalid("the corner's edges don't meet".into())),
