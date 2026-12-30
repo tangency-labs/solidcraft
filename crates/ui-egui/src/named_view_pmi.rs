@@ -93,7 +93,7 @@ pub(crate) fn row_items(app: &SolveApp, view: &str, item: &PmiRef) -> Vec<Item> 
         menu.push(Item::sep());
     }
     let mut out =
-        Item::action("ui.showInView", tr!("ui.view_pmi_remove"), "delete").key("Del").with(json!({"view": view, "items": [item], "show": false}));
+        Item::action("ui.showInView", tr!("ui.view_pmi_remove"), "eye").key("Del").with(json!({"view": view, "items": [item], "show": false}));
     out.tip = Some(tr!("ui.view_pmi_remove_tip").to_string());
     menu.push(out);
     menu
