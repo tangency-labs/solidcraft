@@ -877,7 +877,7 @@ fn corner_points(corners: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
     Some([at(t[0])?, at(t[1])?, at(t[2])?])
 }
 
-/// Whether each of `points` lies on a cylinder or square plane of `candidate`: the faces picked to
+/// Whether each of `points` lies on a cylinder or square face of `candidate`: the faces picked to
 /// say which axis is meant. `sag` is how far inside a round a point may be, as a share of its
 /// radius: a point picked on a mesh's flat facet.
 #[must_use]
@@ -896,7 +896,12 @@ pub fn holds_points(
                 && at.x >= radius * (1.0 - sag) - tol
                 && ends.is_some_and(|e| at.y >= e[0] - tol && at.y <= e[1] + tol)
         }
-        Shape::Plane { point, normal } => (p - point).dot(normal).abs() <= tol,
+        Shape::Plane { point, normal } => {
+            // Not past its outer round: the plane itself runs on.
+            let out = reach(f.rim.iter().map(|q| candidate.axis.section_point(*q).x));
+            (p - point).dot(normal).abs() <= tol
+                && out.is_some_and(|r| candidate.axis.section_point(p).x <= r[1] + tol)
+        }
         Shape::Other => false,
     };
     let of = || {

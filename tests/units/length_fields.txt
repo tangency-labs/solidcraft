@@ -615,6 +615,14 @@ frame.rotate_member .face<FacePick>.face Point3
 frame.rotate_member .move_across LengthExpr
 frame.rotate_member .move_up LengthExpr
 frame.trim .gap LengthExpr
+import.rebuild_timeline .axis<TimelineAxis><AxisEdge>.edge Point3
+import.rebuild_timeline .axis<TimelineAxis><AxisFace>.face Point3
+import.rebuild_timeline .axis<TimelineAxis><AxisLine>.origin Point3
+import.rebuild_timeline .faces[] Point3
+inspect.check_timeline .axis<TimelineAxis><AxisEdge>.edge Point3
+inspect.check_timeline .axis<TimelineAxis><AxisFace>.face Point3
+inspect.check_timeline .axis<TimelineAxis><AxisLine>.origin Point3
+inspect.check_timeline .faces[] Point3
 inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3
@@ -631,6 +639,10 @@ inspect.measure .within<MeasureRegion>.max Point3
 inspect.measure .within<MeasureRegion>.min Point3
 inspect.minimum_radius .edges[] Point3
 inspect.minimum_radius .faces[] Point3
+inspect.propose_timeline .axis<TimelineAxis><AxisEdge>.edge Point3
+inspect.propose_timeline .axis<TimelineAxis><AxisFace>.face Point3
+inspect.propose_timeline .axis<TimelineAxis><AxisLine>.origin Point3
+inspect.propose_timeline .faces[] Point3
 inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
 inspect.section .pivot Point3

@@ -420,6 +420,14 @@ fn picked_points_say_which_axis_is_meant() {
         1e-6,
         0.0
     ));
+    // In the plane of the shoulder at 10 mm, but past its outer round of ⌀12.
+    assert!(!holds_points(
+        &faces,
+        one,
+        &[Vec3::new(100.0, 0.0, 10.0)],
+        1e-6,
+        0.0
+    ));
 }
 
 /// A disc with a hole beside the axis is still a disc: the hole's edge is not its inner one.

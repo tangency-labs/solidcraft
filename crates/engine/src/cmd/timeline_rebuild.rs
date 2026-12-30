@@ -108,9 +108,14 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
         return Err(bad(REBUILD, "give `path`, a file for the new design: only the desktop window can open it in a tab instead"));
     };
+    // Said before the work: saving a design as a file of another replaces it unasked.
+    solidcraft_io::vfs::check_new(path).map_err(|e| bad(REBUILD, e.to_string()))?;
+    if overwrite != Some(true) && solidcraft_io::vfs::exists(path) {
+        return Err(bad(REBUILD, format!("{path} already exists; pass overwrite: true to replace it")));
+    }
     let (mut made, mut reply) = rebuilt(s, p)?;
     cancelled(REBUILD)?;
-    made.execute("file.save_as", &json!({"path": path, "overwrite": overwrite.unwrap_or(false)}))?;
+    made.execute("file.save_as", &json!({"path": path, "overwrite": true}))?;
     reply.path = Some(path.to_owned());
     serde_json::to_value(reply).map_err(|e| bad(REBUILD, e.to_string()))
 }
@@ -223,12 +228,15 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
 fn axis_given(s: &Session, axis: &TimelineAxis, cmd: &str) -> Result<Axis> {
     let (origin, dir) = match axis {
         TimelineAxis::Line(l) => (l.origin.0, l.dir.0),
+        // An origin axis, or a construction axis by its name or, as the window names it, its id.
+        TimelineAxis::Name(name) => super::measure_sel::axis_named(s, name, name.parse().ok())
+            .or_else(|| super::measure_sel::axis_named(s, name, None))
+            .ok_or_else(|| bad(cmd, format!("`axis`: no axis `{name}`")))?,
         other => {
             let v = match other {
-                TimelineAxis::Name(name) => json!({"axis": name}),
                 TimelineAxis::Edge(e) => json!({"edge": [e.edge.0.x, e.edge.0.y, e.edge.0.z]}),
                 TimelineAxis::Face(f) => json!({"face": [f.face.0.x, f.face.0.y, f.face.0.z]}),
-                TimelineAxis::Line(_) => Value::Null,
+                TimelineAxis::Line(_) | TimelineAxis::Name(_) => Value::Null,
             };
             let state = s.world_state()?;
             let g = super::construct::geo_in(s, Some(&v), cmd, "axis", &state)?;
@@ -292,11 +300,16 @@ fn plan(s: &Session, p: ProposeTimelineParams, cmd: &str) -> Result<Plan> {
         Ok(section) => section,
         Err(open) => {
             reply.unresolved = unresolved(faces, &open.unresolved);
-            reply.why = Some(match open.why {
-                turned::Refused::NoLand => "no cylinder of the body is about this axis".into(),
-                turned::Refused::Open => "its cylinders and shoulders do not close to a section".into(),
-                turned::Refused::Several => "its cylinders and shoulders bound more than one section".into(),
-            });
+            let why = match open.why {
+                turned::Refused::NoLand => "no cylinder of the body is about this axis",
+                turned::Refused::Open => "its cylinders and shoulders do not close to a section",
+                turned::Refused::Several => "its cylinders and shoulders bound more than one section",
+            };
+            let left = match reply.unresolved.len() {
+                0 => String::new(),
+                n => format!(", and {n} of its {} faces are not explained by one", faces.len()),
+            };
+            reply.why = Some(format!("{why}{left}"));
             return Ok(Plan { source, section: None, reply });
         }
     };
@@ -506,7 +519,7 @@ fn build(s: &Session, section: &HalfSection, proposal: &ProposedTimeline) -> Res
     for (line, edge) in lines.iter().zip(&section.edges) {
         let faces = match edge {
             Edge::Axis => {
-                made.execute("sketch.constraint.coincident", &json!({"a": line, "b": "y"}))?;
+                made.execute("sketch.constraint.collinear", &json!({"a": line, "b": "y"}))?;
                 continue;
             }
             Edge::Land(k) => section.lands.get(*k).map(|l| &l.faces),
@@ -522,7 +535,7 @@ fn build(s: &Session, section: &HalfSection, proposal: &ProposedTimeline) -> Res
             }
             // The first end face lies on the sketch's x axis.
             None => {
-                made.execute("sketch.constraint.coincident", &json!({"a": line, "b": "x"}))?;
+                made.execute("sketch.constraint.collinear", &json!({"a": line, "b": "x"}))?;
             }
         }
     }

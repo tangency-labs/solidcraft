@@ -117,7 +117,7 @@ fn a_rotated_occurrence_is_rebuilt_where_it_stands() {
     let (sin, cos) = (0.5, 0.75_f64.sqrt());
     let body = s.world_state().unwrap().bodies[0].name.clone();
     run(&mut s, "component.from_bodies", json!({"bodies": [body]}));
-    let occurrence = s.doc.occurrences[0].id;
+    let occurrence = s.doc.occurrences.last().unwrap().id;
     let matrix = [[1.0, 0.0, 0.0, 5.0], [0.0, cos, -sin, 7.0], [0.0, sin, cos, -3.0], [0.0, 0.0, 0.0, 1.0]];
     run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "matrix": matrix, "capture": true, "move_grounded": true}));
     let plan = run(&mut s, "inspect.propose_timeline", json!({}));
