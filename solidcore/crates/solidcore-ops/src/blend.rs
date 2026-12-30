@@ -654,6 +654,12 @@ impl Section<'_> {
         matches!(self, Section::Chamfer { .. })
     }
 
+    /// Whether a refusal is not tried again with the vertices of smooth touching edges set
+    /// apart ([`pass_or_touches_apart`]): a chamfer, or a curvature round (#42324).
+    const fn skips_touches_apart(self) -> bool {
+        matches!(self, Section::Chamfer { .. } | Section::Curvature(_))
+    }
+
     /// The size along each of `edges`; `None` for a radius law.
     fn sizes(self, edges: &[EdgeId]) -> Vec<Option<BlendSize>> {
         let at = |i: usize| match self {
@@ -1963,15 +1969,27 @@ fn pass_as_asked(
     pass_or_touches_apart(k, b, p, stopped)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`pass_touches_apart`] has run on this thread (unit tests only).
+    static TOUCHES_APART_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes the count of [`pass_touches_apart`] runs since the last call (unit tests only).
+#[cfg(test)]
+fn take_touches_apart_runs() -> usize {
+    TOUCHES_APART_RUNS.with(|runs| runs.replace(0))
+}
+
 /// (solidcraft#41861) [`pass_from_seam`] and, where it is refused and a smooth edge touches the
 /// chain at one of its vertices ([`solidcore::blend::chain_touches`]), the pass again on `b` as it
 /// was given with that edge on a vertex of its own there: the chain runs on through the point,
 /// where the one vertex asks for a corner of more edges than any kind builds. A round of one
 /// radius an edge takes the other pieces of its creases with it, each at the radius of the edge it
-/// follows; another section is tried only where the chain has them all, and a chamfer not at all:
-/// none was found that builds this way, and trying made its refusal many times as long. The
-/// second pass is kept only where it builds; otherwise the first refusal stands, and the body as
-/// it left it.
+/// follows; another section is tried only where the chain has them all, and a chamfer or a
+/// curvature round not at all (#42324: the second try never built a curvature round in 41 parts,
+/// and doubled the time to refuse). The second pass is kept only where it builds; otherwise the
+/// first refusal stands, and the body as it left it.
 fn pass_or_touches_apart(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1980,7 +1998,7 @@ fn pass_or_touches_apart(
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // (the question only decides whether a refusal is tried again: where it cannot be answered
     // the pass runs as without it)
-    if p.section.chamfer() {
+    if p.section.skips_touches_apart() {
         return pass_from_seam(k, b, p, stopped);
     }
     let touched = match touches_smooth_edges(k, b, p.edges, SMOOTH_TOUCH_DEG) {
@@ -2032,6 +2050,8 @@ fn pass_touches_apart(
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     use solidcore::topology::brep::validation;
+    #[cfg(test)]
+    TOUCHES_APART_RUNS.with(|runs| runs.set(runs.get() + 1));
     let none = || Ok(Err(Refused::Error(Error::NoEffect)));
     let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
     let same;
@@ -13697,6 +13717,52 @@ pub fn carried_faces_ordered(
     radius: f64,
 ) -> Result<Vec<CarriedFace>> {
     carried_faces_impl(body, Some(order), edge, radius)
+}
+
+/// Of `found`, the faces [`carried_faces_ordered`] gives for a round of `radius` of `edge`, those the
+/// round is the one asked for with, the best first. Where the ball needs the ends of both faces, one
+/// carried on leaves a ledge at its end ([`solidcore::blend::carried_face::ledges_past_both_ends`]). A
+/// ledge no higher than [`EXTRUDE_TOLERANCE`](crate::prism::EXTRUDE_TOLERANCE), as far apart as two
+/// points of a profile are still one, is none; a face with a higher one is left out, and the lower
+/// ledge comes first. All of `found` as they are where the ball does not need both ends, and where a
+/// face's end is not one straight sharp edge.
+///
+/// # Errors
+/// As [`carried_faces_ordered`].
+pub fn carried_without_ledge(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+    found: Vec<CarriedFace>,
+) -> Result<Vec<CarriedFace>> {
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let ledges = with_body("ledges_past_both_ends", &copy, |k, b| {
+        let Some(&e) = mapped.edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        let ledges = solidcore::blend::carried_face::ledges_past_both_ends(k, b, e, radius)?;
+        let index = |face| mapped.faces.iter().position(|&g| g == face);
+        Ok(Ok(ledges
+            .into_iter()
+            .filter_map(|(face, ledge)| Some((index(face)?, ledge)))
+            .collect::<Vec<_>>()))
+    })??;
+    if ledges.is_empty() {
+        return Ok(found);
+    }
+    let mut kept: Vec<(f64, CarriedFace)> = found
+        .into_iter()
+        .filter_map(|c| {
+            let &(_, ledge) = ledges.iter().find(|(face, _)| *face == c.face)?;
+            (ledge <= crate::prism::EXTRUDE_TOLERANCE).then_some((ledge, c))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(kept.into_iter().map(|(_, c)| c).collect())
 }
 
 fn carried_faces_impl(

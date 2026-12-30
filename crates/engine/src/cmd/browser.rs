@@ -4629,8 +4629,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 /// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
 /// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
-/// refreshes once. Returns `true` when at least one body was renamed. `timeline.redefine` renames
-/// the bodies of the feature it edits with it, too.
+/// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
     s: &mut Session,
     cmd: &str,
@@ -4839,6 +4838,46 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    true
+}
+
+/// Rename bodies feature `fid` makes, `(old, new)` all at once, for `timeline.redefine`: also those a
+/// later feature takes away, which goes on doing so by the new name (#43075). What is kept under the
+/// names of `gone`, bodies the edit takes away, goes when another body takes the name. The caller
+/// has seen that no other body has any of the names. False, with nothing changed, when a feature
+/// can't follow.
+pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, String)], gone: &BTreeSet<String>) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let Some(made) = s.model.result(fid).map(|r| r.state.clone()) else { return false };
+    // Each body is there in the model shown, or else in what the feature made.
+    let shown = s.model.state();
+    let st = if pairs.iter().all(|(old, _)| shown.body(old).is_some()) { shown } else { made };
+    let before = s.doc.clone();
+    let placed = s.doc.body_frames_with_source(&st);
+    let renames: BTreeMap<String, String> = pairs.iter().cloned().collect();
+    let taken: BTreeSet<String> = pairs.iter().map(|(_, new)| new).filter(|new| gone.contains(*new)).cloned().collect();
+    if !taken.is_empty() {
+        s.doc_mut().forget_bodies(&taken);
+    }
+    if apply_feature_body_renames(s, "timeline.redefine", fid, pairs, &renames, &st).is_err() {
+        s.doc = before;
+        return false;
+    }
+    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
+    let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
+    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
+    s.follow_body_renames_batch(&before, &st, &renames);
+    s.refresh();
+    if !placed.is_empty() {
+        let state = s.model.state();
+        if super::sketch_project::follow_placed_renames_batch_session(s, &state, &placed, &renames) {
+            s.refresh();
+        }
+    }
     true
 }
 

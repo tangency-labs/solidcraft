@@ -567,7 +567,8 @@ impl Session {
         self.forget_display_of(&gone);
     }
 
-    fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
+    /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
+    pub(crate) fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         if gone.is_empty() {
             return;
         }
