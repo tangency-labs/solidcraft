@@ -26,6 +26,12 @@ const ADAPTER_IDENT: &str = "solidcraft_kernel_solidcore";
 /// Why the readers of a file may pass: no kernel is asked to read one yet.
 const READS: &str = "solidcore reads every file; a design on another kernel refuses the body where it would come in";
 
+/// Why the drawing's hidden lines may pass.
+const LINES: &str = "a body read for its drawn lines, which gives no body to the design";
+
+/// Why a kept check may pass.
+const CHECKS: &str = "a check of the body handed in, which gives no body back";
+
 /// Why the tools of 3D curves may pass.
 const CURVES: &str = "curves with no body, for a split the router runs";
 
@@ -33,12 +39,18 @@ const CURVES: &str = "curves with no body, for a split the router runs";
 pub const ALLOWED: &[(&str, &str)] = &[
     ("curves3d_on_faces", CURVES),
     ("curves3d_tool", CURVES),
+    ("detach_kept", CHECKS),
     ("encoded_identity", "a body's weak identity, which holds no body"),
     ("exact::body_from_exact", "measures the exact exchange: the CLI's `exact_corpus` example"),
+    ("hlr::prepare", LINES),
+    ("hlr::prepare_body_unless_freeform", LINES),
+    ("hlr::prepare_cancellable", LINES),
+    ("hlr::prepare_unless_freeform", LINES),
     ("iges_import", READS),
     ("loopback::hold", "solidcore again behind the interface, in builds with its feature only"),
     ("mesh_body_with_fan_diagonals", "a mesh is no kernel's body: every design takes one in"),
     ("mesh_body_with_normals", "a mesh is no kernel's body: every design takes one in"),
+    ("noted_folds", CHECKS),
     ("place_matrix", "asks the kernel that holds the body itself, as `transform_matrix`"),
     ("records_from_bodies", READS),
     ("records_import", READS),
