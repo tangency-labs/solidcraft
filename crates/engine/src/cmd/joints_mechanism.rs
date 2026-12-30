@@ -95,7 +95,8 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
     // Gear 2 starts turned by the phase; the link then keeps it there.
     let mut short = Vec::new();
     if let Some(turn) = phase.filter(|t| *t != 0.0) {
-        short = stopped_short(s, two.joint, &solve_drive(s, &json!({"joint": two.joint, "value": turn.to_degrees(), "quiet": true}))?);
+        let driven = solve_drive(s, &json!({"joint": two.joint, "value": turn.to_degrees(), "quiet": true}))?;
+        short = stopped_short(s, two.joint, &driven);
     }
     // Two axes picked from opposite ends point against each other, and a turn about one is then
     // the other way round about the other: gears still turn as gears do.
