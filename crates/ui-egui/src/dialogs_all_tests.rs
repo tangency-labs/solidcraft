@@ -7921,7 +7921,7 @@ fn thicken_takes_a_selected_face_of_a_solid() {
     h.frames(2);
     h.step(&json!({"widget": "OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-    assert!((volume(&h) - 2000.0).abs() < 1e-6, "{}", volume(&h));
+    assert!((volume(&h) - 2080.0).abs() < 1e-6, "{}", volume(&h));
 }
 
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the

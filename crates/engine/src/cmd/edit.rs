@@ -7687,12 +7687,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
-    // The sheet made for faces given to Thicken lies on them: hidden, as a new Thicken hides it.
-    let sheets = super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none());
-    let on_faces: Vec<String> = if sheets.is_empty() {
-        Vec::new()
-    } else {
-        trial.model.state().bodies.iter().filter(|b| sheets.contains(&b.feature) && b.body.is_surface()).map(|b| b.name.clone()).collect()
+    // The sheets made for faces given to Thicken lie on them: hidden, as a new Thicken hides them.
+    // Taken from the feature, which names them also where the history marker is before it.
+    let on_faces: Vec<String> = match trial.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Thicken { bodies, .. }) => {
+            bodies.iter().filter(|b| model_before.body(b.as_ref()).is_none()).map(|b| b.as_ref().to_string()).collect()
+        }
+        _ => Vec::new(),
     };
     s.doc = trial.doc;
     if !on_faces.is_empty() {

@@ -1777,7 +1777,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let mut bodies = string_list(cmd, p, "bodies")?;
     let mut targets = string_list(cmd, p, "targets")?;
-    let of_faces = super::thicken_faces::sheets(s, p, cmd)?;
+    let of_faces = super::thicken_faces::sheets(s, p, &own_names(s, bodies.clone()), cmd)?;
     // As given, which says in which placement of its part the first sheet is meant.
     let given = bodies.clone();
     // Sheets and targets are renamed together or not at all: all are of one placement. A cut, join

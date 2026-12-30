@@ -199,6 +199,55 @@ fn an_edited_thicken_takes_another_face() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A face added in Edit Feature goes into the sheet the Thicken has of the same solid, so the corner
+/// between the two is filled: 40 x 20 and 20 x 10, 2 thick, and 20 x 2 x 2 between them. A sheet
+/// that another feature takes too stays as it is.
+#[test]
+fn a_face_added_to_a_thicken_meets_the_first_one() {
+    let mut s = block();
+    run(&mut s, "surface.thicken", json!({"faces": [[20, 10, 10]], "thickness": 2, "body_name": "Plate"}));
+    let feature = s.doc.features.last().unwrap().id;
+    let sheets = |s: &Session| -> Vec<String> { s.model.state().bodies.iter().filter(|b| b.body.is_surface()).map(|b| b.name.clone()).collect() };
+    let sheet = sheets(&s);
+    let (before, count) = (s.doc.to_json(), s.doc.features.len());
+    let edit = |bodies: &[String], face: [f64; 3]| {
+        let face = json!({"face": face, "body": "Block"});
+        let params = json!({"bodies": bodies, "faces": [face], "thickness": 2, "body_name": "Plate"});
+        json!({"feature": feature, "command": "surface.thicken", "params": params})
+    };
+    run(&mut s, "timeline.redefine", edit(&sheet, [40.0, 10.0, 5.0]));
+    near(volume(&s, "Plate"), 2080.0);
+    near(volume(&reopened(&s), "Plate"), 2080.0);
+    assert_eq!((s.doc.features.len(), sheets(&s)), (count, sheet.clone()), "no second sheet");
+    assert!(!s.body_visible(&sheet[0]));
+    // The same face again changes nothing.
+    run(&mut s, "timeline.redefine", edit(&sheet, [40.0, 5.0, 5.0]));
+    near(volume(&s, "Plate"), 2080.0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    // With the history rolled back to before the Thicken, as the window edits it.
+    let at = s.doc.feature_index(feature).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    run(&mut s, "timeline.redefine", edit(&sheet, [40.0, 10.0, 5.0]));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    near(volume(&s, "Plate"), 2080.0);
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    let params = json!({"faces": [[0, 10, 5]], "thickness": 2, "body_name": "Plate"});
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.thicken", "params": params}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    near(volume(&s, "Plate"), 400.0);
+    assert!(sheets(&s).len() == 2 && sheets(&s).iter().all(|b| !s.body_visible(b)), "a sheet made behind the marker is hidden too");
+
+    let mut s = block();
+    run(&mut s, "surface.thicken", json!({"faces": [[20, 10, 10]], "thickness": 2, "body_name": "Plate"}));
+    run(&mut s, "surface.thicken", json!({"bodies": sheet, "thickness": 1, "body_name": "Thin"}));
+    run(&mut s, "timeline.redefine", edit(&sheet, [40.0, 10.0, 5.0]));
+    near(volume(&s, "Thin"), 800.0);
+    assert_eq!(sheets(&s).len(), 2, "the shared sheet stays as it is");
+}
+
 /// What can't be thickened is refused with the reason, and leaves the design as it was.
 #[test]
 fn a_picked_face_that_cannot_be_thickened_is_refused() {
