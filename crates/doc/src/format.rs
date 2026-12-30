@@ -1214,7 +1214,7 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
 /// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
 const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
 
-/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
+/// Say of `d`, just read from a design from before then, that its welds can differ in size, length or number: their beads are
 /// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
 /// bodies keeps those as they were saved.
 fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
@@ -1224,7 +1224,7 @@ fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>
     let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
     let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
     if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
-        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
+        d.load_warnings.push("Welds were built again in this version and can differ in size, length or number. Check them.".into());
     }
 }
 
@@ -4720,7 +4720,9 @@ mod tests {
                 }
             }
             let d = read(&v.to_string()).unwrap();
-            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            let told = |d: &Document| {
+                d.load_warnings.iter().filter(|w| w.contains("Welds were built again") && w.contains("size, length or number")).count()
+            };
             assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
             told(&d)
         };
