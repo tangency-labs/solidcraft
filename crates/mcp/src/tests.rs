@@ -1077,6 +1077,27 @@ fn export_tool_writes_the_curves_of_sketches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `export` passes `min_segments` to `file.export`, called directly and as a batch step (#30353).
+#[test]
+fn export_tool_keeps_the_segments_of_a_coarse_glb() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.cylinder", "params": {"radius": 5, "height": 20}}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mcp-segments-{}.glb", std::process::id()));
+    let size = || std::fs::metadata(&path).unwrap().len();
+    let mut asked = json!({"path": path.to_string_lossy(), "chord": 50});
+    tool(&mut s, "export", asked.clone());
+    let plain = size();
+    asked["min_segments"] = json!(20);
+    tool(&mut s, "export", asked.clone());
+    let round = size();
+    assert!(round > plain, "{round} against {plain}");
+    std::fs::remove_file(&path).unwrap();
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": asked}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert_eq!(size(), round);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// `format` accepts every format the extension does: iges, igs and stp were refused (#11806).
 #[test]
 fn export_tool_format_argument_accepts_iges() {

@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The list of `export`'s arguments in `tools.rs` is one `json!`, which recurses once or more per key.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;

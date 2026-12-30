@@ -90,6 +90,7 @@ fn schemas_and_the_key_check_agree() {
             "mesh_prefix",
             "mesh_uris",
             "mimic",
+            "min_segments",
             "model_threads",
             "model_uris",
             "name",
