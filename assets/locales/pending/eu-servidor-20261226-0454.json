@@ -1,0 +1,30 @@
+{
+  "eu": {
+    "All levels": "Maila guztiak",
+    "clipboard.copy_face": "Aurpegi bat kopiatzeko, erabili Gainazal desplazatua 0ko distantziarekin",
+    "cmd.appearance.identification_color": "Identifikazio-kolorea",
+    "cmd.sketch_snap_next": "Hurrengo atxikipena",
+    "cmd.sketch_snap_previous": "Aurreko atxikipena",
+    "dxf.tangent_keep": "Esportatu ertz tangenteak",
+    "dxf.tangent_omit": "Ez esportatu ertz tangenteak",
+    "measure.area_centroid": "Zentroidea",
+    "measure.area_moments": "Azaleraren bigarren momentuak",
+    "measure.area_x_axis": "X ardatza",
+    "measure.area_y_axis": "Y ardatza",
+    "package.done_left_out": "{path} paketatu da; kanpoan geratu dira ({count}): {first}",
+    "sketch.error.break_needs_a_place": "Ezerk ez du kurba hau ebakitzen eta ez dago punturik gainean. Marraztu kurba bat ebakitzeko edo jarri puntu bat gainean, eta erabili Hautsi.",
+    "sketch.error.break_needs_two_places": "Kurba itxi bat bi lekuren artean hausten da, non beste kurba batek ebakitzen duen edo puntu bat dagoen gainean. Gehitu falta dena eta erabili Hautsi.",
+    "ui.details_use_selection": "Erabili hautapena",
+    "ui.details_use_selection_none": "Hautatu norabide bat ematen duen aurpegi, ertz, krokis-lerro, ardatz edo plano bat, eta erabili hautapena.",
+    "ui.identification_color.hint": "Erakutsi kolore hau Osagaien koloreak atalean soilik. Material fisikoa eta Itxura ez dira aldatzen.",
+    "ui.identification_color.uniform": "Erakutsi kolore bakarra",
+    "ui.identification_color.uniform_hint": "Ezkutatu aldi baterako kolore indibidualak. Desautatu berriz erakusteko.",
+    "ui.section_stack_not_extruded": "Sekzio-pila: marraztutako baina estrudatu gabeko sekzioak: {count}. {reason}",
+    "ui.sketch_menu.cancel_arc": "Utzi arkua",
+    "ui.sketch_menu.cancel_circle": "Utzi zirkulua",
+    "ui.surface_loft_keep_between": "Mantendu sekzioen arteko zatia",
+    "ui.surface_loft_keep_between_tip": "Loft-ak sekzio guztietatik igarotzen jarraitzen du, baina beheko bi sekzioen arteko zatia soilik mantentzen da.",
+    "ui.surface_loft_keep_from": "Sekziotik",
+    "ui.surface_loft_keep_to": "Sekziora"
+  }
+}
