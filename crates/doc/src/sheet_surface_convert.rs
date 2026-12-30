@@ -5689,7 +5689,8 @@ impl SurfaceSheet {
     /// keeps the arc's own radius; a piece on any other curve is refused, as a free-form panel's
     /// flat has no closed form (#15743). Where two pieces meet, the sheet runs on across a seam
     /// where their ways there are one, within `SMOOTH` as Convert reads a body's faces; anywhere
-    /// else it bends at the rule's radius, the corner its virtual sharp. Its other edges, the
+    /// else it bends at the rule's radius, the corner its virtual sharp, and a line shorter than the
+    /// bends at its ends need is refused, naming it. Its other edges, the
     /// profile's two long edges and its two ends, are free. And its folded body, built as every
     /// sheet is (see [`SurfaceSheet::build`]). `feature` is the contour flange, `curves` the
     /// sketch curve each piece was drawn on and the piece's key: the curve's id, with the piece's
@@ -5743,6 +5744,17 @@ impl SurfaceSheet {
         }
         if !(depth.is_finite() && depth >= 0.0 && depth <= rule.thickness) {
             return err("the contour flange's profile lies outside the sheet's thickness");
+        }
+        // A line shorter than its bends need would have them run through each other: the layout takes
+        // each bend's band off the line's panel by itself and leaves nothing of it, and the part
+        // built then no longer follows the sketch (#44468).
+        if let Some(short) = solidcraft_feature_sheet_metal::contour_line_too_short(segs, depth, rule.thickness, rule.bend_radius, flip, SMOOTH) {
+            return err(format!(
+                "the contour line `{}` is {} mm long, but the bends at its ends need {} mm",
+                curves.get(short.at).map_or("", |(c, _)| c.as_str()),
+                crate::eval::show_mm(short.length),
+                crate::eval::show_mm(short.needed)
+            ));
         }
         let segs = &*offset_profile(segs, depth, rule.thickness, flip)?;
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.

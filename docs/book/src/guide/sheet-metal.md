@@ -7,7 +7,10 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 - [**Flange**](../reference/commands.md#command-sheet.flange): a base flange from a sketch profile, a contour flange from an open
   sketch of lines and circular arcs, or an edge flange from a part edge. A contour flange along an ellipse, a conic or a
   spline is not supported yet ([#15743](https://github.com/tangency-labs/solidcraft/issues/15743)): the free-form panel it
-  would make has no closed-form flat, so the flange is refused, naming the curve.
+  would make has no closed-form flat, so the flange is refused, naming the curve. Each sharp corner between two lines is a
+  bend, which takes its radius times tan(angle / 2) off both lines, measured on the face the sketch lies on: the inside
+  radius there, or the inside radius plus the thickness on the outside of the bend. A line shorter than the bends at its
+  ends need is refused, with the length it has and the length it needs.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.

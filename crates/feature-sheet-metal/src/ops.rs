@@ -13,8 +13,8 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 pub use crate::flat::{
     BeadAgainst, BeadRefusal, Bent, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Fold, HoleBend, HoleRefusal,
     JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal, ProfileFrame, Refusal, RuleRefusal, anchor_past_outer_sharp, bead_against,
-    bead_flank_angle, bead_footprint, crossings, curve_through, cut_holes, develop, edge_fractions, flat_hole_masses, fold, hole_masses,
-    join_stretches, offset_closed_contour, offset_contour, overlap_across, profile_frame, profile_tilt, retarget_corner_tail,
+    bead_flank_angle, bead_footprint, contour_line_too_short, crossings, curve_through, cut_holes, develop, edge_fractions, flat_hole_masses, fold,
+    hole_masses, join_stretches, offset_closed_contour, offset_contour, overlap_across, profile_frame, profile_tilt, retarget_corner_tail,
     retarget_corner_tail_with_history, segment_in_region, set_back_past, set_back_past_to_line, set_back_past_to_line_with_history,
     set_back_past_with_history, shared_edge_ways, shared_sides, shift_along, tear_slit, zone_middle, zones_cross,
 };

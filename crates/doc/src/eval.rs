@@ -6301,7 +6301,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // could take both layers along the entire hem (#41841).
         "hem-cut-keeps-both-layers-41841".hash(&mut h);
     }
-    if let FeatureKind::SheetContour { orientation, .. } = &f.kind {
+    if let FeatureKind::SheetContour { orientation, sketch, curves, .. } = &f.kind {
         // Saved contour flanges predating a chain that runs the same way in whatever order its
         // curves were picked rebuild once, so a design that comes out differently says so.
         "sheet-contour-chain-as-drawn".hash(&mut h);
@@ -6309,6 +6309,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // At zero depth a saved arc could carry the sheet past its axis (#42981).
             // Recheck it once on open, as no kernel family covers the profile check.
             "sheet-contour-side1-arc-radius-42981".hash(&mut h);
+        }
+        // Only two lines meet at a bend. A saved flange with a line too short for its bends, which
+        // ran through each other (#44468), is refused now: the ones with a bend are checked once,
+        // and such a design keeps its saved body and says so.
+        let drawn = doc.feature(sketch.0).and_then(|s| match &s.kind {
+            FeatureKind::Sketch { sketch, .. } => Some(sketch),
+            _ => None,
+        });
+        let is_line = |id: &str| {
+            drawn.is_none_or(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_none_or(|c| matches!(c.kind, CurveKind::Line { .. })))
+        };
+        if curves.iter().filter(|id| is_line(id.as_str())).nth(1).is_some() {
+            "sheet-contour-line-shorter-than-its-bends-44468".hash(&mut h);
         }
     }
     if matches!(f.kind, FeatureKind::SheetFlange { profile: Some(_), .. }) {

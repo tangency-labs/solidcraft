@@ -114,6 +114,7 @@ pub mod plate_samples;
 pub mod polyline;
 pub mod process_spread;
 pub mod profile;
+pub mod profile_rounds;
 pub mod random_shapes;
 pub mod raster;
 pub mod ray_frame;

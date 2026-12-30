@@ -48,6 +48,9 @@ solid edge does not become a sheet metal edge just by selecting Flange.
   (`start_setback`/`end_setback`) under Advanced.
 - **Do** inspect warnings and the flat pattern; a relief that cannot fit may be
   left out with a warning.
+- **Do** give every line of a contour room for the bends at its ends: a line that
+  is too short is refused, with the length it needs. Draw it longer or use a
+  smaller bend radius.
 - **Don't** confuse height with sheet thickness. The rule owns thickness.
 - **Don't** select a sketch point for an edge flange: choose an edge of the
   sheet. For a base flange, select a closed sketch region instead.
