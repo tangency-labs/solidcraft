@@ -929,6 +929,21 @@ pub fn seam_may_end_in_band(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) 
     Ok(!seams_near(k, b, picked, size)?.is_empty())
 }
 
+/// Whether the seam of a wall that [`seam_turns_out_of_band`] turns ends in the band: asked again
+/// after the turns, it says whether one of them left its seam there, as on a post narrower than
+/// the band.
+///
+/// # Errors
+/// Those of the topology walks, the seam tests and the closest points.
+pub fn seam_ends_in_band(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<bool> {
+    for near in seams_near(k, b, picked, size)? {
+        if edge::is_seam(k, b, near.seam)? && is_concave_edge(k, b, near.foot)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// An edge with both its sides on a cylinder, ending in a blend's band ([`seams_near`]).
 struct SeamNear {
     /// The cylinder's face.

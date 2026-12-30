@@ -70,12 +70,13 @@
 //! and the boolean that gives the post back fails on it. So where the seam of a wall standing on
 //! a face beside the picked edges ends within the blend's band on that face, the steps are taken
 //! on the part with that seam turned away ([`seams_out_of_the_band`]), and the seam is put back on
-//! what they built, which must still be a valid solid. Where no seam ends there the part is taken
-//! as it is.
+//! what they built, which must still be a valid solid. Where no seam ends there, or a wall is too
+//! narrow for its seam to leave the band, the part is taken as it is.
 
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::chain_seams::{
-    seam_may_end_in_band, seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam,
+    seam_ends_in_band, seam_may_end_in_band, seam_turns_out_of_band, seams_back, turn_seams,
+    TurnedSeam,
 };
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
@@ -578,6 +579,11 @@ fn turned_away(
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
         let turned = turn_seams(k, b, turns)?;
+        // a wall narrower than the band has no place for its seam out of it: the part is taken
+        // as it is
+        if seam_ends_in_band(k, b, &picked, size)? {
+            return Ok(Ok(None));
+        }
         let now: Option<Vec<usize>> = picked
             .iter()
             .map(|e| b.edge_list().iter().position(|x| x == e))
@@ -665,13 +671,18 @@ pub(super) fn blend_into_walls(
             body, order, kind, edges, size, options, no_room, split, last, pieces,
         );
     };
+    // the result is judged once, with the seams back ([`with_seams_back`])
+    let unjudged = BlendOptions {
+        judge: None,
+        ..options
+    };
     let made = match on_the_part(
         &away.body,
         None,
         kind,
         &away.edges,
         size,
-        options,
+        unjudged,
         no_room,
         split,
         last,
