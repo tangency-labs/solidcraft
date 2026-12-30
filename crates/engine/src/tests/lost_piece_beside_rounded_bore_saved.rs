@@ -91,8 +91,8 @@ fn a_cut_whose_edges_run_over_each_other_is_not_refused() {
 /// CLI with the one piece it kept. Opened, that is shown and kept, and the rebuild adds the piece
 /// that was lost and says so.
 ///
-/// Test change (r45, behaviour decision 97): scx builds both pieces, so the step does not fail. The saved
-/// piece is kept with the words that it could not be verified, and Undo shows the rebuild, whole.
+/// The saved piece can't be verified here, so it is kept with those words, and Undo shows the rebuild,
+/// whole. The lost piece is shown beside it all the same, as `main` does (decision 247).
 #[test]
 fn an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported() {
     let saved = 207.55407385067633;
@@ -104,6 +104,9 @@ fn an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported
     let said = s.settle_recheck(true).join(" ");
     let kept = volumes(&mut s);
     assert!(kept.iter().any(|(_, v)| (v - saved).abs() < 1e-6), "the saved body is kept: {kept:?}, {said}");
+    let sum: f64 = kept.iter().map(|(_, v)| v).sum();
+    assert!(kept.len() == 2 && (sum - 354.256211008).abs() < 1e-5, "the lost piece is there: {kept:?}, {said}");
+    assert!(said.contains("A (1) (146.702 mm³) was not in the design when it was saved"), "{said} | {kept:?}");
     assert!(said.contains("Kept A Saved Model") && said.contains("could not be verified") && said.contains("Undo shows the rebuild"), "{said}");
     run(&mut s, "edit.undo", json!({}));
     let rebuilt = volumes(&mut s);
@@ -289,4 +292,28 @@ fn boxes_that_all_but_touch_a_rounded_bore_never_lose_a_piece() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `gap-of-a-plate-cut-free-0.74.0.sc`: a plate of 100 by 50, 1 mm thick, joined to a slab 1 mm thick
+/// under all of it. The plate has two groups of four holes of radius 5 that touch round a gap of
+/// 100 - 25 pi mm² each. The slab under the left half is then cut away, which leaves the left gap a
+/// piece of its own. 0.74.0 lost both gaps, so the body comes out differently and is kept as saved.
+/// The left gap shares no material with it: it is shown and said, though another step made the body.
+#[test]
+fn a_gap_0_74_0_lost_and_a_later_cut_frees_is_shown_beside_the_kept_plate() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/gap-of-a-plate-cut-free-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let gap = 100.0 - 25.0 * std::f64::consts::PI;
+    let saved = 7500.0 - 200.0 * std::f64::consts::PI - 2.0 * gap;
+    run(&mut s, "doc.open", json!({ "path": path }));
+    let shown = volumes(&mut s);
+    assert!(shown.len() == 1 && (shown[0].1 - saved).abs() < 1e-6, "shown as 0.74.0 saved it: {shown:?}, not {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    let mut kept: Vec<f64> = volumes(&mut s).into_iter().map(|(_, v)| v).collect();
+    kept.sort_by(f64::total_cmp);
+    assert!(kept.len() == 2 && (kept[0] - gap).abs() < 1e-6 && (kept[1] - saved).abs() < 1e-6, "{kept:?}: {said}");
+    assert!(said.contains("A came out differently") && said.contains("A (1) (21.460 mm³) was not in the design when it was saved"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt: f64 = volumes(&mut s).iter().map(|(_, v)| v).sum();
+    assert!((rebuilt - (saved + 2.0 * gap)).abs() < 1e-6, "both gaps: {rebuilt}");
 }

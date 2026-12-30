@@ -291,6 +291,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             face(on, w.entity, sites),
             numbered(on, plate, sites)
         ),
+        // Read, not bounded: the angle is at least this, and no warning is no promise (scx PF11841).
+        WarningKind::PatchCreased { angle } => format!(
+            "the {what} has a crease of at least {:.1}° between its own faces, along {}",
+            angle.rad().to_degrees().max(0.1),
+            edge_place(on, w.entity, sites)
+        ),
         // The quiet ones, and what a later scx adds.
         other => {
             let name = format!("{other:?}");

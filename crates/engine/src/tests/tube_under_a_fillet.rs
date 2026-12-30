@@ -373,9 +373,10 @@ fn a_low_step_s_rounds_over_a_hole_are_refused_not_cut_short() {
 }
 
 /// The volume of a block 30 long and `width` wide from z = -10 up to `height` over its underside at
-/// each `y`, less the column of a hole through it all at `y` of `radius`.
+/// each `y`, less the column of a hole through it all at `y` of `radius`. The strips are a multiple of three,
+/// so that a wall a third of the width in stands on the border of two: inside one it was 0.0032 mm³ off.
 fn drilled_section(width: f64, height: impl Fn(f64) -> f64, [y, radius]: [f64; 2]) -> f64 {
-    let strips = 200_000_u32;
+    let strips = 300_000_u32;
     let part = |i: u32| (f64::from(i) + 0.5) / f64::from(strips);
     let section: f64 = (0..strips).map(|i| height(width * part(i)) * width / f64::from(strips)).sum();
     let column: f64 = (0..strips)

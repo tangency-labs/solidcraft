@@ -9557,6 +9557,75 @@ fn corner_trim_a_saved_sketch_or_cap_keeps_its_foot_when_the_second_length_is_se
     }
 }
 
+/// A post of 30 x 30 x 3 tube, rounded at its corners, stood on two rails that meet at x = 300, with and without a gap:
+/// level, sloping on through the joint, bent there, in a valley and on a ridge. Its axis is at x = 310, so it stands
+/// over both. The foot runs along the top of the second rail, `gap` above it: `(half + gap) / cos` over the rail's axis
+/// at x = 310. The tube is even about its axis, so its volume is its area times its length there.
+///
+/// In a valley the foot stays above the first rail too, and the post loses what the second rail's plane leaves under the
+/// first one's: over x = 295 to 300, `300 - x` high (both slopes are a half). On a ridge of flat rails cut to a mitre
+/// it keeps as much more, down to the first rail's top.
+///
+/// Before the plane between post and rail was tried ([`solidcraft_kernel::faces_closest`]) the six with a slope, a flat
+/// rail and a gap did not end.
+#[test]
+fn a_post_stands_the_gap_above_two_rails_however_they_slope() {
+    let area = 324.0 - (4.0 - PI) * 27.0;
+    // The first moment of the tube's section past x = 300, u = 300 - x: its outer outline, rounded by 6, reaches u = 5,
+    // its inner one, rounded by 3, u = 2, and both rounds begin at u = -1. Each is `18 + 2 sqrt(r^2 - (u + 1)^2)` wide.
+    let half_round = |r: f64| {
+        let half = (r * r - 1.0).sqrt();
+        half * half * half / 3.0 - 0.5 * (r * r * solidcraft_math::det::acos(1.0 / r) - half)
+    };
+    let wedge = 18.0 * (12.5 - 2.0) + 2.0 * (half_round(6.0) - half_round(3.0));
+    let pipe = trim_pipe;
+    let beam = || json!({"kind": "i_beam", "height": 60, "width": 50, "web": 5, "flange": 6});
+    let straight: &[[i32; 3]] = &[[0, 0, -150], [300, 0, 0], [600, 0, 150]];
+    let level: &[[i32; 3]] = &[[0, 0, 0], [300, 0, 0], [600, 0, 0]];
+    let bend: &[[i32; 3]] = &[[0, 0, 0], [300, 0, 0], [500, 0, 150]];
+    let valley: &[[i32; 3]] = &[[0, 0, 150], [300, 0, 0], [600, 0, 150]];
+    let ridge: &[[i32; 3]] = &[[0, 0, -150], [300, 0, 0], [600, 0, -150]];
+    for (rails, slope) in [(level, 0.0), (straight, 0.5), (bend, 0.75), (valley, 0.5), (ridge, -0.5)] {
+        for (profile, half, flat) in [(beam(), 30.0, true), (trim_tube(50), 25.0, true), (pipe(), 25.0, false)] {
+            for corner in ["none", "mitre"] {
+                for gap in [0, 6] {
+                    let what = format!("{rails:?} {profile} {corner} {gap}");
+                    let mut s = Session::default();
+                    let made = trim_stock(&mut s, "Rail", profile.clone(), corner, &[rails]);
+                    let post = trim_post(&mut s, trim_tube(30), 310, 0);
+                    run(&mut s, "frame.trim", json!({"members": [post], "to": made, "gap": gap}));
+                    let gap = f64::from(gap);
+                    let foot = 10.0 * slope + (half + gap) * (1.0_f64 + slope * slope).sqrt();
+                    let more = if rails == valley {
+                        -wedge
+                    } else if rails == ridge && flat && corner == "mitre" {
+                        wedge
+                    } else {
+                        0.0
+                    };
+                    let want = area * (500.0 - foot) + more;
+                    let got = bar_volume_and_box(&mut s, &post).0;
+                    assert!(rel(got, want) < 1e-9, "{what}: {got} against {want}");
+                    if gap == 0.0 {
+                        continue;
+                    }
+                    let state = s.model.state();
+                    let faces = |b: &solidcraft_kernel::Body| (0..b.face_count()).collect::<Vec<_>>();
+                    let body = &state.body(&post).unwrap().body;
+                    let nearest = made.iter().map(|rail| {
+                        let rail = &state.body(rail).unwrap().body;
+                        let d = solidcraft_kernel::faces_closest(body, &faces(body), rail, &faces(rail)).unwrap().unwrap();
+                        assert!(d.exact, "{what}: {d:?}");
+                        d.distance
+                    });
+                    let nearest = nearest.fold(f64::INFINITY, f64::min);
+                    assert!((nearest - gap).abs() < 1e-9, "{what}: {nearest}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn corner_trim_cap_needs_a_complete_square_end() {
     let mut s = Session::default();

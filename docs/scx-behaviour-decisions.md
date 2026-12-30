@@ -1495,6 +1495,7 @@ Each entry says:
 - **New to the user:** a blend that runs on past the end of its edge, a chamfer that runs round the part, a tip too thin that was left out, a law measured by parameter (all blends), a sweep's corner that is not mitred, a section that may cross itself, a result that touches itself at one point or along a line, a separate piece or a face used up or an end that stops short outside Offset Face and Draft, a face left standing beside one that Offset Face moved past it, a face not drafted, a round that lost its radius, triangles left out of a mesh. On a STEP import: shapes read without a stated length or angle unit, and every note of the reader but those below.
 - **Left unsaid, on purpose:** what is sampled and not proved (decision 157 has a place for it); how exactly points and curves meet, which the check of the body judges; a shell turned the right way in the record; a net put on the sphere it is. A section not checked for crossing itself is said with Certify Geometry on only. Notes of a STEP file's meshes that this import doesn't use.
 - **Not said either:** a plate that stands round a boss pushed down into it with Offset Face. Nor the slope of a chamfer that ends at the edge the user chose to keep (decision 179). That is what was asked.
+- **A patch creased between its own faces** (scx PF11841, 0.4.0): said once a patch, with the largest angle read and the edge it was read on. No warning is no promise that the patch is smooth.
 - **A kind added later:** a kernel that warns of something this version has no words for is said as that, with the kernel's name for it. It is never dropped.
 - **Shapes:** none changes.
 - **Tests:** kernel `scx::warned::tests` and `a_part_whose_context_names_no_unit_says_what_it_is_read_in`.
@@ -1776,7 +1777,7 @@ Each entry says:
 ### 208. A body the saved design lacks is left out on opening, as main does it (main #37589, #39791)
 - **Before:** where this version's rebuild made a body the saved design did not have (a second solid a join no longer loses), the design opened with that body shown and a message.
 - **Now:** the design opens with the bodies it was saved with. The new body is left out by one Remove feature after the step that makes it, the message names it and the step, and Undo shows it. The same goes for a copy a configuration or a folder suppresses: the rebuilt body it stands for is not shown a second time.
-- **Not covered, as in main:** a piece split off a body the saved design has, where another step made that body. A cut's new piece belongs to the cut, and the body it was cut from to the step that first made it (Extrude1), so the rule does not list it. Where that body is as it was saved, the piece is shown, as before, and the message says that it was not in the design when it was saved. Where that body is kept as saved, the piece goes with it until Undo.
+- **Not covered, as in main:** a piece split off a body the saved design has, where another step made that body. A cut's new piece belongs to the cut, and the body it was cut from to the step that first made it (Extrude1), so the rule does not list it. Where that body is as it was saved, the piece is shown, as before, and the message says that it was not in the design when it was saved. Where that body is kept as saved, the piece went with it until Undo, without a word; since decision 247 it is shown and said there too.
 - **Why:** a saved design opens as it was saved (decisions 97 and 180). The one case above is left as main has it.
 - **Decided:** this port, 2026-12-28, taking main's rule.
 - **Tests:** engine `a_join_that_lost_a_cylinder_in_0_70_0_holds_both_once_rechecked` (left out), `a_cut_saved_without_its_piece_opens_as_saved_and_says_so` (shown and said); main's in `cmd/open_kept_tests.rs`.
@@ -2030,6 +2031,16 @@ these ends only, where Run on was refused.
 - **Decided:** the port coordinator, 2026-12-29.
 - **Tests:** engine `a_copy_that_could_not_be_compared_is_said`, `a_beam_with_its_holes_elsewhere_is_no_copy`, `solids_that_measure_the_same_are_compared_by_their_faces`.
 
+### 247. A piece only the rebuild has is shown and said beside a body kept as saved (APP-182)
+- **Before:** a piece that this version splits off a body, and that the saved design lacks, was shown and said only where the body itself came out as saved. Where that body was kept as saved (it came out differently, could not be verified, or a step on it no longer builds), the piece was taken away with the rebuilt body and nothing was said of it. `lost-piece-beside-rounded-bore-0.71.0.sc` opened with 207.554 mm³ of 354.256 that way. SolidCraft on solidcore has the same gap, but verifies that body, so it shows the piece.
+- **Now:** where the piece is proved to share no material with any saved body, it is shown beside the kept one, and the message gives its name and volume and says that it was not in the design when it was saved.
+- **The proof:** the kernel's interference test. Where it can't tell (the body 0.71.0 saved has two faces that cross near a rim), the intersection of the two is worked out: it must be empty either way round, and no point may lie inside both. A piece for which that fails is left out.
+- **Left out, and said by name:** a piece that may share material with a saved body without lying wholly in it, since the material would be there twice; and a new body that the rebuild gave the name of a saved one. The message says that it may overlap, and that Undo or Use Rebuilt Body shows it. A copy that a later step makes of such a piece is left out too, even where it lies clear of every saved body; the message gives as the reason that it is made from a part of a kept body.
+- **Nothing is said** of a piece that lies wholly in a body kept as saved, or would had the later Moves of that body moved it too: its material is there. For a moved one that is proved by volume (the two share all of the piece's); where the proof fails, the piece is named. After a join a piece no longer records what it was split off. Then the saved body must also add up: its volume is that of the piece and of the body rebuilt under its name, and those two share nothing.
+- **Unchanged:** a new body of the same step as a saved one is left out and said (decision 208). A saved body that the rebuild lacks is kept, and said to be no longer built.
+- **Decided:** the port coordinator, 2026-12-29, after a report by SolidCraft's maintainers.
+- **Tests:** engine `an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported`, `pieces_only_the_rebuild_has_are_shown_and_named_beside_a_kept_body`, `pieces_of_a_body_saved_whole_are_not_shown_beside_it_and_saved_pieces_are_kept`, `copies_of_the_pieces_of_a_board_kept_whole_are_left_out_by_name`, `a_gap_0_74_0_lost_and_a_later_cut_frees_is_shown_beside_the_kept_plate`, `a_rebuild_with_one_body_more_leaves_no_saved_body_in_twice`, `a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_beside_it`.
+
 ### 248. A tilted face that goes below its plate cuts in or stops there, as the step says
 - **What it is about:** Transform Face (Move Face) turns the top of a block that stands on a plate, so far that part of the top would lie below the plate.
 - **SolidCraft's main:** the slope cuts into the plate.
@@ -2077,3 +2088,25 @@ these ends only, where Run on was refused.
 - **Why it is left:** nothing changes in silence and nothing saved is lost. It needs a target turned by Reverse Normal and a Match from before 0.77.0. Looking for the Reverse Normal in the timeline would be a detour for a rare case.
 - **Decided:** the port coordinator, 2026-12-29.
 - **Test:** kernel `a_match_takes_the_sense_of_a_turned_target`, whose last part (a match saved before) fails for this reason.
+
+### 254. A number inside a face's name gives way to the saved point, as an edge's own number does (APP-192)
+- **The case:** a wall of a thickened sheet is named after the sheet's edge, so that edge's number is inside the wall's name: `F5:face:0|F6:blend(F5:face:0~2)`. A design from before exact numbering has its numbers worked out again as it opens, from sampled edges, and scx samples them differently.
+- **Before:** the number was taken for another edge, though the saved point was on the right one. Decision 192 only looked at the number at the end of a name. In `thickened-loft-rim-round-0.69.0.sc` the round went to the opposite rim (x = +63 for x = -63), and the wrong name was saved with the design.
+- **When the point wins, as the design opens:** the point is not on the edge the number gives, and is on exactly one edge whose name differs from the saved one only in numbers. If it is on none or on several, the number stays: later edits don't move a saved point, so a point beside every edge says nothing against the number.
+- **When the point wins, in a design a build already saved with the wrong number:** only for a round or chamfer, only if the body still has the box saved with the pick, and only if no earlier feature places the body. With another box, or none, the number stays.
+- **A user's own pick can't be overruled this way:** a pick saves its name, its point and the body's box together, so on the unchanged body the name and the point agree.
+- **Seen in:** 4 of the 1045 designs in the repository. Only the one above came out in another shape.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** doc `a_number_inside_a_walls_name_gives_way_to_the_saved_point`, `a_round_saved_under_another_walls_number_is_on_the_edge_it_was_picked_on`, `numbers_inside_a_blends_name_are_told_from_what_it_is_named_after`; engine `a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds`.
+
+### 255. A spline wall goes on past its end by its own curve, and an end moved in cuts a crest of the wall off
+- **What it is about:** a part whose wall is a spline that leans or rises past the part's flat end, and Offset Face on the wall or Transform Face (Move Face) on the end.
+- **SolidCraft's main:** the wall goes on straight past the spline's end. An end moved in so far that it would cut a crest of the wall off is refused.
+- **Now** (scx's rules, D201 for the second):
+  - The wall goes on by its own curve. The lip or crest beside the moved wall stays, as in main.
+  - The end cuts the wall where its new plane meets it, and what stood past that plane is gone.
+- **Example:** a part turn of 219.17° whose wall leans over the end by 0.22 mm, the wall moved out by 0.3: 2890.298 mm³, in main 2890.807. A part whose wall dips by 0.016 mm beside the end and rises to a crest 1.27 mm past it, the end moved in by 0.05: 5205.408 mm³ without the crest, 5370.842 before.
+- **Not yet:** a message that the crest was cut off (scx PF12327).
+- **Existing designs:** the same rule; the port has built them so since scx 0.3.0 at the latest. A design saved by SolidCraft that differs is reported as come out differently.
+- **Decided:** scx, 2026-12-30.
+- **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).

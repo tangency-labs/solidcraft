@@ -339,6 +339,7 @@ crates/engine/src/tests/offset_over_features.rs::a_move_that_would_lose_a_pin_is
 crates/engine/src/tests/offset_over_features.rs::a_round_refused_for_a_hole_is_not_made_on_another_face_instead D170 the round is made with the hole open; held to the same round made before the hole
 crates/engine/src/tests/offset_over_features.rs::a_round_that_ends_part_way_along_a_sharp_edge_is_refused unknown refused in scx's own words
 crates/engine/src/tests/offset_over_features.rs::a_square_boss_keeps_its_rounded_edge_past_the_moved_face D172 a round whose corner is gone after the move is used up, and said
+crates/engine/src/tests/offset_part_turn_twice.rs::a_spline_wall_the_end_meets_twice_keeps_its_lip D255 a spline wall goes on past its end by its own curve, not straight, and an end moved in cuts a crest of the wall off
 crates/engine/src/tests/offset_two_bosses_saved.rs::a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused unknown scx builds the shell main refuses; the volume integrated from the sizes
 crates/engine/src/tests/old_body_picks_saved.rs::a_pick_made_now_takes_its_own_body_and_so_does_a_saved_step_picked_again D97 the pick lies on T's own face, so scx takes T; the saved body is kept and that is said
 crates/engine/src/tests/old_body_picks_saved.rs::a_saved_pick_with_no_body_keeps_its_body_after_an_edit_elsewhere_and_a_save D97 the pick lies on T's own face, so scx takes T; the saved bodies are kept and that is said
@@ -508,6 +509,7 @@ crates/kernel/src/display_plan_tests.rs::a_plan_with_a_face_left_out_is_noted_as
 crates/kernel/src/display_plan_tests.rs::the_sampled_display_draws_the_body_as_the_proved_one_does D20+PF4407 this read "analytic faces are proved", deferred_faces() == 0
 crates/kernel/src/distance_tests.rs::blocks_that_touch_are_settled_by_the_first_look unknown main counts the polls of solidcore's work; here the answer comes within scx's budget for a first look
 crates/kernel/src/distance_tests.rs::solids_whose_round_walls_all_but_touch_are_compared_with_little_work unknown main counts the polls of solidcore's work; here the answer comes within scx's budget for a first look
+crates/kernel/src/fill_general_tests.rs::a_patch_through_a_point_that_folds_at_the_rims_corners_says_so D175 scx 0.4.0 refuses the patch over the raised rim, as it would fold over itself; before it was built with a notice
 crates/kernel/src/fill_general_tests.rs::a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges unknown scx's patch comes stitched to the part, so the closed body is what is checked
 crates/kernel/src/fillet_setback_tests.rs::a_setback_off_the_rounded_corner_is_refused_or_noted D29+PF3114 that corner's setback was refused
 crates/kernel/src/inset_tests.rs::a_curved_or_bent_surface_is_refused_by_name PF9935 the refusal is in the port's words

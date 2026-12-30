@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{box_solid, cylinder, display_tolerance, sphere, torus};
+use solidcraft_values::Plane;
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -475,7 +476,7 @@ fn blocks_that_touch_are_settled_by_the_first_look() {
 /// budget for a first look ([`CERTIFY_WORK`]).
 #[test]
 fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
-    use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_values::{Loop2, Region2, Seg2, Vec2};
     use std::f64::consts::FRAC_PI_2;
     let star = |x: f64| {
         let side = |(k, (dx, y)): (i32, (f64, f64))| Seg2::Arc {
@@ -597,4 +598,85 @@ fn a_misread_shared_part_is_not_taken_for_an_overlap() {
             assert_eq!(why.is_none(), theirs, "{what}: {why:?}");
         }
     }
+}
+
+/// A rod of radius 10 about z, from a slanted foot in the plane through the origin with normal `n` up to z = 60.
+fn rod_cut_on_a_slant(n: Vec3) -> Body {
+    let below = crate::extrude(&Plane::from_normal(Vec3::ZERO, n).unwrap(), &[square_of(200.0)], -100.0, 0.0).unwrap().pop().unwrap();
+    crate::boolean(&cylinder(v(0.0, 0.0, -40.0), Vec3::Z, 10.0, 100.0).unwrap(), &below, crate::BoolOp::Cut).unwrap().unwrap()
+}
+
+/// The square of `side` about a plane's origin.
+fn square_of(side: f64) -> solidcraft_math::Region2 {
+    let h = 0.5 * side;
+    polygon(&[(-h, -h), (h, -h), (h, h), (-h, h)])
+}
+
+fn polygon(corners: &[(f64, f64)]) -> solidcraft_math::Region2 {
+    let corners: Vec<_> = corners.iter().map(|&(x, y)| solidcraft_values::Vec2::new(x, y)).collect();
+    solidcraft_math::Region2 { outer: solidcraft_math::Loop2::polygon(&corners), holes: vec![] }
+}
+
+fn all_faces(b: &Body) -> Vec<usize> {
+    (0..b.face_count()).collect()
+}
+
+/// What [`parted_by_a_plane`] proves of all faces of two bodies, `found` their closest points.
+fn parted(a: &Body, b: &Body, found: (Vec3, Vec3)) -> Option<f64> {
+    let ids = |b: &Body| all_faces(b).into_iter().map(|f| b.face_id(f).unwrap()).collect::<Vec<_>>();
+    let p = |v: Vec3| Point3::new(v.x, v.y, v.z);
+    parted_by_a_plane((exact_body(a).unwrap().unwrap(), &ids(a)), (exact_body(b).unwrap().unwrap(), &ids(b)), (p(found.0), p(found.1)))
+}
+
+/// The foot of a rod cut parallel to a sloping face, `gap` above it: every point of the foot and of its rim is `gap`
+/// from the face, and the rest of the rod lies farther up. The normals are 3-4-5 and 5-12-13 triples.
+#[test]
+fn a_foot_cut_along_a_slope_is_proved_as_far_from_it_as_the_gap() {
+    for n in [v(-0.6, 0.0, 0.8), v(0.0, 5.0 / 13.0, 12.0 / 13.0)] {
+        let rod = rod_cut_on_a_slant(n);
+        for gap in [6.0, 0.5] {
+            let slab = crate::extrude(&Plane::from_normal(n * -gap, n).unwrap(), &[square_of(80.0)], -20.0, 0.0).unwrap().pop().unwrap();
+            for (a, b) in [(&rod, &slab), (&slab, &rod)] {
+                let d = faces_closest(a, &all_faces(a), b, &all_faces(b)).unwrap().unwrap();
+                assert!(d.exact && (d.distance - gap).abs() <= 1e-9, "{n:?}, {gap}: {d:?}");
+                assert!((d.from.dist(d.to) - d.distance).abs() <= 1e-9, "{n:?}, {gap}: {d:?}");
+            }
+        }
+    }
+}
+
+/// A plane proves nothing where a body reaches past it. A rod 6 mm above the floor of a channel whose sides rise 30 mm
+/// past the floor, at y = 18 and -18, 8 mm from the rod: no plane along the floor has all of the channel below it. The
+/// distance is 6, by the search alone.
+#[test]
+fn a_plane_a_body_reaches_past_proves_no_distance() {
+    let section = polygon(&[(-28.0, -10.0), (28.0, -10.0), (28.0, 30.0), (18.0, 30.0), (18.0, 0.0), (-18.0, 0.0), (-18.0, 30.0), (-28.0, 30.0)]);
+    let channel = crate::extrude(&Plane::YZ, &[section], -50.0, 50.0).unwrap().pop().unwrap();
+    let rod = cylinder(v(0.0, 0.0, 6.0), Vec3::Z, 10.0, 60.0).unwrap();
+    let found = (v(0.0, 0.0, 6.0), Vec3::ZERO);
+    let said = parted(&rod, &channel, found);
+    assert!(said.is_none_or(|gap| gap <= 0.0), "{said:?}");
+    let d = faces_closest(&rod, &all_faces(&rod), &channel, &all_faces(&channel)).unwrap().unwrap();
+    assert!(d.exact && (d.distance - 6.0).abs() <= 1e-9, "{d:?}");
+}
+
+/// Two bars on their edges (the plane XZ's y runs down), one along y with its top edge at z = 0, one along x with its lowest edge at z = 5: the
+/// closest points are (0, 0, 0) and (0, 0, 5), and no flat face is square to the way between them.
+#[test]
+fn bars_whose_edges_cross_have_no_plane_and_are_measured_by_the_search() {
+    let below = crate::extrude(&Plane::XZ, &[polygon(&[(0.0, 0.0), (10.0, 10.0), (0.0, 20.0), (-10.0, 10.0)])], -30.0, 30.0).unwrap().pop().unwrap();
+    let above = crate::extrude(&Plane::YZ, &[polygon(&[(0.0, 5.0), (10.0, 15.0), (0.0, 25.0), (-10.0, 15.0)])], -30.0, 30.0).unwrap().pop().unwrap();
+    assert_eq!(parted(&below, &above, (Vec3::ZERO, v(0.0, 0.0, 5.0))), None);
+    let d = faces_closest(&below, &all_faces(&below), &above, &all_faces(&above)).unwrap().unwrap();
+    assert!(d.exact && (d.distance - 5.0).abs() <= 1e-9, "{d:?}");
+}
+
+/// The edge of a turned bar over a flat plate, 4 mm above it (the plane XZ's y runs down): the plate's top is square to the way and parts the two.
+#[test]
+fn an_edge_over_a_plate_is_proved_by_the_plates_top() {
+    let plate = box_solid(v(-50.0, -50.0, -10.0), v(50.0, 50.0, 0.0)).unwrap();
+    let bar =
+        crate::extrude(&Plane::XZ, &[polygon(&[(0.0, -4.0), (-10.0, -14.0), (0.0, -24.0), (10.0, -14.0)])], -30.0, 30.0).unwrap().pop().unwrap();
+    let said = parted(&bar, &plate, (v(0.0, 0.0, 4.0), Vec3::ZERO)).unwrap();
+    assert!((4.0 - 1e-9..=4.0).contains(&said), "{said}");
 }

@@ -5,41 +5,47 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base 345f0cd4ed
-previous 2479895910
-main 6589c047a1
-crates/kernel/src/bridge.rs:bridge c38 bridge_round, listed before, folded into bridge when a blend between two outlines got a face for each side (APP-136, decision 227)
-crates/kernel/src/midsurface_ops/outline.rs:Section::along c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/midsurface_ops/outline.rs:Section::crossing c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/midsurface_ops/outline.rs:crossing c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/midsurface_ops/outline.rs:exact_outline c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/midsurface_ops/outline.rs:join c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/midsurface_ops/outline.rs:section c40 main's mid_outline (#38637), a drafted wall's exact round edges; goes when scx-bodyq has it (PF11836)
-crates/math/src/box_parts.rs:BoxParts::inside c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
-crates/math/src/box_parts.rs:BoxParts::part c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
-crates/math/src/box_parts.rs:BoxParts::points_in c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
-crates/math/src/box_parts.rs:BoxParts::steps c40 main's cad-geom box_parts.rs (#39513): a box cut into equal parts, to say which parts of a face were measured; app-only
-crates/math/src/conic_segment.rs:chain_area c40 main's cad-geom conic_segment.rs (#42332): the area under a chain of conic arcs; scx has none by name yet (PF11642)
-crates/math/src/cylinder.rs:rim_centred_near c40 main's cad-geom cylinder.rs; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:Turn::least_of_few c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:Turn::new c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:largest c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:least_of_few c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:least_width c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:lines_between c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:off_one_line c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:reaches c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:square_to c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:whole_cross c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/least_width.rs:width_below c40 main's cad-geom least_width.rs: the least width of a set of points; scx has none by name yet (PF11642)
-crates/math/src/moved_end.rs:moved_end_error c40 main's cad-geom moved_end.rs; scx has none by name yet (PF11642)
-crates/math/src/panel_drill.rs:ground_past c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
-crates/math/src/panel_drill.rs:ground_past_rim c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
-crates/math/src/panel_drill.rs:stretches_in_band c40 main's cad-geom panel_drill.rs; scx has none by name yet (PF11642)
-crates/math/src/plane_geom.rs:DirectedWall::new c40 main's directed wall (#36697) in cad-geom; scx has none (PF11633)
-crates/math/src/plane_geom.rs:normal_towards c40 main's directed wall (#36697) in cad-geom; scx has none (PF11633)
-crates/math/src/rigid.rs:Rigid2::fitted c40 main's cad-geom rigid.rs: the motion that carries points onto points; scx has none by name yet (PF11642)
-crates/math/src/sketch.rs:cut_leaves_line c40 main's cad-geom: whether a cut leaves a piece of a line; app-only
-crates/math/src/touch.rs:Partner::gap c40 main's cad-geom touch.rs (#40107): where a curve touches a line or circle; scx has none by name yet (PF11642)
-crates/math/src/touch.rs:Partner::rate c40 main's cad-geom touch.rs (#40107): where a curve touches a line or circle; scx has none by name yet (PF11642)
-crates/math/src/vec.rs:point_toward c40 main's cad-geom: a point some way toward another; app-only
+base a2cfc4d6e1
+previous 345f0cd4ed
+main 42939542c5
+crates/doc/src/eval_frame_trim.rs:CornerStop::straighten c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
+crates/doc/src/eval_frame_trim.rs:corner_stops c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
+crates/doc/src/eval_frame_trim.rs:shared_seat c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
+crates/doc/src/eval_frame_trim.rs:split_spans c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
+crates/doc/src/eval_more.rs:copied_ends c41 main's copied flange (#43456): each end where the copy of the flange has it; app-only
+crates/doc/src/eval_more.rs:flange_ends c41 main's copied flange (#43456): a flange's set-backs and extensions as lengths; app-only
+crates/engine/src/cmd/forms_prototype/revolve.rs:create c41 main's Form Revolve (#36222): the axis of the command; app-only
+crates/geom/src/fill_iso.rs:corner_orders c41 main's patch over a loop: how far the neighbours agree at a corner; scx-make's patch/iso.rs has its own, goes with the patches the port still builds itself
+crates/geom/src/ring.rs:foot_gluing c41 foot_gluing of fill_iso.rs, listed before, moved to ring.rs by main; scx-make's patch/iso.rs has it
+crates/kernel/src/cage_profile.rs:Section::new c41 main's cad-geom cage_profile.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:Axis::split c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:on_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:oriented c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:pointed c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:reach_from_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:reaches_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:revolved c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/cage_profile/revolve.rs:trimmed c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
+crates/kernel/src/distance.rs:faces_closest c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
+crates/kernel/src/distance.rs:parted_by_a_plane c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
+crates/kernel/src/distance.rs:range_along c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
+crates/kernel/src/matchsurf.rs:Patch::turned_over c41 main's Match reads the side a turned-over sheet's target looks to from the solidcore record; the port reads it from the face's normal; scx has none by name yet (PF11642)
+crates/kernel/src/midsurface_ops/outline.rs:cone_section c41 main's mid_outline (#43300): a tapered hole's exact section in a drafted wall; goes when scx-bodyq has it (PF11836)
+crates/kernel/src/numbered.rs:merged_into_chord c41 main's cad-geom numbered.rs (#35798): a drawn line merged into a chord; scx has none by name yet (PF11642)
+crates/kernel/src/passing.rs:covers_side c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
+crates/kernel/src/passing.rs:stands_off c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
+crates/kernel/src/passing.rs:within_width c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_round.rs:halfway c41 main's cad-geom sheet_round.rs (#40300): a sheet's rounded corner; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_round.rs:runs_along c41 main's cad-geom sheet_round.rs (#40300): a sheet's rounded corner; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:SectionPiece::past_end c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:bend_line c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:panel_band c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:polygon c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:ring_piece c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:seen c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:stretched c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/sheet_section.rs:through_slab c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
+crates/kernel/src/surface_trim.rs:points_beside c41 main's solidcore-ops beside.rs: points a step beside a curve on a surface; scx has none by name yet (PF11642)
+crates/math/src/rigid.rs:Rigid3::farthest_off c41 main's cad-geom rigid.rs (#43456); scx has none by name yet (PF11642)
+crates/math/src/rigid.rs:Rigid3::on_surface c41 main's cad-geom rigid.rs (#43456); scx has none by name yet (PF11642)
+crates/math/src/sketch.rs:sine_onto_segment c41 main's cad-geom sketch.rs (#43456); scx has none by name yet (PF11642)

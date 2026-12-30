@@ -325,10 +325,16 @@ fn a_leaning_wall_moved_after_the_end_keeps_its_lip() {
 
 /// Spline walls, no tori, that the end's plane can meet more than once, and the wall moved, or the end
 /// moved beside it. The first rises 0.22 mm past the end it leans over; the second falls 0.016 mm from
-/// the end's edge and rises again to a crest 1.27 mm past it. The lip or crest stays, or the move is
-/// refused. The volumes are half the turn times the integral of the radius squared along the spline's
-/// normal offset, run on straight at its ends, from the crossing on the edge's side; from the next one
-/// they would be 2838.217, 2716.724, 2667.784, 2733.597, 2540.313, 2374.977 and 4652.755.
+/// the end's edge and rises again to a crest 1.27 mm past it. The volumes are half the turn times the integral of
+/// the radius squared along the spline's normal offset, from the crossing on the edge's side: the lip or crest
+/// stays where the wall is moved, or the end moves out or under the lip. From the next crossing the first seven
+/// would be 2838.217, 2716.724, 2667.783, 2733.597, 2540.313, 2374.977 and 4652.755.
+///
+/// Test change (decision 255): main runs the spline on straight past its ends, which gives 2890.807, 2735.620,
+/// 2622.668, 2561.322 and 4495.140. Here it goes on by its own curve, the cubic outside 0 to 1: the wall moved by 0.3
+/// ends at t = -0.0467, the dipping one at t = -0.1377. And main refuses the dipping part's end moved in past the
+/// bottom of the dip. Here it is cut at the end's new plane, which the wall meets once, beyond the crest, at
+/// t = 0.6749, 0.7051 and 0.7809: the crest goes, and the volume is the integral from there.
 #[test]
 fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
     let turn = 219.17_f64;
@@ -351,13 +357,16 @@ fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
     // (where the wall is picked; none to move the end)
     let (lean_at, dip_at) = (Some([13.875, 2.3125]), Some([15.970, 3.144]));
     let moves = [
-        ("leaning, wall", leaning, lean_at, 0.3, 2890.807),
-        ("leaning, wall", leaning, lean_at, 0.05, 2735.620),
+        ("leaning, wall", leaning, lean_at, 0.3, 2890.298),
+        ("leaning, wall", leaning, lean_at, 0.05, 2735.616),
         ("leaning, wall", leaning, lean_at, -0.05, 2677.128),
         ("leaning, end", leaning, None, -0.15, 2736.145),
-        ("leaning, end", leaning, None, 0.5, 2622.668),
-        ("leaning, end", leaning, None, 1.0, 2561.322),
-        ("dipping, wall", dipping, dip_at, -0.9, 4495.140),
+        ("leaning, end", leaning, None, 0.5, 2620.226),
+        ("leaning, end", leaning, None, 1.0, 2548.023),
+        ("dipping, wall", dipping, dip_at, -0.9, 4546.343),
+        ("dipping, end", dipping, None, 0.05, 5205.408),
+        ("dipping, end", dipping, None, 0.5, 5017.429),
+        ("dipping, end", dipping, None, 2.0, 4351.348),
     ];
     let mut wrong = Vec::new();
     for (moved, points, wall, d, want) in moves {
@@ -368,14 +377,6 @@ fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
             s.execute("solid.transform_face", &json!({"face": at(3.0, 0.0), "translate": [0, 0, d]}))
         };
         wrong.extend(built_or_refused(&mut s, &format!("{moved} by {d}"), done, want));
-    }
-    // moved in past the bottom of the dip, the end meets the wall only beyond the crest, and would cut it away
-    for d in [0.05, 0.5, 2.0] {
-        let done = part(dipping).execute("solid.transform_face", &json!({"face": at(3.0, 0.0), "translate": [0, 0, d]}));
-        println!("case: dipping, end by {d}: {}", if done.is_ok() { "built" } else { "refused" });
-        if done.is_ok() {
-            wrong.push(format!("dipping, end by {d}: built without its crest"));
-        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

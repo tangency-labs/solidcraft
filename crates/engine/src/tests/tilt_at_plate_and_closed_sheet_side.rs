@@ -130,7 +130,7 @@ fn wall(s: &Session) -> f64 {
 /// surface over is refused with what to do instead.
 #[test]
 fn a_closed_surface_of_a_solid_thickens_outward_and_a_saved_step_keeps_its_side() {
-    let outside = 14f64.powi(3) - 1000.0;
+    let outside = 14.0 * 14.0 * 14.0 - 1000.0;
     let s = thickened(cube(), "Cube", false);
     assert!((wall(&s) - outside).abs() < 1e-6, "new: {} not {outside}", wall(&s));
     assert_eq!(step(&s, "Wall")["closed_outside"], json!(true));

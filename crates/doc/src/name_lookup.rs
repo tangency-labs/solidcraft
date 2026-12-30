@@ -798,15 +798,59 @@ pub fn edge_called(b: &ModelBody, edge: &str, saved: &str) -> bool {
     same_faces_named(&naming::names(b), edge, saved)
 }
 
-/// Edge name `name` without the numbers that tell its faces apart from tied pieces of the same
-/// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
-/// it does not read as an edge name.
+/// Edge name `name` without the numbers that tell its faces apart from others of the same name:
+/// those of tied pieces (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`), and those of the edges its
+/// faces were made from (`F5:top|F6:blend(F5:face:0~2)` is `F5:top|F6:blend(F5:face:0)`). The
+/// edge's own number stays. `None` when none of its faces has one, or it does not read as an edge
+/// name.
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
-    use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
-    fn untie(f: &mut FaceName) -> bool {
+    let mut e = crate::persistent_name::EdgeName::parse(name).ok()?;
+    untie_faces(&mut e, 0).then_some(e)
+}
+
+/// Whether the edge names, or face names, `a` and `b` differ in nothing but the numbers that tell
+/// same-named edges and pieces apart, wherever in the name they are.
+pub(crate) fn same_but_for_numbers(a: &str, b: &str) -> bool {
+    let bare = |n: &str| {
+        let mut e = crate::persistent_name::EdgeName::parse(n).ok()?;
+        untie_faces(&mut e, 0);
+        e.tie = None;
+        Some(e)
+    };
+    bare(a).is_some_and(|a| bare(b) == Some(a))
+}
+
+/// Takes the numbers off the faces of `e`; whether there was one.
+fn untie_faces(e: &mut crate::persistent_name::EdgeName, depth: usize) -> bool {
+    use crate::persistent_name::{Base, FaceName, Qualifier, Rounds, Suffix};
+    fn untie(f: &mut FaceName, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
         let mut tied = false;
-        if let Base::Inner { offsets, .. } = &mut f.base {
-            tied |= untie(offsets);
+        match &mut f.base {
+            Base::Inner { offsets, .. } => tied |= untie(offsets, depth + 1),
+            Base::Blend { rounds: Rounds::Edge(edge), .. } => {
+                tied |= untie_faces(edge, depth + 1);
+                tied |= edge.tie.take().is_some();
+            }
+            _ => {}
+        }
+        for suffix in &mut f.suffixes {
+            let Suffix::Piece(q) = suffix else { continue };
+            let mut around = q.around().to_vec();
+            // each one is untied, so no `any`, which would stop at the first
+            let mut changed = false;
+            for a in &mut around {
+                changed |= untie(a, depth + 1);
+            }
+            if changed {
+                around.sort_by_cached_key(ToString::to_string);
+                if let Some(now) = Qualifier::new(around, q.tie) {
+                    *q = now;
+                    tied = true;
+                }
+            }
         }
         match f.suffixes.last_mut() {
             Some(Suffix::Numbered(_)) => {
@@ -821,12 +865,14 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
         }
         tied
     }
-    let mut e = EdgeName::parse(name).ok()?;
     let mut tied = false;
     for f in &mut e.faces {
-        tied |= untie(f);
+        tied |= untie(f, depth);
     }
-    tied.then_some(e)
+    if tied {
+        e.faces.sort_by_cached_key(ToString::to_string);
+    }
+    tied
 }
 
 /// The edge a blend's stored edge name `name` meant when it found edge `found` of body `b` (whose
@@ -7561,6 +7607,23 @@ mod tests {
         assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
         assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
+    }
+
+    #[test]
+    fn numbers_inside_a_blends_name_are_told_from_what_it_is_named_after() {
+        let same = |a: &str, b: &str| {
+            assert_eq!(same_but_for_numbers(a, b), same_but_for_numbers(b, a));
+            same_but_for_numbers(a, b)
+        };
+        let wall = "F5:face:0|F6:blend(F5:face:0~2)";
+        assert!(same(wall, "F5:face:0|F6:blend(F5:face:0~3)"));
+        assert!(same(wall, "F5:face:0|F6:blend(F5:face:0)~4"));
+        assert!(same("F7:side#[F6:blend(F5:face:0~2)]|F7:top", "F7:side#[F6:blend(F5:face:0~3)]|F7:top"));
+        assert!(!same(wall, "F6:inner(F5:face:0)|F6:blend(F5:face:0~2)"), "the wall's other edge");
+        assert!(!same(wall, "F5:face:0|F6:blend(F5:face:1~2)"), "another face's edge");
+        assert!(!same(wall, "F5:face:0|F6:blend(F5:face:0~2)@F7.1"), "a copy");
+        assert_eq!(without_face_ties(wall), crate::persistent_name::EdgeName::parse("F5:face:0|F6:blend(F5:face:0)").ok());
+        assert_ne!(without_face_ties(wall), without_face_ties("F5:face:0|F6:blend(F5:face:0~2)~1"), "an edge's own number stays");
     }
 
     #[test]

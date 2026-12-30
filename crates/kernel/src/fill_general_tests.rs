@@ -727,36 +727,63 @@ fn a_box_top_patched_through_a_point_stitches_to_the_open_box() {
     assert!((measure(&solid).unwrap().volume - measure(&patch).unwrap().volume).abs() < 1e-6);
 }
 
+/// A cylinder of radius 10 about z, open at the top, where two planes `z = 20 + rise |y| / 10` cut it.
+fn tube_open_at_a_roof(rise: f64) -> Body {
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0 + 3.0 * rise + 1.0).unwrap();
+    // under the two planes z = 20 + rise |y| / 10
+    let corners = [
+        Vec2::new(-20.0, -1.0),
+        Vec2::new(20.0, -1.0),
+        Vec2::new(20.0, 20.0 + 2.0 * rise),
+        Vec2::new(0.0, 20.0),
+        Vec2::new(-20.0, 20.0 + 2.0 * rise),
+    ];
+    let corners: Vec<Vec2> = corners.into_iter().filter(|c| rise > 0.0 || c.x != 0.0).collect();
+    let roof = extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&corners), holes: vec![] }], -20.0, 20.0).unwrap().pop().unwrap();
+    let solid = boolean(&rod, &roof, BoolOp::Intersect).unwrap().unwrap();
+    let tops: Vec<usize> = (0..solid.face_count())
+        .filter(|&i| matches!(crate::face_surface(&solid, i), Some(crate::FaceSurface::Plane { point, .. }) if point.z > 10.0))
+        .collect();
+    crate::remove_faces(&solid, &tops).unwrap()
+}
+
+/// A patch scx refuses says why in words, not by the name scx has for the kind: over the rim that rises by 1 mm no
+/// patch smooth to the wall is built, and that is said of the rim.
+#[test]
+fn a_refused_patch_says_why_in_words() {
+    let open = tube_open_at_a_roof(1.0);
+    let rim = free_edge_points(&open);
+    for continuity in [Continuity::G1, Continuity::G2] {
+        let said = patch_edges_report(&open, &rim, &spec(continuity)).map(|_| ()).unwrap_err().to_string();
+        assert!(said.contains("cannot patch the loop: the rim turns by ") && !said.contains("patch_"), "{continuity:?}: {said}");
+    }
+}
+
 /// scx PF11841: a patch through a point over a round opening whose rim is two half ellipses rising `rise`
 /// from the corners they share folds beside those corners. It is said; over a flat rim there is no fold.
-/// The angle in the notice is scx's own (`IsoAchieved::normal_deviation_all`), read at the fill's stations
-/// along the seams between the patch's faces and not proved between them, so the test asks no size of it:
-/// only that there is a fold, and none over the flat rim, where the patch is a disc bulged by 0.02 mm.
+/// The angle in the notice is scx's own (`WarningKind::PatchCreased`), read along the edges between the patch's
+/// faces and not proved between the places read, so the test asks no size of it: only that there is a fold, said
+/// once and with its place, and none over the flat rim, where the patch is a disc bulged by 0.02 mm.
+///
+/// Test change (decision 175): since scx 0.4.0 the patch over the raised rim is refused where the cylinder's seam parts
+/// one half of it, as no patch there comes out without folding over itself. A fold is refused in words or said, never silent.
 #[test]
 fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
     for (rise, folds) in [(0.0, false), (1.0, true)] {
-        let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0 + 3.0 * rise + 1.0).unwrap();
-        // under the two planes z = 20 + rise |y| / 10
-        let corners = [
-            Vec2::new(-20.0, -1.0),
-            Vec2::new(20.0, -1.0),
-            Vec2::new(20.0, 20.0 + 2.0 * rise),
-            Vec2::new(0.0, 20.0),
-            Vec2::new(-20.0, 20.0 + 2.0 * rise),
-        ];
-        let corners: Vec<Vec2> = corners.into_iter().filter(|c| rise > 0.0 || c.x != 0.0).collect();
-        let roof = extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&corners), holes: vec![] }], -20.0, 20.0).unwrap().pop().unwrap();
-        let solid = boolean(&rod, &roof, BoolOp::Intersect).unwrap().unwrap();
-        let tops: Vec<usize> = (0..solid.face_count())
-            .filter(|&i| matches!(crate::face_surface(&solid, i), Some(crate::FaceSurface::Plane { point, .. }) if point.z > 10.0))
-            .collect();
-        let open = crate::remove_faces(&solid, &tops).unwrap();
-        let rim = [Vec3::new(0.0, 10.0, 20.0 + rise), Vec3::new(0.0, -10.0, 20.0 + rise)];
+        let open = tube_open_at_a_roof(rise);
+        // Every edge of the opening: the cylinder's seam may part one half of it.
+        let rim = free_edge_points(&open);
         crate::validation::take_feature_notices();
         let spec = PatchSpec { points: vec![Vec3::new(0.0, 0.0, 20.02 + rise / 2.0)], ..PatchSpec::default() };
-        let (_, r) = patch_edges_report(&open, &rim, &spec).unwrap();
+        let made = patch_edges_report(&open, &rim, &spec);
         let said = crate::validation::take_feature_notices();
-        assert_eq!(said.iter().any(|n| n.contains("the patch has a crease")), folds, "rise {rise}: {} degrees, {said:?}", r.normal_deviation_all_deg);
+        let (_, r) = match made {
+            Err(why) if folds && why.to_string().contains("can fold over itself") => continue,
+            made => made.unwrap(),
+        };
+        let creases: Vec<_> =
+            said.iter().filter(|n| n.contains("the patch has a crease of at least ") && n.contains(", along the edge at (")).collect();
+        assert_eq!(creases.len(), usize::from(folds), "rise {rise}: {} degrees, {said:?}", r.normal_deviation_all_deg);
     }
 }
 
