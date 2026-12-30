@@ -424,7 +424,6 @@ topology.proto_topology_p3	gen1161	-
 topology.proto_topology_p3	gen1228	intersect::point_class::PointClassification::compute_point_parameters Intersect(NotOneFoot
 topology.proto_topology_p3	gen1276	-
 topology.proto_topology_p3	gen1338	topology::proto_topology::p1::find_position_from_pcs Topology(ClassificationParametersUnset)
-topology.proto_topology_p3	gen1356	topology::proto_topology::p1::find_position_from_pcs Topology(ClassificationParametersUnset)
 topology.proto_topology_p3	gen1365	topology::proto_topology::p1::find_position_from_pcs Topology(ClassificationParametersUnset)
 topology.proto_topology_p3	gen1384	-
 topology.proto_topology_p3	gen1388	topology::proto_topology::p1 Topology(NotOnOwnerList)|topology::proto_topology::p1::find_position_from_pcs Topology(ClassificationParametersUnset)

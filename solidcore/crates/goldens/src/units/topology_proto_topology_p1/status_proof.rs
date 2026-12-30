@@ -177,7 +177,10 @@ fn status_proof_replays() {
         "the rows that moved with no failed step and no removal that missed are the \
          `definition_object_point` rows"
     );
-    assert_eq!(rows, 517, "every moved row is listed");
+    // 517 moved; `topology.proto_topology_p3` `gen1356` is no longer one: it split a closed edge
+    // definition 0.17 from its end, where the limit is 1, and the step after it failed. That
+    // split is refused now, so no step fails.
+    assert_eq!(rows, 516, "every moved row is listed");
 }
 
 /// The distinct classes of a run's step errors, sorted, joined by `|`.

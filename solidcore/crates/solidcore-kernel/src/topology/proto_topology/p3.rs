@@ -1244,12 +1244,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             .unwrap_or(Vec3::UNDEF);
 
         // Use distance to end of this EdgeDef, not distance to our VertexDefs.
-        let pe = d
-            .proto_edge()
-            .and_then(|pe| self.proto_edge(pe))
-            .ok_or(dangling("edge definition has no proto edge"))?;
-        for end_pv in [pe.start_proto_vertex(), pe.end_proto_vertex()] {
-            let pt = self.edge_def_end_position_at(k, geometry, ed, end_pv)?;
+        // Each end is read off the definition's interval, not looked up by its proto vertex:
+        // the two ends of a closed proto edge share one, and the lookup answers the start
+        // for both.
+        for at_start in [true, false] {
+            let pt = d.end_position(k, geometry, at_start)?;
             if crv_pt.distance(pt) < tol * CBI_FUDGE {
                 return Ok(None);
             }
@@ -6875,6 +6874,44 @@ mod tests {
         assert_eq!(m.proto_edges(), [pe]);
         assert_eq!(m.proto_edge(pe).unwrap().edge_definitions(), [ed]);
         assert_eq!(m.proto_edge(pe).unwrap().xsect_interval(), ivl);
+    }
+
+    /// A proto edge that starts and ends at one proto vertex, whose curve's own ends are
+    /// apart within that vertex's tolerance, is not split within ten times the
+    /// definition's tolerance of either end. The end was once looked up by its vertex, which
+    /// answers the start for both, so a split 5e-5 short of the end went ahead and left an
+    /// upper piece shorter than any split; two crossing patterns of twisted bars met it.
+    #[test]
+    fn a_split_near_the_end_of_an_edge_with_one_vertex_is_refused() {
+        // the definition's tolerance is 1e-5, so it refuses within 1e-4 of each end
+        const LENGTH: f64 = 1.1e-3;
+        let k = Kernel::default();
+        for (from_start, splits) in [(5e-5, false), (LENGTH / 2.0, true), (LENGTH - 5e-5, false)] {
+            let mut pool = Pool::with_length(LENGTH);
+            let b = H(100, ClassObjectKind::Other);
+            let e = Brep::new();
+            let mut m =
+                ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+            let ivl = pool.curves[0].natural_interval();
+            let pv = m
+                .new_proto_vertex(Point3::new(LENGTH / 2.0, 0.0, 0.0), LENGTH)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            let pe = m.new_proto_edge(&k, Some(pv), Some(pv), ivl).unwrap();
+            m.add_proto_edge(pe);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            let curve = H(0, ClassObjectKind::Curve);
+            let ed = EdgeDefinition::new(Some(curve), ivl, edg(0), edg(1), 1e-5, None, None, None);
+            let ed = m.insert_edge_definition(ed).unwrap();
+            m.add_edge_definition(&k, &mut pool, pe, ed).unwrap();
+
+            let dt = ivl.evaluate(from_start / LENGTH);
+            let at = m
+                .edge_definition_split_point(&k, &pool, ed, dt)
+                .unwrap()
+                .map(|p| p.x);
+            assert_eq!(at.is_some(), splits, "{from_start} from the start: {at:?}");
+        }
     }
 
     /// Two coincident lines overlapping along 5e-5 (`x = 0..10` and `x = 9.99995..20`)
