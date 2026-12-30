@@ -31,6 +31,28 @@ fn slider() -> Session {
     run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
     s
 }
+/// #42845: a box that stands still 5 m away asks a turn of the bar for no more samples.
+#[test]
+fn a_still_body_far_away_does_not_slow_a_drag() {
+    let mut s = Session::default();
+    for (name, corner, size) in
+        [("Base", [-150, -150, -5], [300, 300, 5]), ("Bar", [-5, -5, 0], [70, 10, 8]), ("Far", [5000, 5000, 5000], [10, 10, 10])]
+    {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new"}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Hinge"}));
+    run(&mut s, "contact.enable_all", json!({}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": [32.5, 56.291651, 4]}));
+    assert!(reply.get("stopped_by_budget").is_none_or(Value::is_null), "{reply}");
+    assert!(reply["error_mm"].as_f64().unwrap() < 1e-3, "{reply}");
+}
+
 #[test]
 fn contact_depth_reads_the_solids_instead_of_their_meshes() {
     let s = slider();
