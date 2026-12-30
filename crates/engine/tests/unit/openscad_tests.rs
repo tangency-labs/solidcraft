@@ -1100,6 +1100,81 @@ fn a_sketch_follows_its_dimensions_or_stays_numbers() {
     assert!(text.contains("[0, 0], [40, 0], [40, 23.094010768]"), "{text}");
 }
 
+/// Through All goes on through the plate when the sketch's plane moves by a parameter: down from a
+/// plane above, up from one below, both ways from one inside, and both ways also where the plane
+/// moves into the plate and one way alone would have done before.
+#[test]
+fn a_cut_through_all_reaches_the_body_from_a_plane_that_moves() {
+    for (at, far, extent) in [
+        ("20", "50", json!({"direction": "negative"})),
+        ("-20", "-50", json!({"direction": "positive"})),
+        ("5", "50", json!({"direction": "symmetric"})),
+        ("20", "5", json!({"direction": "symmetric"})),
+        ("-20", "5", json!({"through_all2": true})),
+        ("5", "-40", json!({"through_all2": true})),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "lift", "expression": format!("{at} mm")}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "lift"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+        let mut cut = json!({"sketch": "Sketch1", "through_all": true, "operation": "cut"});
+        for (key, value) in extent.as_object().unwrap() {
+            cut[key.as_str()] = value.clone();
+        }
+        run(&mut s, "solid.extrude", cut);
+        let (text, reply) = written(&mut s, "through all");
+        assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+        follows(&mut s, &text, &[("lift", at, far)]);
+    }
+}
+
+/// Holes placed by expressions, and the grid of their copies, go with the plate's thickness and with
+/// their distance from its edges.
+#[test]
+fn a_hole_follows_the_expressions_of_its_place() {
+    let mut s = crate::session();
+    for (name, value) in [("width", "60 mm"), ("thick", "10 mm"), ("edge", "8 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "width", "width": 40, "height": "thick"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": ["edge", "edge", "thick"], "direction": [0, 0, -1], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": "thick / 2"}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "width - 2 * edge", "dir2": [0, 1, 0], "count2": 2, "spacing2": "40 mm - 2 * edge"}),
+    );
+    let (text, reply) = written(&mut s, "corners");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    follows(&mut s, &text, &[("thick", "10", "16"), ("edge", "8", "12"), ("width", "60", "75")]);
+}
+
+/// The long side of a flat wedge hardly moves when its height of 0.04 mm grows by a quarter, but it
+/// does when it grows to 10 mm: the height stays a number, for a corner that follows half of what
+/// it says would leave the slope longer than its dimension.
+#[test]
+fn a_flat_wedge_does_not_follow_the_height_it_bends_with() {
+    let mut s = crate::session();
+    for (name, value) in [("slope", "1000 mm"), ("thin", "0.04 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [999.9999992, 0], [999.9999992, 0.04]], "closed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": "slope"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "thin"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    let (text, _) = exported(&mut s, "wedge", json!({}));
+    let outline = text.split("polygon(").nth(1).unwrap_or_else(|| panic!("no outline in\n{text}")).split(");").next().unwrap();
+    assert!(outline.contains("0.04") && !outline.contains("thin"), "{text}");
+}
+
 /// A cutting tool stands out of the body on each side where the cut comes out of it, so that no skin
 /// is left there and the preview is clean, and nowhere else: the floor of a pocket stays where it
 /// is, also when it is the copy of a hole that goes through.

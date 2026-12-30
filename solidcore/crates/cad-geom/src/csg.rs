@@ -232,6 +232,30 @@ pub fn box_at(place: &Matrix, [low, high]: [[f64; 3]; 2]) -> [Vec3; 2] {
     [Vec3::from(from), Vec3::from(to)]
 }
 
+/// The box round a circle of this radius about `[x, y]`.
+#[must_use]
+pub fn circle_box([x, y]: [f64; 2], radius: f64) -> [Vec2; 2] {
+    [
+        Vec2::new(x - radius, y - radius),
+        Vec2::new(x + radius, y + radius),
+    ]
+}
+
+/// The box round all of these outlines. Without any it is empty: from infinity down.
+#[must_use]
+pub fn outlines_box(rings: &[Ring<Vec2>]) -> [Vec2; 2] {
+    let none = [
+        Vec2::new(f64::INFINITY, f64::INFINITY),
+        Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    ];
+    rings.iter().map(Ring::bounds).fold(none, |[l, h], b| {
+        [
+            Vec2::new(l.x.min(b.min.x), l.y.min(b.min.y)),
+            Vec2::new(h.x.max(b.max.x), h.y.max(b.max.y)),
+        ]
+    })
+}
+
 /// The middle of a box.
 #[must_use]
 pub fn middle([low, high]: [Vec3; 2]) -> Vec3 {
@@ -843,6 +867,19 @@ mod tests {
             1e-9
         ));
         assert!(!same_spot(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.1), 1e-9));
+    }
+
+    /// The box round a circle of 3 about (10, -2), and the one round two triangles, each of which
+    /// reaches further than the other on two sides.
+    #[test]
+    fn a_box_goes_round_a_circle_and_round_all_the_outlines() {
+        let p = Vec2::new;
+        assert_eq!(circle_box([10.0, -2.0], 3.0), [p(7.0, -5.0), p(13.0, 1.0)]);
+        let left = Ring::new(vec![p(-4.0, 1.0), p(2.0, 1.0), p(0.0, 9.0)]);
+        let right = Ring::new(vec![p(1.0, -3.0), p(6.0, 0.0), p(5.0, 2.0)]);
+        assert_eq!(outlines_box(&[left, right]), [p(-4.0, -3.0), p(6.0, 9.0)]);
+        let [low, high] = outlines_box(&[]);
+        assert!(low.x > high.x && low.y > high.y, "no outline, no box");
     }
 
     /// Values that move by one, minus a half and none of a length of 8 made 10, then of two lengths

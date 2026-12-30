@@ -5,7 +5,7 @@
 //! takes away) and kept beside a solid that says which points lie in it ([`Solid`]). That solid is
 //! then asked about points on both sides of the body's faces and spread through its box, and has
 //! to answer as the body does. After a step that only changes a body, the faces that are new and
-//! the places of the tools and of the faces that went are asked: the rest was compared before, and
+//! the places of the tools and of the faces that went or came are asked: the rest was compared before, and
 //! asking for all of it again after each step made the export slower than the evaluation. A step that OpenSCAD has no word for (a fillet, a loft), or whose
 //! code does not answer the same, is written as the body's facets, and [`ScadFile::left_out`]
 //! names it: what is written is never a guess.
@@ -141,6 +141,13 @@ impl Coordinate {
     fn less(&self, other: &Coordinate) -> Coordinate {
         Coordinate { constant: settled(self.constant - other.constant), halves: self.halves.iter().zip(&other.halves).map(|(a, b)| a - b).collect() }
     }
+}
+
+/// By which part of itself a dimension is changed to see what it moves: `part` of it, and a
+/// millimetre at the least. A small one changed by a quarter bends a slope too little to tell it
+/// from a straight move, and a larger value would put the corner elsewhere.
+fn step_of(part: f64, dimension: f64) -> f64 {
+    part.max(1.0 / dimension.abs())
 }
 
 /// A number without the last digits a solve leaves.
@@ -891,14 +898,17 @@ impl Writer<'_> {
         let Some(now) = read(sketch) else { return Ok(Places::default()) };
         let mut kept: Vec<(&String, f64, Vec<[f64; 3]>)> = Vec::new();
         for (name, value) in tried {
-            let (Some(more), Some(less)) = (with(&[(name, 1.25)])?, with(&[(name, 0.8)])?) else { continue };
-            let halves = csg::halves_moved(&now, &more, 0.25 * value);
+            let far = step_of(0.25, value);
+            let (Some(more), Some(less)) = (with(&[(name, 1.0 + far)])?, with(&[(name, 0.8)])?) else { continue };
+            let halves = csg::halves_moved(&now, &more, far * value);
             let lands = |to: &[[f64; 3]], by: f64| csg::all_near(&csg::moved_by_halves(&now, &[(&halves, by * value)]), to, 1e-6);
-            if lands(&more, 0.25) && lands(&less, -0.2) && halves.iter().flatten().any(|h| *h != 0.0) {
+            if lands(&more, far) && lands(&less, -0.2) && halves.iter().flatten().any(|h| *h != 0.0) {
                 kept.push((name, value, halves));
             }
         }
-        let changes: Vec<(&String, f64)> = kept.iter().enumerate().map(|(i, (name, ..))| (*name, if i % 2 == 0 { 1.1 } else { 0.95 })).collect();
+        // All of them larger at once, neighbours by different parts so that they don't make up for each other.
+        let part = |i: usize| if i.is_multiple_of(2) { 0.1 } else { 0.2 };
+        let changes: Vec<(&String, f64)> = kept.iter().enumerate().map(|(i, (name, value, _))| (*name, 1.0 + step_of(part(i), *value))).collect();
         let together = if kept.is_empty() { None } else { with(&changes)? };
         let Some(together) = together else { return Ok(Places::default()) };
         // The marks where the dimensions kept are changed by these parts of themselves.
@@ -1001,10 +1011,30 @@ impl Writer<'_> {
         let cuts = extrude_cuts(f);
         let mut spans: Vec<(Scad, Scad, [bool; 2])> = Vec::new();
         if let Some(reach) = reach {
-            let up = (start.clone(), Scad::from(reach), [cuts, false]);
-            let down = (start.clone().less(reach), Scad::from(reach), [false, cuts]);
-            let both = (start.clone().less(reach), Scad::from(2.0 * reach), [false; 2]);
-            spans.extend(if extent.direction == Direction::Negative { [down, up, both] } else { [up, down, both] });
+            // The sketch may move away from the model, which stays: each way reaches at least as far
+            // as it does from where the sketch is now.
+            let here = start.value();
+            let (above, below, whole): (Scad, Scad, Scad) = if start.follows() {
+                let at_least = |to_there: Scad| Scad::call("max", vec![reach.into(), to_there]);
+                let above = at_least(Scad::from(settled(here + reach)).less(start.clone()));
+                let floor = settled(here - reach);
+                let below = at_least(if floor < 0.0 { start.clone().plus(-floor) } else { start.clone().less(floor) });
+                let whole = below.clone().plus(above.clone());
+                (above, below, whole)
+            } else {
+                (reach.into(), reach.into(), (2.0 * reach).into())
+            };
+            let up = (start.clone(), above, [cuts, false]);
+            let down = (start.clone().less(below.clone()), below.clone(), [false, cuts]);
+            let both = (start.clone().less(below), whole, [false; 2]);
+            // What goes both ways is written so first: from above the body one way alone is as right,
+            // until the sketch moves into it.
+            spans.extend(match extent.direction {
+                Direction::Symmetric => [both, up, down],
+                _ if extent.through_all2 => [both, up, down],
+                Direction::Negative => [down, up, both],
+                Direction::Positive => [up, down, both],
+            });
         } else {
             let d = self.length(vals, &extent.distance)?;
             if extent.direction == Direction::Symmetric {
@@ -1051,8 +1081,7 @@ impl Writer<'_> {
         };
         match (circle, taper) {
             (Some((c, r)), None) => {
-                let ([x, y], wide) = (c.each_ref().map(Scad::value), r.value());
-                let across = [Vec2::new(x - wide, y - wide), Vec2::new(x + wide, y + wide)];
+                let across = csg::circle_box(c.each_ref().map(Scad::value), r.value());
                 let make = |from: Scad, height: Scad| Shape::round([r.clone(), r.clone()], 0.0.into(), height).and_then(|s| from_there(s, &c, from));
                 self.standing(ends, (from, height), across, base, &make).into_iter().collect()
             }
@@ -1065,12 +1094,7 @@ impl Writer<'_> {
             (None, None) => {
                 let (code, rings) = self.outlines(vals, ss, places, regions);
                 let rings: Vec<Ring<Vec2>> = rings.into_iter().map(Ring::new).collect();
-                let across = rings
-                    .iter()
-                    .map(Ring::bounds)
-                    .fold([Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)], |[l, h], b| {
-                        [Vec2::new(l.x.min(b.min.x), l.y.min(b.min.y)), Vec2::new(h.x.max(b.max.x), h.y.max(b.max.y))]
-                    });
+                let across = csg::outlines_box(&rings);
                 let make = |from: Scad, height: Scad| {
                     let solid = Solid::Prism(rings.clone(), height.value());
                     from_there(Shape::new(format!("linear_extrude(height = {height})\n{}", inner(&code)), solid), &[0.0.into(), 0.0.into()], from)
@@ -1167,7 +1191,9 @@ impl Writer<'_> {
     }
 
     fn hole(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
-        let FeatureKind::Hole { diameter, depth, hole, to: None, to_ref: None, far: None, .. } = &f.kind else { return Ok(Vec::new()) };
+        let FeatureKind::Hole { at, points, references, diameter, depth, hole, to: None, to_ref: None, far: None, .. } = &f.kind else {
+            return Ok(Vec::new());
+        };
         let (spots, dir, _) = hole_spots(self.doc, vals, st, f)?;
         let r = self.length(vals, diameter)?.over(2.0);
         let deep = match depth {
@@ -1202,7 +1228,10 @@ impl Writer<'_> {
         let Some(parts) = parts.into_iter().collect::<Option<Vec<Shape>>>() else { return Ok(Vec::new()) };
         let drill = Shape::union(&parts);
         let Some(turn) = csg::axis_frame(Vec3::ZERO, dir) else { return Ok(Vec::new()) };
-        Ok(spots.iter().filter_map(|s| drill.placed(&coordinates(s.at), &turn)).collect())
+        // By the expressions it was placed with; a sketch's points and a place off edges are found on the model.
+        let given = at.as_ref().filter(|_| points.is_none() && references.is_empty());
+        let place = |spot: Vec3| given.map_or_else(|| coordinates(spot), |e| self.stays(vals, e, spot));
+        Ok(spots.iter().filter_map(|s| drill.placed(&place(s.at), &turn)).collect())
     }
 
     /// Bodies moved or copied by a Move.
@@ -1584,8 +1613,9 @@ struct Test<'a> {
     beside: Vec<(Vec3, bool)>,
     /// Points through the body's box.
     through: Vec<Vec3>,
-    /// The places of the faces a step took away; `None` when the whole body is looked at.
-    went: Option<Vec<[Vec3; 2]>>,
+    /// The places of the faces a step took away or made, so that a tool that stops inside a hole is
+    /// seen; `None` when the whole body is looked at.
+    remade: Option<Vec<[Vec3; 2]>>,
     low: Vec3,
     high: Vec3,
     aside: f64,
@@ -1612,11 +1642,11 @@ impl<'a> Test<'a> {
         };
         let beside = found.into_iter().flatten().flat_map(|(p, n)| csg::either_side(p, n, aside).into_iter().zip([false, true])).collect();
         let bounds = body.exact_bounds()?;
-        let went = faces.map(|(now, old)| {
+        let remade = faces.map(|(now, old)| {
             let now: BTreeSet<Box3> = now.iter().copied().collect();
-            old.difference(&now).map(|b| corners(*b)).collect::<Vec<_>>()
+            old.symmetric_difference(&now).map(|b| corners(*b)).collect::<Vec<_>>()
         });
-        let side = if went.is_some() {
+        let side = if remade.is_some() {
             SPREAD_AGAIN
         } else {
             [SPREAD, 7, 5].into_iter().find(|n| n.pow(3) as usize * count <= POINTS_BY_FACES).unwrap_or(4)
@@ -1625,7 +1655,7 @@ impl<'a> Test<'a> {
             body,
             beside,
             through: csg::spread(bounds.min, bounds.max, side),
-            went,
+            remade,
             low: bounds.min,
             high: bounds.max,
             aside,
@@ -1649,12 +1679,12 @@ impl<'a> Test<'a> {
         Ok(found)
     }
 
-    /// Points in the places a step says it changes and in those where a face went, so that a tool
-    /// too many and one too few are both seen.
+    /// Points in the places a step says it changes and in those where a face went or came, so that a
+    /// tool too many and one too few are both seen.
     fn changed(&self, way: &Step, gone: &[Shape]) -> Vec<Vec3> {
-        let Some(went) = &self.went else { return Vec::new() };
+        let Some(remade) = &self.remade else { return Vec::new() };
         let tools = way.tools.iter().flat_map(|(_, t)| t).chain(gone).flat_map(|t| t.solid.boxes());
-        let all: Vec<[Vec3; 2]> = went.iter().copied().chain(tools).filter_map(|b| csg::clipped(b, self.low, self.high)).collect();
+        let all: Vec<[Vec3; 2]> = remade.iter().copied().chain(tools).filter_map(|b| csg::clipped(b, self.low, self.high)).collect();
         let step = all.len().div_ceil(SPREAD_CHANGED).max(1);
         let places = all.len().div_ceil(step);
         let side = (1..=5_u32).rev().find(|n| n.pow(3) as usize * places <= SPREAD_CHANGED).unwrap_or(1);

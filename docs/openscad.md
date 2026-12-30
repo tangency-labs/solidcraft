@@ -34,6 +34,13 @@ diameter dimension keeps the dimension. A dimension whose expression OpenSCAD ca
 (`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its
 parameters.
 
+A hole placed by expressions is drilled at them. One at the points of a sketch, or placed off edges of the
+model, is drilled where it is now.
+
+Through All goes through the bodies as large as they are now, also when a changed variable moves its
+sketch plane away from them. Where a changed variable makes a body itself longer than that, give the
+cut a distance that follows the variable.
+
 A pattern of features or joined bodies is one loop, so its count follows its parameter too. A pattern
 that makes bodies writes each of them as a body of its own: their places follow the spacing or the
 angle, but there are as many as when the file was written. A step that changes nothing in the design,
