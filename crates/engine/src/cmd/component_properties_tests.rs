@@ -756,6 +756,34 @@ fn open_bodies_have_no_inertia_and_leave_the_closed_ones_alone() {
 }
 
 #[test]
+fn occurrence_properties_resolve_a_unique_part_beside_an_oversized_branch() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name":"Bracket","grounded":false}))["occurrence"].as_u64().unwrap();
+    let pin = run(&mut s, "component.create", json!({"name":"Pin","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":bracket,"translate":[2,3,8]}));
+    let mut parent = 0;
+    for _ in 0..20 {
+        let group = s.doc_mut().add_component(None, parent).unwrap();
+        s.doc_mut().add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+        parent = group;
+    }
+    let cmd = "occurrence.properties";
+    for (id, path) in [(bracket, vec![bracket]), (pin, vec![bracket, pin])] {
+        let expected = run(&mut s, cmd, json!({"occurrence":id,"path":path}));
+        assert!((expected["total"]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6);
+        assert_eq!(run(&mut s, cmd, json!({"occurrence":id})), expected);
+    }
+    // A change of the parent can make the same child ambiguous. Never pick a copy silently.
+    let owner = s.doc.occurrences.iter().find(|o| o.id == bracket).unwrap().component;
+    s.doc_mut().add_occurrence(owner, 0, solidcraft_doc::IDENTITY).unwrap();
+    assert!(s.execute(cmd, &json!({"occurrence":pin})).is_err());
+    assert!(s.execute(cmd, &json!({"occurrence":pin,"path":[bracket,pin]})).is_ok());
+    assert!(s.execute("component.properties", &json!({"component":0})).is_err());
+}
+
+#[test]
 fn compact_exponentially_instanced_assembly_refuses_partial_totals() {
     let mut s = Session::default();
     let mut last_occurrence = 0;
