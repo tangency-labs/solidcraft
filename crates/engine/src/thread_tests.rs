@@ -7745,11 +7745,12 @@ fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
 ///
 /// A second Offset Face of the carried flank comes last. An offset and a move along the axis commute, so
 /// the volume is that of one flank offset by both distances and carried by the same `z`. Then both
-/// flanks are offset at once, by one more distance each.
+/// flanks are offset at once, by one more distance each. On the M20 nut the second offset takes the flank's
+/// foot past the middle the thread's root flat had, and the flank's whole length counts there too.
 #[test]
 fn move_face_carries_a_flank_that_offset_face_moved() {
     for (designation, width, height, radius, chamfer, distance, rise, want, again, last, both, end) in [
-        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.454_72, -0.02, 13_613.112_52),
+        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.505_75, -0.02, 13_613.112_52),
         ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80, 0.12, 328_740.538_96, -0.05, 328_254.335_42),
         ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82, 0.04, 4_872.709_77, -0.02, 4_865.438_82),
     ] {
