@@ -3,6 +3,7 @@
 use solidcore::eval::{CurveEval, EvalError};
 use solidcore_convert::record_vec3;
 use solidcore_record::{brep::Curve, Vec3};
+use std::cmp::Ordering;
 
 use crate::{Error, Result};
 
@@ -97,6 +98,33 @@ impl ExactCurve {
             &self.0,
             range,
             solidcore_convert::vec3(direction),
+        )
+    }
+
+    /// The point of the curve over `range` that lies farthest along `direction`, where the curve
+    /// turns back along it ([`solidcore::query::curve_folds::farthest_turn`]). `None` for a straight
+    /// curve, where the curve is only cut off at its farthest point, where it runs square to the
+    /// direction all along, and where its turns are not known.
+    #[must_use]
+    pub fn farthest_turn(&self, range: [f64; 2], direction: Vec3) -> Option<Vec3> {
+        solidcore::query::curve_folds::farthest_turn(
+            &self.0,
+            range,
+            solidcore_convert::vec3(direction),
+        )
+        .map(record_vec3)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both
+    /// ([`solidcore::query::curve_folds::turn_side`]). `None` when that is not known.
+    #[must_use]
+    pub fn turn_side(&self, range: [f64; 2], way: Vec3, picked: Vec3) -> Option<Ordering> {
+        solidcore::query::curve_folds::turn_side(
+            &self.0,
+            range,
+            solidcore_convert::vec3(way),
+            solidcore_convert::vec3(picked),
         )
     }
 

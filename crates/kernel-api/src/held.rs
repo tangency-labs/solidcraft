@@ -995,6 +995,70 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     }
 }
 
+/// A section of [`HeldKernel::closed_loft`]: edges of a body the kernel holds, picked by points on
+/// them, or sketch curves.
+pub type HeldClosedLoftSection<'a> = crate::op_values::ClosedLoftSection<'a, dyn HeldBody>;
+
+/// Where a prism of [`HeldKernel::prism_to_next`] starts and ends, by the kernel's ids: neither a
+/// slanted cap nor a leaning side shows by its angle which it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldPrismEnds {
+    /// The faces it starts from.
+    pub start: Vec<u64>,
+    /// The faces it ends in where no body stops it.
+    pub far: Vec<u64>,
+    /// The edges it ends in instead, where its leaning sides meet before the far end.
+    pub tip: Vec<u64>,
+}
+
+/// A straight wall a kernel made ([`HeldKernel::straight_wall`]).
+#[derive(Clone, Debug)]
+pub struct HeldWall {
+    /// The wall.
+    pub wall: std::sync::Arc<dyn HeldBody>,
+    /// What each of its faces is, by the kernel's ids, each face once.
+    pub faces: Vec<(u64, cad_geom::plane_geom::WallFace)>,
+    /// The edges its leaning sides meet in before the far end; none where they don't.
+    pub tip: Vec<u64>,
+}
+
+impl HeldWall {
+    /// Where the wall starts and ends.
+    #[must_use]
+    pub fn ends(&self) -> HeldPrismEnds {
+        use cad_geom::plane_geom::WallFace;
+        let all = |of: WallFace| self.faces.iter().filter(|(_, face)| *face == of).map(|(id, _)| *id).collect();
+        HeldPrismEnds { start: all(WallFace::Start), far: all(WallFace::Far), tip: self.tip.clone() }
+    }
+}
+
+/// What [`HeldKernel::prism_to_next`] found: [`crate::op_values::ToNextEnd`] with the kernel's body
+/// in it. Bodies are named by their position in the bodies given, a face by the kernel's id of it on
+/// the body named beside it.
+#[derive(Clone, Debug)]
+pub enum HeldToNextEnd {
+    /// Every part of the profile ends at the first face it meets.
+    Stopped {
+        /// The kept solid; its history is over `[prism, bodies…]`, all the bodies given.
+        body: std::sync::Arc<dyn HeldBody>,
+        /// The bodies its ends lie on, least first.
+        hit: Vec<usize>,
+        /// The profile started inside the bodies' material, and runs to where it leaves it.
+        inside: bool,
+    },
+    /// Part of the profile meets no body: `near` lies on the far end of that part.
+    Missed { near: solidcore_record::Vec3 },
+    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which faces
+    /// away from the start somewhere.
+    RunsOnPast { body: usize, face: u64 },
+    /// Whether face `face` of body `body` faces the start all over is not proved.
+    Unproved { body: usize, face: u64 },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+    /// No body lies in the prism's way.
+    NoBody,
+}
+
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
 /// composition root can hand the router a kernel whose types the router never names: the way a
 /// kernel built outside this tree makes bodies. Each operation is optional: `None` has the router
@@ -1347,8 +1411,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// `bodies` (all this kernel's) sewn along edges that coincide within `tol` (the kernel's
-    /// working tolerance when not positive): one body, a solid when the faces close up, held by
-    /// this kernel, with its history over `bodies`. `None`: the router runs solidcore's.
+    /// working tolerance when not positive), an edge split where another body's vertex lies on it:
+    /// one body, a solid when the faces close up, held by this kernel, with its history over
+    /// `bodies`. `None`: the router runs solidcore's.
     fn stitch(&self, _bodies: &[&dyn HeldBody], _tol: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1453,11 +1518,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
-    /// onto its surface's offset by `distance` along its outward normal and stitched where the
-    /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
-    /// edge they come apart); a distance of zero copies the faces. Held by this kernel, with its
-    /// history over `[body]` (each face the offset of the face it came from). `None`: the router
-    /// runs solidcore's.
+    /// onto its surface's offset by `distance` along its outward normal; a distance of zero copies
+    /// the faces. Sewn only along edges the faces share in `body`, where the two offsets of that
+    /// edge lie within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge
+    /// they come apart). Faces or edges that only come to lie on each other are not sewn: they are
+    /// left apart, or the offset is refused by a kernel that can't hold them so. The caller must
+    /// take either. Held by this kernel, with its history over `[body]` (each face the offset of
+    /// the face it came from). `None`: the router runs solidcore's.
     fn offset_surface(
         &self,
         _body: &dyn HeldBody,
@@ -1603,6 +1670,248 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _rails: &[Vec<crate::Vec3>],
         _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through the closed planar `sections`, in order, that follows `centerline`: a chain
+    /// of curves meeting tangent that crosses the plane of every section once.
+    /// `homogeneous_spacing` as [`crate::op_values::LoftShape::homogeneous_spacing`]. Held by this
+    /// kernel, with its history over no operands: each wall the section segments it runs between
+    /// (numbered through the sections in order), and the two caps, which the router takes off for
+    /// the loft as a surface. `None`: the router runs solidcore's.
+    fn loft_along_centerline(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _centerline: &[crate::PathSpan],
+        _homogeneous_spacing: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft`] whose shape is set. `joins` has one entry a segment, through the
+    /// sections in order: whether it comes from the same drawn curve as the segment before it (a
+    /// loop's first segment as its last), so that the pieces of one curve are lofted as one.
+    /// `shape` pairs points of the sections, and says how the loft leaves its ends and how its
+    /// sections are spaced. A rail runs from the first section to the last and passes every one
+    /// within 1e-4 of the diagonal of the sections' box (1e-6 at least). An error where this
+    /// kernel can't build the loft asked for (connectors beside three rails, say); `None` only
+    /// where it doesn't follow a setting that keeps an older design's shape
+    /// (`homogeneous_spacing`, `control_point_ends`, [`crate::RailFit::LeaningWarp`]) or takes no
+    /// such lofts at all: the router runs solidcore's. A setting this kernel doesn't follow is never
+    /// ignored: it gives an error or `None`.
+    fn loft_shaped(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+        _shape: &crate::op_values::LoftShape,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_regions`] whose shape is set, `joins` and `shape` as in
+    /// [`HeldKernel::loft_shaped`], the segments of a region numbered outer loop then holes.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
+    fn loft_regions_shaped(
+        &self,
+        _sections: &[(crate::Plane, crate::Region2)],
+        _joins: &[bool],
+        _shape: &crate::op_values::LoftShape,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_sheet`] whose shape is set: `joins` has a list for each section, as
+    /// [`HeldKernel::loft_shaped`] reads its own. `faced`: the walls face out of the region closed
+    /// sections bound, and along an open section's direction crossed with its plane's normal; off,
+    /// each along its surface's own normal, as designs saved before `faced` have it.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
+    fn loft_sheet_shaped(
+        &self,
+        _sections: &[(crate::Plane, Vec<crate::Seg2>)],
+        _joins: &[Vec<bool>],
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+        _faced: bool,
+        _shape: &crate::op_values::LoftShape,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_sheet_shaped`] without rails, whose ends meet the straight extrusion of
+    /// their section square to its plane, each with the continuity `shape` gives it (one at least
+    /// is above G0). `crown` (-0.9 to 3) says how fast each end leaves: 0 at the speed of the
+    /// straight way to the next section. Of `shape` only `continuity`, `homogeneous_spacing`,
+    /// `control_point_ends` and `steady_halves` count here: the rest is as by default.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
+    fn loft_sheet_square_ends(
+        &self,
+        _sections: &[(crate::Plane, Vec<crate::Seg2>)],
+        _joins: &[Vec<bool>],
+        _faced: bool,
+        _crown: [f64; 2],
+        _shape: &crate::op_values::LoftShape,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The surface through two closed planar `sections` that leaves section `tangent_at` (0 or 1)
+    /// along the line between the two sections' centres, `crown` (-0.9 to 3) saying how fast (0 at
+    /// the speed of the straight way), and passes through the other as it comes. `faced` as in
+    /// [`HeldKernel::loft_sheet_shaped`]. Held by this kernel, with its history over no operands
+    /// (each wall the section segments it runs between). `None`: the router runs solidcore's.
+    fn loft_sheet_planar_g1(
+        &self,
+        _sections: &[(crate::Plane, Vec<crate::Seg2>); 2],
+        _tangent_at: usize,
+        _crown: f64,
+        _faced: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::loft_sheet_shaped`] through sections that need not be planar, along rails or
+    /// paired by connectors (`guides`). A section in space is one curve for each piece of its path,
+    /// whatever `joins` says of it. `homogeneous_spacing` and `steady_halves` as in
+    /// [`crate::op_values::LoftShape`].
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
+    fn loft_sheet_space(
+        &self,
+        _sections: &[crate::op_values::SpaceLoftSection],
+        _joins: &[Vec<bool>],
+        _guides: crate::op_values::SpaceLoftGuides<'_>,
+        _faced: bool,
+        _homogeneous_spacing: bool,
+        _steady_halves: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface through cross-sections given by their stations: `strips[j][i]` is section `i` of
+    /// strip `j`, `samples` stations each, the strips side by side along the sections and sewn into
+    /// one surface (a plain blend is one strip, of one face). `orders` is what the surface repeats
+    /// of the frames at the first and the last section, `crown` (-0.9 to 3) how fast it leaves
+    /// each. Held by this kernel, without a history: stations name nothing the faces could come
+    /// from. `None`: the router runs solidcore's.
+    fn loft_blend(
+        &self,
+        _strips: &[Vec<Vec<crate::op_values::Frame>>],
+        _orders: [crate::Continuity; 2],
+        _crown: [f64; 2],
+        _samples: usize,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A surface through closed `sections`, in order, one of them at least a chain of edges of a
+    /// body this kernel holds, and whether a section has a corner. The way a section is drawn round
+    /// and where it starts make no difference. `orders` is what the surface repeats at the first and
+    /// the last section of the face behind the picked edges, continued out over them (sketch curves
+    /// have no face: they are left straight towards the middle of the next section), `crown` (-0.9
+    /// to 3) how fast it leaves each. `samples` is the least number of stations to
+    /// read along a section: a kernel may take more, or loft the sections' own curves, and may give
+    /// the surface as one face or as several. Held by this kernel, without a history. `None`:
+    /// the router runs solidcore's.
+    fn closed_loft(
+        &self,
+        _sections: &[HeldClosedLoftSection<'_>],
+        _orders: [crate::Continuity; 2],
+        _crown: [f64; 2],
+        _samples: usize,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, bool), BackendError>> {
+        None
+    }
+
+    /// The lofted sheet `body` (one this kernel holds) kept between two of the `sections` it runs
+    /// through, `keep` their indices: each wall cut back to the lines of it those sections lie
+    /// along. Held by this kernel, with its history over `[body]` (each wall the one it is part
+    /// of), which the router carries back to what `body` was made from. `None`: the router runs
+    /// solidcore's.
+    fn loft_sheet_relimited(
+        &self,
+        _body: &dyn HeldBody,
+        _sections: &[crate::op_values::SpaceLoftSection],
+        _keep: [usize; 2],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The solid `prism`, run along `along`, cut where each part of it first meets the material of
+    /// `bodies`, or leaves it where it starts inside. `ends` says where the prism starts and ends.
+    /// Without `ends` its caps are square to `along`, and the kernel tells them by that; a slanted or
+    /// leaning prism always names its ends. With `keep_inside`, of a profile that starts partly inside
+    /// the material the inside part is kept (the tool of a cut); else that is
+    /// [`HeldToNextEnd::Mixed`]. `bodies` may be empty ([`HeldToNextEnd::NoBody`]) or hold some that
+    /// are nowhere near the prism. All bodies are ones this kernel holds. `None`: the router runs
+    /// solidcore's.
+    fn prism_to_next(
+        &self,
+        _prism: &dyn HeldBody,
+        _ends: Option<&HeldPrismEnds>,
+        _bodies: &[&dyn HeldBody],
+        _along: solidcore_record::Vec3,
+        _keep_inside: bool,
+    ) -> Option<Result<HeldToNextEnd, BackendError>> {
+        None
+    }
+
+    /// The solid `wall` describes, run on by `travel`, and `thickness` across, half to each side.
+    /// With `draft` (pull, angle) its two long sides lean about the plane through the middle of the
+    /// wall's line, square to the pull, as [`HeldKernel::draft`] leans faces. The start may be oblique
+    /// to the travel. Leaning sides may meet before the far end: they close the wall in an edge, and
+    /// it has no `Far` face. Sides that already meet on the start are an error. Held by this kernel,
+    /// without a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
+    fn straight_wall(
+        &self,
+        _wall: &cad_geom::plane_geom::DirectedWall,
+        _travel: f64,
+        _thickness: f64,
+        _draft: Option<(solidcore_record::Vec3, f64)>,
+    ) -> Option<Result<HeldWall, BackendError>> {
+        None
+    }
+
+    /// The surface `walls`, swept along `along`, cut where it first runs into `bodies`, each body's
+    /// faces as they are and never extended. The walls start in one plane square to `along`, and each
+    /// point of `starts` lies in it, a corner of one chain of walls: the pieces kept are those joined
+    /// to these. A piece that would run on past the side of a body is an error. Held by this kernel,
+    /// with its history over `[walls]`; `Ok(None)`: no body cuts the walls. `None`: the router runs
+    /// solidcore's.
+    fn stop_at_bodies(
+        &self,
+        _walls: &dyn HeldBody,
+        _bodies: &[&dyn HeldBody],
+        _starts: &[solidcore_record::Vec3],
+        _along: solidcore_record::Vec3,
+    ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// `tool`, a prism run on past `face` of `target`, cut at that face's surface, carried on past the
+    /// face's edges, where it crosses it as it does at `near`, a point of the face. Keeps the pieces
+    /// that start at height `start` along `plane`'s normal; `far` is the height of the prism's other
+    /// end. Each piece held by this kernel, with its history over `[tool]`, the cut face new.
+    /// `Ok(None)`: the profile doesn't lie wholly on the face. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn face_split_if_on_face(
+        &self,
+        _tool: &dyn HeldBody,
+        _target: &dyn HeldBody,
+        _face: u64,
+        _near: solidcore_record::Vec3,
+        _plane: &crate::Plane,
+        _start: f64,
+        _far: f64,
+    ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
         None
     }
 

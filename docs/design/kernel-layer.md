@@ -431,6 +431,10 @@ Each conversion is counted per call site, so the rig shows what each stage still
   `--kernel-route` choose it by name. Nothing in this tree calls the hook, so the builds we ship
   are unchanged. A kernel registered after the router starts is refused by name, and so is one
   under a name the router handles itself or a name already taken.
+- **scx's adapter is in this tree, in progress** (#42580). `crates/kernel-scx` is a workspace
+  member on `kernel-api` and scx's own crates. `compiled_kernels` adds it only with
+  `solidcraft-cli`'s `kernel-scx` feature, off by default, and `cargo xtask layers` lets no other
+  crate name it (`ROOT_KERNELS`).
 
 ### Save files stay kernel-neutral
 
