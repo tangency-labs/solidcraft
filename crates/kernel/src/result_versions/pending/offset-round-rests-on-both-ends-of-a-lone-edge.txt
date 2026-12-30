@@ -1,1 +1,1 @@
-offset: a round along a lone edge, a hair too large for both faces beside it, rests on the outer edges of both however little it is past them (#44976)
+offset: a round along a lone edge, a hair too large for one of the faces beside it and too large for the other, rests on the outer edges of both (#44976)

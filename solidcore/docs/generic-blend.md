@@ -1385,11 +1385,16 @@ Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, a
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
 Along a lone edge whose two faces both end in a sharp edge before the ball touches them, the ball
-rests on both those edges however little it is past either face: each contact lies off its own face,
-so the fan has no margin at that face's normal, only the centre not past it (`held_by_edge`), and the
-tangency tolerance at the far one. An L's inside corner with both legs a hair shorter than the radius
-is one; with the tangency tolerance at both ends it was refused up to 10 degrees past a face. Test:
-`blend.rs` `a_round_larger_than_both_legs_of_an_l_rests_on_both_their_outer_edges`.
+on both those edges keeps the tangency tolerance at both ends of each fan, so less than 10 degrees
+past either face it is refused (an L bracket's inside bend 1.57 degrees past both faces), but where
+it is a hair too large for one of the faces: where, on both edges, it dips no more than
+`carried_face::NO_LEDGE` (1e-7 mm, the ledge that counts as none in #43591) past that face's plane
+at every section. Then each fan has no margin at its own face's normal, only the centre not past it
+(`held_by_edge`), and the tangency tolerance at the far one, as for a ball on one edge
+(tangency-labs/solidcraft#44976: an L's inside corner with legs 0.001 and 0.14 shorter than the
+radius, 0.000114 degrees past the first face, was refused). Tests: `tangent_rollover.rs`
+`a_round_a_hair_past_one_face_and_past_the_other_rests_on_both_sharp_ends`, `blend.rs`
+`a_round_a_hair_larger_than_one_leg_of_an_l_and_larger_than_the_other_rests_on_both_their_outer_edges`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`

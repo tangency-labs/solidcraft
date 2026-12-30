@@ -2383,6 +2383,13 @@ fn sharp_end(
     Ok(end)
 }
 
+/// The highest ledge (mm) that counts as none at the end of a face a round is a hair too large for
+/// (tangency-labs/solidcraft#43591): the limit `solidcore-ops` holds [`ledges_past_both_ends`] to
+/// (its `prism::EXTRUDE_TOLERANCE`, as far apart as two points of a profile are still one), and how
+/// far past a face's plane a ball on the ends of both its faces may dip and still count as on that
+/// face (tangency-labs/solidcraft#44976).
+pub const NO_LEDGE: f64 = 1e-7;
+
 /// How high the ledge is that a ball of `radius` leaves at the end of a flat face carried on past it.
 /// The two faces' normals have the cosine `cos` between them, `own` is how far from the edge the
 /// carried face ends and `other` how far the other one does. The ball touches the carried plane, and

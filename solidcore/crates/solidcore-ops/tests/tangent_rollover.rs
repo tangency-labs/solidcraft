@@ -8961,75 +8961,113 @@ fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
             edge_at(&b, [-sign * 1.2, 0.0, 1.6]);
         }
         // Each face takes a round of up to 2*2 = 4 by itself. The pair leaves each face at
-        // asin(1/sqrt(5)) - asin(sqrt(3.2)/r): 5.6017 degrees at R5. That is inside the 10 degree
-        // tangency tolerance, and R5 was refused for it, naming 4, until #44976: each contact lies
-        // off its own face, so the ball is on that rim however little it is past the face.
-        // By hand at R5: the centre is (0.4, 0.8) + sqrt(21.8/5) (1, 2) = (2.488061, 4.976123), 5
-        // from E and from W and 5.563474 from the corner; it is 4.976123 above the floor's plane
-        // and as far off the wall's, which the ball so crosses only past E and past W, in the air.
-        // theta = 2 asin(sqrt(12.8)/10) = 0.7317593389016339 (41.926722 degrees), the segment
-        // 12.5 (theta - sin(theta)) = 0.7947465291419833, the added section 1.6 less that
-        // = 0.8052534708580167, the volume 40 (108.04 + 0.8052534708580167). The same from the
-        // quadrilateral O E C W (1.6 + sqrt(3.2) sqrt(21.8) = 9.952245) less the sector
-        // 12.5 theta (9.146992), and from integrating the arc's height over the floor and the
-        // wall across x.
+        // asin(1/sqrt(5)) - asin(sqrt(3.2)/r): 5.6 degrees at R5, inside the 10 degree tangency
+        // margin of a ball on two edges, so R5 is still refused, naming that limit.
         let b = extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
-        let faces = b.to_record().unwrap().1.faces.len();
         let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);
-        blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled)
-            .unwrap_or_else(|err| panic!("sign {sign}, R5: {err:?}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "sign {sign}, R5: {report}");
-        assert_eq!(b.solid_count().unwrap(), 1);
-        let want = 4_353.810_138_834_32;
-        let got = b.volume(1e-12).unwrap();
-        assert!(
-            (got - want).abs() < 1e-6,
-            "sign {sign}, R5: {got}, want {want}"
-        );
-        // The floor and the wall are gone and one round stands in their place: one face fewer,
-        // one face that is not flat, so no sliver of either is left beside it.
-        let (record, order) = b.to_record().unwrap();
-        assert_eq!(order.faces.len(), faces - 1, "sign {sign}, R5");
-        let curved = record
-            .faces
-            .iter()
-            .filter(|f| !matches!(f.surface, RecordSurface::Plane { .. }))
-            .count();
-        assert_eq!(curved, 1, "sign {sign}, R5: the round is one face");
-        edge_at(&b, [sign * 2.0, 0.0, 0.0]);
-        edge_at(&b, [-sign * 1.2, 0.0, 1.6]);
+        match blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap_err() {
+            Error::TooLarge {
+                size,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            } => assert!((3.9..=4.0).contains(&size), "size={size}"),
+            other => panic!("expected RailLeavesFace TooLarge just below 4, got {other:?}"),
+        }
     }
 }
 
-/// An L-bracket whose inside faces are both 35 mm long (`40x20x5` joined with `5x20x40`), its
-/// inside bend rounded at 36 mm: the ball rests on the sharp far edges of both faces, E = (40, 5)
-/// and W = (5, 40) in x,z, and the round is one face between them (#44976). It was refused with
-/// `RailLeavesFace` just below 35 mm (as `every-l-bracket-inside-bend-r36-refused` records), first
-/// so that no face was carried on with the ball rolled onto the other's edge alone (#24737), then
-/// because the ball on both edges is only 1.57 degrees past each face, inside the tangency
-/// tolerance of 10 degrees; each contact lies off its own face, so that margin does not apply.
+/// tangency-labs/solidcraft#44976: an L whose legs are 9.999 and 9.86 long, 20 high, with a round
+/// of 10 in its inside corner at (15, 15). The ball touches neither leg's face: it rests on the
+/// outer edges of both, A = (15 + a, 15) and B = (15, 15 + b), 0.000114 degrees past the 9.999
+/// leg's face and 0.8 degrees past the other's. On both edges it dips 2e-11 mm past the plane of
+/// the 9.999 leg's face, less than the ledge that counts as none (`NO_LEDGE`, the limit of #43591):
+/// a hair past that face, so each edge holds it without the tangency margin at its own face, as
+/// along a lone edge that rolls onto one edge. It was refused, both contacts within 10 degrees of
+/// their faces.
 ///
-/// By hand: the chord E W is 35 sqrt(2) long with midpoint (22.5, 22.5), so the centre is
-/// (22.5, 22.5) + sqrt(36² - 612.5)/sqrt(2) (1, 1) = (40.986482, 40.986482): 0.986482 past each
-/// leg's end and 35.986482 above each face, so the ball crosses a face's plane only past its
-/// edge, in the air. It stands asin(0.986482/36) = 45 - asin(35 sqrt(2)/72) = 1.570231 degrees
-/// past each face. theta = 2 asin(35 sqrt(2)/72) = 1.5159849 (86.859539 degrees); the segment is
-/// 648 (theta - sin(theta)) = 335.3313839997218; the added section is the triangle of the corner
-/// and the two edges, 612.5, less that = 277.1686160002782; the L's section is 375. The volume
-/// is 20 (375 + 277.1686160002782). The same from the quadrilateral O E C W (612.5 +
-/// 24.748737 * 26.143833 = 1259.526854) less the sector 648 theta (982.358238), and from
-/// integrating the arc's height over the foot across x. At 35 the round fits both faces and the
-/// volume is 12757.744997.
+/// By hand: the L's section is 15 (15 + a) + 15 b. The round adds the triangle of the corner, A
+/// and B, a b / 2, less the segment the ball cuts off over the chord AB, r² (h - sin h cos h) with
+/// h = asin(|AB| / 2r) half the chord's angle. One face fewer: both legs' faces are gone and the
+/// round is one.
+///
+/// Legs both 9.86 long put the ball 0.8 degrees past each face, 0.001 mm past each plane: no hair,
+/// so the tangency margin stands and the round is refused, as before.
 #[test]
-fn l_bracket_past_both_faces_rests_on_both_outer_edges() {
+fn a_round_a_hair_past_one_face_and_past_the_other_rests_on_both_sharp_ends() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    fixes();
+    assert_eq!(
+        solidcore::blend::carried_face::NO_LEDGE.to_bits(),
+        solidcore_ops::prism::EXTRUDE_TOLERANCE.to_bits(),
+        "one limit for a ledge that counts as none"
+    );
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let l = |a: f64, b: f64| {
+        let points = [
+            (0.0, 0.0),
+            (15.0 + a, 0.0),
+            (15.0 + a, 15.0),
+            (15.0, 15.0),
+            (15.0, 15.0 + b),
+            (0.0, 15.0 + b),
+        ]
+        .map(|(x, y)| Vec2::new(x, y));
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 20.0).unwrap()
+    };
+    let r = 10.0_f64;
+    for (a, b) in [(9.999_f64, 9.86_f64), (9.86, 9.999)] {
+        let body = l(a, b);
+        let faces = body.to_record().unwrap().1.faces.len();
+        let e = edge_at(&body, [15.0, 15.0, 10.0]);
+        blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("legs {a} and {b}: {e:?}"));
+        let half = ((a * a + b * b).sqrt() / (2.0 * r)).asin();
+        let section = 15.0 * (15.0 + a) + 15.0 * b;
+        let want = 20.0 * (section + 0.5 * a * b - r * r * (half - half.sin() * half.cos()));
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() < 1e-6,
+            "legs {a} and {b}: {got}, want {want}"
+        );
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "legs {a} and {b}: {report}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(
+            body.to_record().unwrap().1.faces.len(),
+            faces - 1,
+            "legs {a} and {b}: a face is left beside the round"
+        );
+    }
+    let body = l(9.86, 9.86);
+    let e = edge_at(&body, [15.0, 15.0, 10.0]);
+    match blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap_err() {
+        Error::TooLarge { .. } => {}
+        other => panic!("legs of 9.86: expected TooLarge, got {other:?}"),
+    }
+}
+
+/// An L-bracket whose inside faces are both 35 mm long (`40x20x5` joined with `5x20x40`) refuses
+/// a 36 mm concave round with `RailLeavesFace` just below 35 mm (matching
+/// `every-l-bracket-inside-bend-r36-refused`): rolling onto both sharp far edges at once lies
+/// within the tangency tolerance (1.57 deg < 10 deg), so neither side rolls.
+#[test]
+fn l_bracket_past_both_faces_refuses_round() {
     fixes();
     let foot = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]).unwrap();
     let wall = make_box([0.0, 0.0, 0.0], [5.0, 20.0, 40.0]).unwrap();
     let bracket = boolean(foot, wall, BooleanOp::Union).unwrap().unwrap();
-    let faces = bracket.to_record().unwrap().1.faces.len();
     let e = edge_at(&bracket, [5.0, 10.0, 5.0]);
-    blend_with(
+    let err = blend_with(
         &bracket,
         Blend::Round,
         &[e],
@@ -9038,26 +9076,15 @@ fn l_bracket_past_both_faces_rests_on_both_outer_edges() {
         Corners::Filled,
         BlendOptions::default(),
     )
-    .unwrap_or_else(|err| panic!("R36: {err:?}"));
-    let report = bracket.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    assert_eq!(bracket.solid_count().unwrap(), 1);
-    let want = 13_043.372_320_005_565;
-    let got = bracket.volume(1e-12).unwrap();
-    assert!((got - want).abs() < 1e-6, "{got}, want {want}");
-    // Both inside faces are gone and one round stands in their place: one face fewer, one face
-    // that is not flat, so no sliver of either is left beside it.
-    let (record, order) = bracket.to_record().unwrap();
-    assert_eq!(order.faces.len(), faces - 1);
-    let curved = record
-        .faces
-        .iter()
-        .filter(|f| !matches!(f.surface, RecordSurface::Plane { .. }))
-        .count();
-    assert_eq!(curved, 1, "the round is one face");
-    // Both far edges remain where they were.
-    edge_at(&bracket, [40.0, 10.0, 5.0]);
-    edge_at(&bracket, [5.0, 10.0, 40.0]);
+    .unwrap_err();
+    match err {
+        Error::TooLarge {
+            size,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        } => assert!((34.8..=35.0).contains(&size), "size={size}"),
+        other => panic!("expected RailLeavesFace TooLarge around 34.9, got {other:?}"),
+    }
 }
 
 /// The six main-path regressions reported on #25613, grouped for a single
