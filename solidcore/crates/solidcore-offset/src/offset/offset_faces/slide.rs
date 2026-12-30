@@ -859,8 +859,12 @@ fn cut_back_beside(
                 if !past || !curve.is_linear(k, tol, false)?.linear {
                     return Ok(None);
                 }
+                // (the corner may lie off the flat's plane by its own tolerance)
+                let Some(cut) = at_depth([from, to], [depth(from), deep], reach, tol) else {
+                    return Ok(None);
+                };
                 strip.add_point(from);
-                strip.add_point(from + (to - from) * (reach / deep));
+                strip.add_point(cut);
                 zone = zone.max(vertex::tolerance(b, v)?);
                 runs_down.insert(*side);
             }
@@ -883,6 +887,14 @@ fn cut_back_beside(
         }
     }
     Ok(Some(strips))
+}
+
+/// The point at the depth `reach` on the line through `from` and `to`, which lie at the depths `start`
+/// and `end`; `None` where `to` is not deeper than `from` by more than `tol`.
+fn at_depth([from, to]: [Vec3; 2], [start, end]: [f64; 2], reach: f64, tol: f64) -> Option<Vec3> {
+    let down = end - start;
+    let goes_down = down.is_finite() && down > tol;
+    goes_down.then(|| from + (to - from) * ((reach - start) / down))
 }
 
 /// The new geometry of the faces `moving` moved `reach` along the unit vector `along`, and of the
@@ -1170,4 +1182,30 @@ fn apply(k: &mut Kernel, b: &mut Brep, slide: Slide) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The flat at z = 0 goes 1 down, and an edge runs from its corner to (4, 0, -4). A corner a
+    /// hundredth above the flat, or below it, still gives the edge's point at z = -1; taken as on the
+    /// flat, it gave one 0.0075 off. An edge that goes down by no more than the tolerance gives none.
+    #[test]
+    fn a_corner_off_the_flat_by_its_tolerance_is_cut_at_the_depth_of_the_move() {
+        let to = Vec3::new(4.0, 0.0, -4.0);
+        for off in [0.01, 0.0, -0.01] {
+            let from = Vec3::new(0.0, 0.0, off);
+            let cut = at_depth([from, to], [-off, 4.0], 1.0, 1e-6).unwrap();
+            assert!((cut.z + 1.0).abs() < 1e-14, "{off}: {cut:?}");
+            let along = 4.0 * (1.0 + off) / (4.0 + off);
+            assert!((cut.x - along).abs() < 1e-14, "{off}: {cut:?}");
+        }
+        let level = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)];
+        for end in [0.0, 1e-6, -1.0, f64::NAN] {
+            assert!(at_depth(level, [0.0, end], 1.0, 1e-6).is_none(), "{end}");
+        }
+    }
 }

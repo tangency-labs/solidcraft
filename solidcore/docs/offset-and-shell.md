@@ -1237,10 +1237,12 @@ boxes along x, y and z, and where those overlap off boxes along the move and the
 straight edge, so a part that is turned takes its cut fillets along as an upright one does.
 
 A flat face moved straight out or in takes the curvature fillets beside it along the same way, on an
-outside edge as in an inside corner (solidcraft#43144). Their section is no circle, so no radius is
-read off them, and one read from a file has no definition: nothing could be put back. Such a face is
+outside edge as in an inside corner (`slide_with_curvature_fillets`). Their section is no circle, so
+no radius is read off them, and one read from a file has no definition: nothing could be put back. Such a face is
 known by its two contact lines (`offset_faces/curvature_fillets.rs`). The far one runs level with the flat on a plane
-or cylinder parallel to the move, as far from the flat as the near one is from that wall, and along
+or cylinder parallel to the move, as far from the flat as the near one is from that wall. That it is level
+is proved over the whole line (`level_over`): a height is linear in the point, so the control points of a
+piece of the line bound it, however the part is turned, and a piece not proved is halved. Along
 the whole of both the fillet is proved to bend as the face beside it (`bends_as_support`,
 `query/tangent_edge/by_rows.rs`), within half a degree's share of one over its size. That proof reads the
 first three rows of the fillet's net at the line against the plane or cylinder beside it, in the net's own
