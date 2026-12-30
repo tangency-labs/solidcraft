@@ -63,10 +63,11 @@
 //! | | at a corner of theirs: all of it within that vertex's record | the stretch's box |
 //! | | along an edge of theirs: within reach of it all along, the reach that of either edge's record | `curve_curve_gap`, once for each two whole edges ([`Run::near_whole`]) |
 //! | | inside a face of theirs | its image within reach all along, on one side of trims as measured ([`side_all_along`]) |
+//! | | past an end or a cut of theirs (decision 234): every point of it within twice the reach, and all such stretches that lie together, over the whole comparison, no longer than the least of their reaches | the distance at its middle and its length, summed outward; [`Run::passed_past_an_end`] |
 //! | their union's rim ([`rim_not_through`], 2), a stretch at a time | off the part, its box or its image in uv | [`curve_box`], [`clear_of_part`]; its image within reach all along and off the part in uv ([`off_part`]) |
 //! | | along the face's rim: within reach of it all along, the insides on one side all along; no side is asked where the stretches left without one are no longer than the least of their reaches, all that lie together ([`Run::left_unsided`]) | `curve_curve_gap`, `Curve::tangent_cone` of both and the uses' senses ([`runs_one_way`]) |
 //! | | outside the face, or inside another covering face | [`side_all_along`], [`lapped`] |
-//! | | along another edge of that rim: within reach of a stretch of it all along, the insides on opposite sides all along, so the union goes on across the two; a stretch without a side as above | `curve_curve_gap`, `Curve::tangent_cone` of both and the uses' senses ([`carried_on`], [`run_beside`]) |
+//! | | along another edge of that rim: within reach of a stretch of it all along, the insides on opposite sides all along, so the union goes on across the two; a stretch without a side as above, and one past an end or a cut as above | `curve_curve_gap`, `Curve::tangent_cone` of both and the uses' senses ([`carried_on`], [`run_beside`]) |
 //! | **the trims of every face of both bodies** ([`trims_held`]) | each use's image within its record of its edge at the same parameter, over all of it; a collapsed edge's image within the records of use, edge and vertex of its point; the straight piece of uv from each use to the next within the records of the two ends it joins | `pcurve_edge_gap`, `Surface::box_over` |
 //! | the work ([`Run::goes_on`]) | the last query too ended within it | the charges |
 //!
@@ -100,15 +101,17 @@
 //! [`SolidMatch::Unverified`]: nothing is taken as a match without a proof, and no query that
 //! failed as a difference. The whole comparison has one budget of work ([`work_for`]); out of it,
 //! the answer is that too, unless a difference was measured before. So it is, sooner, once the certified
-//! gap of one face from one of the other body's has run out of a full try's work three times.
+//! gap of one face from one of the other body's has run out of a full try's work three times, or once
+//! [`STUCK`] cuts of a face in a row have failed at one place.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use scx_bodyq::{BodyqError, BodyqRefusal, FaceGap, Running, Tangency, TrimmedFace};
 use scx_brep::{Brep, Edge, EdgeId, EdgeShape, Entity, EntityKind, Face, FaceId, FaceSide, RegionId, ShellId, Use, UseGeom, UvSide};
+use scx_curve::proximity::TangentCone;
 use scx_curve::{Curve, Curve2, Line2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
@@ -130,6 +133,8 @@ use scx_surface::{
 const PIECES: usize = 64;
 /// Where along a face's parameter box its iso lines are drawn, each way.
 const LINES: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+/// How near a trim a point beside it is tried ([`beside_a_trim`]): the part's width in uv over each of these.
+const NEARER: [f64; 6] = [8.0, 32.0, 128.0, 512.0, 4096.0, 32768.0];
 /// Where between its ends a line or an edge is probed, besides the ends.
 const ALONG: [f64; 3] = [0.25, 0.5, 0.75];
 /// How many times a stretch between two probes held by different faces is halved at most before
@@ -147,6 +152,9 @@ const WORK: u64 = 1 << 22;
 const WORK_PER_FACE: u64 = 1 << 14;
 /// The work one enclosure of a stretch of an edge, or one point's place on a surface, may do.
 const PIECE_WORK: u64 = 1 << 14;
+/// The work one certified gap between two stretches of edges may do. Two kernels' fits of one curve keep little of
+/// the reach apart, and take more than [`PIECE_WORK`]: out of it the stretch is halved, and all it did is lost.
+const EDGE_WORK: u64 = 1 << 17;
 /// The work more than that, for each use of an edge its loops make, one line across a face may do: a
 /// line meeting a trim is halved to adjacent floats, some sixty pieces.
 const LINE_WORK: u64 = 1 << 7;
@@ -171,6 +179,14 @@ const APART_WORK: u64 = 1 << 6;
 const STRETCHES: usize = 1 << 12;
 /// The most times the parts of one face are cut before it is not proved.
 const CELLS: usize = 1 << 10;
+/// The most parts in a row a face is cut into with the proof failing at one place each time. A plate's top beside a
+/// bore it touches takes eleven.
+const STUCK: u32 = 24;
+/// The share of the whole work one face may take once it had to be cut, before it is not proved: a face that no cut
+/// lines up with (the other body's faces meet along a line across it that no halving reaches) would take all the rest and
+/// still end undecided. Of 97 saved bodies proved the same, the one that took most on such a face took an eighth
+/// (`slot-tangent-to-bore-0.60.2.sc`, 488 parts); a face proved in one piece is not held to it.
+const CUT_SHARE: u64 = 4;
 /// The most times a part of a planar face is turned ([`turned_plane`]).
 const TURNS: u32 = 8;
 /// How many times its area a part's box may grow to when turned: twice for a square's.
@@ -318,6 +334,8 @@ struct Run<'s> {
     spent: &'s Cell<u64>,
     stop: &'s Stop,
     floor: f64,
+    /// What a full try at a certified gap of two faces may take: [`FACE_WORK`].
+    face_work: u64,
     coverage: Coverage,
     /// For each shell of the probing body, the shells of the other body every one of its probes
     /// was held by (the meet of their sets); per direction.
@@ -333,13 +351,33 @@ struct Run<'s> {
     along: RefCell<BTreeMap<(bool, EdgeId), BTreeMap<EdgeId, Along>>>,
     /// What was found of each stretch of an edge asked near a stretch of another ([`Run::stretch_near`]).
     stretches: RefCell<BTreeMap<Stretches, bool>>,
+    /// The stretches of each edge proved near a stretch of another ([`Run::shown_near`]).
+    shown: RefCell<BTreeMap<[Whose; 2], Vec<Shown>>>,
+    /// The bounds of each stretch of an edge asked so far ([`Run::bounds`]), by its ends' bits.
+    bounds: RefCell<HashMap<(Whose, [u64; 2]), Bounds>>,
     /// How many full tries at the certified gap of each face from each of the other body's ran out, keyed as
     /// [`Self::forms`] ([`Run::again`]).
     ran_out: RefCell<BTreeMap<(bool, FaceId, FaceId), u32>>,
     /// Where stretches of the covering faces' rims were left without a proven side, on the face being proved
     /// ([`Run::left_unsided`]): by connected lots.
     unsided: Vec<Lot>,
+    /// The stretches left so past an end of a face's rim, of the whole comparison ([`Run::left_past_an_end`]).
+    past_ends: Vec<Lot>,
 }
+
+/// A stretch of an edge proved within `within` mm of a stretch of another all along.
+#[derive(Clone, Copy)]
+struct Shown {
+    over: Extent1d,
+    beside: Extent1d,
+    within: f64,
+}
+
+/// An edge, with whether it is of the first body.
+type Whose = (bool, EdgeId);
+
+/// The box of a stretch of an edge and the cone of its directions, each `None` where scx gives none.
+type Bounds = (Option<Extent3d>, Option<TangentCone>);
 
 /// One question of [`Run::stretch_near`]: each edge with whether it is of the first body, and the ends of its
 /// stretch; and the reach asked. The numbers by their bits: only the very same question is known.
@@ -371,14 +409,18 @@ impl<'s> Run<'s> {
             spent,
             stop,
             floor,
+            face_work: FACE_WORK,
             coverage: Coverage::default(),
             shells: [BTreeMap::new(), BTreeMap::new()],
             forms: RefCell::default(),
             trims: RefCell::default(),
             along: RefCell::default(),
             stretches: RefCell::default(),
+            shown: RefCell::default(),
+            bounds: RefCell::default(),
             ran_out: RefCell::default(),
             unsided: Vec::new(),
+            past_ends: Vec::new(),
         }
     }
 
@@ -546,12 +588,15 @@ impl<'s> Run<'s> {
         let Some(((curve, over), (gc, gi))) = shape(from, e).zip(shape(to, g)) else { return Ok(false) };
         // The one curve, over no more of it than theirs, is on it.
         let one = curve == gc && gi.min() <= over.min() && over.max() <= gi.max();
-        let near =
-            one || near_all_along(curve_curve_gap(&curve, &over, &gc, &gi, Aim::Against(reach.mm()), &mut self.piece_budget(), self.stop), reach)?;
+        let near = one || {
+            let mut budget = self.gap_budget();
+            near_all_along(curve_curve_gap(&curve, &over, &gc, &gi, Aim::Against(reach.mm()), &mut budget, self.stop), reach)?
+        };
         let mut along = self.along.borrow_mut();
         let known = along.entry(key).or_default().entry(g).or_default();
         if near {
             known.within = Some(reach.mm());
+            self.show_near([key, (to.first, g)], Shown { over, beside: gi, within: reach.mm() });
         } else {
             known.not = Some(reach.mm());
         }
@@ -570,18 +615,55 @@ impl<'s> Run<'s> {
     ) -> Result<bool, Stopped> {
         let ends = |x: &Extent1d| [x.min().to_bits(), x.max().to_bits()];
         let key = ([(from.first, e, ends(over)), (to.first, g, ends(beside))], reach.mm().to_bits());
-        let whole = self.work.saturating_sub(self.spent.get()) >= PIECE_WORK;
-        let mut budget = self.piece_budget();
+        let pair = [(from.first, e), (to.first, g)];
+        if self.shown_near(pair, over, beside, reach) {
+            return Ok(true);
+        }
+        let whole = self.work.saturating_sub(self.spent.get()) >= EDGE_WORK;
         if let Some(&known) = self.stretches.borrow().get(&key) {
             return Ok(known);
         }
+        let mut budget = self.gap_budget();
         let gap = curve_curve_gap(curve, over, theirs, beside, Aim::Against(reach.mm()), &mut budget, self.stop);
         let answered = gap.is_ok();
         let near = near_all_along(gap, reach)?;
+        if near {
+            self.show_near(pair, Shown { over: *over, beside: *beside, within: reach.mm() });
+        }
         if answered || whole {
             self.stretches.borrow_mut().insert(key, near);
         }
         Ok(near)
+    }
+
+    /// The box and the directions of the stretch `over` of `curve`, the edge `of`. Asked once in a comparison: the
+    /// stretches of two edges are halved the same way each time they are asked beside each other.
+    fn bounds(&self, of: Whose, curve: &Curve, over: Extent1d) -> Bounds {
+        let key = (of, [over.min().to_bits(), over.max().to_bits()]);
+        if let Some(known) = self.bounds.borrow().get(&key) {
+            return *known;
+        }
+        self.charge(1);
+        let found = (curve_box(curve, over), curve.tangent_cone(over.min(), over.max()));
+        self.bounds.borrow_mut().insert(key, found);
+        found
+    }
+
+    /// The budget of one gap between two stretches of edges ([`EDGE_WORK`]).
+    fn gap_budget(&self) -> Meter<'s> {
+        self.budget_within(EDGE_WORK)
+    }
+
+    /// Whether the stretch `over` of the first edge is part of one already proved within `reach` of a part of the
+    /// stretch `beside` of the second.
+    fn shown_near(&self, pair: [Whose; 2], over: &Extent1d, beside: &Extent1d, reach: Length) -> bool {
+        let holds = |a: &Extent1d, b: &Extent1d| a.min() <= b.min() && b.max() <= a.max();
+        let shown = self.shown.borrow();
+        shown.get(&pair).into_iter().flatten().any(|s| s.within <= reach.mm() && holds(&s.over, over) && holds(beside, &s.beside))
+    }
+
+    fn show_near(&self, pair: [Whose; 2], found: Shown) {
+        self.shown.borrow_mut().entry(pair).or_default().push(found);
     }
 
     /// The other body's edges the whole of edge `e` of `b` is already proved within `reach` of.
@@ -602,13 +684,37 @@ impl<'s> Run<'s> {
     /// lots at the end are the same however they were joined; and it only lessens the least reach, so a lot
     /// refused before the last stretch came is part of one refused after it.
     fn left_unsided(&mut self, left: Lot) -> bool {
+        let mut lots = std::mem::take(&mut self.unsided);
+        let short = self.lay(left, &mut lots);
+        self.unsided = lots;
+        short
+    }
+
+    /// [`Self::left_unsided`] for a stretch past an end of the face's rim, off that rim by more than the reach but no
+    /// more than twice. It is short enough among the others of the face, and among all of its kind so far in the
+    /// comparison, whichever face they were left on: at one corner no more passes for being asked by several faces.
+    fn left_past_an_end(&mut self, left: Lot) -> bool {
+        let mut lots = std::mem::take(&mut self.past_ends);
+        let short = self.lay(left, &mut lots);
+        self.past_ends = lots;
+        self.left_unsided(left) && short
+    }
+
+    /// Whether a stretch `long` in all, in the box `space`, whose middle is `off` what should hold it, passes past an end:
+    /// where every point of it is within twice the `reach`, and it is short with the others there
+    /// ([`Self::left_past_an_end`]).
+    fn passed_past_an_end(&mut self, off: f64, long: f64, space: Extent3d, reach: Length) -> bool {
+        outward(off + long) <= 2.0 * reach.mm() && self.left_past_an_end(Lot { space, widest: reach, least: reach })
+    }
+
+    /// Lay `left` to those of `lots` it lies together with: whether the lot they make is short.
+    fn lay(&self, left: Lot, lots: &mut Vec<Lot>) -> bool {
         let mut lot = left;
-        let mut rest = std::mem::take(&mut self.unsided);
         // The box grows with each lot it takes, and may then touch one passed before.
         loop {
-            self.charge(u64::try_from(rest.len()).unwrap_or(u64::MAX));
-            let before = rest.len();
-            rest.retain(|other| {
+            self.charge(u64::try_from(lots.len()).unwrap_or(u64::MAX));
+            let before = lots.len();
+            lots.retain(|other| {
                 let apart = boxes_apart(&lot.space, &other.space, wider(lot.widest, other.widest).mm());
                 if !apart {
                     lot = Lot {
@@ -619,12 +725,11 @@ impl<'s> Run<'s> {
                 }
                 apart
             });
-            if rest.len() == before {
+            if lots.len() == before {
                 break;
             }
         }
-        rest.push(lot);
-        self.unsided = rest;
+        lots.push(lot);
         lot.space.size().length() <= lot.least.mm()
     }
 
@@ -892,15 +997,15 @@ fn turned(b: &Brep, f: FaceId) -> bool {
     b.face(f).is_some_and(|face| face.shell(FaceSide::Front).region().is_solid())
 }
 
-/// `curve`'s image over `over` on a spline surface, whose normal scx reads only through one
+/// `curve`'s image over `over` on a spline surface or a round, whose normal scx reads only through one
 /// (`tangent_between`), where it is proved within `reach` of the curve all along: the one `stored`, where
 /// the face has the edge, else its projection. `None` on a surface with a normal of its own, and where it is
 /// not proved.
 fn seen_on(run: &Run<'_>, curve: &Curve, surface: &Surface, stored: Option<Curve2>, over: Extent1d, reach: Length) -> Option<Curve2> {
-    if !matches!(surface, Surface::Nurbs(_)) {
+    if !matches!(surface, Surface::Nurbs(_) | Surface::Procedural(_)) {
         return None;
     }
-    let image = stored.or_else(|| image_on(curve, surface, over, Resolution::default(), reach))?;
+    let image = stored.or_else(|| stretch_image(run, curve, surface, over, Resolution::default(), reach))?;
     let gap = pcurve_edge_gap(surface, &image, curve, &over, Aim::Against(reach.mm()), &mut run.piece_budget(), run.stop).ok()?;
     (gap.exceeds(reach.mm()) == Some(false)).then_some(image)
 }
@@ -1082,7 +1187,13 @@ fn near_all_along(gap: Result<Bracket, GapError>, tol: Length) -> Result<bool, S
 
 /// A box holding `curve` over `over` (its interval enclosure); `None` where it cannot be enclosed.
 fn curve_box(curve: &Curve, over: Extent1d) -> Option<Extent3d> {
-    curve_box_over(curve, Ivl::new(over.min(), over.max()))
+    curve_box_over(curve, Ivl::new(over.min(), over.max())).or_else(|| hull_box(curve, over))
+}
+
+/// A box holding the points whose hull holds `curve` over `over`: where its interval enclosure has no bound.
+fn hull_box(curve: &Curve, over: Extent1d) -> Option<Extent3d> {
+    let (points, off) = curve.hull_points(over.min(), over.max())?;
+    Extent3d::hull(points).and_then(|b| b.expanded(off))
 }
 
 /// [`curve_box`] over an interval that may be one parameter.
@@ -1091,7 +1202,26 @@ fn curve_box_over(curve: &Curve, over: Ivl) -> Option<Extent3d> {
     Extent3d::from_bounds(p.x.lo, p.y.lo, p.z.lo, p.x.hi, p.y.hi, p.z.hi)
 }
 
+/// Where on edge `e` of `b` (its curve, over `all`) the corners `points` stand that lie within `reach` of it: the
+/// parameters of their feet. A corner whose foot is not found is left out: the halving finds its place.
+fn corners_on(run: &Run<'_>, b: &Side<'_>, e: EdgeId, (curve, all): (&Curve, Extent1d), points: &[Point3], reach: Length) -> Vec<f64> {
+    let Some(space) = curve_box(curve, all) else { return Vec::new() };
+    run.charge(u64::try_from(points.len() / 16).unwrap_or(u64::MAX));
+    let near = points.iter().filter(|p| space.contains_point(**p, reach.mm()));
+    near.filter_map(|p| scx_bodyq::edge_closest_point(b.brep, e, *p, &mut run.piece_budget(), run.stop).ok())
+        .filter(|foot| foot.distance.mm() <= reach.mm())
+        .map(|foot| foot.parameter)
+        .collect()
+}
+
+/// The points where the edges of `rim` end, each once.
+fn corners_of(b: &Side<'_>, rim: &BTreeMap<EdgeId, i32>) -> Vec<Point3> {
+    let ends = rim.keys().filter_map(|e| b.brep.edge(*e)).flat_map(|e| [e.start(), e.end()]);
+    ends.map(|v| (v.id(), v.point())).collect::<BTreeMap<_, _>>().into_values().collect()
+}
+
 /// Prove something of the whole of an edge: `holds` of a stretch of it, or of both its halves.
+/// Not shown of the whole, it is asked between the `events` first, where there are any.
 /// Every stretch between two events (a corner of the other body's rim, a face's end, a touch)
 /// is proved whole by an enclosure, and the stretch over an event is halved until it is within
 /// the tolerance of it. `holds` ends the search itself (an error) where the middle of the stretch
@@ -1103,6 +1233,7 @@ fn whole_length(
     interval: Extent1d,
     what: &str,
     at: &dyn Fn(f64) -> Point3,
+    events: &dyn Fn(&Run<'_>) -> Vec<f64>,
     holds: &mut dyn FnMut(&mut Run<'_>, Extent1d) -> Result<bool, Stopped>,
 ) -> Result<(), Stopped> {
     let mut todo = vec![(interval, 0)];
@@ -1115,6 +1246,19 @@ fn whole_length(
             continue;
         }
         looked += 1;
+        if depth == 0 {
+            // Cut where the other rim has its corners, each stretch between two of them is proved whole.
+            let mut ends = events(run);
+            ends.retain(|t| over.min() < *t && *t < over.max());
+            if !ends.is_empty() && ends.len() < STRETCHES {
+                ends.extend([over.min(), over.max()]);
+                ends.sort_by(f64::total_cmp);
+                ends.dedup();
+                let between = ends.iter().zip(ends.iter().skip(1)).filter_map(|(a, b)| Extent1d::new(*a, *b));
+                todo.extend(between.map(|x| (x, 1)));
+                continue;
+            }
+        }
         let m = over.mid();
         let halves = Extent1d::new(over.min(), m).zip(Extent1d::new(m, over.max())).filter(|_| over.min() < m && m < over.max());
         match halves {
@@ -1345,6 +1489,8 @@ fn certify(run: &mut Run<'_>, from: &Side<'_>, to: &Side<'_>) -> Result<(), Stop
         let trims = u64::try_from(face.uses().count()).unwrap_or(u64::MAX);
         let mut todo = vec![(None::<(Surface, f64)>, whole, 0_u32, 0_u32, 0_u32)];
         let mut cut = 0_usize;
+        let mut stuck: Option<(Point3, u32)> = None;
+        let before = run.spent.get();
         run.unsided.clear();
         while let Some((turned, cell, depth, turns, brief)) = todo.pop() {
             run.goes_on()?;
@@ -1398,7 +1544,11 @@ fn certify(run: &mut Run<'_>, from: &Side<'_>, to: &Side<'_>) -> Result<(), Stop
             let q = Point3::new(*x, *y, *z);
             let there = run.near(to, q, reach, EntityKind::Face)?;
             let toward: Vec<FaceId> = cover.off.iter().copied().filter(|g| there.iter().any(|h| h.entity == Entity::Face(*g))).collect();
-            if toward.is_empty() || depth >= HALVINGS || cut >= CELLS {
+            // Cut and cut again and still not shown at the one place, less of the face about it is no help.
+            let times = stuck.filter(|(at, _)| (*at - q).length() <= reach.mm()).map_or(1, |(_, n)| n + 1);
+            stuck = Some((q, times));
+            let too_much = run.spent.get().saturating_sub(before) > run.work / CUT_SHARE;
+            if toward.is_empty() || depth >= HALVINGS || cut >= CELLS || times >= STUCK || too_much {
                 return Err(why);
             }
             // The full work ran out on this part: it will on its halves too, so they and theirs try a little.
@@ -1418,21 +1568,25 @@ fn certify(run: &mut Run<'_>, from: &Side<'_>, to: &Side<'_>) -> Result<(), Stop
 }
 
 /// The part cut in two across the way it leaves the faces `toward` fastest: of its middle's two iso
-/// lines, the one an end of which lies farthest from the nearest of their surfaces.
+/// lines, the one that runs farthest off even the best of their surfaces.
 fn halves(part: &Part<'_>, toward: &[FaceId], to: &Side<'_>, run: &Run<'_>) -> Option<[Extent2d; 2]> {
     let (c, surface) = (part.cell, &part.surface);
     let m = c.mid();
-    let off = |uv: Point2| {
-        let p = surface.point(uv);
-        toward
-            .iter()
-            .filter_map(|g| to.brep.face(*g))
-            .filter_map(|g| g.surface().invert(p, None, None, &mut run.piece_budget(), run.stop).ok())
-            .map(|i| i.into_foot().distance)
-            .fold(f64::INFINITY, f64::min)
+    // How far the best of the faces is from the part's middle line along one direction: asked at its quarters as
+    // well as its ends, which on a wall that closes on itself are one point, on both of two halves of it.
+    let off = |line: [Point2; 4]| {
+        let line = line.map(|uv| surface.point(uv));
+        let to_face = |g: Face<'_>| {
+            line.iter()
+                .filter_map(|p| g.surface().invert(*p, None, None, &mut run.piece_budget(), run.stop).ok())
+                .map(|i| i.into_foot().distance)
+                .fold(0.0, f64::max)
+        };
+        toward.iter().filter_map(|g| to.brep.face(*g)).map(to_face).fold(f64::INFINITY, f64::min)
     };
-    let across_u = off(Point2::new(c.min().x, m.y)).max(off(Point2::new(c.max().x, m.y)));
-    let across_v = off(Point2::new(m.x, c.min().y)).max(off(Point2::new(m.x, c.max().y)));
+    let places = |a: f64, b: f64| [0.0, 0.25, 0.75, 1.0].map(|t| a + (b - a) * t);
+    let across_u = off(places(c.min().x, c.max().x).map(|x| Point2::new(x, m.y)));
+    let across_v = off(places(c.min().y, c.max().y).map(|y| Point2::new(m.x, y)));
     let cut_u = (c.min().x < m.x && m.x < c.max().x, across_u);
     let cut_v = (c.min().y < m.y && m.y < c.max().y, across_v);
     let u = cut_u.0 && (!cut_v.0 || cut_u.1 >= cut_v.1);
@@ -1458,7 +1612,7 @@ enum Within {
 /// Whether scx's certified gap proves every point of the part within reach of `theirs`: of the face as
 /// trimmed there, or on a turned plane of all of its box.
 fn within_reach(run: &Run<'_>, part: &Part<'_>, theirs: &Surface) -> Result<Within, Stopped> {
-    let mut budget = run.budget_within(if part.brief { BRIEF_WORK } else { FACE_WORK });
+    let mut budget = run.budget_within(if part.brief { BRIEF_WORK.min(run.face_work) } else { run.face_work });
     let short = if part.turned {
         // The face's own points lie within the lift of the turned plane's.
         let reach = (part.reach.mm() - part.lift).next_down();
@@ -1485,20 +1639,30 @@ fn within_reach(run: &Run<'_>, part: &Part<'_>, theirs: &Surface) -> Result<With
 
 /// A bound of how far apart two NURBS surfaces are anywhere, where their nets are one net written another
 /// way: the parameters swapped, one of them run backwards or from another start, knots apart in their last
-/// digits. `None` for any other two. The bound is scx's, of the two at the same parameters, no looser than
-/// it need be to show them within `want`.
+/// digits. `None` for any other two, and where the bound is past `want`. The bound is scx's, of the two at the same
+/// parameters, no looser than it need be to show them within `want`; it is asked only of a way that has the ends
+/// and the middles of the two together, since each costs as much as the whole net.
 fn twin_nets(run: &Run<'_>, a: &Surface, b: &Surface, want: Length) -> Option<f64> {
-    let (Surface::Nurbs(a), Surface::Nurbs(b)) = (a, b) else { return None };
+    let (on, Surface::Nurbs(a), Surface::Nurbs(b)) = (a, a, b) else { return None };
     let backs = [[false, false], [true, false], [false, true], [true, true]];
-    let gaps = [false, true].into_iter().flat_map(|swap| backs.map(|back| (swap, back))).filter_map(|(swap, back)| {
+    // The ends and the middle of both parameters: of the eight ways one net lies over another at most a few hold there.
+    let at = |i: Extent1d| [i.min(), i.mid(), i.max()];
+    let places = at(a.domain().x_interval()).map(|u| at(a.domain().y_interval()).map(|v| Point2::new(u, v)));
+    let mut gaps = [false, true].into_iter().flat_map(|swap| backs.map(|back| (swap, back))).filter_map(|(swap, back)| {
         let b = laid_over(a, b, swap, back)?;
         if ![U, V].into_iter().all(|axis| one_basis(a.knots(axis), b.knots(axis))) {
             return None;
         }
         run.charge(u64::try_from(b.points().points().len()).unwrap_or(u64::MAX));
+        // Two points apart at one place are a gap already: only a way that may be near is measured everywhere.
+        let laid = Surface::Nurbs(std::sync::Arc::new(b.clone()));
+        if places.iter().flatten().any(|uv| (on.point(*uv) - laid.point(*uv)).length() > 2.0 * want.mm()) {
+            return None;
+        }
         a.distance_within(&b, want.mm()).ok()
     });
-    gaps.reduce(f64::min)
+    // The first way shown within reach is enough.
+    gaps.find(|gap| *gap <= want.mm())
 }
 
 /// Whether two knot vectors are the same but for their last digits.
@@ -1570,7 +1734,7 @@ fn cover_of(run: &Run<'_>, part: &Part<'_>, inside: Option<(Point2, Point3)>, to
         // A point of the part past reach of the surface already answers no, for one search.
         let past = |q| theirs.invert(q, None, None, &mut run.piece_budget(), run.stop).is_ok_and(|i| i.into_foot().distance > part.reach.mm());
         run.charge(1);
-        let within = if same || twin_nets(run, surface, theirs, part.reach).is_some_and(|gap| gap <= part.reach.mm()) {
+        let within = if same || twin_nets(run, surface, theirs, part.reach).is_some() {
             Within::Proved
         } else if inside.is_some_and(|(_, q)| past(q)) {
             Within::No
@@ -1663,11 +1827,13 @@ fn covered(run: &mut Run<'_>, part: &Part<'_>, inside: Option<Point3>, cover: &C
     }
     // 1. Its rim, whole, on them.
     for &e in part.rim.keys() {
-        rim_on(run, part, cover, to, e)?;
+        let r = rim_on(run, part, cover, to, e);
+        r?;
     }
     // 2. Their union's rim, whole, along the face's or off the part.
     for (&e, &uses) in &cover.rim {
-        rim_not_through(run, part, cover, to, e, uses)?;
+        let r = rim_not_through(run, part, cover, to, e, uses);
+        r?;
     }
     Ok(())
 }
@@ -1701,7 +1867,36 @@ fn inside(run: &Run<'_>, part: &Part<'_>) -> Result<Option<(Point2, Point3)>, St
         }
         return Ok(None);
     }
-    on_a_line(run, &tf, c, part.trims)?.map_or(Ok(None), written)
+    on_a_line(run, &tf, c, part.trims)?.or_else(|| beside_a_trim(run, part.face, c, part.trims)).map_or(Ok(None), written)
+}
+
+/// A point of uv proved inside the trims of `face`, in `cell`, close beside one of them: where no iso line shows one (a
+/// face too narrow for the few asked, a trim that runs along each). From the middle of each trim to both sides of it, ever
+/// nearer. `trims` as [`Part::trims`].
+fn beside_a_trim(run: &Run<'_>, face: Face<'_>, cell: Extent2d, trims: u64) -> Option<Point2> {
+    let wide = cell.size().length();
+    for u in face.uses() {
+        let UseGeom::Pcurve { curve, interval } = u.geom() else { continue };
+        for f in [0.5, 0.25, 0.75] {
+            let (at, by) = (interval.min() + f * interval.length(), interval.length() / 1024.0);
+            let (q, a, b) = (curve.point(at), curve.point(at - by), curve.point(at + by));
+            let Some((_, along)) = (b - a).length_and_unit() else { continue };
+            let across = along.perp().as_vec();
+            for share in NEARER {
+                let d = wide / share;
+                run.charge(trims.saturating_mul(2));
+                run.goes_on().ok()?;
+                let sides = [q + across * d, q - across * d];
+                let inside = |uv: &Point2| {
+                    Extent2d::from_point(*uv).is_some_and(|at| at.is_contained_by(&cell, 0.0)) && face.contains_uv(*uv) == Some(UvSide::Inside)
+                };
+                if let Some(uv) = sides.into_iter().find(inside) {
+                    return Some(uv);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A point of uv inside the face of `tf`, in `cell`: the middle of the longest stretch there of the first of
@@ -1733,7 +1928,8 @@ fn on_a_line(run: &Run<'_>, tf: &TrimmedFace<'_>, cell: Extent2d, trims: u64) ->
 fn witness(run: &Run<'_>, b: &Side<'_>, face: Face<'_>) -> Option<Point2> {
     let tf = scx_bodyq::trimmed_face(b.brep, face.id()).ok()?;
     let trims = u64::try_from(face.uses().count()).unwrap_or(u64::MAX);
-    let uv = on_a_line(run, &tf, face.uv_enclosure()?, trims).ok().flatten()?;
+    let cell = face.uv_enclosure()?;
+    let uv = on_a_line(run, &tf, cell, trims).ok().flatten().or_else(|| beside_a_trim(run, face, cell, trims))?;
     run.charge(trims);
     (face.contains_uv(uv) == Some(UvSide::Inside)).then_some(uv)
 }
@@ -1756,14 +1952,15 @@ fn image_on(curve: &Curve, surface: &Surface, over: Extent1d, res: Resolution, w
     pcurve_of(curve, surface, over, res).or_else(|_| pcurve_of_projection(curve, surface, over, res, within)).ok()
 }
 
-/// [`image_on`] for a stretch, or where scx has no form (an arc along a cone's NURBS form) the straight line in
+/// [`image_on`] for a stretch, or where scx has no form (an arc along a cone's NURBS form, one across a rolling ball's
+/// round) the straight line in
 /// uv between the points of the surface nearest its two ends, when its middle is `within` of the curve's: only
 /// a line to measure, closer to the curve the shorter the stretch.
 fn stretch_image(run: &Run<'_>, curve: &Curve, surface: &Surface, over: Extent1d, res: Resolution, within: Length) -> Option<Curve2> {
     if let Some(image) = image_on(curve, surface, over, res, within) {
         return Some(image);
     }
-    if !matches!(surface, Surface::Nurbs(_)) {
+    if !matches!(surface, Surface::Nurbs(_) | Surface::Procedural(_)) {
         return None;
     }
     let at = |t: f64| surface.invert(curve.point(t), None, None, &mut run.piece_budget(), run.stop).ok().map(|i| i.into_foot().at);
@@ -1854,7 +2051,7 @@ fn trim_off_part(part: &Part<'_>, e: EdgeId, over: Extent1d) -> bool {
 /// Whether all of `space` is proved farther than `by` from the part: apart from its box, or from the boxes of
 /// pieces that make up its cell. A cell thin one way and long the other (a strip round a boss) has a box that
 /// holds all it goes round.
-fn clear_of_part(run: &Run<'_>, part: &Part<'_>, space: &Extent3d, by: f64) -> bool {
+fn clear_of_part(run: &Run<'_>, part: &Part<'_>, space: &Extent3d, by: f64, fine: bool) -> bool {
     if boxes_apart(space, &part.space, by) {
         return true;
     }
@@ -1863,7 +2060,8 @@ fn clear_of_part(run: &Run<'_>, part: &Part<'_>, space: &Extent3d, by: f64) -> b
     }
     // A piece no larger than this that is not apart will hardly be shown so by cutting it: what is on the part
     // or beside it is not followed down.
-    let small = (0.5 * (space.size().length() + by)).max(part.space.size().length() / 64.0);
+    let own = space.size().length() + by;
+    let (small, most) = if fine { (0.25 * own, 4 * PIECES) } else { ((0.5 * own).max(part.space.size().length() / 64.0), PIECES) };
     let corners = |a: Extent1d, b: Extent1d| Extent2d::from_corners(Point2::new(a.min(), b.min()), Point2::new(a.max(), b.max()));
     let halves = |i: Extent1d| Some([Extent1d::new(i.min(), i.mid())?, Extent1d::new(i.mid(), i.max())?]);
     let boxed = |cell: Extent2d| {
@@ -1871,7 +2069,7 @@ fn clear_of_part(run: &Run<'_>, part: &Part<'_>, space: &Extent3d, by: f64) -> b
         Some((cell, part.surface.box_over(cell)?))
     };
     let mut pieces = vec![(part.cell, part.space)];
-    for _ in 0..PIECES {
+    for _ in 0..most {
         let Some((cell, piece)) = pieces.pop() else { return true };
         if boxes_apart(space, &piece, by) {
             continue;
@@ -1899,7 +2097,7 @@ fn clear_of_part(run: &Run<'_>, part: &Part<'_>, space: &Extent3d, by: f64) -> b
 /// where the edge has an image on the face's surface there. It only ends a search early, unproved.
 fn in_part(run: &Run<'_>, part: &Part<'_>, image: Option<&Curve2>, t: f64, q: Point3, reach: Length) -> bool {
     part.space.contains_point(q, 2.0 * reach.mm())
-        && !Extent3d::from_point(q).is_some_and(|at| clear_of_part(run, part, &at, 2.0 * reach.mm()))
+        && !Extent3d::from_point(q).is_some_and(|at| clear_of_part(run, part, &at, 2.0 * reach.mm(), false))
         && (part.whole || !image.and_then(|i| part.placed(&[i.point(t)])).is_some_and(|uv| off_cell(part, uv)))
 }
 
@@ -2143,11 +2341,12 @@ fn rim_on(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<'_>, e: E
     let mut images: BTreeMap<FaceId, Option<Curve2>> = BTreeMap::new();
     // The face ends at the edge's trim, which may be this far from it.
     let trim = trim_reach(run, part.from.brep, edge, &|f| f == part.face.id());
-    whole_length(run, *interval, what, &|t| curve.point(t), &mut |run, over| {
+    let events = |run: &Run<'_>| corners_on(run, part.from, e, (curve, *interval), &corners_of(to, &cover.rim), own);
+    whole_length(run, *interval, what, &|t| curve.point(t), &events, &mut |run, over| {
         let Some(space) = curve_box(curve, over) else { return Ok(false) };
         let reach = stretch_reach(run, part.from.brep, edge, &space);
         let clear = outward(wider(reach, trim).mm() + part.lift);
-        if boxes_apart(&space, &part.space, clear) || !part.whole && clear_of_part(run, part, &space, clear) || trim_off_part(part, e, over) {
+        if boxes_apart(&space, &part.space, clear) || !part.whole && clear_of_part(run, part, &space, clear, false) || trim_off_part(part, e, over) {
             return Ok(true);
         }
         let of_cover = |e: Edge<'_>| e.fins().any(|f| cover.faces.contains_key(&f.face));
@@ -2197,8 +2396,23 @@ fn rim_on(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<'_>, e: E
             return Err(Stopped::Differs(Finding::FaceOff { of_first, at: arr(q) }));
         }
         let on = |h: &Hit| matches!(h.entity, Entity::Face(g) if cover.faces.contains_key(&g));
+        let long = space.size().length();
         if here && !by_corner && !held.iter().any(|h| on(h) && h.distance <= there.mm()) {
-            return Err(not_proved(what, Some(arr(q))));
+            // Past a corner of the part by a little more than the reach it need not be on the cover: halved on, and
+            // the little that stays between is passed as at a rim's end ([`rim_not_through`]), within twice the
+            // reach of the cover at every point of it.
+            let twice = Length::from_mm(2.0 * reach.mm());
+            let mut off: Option<f64> = None;
+            for g in cover.faces.keys().filter_map(|g| to.brep.face(*g)) {
+                if let Some(d) = run.foot_in(g, q, twice.mm(), &mut run.piece_budget())? {
+                    off = Some(off.map_or(d, |o| o.min(d)));
+                }
+            }
+            let Some(off) = off else { return Err(not_proved(what, Some(arr(q)))) };
+            if long > SHORT * reach.mm() {
+                return Ok(false);
+            }
+            return if run.passed_past_an_end(off, long, space, reach) { Ok(true) } else { Err(not_proved(what, Some(arr(q)))) };
         }
         for g in held {
             let Entity::Face(g) = g.entity else { continue };
@@ -2206,6 +2420,14 @@ fn rim_on(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<'_>, e: E
                 continue;
             }
             let Some(theirs) = to.brep.face(g) else { continue };
+            // Its middle no farther from the face than leaves room for all of so short a stretch: between within
+            // reach of their rim and shown inside it no halving ends.
+            if long <= SHORT * reach.mm()
+                && let Some(d) = run.foot_in(theirs, q, reach.mm(), &mut run.piece_budget())?
+                && outward(d + long) <= reach.mm()
+            {
+                return Ok(true);
+            }
             let res = to.brep.resolution();
             let whole = images.entry(g).or_insert_with(|| image_on(curve, theirs.surface(), *interval, res, reach));
             // An edge only a stretch of which is on this face has no image of it all.
@@ -2328,8 +2550,8 @@ fn run_beside(
 /// way there, `None` where neither is shown. One curve at the same parameters runs its own way everywhere.
 fn runs_one_way(
     run: &Run<'_>,
-    (curve, over): (&Curve, Extent1d),
-    (other, all): (&Curve, Extent1d),
+    (of, curve, over): (Whose, &Curve, Extent1d),
+    (whose, other, all): (Whose, &Curve, Extent1d),
     way: Alignment,
     reach: Length,
 ) -> Result<Option<bool>, Stopped> {
@@ -2341,15 +2563,15 @@ fn runs_one_way(
     let mut looked = 0_usize;
     while let Some((a, b)) = todo.pop() {
         run.goes_on()?;
-        run.charge(2);
         looked += 1;
-        let boxes = [curve_box(curve, a), curve_box(other, b)];
+        let ((box_a, cone_a), (box_b, cone_b)) = (run.bounds(of, curve, a), run.bounds(whose, other, b));
+        let boxes = [box_a, box_b];
         if let [Some(p), Some(q)] = &boxes
             && boxes_apart(p, q, reach.mm())
         {
             continue;
         }
-        let cones = [curve.tangent_cone(a.min(), a.max()), other.tangent_cone(b.min(), b.max())];
+        let cones = [cone_a, cone_b];
         let runs = match &cones {
             [Some(p), Some(q)] => p.axis.alignment(q.axis, SAME_WAY - p.half_angle - q.half_angle),
             _ => Alignment::Neither,
@@ -2389,11 +2611,12 @@ fn rim_not_through(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<
     let mut whole: Option<Option<Curve2>> = None;
     let what = "a face is not proved covered: the other body's faces on it are not shown to reach its rim all along";
     let trim = trim_reach(run, to.brep, edge, &|f| cover.faces.contains_key(&f));
-    whole_length(run, *interval, what, &|t| curve.point(t), &mut |run, over| {
+    let events = |run: &Run<'_>| corners_on(run, to, e, (curve, *interval), &corners_of(part.from, part.rim), own);
+    whole_length(run, *interval, what, &|t| curve.point(t), &events, &mut |run, over| {
         let Some(space) = curve_box(curve, over) else { return Ok(false) };
         let reach = stretch_reach(run, to.brep, edge, &space);
         let clear = outward(wider(reach, trim).mm() + part.lift);
-        if boxes_apart(&space, &part.space, clear) || !part.whole && clear_of_part(run, part, &space, clear) {
+        if boxes_apart(&space, &part.space, clear) || !part.whole && clear_of_part(run, part, &space, clear, false) {
             return Ok(true);
         }
         let t = over.mid();
@@ -2412,10 +2635,8 @@ fn rim_not_through(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<
             if runs != one_side {
                 return Ok((if runs == Alignment::Neither { runs } else { Alignment::Opposite }, false));
             }
-            let Some(EdgeShape::Curve { curve: fc, interval: fi }) = brep.edge(f).map(Edge::shape) else {
-                return Ok((Alignment::Neither, false));
-            };
-            let all_along = runs_one_way(run, (curve, over), (fc, *fi), one_side, near)?;
+            let Some(EdgeShape::Curve { curve: fc, interval: fi }) = brep.edge(f).map(Edge::shape) else { return Ok((Alignment::Neither, false)) };
+            let all_along = runs_one_way(run, ((to.first, e), curve, over), ((part.from.first, f), fc, *fi), one_side, near)?;
             Ok((if all_along == Some(true) { Alignment::Same } else { Alignment::Neither }, all_along == Some(false)))
         };
         // What is known of the whole edge answers first.
@@ -2481,7 +2702,7 @@ fn rim_not_through(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<
             beside_rims = with(beside_rims, near);
         }
         let (image, off) = placed(run)?;
-        if off || part.whole && !rim_there && clear_of_part(run, part, &space, clear) {
+        if off || part.whole && !rim_there && clear_of_part(run, part, &space, clear, false) {
             return Ok(true);
         }
         let here = in_part(run, part, image.as_ref(), t, q, reach);
@@ -2497,6 +2718,23 @@ fn rim_not_through(run: &mut Run<'_>, part: &Part<'_>, cover: &Cover, to: &Side<
                 Lap::Short => beside_rims = with(beside_rims, reach),
                 Lap::Middle => there = true,
                 Lap::No => {}
+            }
+        }
+        // Past an end of the face's rim, where the face's surface ends too: no image tells the side. Off it by as
+        // little as it is long.
+        if image.is_none() && !rim_there && clear_of_part(run, part, &space, clear, true) {
+            return Ok(true);
+        }
+        // Between within reach of the rim and shown off the face lies a little more of it, however far it is halved:
+        // passed where every point of it is within twice the reach of the rim.
+        let long = space.size().length();
+        if beside_rims.is_none() && long <= SHORT * reach.mm() {
+            let twice = Length::from_mm(2.0 * reach.mm());
+            let by_rim = run.near(part.from, q, twice, EntityKind::Edge)?;
+            let off =
+                by_rim.iter().find(|h| matches!(h.entity, Entity::Edge(f) if outward(h.distance + long) <= twice.mm() && part.rim.contains_key(&f)));
+            if let Some(off) = off.map(|h| h.distance) {
+                return if run.passed_past_an_end(off, long, space, reach) { Ok(true) } else { Err(not_proved(what, Some(arr(q)))) };
             }
         }
         // Nothing proves on which side so short a stretch lies.
@@ -2667,16 +2905,16 @@ pub fn same_solid_measured(first: &crate::Body, second: &crate::Body, floor: f64
             return (SolidMatch::Same(coverage), coverage);
         }
     }
-    compared(first, second, floor, work)
+    compared(first, second, floor, work, FACE_WORK)
 }
 
-/// The comparison itself, whatever the records.
-fn compared(first: &crate::Body, second: &crate::Body, floor: f64, work: u64) -> (SolidMatch, Coverage) {
+/// The comparison itself, whatever the records, with `face_work` for a full try at two faces' gap.
+fn compared(first: &crate::Body, second: &crate::Body, floor: f64, work: u64, face_work: u64) -> (SolidMatch, Coverage) {
     let (Ok(a), Ok(b)) = (first.scx(), second.scx()) else { return (SolidMatch::Unverified(Finding::NoForm), Coverage::default()) };
     let stop = crate::scx::call_stop();
     let floor = if floor.is_finite() { floor.max(0.0) } else { 0.0 };
     let spent = Cell::new(0);
-    let mut run = Run::new(work, &spent, &stop, floor);
+    let mut run = Run { face_work, ..Run::new(work, &spent, &stop, floor) };
     let sa = Side { brep: a, first: true, kinds: RefCell::default() };
     let sb = Side { brep: b, first: false, kinds: RefCell::default() };
     let probed = cover_faces(&mut run, &sa, &sb)
@@ -2993,20 +3231,29 @@ mod tests {
     /// Two faces scx's certified gap cannot tell to lie together in a full try's work end the comparison at
     /// the third try, undecided: cut towards their rim they took all the work there is (0.67.0's chamfered
     /// plate, 12 s). One sheet run at two paces is such a pair: the points where the two have the same
-    /// parameters are millimetres apart, so no net is the other's. Where scx comes to prove it within a try
-    /// (PF7584) the two are the same, and this needs another pair.
+    /// parameters are millimetres apart, so no net is the other's.
+    ///
+    /// Test change (D234): the pair was asked with a face's own work, which scx's certified gap ran out of. It now
+    /// proves them the same, and they are: the weights 1, 2, 4, 8 along u only move the points along the surface
+    /// (`s = u / (2 - u)`; worked out at 201 by 21 places they agree to 4e-13 mm).
+    /// scx proves every such pair now (paces 1.5 to 12 tried), so no new one is left to take: this one is asked
+    /// with less work a face, and with the usual work it is the same.
     #[test]
     fn two_faces_whose_gap_runs_out_three_times_end_undecided() {
         let (a, b) = (paced(1.0), paced(2.0));
+        let little = 1 << 12;
         for (x, y) in [(&a, &b), (&b, &a)] {
             let given = work_for(x, y);
-            let (found, did) = same_solid_measured(x, y, 1e-6, given);
+            let (found, did) = compared(x, y, 1e-6, given, little);
             let SolidMatch::Unverified(Finding::Undecided { what, at }) = &found else { panic!("{found:?}") };
             assert!(what.contains("whether two faces lie together"), "{found:?}");
             assert!(at.is_some(), "{found:?}");
             assert_eq!(did.ran_out, RAN_OUT);
             // Three full tries, and what the probes and the parts' other questions took.
-            assert!(did.work > 3 * FACE_WORK && did.work < given / 4, "{} of {given}", did.work);
+            assert!(did.work > 3 * little && did.work < given / 4, "{} of {given}", did.work);
+            // With the work a face has they are proved the same, as they are.
+            let (found, did) = same_solid_measured(x, y, 1e-6, given);
+            assert!(matches!(found, SolidMatch::Same(_)) && did.ran_out == 0, "{found:?} {did:?}");
         }
         // The same pace: one net, and nothing runs out.
         let (found, did) = same_solid_measured(&b, &paced(2.0), 1e-6, work_for(&b, &b));
@@ -3315,15 +3562,16 @@ mod tests {
         let run = Run::new(1 << 22, &spent, &stop, 1e-6);
         // scx's bound counts every rounding of the weighted nets, a few 1e-12 here.
         let want = Length::from_mm(1e-10);
-        for (lift, uneven) in [(0.0, 0.0), (0.001, 0.0), (0.0, 0.1), (0.002, 0.01)] {
+        for (lift, uneven, asked) in [(0.0, 0.0, 1e-10), (0.001, 0.0, 0.001), (0.0, 0.1, 1.0), (0.002, 0.01, 1.0)] {
             let other = second(lift, uneven);
-            let bound = twin_nets(&run, &first, &other, want).unwrap();
+            let bound = twin_nets(&run, &first, &other, Length::from_mm(asked)).unwrap();
+            assert_eq!(twin_nets(&run, &first, &other, want).is_some(), lift + uneven == 0.0);
             let mut most = 0.0_f64;
             for (i, j) in (0..=16).flat_map(|i| (0..=16).map(move |j| (f64::from(i) / 16.0, f64::from(j) / 16.0))) {
                 most = most.max(first.point(Point2::new(i, 2.0 + j)).distance(other.point(Point2::new(2.0 + j, -i))));
             }
             assert!(most <= bound + 1e-14, "{lift} {uneven}: {most} past {bound}");
-            assert!(if uneven == 0.0 { bound < lift + want.mm() } else { most > 1e-4 }, "{lift} {uneven}: {bound}");
+            assert!(if uneven == 0.0 { bound <= asked } else { most > 1e-4 }, "{lift} {uneven}: {bound}");
         }
         // A knot apart in its last digit is the same net but for what that digit moves.
         let digit = nurbs(&kv, &[-1.0, -1.0, -1.0, -0.25_f64.next_up(), 0.0, 0.0, 0.0], [3, 4], &|i, j| (net(3 - j, i), weight(3 - j, i)));
@@ -3497,13 +3745,13 @@ mod tests {
             let part = whole_part(&side, face, &rim);
             let cell = part.cell;
             let at = |p: Point3| scx_num::extent3d::Extent3d::from_point(p).unwrap();
-            assert!(clear_of_part(&run, &part, &at(Point3::ORIGIN), 1.0));
+            assert!(clear_of_part(&run, &part, &at(Point3::ORIGIN), 1.0, false));
             for (i, j) in (0..=20).flat_map(|i| (0..=20).map(move |j| (f64::from(i) / 20.0, f64::from(j) / 20.0))) {
                 let uv = Point2::new(cell.x_interval().evaluate(i), cell.y_interval().evaluate(j));
                 let p = part.surface.point(uv);
-                assert!(!clear_of_part(&run, &part, &at(p), 0.0), "{uv:?}");
+                assert!(!clear_of_part(&run, &part, &at(p), 0.0, false), "{uv:?}");
                 let n = part.surface.normal(uv, [super::Approach::Above; 2]).unwrap().as_vec();
-                assert!(!clear_of_part(&run, &part, &at(p + n * 0.5), 0.5 + 1e-9), "{uv:?}");
+                assert!(!clear_of_part(&run, &part, &at(p + n * 0.5), 0.5 + 1e-9, false), "{uv:?}");
             }
         }
     }
@@ -3620,13 +3868,209 @@ mod tests {
         crate::Body::of_brep(made)
     }
 
-    /// Decision 97 (APP-22, scx PF6623): 0.67.0 kept two edges on the line where a T's three sheets meet, one
-    /// with two of them and one with the third, 11 in all; scx keeps one, 10 in all. They are the same
-    /// sheets, both ways round.
     // The tests that hold a body against itself are of the proof, not of its record.
-    use super::compared as same_solid_measured;
     fn same_solid(a: &crate::Body, b: &crate::Body, floor: f64, work: u64) -> SolidMatch {
-        compared(a, b, floor, work).0
+        compared(a, b, floor, work, FACE_WORK).0
+    }
+
+    /// [`super::same_solid_measured`] without its look at the two records first.
+    fn same_solid_measured(a: &crate::Body, b: &crate::Body, floor: f64, work: u64) -> (SolidMatch, super::Coverage) {
+        compared(a, b, floor, work, FACE_WORK)
+    }
+
+    /// A round wall, `outer` turned about z, in one face, and in `pieces` faces side by side: the same solid.
+    fn walls(outer: Seg2, pieces: u32) -> [crate::Body; 2] {
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let around = vec![line(v(3.0, 0.0), v(8.0, 0.0)), outer, line(v(8.0, 2.0), v(4.0, 2.0)), line(v(4.0, 2.0), v(3.0, 0.0))];
+        let section = Region2 { outer: Loop2 { segs: around }, holes: vec![] };
+        let share = std::f64::consts::TAU / f64::from(pieces);
+        let turned = |from: f64, turn: f64| {
+            let x = Vec3::new(from.det_cos(), from.det_sin(), 0.0);
+            let plane = Plane { origin: Vec3::ZERO, x, y: Vec3::new(0.0, 0.0, 1.0) };
+            nets(&crate::revolve(&plane, std::slice::from_ref(&section), Vec2::ZERO, Vec2::Y, turn).unwrap().remove(0))
+        };
+        let whole = turned(0.0, std::f64::consts::TAU);
+        let cut = (1..pieces)
+            .fold(turned(0.0, share), |made, i| crate::boolean(&made, &turned(share * f64::from(i), share), crate::BoolOp::Union).unwrap().unwrap());
+        assert!(cut.face_count() > whole.face_count());
+        [whole, cut]
+    }
+
+    /// A cone's wall in one face, its circles running on over the seam, and in two halves whose circles end there. Past
+    /// the end of a half the surface of its record ends too.
+    #[test]
+    fn a_wall_in_one_face_is_the_wall_in_two_halves() {
+        let [whole, two] = walls(Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 2.0) }, 2);
+        for (x, y) in [(&whole, &two), (&two, &whole)] {
+            let given = work_for(x, y);
+            let (found, did) = super::same_solid_measured(x, y, 1e-6, given);
+            assert!(matches!(found, SolidMatch::Same(_)), "{found:?}");
+            assert!(did.work < given / 8, "{} of {given}", did.work);
+        }
+    }
+
+    /// A LIMIT, not the right answer: a bulged wall (no plane, cylinder, cone, sphere or torus) in one face and in two or
+    /// three side by side is the same solid, and the right answer is `Same`. The comparison cannot prove it yet, as it
+    /// cuts a face at its middle and not where the other body's faces meet. A change that proves it moves the case to the
+    /// test above. What has to hold until then: it is never told apart, and it gives up with work left.
+    #[test]
+    fn a_bulged_wall_in_pieces_cannot_be_proved_the_same_yet() {
+        let bulged = Seg2::Conic { a: Vec2::new(8.0, 0.0), apex: Vec2::new(9.0, 0.7), b: Vec2::new(8.0, 2.0), w: 0.6 };
+        for pieces in [2, 3] {
+            let [whole, cut] = walls(bulged, pieces);
+            for (x, y) in [(&whole, &cut), (&cut, &whole)] {
+                let given = work_for(x, y);
+                let (found, did) = super::same_solid_measured(x, y, 1e-6, given);
+                assert!(!matches!(found, SolidMatch::Differs(_)), "{pieces}: {found:?}");
+                assert!(!matches!(found, SolidMatch::Same(_)), "{pieces}: proved now, which is right: move it to the test above");
+                assert!(did.work < given / 2, "{pieces}: {} of {given}", did.work);
+            }
+        }
+    }
+
+    /// The same body with every surface and curve a net.
+    fn nets(b: &crate::Body) -> crate::Body {
+        crate::Body::of_brep(scx_bodyq::nurbs_twin(b.scx().unwrap(), &[]).unwrap().body)
+    }
+
+    /// A square of 10 in two faces side by side and in one, its lower side running on past the corner between the two.
+    /// There that side leaves the line by `deep` mm over `wide` mm, into the square or out of it, from the corner on or
+    /// about it: so far off the other body is its deepest point, `wide` being over twice `deep`. No rule about corners
+    /// passes over more than twice the reach.
+    #[test]
+    fn a_notch_at_a_corner_of_the_other_body_is_never_passed_over() {
+        let v = Vec2::new;
+        let sheet = |pts: &[Vec2]| flat_sheet(Loop2::polygon(pts), vec![]);
+        let half = |x: f64| sheet(&[v(x, 0.0), v(x + 5.0, 0.0), v(x + 5.0, 10.0), v(x, 10.0)]);
+        let two = crate::stitch(&[&half(0.0), &half(5.0)], 0.0).unwrap();
+        assert_eq!(two.face_count(), 2);
+        let one = |notch: &[Vec2]| {
+            let mut pts = vec![v(0.0, 0.0)];
+            pts.extend(notch);
+            pts.extend([v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
+            sheet(&pts)
+        };
+        let plain = one(&[]);
+        let reach = scx_num::units::coincident(plain.scx().unwrap().resolution(), Accuracy::ZERO, Accuracy::ZERO).mm();
+        let compare = |x: &crate::Body, y: &crate::Body| [(x, y), (y, x)].map(|(x, y)| same_solid(x, y, 1e-6, work_for(x, y)));
+        for (x, y) in [(plain.clone(), two.clone()), (nets(&plain), nets(&two)), (nets(&plain), two.clone()), (plain.clone(), nets(&two))] {
+            for found in compare(&x, &y) {
+                assert!(matches!(found, SolidMatch::Same(_)), "{found:?}");
+            }
+        }
+        for deep in [2.05 * reach, 3.0 * reach, 1e-4] {
+            for wide in [2.5 * deep, 1e-3] {
+                for from in [5.0, 5.0 - 0.5 * wide, 5.0 + 0.5 * reach] {
+                    for deep in [deep, -deep] {
+                        let other = one(&[v(from, 0.0), v(from, deep), v(from + wide, deep), v(from + wide, 0.0)]);
+                        for (x, y) in [(other.clone(), two.clone()), (nets(&other), nets(&two))] {
+                            for found in compare(&x, &y) {
+                                assert!(!matches!(found, SolidMatch::Same(_)), "{deep} by {wide} from {from}: {found:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stretches left past an end of a rim are measured together over the whole comparison: what one face passed counts
+    /// for the next, and the same stretch asked twice counts once.
+    #[test]
+    fn stretches_past_an_end_are_measured_together_over_all_faces() {
+        let (spent, stop) = (Cell::new(0), scx_num::budget::Stop::new());
+        let mut run = Run::new(1 << 22, &spent, &stop, 1e-6);
+        let reach = Length::from_mm(1e-5);
+        let lot = |from: f64, to: f64| {
+            let space = scx_num::extent3d::Extent3d::spanning(Point3::new(from, 0.0, 0.0), Point3::new(to, 0.0, 0.0)).unwrap();
+            Lot { space, widest: reach, least: reach }
+        };
+        assert!(run.left_past_an_end(lot(1.0e-5, 1.6e-5)));
+        run.unsided.clear();
+        assert!(run.left_past_an_end(lot(1.0e-5, 1.6e-5)));
+        run.unsided.clear();
+        assert!(!run.left_past_an_end(lot(1.6e-5, 2.1e-5)));
+        assert!(run.left_past_an_end(lot(1.0, 1.0 + 0.9e-5)));
+    }
+
+    /// Past a corner, or past the cut of a face looked at in parts, a stretch passes just inside twice the reach and not
+    /// just outside it, however short; and at one place no more of them than the reach is long.
+    #[test]
+    fn a_stretch_past_a_cut_passes_just_inside_twice_the_reach_and_not_outside() {
+        let (spent, stop) = (Cell::new(0), scx_num::budget::Stop::new());
+        let mut run = Run::new(1 << 22, &spent, &stop, 1e-6);
+        let (reach, long) = (Length::from_mm(1e-5), 1e-6);
+        let mut passes = |x: f64, off: f64| {
+            let space = scx_num::extent3d::Extent3d::spanning(Point3::new(x, off, 0.0), Point3::new(x + long, off, 0.0)).unwrap();
+            run.passed_past_an_end(off, long, space, reach)
+        };
+        assert!(passes(0.0, 1.89e-5));
+        assert!(!passes(1.0, 1.91e-5));
+        assert!(!passes(2.0, 2.01e-5));
+        let at_one_place = (0..20_i32).filter(|i| passes(3.0 + long * f64::from(*i), 1.5e-5)).count();
+        assert!((9..=10).contains(&at_one_place), "{at_one_place}");
+    }
+
+    /// A plate with one small face of each kind, one of them moved by `off` mm: a pocket's floor, a hole's wall, a
+    /// chamfer round a hole, a round of a straight edge, a round about a hole, and the spline side of a small boss.
+    fn small_faces(moved: &str, off: f64) -> crate::Body {
+        let by = |name: &str| if name == moved { off } else { 0.0 };
+        let v = Vec2::new;
+        let solid = |outer: Loop2, from: f64, to: f64| crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], from, to).unwrap().remove(0);
+        let join = |a: &crate::Body, b: &crate::Body, op: crate::BoolOp| crate::boolean(a, b, op).unwrap().unwrap();
+        let mut plate = solid(Loop2::polygon(&[v(0.0, 0.0), v(40.0, 0.0), v(40.0, 30.0), v(0.0, 30.0)]), 0.0, 8.0);
+        let pocket = solid(Loop2::polygon(&[v(5.0, 5.0), v(6.0, 5.0), v(6.0, 6.0), v(5.0, 6.0)]), 7.0 - by("plane"), 9.0);
+        let bores = [(15.0, 0.75 + by("cylinder")), (22.0, 1.0), (29.0, 1.0)].map(|(x, r)| solid(Loop2::circle(v(x, 8.0), r), -1.0, 9.0));
+        for tool in std::iter::once(&pocket).chain(&bores) {
+            plate = join(&plate, tool, crate::BoolOp::Cut);
+        }
+        // The middle of its spline side stands 0.75 out, half of what its control points do and a quarter more.
+        let up = 1.0 + by("spline") * 4.0 / 3.0;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let side = Seg2::Cubic { p0: v(12.0, 20.0), p1: v(11.5, 20.0 + up), p2: v(10.5, 20.0 + up), p3: v(10.0, 20.0) };
+        let segs = vec![line(v(10.0, 18.0), v(12.0, 18.0)), line(v(12.0, 18.0), v(12.0, 20.0)), side, line(v(10.0, 20.0), v(10.0, 18.0))];
+        plate = join(&plate, &solid(Loop2 { segs }, 7.0, 9.5), crate::BoolOp::Union);
+        plate = crate::chamfer(&plate, &[Vec3::new(23.0, 8.0, 8.0)], 0.5 + by("cone")).unwrap();
+        // The middle of a round of a right angle moves by its radius's change times the root of two, less one.
+        let round = |of: &str| 0.5 + by(of) / (std::f64::consts::SQRT_2 - 1.0);
+        plate = crate::fillet(&plate, &[Vec3::new(0.0, 0.0, 4.0)], round("round")).unwrap();
+        crate::fillet(&plate, &[Vec3::new(30.0, 8.0, 8.0)], round("ring round")).unwrap()
+    }
+
+    const SMALL: [&str; 6] = ["plane", "cylinder", "cone", "spline", "round", "ring round"];
+
+    /// What an open asks of a design the same build saved: one look at each record, no geometry.
+    #[test]
+    fn a_body_read_back_is_the_same_for_a_look_at_its_records() {
+        let body = small_faces("", 0.0);
+        let read_back = crate::native::decode_native_body(&crate::native::encode_native_body(&body).unwrap()).unwrap();
+        let (found, did) = super::same_solid_measured(&body, &read_back, 1e-6, work_for(&body, &read_back));
+        assert!(matches!(found, SolidMatch::Same(_)), "{found:?}");
+        assert!(did.probes == 0 && did.work < 4096, "{} units", did.work);
+    }
+
+    /// The same faces on another kernel's records are proved the same well within the work there is, and one of them,
+    /// however small and whatever its kind, that is a tenth of a micron elsewhere is found, on either kind of record.
+    #[test]
+    fn a_small_face_a_tenth_of_a_micron_away_is_found_on_any_record() {
+        let body = small_faces("", 0.0);
+        let other = nets(&body);
+        for (x, y) in [(&body, &other), (&other, &body)] {
+            let given = work_for(x, y);
+            let (found, did) = super::same_solid_measured(x, y, 1e-6, given);
+            assert!(matches!(found, SolidMatch::Same(_)), "{found:?}");
+            assert!(did.work < given / 4, "{} of {given}", did.work);
+        }
+        for kind in SMALL {
+            for off in [1e-4, -1e-4] {
+                let moved = small_faces(kind, off);
+                for (x, y) in [(&body, &moved), (&moved, &body), (&other, &moved), (&moved, &other), (&body, &nets(&moved))] {
+                    let found = super::same_solid(x, y, 1e-6, work_for(x, y));
+                    assert!(matches!(found, SolidMatch::Differs(_)), "{kind} {off}: {found:?}");
+                }
+            }
+        }
     }
 
     /// A body and its copy are one record; a body with one thing moved in the record is not, however little:
@@ -3687,6 +4131,9 @@ mod tests {
         }
     }
 
+    /// Decision 97 (APP-22, scx PF6623): 0.67.0 kept two edges on the line where a T's three sheets meet, one
+    /// with two of them and one with the third, 11 in all; scx keeps one, 10 in all. They are the same
+    /// sheets, both ways round.
     #[test]
     fn a_tee_with_two_edges_on_its_line_is_the_tee_with_one() {
         let (one, two) = (tee(false), tee(true));
@@ -3864,7 +4311,7 @@ mod tests {
                     panic!("two curves")
                 };
                 let way = if rim[&f].signum() == cover.rim[&e].signum() { Alignment::Same } else { Alignment::Opposite };
-                let told = runs_one_way(&run, (curve, *interval), (fc, *fi), way, reach);
+                let told = runs_one_way(&run, ((false, e), curve, *interval), ((true, f), fc, *fi), way, reach);
                 assert_eq!(matches!(told, Ok(Some(true))), one_way, "{case}: the whole of the two");
             }
         }
@@ -4100,8 +4547,11 @@ mod tests {
         let [x, y, z] = [V3::new(1.0, 0.0, 0.0), V3::new(0.0, 1.0, 0.0), V3::new(0.0, 0.0, 1.0)];
         let all = Extent1d::new(0.0, std::f64::consts::TAU).unwrap();
         let (spent, stop) = (Cell::new(0), scx_num::budget::Stop::new());
-        let run = Run::new(1 << 22, &spent, &stop, 1e-6);
-        let asked = |a: &Curve, b: &Curve, way| runs_one_way(&run, (a, all), (b, all), way, Length::from_mm(1e-5)).map_err(|_| "stopped").unwrap();
+        let [e, f] = [0, 1].map(EdgeId::from_raw);
+        let asked = |a: &Curve, b: &Curve, way| {
+            let run = Run::new(1 << 22, &spent, &stop, 1e-6);
+            runs_one_way(&run, ((true, e), a, all), ((false, f), b, all), way, Length::from_mm(1e-5)).map_err(|_| "stopped").unwrap()
+        };
         let first = circle(x, z);
         for (other, way) in [(circle(x, z), Alignment::Same), (circle(y, z), Alignment::Same), (circle(y, -z), Alignment::Opposite)] {
             let against = if way == Alignment::Same { Alignment::Opposite } else { Alignment::Same };

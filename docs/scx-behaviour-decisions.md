@@ -803,6 +803,7 @@ Each entry says:
   - **A failed query is undecided:** a query scx refuses, or that runs out of work, is never read as a difference, nor as a match (the `same_revolution` answer that was read so is gone: the certified gap decides). A body whose volume or area cannot be measured to check a match is not verified.
   - **Bounded work:** the comparison runs as a design opens, so all of it has one budget (`work_for`: 2²² units for any two bodies and 2¹⁴ more a face); out of it, it is undecided, the last query's work included.
   - **Three tries at two faces:** where scx's certified gap of one face from one of the other body's runs out of a full try's work (2¹⁷ units) three times, the comparison ends there, undecided. A face is cut towards what is not proved, and where the gap is too dear on the whole it is on its parts: a saved blend against scx's own (scx PF7584) took all the work there was, 4 to 20 s as the design opened, for the same answer. A try counts for its two faces alone and only one way. This only ends a proof sooner, so nothing is the same by it; of the 260 saved bodies the 118 proved the same lose one try at most for any two faces (a face near another only along a strip runs out whole and is proved in parts).
+  - **Where a rim ends** a stretch no longer than the reach may lie up to twice the reach off (decision 234, with the worst deviation in numbers).
   - **A line across a face that runs along a trim:** the inside point of a face is looked for on up to three of its iso lines. scx halves a trim that runs along such a line within the last digits all along it, which took minutes on 0.67.1's post chamfer: each line now has a bounded work, and the next one is tried.
   - **Components and cavities:** the shells holding each body's probes (those of the halvings too) pair off one to one, and their regions with them.
   - **Local tolerances:** a probe's reach is `scx_num::units::coincident` of its body's resolution and its own entity's recorded accuracy (the face's, its rim's at its boundary, an edge's), never under the app's floor (1e-6 mm); `pick_at` adds the other entity's own record.
@@ -2016,6 +2017,20 @@ Each entry says:
 
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
+
+### 234. A saved body and its rebuild may miss each other by twice the reach where a rim ends, for no longer than one reach (APP-152)
+
+- **Before:** the proof that a rebuilt body is the saved one (decision 97) had no answer where an edge of the one ends a hair before or after the edge it runs along on the other, or a hair past the line two faces meet at. It halved the edge there until its work ran out. The open took seconds and kept the body as saved, "could not be verified".
+- **Now:** such a stretch passes where both of these are proved:
+  1. every point of it lies within twice the reach of the rim or face that should hold it;
+  2. all stretches passed this way that lie together are no longer than one reach, measured by the box that holds them all. They are added up over the whole comparison, not for each edge or face, so a corner where many faces meet gets no more than one with two.
+- **The worst deviation this lets through:** 2e-5 mm, over at most 1e-5 mm of rim at one corner, at the usual resolution. The reach is what decision 97 allows two edges to lie apart: 1e-5 mm, or more where a body itself records a looser accuracy, and then both numbers grow with it.
+- **Holds for** the end of an edge at a corner, and for a point just past the cut between two faces.
+- **Unchanged:** everywhere else the reach is what it was. A real difference is found as before, and a stretch that is further off or longer leaves the body unverified.
+- **Also in this change, with no effect on what counts as the same:** the comparison no longer proves the same stretch of an edge twice, follows an edge across a rolling-ball round in one piece, compares a wall in one piece with the same wall in two halves where scx knows its form (a plane, cylinder, cone, ball or ring), and asks how a rolling-ball round runs on across an edge, which it could not before. It stops, undecided, when 24 cuts of a face in a row fail at one place. It also stops, undecided, when a face that had to be cut has taken a quarter of the whole work: the most any body proved the same took on such a face is an eighth.
+- **Existing designs:** none builds otherwise. Some that were kept as saved because the comparison could not finish are now shown as rebuilt.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `a_notch_at_a_corner_of_the_other_body_is_never_passed_over`, `a_stretch_past_a_cut_passes_just_inside_twice_the_reach_and_not_outside`, `stretches_past_an_end_are_measured_together_over_all_faces`, `a_small_face_a_tenth_of_a_micron_away_is_found_on_any_record`, `a_wall_in_one_face_is_the_wall_in_two_halves`, `a_bulged_wall_in_pieces_cannot_be_proved_the_same_yet` (a limit, not the right answer), `a_body_read_back_is_the_same_for_a_look_at_its_records`.
 
 ### 236. Pieces with the same first face name are named by all their faces, and the design keeps that order (APP-155)
 - **SolidCraft on solidcore:** the bodies one step makes, or parts one into, take their names in the order of their first face name. Where several have the same one, as three points of a star have a side on one line, the kernel's own order decides. It follows no rule that could be stated: a star turned by 17 degrees gets another order.

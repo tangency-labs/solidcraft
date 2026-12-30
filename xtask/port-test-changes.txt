@@ -553,6 +553,7 @@ crates/kernel/src/record_tests.rs::clockwise_loops_and_a_circle_of_arcs_keep_the
 crates/kernel/src/repair.rs::partial_repair_populates_remaining_check_failures_on_report D11 main's part was a STEP block with two gaps, which scx proves as it reads it; an open box with a cusp in an edge here
 crates/kernel/src/repair.rs::patching_a_loose_lid_cannot_hide_behind_the_volume_of_the_box unknown the port's errors of an operation begin with "the operation failed"
 crates/kernel/src/repair.rs::repair_heals_2d_uv_trim_cusp_and_3d_bspline_cusp_without_raising_tolerances D119 main wrote the two parts as solidcore records; the same box and cusps are made as scx bodies
+crates/kernel/src/same_solid.rs::two_faces_whose_gap_runs_out_three_times_end_undecided D234 the pair is proved the same now with the usual work, so the test gives a face less work to reach the undecided way out
 crates/kernel/src/scx/ops/blend/refusal.rs::a_kept_edge_that_does_not_finish_is_a_refusal D48+D56+PF3892 scx writes this refusal's row "(row PF3892)" into its message
 crates/kernel/src/scx/ops/blend/tests.rs::a_chamfer_wider_than_the_rounded_corners_builds_a_cone_to_the_setback_corner D50+PF3899 this asserted a 3 mm chamfer is refused naming a fit of at most 2.5 (the rounds' radius)
 crates/kernel/src/scx/ops/blend/tests.rs::a_fillet_too_large_for_its_faces_is_refused_as_too_large_not_unported D38+D39 the bar's four uprights at 3.5 used to be refused naming 3
