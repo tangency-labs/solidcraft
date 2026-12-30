@@ -181,20 +181,22 @@ fn a_design_kept_on_solidcore_is_tried_again_by_another_version_or_without_the_s
     run(&mut from, "solid.box", a_block());
     run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
     run(&mut from, "file.save_as", json!({"path": path("first.sc")}));
-    assert!(from.design_at(None).kept_on_solidcore.is_none(), "no kernel was tried");
+    assert!(from.design_saved(None).kept_on_solidcore.is_none(), "no kernel was tried");
     let open = |path: &str| opened_each_way(path, std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     let says = |s: &Session| (s.doc.runs_on.name(), s.doc.runs_on.instead_of().map(|of| (of.known, of.steps.len())));
     let [mut s, ..] = open(&path("first.sc"));
     assert_eq!(says(&s), (Some("solidcore"), Some((false, 1))));
     run(&mut s, "file.save_as", json!({"path": path("kept.sc")}));
     let kept = solidcraft_io::read_kept_on_solidcore(&path("kept.sc")).unwrap();
-    assert_eq!((kept.kernel.as_str(), kept.steps[0].feature), ("probe", from.doc.features[1].id));
+    assert_eq!((kept.kernel.as_str(), kept.steps.as_slice()), ("probe", &[from.doc.features[1].id][..]));
     for s in open(&path("kept.sc")) {
         assert_eq!(says(&s), (Some("solidcore"), Some((true, 1))));
-        assert_eq!(s.design_at(None).kept_on_solidcore.as_ref(), Some(&kept), "saved again, it says the same");
+        assert_eq!(s.design_saved(None).kept_on_solidcore.as_ref(), Some(&kept), "saved again, it says the same");
+        let step = &s.doc.runs_on.instead_of().unwrap().steps[0];
+        assert_eq!((step.name.as_str(), step.why.as_str()), (s.doc.features[1].name.as_str(), ""), "named as the design has it");
     }
     for (name, other) in [
-        ("kernel.sc", solidcraft_doc::kernel_stamp::KeptOnSolidcore { kernel_version: Some("another".into()), ..kept.clone() }),
+        ("kernel.sc", solidcraft_doc::kernel_stamp::KeptOnSolidcore { kernel_version: "another".into(), ..kept.clone() }),
         ("app.sc", solidcraft_doc::kernel_stamp::KeptOnSolidcore { app_version: "another".into(), ..kept.clone() }),
     ] {
         let doc = solidcraft_doc::Document { kept_on_solidcore: Some(other), ..(*s.doc).clone() };
@@ -203,8 +205,23 @@ fn a_design_kept_on_solidcore_is_tried_again_by_another_version_or_without_the_s
             assert_eq!(says(&s), (Some("solidcore"), Some((false, 1))), "{name}: tried again");
         }
     }
+    // A build that names no kernel for designs keeps the field, but not a step that is gone there.
     let program = solidcraft_doc::Document { runs_on: RunsOn::default(), kept_on_solidcore: Some(kept.clone()), ..(*s.doc).clone() };
-    assert_eq!(Session::opened_at(program, None, None).design_at(None).kept_on_solidcore, Some(kept), "a build that names no kernel keeps it");
+    let mut program = Session::opened_at(program, None, None);
+    assert_eq!(program.design_saved(None).kept_on_solidcore, Some(kept.clone()));
+    run(&mut program, "timeline.delete", json!({"feature": from.doc.features[1].id}));
+    assert_eq!(program.design_saved(None).kept_on_solidcore, None);
+    // One of another shape is left out, and the design opens and is tried.
+    let mut text = serde_json::to_value(&*s.design_saved(None)).unwrap();
+    text["kept_on_solidcore"] = json!({"kernel": ["probe"], "steps": "all"});
+    std::fs::write(path("shape.sc"), text.to_string()).unwrap();
+    assert_eq!(solidcraft_io::read_kept_on_solidcore(&path("shape.sc")), None);
+    let shape = solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path("shape.sc")}));
+        s
+    });
+    assert_eq!(says(&shape), (Some("solidcore"), Some((false, 1))), "tried again");
     run(&mut s, "timeline.delete", json!({"feature": from.doc.features[1].id}));
     run(&mut s, "file.save_as", json!({"path": path("block.sc")}));
     assert_eq!(solidcraft_io::read_kept_on_solidcore(&path("block.sc")), None);

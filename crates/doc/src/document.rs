@@ -9067,7 +9067,7 @@ pub struct Document {
     /// The kernel designs run on can't build this one, which runs on solidcore
     /// ([`crate::kernel_stamp::KeptOnSolidcore`], `format/pending/kept-on-solidcore.rs`): left out
     /// otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::kernel_stamp::KeptOnSolidcore::if_readable")]
     pub kept_on_solidcore: Option<crate::kernel_stamp::KeptOnSolidcore>,
     /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
     /// it was given its own. Never saved.
