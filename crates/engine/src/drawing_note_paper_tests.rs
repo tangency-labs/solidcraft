@@ -16,6 +16,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         cap_mm,
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         format: false,
@@ -376,4 +377,75 @@ fn a_note_wraps_its_lines_to_its_width() {
     let lines = lines_of(&drawn(&narrow, "A\nDEBURRED EDGES", None).group);
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[1].2 - lines[1].1 > width("SHARP", TEXT_MM) + 0.5, "{lines:?}: DEBURRED stands alone");
+}
+
+/// `a` and `b` are one point.
+fn same(a: Vec2, b: Vec2) -> bool {
+    a.dist(b) < 1e-9
+}
+
+/// A turned note is the level one turned about its place: its runs, its box and its two lines, for
+/// every alignment, wrapped or not, by quarter turns and by others (#34834).
+#[test]
+fn a_turned_note_is_the_level_one_turned_about_its_place() {
+    let at = Vec2::new(100.0, 60.0);
+    for (align, wrap_mm) in [(HAlign::Left, None), (HAlign::Centre, Some(40.0)), (HAlign::Right, None)] {
+        let level = Note { wrap_mm, ..aligned([at.x, at.y], align) };
+        let text = "BREAK ALL SHARP EDGES\nAND DEBURR";
+        let flat = drawn(&level, text, None);
+        for degrees in [30.0, 90.0, 180.0, 270.0, 312.5] {
+            let radians = f64::to_radians(degrees);
+            let (x, y) = (Vec2::from_angle(radians), Vec2::from_angle(radians).perp());
+            let turned = |p: Vec2| at + x * (p.x - at.x) + y * (p.y - at.y);
+            let on = drawn(&Note { rotation: degrees, ..level.clone() }, text, None);
+            assert_eq!(on.why, None);
+            let (was, is) = (runs(&flat.group), runs(&on.group));
+            assert!(was.len() >= 2 && was.len() == is.len(), "{align:?}, {degrees}");
+            for (was, is) in was.iter().zip(is) {
+                assert!(same(turned(was.origin), is.origin), "{align:?}, {degrees}: {:?} {:?}", was.origin, is.origin);
+                assert!(same(Vec2::from_angle(is.angle), x), "{align:?}, {degrees}: runs along {}", is.angle);
+            }
+            for (was, is) in flat.layout.text_boxes[0].iter().zip(on.layout.text_boxes[0]) {
+                assert!(same(turned(*was), is), "{align:?}, {degrees}");
+            }
+        }
+    }
+}
+
+/// A turned note's leader is the level one's too, turned: with the tip turned about the place, every
+/// point of the line, its landing's included, turns with it, whichever side it comes from, and the
+/// landing ends in line with the text a gap from its box.
+#[test]
+fn a_turned_notes_leader_lands_along_its_text() {
+    let at = Vec2::new(100.0, 60.0);
+    let level = aligned([at.x, at.y], HAlign::Centre);
+    let half = width("ROUND", TEXT_MM) / 2.0;
+    // From its left, its right and from above it, where the leader has no landing.
+    for tip in [Vec2::new(60.0, 35.0), Vec2::new(150.0, 75.0), Vec2::new(102.0, 90.0)] {
+        let (flat, _) = leader_of(&drawn(&level, "ROUND", Some(tip)).group).unwrap();
+        for degrees in [45.0, 90.0, 200.0] {
+            let x = Vec2::from_angle(f64::to_radians(degrees));
+            let turned = |p: Vec2| at + x * (p.x - at.x) + x.perp() * (p.y - at.y);
+            let on = drawn(&Note { rotation: degrees, ..level.clone() }, "ROUND", Some(turned(tip)));
+            let (line, end) = leader_of(&on.group).unwrap();
+            assert!(same(end, turned(tip)), "{tip:?}, {degrees}: points at {end:?}");
+            assert_eq!(line.len(), flat.len(), "{tip:?}, {degrees}: {line:?}");
+            for (was, is) in flat.iter().zip(&line) {
+                assert!(same(turned(*was), *is), "{tip:?}, {degrees}: {is:?} for {:?}", turned(*was));
+            }
+            let last = *line.last().unwrap() - at;
+            assert!((last.length() - half - GAP_MM).abs() < 1e-9 && last.cross(x).abs() < 1e-9, "{tip:?}, {degrees}: {last:?}");
+        }
+    }
+}
+
+/// The upright box round a turned note, which tells whether it runs off the paper: at a quarter turn
+/// the text's length stands up the sheet.
+#[test]
+fn a_turned_notes_box_holds_its_text() {
+    let fonts = PaperFonts::new("", "en", true);
+    let long = width("ROUND", TEXT_MM);
+    let up = text_box(&Note { rotation: 90.0, ..aligned([100.0, 60.0], HAlign::Left) }, "ROUND", &fonts).unwrap();
+    assert!(close(up.min.y, 60.0) && close(up.max.y, 60.0 + long), "{up:?}");
+    assert!(close(up.min.x, 100.0 - TEXT_MM / 2.0) && close(up.max.x, 100.0 + TEXT_MM / 2.0), "{up:?}");
 }
