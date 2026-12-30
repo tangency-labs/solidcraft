@@ -142,6 +142,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     Ok(cut)
                 };
+                // The other ways of building one keep no marks of their floors: the result is asked.
+                // A question the kernel cannot answer warns of nothing.
+                let mut through = false;
+                let mut ask = |made: &Body| {
+                    through = *deboss && solidcraft_feature_plastic::emboss::deboss_goes_through(&mb.body, made, &hits, d).unwrap_or(false);
+                };
                 // An Emboss saved before Direction (#21423) builds as it always did.
                 let traced = if direction.is_none() && !*stop_at_edge && hits.len() == 1 {
                     let (face_index, point) = hits[0];
@@ -172,12 +178,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     for change in changes {
                         traced = apply_emboss_pieces(traced, vec![change], signed, None)?.0;
                     }
+                    ask(&traced.body);
                     traced
                 } else {
                     // A Direction or Stop at face edge (#21423).
                     let result = solidcraft_feature_plastic::emboss::emboss_on_faces(&mb.body, &hits, &plane, &regions, signed, way, *stop_at_edge)?;
+                    ask(&result);
                     Traced::step(result, &[&mb.traced()])
                 };
+                if through {
+                    append_warning(warning, deboss_through_note(&mb.name, d));
+                }
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(traced);
                 }

@@ -29,7 +29,7 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::api::brep_values::face_edges;
 use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::offset::{Surf, surf_of};
-use solidcraft_kernel::{Body, BoolOp, KernelError, Result, guard};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, Result, guard};
 
 /// Which way an emboss raises its profiles: along the sketch's normal (the default) or the face's.
 pub use crate::ops::emboss_direction::Direction as EmbossDirection;
@@ -121,6 +121,70 @@ pub fn emboss_on_faces(
         result = solidcraft_kernel::boolean(&result, &change, op)?.ok_or(EmbossRefusal::NothingLeft)?;
     }
     Ok(result)
+}
+
+/// Whether the deboss of `depth` (its size) that made `made` of `body` on `faces` left no floor
+/// under any of its profiles, so it cut through. Read off the result, whichever way it was built:
+/// a floor is a face with a picked face's shape, `depth` below it, facing as it does, where `body`
+/// had material. A tube's inner wall or a plate's back faces the other way and is none. A face there
+/// that `body` had already (a pocket as deep) leaves the question open, and counts as a floor.
+///
+/// # Errors
+/// The kernel's failure to read a face or place a point.
+pub fn deboss_goes_through(body: &Body, made: &Body, faces: &[(usize, Vec3)], depth: f64) -> Result<bool> {
+    guard("deboss through the body", || {
+        let (old, new) = (record(body)?, record(made)?);
+        let tol = tol_of(body).max(tol_of(made));
+        let mut picked = Vec::new();
+        for (face, _) in faces {
+            let kind = kind_of(&old, *face)?;
+            picked.push((*face, kind));
+            // Profiles that run off a plane are carried on round the outside wall tangent to it.
+            if let FaceKind::Plane { normal, offset } = kind {
+                let edges = face_edges(&old, *face);
+                for f in (0..old.faces.len()).filter(|f| f != face && face_edges(&old, *f).iter().any(|e| edges.contains(e))) {
+                    let beside = kind_of(&old, f)?;
+                    if matches!(beside, FaceKind::Cylinder { origin, axis, radius, convex: true }
+                        if normal.dot(axis).abs() < 1e-9 && (normal.dot(origin) + radius - offset).abs() < tol)
+                    {
+                        picked.push((f, beside));
+                    }
+                }
+            }
+        }
+        for f in 0..new.faces.len() {
+            let kind = kind_of(&new, f)?;
+            for (face, from) in &picked {
+                let below = match (from, &kind) {
+                    (FaceKind::Plane { normal, offset }, FaceKind::Plane { normal: n, offset: d }) => {
+                        normal.dot(*n) > 1.0 - 1e-9 && (offset - depth - d).abs() < tol
+                    }
+                    (FaceKind::Cylinder { origin, axis, radius, convex }, FaceKind::Cylinder { origin: o, axis: a, radius: r, convex: c }) => {
+                        let sunk = if *convex { radius - depth } else { radius + depth };
+                        let apart = *o - *origin;
+                        convex == c && axis.dot(*a).abs() > 1.0 - 1e-9 && (sunk - r).abs() < tol && (apart - *axis * apart.dot(*axis)).length() < tol
+                    }
+                    (FaceKind::Sphere { centre, radius, convex }, FaceKind::Sphere { centre: at, radius: r, convex: c }) => {
+                        let sunk = if *convex { radius - depth } else { radius + depth };
+                        convex == c && (sunk - r).abs() < tol && (*at - *centre).length() < tol
+                    }
+                    // Any other face: from a point of the floor, the depth along its normal is on it.
+                    (FaceKind::Other, _) => {
+                        let p = made.point_inside_face(f)?;
+                        match made.face_normal_at(f, p)? {
+                            Some(n) => body.face_normal_at(*face, p + n * depth)?.is_some_and(|up| up.dot(n) > 1.0 - 1e-6),
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if below && body.classify_point(made.point_inside_face(f)?)? != PointClass::Outside {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// What [`emboss_on_faces`] changes on `body`: for each target face that takes profiles, the

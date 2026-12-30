@@ -15308,3 +15308,71 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
     let quarter = std::f64::consts::PI * 3.0 * 11.5;
     assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
 }
+
+/// A deboss through the wall says so whichever Direction it takes and wherever it stops, on a tube,
+/// a plate and two faces at once; one that leaves a floor says nothing, on a ball and a cone too.
+#[test]
+fn a_deboss_with_a_direction_or_a_stop_says_so_when_it_goes_through() {
+    let ways = [("normal_to_sketch", false), ("normal_to_sketch", true), ("normal_to_face", false), ("normal_to_face", true)];
+    let mut wrong = Vec::new();
+    for part in ["tube", "plate", "steps", "ball", "cone"] {
+        for (direction, stop) in ways {
+            for depth in [1.0, 1.9, 2.0, 3.0] {
+                let mut s = Session::default();
+                let mut p =
+                    json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": [0, -20, 5], "direction": direction, "stop_at_edge": stop});
+                match part {
+                    "tube" => {
+                        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+                        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+                        run(&mut s, "sketch.finish", json!({}));
+                        run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 30, "body_name": "Part"}));
+                    }
+                    "plate" => {
+                        drop(run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 2, "height": 30, "body_name": "Part"})))
+                    }
+                    "steps" => {
+                        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 20, "width": 2, "height": 30, "body_name": "Part"}));
+                        run(&mut s, "solid.box", json!({"corner": [0, -19, 0], "length": 20, "width": 2, "height": 30, "operation": "join"}));
+                        p["face"] = json!([-10, -20, 5]);
+                        p["faces"] = json!([[10, -19, 5]]);
+                    }
+                    "ball" => {
+                        run(&mut s, "solid.sphere", json!({"center": [0, 0, 15], "diameter": 40, "body_name": "Part"}));
+                        p["face"] = json!([0, -20, 15]);
+                    }
+                    _ => {
+                        run(&mut s, "solid.cone", json!({"diameter": 50, "top_diameter": 30, "height": 30, "body_name": "Part"}));
+                        p["face"] = json!([0, -20, 15]);
+                    }
+                }
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Logo"}));
+                if part == "steps" {
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-14, 10], "p1": [-6, 20]}));
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6, 10], "p1": [14, 20]}));
+                } else {
+                    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, 13], "p1": [2, 17]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                let through = depth >= 2.0 && !matches!(part, "ball" | "cone");
+                let what = format!("{part} {direction} stop={stop} depth={depth}");
+                match s.execute("solid.emboss", &p) {
+                    Ok(reply) => {
+                        let said = reply["warning"].as_str().is_some_and(|w| w.contains("the deboss cuts through `Part`"));
+                        println!("THROUGH {what}: warned {said}");
+                        if said != through {
+                            wrong.push(format!("{what}: {}", reply["warning"]));
+                        }
+                    }
+                    // The wrap refuses to reach the inner wall.
+                    Err(e) if part == "tube" && direction == "normal_to_face" && !stop && through => {
+                        assert!(e.to_string().contains("inner wall"), "{what}: {e}")
+                    }
+                    Err(e) => wrong.push(format!("{what}: refused: {e}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
