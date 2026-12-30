@@ -92,6 +92,8 @@ const NEAREST_PAIRS_TRIED: usize = 1 << 26;
 /// Where the probe that tells the moving parts from the others is taken, as a share of the sweep:
 /// not a simple fraction, so that it falls on no position of an even step.
 const PROBE: f64 = 0.381_966_011_250_105;
+/// How many pairs are measured at a position given before the time is looked at again.
+const PAIRS_AT_ONCE: usize = 32;
 
 /// What a body is held against its course in when no box is known to hold it (mm).
 const ANYWHERE: Aabb3 = Aabb3 { min: Vec3::new(-1e3, -1e3, -1e3), max: Vec3::new(1e3, 1e3, 1e3) };
@@ -570,6 +572,8 @@ struct Track {
     /// In sweep order.
     points: Vec<Point>,
     windows: usize,
+    /// At how many of the positions given it was not looked at, for want of time.
+    late: usize,
 }
 
 /// What a search looks for.
@@ -726,6 +730,11 @@ impl Track {
         out
     }
 
+    /// At how many positions it was looked at and could not be measured.
+    fn missed(&self) -> usize {
+        self.points.iter().filter(|p| matches!(p.seen, Some(Seen::Unchecked))).count().saturating_sub(self.late)
+    }
+
     /// What the search came to for this pair.
     fn result(&self, course: &Course, aim: Aim) -> Between {
         let least = self.least();
@@ -759,9 +768,9 @@ impl Track {
         let exact = !self.points.iter().any(Point::on_triangles);
         let uncertain = if self.rate.is_none() {
             Some("how a body moves between the positions measured is not known")
-        } else if self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))) {
+        } else if self.missed() > 0 {
             Some(NOT_MEASURED)
-        } else if open {
+        } else if open || self.late > 0 {
             Some("the measurements or the time ran out before every stretch was settled")
         } else if self.undecided(aim) && exact {
             Some(
@@ -791,7 +800,7 @@ impl Track {
             too_close,
             uncertain,
             exact,
-            missed: self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))),
+            missed: self.missed() > 0,
             passage: self.passage(course, aim),
         }
     }
@@ -867,6 +876,25 @@ impl Search<'_> {
         for (i, (a, b)) in which.into_iter().zip(&pairs) {
             if let Some(track) = tracks.get_mut(i) {
                 track.add(Point::of(x, seen.get(&key(a, b)).copied().unwrap_or(Seen::Unchecked)), forward, threshold);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Search::follow`] at a position given, for as long as a sweep with an end to its time has any left.
+    /// Those not come to are not known there, so nothing passes for clear up to it.
+    fn follow_in_time(&mut self, tracks: &mut [Track], which: &[usize], x: f64) -> Result<()> {
+        let Some(until) = self.sweep.until else { return self.follow(tracks, which, x) };
+        for some in which.chunks(PAIRS_AT_ONCE) {
+            if web_time::Instant::now() < until {
+                self.follow(tracks, some, x)?;
+                continue;
+            }
+            for &i in some {
+                if let Some(track) = tracks.get_mut(i) {
+                    track.late += 1;
+                    track.add(Point::of(x, Seen::Unchecked), self.sweep.forward(), self.sweep.threshold);
+                }
             }
         }
         Ok(())
@@ -950,6 +978,11 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
             at(*x).total_cmp(&at(*y))
         });
         let Some(x) = nearest_at else { break };
+        // Out of time: it is followed like the ones that gave no gap, and told where it is not known.
+        if sweep.until.is_some_and(|until| web_time::Instant::now() >= until) {
+            unmeasured.push((a, b));
+            break;
+        }
         let seen = search.at(x, &[(a.to_string(), b.to_string())])?;
         // The faces may be farther apart than the triangles measured: another pair may lie between.
         if let Some(near) = seen.values().next().map(|seen| Point::of(x, *seen)).filter(|p| p.distance().is_some()) {
@@ -1025,14 +1058,14 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         .into_iter()
         .map(|(a, b)| {
             let (ignored, rate) = (sweep.ignore.matches(&a, &b), search.course.rate(&a, &b));
-            Track { a, b, ignored, first_only: matches!(sweep.motion, Motion::Leg(_)), rate, points: Vec::new(), windows: 0 }
+            Track { a, b, ignored, first_only: matches!(sweep.motion, Motion::Leg(_)), rate, points: Vec::new(), windows: 0, late: 0 }
         })
         .collect();
     for &x in &sweep.positions {
         let threshold = sweep.threshold;
         let live: Vec<usize> =
             (0..tracks.len()).filter(|&i| tracks.get(i).is_some_and(|t| t.points.last().is_none_or(|p| !t.ends_at(p, threshold)))).collect();
-        search.follow(&mut tracks, &live, x)?;
+        search.follow_in_time(&mut tracks, &live, x)?;
     }
 
     // Halve what is open, the most pressing first, all the pairs with the same middle on one pose.
@@ -1086,7 +1119,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         let mut between = track.result(&search.course, aim);
         between.uncertain = out.uncertain.or(between.uncertain);
         if between.missed {
-            let (missed, all) = (track.points.iter().filter(|p| matches!(p.seen, Some(Seen::Unchecked))).count(), track.points.len());
+            let (missed, all) = (track.missed(), track.points.len());
             let reason = format!("could not be measured at {missed} of {all} positions");
             out.unchecked.push(UncheckedPair { a: track.a.clone(), b: track.b.clone(), reason });
         }

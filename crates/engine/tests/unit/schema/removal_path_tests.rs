@@ -55,10 +55,12 @@ fn a_search_replies_as_its_output_schema_says() {
     let schema = output_schema_for::<FoundRemovalPath>();
     let schema = schema.as_value();
     for (result, route) in [("found", json!([{"turn": 90, "axis": [0, 0, 1], "frame": "Rod"}, {"move": [0, 0, -16]}])), ("undecided", json!(null))] {
-        let reply = json!({
+        let mut reply = json!({
             "result": result, "occurrences": [{"id": 2, "name": "Rod"}], "route": route, "min_clearance": null, "legs_checked": 5,
             "legs_blocked": 1, "legs_unsettled": 0, "checked": "", "measurements": 12, "elapsed_ms": 1.5
         });
+        assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
+        reply["intended"] = json!([{"a": "Bar", "b": "Left", "reason": "a press fit"}]);
         assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
     }
 }

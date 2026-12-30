@@ -312,6 +312,82 @@ fn a_kept_hinge_lets_the_part_turn_about_it_to_its_limit() {
     }
 }
 
+/// What a joint has turned by on one leg counts on the next, though the part stands as it did a full turn
+/// before: with a limit of 360 degrees a quarter turn after a full one is past it, and with one of 270
+/// degrees it may go to 200 and on to 250, and from there to 270 only. Played back it is the same way.
+#[test]
+fn a_joint_turns_on_from_one_leg_to_the_next() {
+    let mut s = gate(12.0);
+    let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
+    joined(&mut s, "revolute", "Hinge", [gate, rod], json!({"point": [0, 0, 6], "z": [0, 0, 1]}));
+    let go = |s: &mut Session, turns: &[i32], reverse: bool| {
+        let route: Vec<Value> = turns.iter().map(|turn| json!({"turn": turn, "axis": [0, 0, 1]})).collect();
+        run(s, PATH, json!({"occurrences": ["Rod"], "route": route, "reverse": reverse}))
+    };
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 360}));
+    let r = go(&mut s, &[360, 90], false);
+    assert_eq!((&r["result"], results(&r), &r["blocked_by"]["joint"]["name"]), (&json!("blocked"), vec!["free", "blocked"], &json!("Hinge")), "{r}");
+    assert!(near(&r["blocked_by"]["travelled"], 0.0, 1e-3), "{r}");
+    // At its far end the way back starts at 450 degrees.
+    let r = go(&mut s, &[360, 90], true);
+    assert_eq!((&r["result"], results(&r)), (&json!("blocked"), vec!["not_played", "blocked"]), "{r}");
+    assert!(r["blocked_by"]["reason"].as_str().unwrap().contains("past its limit where the leg starts"), "{r}");
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 270}));
+    for reverse in [false, true] {
+        let r = go(&mut s, &[200, 50], reverse);
+        assert_eq!((&r["result"], results(&r)), (&json!("free"), vec!["free"; 2]), "{r}");
+    }
+    let r = go(&mut s, &[200, 50, 60], false);
+    assert_eq!((&r["result"], results(&r)), (&json!("blocked"), vec!["free", "free", "blocked"]), "{r}");
+    assert!(near(&r["blocked_by"]["travelled"], 20.0, 1e-3), "{r}");
+}
+
+/// An arm, 2 to 22 mm from the hinge it turns on, beside a post 30 mm from it that it never meets.
+fn arm(limits: [i32; 2]) -> Session {
+    let mut s = crate::session();
+    part(&mut s, "Post", "Pin", [2.0; 3], [30.0, -1.0, 0.0]);
+    part(&mut s, "Arm", "Bar", [20.0, 2.0, 2.0], [2.0, -1.0, 0.0]);
+    let (post, arm) = (occurrence(&s, "Post"), occurrence(&s, "Arm"));
+    joined(&mut s, "revolute", "Hinge", [post, arm], json!({"point": [0, 0, 1], "z": [0, 0, 1]}));
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": limits[0], "max": limits[1]}));
+    s
+}
+
+/// The arm is past the post in -Y once all of it is below y = -1. After 200 degrees its highest corner is
+/// at 2 sin 200 + cos 20 = 0.26, after 300 degrees at 2 sin 300 + cos 60 = -1.23: three legs of 100
+/// degrees take it out where the hinge goes on to 330, and none do where it ends at 250. With limits
+/// 200 degrees either way the same place is come to by 200 degrees and by -160, and what may follow is not
+/// the same: of the five legs of up to two, the ones to 400 and to -320 are stopped.
+#[test]
+fn a_search_counts_the_turns_of_a_joint() {
+    let call = |legs: Value, out: Value, most: usize| json!({"occurrences": ["Arm"], "legs": legs, "out": out, "max_legs": most});
+    let turn = |by: i32| json!({"turn": by, "axis": [0, 0, 1]});
+    let mut s = arm([0, 330]);
+    let r = run(&mut s, FIND, call(json!([turn(100)]), json!([0, -1, 0]), 4));
+    assert_eq!((&r["result"], &r["route"]), (&json!("found"), &json!([turn(100), turn(100), turn(100)])), "{r}");
+    let r = run(&mut s, PATH, json!({"occurrences": ["Arm"], "route": r["route"]}));
+    assert_eq!(r["result"], "free", "{r}");
+    let r = run(&mut arm([0, 250]), FIND, call(json!([turn(100)]), json!([0, -1, 0]), 4));
+    assert_eq!((&r["result"], &r["legs_checked"], &r["legs_blocked"]), (&json!("undecided"), &json!(3), &json!(1)), "{r}");
+    let r = run(&mut arm([-200, 200]), FIND, call(json!([turn(200), turn(-160)]), json!([0, 0, 1]), 2));
+    assert_eq!((&r["result"], &r["legs_checked"], &r["legs_blocked"]), (&json!("undecided"), &json!(5), &json!(2)), "{r}");
+}
+
+/// A leg that a joint stops has no room to tell, as one that a body stops: the least room is that on the
+/// legs the part gets through.
+#[test]
+fn a_leg_stopped_by_a_joint_tells_no_room() {
+    let mut s = gate(12.0);
+    let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
+    joined(&mut s, "slider", "Rail", [gate, rod], json!({"point": [0, 0, 6], "z": [1, 0, 0]}));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -5, "max": 5}));
+    let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": [{"move": [20, 0, 0]}]}));
+    assert_eq!((results(&r), &r["legs"][0]["min_clearance"], &r["min_clearance"]), (vec!["blocked"], &Value::Null, &Value::Null), "{r}");
+    let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": [{"move": [4, 0, 0]}, {"move": [20, 0, 0]}]}));
+    assert_eq!((results(&r), &r["min_clearance"]["leg"]), (vec!["free", "blocked"], &json!(1)), "{r}");
+    assert!(near(&r["legs"][0]["min_clearance"], 4.0, TOLERANCE) && r["legs"][1]["min_clearance"].is_null(), "{r}");
+}
+
 /// A motion link would have another part move with this one: that is refused, not ignored.
 #[test]
 fn a_linked_joint_has_to_be_released() {
@@ -340,6 +416,33 @@ fn what_is_not_settled_is_not_free() {
     assert_eq!((&open[0]["leg"], f(&open[0]["from"]), f(&open[0]["to"]), &open[0]["unit"]), (&json!(1), 0.0, 90.0, &json!("degrees")), "{r}");
     assert_eq!((&r["blocked_by"], &r["min_clearance"]), (&Value::Null, &Value::Null), "{r}");
     assert!(r["checked"].as_str().unwrap().contains("not shown to be free"), "{r}");
+    // The joints are followed for as long as there is time too: what this one allows is not known.
+    let (gate, rod) = (occurrence(&s, "Gate"), occurrence(&s, "Rod"));
+    joined(&mut s, "slider", "Rail", [gate, rod], json!({"point": [0, 0, 6], "z": [1, 0, 0]}));
+    let r = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": [{"move": [0, 20, 0]}], "budget_s": 1e-9}));
+    assert_eq!((&r["result"], &r["blocked_by"]), (&json!("undecided"), &Value::Null), "{r}");
+    let open = r["unsettled"].as_array().unwrap();
+    let told = |u: &Value| u["joint"]["name"] == "Rail" && u["reason"].as_str().unwrap().contains("the time ran out");
+    assert!(open.iter().any(told), "{r}");
+}
+
+/// What a drag shows for the moment is not the design: the part is measured, and told to be out, where the
+/// design has it.
+#[test]
+fn what_a_drag_shows_changes_no_answer() {
+    let mut s = gate(12.0);
+    let calls = [(PATH, json!({"occurrences": ["Rod"], "route": turned_route()})), (FIND, sought())];
+    let untimed = |mut r: Value| {
+        r["elapsed_ms"] = Value::Null;
+        r
+    };
+    let still = calls.clone().map(|(id, p)| untimed(run(&mut s, id, p)));
+    let (rod, mut shown) = s.doc.occurrences.iter().find(|o| o.name == "Rod:1").map(|o| (o.id, o.transform)).unwrap();
+    shown[3][2] -= 100.0;
+    s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(rod, shown)].into() });
+    let dragged = calls.map(|(id, p)| untimed(run(&mut s, id, p)));
+    assert_eq!(still, dragged);
+    assert_eq!((&still[0]["result"], still[1]["route"].as_array().map(Vec::len)), (&json!("free"), Some(2)));
 }
 
 /// Stopped at any point, the check is refused whole and leaves the design as it was.
@@ -539,6 +642,28 @@ fn sought() -> Value {
         "occurrences": ["Rod"], "out": [0, 0, -1],
         "legs": [{"turn": 90, "axis": [0, 0, 1]}, {"turn": -90, "axis": [0, 0, 1]}, {"move": [0, 0, -16]}]
     })
+}
+
+/// A pair declared intended is not checked: the rod goes straight down through the gate, and the search says
+/// on which pairs that rests, as the check of its route does. So it does with the pairs of the call.
+#[test]
+fn a_search_names_the_pairs_it_left_out() {
+    let mut s = gate(12.0);
+    for side in ["Left", "Right"] {
+        run(&mut s, "assembly.intended_contact.add", json!({"a": "Bar", "b": side, "reason": "a press fit"}));
+    }
+    let mut call = sought();
+    call["legs"] = json!([{"move": [0, 0, -16]}]);
+    let r = run(&mut s, FIND, call.clone());
+    assert_eq!((&r["result"], &r["route"]), (&json!("found"), &call["legs"]), "{r}");
+    let played = run(&mut s, PATH, json!({"occurrences": ["Rod"], "route": r["route"]}));
+    assert_eq!((&r["intended"], r["intended"].as_array().map(Vec::len)), (&played["intended"], Some(2)), "{r}");
+    let says = |r: &Value, what: &str| r["checked"].as_str().unwrap().contains(&format!("The pairs in `{what}` were not checked"));
+    assert!(says(&r, "intended") && !says(&r, "exclude_pairs"), "{r}");
+    let mut s = gate(12.0);
+    call["exclude_pairs"] = json!([["Rod", "Gate"]]);
+    let r = run(&mut s, FIND, call);
+    assert!(r["result"] == "found" && r["intended"].is_null() && says(&r, "exclude_pairs") && !says(&r, "intended"), "{r}");
 }
 
 /// The shortest way down through the gate is a quarter turn and then the move. The search finds it: at

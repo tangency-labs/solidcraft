@@ -396,7 +396,7 @@ pub struct UnbuiltCable {
 }
 
 /// A pair of bodies declared intended (#32248): left out of a check, with why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct DeclaredPair {
     pub a: String,
     pub b: String,

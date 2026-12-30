@@ -7,6 +7,8 @@
 //! is no route, so the answer is then `undecided`.
 
 use std::collections::{HashSet, VecDeque};
+use std::f64::consts::FRAC_PI_2;
+use std::sync::Arc;
 
 use cad_geom::way_out::WayOut;
 use serde_json::Value;
@@ -15,8 +17,9 @@ use solidcraft_geom::Aabb3;
 use solidcraft_kernel::watch::cancelled;
 
 use super::super::super::CommandSpec;
-use super::{Check, Nearest, bad, play_leg, why, wrong_waypoint};
+use super::{Check, Nearest, Reached, bad, not_checked, play_leg, why, wrong_waypoint};
 use crate::params::direction3;
+use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::removal_path::{Choices, DEFAULT_LEGS, FindRemovalPathParams, FoundRemovalPath, MAX_LEGS, SearchOutcome};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -34,7 +37,7 @@ pub(super) const COMMAND: CommandSpec =
         .params(
             "occurrences: [id|name] (the parts that move, held together as one; a grounded one is refused); legs: [waypoints as the route of inspect.removal_path takes them] (1 to 24: a route is put together from these, each as often as it is needed); \
              out: [x,y,z] (the direction the parts are to come out in, world: they are out where they are all past everything they are checked against); max_legs?: 1 to 10 (default 4); against?, exclude_pairs?, release?, clearance?, gap_tolerance?: as inspect.removal_path; budget_s?: seconds (default 60, 10 in a browser; at most 3600; one leg takes a tenth of it at most) \
-             → result: found | undecided (none was found within these bounds: there may be one all the same); occurrences: [{id, name}]; route: [waypoints] (for inspect.removal_path; none with fewer legs was found free) or null; min_clearance (over the route) or null; legs_checked; legs_blocked; legs_unsettled; checked (how the search ended); kept_joints?; released_joints?; measurements; elapsed_ms. \
+             → result: found | undecided (none was found within these bounds: there may be one all the same); occurrences: [{id, name}]; route: [waypoints] (for inspect.removal_path; none with fewer legs was found free) or null; min_clearance (over the route) or null; legs_checked; legs_blocked; legs_unsettled; checked (how the search ended); kept_joints?; released_joints?; intended? (pairs declared intended that the route was not checked for); measurements; elapsed_ms. \
              On a copy: neither the design nor its undo steps change",
         );
 
@@ -45,17 +48,25 @@ const MAX_PLACES: usize = 10_000;
 /// Two places nearer than this, in mm and in the entries of a turn, are one.
 const SAME_PLACE: f64 = 1e-6;
 
+/// Where within a quarter turn one is told from the next: no angle that a route is likely to stop at.
+const BETWEEN_QUARTERS: f64 = 0.38;
+
 /// A place the parts come to, by legs that are all free.
-struct Reached {
+struct Place {
     moved: Mat,
+    /// The values of the kept joints there.
+    values: Reached,
     /// The legs to it, by their places in the list of choices.
     by: Vec<usize>,
     least: Option<Nearest>,
+    /// The pairs declared intended that those legs were not checked for.
+    intended: Arc<Vec<DeclaredPair>>,
 }
 
 fn find_removal_path(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
-    let reply = search(s, p, started).map_err(|e| bad(CMD, why(e)))?;
+    // Off a copy, as `inspect.removal_path` does.
+    let reply = search(&s.scratch(), p, started).map_err(|e| bad(CMD, why(e)))?;
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
@@ -67,9 +78,32 @@ fn boxes(check: &Check, names: &[String]) -> Result<Vec<Aabb3>> {
     bodies.map(|b| bounds(b).map_err(|e| bad(CMD, format!("how far {} reaches cannot be told: {e}", b.name)))).collect()
 }
 
-/// `moved`, by which two places are told apart.
-fn place(moved: &Mat) -> Vec<i64> {
-    moved.iter().flat_map(|row| row.iter().take(3)).map(|v| (v / SAME_PLACE).round() as i64).collect()
+/// Whether how far a kept joint has turned matters to where the parts may go on to.
+fn turns_matter(check: &Check) -> bool {
+    check.kept.iter().any(|kept| limited_angles(kept).next().is_some())
+}
+
+/// Which values of the joint are angles with limits.
+fn limited_angles(kept: &super::Kept) -> impl Iterator<Item = usize> + '_ {
+    kept.joint.limits.iter().enumerate().filter(|(i, limit)| limit.is_some() && kept.joint.kind.is_angle(*i)).map(|(i, _)| i)
+}
+
+/// `moved`, by which two places are told apart, and with it how far the joints with limits have turned: the
+/// parts may come to one place with a joint a full turn on, and go on from there another way.
+fn place(moved: &Mat, check: &Check, values: &Reached) -> Vec<i64> {
+    let mut out: Vec<i64> = moved.iter().flat_map(|row| row.iter().take(3)).map(|v| (v / SAME_PLACE).round() as i64).collect();
+    for (kept, values) in check.kept.iter().zip(values) {
+        let quarter = |i: usize| values.as_ref()?.get(i).map(|angle| (angle / FRAC_PI_2 + BETWEEN_QUARTERS).floor() as i64);
+        out.extend(limited_angles(kept).map(|i| quarter(i).unwrap_or(i64::MIN)));
+    }
+    out
+}
+
+/// `known` and those of `more` that are not among them.
+fn with_new(known: &Arc<Vec<DeclaredPair>>, more: Vec<DeclaredPair>) -> Arc<Vec<DeclaredPair>> {
+    let told: HashSet<(&str, &str)> = known.iter().map(|pair| (pair.a.as_str(), pair.b.as_str())).collect();
+    let new: Vec<DeclaredPair> = more.into_iter().filter(|pair| !told.contains(&(pair.a.as_str(), pair.b.as_str()))).collect();
+    if new.is_empty() { known.clone() } else { Arc::new(known.iter().cloned().chain(new).collect()) }
 }
 
 fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRemovalPath> {
@@ -94,9 +128,17 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
 
     let given = p.get("legs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let (mut checked, mut blocked, mut unsettled, mut measurements) = (0, 0, 0, 0);
-    let mut reached: HashSet<Vec<i64>> = [place(&IDENTITY)].into();
-    let mut found = goal.holds(&carried, &IDENTITY).then(|| Reached { moved: IDENTITY, by: Vec::new(), least: None });
-    let mut from: VecDeque<Reached> = [Reached { moved: IDENTITY, by: Vec::new(), least: None }].into();
+    let turns = turns_matter(&check);
+    let values = check.values_at_start(until)?;
+    let mut reached: HashSet<Vec<i64>> = [place(&IDENTITY, &check, &values)].into();
+    let start = Place { moved: IDENTITY, values, by: Vec::new(), least: None, intended: Arc::default() };
+    let mut from: VecDeque<Place> = VecDeque::new();
+    let mut found = None;
+    if goal.holds(&carried, &IDENTITY) {
+        found = Some(start);
+    } else {
+        from.push_back(start);
+    }
     let mut ended = format!("Every route of up to {max_legs} of these legs was tried");
     'search: while found.is_none() {
         let Some(at) = from.pop_front() else { break };
@@ -107,14 +149,15 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
                 break 'search;
             }
             let leg = choice.leg(at.moved, &wrong_waypoint(k))?;
-            let to = place(&leg.after);
+            let leg_until = until.min(now + check.budget / LEG_SHARE);
+            let values = if turns { check.values_after(&leg, &at.values, leg_until)? } else { Reached::new() };
+            let to = place(&leg.after, &check, &values);
             if reached.contains(&to) {
                 continue;
             }
-            let leg_until = until.min(now + check.budget / LEG_SHARE);
             sweep.until = Some(leg_until);
             checked += 1;
-            let played = match play_leg(s, &mut sweep, &check, &leg, at.by.len() + 1, leg_until) {
+            let played = match play_leg(s, &mut sweep, &check, &leg, at.by.len() + 1, &at.values, leg_until) {
                 Ok(played) => played,
                 Err(e) if cancelled() => return Err(e),
                 Err(_) => {
@@ -135,7 +178,8 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
                 (Some(least), Some(here)) => Some(least.and(here)),
                 (least, here) => least.or(here),
             };
-            let next = Reached { moved: leg.after, by: at.by.iter().copied().chain([k]).collect(), least };
+            let by = at.by.iter().copied().chain([k]).collect();
+            let next = Place { moved: leg.after, values: played.values, by, least, intended: with_new(&at.intended, played.intended) };
             reached.insert(to);
             if goal.holds(&carried, &next.moved) {
                 found = Some(next);
@@ -152,15 +196,19 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
     }
     let checked_text = match &found {
         Some(route) if route.by.is_empty() => "The parts are out as the design has them.".to_string(),
-        Some(_) => "Every leg of the route was checked as inspect.removal_path checks it.".to_string(),
+        Some(route) => {
+            format!("Every leg of the route was checked as inspect.removal_path checks it.{}", not_checked(&sweep, &route.intended))
+        }
         None => {
             let open =
                 if unsettled > 0 { format!(" {unsettled} legs were not settled, and no route was looked for over them.") } else { String::new() };
             format!(
-                "{ended}, and none was found that takes the parts out. That is not a proof that there is none: other or shorter legs, or more of them, may do it.{open}"
+                "{ended}, and none was found that takes the parts out. That is not a proof that there is none: other or shorter legs, or more of them, may do it.{open}{}",
+                not_checked(&sweep, &[])
             )
         }
     };
+    let intended = found.as_ref().map(|route| route.intended.to_vec()).unwrap_or_default();
     let route = found.as_ref().map(|route| route.by.iter().filter_map(|&k| given.get(k).cloned()).collect());
     Ok(FoundRemovalPath {
         result: if found.is_some() { SearchOutcome::Found } else { SearchOutcome::Undecided },
@@ -173,6 +221,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
         checked: checked_text,
         kept_joints: check.kept.iter().map(|kept| kept.named.clone()).collect(),
         released_joints: check.released.clone(),
+        intended,
         measurements,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         param_warnings: Vec::new(),
