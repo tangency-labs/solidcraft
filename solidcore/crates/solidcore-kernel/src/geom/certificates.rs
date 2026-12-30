@@ -135,6 +135,10 @@ pub enum Proof {
     /// form (`surface::procedural_blend::convert`), as a verdict: asked of each such face
     /// whenever its body is written to its record.
     TorusForm = 12,
+    /// One span of a blend's definition, between two of its seeds' stations, proved with room when
+    /// the round was built (`blend::fillet_section::recertify`'s `remember_spans`): what a reader
+    /// of the round's record takes for a net a rounding off the one proved then.
+    BlendSpanWithRoom = 13,
 }
 
 /// The kernel's store of answers (see the module documentation).

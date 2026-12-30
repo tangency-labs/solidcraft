@@ -1944,6 +1944,7 @@ pub struct WorkCounters {
     ball_certified_roots: Cell<u64>,
     curved_edge_runs: Cell<u64>,
     blends_recertified: Cell<u64>,
+    blend_spans_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
     boundary_vertices_classified: Cell<u64>,
@@ -2429,6 +2430,15 @@ impl WorkCounters {
     #[must_use]
     pub fn blends_recertified(&self) -> u64 {
         self.blends_recertified.get()
+    }
+
+    /// Spans of procedural blends' nets certified again against their definitions
+    /// (`blend::fillet_section::recertify`): not one whose bound the round's build left
+    /// ([`crate::geom::certificates::Proof::BlendSpanWithRoom`]). Not the fork's (a test's witness
+    /// that a round read back is not proved whole once more, #11848).
+    #[must_use]
+    pub fn blend_spans_recertified(&self) -> u64 {
+        self.blend_spans_recertified.get()
     }
 
     /// Face vertices a curve being classified on a face is solved against (the drops of
@@ -2998,6 +3008,7 @@ impl WorkCounters {
         self.line_boxes_dropped_across.set(0);
         self.curved_edge_runs.set(0);
         self.blends_recertified.set(0);
+        self.blend_spans_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
         self.boundary_vertices_classified.set(0);
@@ -3595,6 +3606,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -3709,6 +3721,7 @@ impl WorkCounters {
             ball_certified_roots,
             curved_edge_runs,
             blends_recertified,
+            blend_spans_recertified,
             vertex_drops,
             seam_tests,
             boundary_vertices_classified,
@@ -3987,6 +4000,12 @@ impl WorkCounters {
     pub(crate) fn add_curved_edge_run(&self) {
         self.curved_edge_runs
             .set(self.curved_edge_runs.get().saturating_add(1));
+    }
+
+    /// Counts one span of a procedural blend's net certified again.
+    pub(crate) fn add_blend_span_recertified(&self) {
+        self.blend_spans_recertified
+            .set(self.blend_spans_recertified.get().saturating_add(1));
     }
 
     /// Counts one procedural blend recertified as its record's face got it back.

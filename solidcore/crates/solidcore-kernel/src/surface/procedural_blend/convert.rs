@@ -33,6 +33,7 @@ use super::{BlendDefinitionInput, BlendRef, ProceduralBlend, BLEND_MAX_DEPTH};
 use crate::blend::blend_corner::mixed::algebra::{Crv, Side};
 use crate::blend::blend_setback::{Face, FaceKind, Round};
 use crate::blend::fillet_exact::class::{classify_supports, BlendSpine, ClassInputs};
+use crate::blend::fillet_section::recertify::recertify_on_known_spans;
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
@@ -1292,7 +1293,7 @@ fn recertify_remembered(
             ));
         }
         k.work_counters.add_blend_recertified();
-        let proved = pb.recertify(k);
+        let proved = recertify_on_known_spans(k, pb);
         if let (Some(key), Err(SolidError::InvalidInput { .. })) = (refusal, &proved) {
             certificates::lock(k).refuse(key);
         }
