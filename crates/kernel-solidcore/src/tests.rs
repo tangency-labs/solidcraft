@@ -7352,30 +7352,44 @@ fn offset_the_smooth_walls_of_a_twisted_slot() {
         (made, m)
     };
     let d = 0.5;
+    // Each face of the moved part names the face it was, and lies where that face was moved to: a
+    // point in the middle of the old face is its own distance from the new one, and from no other.
+    let middle: Vec<[f64; 3]> = all
+        .iter()
+        .map(|&f| {
+            let (_, c) = slot.face_centroid(f).unwrap().unwrap();
+            slot.closest_to_point(&[f], &[], [c.x, c.y, c.z]).unwrap().unwrap().to
+        })
+        .collect();
+    let follows = |made: &Body, faces: &[usize], d: f64| {
+        let mut seen: Vec<usize> = Vec::new();
+        for (i, face) in made.history().unwrap().faces.iter().enumerate() {
+            let [crate::history::FaceOrigin::Face { operand: 0, face: old }] = face.origins[..] else { panic!("{:?}", face.origins) };
+            let near = made.closest_to_point(&all, &[], middle[old]).unwrap().unwrap();
+            let far = if faces.contains(&old) { d.abs() } else { 0.0 };
+            assert!((near.distance - far).abs() < 1e-6, "{faces:?} by {d}: face {i} from {old}, {}", near.distance);
+            let own = made.closest_to_point(&[i], &[], middle[old]).unwrap().unwrap();
+            assert!((own.distance - far).abs() < 1e-6, "{faces:?} by {d}: face {i} isn't face {old}, {}", own.distance);
+            seen.push(old);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, all, "{faces:?} by {d}: each face comes from its own");
+    };
     let (out, wide) = moved(&walls, d);
-    let (_, slim) = moved(&walls, -d);
+    let (inward, slim) = moved(&walls, -d);
     let twice = (wide.volume - slim.volume) / (2.0 * d * (before.area - ends));
     assert!((twice - 1.0).abs() < 1e-4, "{twice}");
     let bend = (wide.volume + slim.volume - 2.0 * before.volume) / (2.0 * PI * d * d * height);
     assert!((1.0..1.01).contains(&bend), "{bend}");
-    let origins = &out.history().unwrap().faces;
-    let from: Vec<usize> = origins
-        .iter()
-        .flat_map(|f| &f.origins)
-        .filter_map(|o| if let crate::history::FaceOrigin::Face { face, .. } = o { Some(*face) } else { None })
-        .collect();
-    assert_eq!(
-        {
-            let mut from = from.clone();
-            from.sort_unstable();
-            from
-        },
-        all,
-        "each face comes from its own"
-    );
-    for d in [d, -d] {
-        let (_, on_all) = moved(&all, d);
+    follows(&out, &walls, d);
+    follows(&inward, &walls, -d);
+    // A cut can leave edges in pieces (by -0.1 already where the walls alone are picked), which are
+    // joined again: `moved` counts the 12.
+    follows(&moved(&walls, -0.1).0, &walls, -0.1);
+    for d in [d, -d, -0.1] {
+        let (made, on_all) = moved(&all, d);
         assert!((on_all.bbox.max.z - (height + d)).abs() < 1e-6 && (on_all.bbox.min.z + d).abs() < 1e-6, "{:?}", on_all.bbox);
+        follows(&made, &all, d);
     }
 }
 
