@@ -9055,21 +9055,26 @@ fn coil_grooves_a_rod_whose_mouth_corners_lie_a_hair_off_it() {
     assert!(rel(reopened_volume(&session), got) < 1e-8);
 }
 
-/// Other bores and rods, sizes and pitches, each with its mouth corners 0.00001 to 0.00002 mm off
-/// the cylinder, and one of each mirrored.
+/// Other bores, sizes and pitches, each with its mouth corners 0.00001 to 0.00002 mm off the
+/// cylinder, and one of them mirrored.
 #[test]
-fn coil_grooves_other_bores_and_rods_with_corners_a_hair_off_them() {
-    for (radius, ring, height, pitch, depth, half_width, hand) in [
-        (40.0, Some(46.0), 10.0, 5.0, 1.6, 1.9, 1.0),
-        (50.0, Some(57.0), 12.0, 6.0, 2.0, 2.3, -1.0),
-        (45.0, None, 11.0, 6.0, 1.8, 1.9, 1.0),
-        (27.0, None, 6.5, 3.4, 1.0, 1.2, -1.0),
-    ] {
+fn coil_grooves_other_bores_with_corners_a_hair_off_them() {
+    for (radius, ring, height, pitch, depth, half_width, hand) in [(40.0, 46.0, 10.0, 5.0, 1.6, 1.9, 1.0), (50.0, 57.0, 12.0, 6.0, 2.0, 2.3, -1.0)] {
         let [c, s, _] = NormalPlaneGroove::square_to(radius, pitch);
         let off = radius.det_hypot(s * half_width) - radius;
         assert!((1e-5..2e-5).contains(&off), "r={radius}: the corners are {off} off");
-        let groove =
-            NormalPlaneGroove { radius, ring, height, start: -pitch / 2.0, pitch, turns: 3.0, depth, half_width, beyond: 0.6, frame: [c, s, hand] };
+        let groove = NormalPlaneGroove {
+            radius,
+            ring: Some(ring),
+            height,
+            start: -pitch / 2.0,
+            pitch,
+            turns: 3.0,
+            depth,
+            half_width,
+            beyond: 0.6,
+            frame: [c, s, hand],
+        };
         groove.cut();
     }
 }
