@@ -556,8 +556,9 @@ fn an_edit_a_kept_body_ignores_says_so() {
     crate::wait_for_kept_designs();
 }
 
-/// The same after a save and an open, with nothing to undo. What the user put on the kept body
-/// (a new name, a material, a hole drilled in it) stays with the rebuilt one.
+/// The same after a save and an open, with nothing to undo: the open says the body is still kept
+/// (#44924). What the user put on the kept body (a new name, a material, a hole drilled in it) stays
+/// with the rebuilt one.
 #[test]
 fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched() {
     let dir = tempfile::tempdir().unwrap();
@@ -576,7 +577,8 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
 
     let mut s = Session::default();
     let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(warnings(&reply).is_empty(), "this build's own model: {reply}");
+    let said = warnings(&reply);
+    assert!(!said.contains("came out differently") && said.contains("Plate is shown as it was saved"), "this build's own model: {reply}");
     assert!(s.undo.is_empty());
     let kept = s.kept_as_saved();
     assert_eq!((kept.len(), kept[0].base, kept[0].body.as_str(), kept[0].rebuilt.as_str()), (1, base, "Plate", "Block"));

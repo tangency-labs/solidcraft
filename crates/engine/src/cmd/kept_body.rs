@@ -13,7 +13,7 @@ use solidcraft_doc::face_anchor::KeptFace;
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody, ModelState};
 
 use super::CommandSpec;
-use super::open_saved_model::{REMOVE_OTHERS, difference, lies_in, same_faces};
+use super::open_saved_model::{REMOVE_OTHERS, difference, lies_in, same_faces, works_on};
 use crate::params::bad;
 use crate::schema::edit::{TimelineUseRebuiltParams, TimelineUseRebuiltResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -119,6 +119,11 @@ struct Hidden {
     pieces: Vec<Piece>,
     /// The body is what they build, not a stand-in for a result the file left out.
     known: bool,
+    /// Those of them that fail and may work on the rebuilt body or its pieces: they name one of
+    /// them, or no body at all (they work on the one their picks are found on). The saved body may
+    /// still have their work, so one taken out (deleted or suppressed) is an edit the body shown
+    /// ignores, though it changes nothing they build. None where no rebuilt body is taken away.
+    failing: Vec<u64>,
 }
 
 /// Which pieces cut off a rebuilt body are not hidden with it. Kept while the cut is suppressed or
@@ -583,10 +588,17 @@ impl Session {
             }
             let shown = self.model.state();
             let known = !earlier.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.is_unkept());
+            let on_hidden = |r: &&solidcraft_doc::FeatureResult| {
+                let Some(f) = self.doc.feature(r.id) else { return false };
+                let named = works_on(&f.kind, &self.model.state_before(r.id));
+                named.is_empty() || named.iter().any(|name| listed.contains(&name.as_str()))
+            };
+            let failed = |r: &&solidcraft_doc::FeatureResult| k.remove.is_some() && !r.skipped && r.error.is_some();
             let now = Hidden {
                 inputs,
                 pieces: pieces_of(&state, &listed),
-                bodies: listed.into_iter().filter_map(|name| state.body(name)).cloned().collect(),
+                failing: earlier.iter().filter(failed).filter(on_hidden).map(|r| r.id).collect(),
+                bodies: listed.iter().filter_map(|name| state.body(name)).cloned().collect(),
                 names: state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).collect(),
                 known,
             };
@@ -600,7 +612,8 @@ impl Session {
             let same = seen.known
                 && now.known
                 && seen.bodies.len() == now.bodies.len()
-                && seen.bodies.iter().all(|a| difference(a, now.bodies.iter().find(|b| b.name == a.name)).is_none());
+                && seen.bodies.iter().all(|a| difference(a, now.bodies.iter().find(|b| b.name == a.name)).is_none())
+                && seen.failing.iter().all(|id| now.failing.contains(id));
             let name = shown_name(&kept, k).to_string();
             if same {
                 continue;
@@ -860,6 +873,25 @@ pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String
             None => json!(text),
         });
     }
+}
+
+/// What `doc.open` says of the bodies the design was saved with kept as they were saved (their base
+/// features `saved_with`; one the open keeps itself it says itself): each one shown, with a rebuilt
+/// one to use, is still kept, and Use Rebuilt Body still shows the rebuilt one.
+pub(crate) fn said_on_open(s: &Session, saved_with: &[u64]) -> Vec<String> {
+    let kept = kept_as_saved(&s.doc);
+    let mut said = Vec::new();
+    for (at, k) in kept.iter().enumerate() {
+        // One a later pair takes away is not shown.
+        let again = kept.iter().skip(at + 1).any(|later| later.remove.is_some() && later.rebuilt == k.body);
+        let shown = !again && s.model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none());
+        let Some(base) = s.doc.feature(k.base).filter(|_| shown && k.remove.is_some() && saved_with.contains(&k.base)) else { continue };
+        said.push(format!(
+            "{} is shown as it was saved. The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Use Rebuilt Body shows the rebuilt one instead",
+            k.body, base.name
+        ));
+    }
+    said
 }
 
 /// Take out of a reply's `errors` what the Remove feature of a kept body gave before its list was

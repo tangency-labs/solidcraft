@@ -2062,7 +2062,7 @@ fn reached(doc: &Document, model: &solidcraft_doc::Model, feature: u64) -> BTree
 }
 
 /// The bodies a step of kind `kind` works on in `state`, by name or by the features that made them.
-fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
+pub(super) fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
     let mut names = kind.input_bodies();
     if let FeatureKind::Combine { tool_features: by, .. }
     | FeatureKind::BoundaryFill { tool_features: by, .. }

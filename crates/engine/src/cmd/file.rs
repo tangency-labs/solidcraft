@@ -3548,8 +3548,11 @@ fn opened_design(
         Vec::new()
     };
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
+    let saved_with: Vec<u64> = super::kept_body::kept_as_saved(&s.doc).iter().map(|k| k.base).collect();
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
     let as_saved = kept.is_empty();
+    // A body the design was saved with kept as saved is still kept: said as well, as when it was kept.
+    let still_kept = super::kept_body::said_on_open(s, &saved_with);
     // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
     // all the same.
     let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
@@ -3590,6 +3593,7 @@ fn opened_design(
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
                 .chain(kept)
+                .chain(still_kept)
                 .chain(kernel)
                 .collect(),
             stale_lock,
