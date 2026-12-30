@@ -1573,13 +1573,15 @@ pub(crate) fn request_in_unit(s: &solidcraft_engine::Session, d: &Dialog) -> Res
         return request(d);
     }
     let written = |label: &str, text: &str| -> Result<Option<String>, String> {
-        if text.trim().is_empty() || crate::ui_kit::parse_number(text).is_some() {
+        // (the panel's own `parse_number` takes `1/4` for a number too; the command does not)
+        if text.trim().is_empty() || solidcraft_engine::doc::expr::is_bare_number(text) {
             return Ok(None);
         }
         let given = s.typed_length_text(text.trim());
         given.map(Some).ok_or_else(|| format!("{label}: write the unit of each length in `{}`, as in `1 {unit}`", text.trim()))
     };
-    // the intermittent lengths' pitch is put together from two boxes, so those are written first
+    // the intermittent lengths' pitch is put together from two boxes, so those are written first; the
+    // panel counts the lengths by what it reads as numbers, `1/4` too, and writes their unit itself
     let mut d = d.clone();
     if state.panel.spans
         && state.panel.extent_built()
@@ -1587,7 +1589,9 @@ pub(crate) fn request_in_unit(s: &solidcraft_engine::Session, d: &Dialog) -> Res
     {
         let p = &mut state.panel;
         for (label, text) in [("Length", &mut p.span_length), ("Gap", &mut p.span_gap), ("Pitch", &mut p.span_pitch)] {
-            if let Some(given) = written(label, text)? {
+            if crate::ui_kit::parse_number(text).is_none()
+                && let Some(given) = written(label, text)?
+            {
                 *text = given;
             }
         }
