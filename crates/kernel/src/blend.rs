@@ -878,14 +878,14 @@ fn rolls_on_neither(
 }
 
 /// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, touches
-/// `c` itself and not only its plane past its outline: whether an edge of the round that runs along `c`'s edge
-/// comes within `LINEAR_TOL` of `c`. The round's other edges there lie on the other face or its end. `false`
-/// where the round has no history to tell its faces by.
+/// `c` itself and not only its plane past its outline: whether an edge of the round has both its ends within
+/// `LINEAR_TOL` of `c`. Only the contact line has: the arcs at the round's two ends come down to it from the
+/// other face, and the round's far edge lies on that face or its end. `false` where the round has no history to
+/// tell its faces by.
 fn touches_carried_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, rounded: &Traced) -> Result<bool> {
     use crate::history::FaceOrigin;
     let Some(from) = &rounded.from else { return Ok(false) };
     let Some(face) = body.scx_held()?.ids().face_index(c.face) else { return Ok(false) };
-    let along = of_scx(c.along);
     let made = rounded.body.scx()?;
     for (i, f) in from.faces.iter().enumerate() {
         if !f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
@@ -893,14 +893,9 @@ fn touches_carried_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, round
         }
         for u in made.face(rounded.body.face_id(i)?).into_iter().flat_map(|face| face.uses()) {
             let edge = u.edge();
-            let run = of_point(edge.end().point()) - of_point(edge.start().point());
-            // Not the arcs at the round's two ends: each comes down to the contact from the other face.
-            if run.dot(along).abs() <= 0.99 * run.length() {
-                continue;
-            }
-            let Some(at) = rounded.body.edge_index(edge.id()) else { continue };
-            let met = body.closest_to_edge_of(&[face], &[], &rounded.body, at)?;
-            if met.is_some_and(|met| met.distance <= solidcraft_geom::LINEAR_TOL) {
+            let ends = [edge.start(), edge.end()].map(|v| of_point(v.point())).map(|p| [p.x, p.y, p.z]);
+            let near = body.closest_to_points(&[face], &ends)?;
+            if near.iter().all(|n| n.is_some_and(|n| n.distance <= solidcraft_geom::LINEAR_TOL)) {
                 return Ok(true);
             }
         }
