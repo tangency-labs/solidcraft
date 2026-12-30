@@ -3472,6 +3472,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         // that asked has it in the reply instead.
                         if request.reply.is_none() {
                             crate::import_report::offer(app, &made.result);
+                            crate::incomplete_file::offer(app, &made.result);
                         }
                     }
                     if request.kind == Kind::Open {

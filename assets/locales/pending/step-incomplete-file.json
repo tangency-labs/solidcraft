@@ -1,0 +1,109 @@
+{
+  "en": {
+    "incomplete_file.title": "{name} was not complete",
+    "incomplete_file.unit": "The unit of length could not be read. Sizes are taken as millimeters. Please check one dimension.",
+    "incomplete_file.ends_in_line": "The file ends in the middle of line {line}.",
+    "incomplete_file.ends_early": "The file ends before its closing line.",
+    "incomplete_file.faces_missing": "{read} of at least {total} faces could be read.",
+    "incomplete_file.faces_read": "{read} faces could be read.",
+    "incomplete_file.open": "The part is open.",
+    "incomplete_file.not_read_one": "Not read: line {line}.",
+    "incomplete_file.not_read": "Not read: lines {lines}.",
+    "incomplete_file.not_read_first": "{count} records could not be read. The first are in lines {lines}.",
+    "incomplete_file.close": "Close"
+  },
+  "en-GB": {
+    "incomplete_file.unit": "The unit of length could not be read. Sizes are taken as millimetres. Please check one dimension."
+  },
+  "de": {
+    "incomplete_file.title": "{name} war nicht vollständig",
+    "incomplete_file.unit": "Die Längeneinheit konnte nicht gelesen werden. Die Maße gelten als Millimeter. Bitte prüfen Sie ein Maß.",
+    "incomplete_file.ends_in_line": "Die Datei endet mitten in Zeile {line}.",
+    "incomplete_file.ends_early": "Die Datei endet vor ihrer Schlusszeile.",
+    "incomplete_file.faces_missing": "{read} von mindestens {total} Flächen konnten gelesen werden.",
+    "incomplete_file.faces_read": "{read} Flächen konnten gelesen werden.",
+    "incomplete_file.open": "Das Teil ist offen.",
+    "incomplete_file.not_read_one": "Nicht gelesen: Zeile {line}.",
+    "incomplete_file.not_read": "Nicht gelesen: Zeilen {lines}.",
+    "incomplete_file.not_read_first": "{count} Einträge konnten nicht gelesen werden. Die ersten stehen in den Zeilen {lines}.",
+    "incomplete_file.close": "Schließen"
+  },
+  "ar": {
+    "incomplete_file.title": "{name} غير مكتمل",
+    "incomplete_file.unit": "تعذّرت قراءة وحدة الطول. اعتُبرت القياسات بالمليمتر. يُرجى التحقق من بُعد واحد.",
+    "incomplete_file.ends_in_line": "ينتهي الملف في منتصف السطر {line}.",
+    "incomplete_file.ends_early": "ينتهي الملف قبل سطره الختامي.",
+    "incomplete_file.faces_missing": "أمكنت قراءة {read} من أصل {total} وجهًا على الأقل.",
+    "incomplete_file.faces_read": "عدد الأوجه المقروءة: {read}.",
+    "incomplete_file.open": "القطعة مفتوحة.",
+    "incomplete_file.not_read_one": "لم يُقرأ: السطر {line}.",
+    "incomplete_file.not_read": "لم تُقرأ: الأسطر {lines}.",
+    "incomplete_file.not_read_first": "سجلات تعذّرت قراءتها: {count}. أولها في الأسطر {lines}.",
+    "incomplete_file.close": "إغلاق"
+  },
+  "he": {
+    "incomplete_file.title": "{name} לא היה שלם",
+    "incomplete_file.unit": "לא ניתן היה לקרוא את יחידת האורך. המידות נחשבות למילימטרים. נא לבדוק מידה אחת.",
+    "incomplete_file.ends_in_line": "הקובץ מסתיים באמצע שורה {line}.",
+    "incomplete_file.ends_early": "הקובץ מסתיים לפני שורת הסיום שלו.",
+    "incomplete_file.faces_missing": "נקראו {read} מתוך {total} פאות לפחות.",
+    "incomplete_file.faces_read": "פאות שנקראו: {read}.",
+    "incomplete_file.open": "החלק פתוח.",
+    "incomplete_file.not_read_one": "לא נקראה: שורה {line}.",
+    "incomplete_file.not_read": "לא נקראו: שורות {lines}.",
+    "incomplete_file.not_read_first": "רשומות שלא ניתן היה לקרוא: {count}. הראשונות בשורות {lines}.",
+    "incomplete_file.close": "סגירה"
+  },
+  "ja": {
+    "incomplete_file.title": "{name} は不完全でした",
+    "incomplete_file.unit": "長さの単位を読み取れませんでした。サイズはミリメートルとして扱われます。寸法を1つ確認してください。",
+    "incomplete_file.ends_in_line": "ファイルは {line} 行目の途中で終わっています。",
+    "incomplete_file.ends_early": "ファイルは終了行の前で終わっています。",
+    "incomplete_file.faces_missing": "少なくとも {total} 面のうち {read} 面を読み取れました。",
+    "incomplete_file.faces_read": "{read} 面を読み取れました。",
+    "incomplete_file.open": "パーツは開いています。",
+    "incomplete_file.not_read_one": "読み取れなかった行: {line}",
+    "incomplete_file.not_read": "読み取れなかった行: {lines}",
+    "incomplete_file.not_read_first": "{count} 件のレコードを読み取れませんでした。最初のものは {lines} 行目にあります。",
+    "incomplete_file.close": "閉じる"
+  },
+  "ko": {
+    "incomplete_file.title": "{name} 파일이 완전하지 않습니다",
+    "incomplete_file.unit": "길이 단위를 읽을 수 없습니다. 크기는 밀리미터로 처리됩니다. 치수 하나를 확인하세요.",
+    "incomplete_file.ends_in_line": "파일이 {line}번째 줄 중간에서 끝납니다.",
+    "incomplete_file.ends_early": "파일이 마지막 줄 전에 끝납니다.",
+    "incomplete_file.faces_missing": "최소 {total}개 면 중 {read}개를 읽었습니다.",
+    "incomplete_file.faces_read": "{read}개 면을 읽었습니다.",
+    "incomplete_file.open": "부품이 열려 있습니다.",
+    "incomplete_file.not_read_one": "읽지 못함: {line}번째 줄.",
+    "incomplete_file.not_read": "읽지 못함: {lines}번째 줄.",
+    "incomplete_file.not_read_first": "레코드 {count}개를 읽을 수 없습니다. 처음 항목은 {lines}번째 줄에 있습니다.",
+    "incomplete_file.close": "닫기"
+  },
+  "vi": {
+    "incomplete_file.title": "{name} không đầy đủ",
+    "incomplete_file.unit": "Không đọc được đơn vị độ dài. Kích thước được tính bằng milimét. Vui lòng kiểm tra một kích thước.",
+    "incomplete_file.ends_in_line": "Tệp kết thúc giữa dòng {line}.",
+    "incomplete_file.ends_early": "Tệp kết thúc trước dòng cuối của nó.",
+    "incomplete_file.faces_missing": "Đọc được {read} trong ít nhất {total} mặt.",
+    "incomplete_file.faces_read": "Đọc được {read} mặt.",
+    "incomplete_file.open": "Chi tiết bị hở.",
+    "incomplete_file.not_read_one": "Không đọc được: dòng {line}.",
+    "incomplete_file.not_read": "Không đọc được: các dòng {lines}.",
+    "incomplete_file.not_read_first": "Không đọc được {count} bản ghi. Các bản ghi đầu tiên ở dòng {lines}.",
+    "incomplete_file.close": "Đóng"
+  },
+  "zh": {
+    "incomplete_file.title": "{name} 不完整",
+    "incomplete_file.unit": "无法读取长度单位。尺寸按毫米处理。请检查一个尺寸。",
+    "incomplete_file.ends_in_line": "文件在第 {line} 行中间结束。",
+    "incomplete_file.ends_early": "文件在结束行之前终止。",
+    "incomplete_file.faces_missing": "至少 {total} 个面中读取了 {read} 个。",
+    "incomplete_file.faces_read": "读取了 {read} 个面。",
+    "incomplete_file.open": "零件是开放的。",
+    "incomplete_file.not_read_one": "未读取：第 {line} 行。",
+    "incomplete_file.not_read": "未读取：第 {lines} 行。",
+    "incomplete_file.not_read_first": "{count} 条记录无法读取。最前面的位于第 {lines} 行。",
+    "incomplete_file.close": "关闭"
+  }
+}

@@ -48,6 +48,8 @@ pub(crate) struct Written {
     pub representations: Vec<Value>,
     /// Original STEP ids, never the ids of the split components.
     pub step_tasks: Vec<Value>,
+    /// What a damaged file lost, as `file.insert_step` replies it.
+    pub incomplete: Option<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -101,6 +103,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         surface_bodies: surface_bodies.clone(),
         representations: representations.clone(),
         step_tasks: imported["step_tasks"].as_array().cloned().unwrap_or_default(),
+        incomplete: imported.get("incomplete").cloned(),
         assembly: false,
     };
 
@@ -827,6 +830,9 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     }
     if !written.step_tasks.is_empty() {
         reply["step_tasks"] = json!(written.step_tasks);
+    }
+    if let Some(lost) = &written.incomplete {
+        reply["incomplete"] = lost.clone();
     }
     if !written.representations.is_empty() {
         reply["representations"] = json!(written.representations);

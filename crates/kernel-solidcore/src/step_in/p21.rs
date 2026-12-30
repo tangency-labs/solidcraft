@@ -40,6 +40,14 @@ pub fn parse(text: &str) -> Result<Exchange, String> {
     solidcore_step::p21::parse_with_max_bytes(text, watch, max_bytes()).map_err(String::from)
 }
 
+/// [`parse`] for an import, which also takes a damaged text: its whole records, with what it lost
+/// ([`solidcore_step::p21::parse_whole_records`], #39295). `None` for a text [`parse`] reads.
+pub fn parse_whole_records(text: &str) -> Result<(Exchange, Option<solidcore_step::p21::Damage>), String> {
+    let watch = crate::watch::current().map(Watched);
+    let watch = watch.as_ref().map(|w| w as &dyn solidcore_step::p21::Progress);
+    solidcore_step::p21::parse_whole_records(text, watch, max_bytes()).map_err(String::from)
+}
+
 /// Check AP242 uncertainty names on the final export, under the same memory,
 /// size and cancellation limits as an import. No topology needs rebuilding.
 ///
