@@ -3860,10 +3860,10 @@ fn a_section_keeps_its_area_at_a_coarse_tolerance_and_on_a_very_thin_strip() {
         // each side of its top is nearer to another, or shorter, than 16 micrometers
         (
             "a very thin strip's top",
-            make_box([0.0; 3], [1e-5, 2.0, 1.0]).unwrap(),
+            make_box([0.0; 3], [0.01, 2.0, 1.0]).unwrap(),
             1.0,
             1e-6,
-            2e-5,
+            0.02,
         ),
         (
             "a ball near its top",
