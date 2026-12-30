@@ -35,6 +35,29 @@ fn refused(s: &mut Session, p: Value) -> String {
     s.execute(CMD, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"))
 }
 
+#[test]
+fn a_shaded_view_missing_a_chosen_part_refuses_export_before_writing() {
+    let folder = Folder::new("drawing-export-tessellation");
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        for format in ["svg", "dxf", "pdf", "png"] {
+            let path = folder.path(&format!("sheet.{format}"));
+            let why = refused(&mut s, json!({"sheet": ids::encode(sheet), "format": format, "path": path}));
+            assert!(why.contains(&ids::encode(view)) && why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+            assert!(!std::path::Path::new(&path).exists());
+        }
+    }
+}
+
+#[test]
+fn a_failed_part_hidden_in_the_view_does_not_block_export() {
+    let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(true);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"hide_bodies": [{"body": "Broken"}]}}));
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    assert_eq!(reply["views"][0]["status"], "drawn");
+    assert!(reply["svg"].as_str().unwrap().contains("<image"));
+}
+
 /// The scene of sheet `sheet` of the drawing open, built at once.
 fn sheet_scene(s: &Session, sheet: u64) -> solidcraft_geom::paper::Scene {
     let d = s.drawing("test").unwrap().clone();
@@ -1056,7 +1079,7 @@ fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize
         let section = drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
         let source = shown(s);
         let (set, extents) = measured(&source, &section).unwrap();
-        let frame = view_frame(&section, &extents.model, cad_values::Vec2::ZERO, "test").unwrap();
+        let frame = view_frame(&section, &extents, cad_values::Vec2::ZERO, "test").unwrap();
         let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
         assert_eq!(hatch.bodies.len(), 1);
         assert_eq!(hatch.bodies[0].regions.len(), 1);
@@ -1262,6 +1285,66 @@ fn a_sheet_with_an_offset_section_keeps_a_jog_beside_an_uncut_front_wall() {
         assert_eq!(upright.len(), expected_x.len(), "block y-width {width}: {upright:?}");
         assert!(upright.iter().zip(expected_x).all(|(a, b)| (a - b).abs() < EPS), "block y-width {width}: {upright:?}");
     }
+}
+
+/// Sections that show their cut faces alone (#37702) reach every vector export as the sheet draws them:
+/// on the 80 x 16 x 10 mm bar at 1:1, the four sides of the revolved 16 x 10 mm face about its line and
+/// of the removed one at its place, both hatched, with none of the bar behind either. SVG is the scene
+/// as written; the DXF holds each side where it lies on the sheet, the revolved ones on the thin layer;
+/// the PDF gains a stroke for each side and hatch line.
+#[test]
+fn a_sheet_with_cut_only_sections_exports_their_faces() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_io::DxfShape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 16, "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let named = ids::encode(sheet);
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": named, "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let strokes = |s: &mut Session| {
+        let pdf = exported(s, json!({"sheet": named, "format": "pdf"}));
+        pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count()
+    };
+    let before = strokes(&mut s);
+    let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "revolved"}));
+    let drawn = |s: &Session, view: &Value| {
+        let id = ids::decode(view["view"].as_str().unwrap()).unwrap();
+        let scene = sheet_scene(s, sheet);
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        group.items.iter().filter(|item| matches!(item, Item::Stroke { .. })).count()
+    };
+    let one = drawn(&s, &revolved);
+    assert!(one > 4, "four sides and hatching: {one}");
+    // Revolved, it has no letter and no cutting line, so its own strokes are all that is new.
+    assert_eq!(strokes(&mut s), before + one);
+
+    let place = json!({"at": [320, 100]});
+    let removed = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "removed", "place": place}));
+    assert_eq!(drawn(&s, &removed), one, "the same face, hatched the same way");
+    let reply = run(&mut s, CMD, json!({"sheet": named}));
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+    for view in reply["views"].as_array().unwrap() {
+        assert_eq!(view["status"], "drawn", "{view}");
+    }
+
+    let dxf = exported(&mut s, json!({"sheet": named, "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let sides = |low: [f64; 2], high: [f64; 2]| {
+        let on = |v: f64, a: f64, b: f64| (v - a).abs() < 1e-6 || (v - b).abs() < 1e-6;
+        let corner = |p: solidcraft_kernel::api::Vec2| on(p.x, low[0], high[0]) && on(p.y, low[1], high[1]);
+        // Every stroke is written as a polyline, a side of the face as one of two vertices.
+        let found = dxf.entities().iter().filter(|entry| match entry.geometry() {
+            DxfShape::Polyline { points } => points.len() == 2 && points.iter().all(|p| corner(*p)),
+            _ => false,
+        });
+        found.map(|entry| dxf.layer(entry.layer()).unwrap().name().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(sides([202.0, 143.5], [218.0, 153.5]), vec!["THIN"; 4]);
+    let wide = sides([312.0, 95.0], [328.0, 105.0]);
+    assert!(wide.len() == 4 && wide.iter().all(|layer| layer != "THIN"), "{wide:?}");
 }
 
 struct ShallowBlindSectionCase<'a> {
@@ -3272,6 +3355,38 @@ fn the_same_drawing_made_again_exports_the_same_bytes() {
     let first = export();
     // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
     for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// The same holds for all that is drawn on the views and the sheet: marks, dimensions, labels, notes
+/// and tables have random ids too.
+#[test]
+fn a_dimensioned_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for x in [-15, 0, 15] {
+                run(s, "solid.cylinder", json!({"diameter": 5, "height": 24, "base": [x, 4, -4], "operation": "cut"}));
+            }
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 4], [30, 4]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            run(s, "drawing.auto_center_mark.set", json!({"view": top["view"], "enabled": true}));
+            run(s, "drawing.dimension.from_model", json!({"view": top["view"]}));
+            // The last two fill one box: only what they say tells them apart.
+            for (at, content) in [([60, 60], "ONE"), ([90, 60], "TWO"), ([60, 50], "88"), ([60, 50], "00")] {
+                run(s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": at, "content": content}));
+            }
+            for kind in ["parts_list", "revision"] {
+                run(s, "drawing.table.add", json!({"sheet": sheet, "kind": kind}));
+            }
+        })
+    };
+    let first = export();
+    for kind in ["dimension", "centre_mark", "note", "parts_list", "revision_table"] {
+        assert!(first.contains(&format!("data-kind=\"{kind}\"")), "the sheet has a {kind}");
+    }
+    for _ in 0..3 {
         assert_eq!(export(), first);
     }
 }

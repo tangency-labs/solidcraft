@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
     geom::prelude::*,
+    schema::surface_analysis::ZebraPattern,
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
@@ -96,8 +97,18 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
             ];
         }
-        StatusSetting::Zebra { stripes } => {
-            details.caption = Some(tr(msg!("ui.details_zebra_caption")));
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            details.caption = Some(match pattern {
+                ZebraPattern::Reflection => tr(msg!("ui.details_zebra_caption")),
+                ZebraPattern::Isophote => tr(msg!("ui.details_zebra_isophotes_caption")),
+            });
+            let options = vec![tr(msg!("ui.details_zebra_reflection")), tr(msg!("ui.details_zebra_isophotes"))];
+            let selected = usize::from(pattern == ZebraPattern::Isophote);
+            details.settings.push(field("pattern", "ui.details_zebra_pattern", DetailValue::Choice { selected, options }));
+            // A reflection has no light to place.
+            if let Some(light) = light {
+                details.settings.push(field("light", "ui.details_zebra_light", axis(light.direction)));
+            }
             details.settings.push(field("stripes", "ui.details_stripes", DetailValue::Slider { value: stripes, min: 1.0, max: 200.0 }));
         }
         StatusSetting::Accessibility { direction } => {
@@ -325,8 +336,24 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
 /// All of them are unit vectors.
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    // A short arc can look straight to the chord check in picked_axis. Use its
+    // exact axis first, oriented the same way as other round picks.
+    if let Sel::Edge { body, index, .. } = sel
+        && let Some(part) = crate::open_meshing::session_world(&app.session).body(body)
+        && !part.body.is_mesh()
+        && let solidcraft_kernel::EdgeCurveKind::Circle { axis, .. } = part.body.edge_curve_kind(*index)
+    {
+        return Some(solidcraft_engine::doc::construct::canonical_dir(*axis));
+    }
     Some(match sel {
-        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)?.normal(),
+        // A part's origin plane picked by its Browser row counts while the part's Origin folder is
+        // off, as its origin axes do.
+        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)
+            .or_else(|| {
+                let origin = feature.is_none() && app.session.doc.find_feature(name).is_none();
+                origin.then(|| app.session.origin_plane(name)).flatten()
+            })?
+            .normal(),
         Sel::Face { body, index, .. } => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, normal)) => normal,
             None => crate::dialogs::axis_of(app, sel)?.1,
@@ -350,7 +377,21 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             };
             Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
         }
-        StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            let mut params = json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}});
+            let pattern = match (id, value) {
+                ("pattern", DetailValue::Choice { selected: 1, .. }) => ZebraPattern::Isophote,
+                ("pattern", _) => ZebraPattern::Reflection,
+                _ => pattern,
+            };
+            if pattern == ZebraPattern::Isophote {
+                params["pattern"] = json!(pattern);
+                if let Some(light) = light {
+                    params["light"] = json!({"direction":if id=="light"{axis_value(value)?}else{light.direction}});
+                }
+            }
+            Some(params)
+        }
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
         // Lengths in mm, said so: a bare number would be read in the design's unit.

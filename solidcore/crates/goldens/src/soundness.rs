@@ -246,8 +246,7 @@ pub fn probe(runner: &dyn crate::UnitDiff) {
     use std::fmt::Write as _;
     let root = crate::case::repo_root();
     let names: Vec<String> = std::env::var("SC_SOUNDNESS_CASES")
-        .map(|v| v.lines().map(str::to_string).collect())
-        .unwrap_or_default();
+        .map_or_default(|v| v.lines().map(str::to_string).collect());
     let context = crate::CaseContext { root, seeds: 0 };
     let mut report = String::new();
     for case in runner.cases(&context).unwrap() {
@@ -265,10 +264,7 @@ pub fn probe(runner: &dyn crate::UnitDiff) {
                     .get("status")
                     .and_then(|s| s.first().map(|&s| s as f64))
                     .or_else(|| o.values.get("record").and_then(|r| r.first().copied())),
-                o.error
-                    .as_deref()
-                    .map(|e| format!(" error={e}"))
-                    .unwrap_or_default()
+                o.error.as_deref().map_or_default(|e| format!(" error={e}"))
             ),
             Err(e) => format!("harness error {e:?}"),
         };
