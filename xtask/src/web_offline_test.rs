@@ -525,6 +525,8 @@ const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_bo
 // to make supersession deterministic without depending on the time spent fitting.
 const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
+    // A design shown with unsaved changes stays open in its own tab, and the new one opens beside it.
+    const newDesign = () => app.execute('file.new');
     const Worker = window.Worker;
     let hold = false;
     let withheld;
@@ -584,7 +586,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         const before = body(measured);
         const kept = await app.request('document.export');
         check((await app.request('document.saved', {revision:kept.revision})).dirty === false, 'exported revision was not acknowledged');
-        await app.execute('file.new');
+        await newDesign();
         check((await app.inspect()).bodies.length === 0, 'new document must be empty');
         check((await app.request('document.import', {text:kept.text})).errors === 0, 'reopened document has feature errors');
         const reopened = await app.inspect();
@@ -606,10 +608,10 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     };
     try {
         await app.request('ui.prefs', {forms_cad_tolerance:0.05});
-        await app.execute('file.new');
+        await newDesign();
         await roundTrip();
         if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
-        await app.execute('file.new');
+        await newDesign();
         completed = 0;
         await create();
         const source = JSON.stringify(await app.execute('form.prototype.inspect'));
@@ -626,7 +628,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         await openCheck();
         await wait(async () => { await inspect(); return withheld; }, Boolean, 'expected a withheld worker reply');
         if (!(await inspect()).pending) throw new Error('withheld check is not pending');
-        await app.execute('file.new');
+        await newDesign();
         await create(); // same parameters, new document and draft identities
         await inspect();
         hold = false;
@@ -641,7 +643,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         return 'Sculpted Form save/reopen, refined Form CAD worker result, read-only source and stale-reply drain passed';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await newDesign();
     }
 })"#;
 
@@ -684,10 +686,13 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         const result = await wait(inspect, state => state.ready || state.error, 'combined preview did not settle');
         if (result.error || !result.ready) throw new Error('combined preview did not display: ' + JSON.stringify(result));
         if (JSON.stringify(await app.execute('form.prototype.inspect')) !== original) throw new Error('combined preview changed its source');
+        // This page is an editing embed: it has no tabs to keep unsaved work in, so a new design is not run over it.
+        const refused = await app.execute('file.new').then(() => '', String);
+        if (!refused.includes('unsaved changes')) throw new Error('a new design dropped unsaved work in an embed: ' + refused);
         return 'Combined Form CAD preview used a worker and preserved its source';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await app.execute('document.close', {discard: true});
     }
 })()"#;
 
@@ -759,8 +764,13 @@ const API_TEST: &str = r#"(async () => {
     await rejects(() => app.request('document.saved', {revision: kept.revision}), 'changed since');
     await rejects(() => app.request('document.import', {text: 'not a design'}), '');
     check((await app.inspect()).bodies.length === 2, 'a refused import leaves the design as it was');
-    check((await app.request('document.import', {text: kept.text})).errors === 0, 'import evaluates the kept design');
+    // This page has tabs (it is no editing embed), so the design with the second box stays open.
+    const imported = await app.request('document.import', {text: kept.text});
+    check(imported.errors === 0, 'import evaluates the kept design');
     check((await app.inspect()).bodies.length === 1, 'import puts the kept design back');
+    const besides = (await app.execute('document.list')).documents.find(d => d.document_id === imported.kept_open?.document_id);
+    check(besides?.dirty && !besides.active, 'the design with unsaved changes stays open beside it');
+    await app.request('engine.execute', {command: 'document.close', params: {discard: true}, document: besides.document_id});
     check((await app.request('document.export')).dirty === false, 'an imported design opens saved');
     const ui = await app.request('ui.inspect');
     check(ui.home === false && ui.viewport[2] > 600, 'model viewport is visible');
@@ -1028,15 +1038,25 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
     if site.is_none() {
+        // The page kept v1's large wasm.
+        check_kept_in_parts(&mut cdp, "v1")?;
+        check_unfinished_parts(&mut cdp, "v1")?;
+        check_parts_read_under_lock(&mut cdp, "v1")?;
         check_compute_bundle(&mut cdp, "v1")?;
     }
 
     // The other copy is always online, with build v2.
+    let asked = server.app_wasm.load(Ordering::SeqCst);
     let t = launch_at(&mut cdp, ELSEWHERE, "v2")?;
     let elsewhere = kept.get(1).map(|(v, n)| (cache_name(ELSEWHERE, v), n + 1)).unwrap_or_default();
     wait_for(&mut cdp, &state_js, "the other copy keeps build v2", |s| {
         s["controlled"] == true && s["kept"] == json!({ elsewhere.0.clone(): elsewhere.1 })
     })?;
+    // v2's wasm is too small to have parts; the page keeps its download of it too.
+    let asked = server.app_wasm.load(Ordering::SeqCst) - asked;
+    if site.is_none() && asked != 1 {
+        return Err(format!("app-v2.wasm was asked for {asked} times, not once (by the page)"));
+    }
     launch(&mut cdp, "v1")?;
     step("another copy at another path keeps its own build; offline, v1 still starts here", t);
 
@@ -1080,6 +1100,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     server.set(Mode::Refuse);
     step("offline: build v3 starts from the kept copy", launch(&mut cdp, "v3")?);
+    if site.is_none() {
+        // The worker kept v3's, as part of the update.
+        check_kept_in_parts(&mut cdp, "v3")?;
+    }
 
     server.set(Mode::Hang);
     let t = launch(&mut cdp, "v3")?;
@@ -1303,7 +1327,7 @@ const STATE_JS: &str = "(async () => {
     if (!k.startsWith(prefix)) continue;
     const here = async (file) => Boolean(await caches.match(new URL(file, scope).href, { cacheName: k }));
     let n = 0;
-    for (const file of BUILD_FILES.concat(marks)) if (await here(file)) n += 1;
+    for (const file of BUILD_FILES.concat(marks)) if (await here(file) || await here(`${file}~part/0`)) n += 1;
     caches_[k] = n;
     if (await here('build-complete')) complete.push(k);
     if (await here('build-retired')) retired.push(k);
@@ -1446,6 +1470,88 @@ fn check_compute_bundle(cdp: &mut Cdp, build: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A valid module that is kept in two parts (`web_offline::PART_SIZE`), as a real app's is in many:
+/// the magic bytes and version, then a custom section whose bytes don't repeat from part to part.
+fn large_wasm(build: &str) -> Vec<u8> {
+    let content = [&[build.len() as u8], build.as_bytes()].concat();
+    let content: Vec<u8> = content.into_iter().chain((0..web_offline::PART_SIZE + 1000).map(|i| (i % 251) as u8)).collect();
+    let mut wasm = b"\0asm\x01\0\0\0\0".to_vec();
+    // The section's size, in LEB128.
+    let mut size = content.len();
+    while size > 0x7f {
+        wasm.push((size & 0x7f) as u8 | 0x80);
+        size >>= 7;
+    }
+    wasm.push(size as u8);
+    wasm.extend(content);
+    wasm
+}
+
+/// Offline: the app's wasm is kept in parts, never whole (#42290), and comes back as it was built.
+fn check_kept_in_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href;
+            const kept = async (url) => Boolean(await caches.match(url));
+            const bytes = await (await fetch(at)).arrayBuffer();
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            return {{ whole: await kept(at), parts: [await kept(at + '~part/0'), await kept(at + '~part/1'), await kept(at + '~part/2')],
+                valid: WebAssembly.validate(bytes), sha256: Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('') }};
+        }})()"
+    ))?;
+    let expected = json!({ "whole": false, "parts": [true, true, false], "valid": true, "sha256": web_offline::sha256(&large_wasm(build)) });
+    if result != expected {
+        return Err(format!("app-{build}.wasm offline: {result}, not {expected}"));
+    }
+    Ok(())
+}
+
+/// Offline: parts of a build that isn't complete are never answered with, as some may be missing.
+fn check_unfinished_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href, mark = new URL('build-complete', location.href).href;
+            const names = await caches.keys();
+            const name = (await Promise.all(names.map(async (n) => (await caches.match(at + '~part/0', {{ cacheName: n }})) && n))).find(Boolean);
+            const cache = await caches.open(name), complete = await cache.match(mark);
+            await cache.delete(mark);
+            const answered = await fetch(at).then((r) => r.ok, () => false);
+            await cache.put(mark, complete);
+            return {{ answered, again: await fetch(at).then((r) => r.ok, () => false) }};
+        }})()"
+    ))?;
+    if result != json!({ "answered": false, "again": true }) {
+        return Err(format!("app-{build}.wasm from an unfinished build: {result}"));
+    }
+    Ok(())
+}
+
+/// Offline: a build's cache can't be deleted between two parts of an answer, which would then be cut
+/// short: the worker reads them under the build's lock, so it waits for whoever holds the lock alone.
+fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href, last = at + '~part/1';
+            const names = await caches.keys();
+            const name = (await Promise.all(names.map(async (n) => (await caches.match(last, {{ cacheName: n }})) && n))).find(Boolean);
+            const cache = await caches.open(name), kept = await cache.match(last);
+            let answer;
+            await navigator.locks.request(name, async () => {{
+                await cache.delete(last);
+                answer = fetch(at).then(async (r) => r.ok && (await r.arrayBuffer()).byteLength, () => false);
+                await Promise.race([answer, new Promise((done) => setTimeout(done, 500))]);
+                await cache.put(last, kept);
+            }});
+            return await answer;
+        }})()"
+    ))?;
+    let expected = json!(large_wasm(build).len());
+    if result != expected {
+        return Err(format!("app-{build}.wasm while its build's lock was held: {result} bytes, not {expected}"));
+    }
+    Ok(())
+}
+
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
 fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
@@ -1457,7 +1563,8 @@ fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result
     write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
     // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
-    std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+    let app = if matches!(build, "v1" | "v3") { large_wasm(build) } else { b"\0asm\x01\0\0\0".to_vec() };
+    std::fs::write(dir.join(format!("app-{build}.wasm")), app).map_err(|e| e.to_string())?;
     if matches!(build, "v1" | "v3" | "v4") {
         write("compute-worker.js", loader.to_string())?;
         // As wasm-bindgen's script: `init` instantiates the wasm (the app's `main` then runs).
@@ -1550,7 +1657,7 @@ struct Server {
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
-    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for at PREFIX.
+    /// How many times the stand-in's own wasm (`app-<build>.wasm`) was asked for.
     app_wasm: Arc<AtomicUsize>,
     /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
@@ -1688,7 +1795,7 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     };
     let file = file.map(|f| if f.is_empty() { "index.html" } else { f }).filter(|f| !f.contains(".."));
     let app_wasm = file.is_some_and(|f| f.starts_with("app-") && f.ends_with(".wasm"));
-    if app_wasm && !other {
+    if app_wasm {
         seen.app_wasm.fetch_add(1, Ordering::SeqCst);
     }
     // The mode when the request comes, not when the connection was opened: Chrome opens

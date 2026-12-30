@@ -19,6 +19,7 @@
 //! | [`make_wire_edge`]              | `SmBrep::MakeWireEdge`                           |
 //! | [`make_wire_edge_vertex`]       | `SmBrep::MakeWireEdgeVertex`                     |
 //! | [`merge_brep`], [`merge_brep_with_context`] | `SmBrep::MergeBrep`                              |
+//! | [`opening_region`]              | not upstream: the `outside` of a merge that closes an opening (WR-24294) |
 //! | [`orient_trimmed_surfaces`]     | `SmBrep::OrientTrimmedSurfaces`                  |
 //! | [`squeeze_edge`]                | `SmBrep::SqueezeEdge`                            |
 //! | [`turn_to_nurbs`]               | `SmBrep::TurnToNURBS`                            |
@@ -2368,12 +2369,49 @@ pub fn merge_brep(
     )
 }
 
+/// (not upstream, WR-24294) The region of `b` its opening lies in, for
+/// [`merge_brep_with_context`]'s `outside`: the one that holds the open edges left where faces of
+/// a closed shell were deleted. Deleting a face joins the regions on its two sides and keeps the
+/// infinite or the void one ([`delete_face`]), so the faces round the opening have both sides in
+/// one region: the infinite one where the shell was the body's outer one, a cavity's where it was
+/// that cavity's. Faces that are to close the opening go into that region: put into the infinite
+/// one, their vertices share no region with a cavity's opening, and the stitch cannot glue them
+/// ([`TopologyFailure::VerticesShareNoRegion`]). `None` where no edge is open, or where the open
+/// edges lie in more than one region: the merge then takes the infinite region, as upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn opening_region(b: &Brep) -> Result<Option<RegionId>> {
+    let mut region = None;
+    for edge in p1::edges(b, None)? {
+        if !eu1::edge_is_lamina(b, edge)? {
+            continue;
+        }
+        let Some(edgeuse) = eu1::primary_edgeuse(b, edge)? else {
+            continue;
+        };
+        let Some(shell) = eu1::shell(b, edgeuse)? else {
+            continue;
+        };
+        let here = eu1::shell_region(b, shell)?;
+        match region {
+            None => region = Some(here),
+            Some(seen) if seen != here => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    Ok(region.flatten())
+}
+
 /// [`merge_brep`] with source callbacks resolved independently of the destination.
 ///
 /// `outside` (not upstream) is the region of `b` that `other`'s infinite region is
 /// mapped onto: the void the merged faces' outer sides face. `None` is `b`'s infinite
-/// region, as upstream. A fillet on the edges of a cavity passes the cavity's region,
-/// where its faces are stitched (`blend::fillet_executive::session::original_merge`).
+/// region, as upstream. Faces that close an opening in a cavity's shell go into the cavity's
+/// region ([`opening_region`]): a fillet's on the edges of a cavity
+/// (`blend::fillet_executive::session::original_merge`), and the faces rebuilt round the corners
+/// of a hollow (`offset::offset_executive::tube_pinch::corners`).
 #[allow(clippy::too_many_arguments)]
 pub fn merge_brep_with_context(
     k: &mut Kernel,
@@ -5865,6 +5903,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
     }
     // each shell's outer shell: itself, or the outer shell a void lies directly inside
     let mut outer: Vec<usize> = (0..shells.len()).collect();
+    let mut rays = shell::NestingRays::new(b);
     for (i, &s) in shells.iter().enumerate() {
         if !void.get(i).copied().unwrap_or(false) {
             continue;
@@ -5875,7 +5914,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
             if i == j || void.get(j).copied().unwrap_or(true) {
                 continue;
             }
-            let nested = shell::is_inner_shell_of(k, b, s, Some(t))?;
+            let nested = shell::is_inner_shell_of_kept(k, b, s, Some(t), &mut rays)?;
             if nested == TRUE {
                 held_by = Some(j);
                 break;
@@ -8598,6 +8637,66 @@ mod tests {
         assert!(DeleteFaceOptions::default().do_region_nesting);
     }
 
+    /// solidcraft#33240: the region an opening lies in. A block of 20 with a cavity of 8 has three
+    /// regions: the infinite one, the material and the cavity's void. No edge is open. With a wall
+    /// of the cavity deleted the material has joined the void, and the opening lies in that one:
+    /// two regions are left, and it is not the infinite one. With a face of the outside deleted
+    /// instead it is the infinite one. With one opening in each of two blocks, one in a cavity and
+    /// one outside, no single region holds them.
+    #[test]
+    fn an_opening_lies_in_the_region_of_the_shell_it_is_cut_in() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::create_box;
+
+        // the block, and a block of 5 beside it where `two`
+        let hollow_block = |k: &mut Kernel, two: bool| {
+            let block = create_box(k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+            let cavity = create_box(k, Point3::new(6.0, 6.0, 6.0), 8.0, 8.0, 8.0).unwrap();
+            let hollow = boolean_difference(k, block, cavity).unwrap();
+            if two {
+                let beside = create_box(k, Point3::new(30.0, 0.0, 0.0), 5.0, 5.0, 5.0).unwrap();
+                boolean_union(k, hollow, beside).unwrap()
+            } else {
+                hollow
+            }
+        };
+        // deletes the face square to x at `x`
+        let open_at = |k: &mut Kernel, b: &mut Brep, x: f64| {
+            let found = p1::faces(b, None).unwrap().into_iter().find(|&f| {
+                let bx = crate::query::api_queries::face_bounding_box(k, b, f, true).unwrap();
+                (bx.min().x - x).abs() < 1e-6 && (bx.max().x - x).abs() < 1e-6
+            });
+            let f = found.unwrap();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |k, b, env| {
+                let mut marks = Marks::default();
+                delete_face(k, b, env, &mut marks, f, DeleteFaceOptions::default())
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        };
+
+        let mut k = Kernel::default();
+        let mut b = hollow_block(&mut k, false);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
+        assert_eq!(opening_region(&b).unwrap(), None);
+        open_at(&mut k, &mut b, 14.0);
+        let opened = opening_region(&b).unwrap().unwrap();
+        assert_ne!(Some(opened), b.infinite_region());
+        assert_ne!(b.region(opened).unwrap().is_void(), 0);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 2);
+
+        let mut b = hollow_block(&mut k, false);
+        open_at(&mut k, &mut b, 20.0);
+        assert_eq!(opening_region(&b).unwrap(), b.infinite_region());
+
+        let mut b = hollow_block(&mut k, true);
+        open_at(&mut k, &mut b, 14.0);
+        open_at(&mut k, &mut b, 35.0);
+        assert_eq!(opening_region(&b).unwrap(), None);
+    }
+
     #[test]
     fn turn_to_nurbs_of_an_empty_brep_is_a_no_op() {
         let mut k = Kernel::default();
@@ -9421,12 +9520,12 @@ mod tests {
                     let whole = entities(&a).len() as u64;
                     // (step 2: an edit that writes nothing)
                     let asked = step(&mut ka, &mut a, 2, &mut keys_a, &mut added_a);
-                    r.geometry_writes.0 = None;
+                    r.geometry_writes.geometry = None;
                     step(&mut kr, &mut r, 2, &mut keys_r, &mut added_r).unwrap();
                     assert_eq!(asked, Some(whole));
                     assert_eq!(owners(&a), owners(&r));
                 }
-                r.geometry_writes.0 = None;
+                r.geometry_writes.geometry = None;
                 let asked = step(&mut ka, &mut a, seed, &mut keys_a, &mut added_a);
                 let walked = step(&mut kr, &mut r, seed, &mut keys_r, &mut added_r);
                 if let (Some(asked), Some(walked)) = (asked, walked) {

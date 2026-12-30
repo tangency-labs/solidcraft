@@ -204,6 +204,50 @@ pub struct Extrude {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// One profile of sketch curves or CAD edges, open or closed, turned about an axis in its plane.
+/// At most 128 curves or edges in one half-plane beside the axis. The profile may meet the axis
+/// at its ends, or along one whole side when it is closed; a curve that lies on the axis is the
+/// axis drawn beside the profile and is left out.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// The axis to turn about, as `solid.revolve` takes its own, a construction line of the
+    /// sketch included. A profile drawn in a sketch takes an axis in the sketch's plane. A
+    /// profile of CAD edges or 3D sketch curves has no such plane: it takes an edge or face, a
+    /// construction axis, X, Y, Z, `{sketch, curve}` or `{origin, dir}`. Without an axis, the
+    /// open Form keeps the one it has. `{origin, dir}` and the point of `{edge|face}` are read in
+    /// the world, as a new feature's geometry is, and kept in the Form's component. The reply's
+    /// `pipe` gives the picks of edges and faces in the world, and a stated line in that
+    /// component, as the design saves it: in a component placed elsewhere, send no axis to keep
+    /// the Form's rather than sending that line back.
+    pub axis: Option<super::types::RevolveAxis>,
+    /// Degrees, 0.001..360 either way (360). A positive angle turns a profile drawn in a sketch
+    /// out of the sketch plane towards the side the sketch's normal points, whichever way the
+    /// axis points, as `solid.revolve` does; a profile of CAD edges or 3D sketch curves turns
+    /// right-handed about the axis. 360 closes on itself.
+    pub angle: Option<f64>,
+    /// Half of the angle to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments along the profile, 1..256 (16), and at least 3 for a closed profile and for one
+    /// that meets the axis at both ends. Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments around the axis, 1..256 (16), and at least 3 for a full turn. A profile that
+    /// meets the axis takes the next multiple of 8 for a full turn, and of two for each started
+    /// quarter of a partial one. Each segment spans less than a half turn, so a profile off the
+    /// axis takes at least 2 from a half turn up. The cage has at most 1875 faces.
+    pub around: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, and above
+    /// which a profile that leaves the axis makes a pointed tip, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends of a partial turn of a closed profile (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -532,6 +576,52 @@ pub struct InterpolateReply {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct EditCurve {
+    /// The chain: edges of the Form as [a, b] point IDs that join end to end, in any order. An
+    /// open chain or a closed one (a ring).
+    pub edges: Vec<[usize; 2]>,
+    /// How many handles the curve has: 2 to 16 on an open chain, 3 to 16 on a closed one, and at
+    /// most as many as the chain has points. Omitted: the count of `positions`, else 5 on an
+    /// open chain and 6 on a closed one, or the chain's points when it has fewer. On a chain
+    /// that is its own image under the Form's symmetry: an even count where no point stays in
+    /// place, a multiple of the sectors on a ring around the axis; omitted, the nearest count
+    /// that has such places.
+    pub handles: Option<usize>,
+    /// Where the handles are (mm), one for each, in the chain's order as the reply's
+    /// `edit_curve.handles` gives them. Omitted: the handles that bring the curve nearest the
+    /// chain as it is.
+    pub positions: Option<Vec<[f64; 3]>>,
+    /// `surface` (the curve carries points of the evaluated Form) or `control` (cage points).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+    /// Put the points onto the curve, each at its place along the chain, which evens the chain
+    /// out. Omitted or false: each point keeps its offset from the curve and moves by as much
+    /// as the curve has moved at its place since it was fitted, so the fitted curve moves
+    /// nothing.
+    #[serde(default)]
+    pub on_curve: bool,
+}
+/// The curve of Edit by Curve: `edit_curve` in the reply of `form.prototype.edit_curve` and of
+/// its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EditCurveReply {
+    /// The chain's points in order, by ID.
+    pub vertices: Vec<usize>,
+    /// The chain goes on from its last point to its first.
+    pub closed: bool,
+    /// The handles the curve passes through (mm), in the chain's order.
+    pub handles: Vec<[f64; 3]>,
+    /// For each handle, the index in `vertices` of the point whose place along the chain it has.
+    pub stations: Vec<usize>,
+    /// The curve as a polyline (mm), from the first handle; a closed curve ends where it begins.
+    pub curve: Vec<[f64; 3]>,
+    /// Points of the chain that the curve does not move: frozen points and the fixed rim of a
+    /// Form Surface. A frozen point keeps its control point, as in every edit; the surface there
+    /// still follows the points moved beside it, with `points: surface` too.
+    pub held: Vec<usize>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
@@ -731,6 +821,7 @@ fn half() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
+    pub revolve: Option<Revolve>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,
@@ -739,6 +830,7 @@ pub struct ToolPreview {
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
     pub interpolate: Option<Interpolate>,
+    pub edit_curve: Option<EditCurve>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
@@ -939,6 +1031,10 @@ pub struct Reply {
     /// now passes through, how far they moved and what is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolate: Option<InterpolateReply>,
+    /// The curve of Edit by Curve, in its own reply and in its preview's: its handles, the
+    /// chain's points in order and the curve to draw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_curve: Option<EditCurveReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
