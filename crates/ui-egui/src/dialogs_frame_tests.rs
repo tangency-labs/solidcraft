@@ -4439,6 +4439,123 @@ fn frame_section_picker_opens_with_the_dialog_in_its_own_window() {
     assert_eq!(window_rect(&h.app), Some(beside), "beside the card again");
 }
 
+/// Standard steel size picker: selecting Standard mode builds members by named size (`IPE 200`,
+/// `UPN 200`, `UA 100x50x8`), Edit Feature reopens in Standard mode on the same family and size,
+/// and switching back to Custom pre-fills the size's dimensions for custom edits.
+#[test]
+fn standard_size_picker_builds_reopens_and_copies_to_custom() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    // Default stays Custom so existing behavior is unchanged.
+    assert!(!member(&mut d).standard_size);
+    let m = member(&mut d);
+    m.standard_size = true;
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "IPE 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["IPE 200"]);
+
+    // Edit Feature restores Standard mode on IPE 200, then switches to UPN 200.
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(m.standard_size);
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    assert!(m.select_standard_size("UPN 200"));
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["profile"], json!({"size": "UPN 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+
+    // Reopen on UPN 200, then verify aliases and Custom fallback.
+    let mut e2 = edit_dialog(&app, f, None).unwrap();
+    let m2 = member(&mut e2);
+    assert!(m2.standard_size);
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UPN 200"));
+    assert!(m2.select_standard_size("HE 200 A"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("HEA 200"));
+    assert!(m2.select_standard_size("L 100x50x8"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UA 100x50x8"));
+    // Switching back to Custom keeps the loaded dimensions editable.
+    m2.load_dims_from_spec(&frame::ProfileSpec::of_size(m2.selected_standard_size().unwrap()));
+    m2.standard_size = false;
+    let c = apply_commands(&app, &e2).unwrap();
+    assert_eq!(c[0].1["params"]["profile"]["kind"], json!("angle"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["height"], json!("100 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["width"], json!("50 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["thickness"], json!("8 mm"), "{}", c[0].1);
+}
+
+/// A saved member naming a standard size (`RSC 203x89`) whose saved dimensions differ from the
+/// catalogue (for example a height of 200 instead of 203.2) reopens on its plain profile with the
+/// saved dimensions, and confirming without changes keeps that height instead of replacing it from
+/// the table.
+#[test]
+fn editing_a_named_size_with_custom_saved_dimensions_keeps_them() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    app.run("frame.member", json!({"sketch": sketch_id(&app, "Frame"), "lines": &lines[..1], "profile": {"size": "RSC 203x89"}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let feat = app.session.doc_mut().feature_mut(f).unwrap();
+    if let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &mut feat.kind {
+        let mut saved = serde_json::to_value(&*profile).unwrap();
+        saved["height"] = json!("200");
+        *profile = serde_json::from_value(saved).unwrap();
+    } else {
+        panic!("expected a library frame member");
+    }
+
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(!m.standard_size, "mismatched saved dimensions must stay on the plain profile");
+    assert_eq!(frame::profile_kinds()[m.kind].kind, "channel");
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    let prof = &c[0].1["params"]["profile"];
+    assert_eq!(prof["kind"], json!("channel"), "{prof}");
+    assert!(prof.get("size").is_none(), "must not overwrite with table lookup: {prof}");
+    assert_eq!(prof["height"], json!("200 mm"), "{prof}");
+    run_all(&mut app, c);
+    let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &app.session.doc.feature(f).unwrap().kind else {
+        panic!("expected a library frame member after redefine");
+    };
+    assert_eq!(profile.dims.get("height").map(|e| e.as_str()), Some("200 mm"));
+}
+
+/// Interactive UI check: choosing Standard Size in Profile exposes Family and Size dropdowns,
+/// builds a European section (`UPN 320`), and switching back to Channel copies its dimensions for
+/// custom editing.
+#[test]
+fn standard_size_picker_switches_family_and_size_in_the_dialog() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..1].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Standard Size"}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Family"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Family:UPN (Channel)"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Size"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Size:UPN 320"}})).unwrap();
+    h.frames(3);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "UPN 320"}), "{:?}", c[0].1);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Channel"}})).unwrap();
+    h.frames(4);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"]["kind"], json!("channel"), "{:?}", c[0].1);
+    assert_eq!(c[0].1["profile"]["height"], json!("320 mm"), "{:?}", c[0].1);
+}
+
 #[test]
 fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensions() {
     use crate::frame_section_picker::SectionSource;

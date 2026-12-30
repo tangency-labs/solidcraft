@@ -1,1 +1,0 @@
-blend: a bead over a cut-out that starts at the joint's own end is refused, where it was built hanging over it
