@@ -3,7 +3,8 @@
 //! and on a touch screen that brings up the system keyboard over half the screen. While the app
 //! is used with a finger or a pen, a focused field asks for nothing until you tap it; then a
 //! value field gets the number pad under it, and any other text field the system keyboard. The
-//! pad's Keyboard key hands that field over to the system keyboard. A mouse keeps today's
+//! pad's Keyboard key hands that field over to the system keyboard, and with the `number_pad`
+//! preference off (Preferences, Pen & Touch) every tapped field gets that one. A mouse keeps today's
 //! behaviour, and so does a hardware keyboard (its keys still reach the focused field).
 //!
 //! The pad's keys reach the field as the keys they stand for, next frame, so every field edits
@@ -56,7 +57,8 @@ pub(crate) fn hold(app: &mut SolveApp, ctx: &egui::Context) {
         if tap.zip(field).is_some_and(|(p, r)| r.contains(p)) {
             s.tapped = Some(id);
         }
-        let wants_pad = s.tapped == Some(id) && s.keyboard != Some(id) && crate::ui_kit::focused_value_field(ctx) == Some(id);
+        let wants_pad =
+            app.preferences.number_pad && s.tapped == Some(id) && s.keyboard != Some(id) && crate::ui_kit::focused_value_field(ctx) == Some(id);
         if let Some(field) = field.filter(|_| wants_pad) {
             let (key, rect) = show_pad(ctx, field);
             pad = Some((rect, field));
@@ -195,5 +197,32 @@ mod tests {
         h.frames(2);
         assert!(h.output.ime.is_some() && pad_key("8").is_none(), "Keyboard: the system keyboard instead of the pad");
         assert_eq!(distance(&h).as_deref(), Some("12"), "the field kept its value and the keyboard");
+    }
+
+    /// With the number pad turned off in Preferences, a field tapped with a finger or a pen gets
+    /// the system keyboard at once and no pad (#33837).
+    #[test]
+    fn with_the_pad_turned_off_a_tapped_field_gets_the_system_keyboard() {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[50,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.prefs", json!({"value_boxes_in_view": false, "number_pad": false}));
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(8);
+        if h.app.dialog.as_ref().is_some_and(|d| d.items().is_empty()) {
+            h.step(&json!({"click": {"world": [15, 10, 0]}})).unwrap();
+        }
+        finger(&mut h);
+        crate::test_support::click(&mut h, "dialog:Distance");
+        h.frames(2);
+        assert!(h.output.ime.is_some() && pad_key("8").is_none(), "off: the system keyboard, no pad");
+        h.call("ui.prefs", json!({"number_pad": true}));
+        h.frames(2);
+        assert!(h.output.ime.is_none() && pad_key("8").is_some(), "on again: the pad");
     }
 }

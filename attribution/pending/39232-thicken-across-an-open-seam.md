@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/thicken-across-an-open-seam-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two flat sheets facing different ways, stitched with the seam between them left open and thickened by 1 mm to one side, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

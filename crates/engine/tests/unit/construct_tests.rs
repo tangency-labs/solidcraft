@@ -355,6 +355,23 @@ fn shared_attachment_pasted_with_an_offset_moves_once_with_its_copied_points() {
     }
 }
 
+/// A sketch right on an origin plane moves with the paste too: its support becomes a plane of its own.
+#[test]
+fn shared_attachment_on_an_origin_plane_moves_with_the_paste() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"}));
+    let block = s.doc.features.last().unwrap().id;
+    let aimed = run(&mut s, "sketch.create", json!({"plane":"XY","attachment":{"toward":{"vertex":[40,30,20]}}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.copy", json!({"features":[block, aimed]}));
+    let pasted = run(&mut s, "timeline.paste", json!({"translate":[100,10,5]}));
+    let copy = pasted["pasted"][1]["id"].as_u64().unwrap();
+    for (id, origin) in [(aimed, Vec3::ZERO), (copy, Vec3::new(100., 10., 5.))] {
+        let pl = s.model.state().sketch(id).unwrap().plane;
+        assert!(near(pl.origin, origin) && near(pl.x, Vec3::new(0.8, 0.6, 0.)) && near(pl.normal(), Vec3::Z), "sketch {id}: {pl:?}");
+    }
+}
+
 #[test]
 fn shared_attachment_datum_follows_a_reparented_occurrence() {
     let mut s = crate::session();
@@ -2998,6 +3015,27 @@ fn offset_plane_through_a_point_follows_the_point() {
     assert!(near(plane(&cold, "Side").origin, plane(&s, "Side").origin));
     // A distance and a point at once is refused.
     assert!(s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 5, "through": {"vertex": [0, 0, 0]}})).is_err());
+}
+
+/// #39319: an offset plane through a construction point moves with that point: when the vertex the
+/// point stands on moves, when the point is put elsewhere, and after saving and opening again.
+#[test]
+fn offset_plane_follows_its_construction_point() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
+    let point = run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}, "name": "Corner"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "through": {"construct_point": "Corner"}, "name": "Lid"}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 20.0)), "{:?}", plane(&s, "Lid"));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "50 mm"}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 50.0)), "{:?}", plane(&s, "Lid"));
+    run(&mut s, "timeline.redefine", json!({"feature": point, "command": "construct.point.vertex", "params": {"point": {"point": [5, 5, 35]}}}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 35.0)), "{:?}", plane(&s, "Lid"));
+    let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let mut cold = crate::unit::session_with_doc(restored.into());
+    cold.refresh();
+    run(&mut cold, "timeline.redefine", json!({"feature": point, "command": "construct.point.vertex", "params": {"point": {"point": [5, 5, 12]}}}));
+    assert!(near(plane(&cold, "Lid").origin, Vec3::new(0.0, 0.0, 12.0)), "{:?}", plane(&cold, "Lid"));
 }
 
 #[test]

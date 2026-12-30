@@ -369,7 +369,8 @@ fn the_visibility_reply_type_matches_the_design_s() {
             opacity.into()
         },
         disabled_occurrences: vec![vec![1, 9]],
-        // Never saved, so the reply leaves it out too.
+        // Neither the swap cue nor the isolation history is saved or part of the reply.
+        swapped: true,
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
     assert_eq!(serde_json::to_value(VisibilityState::from(&v)).unwrap(), serde_json::to_value(&v).unwrap());
