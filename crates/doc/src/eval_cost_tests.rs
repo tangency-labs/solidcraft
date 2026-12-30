@@ -18215,6 +18215,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         name_kept_by: None,
         pattern_left_out: None,
         moved: None,
+        pattern_places: None,
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,

@@ -141,6 +141,9 @@ pub(super) struct SourceTree {
     /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
     /// hides them here too (#29358).
     pub hidden: Vec<Vec<u64>>,
+    /// The design's patterns of features, for components here to follow (#44337): kept for a link of any
+    /// structure, and also when the design has no components.
+    pub patterns: Vec<solidcraft_doc::LinkedPattern>,
 }
 
 /// How a link is to keep its linked design, as a command asks.

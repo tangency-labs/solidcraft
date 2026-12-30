@@ -2,7 +2,7 @@
 //!
 //! Stores evaluated link-read metadata (`LinkRead`: warnings, repair notes, inherited body
 //! properties, design metadata, body names, content digests, and which images the design has, with
-//! digests of their pictures) outside design files under
+//! digests of their pictures, and a digest of its patterns) outside design files under
 //! [`crate::recovery::cache_dir()`], keyed by canonical read parameters, byte/face/mesh digests,
 //! app version, source commit (`solidcraft_io::source_commit_set()`), and
 //! [`solidcraft_io::import_store_identity()`] (evaluation source + kernel + platform).
@@ -35,7 +35,7 @@ fn make_private(_dir: &Path) -> std::io::Result<()> {
 
 #[cfg(not(test))]
 const CACHE_SUBDIR: &str = "link-reads";
-const DISK_FORMAT_VERSION: u32 = 4;
+const DISK_FORMAT_VERSION: u32 = 5;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const PRUNE_CHECK_EVERY: usize = 32;

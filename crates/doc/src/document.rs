@@ -6768,11 +6768,16 @@ pub enum PatternKind {
     /// pattern of features are placed in the others too. The count, spacing, direction and left out
     /// copies are that pattern's, read at every rebuild ([`crate::follow_pattern`]).
     Follow {
-        /// The Rectangular or Circular Pattern of features that gives the places.
+        /// The pattern of features that gives the places, or for one of a linked design (`linked`) the
+        /// feature that holds that design's bodies.
         pattern: FeatureId,
         /// The hole the components sit in: its place in that pattern, the feature it copies and which
         /// of its openings.
         seat: Box<PatternMember>,
+        /// The hole in the linked design's pattern, when the components sit in a linked part (#44337): `seat`
+        /// has its place in that pattern only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked: Option<Box<crate::LinkedHole>>,
         /// The placement of the pattern's component the components sit at, as an occurrence path;
         /// empty for its first.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8627,6 +8632,10 @@ pub struct DesignLink {
     /// was kept, or one asked to stay flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// The linked design's patterns of features, with where each has its copies, for components here to
+    /// follow (#44337). `None`: a link last read before they were kept; Update Links reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patterns: Option<Vec<crate::LinkedPattern>>,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is

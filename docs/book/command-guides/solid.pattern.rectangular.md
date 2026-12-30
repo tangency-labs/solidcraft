@@ -41,7 +41,13 @@ An exclusion follows its opening or body when the source list changes order. Red
 
 Put one screw in any of the holes, with its washer if it has one. Start Pattern with them selected, set Type to **Follow Pattern** and click the pattern that made the holes in the History, or the wall of one of its holes. Each copy of that hole gets a screw. A Hole feature that drills several holes has a copy of each: put a screw in every one of them and give each its own Follow Pattern. There is no count or spacing to enter: more or fewer holes, another spacing or direction and a hole left out all move, add or remove the screws with them, and the screws that stay keep their joints. A joint you put on a screw that goes away is named in a message.
 
-The pattern of the holes must be a Rectangular or Circular Pattern of features in this design. One inside a linked part can't be followed yet. The screws go with their holes when the plate is moved, with a joint or without. A grounded screw without one can't, and the pattern of the screws says so. While the pattern of the holes is suppressed or once it is deleted, the copies are hidden and the pattern of the screws says why.
+The holes can be made by any of the three patterns, as long as it copies features. Along a path, each screw stands straight in its hole, also when the pattern turns its copies with the curve.
+
+A pattern inside a linked part has no step in this History: click the wall of one of its holes. The screws follow the pattern as the last **Update Links** read it, wherever the linked part is placed. A link made by an earlier version has to be updated once first.
+
+**Insert Part** does both steps at once: pick holes that all belong to one pattern and switch on **Follow the pattern of the holes**. One screw is placed and the others follow.
+
+The screws go with their holes when the plate is moved, with a joint or without. A grounded screw without one can't, and the pattern of the screws says so. While the pattern of the holes is suppressed or once it is deleted, the copies are hidden and the pattern of the screws says why.
 
 #### Try it: a 5 × 3 grid of holes
 

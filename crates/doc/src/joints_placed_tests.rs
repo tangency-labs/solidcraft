@@ -117,6 +117,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(tree),
         },
     );
@@ -191,6 +192,7 @@ fn two_flexible() -> Document {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(tree),
         },
     );
@@ -374,6 +376,7 @@ fn two_hinges_in_a_unit() -> Document {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(tree),
         },
     );
@@ -500,6 +503,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(tree),
         },
     );

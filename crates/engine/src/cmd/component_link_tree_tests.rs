@@ -4881,6 +4881,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(LinkTree {
                 occurrences: BTreeMap::from([(1, 20), (2, 21), (3, 30), (4, 31), (5, 40)]),
                 fixed: BTreeSet::from([20]),
@@ -4919,6 +4920,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
             step_names: None,
             canvases: None,
             importer: None,
+            patterns: None,
             tree: Some(LinkTree { flexible: BTreeMap::from([(300, BTreeMap::new())]), ..LinkTree::default() }),
         },
     );

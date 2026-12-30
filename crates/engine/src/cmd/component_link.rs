@@ -2017,9 +2017,11 @@ struct LinkRead {
     images: Option<std::sync::Arc<SourceImages>>,
 }
 
-/// What a read of a linked design keeps of its images, without their pictures.
+/// What a read of a linked design keeps of its images, without their pictures, and of its patterns.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SourceImages {
+    /// A digest of the design's patterns ([`patterns_digest`]).
+    patterns: u64,
     /// Each image's id in the design, with a digest of its picture.
     pictures: Vec<(ObjectId, u64)>,
     /// [`LinkedImages::unplaced`].
@@ -2050,6 +2052,27 @@ impl SourceImages {
             })
         })
     }
+}
+
+/// A digest of the patterns a linked design has for components to follow. A link that has no record of them
+/// yet counts as one of a design without any, so only a design with some is read again for them.
+fn patterns_digest(patterns: Option<&[solidcraft_doc::LinkedPattern]>) -> u64 {
+    match patterns {
+        // The same text for the same patterns: numbers are written in full.
+        Some(patterns) if !patterns.is_empty() => digest(&serde_json::to_string(patterns).unwrap_or_default()),
+        _ => 0,
+    }
+}
+
+/// Keep the patterns a read of the design linked in `comp` found (#44337). Whether they changed: a link that had no
+/// record of them learns quietly that its design has none.
+fn keep_patterns(s: &mut Session, comp: u64, patterns: &[solidcraft_doc::LinkedPattern]) -> bool {
+    let Some(had) = s.doc.links.get(&comp).filter(|link| link.is_design() && link.patterns.as_deref() != Some(patterns)) else { return false };
+    let changed = !(had.patterns.is_none() && patterns.is_empty());
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.patterns = Some(patterns.to_vec());
+    }
+    changed
 }
 
 fn picture_digest(canvas: &solidcraft_doc::canvas::Canvas) -> u64 {
@@ -2264,7 +2287,7 @@ fn remember_read_parts(
     link_reads_cache::store(&key, &entry);
 }
 
-/// Keeps what Update Links needs of a design's images with the read just remembered.
+/// Keeps what Update Links needs of a design's images and patterns with the read just remembered.
 fn remember_images(
     file: &Path,
     configuration: Option<SelectedConfiguration>,
@@ -2272,10 +2295,16 @@ fn remember_images(
     step_mode: StepImportMode,
     bytes: u64,
     images: &LinkedImages,
+    patterns: &[solidcraft_doc::LinkedPattern],
 ) {
     let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let pictures = images.images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
-    let images = std::sync::Arc::new(SourceImages { pictures, unplaced: images.unplaced.clone(), on_faces: images_on_faces(&images.images) });
+    let images = std::sync::Arc::new(SourceImages {
+        patterns: patterns_digest(Some(patterns)),
+        pictures,
+        unplaced: images.unplaced.clone(),
+        on_faces: images_on_faces(&images.images),
+    });
     let read = reads_cache().lock().ok().and_then(|mut reads| {
         let read = reads.peek_mut(&key).filter(|read| read.bytes == bytes)?;
         read.images = Some(images);
@@ -3416,7 +3445,7 @@ fn evaluate_parsed_design(
             &meshes,
             &load_warnings,
         );
-        remember_images(file, configuration, None, StepImportMode::default(), digest(bytes), &images);
+        remember_images(file, configuration, None, StepImportMode::default(), digest(bytes), &images, &source_tree.patterns);
     }
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images, has_failing_features))
 }
@@ -3667,6 +3696,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         (true, false) => tree::SourceTree::of(&doc),
         (true, true) => tree::SourceTree::of(&doc).with_joints(&doc, &part.model.state()),
     };
+    source.patterns = solidcraft_doc::linked_patterns(&doc, &part.model.state());
     // A subassembly's bodies are taken where the design has them, each in its component's own
     // frame: a flexible subassembly inside that design is as its own design was saved, not in the
     // pose it stands in there, which the frames below do not know.
@@ -5432,6 +5462,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
+        patterns: Some(source_tree.patterns.clone()),
     };
     s.doc_mut().links.insert(comp, link);
     s.refresh();
@@ -6056,6 +6087,10 @@ fn apply_evaluated_link(
     }
     let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
+    let patterns_changed = keep_patterns(ctx.s, comp, &eval.source.patterns);
+    if patterns_changed {
+        *ctx.needs_first_refresh = true;
+    }
     let mesh_changed = set_link_meshes(ctx.s, comp, link, &cname, &mesh_file_name(file), eval.meshes)?;
     if mesh_changed {
         *ctx.needs_first_refresh = true;
@@ -6064,7 +6099,7 @@ fn apply_evaluated_link(
     if threads_changed {
         *ctx.needs_first_refresh = true;
     }
-    let took = mesh_changed || threads_changed || took;
+    let took = mesh_changed || threads_changed || patterns_changed || took;
     let same_file = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
     // The file did not change, and a new read would take other shapes of its parts than the design
     // holds: the bodies its later steps work on would go. The part stays as it was saved.
@@ -6476,12 +6511,14 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 meshes,
             )
         }) {
-            // The same bodies may carry other pictures: then the design is read again for them.
+            // The same bodies may carry other pictures, or be made by other patterns: then the design is read
+            // again for them.
             // A design's read kept without its images (its last write to disk failed) says nothing
             // of them, so the design is read again; another file has none.
             let images = remembered_images(file, selected_configuration(link), link.step_names.as_deref(), *step_mode, *bytes_hash);
             let no_images = !solidcraft_io::is_design_path(&file.to_string_lossy());
-            if images.as_ref().map_or(no_images, |images| images.same_pictures(&s.doc, *comp, link)) {
+            let patterns = patterns_digest(link.patterns.as_deref());
+            if images.as_ref().map_or(no_images, |read| read.patterns == patterns && read.same_pictures(&s.doc, *comp, link)) {
                 native_cached[slot] = Some(known);
                 cached_images[slot] = images;
                 continue;
@@ -6899,7 +6936,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                         &eval.metadata,
                         &eval.meshes,
                     );
-                    remember_images(&file, configuration, link.step_names.as_deref(), step_mode, bytes_hash, &eval.images);
+                    remember_images(&file, configuration, link.step_names.as_deref(), step_mode, bytes_hash, &eval.images, &eval.source.patterns);
                 }
                 // A design with a failing feature leaves no digest, as for an importer's: a save
                 // without linked bodies keeps the bodies in the file (the file would not give
@@ -9293,9 +9330,13 @@ fn take_design(
             parameters: parameters_map(configuration),
             inherited,
             source_names: source_names.clone(),
+            patterns: Some(source.patterns.clone()),
             ..link.clone()
         },
     );
+    if !same_link_source(s, link, file) {
+        s.doc_mut().keep_linked_holes_by_name(link.feature);
+    }
     if geometry_changed || faces_changed || s.model.result(link.feature).is_none_or(|r| r.error.is_some() || r.stale) {
         s.refresh();
     }
@@ -17034,6 +17075,7 @@ mod tests {
                     options: Value::Null,
                 }),
                 canvases: None,
+                patterns: None,
                 tree: None,
             },
         );

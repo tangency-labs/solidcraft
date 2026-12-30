@@ -603,7 +603,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Remove,
             /// Place components in every hole of the pattern that made the hole they sit in (#39271). It has no
             /// count or spacing: those are that pattern's.
-            FollowPattern,
+            FollowPattern { linked: Option<crate::pattern_components::LinkedRow> },
             /// Pattern bodies along a path of sketch curves. Orientation and Flip are kept in
             /// `extra` (`orientation`, `flip`), as the command takes them.
             PathPattern {
@@ -1940,7 +1940,7 @@ impl Dialog {
                 },
                 path_pattern_inputs(),
             ),
-            "solid.pattern.follow" => Dialog::new(Kind::FollowPattern, follow_pattern_inputs()),
+            "solid.pattern.follow" => Dialog::new(Kind::FollowPattern { linked: None }, follow_pattern_inputs()),
             "mesh.convert" => Dialog::new(
                 Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false, replace_source: true },
                 vec![SelInput::new("Mesh body", BODIES, false)],
@@ -2862,7 +2862,7 @@ impl Dialog {
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
                 | Kind::Remove
-                | Kind::FollowPattern
+                | Kind::FollowPattern { .. }
                 | Kind::PathPattern { .. }
                 | Kind::Pipe { .. }
                 | Kind::Stock { .. }
@@ -3477,8 +3477,12 @@ impl Dialog {
         // Features are also picked on the canvas: a face stands for the feature that made it, and the wall of a
         // patterned hole for its pattern where components are to follow one.
         if inp.accept == selection::FEATURES {
-            let follows = matches!(self.kind, Kind::FollowPattern);
+            let follows = matches!(self.kind, Kind::FollowPattern { .. });
             return match h {
+                // A hole of a linked part stays a face until it is taken: this design has no feature for it.
+                Hit::Face { body, index, point } if follows && crate::pattern_components::LinkedRow::of_face(s, body, *index, *point).is_some() => {
+                    Some(Sel::Face { body: body.clone(), index: *index, point: *point })
+                }
                 Hit::Face { body, index, point } => feature_of_face(s, body, *index, *point)
                     .map(|id| if follows { crate::pattern_components::pattern_to_follow(&s.doc, id) } else { id })
                     .map(|id| Sel::Feature { id }),
@@ -3822,6 +3826,17 @@ impl Dialog {
         // cursor (`candidate_on`), so the hole goes to Multiple placement and takes it there (#3634).
         if matches!(sel, Sel::SketchPoint { .. }) && single_hole_takes_free_points(self) {
             set_hole_placement(self, true);
+        }
+        if let Kind::FollowPattern { linked } = &mut self.kind
+            && self.active == 1
+        {
+            *linked = match &sel {
+                Sel::Face { body, index, point } => crate::pattern_components::LinkedRow::of_face(s, body, *index, *point),
+                _ => None,
+            };
+            if let Some(row) = linked {
+                sel = Sel::Feature { id: row.import };
+            }
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
@@ -5630,7 +5645,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
         Kind::PluginPick { .. } => "PLUGIN",
-        Kind::FollowPattern => "ui.heading_follow_pattern",
+        Kind::FollowPattern { .. } => "ui.heading_follow_pattern",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
         Kind::Thread { .. } => "THREAD",
@@ -5883,7 +5898,7 @@ const SKETCH_NOT_OBJECT: &str =
     "Pick bodies or features: a sketch is neither. Repeat its curves with the sketch's own Pattern or Mirror, or extrude it first.";
 
 fn is_pattern(k: &Kind) -> bool {
-    matches!(k, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } | Kind::FollowPattern | Kind::Mirror)
+    matches!(k, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } | Kind::FollowPattern { .. } | Kind::Mirror)
 }
 
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
@@ -5982,7 +5997,7 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
         Kind::PatternRect { .. } => Some(0),
         Kind::PatternCirc { .. } => Some(1),
         Kind::PathPattern { .. } => Some(2),
-        Kind::FollowPattern => Some(FOLLOW_PATTERN_TYPE),
+        Kind::FollowPattern { .. } => Some(FOLLOW_PATTERN_TYPE),
         _ => None,
     };
     if let Some(cur) = current {
@@ -5998,6 +6013,12 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
         // Only components follow a pattern, so there is no kind of object to choose.
         if ty == FOLLOW_PATTERN_TYPE {
             host.show([crate::tool_form::Field::hint("pattern_follow_note", tr!("ui.pattern_follow_note"))]);
+            // The input names the linked part only: this design has no feature for the pattern.
+            if let Kind::FollowPattern { linked: Some(row) } = &d.kind {
+                let part = session.doc.components.iter().find(|c| c.id == row.part).map_or("", |c| c.name.as_str());
+                let note = tr!("ui.pattern_follow_linked", pattern = &row.name, part = part);
+                host.show([crate::tool_form::Field::hint("pattern_follow_linked", &note)]);
+            }
             return;
         }
         object_type_row(d, host, session);
@@ -6080,7 +6101,7 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
             ],
         ),
         1 => (Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() }, vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")]),
-        FOLLOW_PATTERN_TYPE => (Kind::FollowPattern, follow_pattern_inputs()),
+        FOLLOW_PATTERN_TYPE => (Kind::FollowPattern { linked: None }, follow_pattern_inputs()),
         _ => (
             Kind::PathPattern {
                 count: "4".into(),
@@ -9889,7 +9910,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Thread { .. }
             | Kind::BoundaryFill { .. }
             | Kind::Align { .. }
-            | Kind::FollowPattern
+            | Kind::FollowPattern { .. }
             | Kind::PathPattern { .. }
             | Kind::Section { .. }
             | Kind::Move { .. }
@@ -10203,7 +10224,7 @@ pub(crate) fn finish_on_empty_tap(app: &mut SolveApp) -> bool {
                 | Kind::TransformFace { .. }
                 | Kind::PatternRect { .. }
                 | Kind::PatternCirc { .. }
-                | Kind::FollowPattern
+                | Kind::FollowPattern { .. }
                 | Kind::PathPattern { .. }
                 | Kind::SketchModify(
                     Mod::Move { .. } | Mod::Transform { .. } | Mod::Scale { .. } | Mod::PatternRect { .. } | Mod::PatternCirc { .. }
@@ -13482,10 +13503,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             put_bodies_and_features(&mut p, sels(d, 0), "bodies", "body_features", None);
             ("solid.remove", p)
         }
-        Kind::FollowPattern => {
+        Kind::FollowPattern { linked } => {
             need(0, "components")?;
             let Some(Sel::Feature { id }) = sels(d, 1).first() else { return Err(tr!("ui.pattern_follow_input_tip").into()) };
-            let mut p = json!({"pattern": crate::pattern_components::pattern_to_follow(&s.doc, *id)});
+            let mut p = match linked.as_ref().filter(|row| row.import == *id) {
+                Some(row) => json!({"pattern": row.name, "part": row.part}),
+                None => json!({"pattern": crate::pattern_components::pattern_to_follow(&s.doc, *id)}),
+            };
             pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.follow", p)
         }
@@ -17528,11 +17552,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                     d
                 }
-                PatternKind::Follow { pattern, .. } => {
+                PatternKind::Follow { pattern, linked: hole, .. } => {
                     let mut d = start("solid.pattern.follow")?;
+                    let row = hole.as_ref().map(|hole| crate::pattern_components::LinkedRow::of_hole(&s.doc, pattern.0, hole));
+                    // A linked part without the pattern now leaves the pick empty too.
+                    let lost = matches!(row, Some(None));
+                    d.kind = Kind::FollowPattern { linked: row.flatten() };
                     if let Some(inp) = d.inputs.get_mut(1) {
                         // Deleted, it leaves the pick empty for another.
-                        inp.items = s.doc.feature(pattern.0).map(|f| Sel::Feature { id: f.id }).into_iter().collect();
+                        inp.items = s.doc.feature(pattern.0).filter(|_| !lost).map(|f| Sel::Feature { id: f.id }).into_iter().collect();
                     }
                     d
                 }

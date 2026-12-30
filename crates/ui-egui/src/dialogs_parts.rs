@@ -120,6 +120,10 @@ pub struct Pt {
     /// The person chose the size (in the gallery's search or in the Size list), so a picked hole
     /// does not size the part over their choice.
     pub sized: bool,
+    /// Place the part in the first hole only and let the pattern of the holes place the others (#44337).
+    pub follow: bool,
+    /// The holes last looked at for a pattern they all belong to, and that pattern's name.
+    pub common: Option<(Vec<Sel>, Option<String>)>,
 }
 
 /// The dialog for Insert Part. Started from the gallery (`crate::parts_gallery`) it opens on the
@@ -142,6 +146,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         looked: false,
         grade: None,
         sized: false,
+        follow: false,
+        common: None,
     };
     if let Some(pick) = &app.parts_pick {
         pt.from_gallery = true;
@@ -192,6 +198,17 @@ fn hole_size(app: &SolveApp, family: &str, sel: &Sel) -> Option<(f64, Option<Str
     Some((diameter, reply.get("size").and_then(Value::as_str).map(str::to_string)))
 }
 
+/// The name of the pattern all the picked holes belong to, when components can follow it.
+fn common_pattern(app: &SolveApp, holes: &[Sel]) -> Option<String> {
+    let picks = pick_params(holes);
+    if picks.is_empty() || picks.len() != holes.len() {
+        return None;
+    }
+    // The family is only for the size, which is not asked for here.
+    let reply = app.session.scratch().execute("parts.hole_size", &json!({"family": "socket_head_cap_screw", "picks": picks})).ok()?;
+    reply.get("pattern").and_then(Value::as_str).map(str::to_string)
+}
+
 /// The insert command's parameters for the hole picks: one part seated in each.
 /// `scale` is the design's length unit per millimetre, for a length typed without a unit.
 pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Result<Value, String> {
@@ -220,6 +237,10 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     }
     if !k.name.trim().is_empty() {
         p["name"] = json!(k.name.trim());
+    }
+    // Only for the holes it was offered for.
+    if k.follow && matches!(&k.common, Some((looked, Some(_))) if looked == holes) {
+        p["follow_pattern"] = json!(true);
     }
     Ok(p)
 }
@@ -403,6 +424,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
             }
         }
     }
+    let holes = inputs.first().map_or(&[][..], |i| &i.items);
+    if k.common.as_ref().is_none_or(|(looked, _)| looked != holes) {
+        k.common = Some((holes.to_vec(), common_pattern(app, holes)));
+    }
+    let common = k.common.as_ref().and_then(|(_, name)| name.clone());
+    let follow_note = common.as_ref().map(|name| tr!("parts.follow_pattern_hint", pattern = name));
     let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
     let mut system = current_system;
     let shown: Vec<_> = lib.iter().enumerate().filter(|(_, family)| family.system == f.system).collect();
@@ -453,6 +480,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     }
     fields.extend(thread_fields(f, &mut k.modeled));
     fields.push(Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip"));
+    if let Some(note) = &follow_note {
+        fields.push(Field::toggle("pt_follow", "parts.follow_pattern", &mut k.follow));
+        fields.push(Field::hint("parts_follow", note));
+    }
     fields.push(Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name")));
     fields.push(
         Field::accessory(
@@ -822,6 +853,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         assert_eq!(insert_params(&l, &k, &[], 1.0).unwrap()["grade"], json!("8.8"), "the list's first is the default");
         k.grade = Some(3);
@@ -849,6 +882,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole), 1.0).unwrap();
@@ -880,6 +915,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         let p = insert_params(&l, &k, &[], 1.0).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
@@ -910,6 +947,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         assert_eq!(selected_length(&l[0], 1, Some(other)), Some(other));
         assert!(current_length_is_typed(&l[0], 1, Some(other)) && !current_length_is_typed(&l[0], 1, Some(2)));
@@ -950,6 +989,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole), 1.0).unwrap();
         assert_eq!(
@@ -1015,6 +1056,8 @@ mod tests {
             looked: false,
             grade: None,
             sized: false,
+            follow: false,
+            common: None,
         };
         assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("thread").is_none());
     }

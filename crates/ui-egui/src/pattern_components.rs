@@ -7,6 +7,7 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, pick_depth};
 use crate::selection::{BODIES, OCCURRENCES};
 use crate::tool_form::Field;
+use cad_values::Vec3;
 use solidcraft_engine::{Sel, Session};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -149,6 +150,57 @@ pub(crate) fn pattern_to_follow(doc: &solidcraft_engine::doc::Document, id: u64)
     }
 }
 
+/// A pattern of a linked design picked for components to follow (#44337): `solid.pattern.follow` takes it by its
+/// name there and the part, since this design has no feature for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedRow {
+    pub name: String,
+    /// The component with its holes: the linked one, or one inside it.
+    pub part: u64,
+    /// The feature that holds the linked design's bodies, which stands for it in the window's input.
+    pub import: u64,
+}
+
+thread_local! {
+    /// [`LinkedRow::of_face`] by body and face, for one revision of the session.
+    static FACE_ROW: std::cell::RefCell<(u64, HashMap<(String, usize), Option<LinkedRow>>)> = std::cell::RefCell::new((u64::MAX, HashMap::new()));
+}
+
+impl LinkedRow {
+    fn of(found: solidcraft_engine::doc::PatternOfLink<'_>) -> Self {
+        LinkedRow { name: found.pattern.name.clone(), part: found.component, import: found.import }
+    }
+
+    /// The pattern that made the picked face, the wall of a hole in a linked part.
+    pub(crate) fn of_face(s: &Session, body: &str, index: usize, point: Vec3) -> Option<Self> {
+        if s.doc.links.is_empty() {
+            return None;
+        }
+        // The pointer passing over a face asks at every frame.
+        FACE_ROW.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != s.revision {
+                *cache = (s.revision, HashMap::new());
+            }
+            cache.1.entry((body.to_string(), index)).or_insert_with(|| Self::find(s, body, index, point)).clone()
+        })
+    }
+
+    fn find(s: &Session, body: &str, index: usize, point: Vec3) -> Option<Self> {
+        let model = s.model.state();
+        let placed = s.placed_document();
+        let (_, source, component, path, _) = placed.body_frames_with_source(&model).into_iter().find(|(name, ..)| name == body)?;
+        let names = solidcraft_engine::doc::naming::face_names(model.body(&source)?);
+        let at = solidcraft_engine::doc::apply_point(&solidcraft_engine::doc::mat_inverse(&placed.path_transform(component, &path)?)?, point);
+        s.doc.pattern_of_linked_face(names.get(index)?, component, at).map(Self::of)
+    }
+
+    /// The pattern of `hole`, in the design whose bodies feature `import` holds, when the link still has it.
+    pub(crate) fn of_hole(doc: &solidcraft_engine::doc::Document, import: u64, hole: &solidcraft_engine::doc::LinkedHole) -> Option<Self> {
+        doc.patterns_of_links().find(|found| found.import == import && found.pattern.id == hole.pattern).map(Self::of)
+    }
+}
+
 /// A new pattern or Mirror opened on components selected in the Browser takes those components: its
 /// Object Type starts as Components with them (#27872, #8400). Their bodies are kept for Bodies, so that
 /// switching to it gives what the dialog used to open with. A selection that also holds bodies,
@@ -226,7 +278,8 @@ pub(crate) fn follow_pattern_definition() -> Result<solidcraft_ui_intent::form::
                 parameters: &["components", "components[]", "occurrences[][]"],
             },
         },
-        Input { parameter: Some("pattern"), route: Route::Pick(id("tool/pick_1")?) },
+        // A pattern of a linked design is told from others of its name by the part.
+        Input { parameter: None, route: Route::PickGroup { field: id("tool/pick_1")?, role: id("holes")?, parameters: &["pattern", "part"] } },
         named("name"),
         no_body("body_name"),
         no_body("body_names"),

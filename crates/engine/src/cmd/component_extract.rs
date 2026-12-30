@@ -1902,7 +1902,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     // This design: the component's history becomes an Import feature of the new design's bodies
     let shown = file.display().to_string();
     // No mesh bodies: `scope` refuses a component that holds one.
-    let ((_, sf, faces, _, properties, _, _), _) = session_bodies(&part, &shown, false, false)?;
+    let ((_, sf, faces, _, properties, _, _), source) = session_bodies(&part, &shown, false, false)?;
     // The link has a body per piece: a body in pieces keeps its name on the first
     let mut solids = Vec::new();
     let mut shared = Vec::new();
@@ -1950,7 +1950,10 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         f.link_faces = faces.into();
     }
     let path = stored(s.path.as_deref(), file);
-    s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
+    s.doc_mut().links.insert(
+        comp,
+        DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, patterns: Some(source.patterns), ..Default::default() },
+    );
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {

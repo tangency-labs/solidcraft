@@ -78,6 +78,12 @@ pub struct PartsInsertParams {
     /// over about its own X axis, its +X kept (default false).
     #[serde(default)]
     pub flip: Option<bool>,
+    /// With `at` or `picks` in holes of one pattern: seat the part in the first hole only, and place it in
+    /// every other hole of that pattern with a Component Pattern that follows it (`solid.pattern.follow`), so
+    /// the parts keep to the holes when their pattern changes. Refused when the holes are not all of one
+    /// pattern that components can follow (default false: one part and one joint per hole picked).
+    #[serde(default)]
+    pub follow_pattern: Option<bool>,
     /// Physical material for the generated solid (default: "Steel").
     #[serde(default)]
     pub material: Option<String>,
@@ -253,6 +259,10 @@ pub struct PartsHoleSize {
     /// The thread the hole's own feature taps it with, when one does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+    /// The one pattern that made all the holes of `picks`, by name, when components can follow it:
+    /// `parts.insert` takes `follow_pattern` for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -482,6 +492,9 @@ pub struct InsertedPart {
     /// With `at`: a joint per hole, in pick order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joints: Option<Vec<u64>>,
+    /// With `follow_pattern`: the Component Pattern that places the part in the pattern's other holes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<u64>,
     /// The way each placement's head points (its +Z, from the shank's tip toward the head), in
     /// world coordinates and in pick order: the direction that was chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -954,6 +954,10 @@ impl Writer {
         if self.keep_moved && !st.moved.is_empty() {
             r["moved"] = serde_json::to_value(&st.moved).ok()?;
         }
+        if !st.pattern_places.is_empty() {
+            let places: BTreeMap<u64, &crate::eval::PatternPlaces> = st.pattern_places.iter().map(|(id, p)| (*id, p.as_ref())).collect();
+            r["pattern_places"] = serde_json::to_value(places).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1780,6 +1784,14 @@ impl SavedModel {
                 // added later changes its Moves' fingerprints, so they are evaluated again.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
+                // Older saved models have none: the places are worked out from the model as it is.
+                pattern_places: match s.get("pattern_places") {
+                    Some(v) => {
+                        let places: BTreeMap<u64, crate::eval::PatternPlaces> = decode(v).map_err(invalid)?;
+                        places.into_iter().map(|(id, p)| (id, Arc::new(p))).collect()
+                    }
                     None => BTreeMap::new(),
                 },
                 // Older saved models have none: their patterns left no body out.

@@ -1,0 +1,42 @@
+{
+  "en": {
+    "parts.follow_pattern": "Follow the pattern of the holes",
+    "parts.follow_pattern_hint": "One part goes in the first hole. {pattern} places it in all its others, also when the pattern changes later.",
+    "ui.pattern_follow_linked": "Follows {pattern} in the linked part {part}, as of the last Update Links."
+  },
+  "de": {
+    "parts.follow_pattern": "Dem Muster der Bohrungen folgen",
+    "parts.follow_pattern_hint": "Ein Teil sitzt in der ersten Bohrung. {pattern} setzt es in alle weiteren, auch wenn sich das Muster später ändert.",
+    "ui.pattern_follow_linked": "Folgt {pattern} im verknüpften Teil {part}, Stand der letzten Aktualisierung der Verknüpfung."
+  },
+  "ko": {
+    "parts.follow_pattern": "구멍의 패턴 따르기",
+    "parts.follow_pattern_hint": "부품 하나를 첫 번째 구멍에 넣습니다. {pattern}이(가) 나머지 모든 구멍에 배치하며, 나중에 패턴이 바뀌어도 따라갑니다.",
+    "ui.pattern_follow_linked": "연결된 부품 {part}의 {pattern}을(를) 마지막 '링크 업데이트' 기준으로 따릅니다."
+  },
+  "ar": {
+    "parts.follow_pattern": "اتباع نمط الثقوب",
+    "parts.follow_pattern_hint": "يوضع جزء واحد في الثقب الأول. ويضعه {pattern} في بقية ثقوبه، حتى عند تغيّر النمط لاحقًا.",
+    "ui.pattern_follow_linked": "يتبع {pattern} في الجزء المرتبط {part} حسب آخر «تحديث الروابط»."
+  },
+  "he": {
+    "parts.follow_pattern": "עקוב אחר מערך החורים",
+    "parts.follow_pattern_hint": "חלק אחד נכנס לחור הראשון. {pattern} ממקם אותו בכל שאר החורים, גם כשהמערך משתנה בהמשך.",
+    "ui.pattern_follow_linked": "עוקב אחר {pattern} בחלק המקושר {part}, לפי עדכון הקישורים האחרון."
+  },
+  "ja": {
+    "parts.follow_pattern": "穴のパターンに追従",
+    "parts.follow_pattern_hint": "最初の穴に部品を 1 つ配置します。残りの穴には {pattern} が配置し、後でパターンが変わっても追従します。",
+    "ui.pattern_follow_linked": "リンクされた部品 {part} の {pattern} に、最後に「リンクを更新」した時点の状態で追従します。"
+  },
+  "vi": {
+    "parts.follow_pattern": "Theo mảng của các lỗ",
+    "parts.follow_pattern_hint": "Một chi tiết được đặt vào lỗ đầu tiên. {pattern} đặt nó vào mọi lỗ còn lại, kể cả khi mảng thay đổi sau này.",
+    "ui.pattern_follow_linked": "Theo {pattern} trong chi tiết liên kết {part}, tính đến lần cập nhật liên kết gần nhất."
+  },
+  "zh": {
+    "parts.follow_pattern": "跟随孔的阵列",
+    "parts.follow_pattern_hint": "在第一个孔中放置一个零件。{pattern} 会将其放入其余所有孔，阵列以后更改时也会跟随。",
+    "ui.pattern_follow_linked": "跟随链接零件 {part} 中的 {pattern}，以上次更新链接时的状态为准。"
+  }
+}

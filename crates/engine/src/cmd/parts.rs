@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size? (default with at or picks: the size the first hole was made for), length?, at?|picks?|point?+direction? (from the shank's tip toward the head)|placements? (many free poses, no joints), parent?, flip?, name?, material?, \
+        .params("the Insert Part dialog's command (same as parts.insert): family, size? (default with at or picks: the size the first hole was made for), length?, at?|picks?|point?+direction? (from the shank's tip toward the head)|placements? (many free poses, no joints), follow_pattern? (with holes of one pattern: seat one part, a Component Pattern places the rest), parent?, flip?, name?, material?, \
                  auto_length? (length from the hole's stack), min_engagement_d?, washer_thickness_mm?, through_bolt?"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
@@ -76,7 +76,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrence.move's to_matrix} (one component placed once per pose, no joints: many copies in one undo step and one evaluation); \
          parent?: component id|name the new part goes inside (default: the active component; point and placements are in its frame); \
          flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point; each of placements turned over about its own x axis, its +x kept); follow_pattern?: bool (default false; with at or picks in holes of one pattern: seats the part in the first hole and places it \
+         in all the pattern's others with a Component Pattern that follows it, returned as pattern); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -2910,9 +2911,78 @@ fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
         size: size_in_hole(&family, hole, screw.as_ref().map(|t| (&t.0, t.1))),
         // The thread a hole is tapped with; a clearance hole's bolt is none.
         thread: screw.filter(|t| t.1).map(|t| t.0.designation),
+        pattern: pattern_of_picks(s, &world, &args.picks).and_then(|holes| pattern_name(s, &holes)),
         param_warnings: Vec::new(),
     };
     reply(cmd, answer)
+}
+
+fn pattern_name(s: &Session, holes: &solidcraft_doc::HolePattern) -> Option<String> {
+    match holes {
+        solidcraft_doc::HolePattern::Here(id) => s.doc.feature(id.0).map(|f| f.name.clone()),
+        solidcraft_doc::HolePattern::Linked { import, id } => {
+            s.doc.patterns_of_links().find(|found| found.import == import.0 && found.pattern.id == *id).map(|found| found.pattern.name.clone())
+        }
+    }
+}
+
+/// The one pattern that made every hole of `holes`, each a face of a placed body and a point on it, all in one
+/// placement: a part in one of them can be placed in the others by it (#44337).
+fn common_pattern<'a>(s: &Session, holes: impl Iterator<Item = (&'a str, Vec<usize>, Vec3)>) -> Option<solidcraft_doc::HolePattern> {
+    let st = s.model.state();
+    let placed = s.placed_document();
+    let placements = placed.body_frames_with_source(&st);
+    let mut common: Option<(&Vec<u64>, solidcraft_doc::HolePattern)> = None;
+    for (body, faces, point) in holes {
+        let (_, source, component, path, _) = placements.iter().find(|(name, ..)| name == body)?;
+        let names = solidcraft_doc::naming::face_names(st.body(source)?);
+        let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(&placed.path_transform(*component, path)?)?, point);
+        let pattern = faces.iter().filter_map(|face| names.get(*face)).find_map(|name| s.doc.pattern_of_hole(name, *component, at))?;
+        match &common {
+            None => common = Some((path, pattern)),
+            Some((first, holes)) if *first == path && *holes == pattern => {}
+            Some(_) => return None,
+        }
+    }
+    common.map(|(_, holes)| holes)
+}
+
+/// [`common_pattern`] of the holes `picks` are on.
+fn pattern_of_picks(s: &Session, world: &solidcraft_doc::ModelState, picks: &[BorePick]) -> Option<solidcraft_doc::HolePattern> {
+    let mut holes = Vec::with_capacity(picks.len());
+    for pick in picks {
+        let body = world.body(&pick.body)?;
+        let faces = match picked_wall(body, pick, true) {
+            Some((_, face)) => vec![face],
+            // The floor or the rim of a recess, which has no wall of its own under it.
+            None if matches!(pick.kind, BorePickKind::Face) => vec![pick.index],
+            None => body.body.topology().edge_faces(pick.index),
+        };
+        holes.push((pick.body.as_str(), faces, pick.point.0));
+    }
+    common_pattern(s, holes.into_iter())
+}
+
+/// The pattern `parts.insert` is told to follow with `follow_pattern`: that of every hole picked.
+fn pattern_to_follow(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::HolePattern> {
+    let found = if p.get("picks").is_some_and(|v| !v.is_null()) {
+        let world = s.world_state()?;
+        pattern_of_picks(s, &world, &structured_picks(p, cmd)?)
+    } else {
+        let scene = hole_scene(s);
+        let mut walls = Vec::new();
+        for at in hole_picks(p, cmd)? {
+            walls.push(hole_wall_in(scene.as_ref(), at)?.and_then(|(wall, _)| Some((wall.face?, wall.at))));
+        }
+        let (world, _) =
+            scene.as_ref().filter(|_| !walls.is_empty()).ok_or_else(|| bad(cmd, "`follow_pattern` needs holes: give `at` or `picks`"))?;
+        let holes: Option<Vec<_>> =
+            walls.into_iter().map(|wall| wall.and_then(|((body, face), at)| Some((world.bodies.get(body)?.name.as_str(), vec![face], at)))).collect();
+        holes.and_then(|holes| common_pattern(s, holes.into_iter()))
+    };
+    found.ok_or_else(|| {
+        bad(cmd, "`follow_pattern`: the holes are not all made by one pattern that components can follow, in one placement of its part")
+    })
 }
 
 fn length_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
@@ -3038,6 +3108,15 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // The pattern of the holes places the part in the others: only the first is seated here.
+    let follow = match p.get("follow_pattern") {
+        None | Some(Value::Null | Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(pattern_to_follow(s, p, cmd)?),
+        Some(_) => return Err(bad(cmd, "`follow_pattern` must be true or false")),
+    };
+    if follow.is_some() {
+        seats.truncate(1);
+    }
     // The material is part of what the part is called, so a design's tree says what it is made of.
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| match grade {
         Some(grade) => format!("{} {grade}", part_name(&family, &size, &sh)),
@@ -3079,6 +3158,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         joint: None,
         occurrences: None,
         joints: None,
+        pattern: None,
         directions: Vec::new(),
         hardness_class: hardness.map(str::to_string),
         property_class: property_class.map(str::to_string),
@@ -3129,6 +3209,15 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         // Once for all of them: a hole costs what its own copy and joint do, whatever the design.
         s.refresh();
+        let mut occurrences = occurrences;
+        if let Some(holes) = &follow {
+            let (pattern, copies) = place_in_other_holes(s, holes, comp, parent.unwrap_or(active), cmd)?;
+            out.pattern = Some(pattern);
+            occurrences.extend(copies);
+            if parent.is_some_and(|parent| parent != active) {
+                run(s, "component.activate", json!({"component": active}))?;
+            }
+        }
         out.joint = joints.first().copied();
         out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
         out.occurrences = Some(occurrences);
@@ -3170,6 +3259,23 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     out.warnings.extend(soft_washer_warnings(s, comp));
     reply(cmd, out)
+}
+
+/// Place component `comp`, seated in one hole of `holes`, in the pattern's other holes with a Component Pattern
+/// made in component `own`: its feature, and the placements it made.
+fn place_in_other_holes(s: &mut Session, holes: &solidcraft_doc::HolePattern, comp: u64, own: u64, cmd: &str) -> Result<(u64, Vec<u64>)> {
+    if s.active_component != own {
+        run(s, "component.activate", json!({"component": own}))?;
+    }
+    let mut params = super::features::followed_pattern_params(&s.doc, holes).ok_or_else(|| bad(cmd, "the pattern of the holes is gone"))?;
+    params["components"] = json!([comp.to_string()]);
+    let made = run(s, super::features::FOLLOW_PATTERN, params)?;
+    let feature = made["feature"].as_u64().ok_or_else(|| bad(cmd, "the pattern has no feature"))?;
+    let copies = match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    };
+    Ok((feature, copies))
 }
 
 /// `hardness_class` as a call gives it, as the class's own spelling (`300HV` and `300 hv` read as

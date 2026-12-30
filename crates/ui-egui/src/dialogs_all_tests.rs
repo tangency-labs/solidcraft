@@ -8518,7 +8518,7 @@ fn a_pattern_of_components_follows_the_picked_hole_pattern() {
     h.step(&json!({"click": {"handle": follow}})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::FollowPattern));
+    assert!(matches!(d.kind, Kind::FollowPattern { .. }));
     assert_eq!(d.inputs[0].items, [Sel::Occurrence { path: vec![first] }], "the components stay picked");
     assert!(apply_commands(&h.app, d).is_err(), "no pattern picked yet");
 
@@ -8573,7 +8573,7 @@ fn editing_components_that_follow_a_pattern_keeps_the_pattern() {
     let id = made["feature"].as_u64().unwrap();
     let before = h.app.session.doc.occurrences.clone();
     let d = for_feature(&h.app, id, None).unwrap();
-    assert!(matches!(d.kind, Kind::FollowPattern));
+    assert!(matches!(d.kind, Kind::FollowPattern { .. }));
     assert_eq!(d.inputs[0].items, [Sel::Occurrence { path: vec![first] }]);
     assert_eq!(d.inputs[1].items, [Sel::Feature { id: row }]);
     let commands = apply_commands(&h.app, &d).unwrap();
@@ -8599,4 +8599,110 @@ fn editing_components_that_follow_a_pattern_keeps_the_pattern() {
     let back = json!({"feature": id, "command": "solid.pattern.follow", "params": {"components": ["Pin"], "pattern": row}});
     h.app.run("timeline.redefine", back).unwrap();
     assert_eq!(h.app.session.doc.occurrences.len(), 4);
+}
+
+/// A plate with a hole row of its own (#44337), linked as "Linked plate" from a file in the returned folder, with
+/// the wall of its second hole as a pick there.
+fn linked_hole_row(name: &str) -> (Harness, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-ui-follow-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plate.sc");
+    let (mut part, _, _) = pin_in_a_hole_row();
+    part.app.run("component.delete", json!({"component": "Pin"})).unwrap();
+    part.app.run("file.save", json!({"path": path})).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": path, "name": "Linked plate"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    (h, dir)
+}
+
+/// The wall of the hole of radius 3 mm at (x, 10) of the only body shown.
+fn hole_wall_pick(h: &Harness, x: f64) -> Sel {
+    let world = h.app.session.world_state().unwrap();
+    let body = world.bodies.first().unwrap();
+    let on_it = |f: &usize| {
+        solidcraft_kernel::cylinder_between_rims(&body.body, *f)
+            .is_some_and(|c| cad_geom::det::hypot(c.axis_point.x - x, c.axis_point.y - 10.0) < 1e-6)
+    };
+    let index = (0..body.body.face_count()).find(on_it).unwrap();
+    Sel::Face { body: body.name.clone(), index, point: Vec3::new(x + 3.0, 10.0, 2.5) }
+}
+
+/// #44337: with a hole of a linked part picked in the 3D view, Follow Pattern names that part's pattern and
+/// sends it with the part, and the step opens with the same choice.
+#[test]
+fn follow_pattern_takes_a_hole_of_a_linked_part() {
+    let (mut h, dir) = linked_hole_row("pick");
+    let pin = h.app.run("component.create", json!({"name": "Pin"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 2, "height": 10, "origin": [45, 10, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(pin).unwrap().id;
+    let import = h.app.session.doc.links.values().next().unwrap().feature;
+    let part = *h.app.session.doc.links.keys().next().unwrap();
+    let wall = hole_wall_pick(&h, 45.0);
+
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![first] }];
+    h.app.start("solid.pattern.rectangular");
+    h.frames(2);
+    mirror_object_type(&mut h, "Components");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Type:ui.pattern_type_follow"}})).unwrap();
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    d.active = 1;
+    d.pick(&h.app.session, wall);
+    assert_eq!(d.inputs[1].items, [Sel::Feature { id: import }], "the hole stands for the linked part");
+    h.app.dialog = Some(d);
+    h.frames(2);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands, [("solid.pattern.follow".to_string(), json!({"pattern": "Hole row", "part": part, "components": ["Pin"]}))]);
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let made = h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.iter().filter(|o| o.component == pin).count(), 4);
+
+    let before = h.app.session.doc.occurrences.clone();
+    let d = for_feature(&h.app, made["feature"].as_u64().unwrap(), None).unwrap();
+    assert_eq!(d.inputs[1].items, [Sel::Feature { id: import }]);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["params"]["part"], json!(part), "{commands:?}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences, before, "the same placements");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// #44337: Insert Part offers to follow the pattern only while every hole picked belongs to one, off at first.
+/// Off, the command is the one it was.
+#[test]
+fn insert_part_offers_to_follow_the_pattern_of_the_holes() {
+    let (mut h, dir) = linked_hole_row("insert");
+    let holes = [15.0, 45.0, 75.0, 105.0].map(|x| hole_wall_pick(&h, x));
+    // The card picked in the gallery, which opens the window.
+    h.app.parts_pick = Some(crate::parts_gallery::Pick { family: "socket_head_cap_screw".into(), size: None, grade: None });
+    h.app.start("parts.fastener");
+    h.frames(2);
+    let toggle = json!({"click": {"handle": "dialog:parts.follow_pattern"}});
+    assert!(h.step(&toggle).is_err(), "nothing picked");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = holes.to_vec();
+    h.frames(2);
+    let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let off = sent(&h);
+    assert!(off.get("follow_pattern").is_none(), "{off}");
+    h.step(&toggle).unwrap();
+    h.frames(2);
+    let mut on = sent(&h);
+    assert_eq!(on.as_object_mut().unwrap().remove("follow_pattern"), Some(json!(true)));
+    assert_eq!(on, off, "nothing else differs");
+
+    // The top of the plate is in no pattern: the box goes, and so does the choice.
+    let world = h.app.session.world_state().unwrap();
+    let body = world.bodies.first().unwrap();
+    let up = |f: &usize| matches!(solidcraft_kernel::face_surface(&body.body, *f), Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) if normal.z > 0.9);
+    let index = (0..body.body.face_count()).find(up).unwrap();
+    let top = Sel::Face { body: body.name.clone(), index, point: Vec3::new(5.0, 5.0, 5.0) };
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(top);
+    h.frames(2);
+    assert!(h.step(&toggle).is_err(), "one pick has no pattern");
+    assert!(sent(&h).get("follow_pattern").is_none());
+    std::fs::remove_dir_all(&dir).ok();
 }
