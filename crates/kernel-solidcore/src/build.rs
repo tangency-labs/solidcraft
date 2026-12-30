@@ -7,6 +7,7 @@ use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_co
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Taper;
 
 pub use solidcore_ops::prism::symmetric_offset_probe_points;
 
@@ -1195,18 +1196,25 @@ pub fn extrude_tapered_between(
     corner: DraftCorner,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "extrude_tapered_between");
-    let (from, to, foot, taper) = (finite(from, "start")?, finite(to, "distance")?, finite(foot, "foot")?, finite(taper, "taper")?);
+    taper_ok(region, &Taper { from, to, foot, dir_sign, angle: taper, corner })?;
+    smlib_tapered(plane, region, from, to, foot, dir_sign.signum(), taper, corner)
+}
+
+/// What [`extrude_tapered_between`] refuses before it builds: numbers out of range, no distance, a
+/// foot past the middle, a right angle, and a region it cannot build on ([`region_ok`]).
+pub(crate) fn taper_ok(region: &Region2, taper: &Taper) -> Result<()> {
+    let (from, to, foot, angle) =
+        (finite(taper.from, "start")?, finite(taper.to, "distance")?, finite(taper.foot, "foot")?, finite(taper.angle, "taper")?);
     if to - from <= 1e-6 {
         return Err(KernelError::Invalid("extrude distance is zero".into()));
     }
     if !(0.0..(to - from) * 0.5).contains(&foot) {
         return Err(KernelError::Invalid(format!("taper foot = {foot}")));
     }
-    if taper.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
+    if angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("taper must be between −90° and 90°".into()));
     }
-    region_ok(region)?;
-    smlib_tapered(plane, region, from, to, foot, dir_sign.signum(), taper, corner)
+    region_ok(region)
 }
 
 /// [`extrude_tapered_between`] through SMLib's draft extrusion, its section at `from` the

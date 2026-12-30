@@ -4053,31 +4053,18 @@ fn whole_runs(pieces: &[crate::smlib_sweeps::Piece]) -> Vec<BTreeSet<usize>> {
 /// regions; each face comes from the profile segments the solid's wall does, numbered through
 /// the regions in order (each its outer loop, then its holes).
 pub fn extrude_sheet_tapered(plane: &Plane, regions: &[Region2], corners: &[crate::DraftCorner], start: f64, end: f64, taper: f64) -> Result<Body> {
-    if !crate::build::frame_ok(plane) {
-        return Err(invalid("extrude frame is not finite and orthonormal"));
-    }
-    if !(start.is_finite() && end.is_finite() && start.abs() < 1e7 && end.abs() < 1e7) {
-        return Err(invalid("extrude distance is not finite"));
-    }
-    if regions.is_empty() || regions.len() > crate::checks::MAX_CHAINS {
-        return Err(invalid("pick the profiles to extrude"));
-    }
-    if corners.len() != regions.len() {
-        return Err(invalid("a tapered extrude takes one corner rule for each profile"));
-    }
-    let loops: Vec<Vec<Seg2>> = crate::numbered::profile_loops(regions).map(|l| l.segs.clone()).collect();
-    crate::checks::chains(&loops, "extrude")?;
-    let closes = |c: &Vec<Seg2>| c.first().zip(c.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6);
-    if !loops.iter().all(closes) {
-        return Err(invalid("a taper needs closed profiles: a chain of curves is open"));
-    }
-    let base = plane.offset(start);
-    let sign = if end >= start { 1.0 } else { -1.0 };
+    let (base, tapers) = crate::checks::tapered_sheet(plane, regions, corners, start, end, taper)?;
+    tapered_walls(&base, regions, &tapers)
+}
+
+/// The walls of `regions` on `plane`, each region's as its own of `tapers` says (one a region):
+/// [`extrude_sheet_tapered`], its inputs checked.
+pub(crate) fn tapered_walls(plane: &Plane, regions: &[Region2], tapers: &[solidcraft_kernel_api::Taper]) -> Result<Body> {
     let mut pieces = Vec::with_capacity(regions.len());
     // The number of the region's first segment among all the regions' segments.
     let mut first = 0;
-    for (region, corner) in regions.iter().zip(corners) {
-        let solid = crate::extrude_tapered_between(&base, region, 0.0, (end - start).abs(), 0.0, sign, taper, *corner)?;
+    for (region, t) in regions.iter().zip(tapers) {
+        let solid = crate::extrude_tapered_between(plane, region, t.from, t.to, t.foot, t.dir_sign, t.angle, t.corner)?;
         let made = solid.history().ok_or_else(|| failed("surface extrude: the tapered solid has no history"))?;
         let is_cap = |f: &FaceProv| f.origins.iter().any(|o| matches!(o, FaceOrigin::Cap { .. }));
         let walls: Vec<(usize, bool)> = made.faces.iter().enumerate().filter(|(_, f)| !is_cap(f)).map(|(i, _)| (i, false)).collect();
