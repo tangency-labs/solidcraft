@@ -177,6 +177,17 @@ pub trait Tools {
         let _ = progress;
         self.call(name, args)
     }
+    /// The next message comes from this HTTP session. Called when a session opens and before each
+    /// of its messages, on a server whose clients share these tools
+    /// ([`Server::serve_http_listener`]). Default does nothing.
+    fn set_session(&mut self, session: &str) {
+        let _ = session;
+    }
+    /// Forget the HTTP sessions that are not `open` any more. Called when a session opens, before
+    /// its [`Tools::set_session`]. Default does nothing.
+    fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+        let _ = open;
+    }
     /// Called when the client sends `notifications/cancelled` for `request_id` (with an optional
     /// `reason`). Default does nothing.
     fn cancel(&mut self, request_id: &Value, reason: Option<&str>) {
