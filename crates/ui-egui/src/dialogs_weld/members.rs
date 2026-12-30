@@ -3,6 +3,7 @@
 use super::{Built, Slot, WeldDialog, chip, joint_key, off_thread, row_items, take};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ModelState;
+use solidcraft_engine::doc::kernel_stamp::RunsOn;
 use std::sync::Arc;
 
 /// The parts found, with the picks ([`joint_key`]) they were found for.
@@ -10,10 +11,10 @@ pub(super) type Found = (String, Vec<String>);
 
 /// Look, off the window thread, for the parts the beads of `built` lie on besides the picked ones. None
 /// for a weld with no bead.
-pub(super) fn look(built: &Built) -> Option<Slot<Found>> {
+pub(super) fn look(runs_on: &RunsOn, built: &Built) -> Option<Slot<Found>> {
     let beads = built.beads.as_ref().ok()?.beads.clone();
     let ((settings, world), picks) = (built.from.clone(), built.joint.picks.clone());
-    Some(off_thread(move || (picks, solidcraft_engine::weld_beads::weld_found_parts(&settings, &beads, &world))))
+    Some(off_thread(runs_on.clone(), move || (picks, solidcraft_engine::weld_beads::weld_found_parts(&settings, &beads, &world))))
 }
 
 /// Take what [`look`] found, once there. True while it still looks.

@@ -44,7 +44,7 @@ pub(super) fn read(app: &SolveApp, d: &mut Dialog) -> bool {
     if reading.job.is_none() && !reading.asked.as_ref().is_some_and(current) {
         let plan = app.session.weld_papers_plan(&p).ok();
         reading.asked = Some((Arc::downgrade(&app.session.doc), key.clone(), plan.is_some()));
-        reading.job = plan.map(|plan| off_thread(move || plan.read()));
+        reading.job = plan.map(|plan| off_thread(app.session.doc.runs_on.clone(), move || plan.read()));
     }
     // (read before the result: a thread that has ended leaves its slot to this panel alone)
     let ended = reading.job.as_ref().is_some_and(|slot| Arc::strong_count(slot) == 1);
