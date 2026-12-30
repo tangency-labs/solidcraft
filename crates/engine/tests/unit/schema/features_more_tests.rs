@@ -126,6 +126,7 @@ fn schemas_and_the_key_check_agree() {
             "start_offset",
             "symmetric",
             "thickness",
+            "thickness_at",
             "touching",
             "whole_curves",
         ],
