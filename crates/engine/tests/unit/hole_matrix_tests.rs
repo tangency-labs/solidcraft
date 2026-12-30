@@ -2222,6 +2222,9 @@ fn a_rear_recess_follows_the_thickness_at_every_copy() {
     {
         assert_eq!(solid_at(&s, Vec3::new(x, 0.0, z)), solid, "beside the step: x = {x}, z = {z}");
     }
+    // What the thick side has past the face on the axis is not the recess's to cut, as a far
+    // counterbore leaves it.
+    assert!(solid_at(&s, Vec3::new(22.0, 0.0, -13.0)) && !solid_at(&s, Vec3::new(22.0, 0.0, -11.9)));
     // A third copy past the end of the part.
     let mut s = hung_block(12.0);
     blind(&mut s, json!({"position": [-5, 0, 0], "far": recess(json!({"diameter": 3}))})).unwrap();
