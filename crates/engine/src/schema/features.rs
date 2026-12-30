@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
-use super::config::NameList;
+use super::config::{NameList, NameOrIdList};
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
@@ -179,6 +179,12 @@ pub struct ExtrudeParams {
     /// meets a solid body's material, or, where it starts inside it, until it leaves it.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// Profile offset: every side of the profile moved by this in the sketch plane before it is
+    /// extruded, per side (positive: outward, so a cut of a 10 mm circle with 0.2 mm makes a
+    /// 10.4 mm hole; negative: into the material). The sketch stays as drawn. Default: 0. Not for
+    /// a thin wall.
+    #[serde(default)]
+    pub profile_offset: Option<LengthExpr>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
@@ -1415,9 +1421,9 @@ pub struct PlaneAtAngleParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorParams {
-    /// The features to mirror, by name. Read when `bodies` lists none.
+    /// The features to mirror, by name or id. Read when `bodies` lists none.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to mirror, by name as the viewport shows them (or explicitly qualified as
     /// `NAME (Occ:1)`): a further instance's copy goes where that instance is.
     #[serde(default)]
@@ -1555,6 +1561,15 @@ pub struct FilletParams {
     pub turn: Option<FilletTurnParam>,
     #[serde(default)]
     pub overflow: Option<FilletOverflowParam>,
+    /// The feature, by id or name, that the fillet goes right after in the timeline. The edges
+    /// are picked on the bodies as they were right after it, and the history marker stays after
+    /// the same features. Not past the history marker. Default: at the history marker.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the fillet even when a later feature that worked fails; the reply's
+    /// `broken` lists them. Default: false, the fillet is refused.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1699,6 +1714,14 @@ pub struct ChamferParams {
     pub corner: Option<ChamferCornerParam>,
     #[serde(default)]
     pub overflow: Option<ChamferOverflowParam>,
+    /// The feature, by id or name, that the chamfer goes right after in the timeline, as
+    /// `solid.fillet`'s `after`.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the chamfer even when a later feature that worked fails, as
+    /// `solid.fillet`'s `allow_errors`.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1766,9 +1789,9 @@ pub struct PatternCircularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2062,9 +2085,9 @@ pub struct PatternRectangularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2349,9 +2372,9 @@ pub struct PatternPathParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -3070,6 +3093,10 @@ pub struct FeatureResult {
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
+    /// broke; empty when it broke none. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Vec<super::edit::BrokenFeature>>,
 }
 
 /// Where one edge pick of a fillet or chamfer landed.

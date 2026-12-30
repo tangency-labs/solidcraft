@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
@@ -116,6 +118,11 @@ The Measure tool (**I**) does more. With its **Spacing of several holes** option
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
+lists what the design keeps and measures it again after every change, so you need not pick the same
+faces twice. Click a row to see what it measures, rename it or pick something else. A value that
+can't be measured any more says why and shows no number.
 
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
@@ -291,6 +298,17 @@ start plane outward; on two sides it drafts the first side, and `taper2` (Taper 
 second, which takes the taper when `taper2` is left out. A taper of 6 deg with `taper2: "-6 deg"`
 makes one slope through the profile. A thin wall on two sides or symmetric, and a symmetric
 extrude with Symmetric Offset, are not tapered yet and say so.
+
+**Profile Offset** (`profile_offset` on `solid.extrude`, under Advanced in the Extrude dialog)
+moves every side of the profile by a distance before it is extruded: outward when positive, into
+the material when negative, and the holes of the profile the other way. The sketch, the start and
+the depth stay as they are, so one sketch makes a part and the pocket it goes into: draw a Ø10 mm
+circle, extrude it as the pin, and cut with a Profile Offset of `0.2 mm` for a Ø10.4 mm hole. The
+distance is per side; for a clearance given on the diameter, type `fitGap / 2`. Corners stay sharp
+(a very acute one is cut off square). A hole that closes is filled, and the feature says so. An
+offset that leaves nothing of a profile is refused with the most it can shrink by, and so is one
+larger than the radius a spline of the profile bends with on the side it moves to. It is not for a
+thin wall, whose thickness and side already say where its faces lie, or for a surface extrude.
 
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
@@ -830,8 +848,13 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
+  While you type in **Distance** or use another field, the view offers no other plane or points,
+  and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
+  hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
+  still changes the side, and turning the view afterwards doesn't. The choice is remembered.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
 - Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
@@ -1035,7 +1058,7 @@ still be added through `set`. The fields of the common features:
 
 | Feature | Fields |
 |---|---|
-| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
+| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `profile_offset`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |

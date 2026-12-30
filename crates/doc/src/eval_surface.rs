@@ -276,8 +276,11 @@ pub(super) fn eval(
                 // An empty index list means the caller asked only for 3D loops (#741).
                 if !matches!(profiles, ProfileSel::Indices { indices } if indices.is_empty()) {
                     let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+                    let curves = crate::config::ExactSketchCurves::new(ss);
                     for r in &regions {
-                        made.push(kernel::patch_region(&ss.plane, r)?);
+                        let patch = kernel::patch_region(&ss.plane, r)?;
+                        let anchor = patch_anchor(&patch, &ss.plane, r, &curves);
+                        made.push((patch, anchor));
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
@@ -292,9 +295,9 @@ pub(super) fn eval(
                             ),
                         );
                     }
-                    made.push(kernel::patch_region(&p.plane, &p.region)?);
+                    made.push((kernel::patch_region(&p.plane, &p.region)?, None));
                 }
-                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?);
+                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?.into_iter().map(|patch| (patch, None)));
             }
             if !edges.is_empty() {
                 // A design may carry an order the fill does not build yet: refused, not built lower.
@@ -327,16 +330,14 @@ pub(super) fn eval(
                 tangent_corners = report.tangent_corners;
                 say_tangent_corners(tangent_corners, warning);
                 note_past_loop(warning, "patch", &report);
-                made.push(patch);
+                made.push((patch, None));
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, b) in made.into_iter().enumerate() {
+            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                let mut body = ModelBody::traced_new(name, numbered(b), f.id);
-                body.tangent_corners = tangent_corners;
-                st.bodies.push(body);
+                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
             }
             Ok(())
         }
@@ -828,7 +829,9 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend {
+            body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies, ..
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -876,6 +879,7 @@ pub(super) fn eval(
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
                 None => followed(&[&mb], Held::of(f, 0, edges.len()), edges, &mut doubts)?,
             };
+            doubts.refuse_gone(&mb)?;
             doubts.say(warning);
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -1353,8 +1357,8 @@ pub(super) fn eval(
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, whole_curves, omit_construction } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
-                return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
+            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.symmetric_offset {
+                return Err(DocError::Invalid("not supported yet: a surface extrude through all, or with symmetric offset".into()));
             }
             // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
             if extent.to_next {
@@ -1363,10 +1367,18 @@ pub(super) fn eval(
             if extent.taper2.is_some() {
                 return Err(DocError::Invalid("not supported yet: a second taper (`taper2`) on a surface extrude".into()));
             }
+            if extent.profile_offset.is_some() {
+                return Err(DocError::Invalid("not supported yet: a profile offset on a surface extrude; offset the curves in the sketch".into()));
+            }
             if *to_next && extent.to.is_some() {
                 return Err(DocError::Invalid("a surface extrude goes To Next or To Object, not both".into()));
             }
-            let off = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+            let from = if extent.from.is_some() {
+                sheet_from(doc, vals, f, st, &ss, &sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?, extent)?
+            } else {
+                0.0
+            };
+            let off = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
             // A taper of 0 is the straight sheet, as it is a straight solid extrude.
             let taper = extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.filter(|t| *t != 0.0);
             if let Some(taper) = taper {
@@ -1415,6 +1427,7 @@ pub(super) fn eval(
                 return Ok(());
             }
             let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
+            let mut base = off;
             let body = match extent.to {
                 Some(to) => sheet_to_object(doc, vals, f, st, &ss, &chains, extent, to.0, off, *whole_curves)?,
                 None if *to_next => sheet_to_next(doc, f, st, &ss, &chains, extent, off, *whole_curves)?,
@@ -1422,10 +1435,17 @@ pub(super) fn eval(
                     let d = val(vals, &extent.distance, Kind::Length)?;
                     let (a, b) = extent_sides(vals, extent, d, extent.direction, None)?;
                     extrude_within_reach([a + off, b + off])?;
+                    base = a.min(b) + off;
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            // The face already names its source curve. Its copy on the base plane is
+            // always the first side, including when the curve turns past a coordinate axis.
+            let rim_anchor =
+                chains.first().and_then(|chain| chain.first()).and_then(|seg| source_edge(&body, &ss.plane.offset(base), seg, "base".into()));
+            let traced = crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body);
+            let name = new_name(st, f, 0);
+            st.bodies.push(ModelBody { rim_anchor, ..ModelBody::traced_new(name, traced, f.id) });
             Ok(())
         }
         FeatureKind::SurfaceRevolve {
@@ -2251,6 +2271,40 @@ impl OneCurve<'_> {
     }
 }
 
+/// The level a surface extrude From Object starts at, found as a solid extrude's is
+/// (`from_object`). A wall starts on a plane parallel to the sketch, so a face or plane at a
+/// slant to it, and a face that is not flat, are refused.
+fn sheet_from(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    ss: &SolvedSketch,
+    chains: &[Vec<Seg2>],
+    extent: &crate::Extent,
+) -> Result<f64> {
+    let regions: Vec<Region2> = chains.iter().map(|c| Region2 { outer: cad_values::Loop2 { segs: c.clone() }, holes: Vec::new() }).collect();
+    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    // The face names follow `face_points`: To, then From.
+    let name = f.face_names.get(usize::from(extent.named_picks()[0])).map(String::as_str);
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let from = from_object(&ctx, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
+    if from.slanted.is_some() {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a face or plane at a slant to the sketch; pick one parallel to the sketch or a point".into(),
+        ));
+    }
+    let curved = from.face.filter(|&face| square_face_level(&tst, face, &ss.plane).is_none()).is_some_and(|(bi, fi)| {
+        tst.bodies.get(bi).is_some_and(|b| !matches!(kernel::face_surface(&b.body, fi), Some(kernel::FaceSurface::Plane { .. })))
+    });
+    if curved {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a curved face; pick a flat face or plane parallel to the sketch, or a point".into(),
+        ));
+    }
+    Ok(from.level)
+}
+
 /// A surface extrude that ends at the face, vertex or point at `to` (To Object), starting `start`
 /// along the sketch normal. A point, a vertex or a flat face square to the extrusion sets the
 /// length, moved past it by the To offset. Any other face (curved, or flat at a slant): the walls
@@ -2396,6 +2450,39 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
     if stays_surface && let Some(made) = st.bodies.last_mut() {
         made.sheet = true;
     }
+}
+
+/// The builder can reorder the edges when it makes the record. Locate the input segment on
+/// that record once, using a point inside the segment, never the pick from an earlier build.
+fn source_edge(body: &Body, plane: &Plane, seg: &Seg2, source: String) -> Option<Arc<crate::naming::RimAnchor>> {
+    if body.face_count() != 1 || body.edge_count() < 3 {
+        return None;
+    }
+    let at = plane.to_world(seg.point_at(0.5));
+    let (distance, edge) = kernel::comb_edge_near(body, at).ok()??;
+    (distance <= body.tolerance()).then(|| Arc::new(crate::naming::RimAnchor { source, edge, turned: false }))
+}
+
+/// Anchor a patch to the first sketch id that contributes exactly one boundary segment.
+/// Merging profiles can split a curve or remove it altogether. Never choose between two
+/// pieces of the same curve by their location or the order the profile builder returned.
+fn patch_anchor(
+    body: &Body,
+    plane: &Plane,
+    region: &Region2,
+    curves: &crate::config::ExactSketchCurves<'_>,
+) -> Option<Arc<crate::naming::RimAnchor>> {
+    if !region.holes.is_empty() || region.outer.segs.len() < 3 {
+        return None;
+    }
+    let mut sources = BTreeMap::new();
+    for seg in &region.outer.segs {
+        if let Some(id) = curves.find(seg).or_else(|| curves.find_free_form(seg)) {
+            sources.entry(id).and_modify(|unique| *unique = None).or_insert(Some(seg));
+        }
+    }
+    let (id, seg) = sources.into_iter().find_map(|(id, seg)| Some((id, seg?)))?;
+    source_edge(body, plane, seg, id)
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
@@ -2605,6 +2692,84 @@ pub fn surface_edge_picks(
         _ => {}
     }
     picks_to_keep(kept)
+}
+
+/// A plain outer tie or the first draft's rim number, without a source id. A tie inside
+/// a nested face name does not number the picked edge.
+fn numbered_pick(name: &str) -> bool {
+    let base = crate::piece_names::strip_edge_number(name);
+    base != name && !base.rsplit_once("#[rim:").is_some_and(|(_, rim)| rim.contains(':'))
+}
+
+impl Feature {
+    /// Remember when numbering is the supported scheme for a newly picked or settled
+    /// extension (for example on a cylinder). Only older numbered picks need a first look.
+    /// The picks `old`, the feature before an edit, had are as settled as they were. For others a
+    /// later opening still has to look where the model `lacks_anchors` ([`Model::lacks_rim_anchors`]).
+    pub fn settle_extension_names(&mut self, old: Option<&Feature>, lacks_anchors: bool) {
+        let numbered = match old.map(|old| (&old.edge_names, &old.kind)) {
+            Some((names, FeatureKind::SurfaceExtend { numbered_edges, .. })) if *names == self.edge_names => *numbered_edges,
+            _ => !lacks_anchors && self.edge_names.iter().any(|n| numbered_pick(n)),
+        };
+        if let FeatureKind::SurfaceExtend { numbered_edges, .. } = &mut self.kind {
+            *numbered_edges = numbered;
+        }
+    }
+}
+
+/// The sheet whose numbered edge needs resolving before the first edit.
+fn unsettled_extension_body(f: &Feature) -> Option<&str> {
+    if f.suppressed {
+        return None;
+    }
+    let FeatureKind::SurfaceExtend { body, picks_on_bodies: true, numbered_edges: false, .. } = &f.kind else { return None };
+    f.edge_names.iter().any(|n| numbered_pick(n)).then_some(body)
+}
+
+impl Document {
+    pub(super) fn has_unsettled_extensions(&self) -> bool {
+        self.features.iter().any(|f| unsettled_extension_body(f).is_some())
+    }
+
+    /// These picks need the state before their feature, even on a final-only cache load.
+    pub(super) fn has_unsettled_sheet_picks(&self) -> bool {
+        self.has_unsettled_extensions()
+            || self.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+    }
+
+    /// Settle picks that need the evaluated sheet when opening an older design. A plain
+    /// numbered side only tells us which side it means *before* the next resize. Give it
+    /// the rim name of that same edge, never a different edge nearer the old point. One that may
+    /// not be the edge picked any more (#37158) keeps its number and its place, and so its warning.
+    /// A model without its sheets' anchors ([`Model::lacks_rim_anchors`]) settles no extension: a
+    /// later opening does.
+    pub fn with_settled_sheet_picks(&self, model: &Model) -> Option<Document> {
+        if !self.has_unsettled_sheet_picks() {
+            return None;
+        }
+        let mut out = self.with_fold_sides(model);
+        if model.lacks_rim_anchors() {
+            return out;
+        }
+        for (i, f) in self.features.iter().enumerate() {
+            let Some(body) = unsettled_extension_body(f) else { continue };
+            let Some(result) = model.results.get(i) else { continue };
+            if result.id != f.id || result.skipped || result.stale || result.is_unkept() || result.error.is_some() {
+                continue;
+            }
+            let before = model.state_before(f.id);
+            let Some(sheet) = before.body(body) else { continue };
+            let lasting = super::edge_picks::lasting_names(sheet, f, numbered_pick);
+            let Some(settled) = out.get_or_insert_with(|| self.clone()).features.get_mut(i) else { continue };
+            for (name, new) in settled.edge_names.iter_mut().zip(lasting) {
+                if let Some(new) = new {
+                    *name = new;
+                }
+            }
+            settled.settle_extension_names(None, false);
+        }
+        out
+    }
 }
 
 /// What a patch by edges keeps of its picks once `old` is redefined as `kind`, whose picks have the places and
@@ -5776,6 +5941,35 @@ mod tests {
             sketch.add_line_pts(corners[i], corners[(i + 1) % 3], Some(id)).unwrap();
         }
         assert_eq!(smooth(&solved(&sketch), None, &["first", "second", "third"]), 0);
+    }
+
+    /// Each side of a sheet keeps its name when the sheet is read in another frame, turned or mirrored,
+    /// though the move may number the edges anew and run round them the other way (#40131). Five sides,
+    /// none the mirror image of another.
+    #[test]
+    fn a_sheet_in_another_frame_keeps_the_names_of_its_sides() {
+        let corners = [[0.0, 0.0], [90.0, 5.0], [100.0, 40.0], [60.0, 70.0], [-10.0, 50.0]].map(|[x, y]| Vec2::new(x, y));
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let body = kernel::patch_region(&plane, &Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }).unwrap();
+        let rim_anchor = source_edge(&body, &plane, &Seg2::Line { a: corners[1], b: corners[2] }, "l2".into());
+        assert!(rim_anchor.is_some());
+        let sheet = ModelBody { rim_anchor, ..ModelBody::traced_new("Sheet".into(), numbered(body), 7) };
+        let turned = crate::rigid(Vec3::new(5.0, -3.0, 11.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 2.0), 2.0);
+        let mirrored = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [4.0, 0.0, 0.0, 1.0]];
+        for m in [turned, mirrored, crate::mat_mul(&turned, &mirrored)] {
+            let placed = ModelBody::new("Sheet".into(), kernel::transform_matrix(&sheet.body, m).unwrap(), 7);
+            let framed = super::super::in_frame(&sheet, &m, &placed);
+            let moved = super::super::moved_in_place(&sheet, placed.body.clone(), &m);
+            for there in [&framed, &moved] {
+                for edge in 0..5 {
+                    let name = crate::naming::edge_name_index(&sheet).rim_name(edge).unwrap().clone();
+                    let now = crate::naming::edge_name_index(there).find_exact(&name).unwrap_or_else(|| panic!("{name} is lost in {m:?}"));
+                    let was = crate::apply_point(&m, kernel::edge_middle(&sheet.body, edge).unwrap().unwrap());
+                    let at = kernel::edge_middle(&there.body, now).unwrap().unwrap();
+                    assert!(at.dist(was) < 1e-9, "{name}: {at:?}, not {was:?}");
+                }
+            }
+        }
     }
 
     /// #41737: `round_the_seam` tries `with_seam_ends_apart` (which skips whole-body reference

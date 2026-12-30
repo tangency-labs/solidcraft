@@ -373,6 +373,9 @@ fn a_fillet_on_sheet_metal_opens_at_the_sheet_thickness() {
     sheet_fillet_size(&app, &mut state, &[pick(0)]);
     let a: f64 = state.panel.size.a.parse().unwrap();
     assert!((a - t / std::f64::consts::SQRT_2).abs() < 0.006, "a {a} on a {t} mm sheet");
+    // (and Leg z opens at the sheet's thickness, not at the leg of an a3: W391)
+    let z: f64 = state.panel.size.z.parse().unwrap();
+    assert!((z - t).abs() < 0.006, "z {z} on a {t} mm sheet");
     state.panel.size.a = "2.5".into();
     sheet_fillet_size(&app, &mut state, &[pick(1)]);
     assert_eq!(state.panel.size.a, "2.5", "a typed size stays");
@@ -1082,6 +1085,10 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     dialog.panel.pick_type(WeldType::Fillet);
     dialog.panel.closed_run = true;
     assert_eq!(params(&dialog).unwrap().get("extent").cloned(), Some(json!(["0", "25"])), "a fillet round its joint takes From/To too (#24180 W10)");
+    // a weld previewed that runs along no path (a relief filled) has none (W126)
+    dialog.panel.no_path = true;
+    assert!(params(&dialog).unwrap().get("extent").is_none(), "no path, no From/To");
+    dialog.panel.no_path = false;
 
     let mut app = app();
     let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
@@ -1179,6 +1186,10 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c, true)), ["rounded", "wrapped", "mitred"]);
     // over a fold of the parts rounded is the wrapped shape: never offered there (W128)
     assert_eq!(["mitred", "wrapped"].map(|c| dialog.panel.corner_next(c, false)), ["wrapped", "mitred"]);
+    // a straight run whose weld is then refused does not offer Corners again (B10-U6)
+    dialog.panel.no_corners = true;
+    show_preview(&mut dialog, Err("refused".into()));
+    assert!(dialog.panel.no_corners);
 }
 
 #[test]

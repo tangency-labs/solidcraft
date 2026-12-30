@@ -917,6 +917,20 @@ impl Session {
         }
     }
 
+    /// A Thickness analysis's minimum, maximum and edge margin as given, for those given as
+    /// expressions that still give the limit on show: a command that repeats the settings sends
+    /// these, so the limits go on following their parameters.
+    #[must_use]
+    pub fn thickness_limit_expressions(&self) -> [Option<&str>; 3] {
+        let Some(SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) = self.analysis else { return [None; 3] };
+        let shown = [Some(min), max, Some(edge_margin)];
+        std::array::from_fn(|i| {
+            let text = self.thickness_limits.get(i)?.as_deref()?;
+            let now = expr_mm(self, text).ok()?;
+            (Some(now) == shown.get(i).copied().flatten()).then_some(text)
+        })
+    }
+
     /// Whether a Thickness analysis is on and a shown solid body has no measurement yet: what
     /// [`Session::start_thickness_job`] would measure.
     #[must_use]
