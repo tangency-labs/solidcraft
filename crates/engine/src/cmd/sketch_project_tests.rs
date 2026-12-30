@@ -3352,6 +3352,66 @@ fn spun_profile_of_a_tilted_toothed_wheel_stays_inside_its_outer_radius() {
 }
 
 #[test]
+fn spun_profile_of_a_cross_axis_coil_reaches_its_last_turn() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    let (diameter, pitch, wire) = (49.9, 13.78, 8.67);
+    let turns = 12;
+    run(
+        &mut s,
+        "solid.coil",
+        json!({
+            "diameter": diameter, "revolutions": turns, "pitch": pitch,
+            "section_size": wire, "axis": "Z", "body_name": "Spring"
+        }),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Spring", "axis": "X"}));
+    let state = s.model.state();
+    let sketch = &state.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let [link] = sketch.links.as_slice() else { panic!("one profile link") };
+
+    let center = diameter / 2.0;
+    let section = wire / 2.0;
+    let last = pitch * f64::from(turns);
+    // At x = 0 the final section is a circle in the YZ plane at 11 3/4 turns.
+    // For x >= center on the positive side, the last cap reaches the farthest
+    // point. Turning back by d lowers z by pitch*d/(2*pi). Over the feasible
+    // angles d <= acos(center/(center + section)), the gain in y^2 is at most
+    // (center + section)^2*d^2, less than the loss in z^2 at either test point.
+    let upper_on_cap = |x: f64| last + (section * section - (x - center) * (x - center)).sqrt();
+    let inner = 0.90 * (center + section);
+    let outer = 0.95 * (center + section);
+    let points = [(0.0, det::hypot(center, last - pitch / 4.0) + section), (inner, upper_on_cap(inner)), (outer, upper_on_cap(outer))];
+
+    for (x, expected) in points {
+        let mut radius = 0.0_f64;
+        for id in sketch.link_curves(&link.id) {
+            match sketch.shape(id).unwrap() {
+                Shape::Line { a, b } if a.x.min(b.x) <= x && x <= a.x.max(b.x) && a.x != b.x => {
+                    let t = (x - a.x) / (b.x - a.x);
+                    radius = radius.max((a.y + t * (b.y - a.y)).abs());
+                }
+                Shape::Round { c, r, start, sweep } if (x - c.x).abs() <= r => {
+                    let dx = x - c.x;
+                    let dy = (r * r - dx * dx).max(0.0).sqrt();
+                    for y in [-dy, dy] {
+                        if (Vec2::new(dx, y).angle() - start).rem_euclid(std::f64::consts::TAU) <= sweep {
+                            radius = radius.max((c.y + y).abs());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The sketch fits curves to the sections, with a tolerance scaled by the body size.
+        assert!((radius - expected).abs() < 0.15, "x = {x}: {radius} vs {expected}");
+    }
+}
+
+#[test]
 fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     spun_collar(0.6);
     spun_collar(0.0003);
