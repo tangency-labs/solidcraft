@@ -28,7 +28,7 @@ fn locate_in_old<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clon
         }
     }
     let found = |(body, b, face): (usize, &ModelBody, usize)| {
-        let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
+        let (distance, point) = nearest_on_face(b, face, p)?;
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
@@ -62,7 +62,7 @@ fn locate_in_old<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clon
         // one was picked (a respaced pattern puts another wall at the old place).
         let ranked: Vec<usize> = pieces.iter().copied().filter(|&face| crate::history_names::rank_kept(&names, face, name)).collect();
         if let [face] = ranked.as_slice() {
-            let (distance, point) = nearest_on_face(&b.mesh(), *face, p).ok_or(Miss::Gone)?;
+            let (distance, point) = nearest_on_face(b, *face, p).ok_or(Miss::Gone)?;
             return Ok(FaceHit {
                 body: *only,
                 face: *face,

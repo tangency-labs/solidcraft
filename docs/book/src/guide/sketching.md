@@ -2,7 +2,9 @@
 
 A sketch lies on a plane: an origin plane, a construction plane or a planar face. Start one with
 **Create Sketch** (`sketch.create`) and click a plane, or pick a face first. Right-clicking a
-plane, in the view or on its browser row, offers **Create Sketch** on that plane too.
+plane, in the view or on its browser row, offers **Create Sketch** on that plane too. In a design
+that holds nothing yet, double-click an origin plane, in the view or on its browser row, to start
+the first sketch on it.
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
@@ -85,6 +87,38 @@ An explicit plane's `origin` takes numbers or length expressions over the design
 `sketch.create {"plane": {"origin": [0, "station + 2 mm", 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}`.
 An origin whose expressions name parameters is kept, so the sketch moves when they change.
 
+**Positioning a sketch or construction plane from references**
+
+Scripts can pass an optional `attachment` to `sketch.create`, `sketch.redefine` and
+the `construct.plane.*` commands. To put the sketch origin over one construction
+point and aim its X axis at another, use these inputs with `sketch.create`.
+
+```json
+{
+  "plane": "XY",
+  "attachment": {
+    "origin": {"construct_point": "Pin"},
+    "toward": {"construct_point": "Target"},
+    "offset": ["gap", 0, 0],
+    "rotation": [0, 0, "15 deg"]
+  }
+}
+```
+
+Define the points and the length parameter `gap` first. The support sets the plane,
+including its own offset, flip or reversal. SolidCraft projects the origin and
+direction onto that plane each time the model changes. To align Y with an edge,
+use `"axis": "y"` and `"along": {"edge": [20, 0, 0]}` in place of `toward`.
+A direction perpendicular to the support has no in-plane direction and is refused.
+
+The local offset moves the origin along the aligned X, Y and normal directions.
+Rotations then turn the frame around its new origin, about local X, then the
+rotated Y, then the rotated Z. Each triple accepts numbers or expressions.
+Bare lengths use the design unit and bare angles use degrees.
+Omit either triple for zero movement. To share the frame, give the attachment to
+a named construction plane and select that plane in each sketch. When redefining
+a sketch or construction plane, omit `attachment` to keep it or pass `"attachment": null` to clear it.
+
 **Plane Through Axis And Point** (Model > Construct) creates a plane containing an
 origin or construction axis, straight model edge or sketch line, and a point off that
 line. Pick the axis first, then a vertex, sketch point or construction point. A point
@@ -137,6 +171,11 @@ boxes show, until you type a value: then the box takes them as typing. They are 
 you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
+To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
+down, the snap doesn't jump to a neighbour, however far you move: on a curve, or on a line level
+with or parallel to something, the point slides along it; anything else stays where it is. Click to
+place the point, or release the key to let go. A click also ends the hold: press the key again to hold the next snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -183,6 +222,15 @@ last point, bring it back and hold it still for about a third of a second: a lab
 pointer says Tangent Arc, and the next click ends an arc tangent to the last segment. The same
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
+
+While the **Line** chain is still active, choose **Round last corner** in **Feature Options**.
+This option appears when the last two segments are ordinary straight lines. Enter the radius in
+**Fillet**. The preview marks the part of each line to trim. Choose **OK** to round the corner
+and keep drawing from the same endpoint. **Esc** leaves the corner sharp. **Undo** restores
+the sharp corner in one step.
+
+Closing the outline ends the chain. To round a corner on a closed outline, choose **Fillet**
+on the **Sketch** tab and pick the corner.
 
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
@@ -611,6 +659,10 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
+meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
+click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.
+
 To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
 Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
 show where the line will land, but the line stays free to change direction when the points move.
@@ -897,8 +949,16 @@ selected points. Shift-click to add the remaining points before choosing the con
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
-You can also start the constraint first and then pick its curves. An incomplete or mixed
+You can also start the constraint first and then pick its curves. An incomplete or incompatible
 selection leaves the tool ready for ordinary picking.
+
+In a 2D sketch, pick a line and a circular arc in either order and choose **Equal** to
+match the line to the length along the arc. For example, a fixed semicircle of radius
+5 mm makes a free line about 15.708 mm long. Fix the line instead and the arc adjusts.
+Picking two arcs, two circles, or a circle and an arc still matches their radii.
+If you copy just the line and paste it back into the same sketch, the copy stays
+equal to the original arc. If you delete the arc or replace it with a full circle
+before pasting, the line pastes without that constraint.
 
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
@@ -942,7 +1002,10 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. With fewer copies the feature gives a
+warning that names the curves that are gone, because a curve you deleted looks the same. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.
