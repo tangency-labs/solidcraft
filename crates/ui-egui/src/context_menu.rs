@@ -2358,15 +2358,18 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return Vec::new() };
     let rigid = j.kind == solidcraft_engine::doc::joints::JointKind::Rigid;
     // Delete and Show/Hide act on every joint picked in the browser (this one among them).
+    let Some(entry) = crate::joint_groups::entry(&app.session.doc, id) else { return Vec::new() };
     let mut joints = app.tree.picked_joints.clone();
     if !joints.contains(&id) {
-        joints = vec![id];
+        joints.clone_from(&entry.joints);
     }
+    let (suppress, suppress_params) = entry.suppress();
     let hidden = !joints.iter().any(|j| app.session.joint_visible(*j));
     vec![
         // A constraint is changed in Constrain, under its rule's icon (#6061).
         match j.constraint {
             Some(c) => act("ui.editJoint", "Edit Constraint", crate::dialogs_constrain::rule_icon(c)),
+            None if entry.group.is_some() => act("ui.editJoint", "cmd.joint_edit_rigid_group", "rigid_group"),
             None => act("ui.editJoint", "Edit Joint", "joint"),
         }
         .with(json!({ "joint": id })),
@@ -2374,7 +2377,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.driveJoint", "Drive Joint", "drive").with(json!({ "joint": id })).on(!rigid),
         act("ui.animateJoint", "Animate Joint", "play").with(json!({ "joint": id })).on(!rigid && !j.suppressed),
         act("ui.findJoint", "Find in Window", "fit").with(json!({ "joint": id })),
-        cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
+        cmd(app, suppress, if entry.suppressed { "Unsuppress" } else { "Suppress" }).with(suppress_params),
         Item::sep(),
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": joints })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
@@ -3917,9 +3920,9 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
     if app.session.selection.is_empty()
         && app.tree.picked_components.is_empty()
         && app.tree.picked_canvases.is_empty()
-        && let [j] = app.tree.picked_joints.as_slice()
+        && let Some(j) = crate::joint_groups::only_pick(app)
     {
-        start_rename(app, RenameWhat::Joint(*j), at);
+        start_rename(app, RenameWhat::Joint(j), at);
         return true;
     }
     let what = match (app.session.selection.as_slice(), app.tree.picked_components.as_slice(), app.tree.picked_canvases.as_slice()) {
@@ -3966,7 +3969,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::View(v) => v.clone(),
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
-        RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Joint(j) => crate::joint_groups::entry(doc, *j).map(|x| x.name).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
 }
@@ -4026,7 +4029,13 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             }
             renamed
         }
-        RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
+        RenameWhat::Joint(j) => match crate::joint_groups::entry(&app.session.doc, *j) {
+            Some(entry) => {
+                let (command, params) = entry.rename(&name);
+                app.run(command, params).map(|_| ())
+            }
+            None => Ok(()),
+        },
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
     // editor open on it.

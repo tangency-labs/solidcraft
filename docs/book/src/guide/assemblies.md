@@ -239,7 +239,8 @@ first.
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
 offsets, flip and limits. **As-built Joint** keeps the current position, **Rigid Group** locks
-components together, **Drive Joints** moves a joint through its values, and **Motion Link**
+components together and stays one entry in the Browser and the History (double-click it to add or
+take out components, delete it to take the group apart), **Drive Joints** moves a joint through its values, and **Motion Link**
 couples two joints. A rigid joint holds its parts still, so Drive Joints has nothing to drive on
 it: it says so and offers **Edit Joint**, where the joint's type changes to Revolute (rotate),
 Slider (slide) or Cylindrical (both). Links can be chained (one joint drives a second, which drives a

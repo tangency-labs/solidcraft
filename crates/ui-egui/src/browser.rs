@@ -6825,6 +6825,7 @@ fn changes_or_writes(what: &str) -> bool {
                 | "joint.create"
                 | "joint.as_built"
                 | "joint.edit"
+                | "joint.edit_rigid_group"
                 | "joint.limits"
                 | "joint.rigid_group"
                 | "joint.delete"

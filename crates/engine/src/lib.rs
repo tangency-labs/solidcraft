@@ -2752,6 +2752,7 @@ const SETS_A_VALUE: &[&str] = &[
     "component.set_color",
     "joint.drive",
     "joint.edit",
+    "joint.edit_rigid_group",
     "joint.limits",
     "parameters.comment",
     "parameters.rename",

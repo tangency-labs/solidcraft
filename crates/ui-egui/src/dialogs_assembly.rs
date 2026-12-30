@@ -137,6 +137,7 @@ const MOVES: &[&str] = &[
     "joint.as_built",
     "joint.drive",
     "joint.edit",
+    "joint.edit_rigid_group",
     "joint.limits",
     "joint.dynamics",
     "joint.rigid_group",
@@ -169,8 +170,11 @@ pub enum Asm {
         hover: Hover,
     },
     /// `whole_components`: each component picked whole, as As-Built keeps them (#23189).
+    /// `editing`: the group OK changes, and the parts it holds that have no bodies to pick, which
+    /// stay in it.
     RigidGroup {
         whole_components: Vec<WholeComponent>,
+        editing: Option<(u64, Vec<u64>)>,
     },
     /// `focus`: the first value takes the keyboard (its text selected) on the next frame.
     Drive {
@@ -586,6 +590,7 @@ impl Asm {
             Asm::Joint(j) if j.as_built => "AS-BUILT JOINT",
             Asm::Joint(_) => "JOINT",
             Asm::JointOrigin { .. } => "JOINT ORIGIN",
+            Asm::RigidGroup { editing: Some(_), .. } => "cmd.joint_edit_rigid_group",
             Asm::RigidGroup { .. } => "RIGID GROUP",
             Asm::Drive { .. } => "DRIVE JOINTS",
             Asm::MotionLink { .. } => "MOTION LINK",
@@ -639,7 +644,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.origin" => {
             (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::new("Snap", SNAPS, false)])
         }
-        "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
+        "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new(), editing: None }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
             let joint = picked_drive_joint(app);
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
@@ -1169,9 +1174,38 @@ pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool 
     true
 }
 
-/// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
+/// The Rigid Group dialog on a group it made: Components holds the group's parts, each picked
+/// whole, and OK changes the group to what is picked then (#10553).
+fn edit_rigid_group(app: &SolveApp, group: u64) -> Dialog {
+    let mut components = SelInput::new("Components", BODIES, true);
+    let (mut whole_components, mut unseen) = (Vec::new(), Vec::new());
+    for (part, path) in crate::joint_groups::placements(&app.session.doc, group) {
+        let bodies =
+            if path.is_empty() { Vec::new() } else { app.session.occurrence_bodies_shared(&path, true).map(|b| b.to_vec()).unwrap_or_default() };
+        if bodies.is_empty() {
+            unseen.push(part);
+            continue;
+        }
+        let mut added = Vec::new();
+        for name in &bodies {
+            let body = Sel::Body { name: name.clone() };
+            if !components.items.contains(&body) {
+                components.items.push(body);
+                added.push(name.clone());
+            }
+        }
+        whole_components.push(WholeComponent { path, bodies, added });
+    }
+    Dialog::new(Kind::Assembly(Asm::RigidGroup { whole_components, editing: Some((group, unseen)) }), vec![components])
+}
+
+/// The Edit dialog for a joint (by id): for one that Rigid Group made, the window its group was
+/// made with. Else Edit Joint, whose two sides show as the Joint dialog's do, each
 /// pre-filled with the pick it sits on.
 pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
+    if let Some(group) = app.session.doc.assembly.joint_group_of(id) {
+        return Some(edit_rigid_group(app, group.id));
+    }
     let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
     let mut f = JointForm::new(false, &app.session.doc);
     f.name = j.name.clone();
@@ -2433,7 +2467,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 Field::toggle("robot_frame", "Export as a robot frame", frame),
             ]);
         }
-        Asm::RigidGroup { whole_components } => {
+        Asm::RigidGroup { whole_components, .. } => {
             keep_held_whole_picks(whole_components, sel_items(inputs, 0));
         }
         Asm::Drive { joint, values, drafts, focus } => {
@@ -3991,7 +4025,7 @@ fn side_occurrence(s: &Session, pick: &Sel) -> Option<u64> {
 fn whole_picks(k: &Asm) -> Option<&Vec<WholeComponent>> {
     match k {
         Asm::Joint(f) if f.as_built => Some(&f.whole_components),
-        Asm::RigidGroup { whole_components } => Some(whole_components),
+        Asm::RigidGroup { whole_components, .. } => Some(whole_components),
         _ => None,
     }
 }
@@ -4000,7 +4034,7 @@ fn whole_picks(k: &Asm) -> Option<&Vec<WholeComponent>> {
 fn whole_picks_mut(k: &mut Kind) -> Option<&mut Vec<WholeComponent>> {
     match k {
         Kind::Assembly(Asm::Joint(f)) if f.as_built => Some(&mut f.whole_components),
-        Kind::Assembly(Asm::RigidGroup { whole_components }) => Some(whole_components),
+        Kind::Assembly(Asm::RigidGroup { whole_components, .. }) => Some(whole_components),
         _ => None,
     }
 }
@@ -4387,9 +4421,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             }
             cmd("joint.origin", p)
         }
-        Asm::RigidGroup { whole_components } => {
+        Asm::RigidGroup { whole_components, editing } => {
             let items = sel_items(inputs, 0);
-            let occs = occurrences(s, items, whole_components);
+            let mut occs = occurrences(s, items, whole_components);
+            if let Some((group, unseen)) = editing {
+                occs.extend(unseen.iter().filter(|part| !occs.contains(part)).copied().collect::<Vec<_>>());
+                if occs.len() < 2 {
+                    return Err(tr!("joint.rigid_group_select_components").into());
+                }
+                return Ok(cmd("joint.edit_rigid_group", json!({ "group": group, "occurrences": occs })));
+            }
             if occs.len() < 2 {
                 // A component picked whole is one component, not bodies to separate.
                 if occs.len() == 1 && whole_components.is_empty() && items.len() > 1 && items.iter().all(|x| matches!(x, Sel::Body { .. })) {
@@ -5132,7 +5173,13 @@ pub(crate) const JOINT_MENU_RENAME: &str = "joint_menu.rename";
 pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, JointKind, bool)) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let tagged = app.session.doc.assembly.joints.iter().any(|j| j.id == id && j.constraint.is_some());
-    let edit = if tagged { tr!("cmd.assembly_constraint_edit") } else { solidcraft_ui_text::tr_label("Edit Joint") };
+    let edit = if tagged {
+        tr!("cmd.assembly_constraint_edit")
+    } else if app.session.doc.assembly.joint_group_of(id).is_some() {
+        tr!("cmd.joint_edit_rigid_group")
+    } else {
+        solidcraft_ui_text::tr_label("Edit Joint")
+    };
     let mut items = vec![
         Item::action("joint_menu.edit", edit, "edit"),
         // F2 renames the picked joint too, and a right-click picks it (#15331).
@@ -5152,15 +5199,15 @@ pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, Joi
 pub(crate) fn run_joint_menu_item(
     app: &SolveApp,
     picked: &crate::ui_kit::Item,
-    (id, suppressed): (u64, bool),
+    id: u64,
     open: &mut Option<Dialog>,
     run: &mut Option<(&'static str, Value)>,
 ) {
     match picked.id.as_str() {
         "joint_menu.edit" => *open = open_joint(app, id),
         "joint_menu.drive" => *open = drive_joint(app, id),
-        "joint_menu.suppress" => *run = Some(("joint.edit", json!({"joint": id, "suppressed": !suppressed}))),
-        "joint_menu.delete" => *run = Some(("selection.delete", json!({"joints": [id]}))),
+        "joint_menu.suppress" => *run = crate::joint_groups::entry(&app.session.doc, id).map(|entry| entry.suppress()),
+        "joint_menu.delete" => *run = Some(("selection.delete", json!({"joints": crate::joint_groups::members(&app.session.doc, id)}))),
         _ => {}
     }
 }
@@ -5171,14 +5218,24 @@ fn timeline_joint_items(app: &SolveApp, ids: Option<&[u64]>) -> Vec<(u64, String
         Some(ids) => ids.iter().copied().collect(),
         None => app.session.doc.timeline_groups.iter().flat_map(|group| group.joints.iter().copied()).collect(),
     };
-    app.session
+    let mut items: Vec<_> = app
+        .session
         .doc
         .assembly
         .joints
         .iter()
         .filter(|joint| members.contains(&joint.id) == ids.is_some())
         .map(|joint| (joint.id, joint.name.clone(), joint.kind, joint.suppressed))
-        .collect()
+        .collect();
+    crate::joint_groups::one_row_each(&app.session.doc, &mut items, |item| item.0);
+    for (id, name, _, suppressed) in &mut items {
+        if app.session.doc.assembly.joint_group_of(*id).is_some()
+            && let Some(entry) = crate::joint_groups::entry(&app.session.doc, *id)
+        {
+            (*name, *suppressed) = (entry.name, entry.suppressed);
+        }
+    }
+    items
 }
 
 /// More joints than this (an imported assembly makes one per placed part) start grouped in the
@@ -5307,7 +5364,8 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
     let wanted: HashSet<u64> = ids.iter().copied().collect();
     // The design held, not its joints copied: this runs at every frame, for every joint.
     let doc = app.session.doc.clone();
-    let joints: Vec<&solidcraft_engine::doc::joints::Joint> = doc.assembly.joints.iter().filter(|j| wanted.contains(&j.id)).collect();
+    let mut joints: Vec<&solidcraft_engine::doc::joints::Joint> = doc.assembly.joints.iter().filter(|j| wanted.contains(&j.id)).collect();
+    crate::joint_groups::one_row_each(&doc, &mut joints, |j| j.id);
     if joints.is_empty() {
         return x;
     }
@@ -5332,19 +5390,23 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
     let shown = ui.clip_rect();
     for j in joints {
         let br = egui::Rect::from_min_size(egui::pos2(x, r.top() + 6.0), vec2(28.0, 28.0));
-        crate::scenario::publish_handle(&format!("timeline-joint:{}", j.name), br.center());
+        let (id, kind) = (j.id, j.kind);
+        let name = doc.assembly.joint_group_of(id).map_or(j.name.as_str(), |group| group.name.as_str());
+        crate::scenario::publish_handle(&format!("timeline-joint:{name}"), br.center());
         if !br.intersects(shown) {
             x += 32.0;
             continue;
         }
-        let (id, name, kind, suppressed) = (j.id, j.name.as_str(), j.kind, j.suppressed);
+        let Some(entry) = crate::joint_groups::entry(&doc, id) else { continue };
+        let suppressed = entry.suppressed;
         let resp = ui.interact(br, ui.scope_id().with(("joint", id)), egui::Sense::click());
-        let status = joint_status(app, id, suppressed);
+        let (icon, kind_tip) = entry.look(|| ("joint", format!("{kind:?} joint")));
+        let (status, status_tip) = entry.status(app, name, &kind_tip, JOINT_HINT);
         // In error, it is filled and edged as a failed feature's chip is.
         let error = status == Some(crate::ui_kit::Status::Error);
         let bg = if error {
             t.form_error_fill
-        } else if app.tree.picked_joints.contains(&id) {
+        } else if entry.picked(app) {
             t.accent_soft
         } else if resp.hovered() {
             t.hover
@@ -5353,15 +5415,14 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         };
         let edge = if error { Stroke::new(1.0, t.form_error) } else { t.control_border_stroke(t.border) };
         p.rect(br, t.radius_sm.saturating_sub(1), bg, edge, egui::StrokeKind::Inside);
-        crate::icons::paint_icon(p, br.shrink(4.0), "joint", f32::from((if suppressed { t.border } else { t.icon }).a()) / 255.0);
+        crate::icons::paint_icon(p, br.shrink(4.0), icon, f32::from((if suppressed { t.border } else { t.icon }).a()) / 255.0);
         if suppressed {
             p.line_segment([br.left_bottom() + vec2(4.0, -4.0), br.right_top() + vec2(-4.0, 4.0)], Stroke::new(1.5, t.text_dim));
         }
         if let Some(status) = status {
             paint_joint_status(p, br, status, false, &format!("timeline-joint:{name}"));
         }
-        let kind_tip = format!("{kind:?} joint");
-        let resp = match joint_status_tip(app, id, name, &kind_tip, JOINT_HINT) {
+        let resp = match status_tip {
             Some(tip) => resp.backing_on_hover_status(&tip),
             None => resp.backing_on_hover_text(format!("{name}  ({kind_tip})\n{JOINT_HINT}")),
         };
@@ -5370,7 +5431,7 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
         } else if resp.clicked() {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
-        if resp.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
+        if resp.secondary_clicked() && !entry.picked(app) {
             pick_joint(app, id, false);
         }
         if crate::ui_kit::Menu::context_active(&resp) {
@@ -5380,7 +5441,7 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
                     // A chip has no name to edit in place: the Rename box F2 opens.
                     crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(id), br.left_bottom());
                 } else {
-                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                    run_joint_menu_item(app, &picked, id, &mut open, &mut run);
                 }
             }
         }
@@ -5459,17 +5520,20 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
         if !ui.is_rect_visible(rect) {
             continue;
         }
-        if app.tree.picked_joints.contains(&id) {
+        let Some(entry) = crate::joint_groups::entry(&app.session.doc, id) else { continue };
+        let (look, kind_tip) = entry.look(|| ("joint", format!("{kind:?} joint")));
+        let (status, status_tip) = entry.status(app, &name, &kind_tip, JOINT_HINT);
+        if entry.picked(app) {
             ui.painter().rect_filled(rect, t.radius_sm.saturating_sub(1), t.accent_soft);
         } else if response.hovered() {
             ui.painter().rect_filled(rect, t.radius_sm.saturating_sub(1), t.hover);
         }
         let icon = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.top() + 4.0), vec2(22.0, 22.0));
-        crate::icons::paint_icon(ui.painter(), icon, "joint", f32::from((if suppressed { t.border } else { t.icon }).a()) / 255.0);
+        crate::icons::paint_icon(ui.painter(), icon, look, f32::from((if suppressed { t.border } else { t.icon }).a()) / 255.0);
         if suppressed {
             ui.painter().line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
         }
-        if let Some(status) = joint_status(app, id, suppressed) {
+        if let Some(status) = status {
             paint_joint_status(ui.painter(), rect, status, true, &format!("timeline-joint:{name}"));
         }
         ui.painter().text(
@@ -5479,8 +5543,7 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
             egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             if suppressed { t.text_dim } else { t.text },
         );
-        let kind_tip = format!("{kind:?} joint");
-        let response = match joint_status_tip(app, id, &name, &kind_tip, JOINT_HINT) {
+        let response = match status_tip {
             Some(tip) => response.backing_on_hover_status(&tip),
             None => response.backing_on_hover_text(format!("{name}  ({kind_tip})\n{JOINT_HINT}")),
         };
@@ -5491,14 +5554,14 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
         if response.double_clicked() {
             open = open_joint(app, id);
         } else if click.rename {
-            app.tree.picked_joints = vec![id];
+            app.tree.picked_joints.clone_from(&entry.joints);
             crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
         } else if click.clicked {
             pick_joint(app, id, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         let label = egui::Rect::from_min_max(egui::pos2(icon.right() + 7.0, rect.top() + 1.0), egui::pos2(rect.right() - 3.0, rect.bottom() - 1.0));
         crate::row_rename::editor(app, ui, row, label, &format!("history-joint-rename:{name}"));
-        if response.secondary_clicked() && !app.tree.picked_joints.contains(&id) {
+        if response.secondary_clicked() && !entry.picked(app) {
             pick_joint(app, id, false);
         }
         if crate::ui_kit::Menu::context_active(&response) {
@@ -5508,7 +5571,7 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
                     // The menu's Rename edits the name in the row, as a slow second click does.
                     crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
                 } else {
-                    run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
+                    run_joint_menu_item(app, &picked, id, &mut open, &mut run);
                 }
             }
         }
@@ -5626,6 +5689,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         joints.retain(|j| design_owns_joint(&doc, j.0));
         show_edited_joints(app);
     }
+    let every: Vec<u64> = joints.iter().map(|j| j.0).collect();
+    crate::joint_groups::one_row_each(&app.session.doc, &mut joints, |j| j.0);
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
     // glyph without changing each joint's eye.
@@ -5634,7 +5699,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let open = is_open(app, key, start_open);
     let folder_shown = !app.session.folder_hidden(key);
     // Folded, it carries the worst mark of the joints in it (#27039).
-    let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.0).collect::<Vec<_>>()) };
+    let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &every) };
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
@@ -5664,12 +5729,14 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let mut hovered = None;
     // A match on an origin alone does not bring unrelated motion links into the search.
     let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
-    for (id, name, kind, suppressed, constraint) in joints {
-        let visible = app.session.joint_visible(id);
-        let selected = app.tree.picked_joints.contains(&id);
+    for (id, _, kind, _, constraint) in joints {
+        let Some(entry) = crate::joint_groups::entry(&app.session.doc, id) else { continue };
+        let (name, suppressed) = (entry.name.clone(), entry.suppressed);
+        let visible = entry.visible(app);
+        let selected = entry.picked(app);
         let joint_key = format!("joint:{id}");
         app.tree.name_row(&joint_key);
-        let display = browser_joint_name(&name, kind, constraint);
+        let display = if entry.group.is_some() { None } else { browser_joint_name(&name, kind, constraint) };
         let hits = app.tree.search.hits();
         let mut label = display.as_deref().unwrap_or(&name);
         let mut emphasis = hits.and_then(|h| h.span(label));
@@ -5681,10 +5748,10 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             label = &name;
             emphasis = Some(span);
         }
-        let (icon, tip) = joint_look(kind, constraint);
-        let status_tip = joint_status_tip(app, id, label, &tip, "");
-        // The two placements it joins, as the placements' own folders name them.
-        let joined = joined_names(&app.session.doc, id);
+        let (icon, tip) = entry.look(|| joint_look(kind, constraint));
+        let (status, status_tip) = entry.status(app, label, &tip, "");
+        // The two placements it joins, as the placements' own folders name them; a group's parts.
+        let joined = if entry.group.is_some() { entry.parts.clone() } else { joined_names(&app.session.doc, id) };
         // A search lists a subassembly's joints here too: that subassembly's own Joints folder
         // can hide them as well.
         let folder_shown = joint_folders_shown(&app.session, id);
@@ -5706,7 +5773,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 eye_note: hidden.as_deref().filter(|_| visible),
                 count: if suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
                 emphasis,
-                status: joint_status(app, id, suppressed),
+                status,
                 status_tip: status_tip.as_ref(),
                 ..Default::default()
             },
@@ -5719,9 +5786,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             hovered = Some(id);
         }
         if r.eye {
-            let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
+            let _ = app.run("browser.visibility", json!({ "joints": entry.joints, "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
-        } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
+        } else if r.clicked && !(r.slow_rename && crate::joint_groups::picked_alone(app, id)) {
             pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
@@ -5732,7 +5799,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         crate::browser::inline_rename(app, rows.ui(), r.name_at(), &name);
         // The same menus as the rest of the browser.
         if let Some(at) = r.secondary {
-            if !app.tree.picked_joints.contains(&id) {
+            if !entry.picked(app) {
                 pick_joint(app, id, false);
             }
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
@@ -5869,23 +5936,25 @@ pub fn pick_link(app: &mut SolveApp, index: usize, add: bool) {
 }
 
 /// A click on a joint's browser row: it becomes the pick (or, with Ctrl, toggles in or out of
-/// it). Picked joints draw highlighted in the viewport, even hidden ones.
+/// it), with the rest of its rigid group. Picked joints draw highlighted in the viewport, even hidden ones.
 pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = None;
+    let joints = crate::joint_groups::members(&app.session.doc, id);
     if !add {
-        let was = app.tree.picked_joints == [id];
+        let was = crate::joint_groups::picked_alone(app, id);
         app.tree.picked_joints.clear();
         app.tree.picked_canvases.clear();
         app.tree.picked_components.clear();
         let _ = app.run("select.clear", json!({}));
         if !was {
-            app.tree.picked_joints.push(id);
+            app.tree.picked_joints = joints;
         }
     } else if app.tree.picked_joints.contains(&id) {
-        app.tree.picked_joints.retain(|j| *j != id);
+        app.tree.picked_joints.retain(|j| !joints.contains(j));
     } else {
-        app.tree.picked_joints.push(id);
+        app.tree.picked_joints.retain(|j| !joints.contains(j));
+        app.tree.picked_joints.extend(joints);
     }
 }
 
@@ -5905,7 +5974,8 @@ fn pick_joint_row(app: &mut SolveApp, id: u64, how: Option<&crate::ui_kit::brows
             }
             app.tree.picked_timeline_groups.clear();
             app.tree.timeline_anchor = None;
-            for joint in ids {
+            let joints: Vec<u64> = ids.into_iter().flat_map(|id| crate::joint_groups::members(&app.session.doc, id)).collect();
+            for joint in joints {
                 if !app.tree.picked_joints.contains(&joint) {
                     app.tree.picked_joints.push(joint);
                 }
@@ -6048,16 +6118,22 @@ fn joint_group(
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
-    for j in joints.iter().cloned() {
+    let mut listed = joints.to_vec();
+    crate::joint_groups::one_row_each(&app.session.doc, &mut listed, |j| j.id);
+    for mut j in listed {
         let id = j.id;
-        let visible = app.session.joint_visible(id);
-        let selected = app.tree.picked_joints.contains(&id);
+        let Some(entry) = crate::joint_groups::entry(&app.session.doc, id) else { continue };
+        if entry.group.is_some() {
+            (j.name, j.suppressed, j.other) = (entry.name.clone(), entry.suppressed, entry.parts.clone());
+        }
+        let visible = entry.visible(app);
+        let selected = entry.picked(app);
         let joint_key = format!("{key}/joint:{id}");
         app.tree.name_row(&joint_key);
-        let (icon, tip) = joint_look(j.kind, j.constraint);
-        let display = browser_joint_name(&j.name, j.kind, j.constraint);
+        let (icon, tip) = entry.look(|| joint_look(j.kind, j.constraint));
+        let display = if entry.group.is_some() { None } else { browser_joint_name(&j.name, j.kind, j.constraint) };
         let label = display.as_deref().unwrap_or(&j.name);
-        let status_tip = joint_status_tip(app, id, label, &tip, "");
+        let (status, status_tip) = entry.status(app, label, &tip, "");
         let folder_shown = joint_folders_shown(&app.session, id);
         let hidden = joint_eye_note(folder_shown);
         let r = node_row(
@@ -6076,7 +6152,7 @@ fn joint_group(
                 dim: j.suppressed || !visible || !folder_shown,
                 eye_note: hidden.as_deref().filter(|_| visible),
                 count: if j.suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
-                status: joint_status(app, id, j.suppressed),
+                status,
                 status_tip: status_tip.as_ref(),
                 ..Default::default()
             },
@@ -6088,9 +6164,9 @@ fn joint_group(
             resp.clone().backing_on_hover_text(tip);
         }
         if r.eye {
-            let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
+            let _ = app.run("browser.visibility", json!({ "joints": entry.joints, "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
-        } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
+        } else if r.clicked && !(r.slow_rename && crate::joint_groups::picked_alone(app, id)) {
             pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
@@ -6100,7 +6176,7 @@ fn joint_group(
         }
         crate::browser::inline_rename(app, rows.ui(), r.name_at(), &j.name);
         if let Some(at) = r.secondary {
-            if !app.tree.picked_joints.contains(&id) {
+            if !entry.picked(app) {
                 pick_joint(app, id, false);
             }
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });

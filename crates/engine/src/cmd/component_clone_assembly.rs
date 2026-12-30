@@ -42,6 +42,7 @@ fn budget(assembly: &Assembly) -> Result<()> {
         assembly.studies.len(),
         assembly.exploded.len(),
         assembly.rigid_groups.len(),
+        assembly.joint_groups.len(),
     ];
     if counts.iter().any(|n| *n > MAX_RECORDS) {
         return Err(invalid("too many assembly records"));
@@ -495,6 +496,15 @@ pub(super) fn clone_assembly_with_joint_ids(
         }
         let name = doc.components.iter().find(|c| c.id == component).map_or_else(|| old.name.clone(), |c| c.name.clone());
         a.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: next_id(&mut item_id)?, name, component, members });
+    }
+    // The copies of a Rigid Group's joints are a group of their own.
+    let mut group_names = a.joint_groups.iter().map(|g| g.name.clone()).collect();
+    for old in &source.assembly.joint_groups {
+        let copied: Vec<u64> = old.joints.iter().filter_map(|j| joints.get(j).copied()).collect();
+        if !copied.is_empty() {
+            let name = unique_name(&old.name, &mut group_names)?;
+            a.joint_groups.push(solidcraft_doc::joints::JointGroup { id: next_id(&mut item_id)?, name, joints: copied });
+        }
     }
     budget(&a)?;
     doc.next_id = item_id.checked_add(1).ok_or_else(|| invalid("assembly identifier space is exhausted"))?;

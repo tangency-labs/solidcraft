@@ -21,12 +21,12 @@ use super::motion::FrameChecks;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
-    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, ExpressionStop, FloatingChain,
-    FollowedValue, GearParams, HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams,
-    JointProblem, LimitSide, LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop,
-    MakeJointOriginParams, MakeJointOriginResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams,
-    ReachLoopStop, ReachParams, ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport,
-    SolveResult, ValueUnit,
+    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, EditRigidGroupParams,
+    EditRigidGroupResult, ExpressionStop, FloatingChain, FollowedValue, GearParams, HeldValue, InspectJointParams, InspectJointResult,
+    JointAddedResult, JointDeleted, JointFrame, JointLimitsParams, JointProblem, LimitSide, LimitStop, LinkInfo, ListJointsParams, ListJointsResult,
+    ListedJoint, ListedJointGroup, ListedOrigin, ListedRigidGroup, LoopStop, MakeJointOriginParams, MakeJointOriginResult, MotionLinkParams,
+    MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams, ReachLoopStop, ReachParams, ReachResult, ReachedJoint, RigidGroupParams,
+    RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport, SolveResult, ValueUnit,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -42,6 +42,7 @@ const INSPECT_CONTRACT: TypedContract<InspectJointParams> = TypedContract::new()
 const SOLVE_CONTRACT: TypedContract<SolveJointsParams> = TypedContract::new();
 const ORIGIN_CONTRACT: TypedContract<MakeJointOriginParams> = TypedContract::new();
 const RIGID_GROUP_CONTRACT: TypedContract<RigidGroupParams> = TypedContract::new();
+const EDIT_RIGID_GROUP_CONTRACT: TypedContract<EditRigidGroupParams> = TypedContract::new();
 const REACH_CONTRACT: TypedContract<ReachParams> = TypedContract::new();
 const MOTION_LINK_CONTRACT: TypedContract<MotionLinkParams> = TypedContract::new();
 const GEAR_CONTRACT: TypedContract<GearParams> = TypedContract::new();
@@ -106,7 +107,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rigid_group")
         .contract(&RIGID_GROUP_CONTRACT)
         .output(output_schema_for::<RigidGroupResult>)
-        .params("occurrences: [ids or names] (move together, as they are)"),
+        .params("occurrences: [ids or names] (move together, as they are) → joints: [ids], group: the one entry that keeps them together (joint.edit_rigid_group changes it)"),
+    CommandSpec::new("joint.edit_rigid_group", "Edit Rigid Group", crate::checked!("joint.edit_rigid_group", edit_rigid_group))
+        .begins_edit_when(changes_group_fields)
+        .icon("rigid_group")
+        .contract(&EDIT_RIGID_GROUP_CONTRACT)
+        .output(output_schema_for::<EditRigidGroupResult>)
+        .params(
+            "group: id|name (joint.list's joint_groups); occurrences?: [ids or names] (every part it then holds, 2 or more: a part it held stays joined as it was, \
+             a new one is joined where it is now, one left out is released and stays where it is); name?; suppressed?: bool (all its joints); quiet? \
+             → group, name, joints: [ids], and the solve as joint.edit gives it. selection.delete with those joints takes the group apart",
+        ),
     CommandSpec::new("joint.drive", "Drive Joints", crate::checked!("joint.drive", drive))
         .at("SOLID", "ASSEMBLE")
         .icon("drive")
@@ -3591,7 +3602,43 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     let lookup = OccurrenceLookup::of(s);
     let ids: Vec<u64> = list.iter().map(|v| lookup.resolve_value(v, cmd)).collect::<Result<_>>()?;
     let first = ids.first().copied().unwrap_or(0);
+    let made = add_group_joints(s, first, ids.get(1..).unwrap_or_default())?;
+    let name = automatic_group_name(&s.doc);
+    let group = s.doc_mut().allocate_id()?;
+    s.doc_mut().assembly.joint_groups.push(joints::JointGroup { id: group, name, joints: made.clone() });
 
+    reexpress(s);
+    recouple(s);
+    let rev = s.revision;
+    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    if !sol.conflicts.is_empty() {
+        for &id in &made {
+            if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+            }
+        }
+    }
+    if s.revision == rev {
+        s.record_joints_placed(&sol);
+    }
+    reply(cmd, RigidGroupResult { joints: made, group, param_warnings: Vec::new() })
+}
+
+/// The name a rigid group gets: the first number no group has behind it (`Rigid Group1`).
+fn automatic_group_name(doc: &Document) -> String {
+    let names: BTreeSet<&str> = doc.assembly.joint_groups.iter().map(|g| g.name.as_str()).collect();
+    let last = names.len().saturating_add(1);
+    let number = (1..=last).find(|n| !names.contains(format!("Rigid Group{n}").as_str())).unwrap_or(last);
+    format!("Rigid Group{number}")
+}
+
+/// Adds a rigid joint, as built, from occurrence `first` to each of `others`, and gives their ids.
+/// Refuses them all before it adds one. The caller solves.
+fn add_group_joints(s: &mut Session, first: u64, others: &[u64]) -> Result<Vec<u64>> {
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lookup = OccurrenceLookup::of(s);
     // Precompute every occurrence's world transform once so building the N - 1 as-built rigid
     // joints stays linear in the assembly size instead of scanning occurrences and solving per pair.
     let mut worlds = HashMap::with_capacity(s.doc.occurrences.len());
@@ -3600,11 +3647,11 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let world_of = |occ: u64| if occ == 0 { solidcraft_doc::IDENTITY } else { worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY) };
 
-    let count = ids.len().saturating_sub(1);
+    let count = others.len();
     let mut names: Vec<String> = Vec::with_capacity(count);
     let mut sides: Vec<JointOrigin> = Vec::with_capacity(count * 2);
     let mut inv_a_cached: Option<(u64, solidcraft_doc::Mat)> = None;
-    for &other in ids.iter().skip(1) {
+    for &other in others {
         let oa = lookup.resolve_u64(first, "joint.as_built")?;
         let ob = lookup.resolve_u64(other, "joint.as_built")?;
         let w = world_of(ob);
@@ -3624,7 +3671,6 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
         sides.push(a);
         sides.push(b);
     }
-    drop(lookup);
 
     s.doc.through_subassemblies(&mut sides);
     let inside = if s.doc.links.is_empty() {
@@ -3692,22 +3738,121 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
         let made_set: std::collections::HashSet<u64> = made.iter().copied().collect();
         s.visibility.hidden_joints.retain(|h| !made_set.contains(h));
     }
+    Ok(made)
+}
 
-    reexpress(s);
-    recouple(s);
-    let rev = s.revision;
-    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
-    if !sol.conflicts.is_empty() {
-        for &id in &made {
-            if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
-                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
-            }
+/// Whether an Edit Rigid Group changes more than the group's name: a rename finishes no open edit.
+fn changes_group_fields(p: &Value) -> bool {
+    ["occurrences", "suppressed"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+/// `joint.edit_rigid_group`: the parts, the name and the suppression of a group Rigid Group made,
+/// in one undo step.
+fn edit_rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "joint.edit_rigid_group";
+    let id = joint_group_id(s, p.get("group"), cmd)?;
+    let group = s.doc.assembly.joint_groups.iter().find(|g| g.id == id).ok_or_else(|| bad(cmd, "group"))?;
+    let was_name = group.name.clone();
+    // Each joint with the part it is joined to and the part it holds.
+    let held: Vec<(u64, u64, u64)> = s.doc.assembly.joints_of_group(group).iter().map(|j| (j.id, j.a.part(), j.b.part())).collect();
+    let was_suppressed = s.doc.assembly.joints_of_group(group).iter().all(|j| j.suppressed);
+    let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && *n != was_name).map(str::to_string);
+    if name.as_ref().is_some_and(|n| n.chars().count() > 128) {
+        return Err(bad(cmd, "`name` must be at most 128 characters"));
+    }
+    let suppressed = match p.get("suppressed") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`suppressed` must be true or false")),
+    };
+    let wanted = match p.get("occurrences") {
+        None | Some(Value::Null) => None,
+        Some(list) => Some(group_occurrences(s, list, cmd)?),
+    };
+    let mut keep: Vec<u64> = held.iter().map(|(joint, ..)| *joint).collect();
+    if let Some(ids) = &wanted {
+        // The part the others are joined to stays that part while the group still holds it, so the
+        // joints of the parts that stay are not touched. Without it the first part listed takes over.
+        let base = held.first().map(|(_, a, _)| *a).filter(|a| ids.contains(a));
+        let first = base.or_else(|| ids.first().copied()).ok_or_else(|| bad(cmd, "occurrences"))?;
+        let mut joined = BTreeSet::from([first]);
+        keep = held.iter().filter(|(_, a, b)| *a == first && ids.contains(b) && joined.insert(*b)).map(|(joint, ..)| *joint).collect();
+        let others: Vec<u64> = ids.iter().copied().filter(|o| joined.insert(*o)).collect();
+        let gone: Vec<u64> = held.iter().map(|(joint, ..)| *joint).filter(|joint| !keep.contains(joint)).collect();
+        let made = add_group_joints(s, first, &others)?;
+        follow_the_group(s, &held, &made, was_suppressed);
+        keep.extend(made);
+        // The group has its new joints before the old ones go, so it is never empty.
+        if let Some(group) = s.doc_mut().assembly.joint_groups.iter_mut().find(|g| g.id == id) {
+            group.joints.clone_from(&keep);
+        }
+        if !gone.is_empty() {
+            delete_joints(s.doc_mut(), &gone);
+            s.visibility.hidden_joints.retain(|hidden| !gone.contains(hidden));
         }
     }
-    if s.revision == rev {
-        s.record_joints_placed(&sol);
+    if let Some(name) = &name
+        && let Some(group) = s.doc_mut().assembly.joint_groups.iter_mut().find(|g| g.id == id)
+    {
+        group.name.clone_from(name);
     }
-    reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
+    if let Some(suppressed) = suppressed {
+        suppress_joints(s.doc_mut(), &keep, suppressed);
+    }
+    let sol = resolve(s);
+    let out =
+        EditRigidGroupResult { group: id, name: name.unwrap_or(was_name), joints: keep, solved: solve_report(&sol, p), param_warnings: Vec::new() };
+    reply(cmd, out)
+}
+
+/// The occurrences a rigid group is to hold, each once: 2 to 1000 of them.
+fn group_occurrences(s: &Session, list: &Value, cmd: &str) -> Result<Vec<u64>> {
+    let few = || bad(cmd, "`occurrences` must list 2…1000 occurrences");
+    let list = list.as_array().filter(|l| (2..=1000).contains(&l.len())).ok_or_else(few)?;
+    let lookup = OccurrenceLookup::of(s);
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::with_capacity(list.len());
+    for v in list {
+        let id = lookup.resolve_value(v, cmd)?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() < 2 { Err(few()) } else { Ok(ids) }
+}
+
+/// Joints `made` for a group that had `held` take what those have in common: suppressed or hidden
+/// where all of them are, and their folder in the History.
+fn follow_the_group(s: &mut Session, held: &[(u64, u64, u64)], made: &[u64], suppressed: bool) {
+    if made.is_empty() || held.is_empty() {
+        return;
+    }
+    if suppressed {
+        suppress_joints(s.doc_mut(), made, true);
+    }
+    if held.iter().all(|(joint, ..)| s.visibility.hidden_joints.contains(joint)) {
+        s.visibility.hidden_joints.extend(made.iter().copied());
+    }
+    if s.doc.timeline_groups.iter().any(|f| held.iter().any(|(joint, ..)| f.joints.contains(joint)))
+        && let Some(folder) = s.doc_mut().timeline_groups.iter_mut().find(|f| held.iter().any(|(joint, ..)| f.joints.contains(joint)))
+    {
+        folder.joints.extend(made.iter().copied());
+    }
+}
+
+/// The rigid group `v` names: a number is its id, a text its name or id.
+fn joint_group_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64> {
+    let groups = &s.doc.assembly.joint_groups;
+    let (key, found) = match v {
+        Some(Value::Number(n)) => (n.to_string(), n.as_u64().filter(|id| groups.iter().any(|g| g.id == *id))),
+        Some(Value::String(key)) => {
+            let named = groups.iter().filter(|g| g.name == *key || g.id.to_string() == *key).map(|g| (g.id, g.id));
+            (key.clone(), unique_reference(cmd, "rigid group", key, named)?)
+        }
+        None => return Err(bad(cmd, "`group` is required")),
+        Some(_) => return Err(bad(cmd, "`group` must be an id or name")),
+    };
+    found.ok_or_else(|| bad(cmd, format!("no rigid group `{key}`")))
 }
 
 /// `joint.drive`: on the window's run of an agent's request, the drive a copy of the session
@@ -5944,6 +6089,7 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
         let _ = doc.delete_feature(id);
     }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
+    doc.assembly.prune_joint_groups();
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
     // A motion study keeps no key on a joint the design no longer has: listed, it would show the
     // joint's number for its name and read its angles as millimetres.
@@ -5954,6 +6100,25 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
         group.joints.retain(|id| !ids_set.contains(id));
     }
     doc.remove_configuration_joints(ids);
+}
+
+/// `joint.delete` of each of `ids`, with one solve after the last of them.
+pub(super) fn delete_joints_together(s: &mut Session, ids: &[u64], cmd: &str) -> Result<()> {
+    for id in ids {
+        joint_id(s, Some(&Value::from(*id)), cmd)?;
+        if let Some(why) = super::component_link::linked_joint_refusal(s, *id, super::component_link::LinkedJointAsk::Delete) {
+            return Err(bad(cmd, why));
+        }
+    }
+    delete_joints_and_solve(s, ids);
+    Ok(())
+}
+
+/// Deletes joints together, with one solve after the last of them.
+fn delete_joints_and_solve(s: &mut Session, ids: &[u64]) -> joints::Solution {
+    delete_joints(s.doc_mut(), ids);
+    s.visibility.hidden_joints.retain(|hidden| !ids.contains(hidden));
+    resolve(s)
 }
 
 /// Delete named origins together. A joint keeps the snap it took from an origin when it was made.
@@ -5999,9 +6164,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Delete) {
         return Err(bad(cmd, why));
     }
-    delete_joints(s.doc_mut(), &[id]);
-    s.visibility.hidden_joints.retain(|hidden| *hidden != id);
-    let sol = resolve(s);
+    let sol = delete_joints_and_solve(s, &[id]);
     reply(cmd, DeleteJointResult { deleted: JointDeleted::Joint { solved: solve_report(&sol, p), deleted: id }, param_warnings: Vec::new() })
 }
 
@@ -6094,6 +6257,19 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             .rigid_groups
             .iter()
             .map(|g| ListedRigidGroup { id: g.id, name: g.name.clone(), component: g.component, members: s.doc.rigid_group_members(g).len() })
+            .collect(),
+        joint_groups: s
+            .doc
+            .assembly
+            .joint_groups
+            .iter()
+            .map(|g| ListedJointGroup {
+                id: g.id,
+                name: g.name.clone(),
+                joints: s.doc.assembly.joints_of_group(g).iter().map(|j| j.id).collect(),
+                occurrences: s.doc.assembly.parts_of_group(g),
+            })
+            .filter(|g| !g.joints.is_empty())
             .collect(),
         param_warnings: Vec::new(),
     };

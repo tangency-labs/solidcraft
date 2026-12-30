@@ -1659,6 +1659,10 @@ pub struct ListJointsResult {
     /// row however many parts it holds. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rigid_groups: Vec<ListedRigidGroup>,
+    /// Every group Rigid Group made: the rigid joints that are one entry in the Browser and the
+    /// History, whatever the filters leave out of `joints`. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_groups: Vec<ListedJointGroup>,
     /// What the filters left out. Left out when nothing was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omitted: Option<Omitted>,
@@ -1668,6 +1672,20 @@ pub struct ListJointsResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The joints one Rigid Group made, as `joint.list` gives them.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ListedJointGroup {
+    /// Its id, as joint.edit_rigid_group takes it.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+    /// Its rigid joints, by id.
+    pub joints: Vec<u64>,
+    /// The occurrences it holds together, by id: the one the others are joined to first.
+    pub occurrences: Vec<u64>,
 }
 
 /// A rigid group as `joint.list` gives it.
@@ -3147,6 +3165,47 @@ impl<'de> Deserialize<'de> for RigidGroupParams {
 pub struct RigidGroupResult {
     /// The rigid joints made, by id: one for each occurrence after the first.
     pub joints: Vec<u64>,
+    /// The group that keeps them together as one entry, by id (joint.edit_rigid_group).
+    pub group: u64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Change a group Rigid Group made: the parts it holds, its name, or whether it is suppressed. What
+/// is left out stays. The parts stay where they are: a new one is joined where it is now, and one
+/// left out is released.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct EditRigidGroupParams {
+    /// The group, by id or name, as joint.list's `joint_groups` has it.
+    pub group: IdOrName,
+    /// Every occurrence the group then holds, each by id or name: 2 to 1000. Default: those it has.
+    #[serde(default, deserialize_with = "present")]
+    pub occurrences: Option<OccurrenceList>,
+    /// The group's new name, at most 128 characters once surrounding spaces are cut. Left out or
+    /// blank, it keeps its name.
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<String>,
+    /// Suppress all its joints (true) or bring them back (false).
+    #[serde(default, deserialize_with = "present")]
+    pub suppressed: Option<bool>,
+    /// Leave out the degrees of freedom and the fixed occurrences in the reply.
+    #[serde(default, deserialize_with = "present")]
+    pub quiet: Option<bool>,
+}
+
+/// What `joint.edit_rigid_group` returns: the group as it is now, and the solve.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EditRigidGroupResult {
+    /// The group, by id.
+    pub group: u64,
+    /// Its name.
+    pub name: String,
+    /// Its rigid joints, by id: one for each occurrence after the first.
+    pub joints: Vec<u64>,
+    #[serde(flatten)]
+    pub solved: SolveReport,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

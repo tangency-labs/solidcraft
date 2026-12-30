@@ -125,9 +125,9 @@ pub fn delete_selection(app: &mut SolveApp) {
     }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
-        && let Some(id) = edited_joint(app)
+        && let Some(joints) = edited_joint(app)
     {
-        params["joints"] = json!([id]);
+        params["joints"] = json!(joints);
     }
     request(app, params);
 }
@@ -143,10 +143,15 @@ pub fn nothing_to_delete(app: &SolveApp) -> bool {
         && !crate::section_look_at::deletable(app)
 }
 
-/// The joint the open Edit Joint dialog edits.
-fn edited_joint(app: &SolveApp) -> Option<u64> {
+/// The joint the open Edit Joint dialog edits, or the joints of the rigid group the open Rigid
+/// Group dialog does.
+fn edited_joint(app: &SolveApp) -> Option<Vec<u64>> {
     match app.dialog.as_ref().map(|d| &d.kind) {
-        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing,
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing.map(|id| vec![id]),
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::RigidGroup { editing: Some((group, _)), .. })) => {
+            let a = &app.session.doc.assembly;
+            a.joint_groups.iter().find(|g| g.id == *group).map(|g| a.joints_of_group(g).iter().map(|j| j.id).collect())
+        }
         _ => None,
     }
 }
@@ -176,7 +181,7 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     let joints: Vec<u64> = params.get("joints").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     if !joints.is_empty() {
         // Deleting just the joint Edit Joint edits closes the dialog first, as its Cancel does.
-        let only_edited = edited_joint(app).is_some_and(|id| joints == [id])
+        let only_edited = edited_joint(app).is_some_and(|edited| joints == edited)
             && ["items", "occurrences", "components", "canvases"]
                 .iter()
                 .all(|k| params.get(*k).and_then(Value::as_array).is_none_or(|a| a.is_empty()));

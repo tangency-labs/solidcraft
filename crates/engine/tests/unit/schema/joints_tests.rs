@@ -6,10 +6,10 @@ use solidcraft_doc::joints::JointKind;
 
 use super::{
     AsBuiltJointParams, CamParams, CamResult, CouplingResult, CreateConstraintParams, CreateJointParams, DeleteJointParams, DeleteJointResult,
-    DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, GearParams, InspectJointParams, InspectJointResult,
-    JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams, MakeJointOriginResult,
-    MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
-    SolveJointsParams, SolveResult,
+    DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, EditRigidGroupParams, GearParams, InspectJointParams,
+    InspectJointResult, JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams,
+    MakeJointOriginResult, MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult,
+    ScrewParams, SolveJointsParams, SolveResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -102,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
+    assert_keys(input_schema_for::<EditRigidGroupParams>(), &["group", "name", "occurrences", "quiet", "suppressed"]);
     assert_keys(
         input_schema_for::<ReachParams>(),
         &["at", "axis", "continuous", "frame_checks", "from", "joints", "occurrence", "path", "point", "quiet", "scope", "z"],
@@ -279,6 +280,7 @@ fn the_commands_publish_their_schemas() {
         "joint.solve",
         "joint.origin",
         "joint.rigid_group",
+        "joint.edit_rigid_group",
         "joint.reach",
         "joint.motion_link",
         "joint.gear",
@@ -400,6 +402,9 @@ fn strict_keeps_todays_errors() {
         ("joint.rigid_group", json!({"occurrences": [0]})),
         ("joint.rigid_group", json!({"occurrences": vec![0; 1001]})),
         ("joint.rigid_group", json!({"occurrences": [0, true]})),
+        // joint.edit_rigid_group
+        ("joint.edit_rigid_group", json!({})),
+        ("joint.edit_rigid_group", json!({"group": true})),
         // joint.reach
         ("joint.reach", json!({})),
         ("joint.reach", json!({"occurrence": null, "point": [0, 0, 0]})),
@@ -2047,5 +2052,27 @@ fn joint_edit_keep_in_place_schema_and_contract() {
     for invalid in [json!({"joint": 1, "keep_in_place": null}), json!({"joint": 1, "keep_in_place": "true"})] {
         assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
         assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
+    }
+}
+
+/// `joint.edit_rigid_group` refuses a wrong value in the same words in strict as with the check
+/// off, for a group that is there.
+#[test]
+fn a_rigid_group_refuses_wrong_values_in_the_same_words() {
+    let error = |level: ParamCheck, extra: &(&str, Value)| {
+        let mut s = crate::schema::tests::session_at(level);
+        for name in ["A", "B"] {
+            put(&mut s, "component.activate", json!({"component": "root"}));
+            put(&mut s, "component.create", json!({"name": name}));
+        }
+        let made = put(&mut s, "joint.rigid_group", json!({"occurrences": ["A", "B"]}));
+        let mut p = json!({"group": made["group"]});
+        p[extra.0] = extra.1.clone();
+        s.execute("joint.edit_rigid_group", &p).err().map(|e| e.to_string())
+    };
+    for extra in [("occurrences", json!("A")), ("occurrences", json!(["A"])), ("occurrences", json!(["A", true])), ("suppressed", json!(1))] {
+        let off = error(ParamCheck::Off, &extra);
+        assert!(off.is_some(), "{extra:?} should fail");
+        assert_eq!(error(ParamCheck::Strict, &extra), off, "{extra:?}");
     }
 }

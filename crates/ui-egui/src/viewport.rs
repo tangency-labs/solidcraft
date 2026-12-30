@@ -13303,7 +13303,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         })
         .unwrap_or_default();
-    hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
+    hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
@@ -16701,17 +16701,14 @@ const MAX_BAND_OBSTACLES: usize = 64;
 /// click on any other picked item does.
 fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) {
     if !add {
-        // `pick_joint` clears every other pick but takes the sole joint out too. A plain click
-        // keeps that joint picked while clearing the geometry added after it.
-        let sole = app.tree.picked_joints == [id];
-        crate::dialogs_assembly::pick_joint(app, id, false);
-        if sole {
-            app.tree.picked_joints.push(id);
+        // `pick_joint` clears every other pick but takes the sole joint (or rigid group) out too. A
+        // plain click keeps it picked while clearing the geometry added after it.
+        if crate::joint_groups::picked_alone(app, id) {
+            app.tree.picked_joints.clear();
         }
-    } else if allow_toggle {
+        crate::dialogs_assembly::pick_joint(app, id, false);
+    } else if allow_toggle || !app.tree.picked_joints.contains(&id) {
         crate::dialogs_assembly::pick_joint(app, id, true);
-    } else if !app.tree.picked_joints.contains(&id) {
-        app.tree.picked_joints.push(id);
     }
 }
 

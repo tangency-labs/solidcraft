@@ -691,7 +691,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
-    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, joint_groups, item_numbers, mirrors],
     other: [
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
@@ -1488,6 +1488,9 @@ fn timeline_steps(
     }
     if !doc.assembly.exploded.is_empty() {
         omitted.push("exploded views".to_string());
+    }
+    if !doc.assembly.joint_groups.is_empty() {
+        omitted.push("rigid groups (each of their joints is written by itself)".to_string());
     }
 
     // Comments and favourites of feature inputs and dimensions.
