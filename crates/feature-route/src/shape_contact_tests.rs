@@ -43,7 +43,7 @@ fn old_closest_contact(shape: &Shape, diameter: f64) -> (Option<Contact>, usize)
 fn cable(points: Vec<Vec3>) -> Shape {
     let length_mm = points.windows(2).map(|p| (p[1] - p[0]).len()).sum();
     let tangents = vec![v(1.0, 0.0, 0.0); points.len().saturating_sub(1)];
-    Shape { spans: vec![SpanShape { length_mm, points, tangents }], energy: 0.0, iterations: 0, taut: false }
+    Shape { spans: vec![SpanShape { force: Vec3::ZERO, length_mm, points, tangents }], energy: 0.0, iterations: 0, taut: false }
 }
 
 fn key(c: &Option<Contact>) -> Option<(usize, usize, usize, usize, [u64; 4])> {
@@ -123,7 +123,7 @@ fn several_spans_duplicates_and_degenerate_segments_agree() {
         points[21] = at;
         points.extend_from_slice(&points.clone());
         let mut shape = cable(points);
-        let second = SpanShape { length_mm: 0.0, points: vec![v(0.0, 0.0, 0.0); 4], tangents: vec![v(1.0, 0.0, 0.0); 3] };
+        let second = SpanShape { force: Vec3::ZERO, length_mm: 0.0, points: vec![v(0.0, 0.0, 0.0); 4], tangents: vec![v(1.0, 0.0, 0.0); 3] };
         shape.spans.push(second);
         shape.spans.push(cable(walk(&mut rng, 30, 1.0, 0.5)).spans.remove(0));
         same(&shape, 0.5 + 3.0 * rng.next());

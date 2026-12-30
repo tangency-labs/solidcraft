@@ -60,6 +60,7 @@ pub mod drawing_break;
 pub mod edge_ends;
 pub mod edge_sides;
 pub mod eigen;
+pub mod elastica;
 pub mod ellipse_distance;
 pub mod emboss_patch;
 pub mod endpoint_incidence;
