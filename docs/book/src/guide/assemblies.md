@@ -1103,6 +1103,10 @@ that has only a free property named `finish` (as parts did before) shows that on
 is shown. Standard parts (`parts.insert`) get a
 part number from their standard and size (`ISO 4762 M6x20`, `GOST 7798-70 M12x60`, or a bearing's
 designation) and a description; **Change Part Size** renumbers them, keeping a field you changed yourself.
+Hex bolts, hex nuts and socket head cap screws from M8 to M30 also come with a fine pitch: pick it in
+the **Pitch** list of **Insert Part** or **Change Part Size** (scripts: `size: "M10x1"`). The pitch is in the name
+and the part number (`ISO 8676 M10x1x40`), so fine and coarse parts are separate rows of the bill of materials.
+A hole does not pick a fine pitch by itself: at a hole tapped M10x1, choose the size and pitch.
 
 **Bill of Materials** (`assembly.bom`, on the **INSPECT** panel) counts the placed components:
 
