@@ -688,7 +688,10 @@ fn menu_at(h: &mut Harness, at: [f64; 3]) -> Vec<String> {
     h.call("ui.menu", json!({"x": p[0], "y": p[1]}));
     h.frames(2);
     let menu = h.call("ui.menu", json!({}))["result"].clone();
-    menu["items"].as_array().map(|items| items.iter().filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    let rows = menu["items"].as_array().cloned().unwrap_or_default();
+    // Its rows and those of its submenus.
+    let children = rows.iter().flat_map(|i| i["children"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    rows.iter().chain(&children).filter_map(|i| i["label"].as_str().map(str::to_owned)).collect()
 }
 
 fn pick(h: &mut Harness, label: &str) {
@@ -2610,6 +2613,27 @@ fn section_follow_keeps_draft_angles_and_refuses_a_moved_support() {
     assert!(dialogs::apply_commands(&h.app, &d).is_ok());
     h.app.run("parameters.change", json!({"name":"station","expression":"20 mm"})).unwrap();
     assert!(dialogs::apply_commands(&h.app, &d).is_err());
+}
+
+/// A shelled part's faces have no construction plane. Follow reference takes the face already
+/// picked instead of asking for another, and Save keeps the section.
+#[test]
+fn section_follow_takes_the_picked_face_of_a_shelled_part_and_saves() {
+    use cad_values::Vec3;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("solid.shell", json!({"faces":[[30,18,30]],"thickness":2})).unwrap();
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(60., 18., 15.)).unwrap();
+    h.app.session.selection = vec![wall];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    h.frames(3);
+    ok(&mut h);
+    let [saved] = &h.app.session.doc.saved_sections[..] else { panic!("{:?}", h.app.session.doc.saved_sections) };
+    assert!(saved.planes[0].attachment.as_ref().is_some_and(|a| !a.stale));
+    let (origin, normal) = only_cut(&h);
+    assert!((origin.x - 60.).abs() < 1e-9 && normal.dist(Vec3::X) < 1e-9, "{origin:?} {normal:?}");
 }
 
 #[test]

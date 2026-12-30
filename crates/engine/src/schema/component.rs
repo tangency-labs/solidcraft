@@ -770,7 +770,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -833,7 +833,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1453,13 +1453,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
@@ -2048,9 +2048,32 @@ pub struct CopyResult {
     pub occurrence: u64,
     /// The component it places, by id.
     pub component: u64,
+    /// When a Combine had used up a body of the part, tools not kept: the new placement places a
+    /// copy of the part of its own instead (then `occurrence` and `component` are the copy's), and
+    /// why. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A part placed again after a Combine used up one of its bodies, tools not kept. Placed again,
+/// the part would lose that body at every placement, and the Combine refuses that. So the new
+/// placements place a copy of the part of its own, made as Paste New makes it: the part as it is
+/// shown, without that body, unlinked from it. The Combine keeps the placement it used.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IndependentPlacement {
+    /// The part placed again.
+    pub part: String,
+    /// The copy of its own that the new placements place, unlinked from `part`.
+    pub copy: String,
+    /// The copy, by component id.
+    pub component: u64,
+    /// The Combine that used up a body of `part`.
+    pub combine: String,
+    /// The body it used up.
+    pub body: String,
 }
 
 /// Paste New: an independent copy of a component, with its nested components, features, bodies,
@@ -2781,6 +2804,11 @@ pub struct MirrorComponentsResult {
     pub occurrences: Vec<u64>,
     /// Each one with what it mirrors and how.
     pub mirrored: Vec<MirroredOccurrence>,
+    /// Each part a Combine had used up a body of, tools not kept: its new placements place a copy
+    /// of it of its own instead, as `occurrence.copy` does (`mirrored` names that copy's). Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -46,6 +46,8 @@
 pub mod assembly_stability;
 #[doc(hidden)]
 pub mod check;
+#[doc(hidden)]
+pub mod path_de;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
 #[doc(hidden)]
@@ -255,6 +257,7 @@ pub mod terminals;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
 pub mod ui_prefs;
+pub mod undercuts;
 pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;

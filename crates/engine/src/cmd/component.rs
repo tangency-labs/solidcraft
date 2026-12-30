@@ -318,13 +318,14 @@ pub static COMMANDS: &[CommandSpec] = &[
             "components: [component or occurrence names]; plane: XY|XZ|YZ|construction plane|{origin, normal}; as?: instance (default: the \
              same part, for a part symmetric about one of its own mid-planes) | opposite_hand (a new `<name> (mirror)` part, the exact \
              mirror image); symmetry?: auto|X|Y|Z (the part's own mid-plane); follow?: bool (default true: follows the source and the \
-             plane). Joints are not copied",
+             plane). Joints are not copied. An instance of a part a Combine used up a body of, tools not kept, is a copy of its own \
+             (`independent`), as occurrence.copy places it",
         ),
     CommandSpec::new("occurrence.copy", "Paste (Instance)", crate::checked!("occurrence.copy", copy_occurrence)).begins_edit()
         .icon("copy")
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<CopyResult>)
-        .params("component (or occurrence): what to place again; path?: validates selected occurrence; parent?: component (default: the same parent); translate?: [x,y,z]; in_place?: bool (default false: the selected transform within the parent; true: where the selected placement is in the world, translate in world axes; a parent placed more than once is placed by parent_path?, else the active placement, and every instance gets the copy). Copies the selected effective transform, including pending moves"),
+        .params("component (or occurrence): what to place again; path?: validates selected occurrence; parent?: component (default: the same parent); translate?: [x,y,z]; in_place?: bool (default false: the selected transform within the parent; true: where the selected placement is in the world, translate in world axes; a parent placed more than once is placed by parent_path?, else the active placement, and every instance gets the copy). Copies the selected effective transform, including pending moves. A part a Combine used up a body of, tools not kept, would lose it at every placement: it is placed as a copy of its own, made as Paste New makes it, and `independent` says so"),
     CommandSpec::new("component.paste_new", "Paste New", crate::checked!("component.paste_new", paste_new)).begins_edit()
         .icon("paste")
         .contract(&PASTE_NEW_CONTRACT)
@@ -1247,8 +1248,10 @@ fn copy_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         copied.push(source.clone());
     }
     drop(state);
-    // A body copied with the history rolled back skips the names bodies get after the marker.
-    let later = super::clipboard::later_body_names(s);
+    // A body copied with the history rolled back skips the names bodies get after the marker, and one copied
+    // while a feature is suppressed those of its bodies.
+    let mut later = super::clipboard::later_body_names(s);
+    later.extend(s.held_body_names());
     let mut scratch = s.scratch();
     let mut copies = Vec::new();
     for ((from, from_path), bodies) in groups {
@@ -1395,6 +1398,14 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
     let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
+    // A part a Combine used up a body of is placed again as a copy of its own, marked as the
+    // placement it is copied from is.
+    let apart = super::features::place_used_parts_apart(s, cmd, &[id], Some((&src, from.as_slice())))?;
+    if let Some(a) = apart.first() {
+        let (occurrence, component) = (super::features::PlacedApart::now(&apart, id), a.said.component);
+        let independent = apart.into_iter().map(|a| a.said).collect();
+        return reply(CopyResult { occurrence, component, independent, param_warnings: Vec::new() });
+    }
     let to = [s.doc.first_path(parent), vec![id]].concat();
     // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
     s.hide_copied_placements((&from, &to), true, Some);
@@ -1406,7 +1417,7 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.placed_body_names();
         s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
-    reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
+    reply(CopyResult { occurrence: id, component: comp, independent: Vec::new(), param_warnings: Vec::new() })
 }
 
 fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
