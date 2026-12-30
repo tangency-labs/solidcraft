@@ -28,6 +28,16 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
     crate::surfaces::offset_faces_as_stitched(body, &picked, distance, tolerance)
 }
 
+/// The faces [`offset_surface`] offsets, each once in the order given, with its arguments checked:
+/// for a body another kernel holds, whose record is not read.
+///
+/// # Errors
+/// A mesh body, a distance or tolerance out of range, no face, or a face `body` doesn't have.
+pub fn offset_surface_picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
+    body.refuse_mesh("offset")?;
+    picks(body, faces, distance, tolerance)
+}
+
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
 /// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them). In both, faces whose
@@ -101,6 +111,11 @@ pub fn offsets_that_cross(body: &Body, moved: &Body) -> Result<Option<OffsetsCro
 /// checked: [`offset_surface`]'s arguments.
 fn picked(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     body.require_brep("offset")?;
+    picks(body, faces, distance, tolerance)
+}
+
+/// [`picked`] of a body known to have exact faces.
+fn picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     if !(distance.is_finite() && distance.abs() < 1e6) {
         return Err(KernelError::Invalid("the offset distance must be finite".into()));
     }
@@ -217,6 +232,76 @@ mod tests {
         let joined = offset_surface(&c, &side, 0.0, 0.01).unwrap();
         assert_eq!(edges(&out), edges(&joined), "the side still closes on its seam");
         assert!(offset_surface(&c, &side, -10.5, 0.01).is_err());
+    }
+
+    /// The side of a cone with its point at the origin and its sides 2 long, of half angle `half`
+    /// and turned by `turn` (degrees), as a sheet of one face.
+    fn cone_side(half: f64, turn: f64) -> Body {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let (s, c) = half.to_radians().det_sin_cos();
+        let side = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(2.0 * s, 2.0 * c) }];
+        crate::surfaces::revolve_sheet(&plane, &[side], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, turn.to_radians()).unwrap()
+    }
+
+    /// A cone's side turned part of the way moved by `d` along its normal: every radius grows by
+    /// `d · cos h` (h the half angle), so the side is `T / 2 · (R² - r²) / sin h` with
+    /// `R = 2 · sin h + d · cos h`, and `r = d · cos h` where the point opens into an arc (moved
+    /// outward: four edges) or 0 where the sides meet in a new point. Flat cones open into arcs
+    /// down to 0.00003 long, far below the tolerance of 0.01 for sewing two faces, and keep them.
+    #[test]
+    fn a_flat_cones_point_opens_into_a_small_arc() {
+        for half in [80.0, 85.0, 89.0, 89.9] {
+            for turn in [10.0, 50.0, 180.0, 300.0, 350.0] {
+                let side = cone_side(half, turn);
+                let (s, c) = f64::to_radians(half).det_sin_cos();
+                let area = |d: f64| {
+                    let (outer, inner) = (2.0 * s + d * c, (d * c).max(0.0));
+                    f64::to_radians(turn) / 2.0 * (outer * outer - inner * inner) / s
+                };
+                let moved = [0.1, -0.1].map(|d| {
+                    let (out, notes) = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended)
+                        .unwrap_or_else(|e| panic!("{half}° turned {turn}° by {d}: {e}"));
+                    assert!(notes.is_empty() && out.face_count() == 1, "{half}° turned {turn}° by {d}");
+                    offsets_of(&out, &[0]);
+                    (measure(&out).unwrap().area, edges(&out))
+                });
+                // (which of the two goes outward is the sheet's side)
+                let [out, inward] = if moved[0].0 > moved[1].0 { moved } else { [moved[1], moved[0]] };
+                assert!((out.0 - area(0.1)).abs() < 1e-5 && (inward.0 - area(-0.1)).abs() < 1e-5, "{half}° turned {turn}°: {moved:?}");
+                assert_eq!(out.1, 4, "{half}° turned {turn}°: the arc is an edge");
+            }
+        }
+    }
+
+    /// Moved by so little that its point opens by less than the face's own tolerance, a flat cone
+    /// keeps a point: by 0.0001 at 89.9°, an arc of radius 0.0000002.
+    #[test]
+    fn a_flat_cone_moved_a_hair_keeps_its_point() {
+        let side = cone_side(89.9, 50.0);
+        for d in [1e-4, -1e-4] {
+            let out = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended).unwrap().0;
+            assert_eq!((out.face_count(), edges(&out)), (1, 3), "{d}");
+        }
+    }
+
+    /// A cylinder's side turned all the way round but for a gap of 0.005 keeps its gap when it moves,
+    /// though that is narrower than the tolerance of 0.01: four edges, and `(5 ± 0.1) · T · 20` for the
+    /// turn T.
+    #[test]
+    fn a_side_open_by_a_hair_stays_open() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 20.0) }];
+        let turn = std::f64::consts::TAU - 0.005 / 5.0;
+        let side = crate::surfaces::revolve_sheet(&plane, &[line], Vec2::ZERO, Vec2::new(0.0, 1.0), 0.0, turn).unwrap();
+        let mut areas = [0.1, -0.1].map(|d| {
+            let out = offset_surface_with(&side, &[0], d, 0.01, OffsetCorners::Extended).unwrap().0;
+            assert_eq!((out.face_count(), edges(&out)), (1, 4), "{d}");
+            measure(&out).unwrap().area
+        });
+        areas.sort_by(f64::total_cmp);
+        assert!((areas[0] - 4.9 * turn * 20.0).abs() < 1e-4 && (areas[1] - 5.1 * turn * 20.0).abs() < 1e-4, "{areas:?}");
     }
 
     /// A tube's bore moved by +1 goes into the bore (radius 17), by -1 into the wall (19); a box's bottom by +5 goes down.
@@ -390,6 +475,96 @@ mod tests {
         for d in [2.0, -3.0] {
             assert_eq!(moved(&u, d).1, None, "by {d}");
         }
+    }
+
+    /// A floor `w` wide with a wall at each end leaning `lean` degrees in, `right` and `left` long,
+    /// 40 deep: a positive distance moves its faces into it.
+    fn leaning_walls(w: f64, lean: f64, right: f64, left: f64) -> Body {
+        let (s, c) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+        let half = w / 2.0;
+        extruded(&[vec![(half - right * s, right * c), (half, 0.0), (-half, 0.0), (left * s - half, left * c)]])
+    }
+
+    /// #43256: two leaning walls moved in by d cross at the height (w/2 cos a - d) / sin a, and both
+    /// end there: the floor, 2 (w/2 - d (1 + sin a) / cos a) wide, and two walls from the height d to
+    /// the crossing. What the longer wall had past the shorter one's end stayed as a strip in the
+    /// air; so did the ends of both walls where each reaches out past the other. The strip goes
+    /// also where it is far the larger part of its wall.
+    #[test]
+    fn walls_that_cross_end_there_whatever_their_lengths() {
+        for (w, lean, d, right, left) in [
+            (20.0, 10.0, 3.0, 45.0, 45.0),
+            (20.0, 10.0, 3.0, 45.0, 48.0),
+            (20.0, 10.0, 3.0, 48.0, 45.0),
+            (20.0, 10.0, 3.0, 45.0, 200.0),
+            (24.0, 12.0, 4.0, 50.0, 50.0),
+            (24.0, 12.0, 4.0, 50.0, 54.0),
+        ] {
+            let what = format!("walls {right} and {left} long, moved by {d}");
+            let sheet = leaning_walls(w, lean, right, left);
+            let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2], d, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let (s, c) = (f64::to_radians(lean).det_sin(), f64::to_radians(lean).det_cos());
+            let top = (w / 2.0 * c - d) / s;
+            let want = 40.0 * 2.0 * (w / 2.0 - d * (1.0 + s) / c + (top - d) / c);
+            let m = measure(&out).unwrap();
+            assert!(rel(m.area, want) < 1e-9 && (m.bbox.max.y - top).abs() < 1e-6, "{what}: {} against {want}, up to {}", m.area, m.bbox.max.y);
+            assert_eq!(out.face_count(), 3, "{what}");
+            offsets_of(&out, &[0, 1, 2]);
+        }
+    }
+
+    /// #43256: a sheet that narrows to a waist, 6 across at the height 30 between a floor 40 wide and
+    /// a mouth as wide at 60, falls into two when it is moved in past the middle, and both stay: the
+    /// floor with the walls up to where they cross, and the walls of the mouth from where they cross.
+    /// Moved by 9, the corners at the waist come out past the walls opposite: they are no part of
+    /// either. L is the length of a wall, 17 across and 30 up.
+    #[test]
+    fn a_sheet_that_falls_in_two_at_its_waist_keeps_both() {
+        let vase = extruded(&[vec![(20.0, 60.0), (3.0, 30.0), (20.0, 0.0), (-20.0, 0.0), (-3.0, 30.0), (-20.0, 60.0)]]);
+        let long = f64::sqrt(17.0 * 17.0 + 30.0 * 30.0);
+        for d in [4.0, 9.0] {
+            let (out, notes) = offset_surface_with(&vase, &[0, 1, 2, 3, 4], d, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(notes.is_empty(), "by {d}: {notes:?}");
+            let floor = (600.0 - d * long - 17.0 * d) / 30.0;
+            let mouth = 20.0 - 30.0 * d / long;
+            let want = 40.0 * 2.0 * (floor + (floor + mouth) * long / 17.0);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9, "by {d}: {got} against {want}");
+            assert_eq!(out.face_count(), 5, "by {d}");
+        }
+    }
+
+    /// #43256: a long wall leaning far over a short one, its offset passing over the end of the short
+    /// one's without crossing it: the part beside that end was cut out of it, and the wall stayed in
+    /// two pieces. The faces move apart instead, each as long as it was, and the note says why.
+    #[test]
+    fn a_wall_that_passes_the_end_of_another_moves_the_faces_apart_saying_so() {
+        let at = |x: f64, long: f64, lean: f64| (x + long * lean.to_radians().det_sin(), long * lean.to_radians().det_cos());
+        let sheet = extruded(&[vec![at(25.0, 66.0, -70.0), (25.0, 0.0), (-25.0, 0.0), at(-25.0, 20.0, 60.0)]]);
+        let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2], 3.75, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(note.to_string().contains("out past that face"), "{note}");
+        let got = measure(&out).unwrap().area;
+        assert!(rel(got, 40.0 * (66.0 + 50.0 + 20.0)) < 1e-9 && out.face_count() == 3, "{got}");
+    }
+
+    /// #43256: where a whole face lies past the crossing (the longer wall bends off again above it),
+    /// what belongs to the offset is not decided: the four faces move apart, each as long as it was,
+    /// and the note says why.
+    #[test]
+    fn a_face_past_the_crossing_moves_the_faces_apart_saying_so() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let end = (60.0 * s - 10.0, 60.0 * c);
+        let sheet = extruded(&[vec![(10.0 - 45.0 * s, 45.0 * c), (10.0, 0.0), (-10.0, 0.0), end, (40.0, 80.0)]]);
+        let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2, 3], 3.0, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert_eq!(note.faces, [0, 1, 2, 3]);
+        let said = note.to_string();
+        assert!(said.contains("kept apart") && said.contains("runs through another face's offset and out past that face"), "{said}");
+        let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
+        let want = 40.0 * (45.0 + 20.0 + 60.0 + last);
+        assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} against {want}", measure(&out).unwrap().area);
     }
 
     /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
