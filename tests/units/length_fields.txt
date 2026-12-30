@@ -1807,6 +1807,8 @@ surface.ruled .far<RuledFar>[][] Point3
 surface.stitch .tolerance LengthExpr
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
+surface.thicken .faces[] Point3
+surface.thicken .faces[].face Point3
 surface.thicken .thickness LengthExpr
 surface.thicken .thickness.sizes[].at Point3
 surface.thicken .thickness.sizes[].size LengthExpr
