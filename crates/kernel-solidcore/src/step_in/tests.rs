@@ -6688,6 +6688,12 @@ fn turned((mut corners, n): Flat) -> Flat {
 /// The solid #101 of the faces `flats`, which share each edge between the same two corners, each
 /// face with a plane of its own from its first corner; and the faces' numbers.
 fn flat_solid(flats: &[Flat]) -> (String, Vec<u64>) {
+    flat_solid_with_edges_apart(flats, &[])
+}
+
+/// [`flat_solid`] with a second edge between the same two corners for the faces `apart` names, each by
+/// its place in `flats` and the two corners.
+fn flat_solid_with_edges_apart(flats: &[Flat], apart: &[(usize, [[i32; 3]; 2])]) -> (String, Vec<u64>) {
     fn add(s: &mut String, next: &mut u64, entity: &str) -> u64 {
         *next += 1;
         *s += &format!("#{next}={entity};\n");
@@ -6697,13 +6703,14 @@ fn flat_solid(flats: &[Flat]) -> (String, Vec<u64>) {
     let xyz = |p: [i32; 3]| format!("({}.,{}.,{}.)", p[0], p[1], p[2]);
     let step = |a: [i32; 3], b: [i32; 3]| [0, 1, 2].map(|k| (b[k] - a[k]).signum());
     let mut corners: HashMap<[i32; 3], u64> = HashMap::new();
-    let mut edges: HashMap<[[i32; 3]; 2], u64> = HashMap::new();
+    let mut edges: HashMap<([[i32; 3]; 2], bool), u64> = HashMap::new();
     let mut faces = Vec::new();
-    for (ring, n) in flats {
+    for (face, (ring, n)) in flats.iter().enumerate() {
         let mut uses = Vec::new();
         for k in 0..ring.len() {
             let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
-            let known = edges.get(&[a, b]).map(|e| (*e, "T")).or_else(|| edges.get(&[b, a]).map(|e| (*e, "F")));
+            let second = apart.contains(&(face, [a, b])) || apart.contains(&(face, [b, a]));
+            let known = edges.get(&([a, b], second)).map(|e| (*e, "T")).or_else(|| edges.get(&([b, a], second)).map(|e| (*e, "F")));
             let (edge, way) = known.unwrap_or_else(|| {
                 let [from, to] = [a, b].map(|p| {
                     *corners.entry(p).or_insert_with(|| {
@@ -6716,7 +6723,7 @@ fn flat_solid(flats: &[Flat]) -> (String, Vec<u64>) {
                 let along = add(&mut s, &mut next, &format!("VECTOR('',#{along},1.)"));
                 let line = add(&mut s, &mut next, &format!("LINE('',#{start},#{along})"));
                 let edge = add(&mut s, &mut next, &format!("EDGE_CURVE('',#{from},#{to},#{line},.T.)"));
-                edges.insert([a, b], edge);
+                edges.insert(([a, b], second), edge);
                 (edge, "T")
             });
             uses.push(format!("#{}", add(&mut s, &mut next, &format!("ORIENTED_EDGE('',*,*,#{edge},.{way}.)"))));
@@ -6912,47 +6919,30 @@ fn a_shell_damaged_in_several_places_is_sewn_piece_by_piece() {
     }
 }
 
-/// Two towers on one base that touch along an upright edge, which the file has once for each of them.
-/// The sewing takes the two edges for one and refuses the piece, and every one of its faces was loose
-/// where the solid is damaged elsewhere, here in a box beside it (#43736). They are joined by the
-/// file's edges.
+/// Three cubes that meet two by two along three edges, two of them without a wall, where the file has
+/// two edges on each of those lines. The sewing takes the two for one and refuses the piece, and all
+/// its faces were loose where the solid is damaged elsewhere, here in a box beside it (#43736). They
+/// are joined by the file's edges.
 #[test]
-fn towers_that_touch_along_an_edge_stay_joined_beside_a_damaged_box() {
-    let flats: Vec<Flat> = [
-        (vec![[0, 0, 0], [0, 40, 0], [40, 40, 0], [40, 0, 0]], [0, 0, -1]),
-        (vec![[0, 0, 0], [40, 0, 0], [40, 0, 10], [20, 0, 10], [20, 0, 30], [0, 0, 30]], [0, -1, 0]),
-        (vec![[40, 0, 0], [40, 40, 0], [40, 40, 30], [40, 20, 30], [40, 20, 10], [40, 0, 10]], [1, 0, 0]),
-        (vec![[40, 40, 0], [0, 40, 0], [0, 40, 10], [20, 40, 10], [20, 40, 30], [40, 40, 30]], [0, 1, 0]),
-        (vec![[0, 40, 0], [0, 0, 0], [0, 0, 30], [0, 20, 30], [0, 20, 10], [0, 40, 10]], [-1, 0, 0]),
-        (vec![[20, 0, 10], [40, 0, 10], [40, 20, 10], [20, 20, 10]], [0, 0, 1]),
-        (vec![[0, 20, 10], [20, 20, 10], [20, 40, 10], [0, 40, 10]], [0, 0, 1]),
-        (vec![[0, 0, 30], [20, 0, 30], [20, 20, 30], [0, 20, 30]], [0, 0, 1]),
-        (vec![[20, 20, 30], [40, 20, 30], [40, 40, 30], [20, 40, 30]], [0, 0, 1]),
-        (vec![[20, 0, 10], [20, 20, 10], [20, 20, 30], [20, 0, 30]], [1, 0, 0]),
-        (vec![[20, 20, 10], [0, 20, 10], [0, 20, 30], [20, 20, 30]], [0, 1, 0]),
-        (vec![[20, 40, 10], [20, 20, 10], [20, 20, 30], [20, 40, 30]], [-1, 0, 0]),
-        (vec![[20, 20, 10], [40, 20, 10], [40, 20, 30], [20, 20, 30]], [0, -1, 0]),
-    ]
-    .into();
-    let (solid, ids) = flat_solid(&[flats, flats_with_a_face_twice(100)].concat());
-    // The upright edge is the one all four walls use; the second tower's two get one of their own.
-    let edge_of = |use_: &str| use_.split(",*,*,").nth(1).and_then(|e| e.split(',').next()).map(str::to_string);
-    let uses: Vec<&str> = solid.lines().filter(|l| l.contains("=ORIENTED_EDGE(")).collect();
-    let used = |edge: &str| uses.iter().filter(|l| edge_of(l).as_deref() == Some(edge)).copied().collect::<Vec<_>>();
-    let edge = uses.iter().filter_map(|l| edge_of(l)).find(|e| used(e).len() == 4).unwrap();
-    let mut text = solid.clone();
-    for line in &used(&edge)[2..] {
-        text = text.replace(line, &line.replace(&format!(",{edge},"), ",#1999,"));
-    }
-    let line = solid.lines().find(|l| l.starts_with(&format!("{edge}=EDGE_CURVE("))).unwrap();
-    text = format!("{}\n{text}", line.replacen(&edge, "#1999", 1));
+fn a_piece_with_edges_on_each_other_is_joined_by_the_files_edges() {
+    let cube = |[x, y, z]: [i32; 3], missing: Option<usize>| {
+        let walls = BOX_FLATS.map(|(corners, n)| (corners.map(|[a, b, c]| [x + a / 4, y + b / 3, z + c / 2]).to_vec(), n));
+        walls.into_iter().enumerate().filter(move |(k, _)| Some(*k) != missing).map(|(_, wall)| wall)
+    };
+    // The second has no wall to the first's side (y = 10), the third none above.
+    let mut flats: Vec<Flat> = cube([10, 0, 0], None).chain(cube([10, 10, 10], Some(2))).chain(cube([20, 10, 0], Some(1))).collect();
+    let cubes = flats.len();
+    flats.extend(flats_with_a_face_twice(100));
+    let corner = [20, 10, 10];
+    let apart = [(1, [[10, 10, 10], corner]), (5, [[20, 10, 0], corner]), (14, [[20, 10, 0], corner]), (10, [corner, [20, 20, 10]])];
+    let (solid, ids) = flat_solid_with_edges_apart(&flats, &apart);
     for workers in [1, 8] {
-        let imp = step_import_with_workers(&box_file(&text), workers).unwrap_or_else(|e| panic!("{e}"));
+        let imp = step_import_with_workers(&box_file(&solid), workers).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
         let open = &imp.bodies[0];
-        assert!(open.body.is_surface() && !open.closed && open.file_faces == 19, "{:?}", imp.warnings);
+        assert!(open.body.is_surface() && !open.closed && open.file_faces == 22, "{:?}", imp.warnings);
         // Only the second copy of the box's face is loose.
-        let said = format!("; faces joined to no other: 1 of 19 (#{})", ids[18]);
+        let said = format!("; faces joined to no other: 1 of 22 (#{})", ids[21]);
         assert!(imp.warnings.iter().any(|w| w.contains(&said)), "{:?}", imp.warnings);
         let mut shells: Vec<Vec<u64>> = (open.body.record().shells.iter())
             .map(|s| match s {
@@ -6962,11 +6952,10 @@ fn towers_that_touch_along_an_edge_stay_joined_beside_a_damaged_box() {
             .collect();
         shells.iter_mut().for_each(|s| s.sort_unstable());
         shells.sort_unstable();
-        assert_eq!(shells, [&ids[..13], &ids[13..18], &ids[18..]]);
+        assert_eq!(shells, [&ids[..cubes], &ids[cubes..21], &ids[21..]]);
         assert_eq!(crate::validation::failing_check(&open.body).unwrap(), crate::validation::Checked::Passed);
-        // The base 40 x 40 x 10, two towers 20 x 20 x 20, and the box without a 30 x 20 side and with
-        // a 40 x 20 one more.
-        let area = f64::from(2 * 1600 + 4 * 400 + 2 * 4 * 400 + 2 * (40 * 30 + 40 * 20 + 30 * 20) - 30 * 20 + 40 * 20);
+        // Sixteen walls 10 x 10, and the box without a 30 x 20 side and with a 40 x 20 one more.
+        let area = f64::from(16 * 100 + 2 * (40 * 30 + 40 * 20 + 30 * 20) - 30 * 20 + 40 * 20);
         assert!(rel(measure(&open.body).unwrap().area, area) < 1e-9, "{}", measure(&open.body).unwrap().area);
     }
 }
