@@ -1144,6 +1144,9 @@ fn seed_guesses(
     // the face beyond
     let seeds =
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
+    // a ball on two edges at once is seeded towards where it stood on both faces, not at the
+    // middle of each fan ([`unrolled_centres`]); one edge and a face as before
+    let centres = unrolled_centres(k, target, ops.solver(), bases, point)?;
     for (rail, (((base, domain), g), seed)) in bases
         .iter()
         .zip(domains)
@@ -1161,9 +1164,14 @@ fn seed_guesses(
             .copied()
             .flatten()
             .map(|rolled| rolled.fan);
-        if let Some(guess) =
+        let guess = if let Some(centres) = centres {
+            crate::blend::fillet_standard_solver::p2::edge_support_guess_towards(
+                k, base, fan, seed.point, centres,
+            )?
+        } else {
             crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, fan, seed.point)?
-        {
+        };
+        if let Some(guess) = guess {
             *g = guess;
             continue;
         }
@@ -1180,6 +1188,57 @@ fn seed_guesses(
         *g = drop.result_uv;
     }
     Ok(())
+}
+
+/// Where both of `solver`'s rails rolled onto a sharp edge (`rolled_edges`): the two points that
+/// touch both its faces' planes at the point `point` of its filleted edge with the ball's radius
+/// (that of the first rail's pipe, `bases`), `point` moved by `r (n0 + n1) / (1 + n0 . n1)` to
+/// either side, `n0` and `n1` the faces' outward normals there. One of them is the centre of
+/// the ball before it rolled, which each pipe's seed is turned towards
+/// (`fillet_standard_solver::p2::edge_support_guess_towards`, which says which and why: the
+/// two-pipe system is singular at the middle of both fans for a right-angled corner). `None`
+/// with a rail on a face (its seed is as before), and where a face or its normal is not found,
+/// the normals are opposite or the radius is not positive and finite: the seeds are then the
+/// middle of each fan, as before.
+///
+/// # Errors
+/// Those of the topology queries and of the normals.
+fn unrolled_centres(
+    k: &Kernel,
+    target: &Brep,
+    solver: &FilletSolver,
+    bases: &[Surface; 2],
+    point: Point3,
+) -> Result<Option<[Point3; 2]>> {
+    if !solver.rolled_edges.iter().all(Option::is_some) {
+        return Ok(None);
+    }
+    let SurfaceKind::OffsetSurface(support) = bases[0].kind() else {
+        return Ok(None);
+    };
+    let radius = support.offset_distance().abs();
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let mut normals: [Option<Vec3>; 2] = [None; 2];
+    for (rail, normal) in normals.iter_mut().enumerate() {
+        let Some(own) = solver.edgeuse(rail)? else {
+            return Ok(None);
+        };
+        let Some(face) = eu::face(target, own)? else {
+            return Ok(None);
+        };
+        *normal = crate::blend::edge_support::outward_normal_near(k, target, face, point)?;
+    }
+    let [Some(n0), Some(n1)] = normals else {
+        return Ok(None);
+    };
+    let spread = 1.0 + n0.dot(n1);
+    if !(spread > EFF_ZERO) {
+        return Ok(None);
+    }
+    let lean = (n0 + n1) * (radius / spread);
+    Ok(Some([point + lean, point - lean]))
 }
 
 /// [`ball_section_at`]'s plane solves through `plane` (its point and normal) on `domains`: from

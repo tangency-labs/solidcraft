@@ -704,6 +704,59 @@ pub(crate) fn edge_support_guess(
     Ok(Some(g))
 }
 
+/// [`edge_support_guess`] for a ball that rests on two edge supports at once: `pnt`'s foot along
+/// the edge as there, but over the fan the direction from the edge to the ball's centre before
+/// it rolled, held to the fan: the fan parameter of the pipe's point nearest that centre.
+/// `centres` are the two points that touch both faces' planes at the filleted edge's point, one
+/// on each side of the edge; the one nearer the pipe at the middle of its fan is the ball's.
+/// At the middle of both fans the two-pipe system is singular for a right-angled corner (each
+/// centre moves along the other's contact direction there), and with legs of unequal length
+/// the solve does not leave it; a ball on both far edges of a corner stands close to the ball
+/// on both faces, so its direction is a guess the solve converges from. The middle of the fan
+/// where the pipe's drop of the centre fails; `None` as [`edge_support_guess`].
+pub(crate) fn edge_support_guess_towards(
+    k: &Kernel,
+    base: &Surface,
+    fan: Option<FanParameter>,
+    pnt: Point3,
+    centres: [Point3; 2],
+) -> Result<Option<Point2>> {
+    let Some(mut g) = edge_support_guess(k, base, fan, pnt)? else {
+        return Ok(None);
+    };
+    let Some(fan) = fan else {
+        return Ok(Some(g));
+    };
+    let crate::surface::surface::SurfaceKind::OffsetSurface(off) = base.kind() else {
+        return Ok(Some(g));
+    };
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let pipe = off.base_surface();
+    let middle = pipe.evaluate_point(k, g)?;
+    let [first, second] = centres;
+    let centre = if (second - middle).length() < (first - middle).length() {
+        second
+    } else {
+        first
+    };
+    let towards = pipe.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        centre,
+        &domain,
+        &crate::surface::surface::p5::DropPointOptions::default(),
+    )?;
+    if !towards.success {
+        return Ok(Some(g));
+    }
+    // held to the fan: a centre past a face's normal seeds the ball at that normal
+    let held = |v: f64, lo: f64, hi: f64| if lo <= hi { v.min(hi).max(lo) } else { v };
+    match fan {
+        FanParameter::V => g.y = held(towards.result_uv.y, domain.min().y, domain.max().y),
+        FanParameter::U => g.x = held(towards.result_uv.x, domain.min().x, domain.max().x),
+    }
+    Ok(Some(g))
+}
+
 /// The exact section's contacts at edge parameter `t`, converted to the original supports'
 /// UVs. Offsets alone do not identify their crossing: two components can have the same
 /// offsets but different distances from the edge along the faces. Drop the requested

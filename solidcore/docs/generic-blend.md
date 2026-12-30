@@ -1392,7 +1392,12 @@ it is a hair too large for one of the faces: where, on both edges, it dips no mo
 at every section. Then each fan has no margin at its own face's normal, only the centre not past it
 (`held_by_edge`), and the tangency tolerance at the far one, as for a ball on one edge
 (tangency-labs/solidcraft#44976: an L's inside corner with legs 0.001 and 0.14 shorter than the
-radius, 0.000114 degrees past the first face, was refused). Tests: `tangent_rollover.rs`
+radius, 0.000114 degrees past the first face, was refused). The section of a ball on two edges is
+solved from each pipe's point towards the centre of the ball on both faces (the edge's point moved
+by r (n0 + n1) / (1 + n0 · n1)), held to the fan, not from the middle of each fan: there the
+two-pipe system is singular for a right-angled corner, and with unequal legs the solve found no
+section, so the rule above was never asked (`fillet_standard_solver/p2.rs`
+`edge_support_guess_towards`). A ball on one edge and a face is seeded as before. Tests: `tangent_rollover.rs`
 `a_round_a_hair_past_one_face_and_past_the_other_rests_on_both_sharp_ends`, `blend.rs`
 `a_round_a_hair_larger_than_one_leg_of_an_l_and_larger_than_the_other_rests_on_both_their_outer_edges`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
