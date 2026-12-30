@@ -833,20 +833,22 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
 }
 
 /// The two edge uses in the order their trim curves are tried to sort the trace's points on:
-/// upstream's, the first and then the second, but where only the first one's side is rolled onto
-/// an edge ([`FilletSolver::rolled_edges`]) the second one first (not upstream, #41649). The
-/// feet on a rolled side are in the parameters of the edge's pipe, not of the face the trim
-/// curve lies on: dropped to that curve they came in one order or the other as the part was
-/// turned, and at some of a plate's four corners a round that rolled on its rim was refused.
-/// So too where only the first one's side rolled onto another face ([`side_rolled_off`]), whose
-/// parameters its feet are then in, but on a closed edge, which keeps upstream's order there, for
-/// both its ends are one point.
+/// upstream's, the first and then the second, but the second one first where it is on its own face
+/// and the first one's side is not (not upstream). A side off its own face has its feet in other
+/// parameters than its trim curve's, so dropped to that curve they have no order:
+/// - rolled onto an edge ([`FilletSolver::rolled_edges`]), in those of the edge's pipe (#41649): they
+///   came in one order or the other as the part was turned, and at some of a plate's four corners a
+///   round that rolled on its rim was refused;
+/// - rolled onto another face ([`side_rolled_off`]), in that face's. On a closed edge that keeps
+///   upstream's order, for both its ends are one point.
+///
+/// Where the second one's side is off its face too (a post's foot round on a ledge's rim and on the
+/// round of the post's top, #42616), neither is better and upstream's order stays.
 fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps, edge_closed: bool) -> [usize; 2] {
     let onto_edge = [0, 1].map(|side| rolled_onto_edge(ops, side));
     let onto_face = [0, 1].map(|side| side_rolled_off(ops, side));
-    if onto_edge == [true, false]
-        || (onto_edge == [false, false] && onto_face == [true, false] && !edge_closed)
-    {
+    let second_on_its_face = !onto_edge[1] && !onto_face[1];
+    if second_on_its_face && (onto_edge[0] || (onto_face[0] && !edge_closed)) {
         [1, 0]
     } else {
         [0, 1]
@@ -2525,22 +2527,34 @@ fn c3_make_intersector<'s>(
     // tracing criterion to avoid possible infinite looping (`IsArc` only runs when an
     // extension flag is set, as upstream's `&&`).
     let solver = ops.solver();
-    if (solver.extend_after || solver.extend_before)
-        && st.edge_curve.is_arc(k, 5, solver.approx_tol_3d)?.is_some()
-    {
+    let approx_tol = solver.approx_tol_3d;
+    let extends = solver.extend_after || solver.extend_before;
+    if extends && st.edge_curve.is_arc(k, 5, approx_tol)?.is_some() {
         // set max extension distance
         let offset = offset_surface(ops, 0)?.offset_distance();
-        fi.base.base.set_extension_distance((5.0 * offset).abs());
+        let mut distance = (5.0 * offset).abs();
+        // Not upstream (#29650): a variable round tried again, or of several chains, stops its
+        // trace half of the way to where the edge's two ends meet, past which its law would be
+        // read for the other end.
+        let variable = ops.variable_radius_mut();
+        if let Some(vr) = variable.filter(|vr| vr.law.run_on.stops_short()) {
+            if let Some(curve) = vr.curve_based.original_curve() {
+                let room_of = crate::blend::fillet_standard_solver::p2::curve_room_to_run_on;
+                if let Some(room) = room_of(k, curve, approx_tol)? {
+                    let length = curve.length(k, &curve.natural_interval(), approx_tol)?;
+                    if length > 0.0 && length.is_finite() {
+                        distance = distance.min(room * length);
+                    }
+                }
+            }
+        }
+        fi.base.base.set_extension_distance(distance);
     }
     // Not upstream (tangency-labs/solidcraft#41907): in the attempt that ends the traces at the
     // edge, on any edge, the trace stops as soon as it is past its last through point by more than
     // the tolerance within which it takes points for one
-    if (solver.extend_after || solver.extend_before)
-        && crate::blend::fillet_executive::session::traces_end_at_the_edge()
-    {
-        fi.base
-            .base
-            .set_extension_distance(solver.this_approx_tol_3d());
+    if extends && crate::blend::fillet_executive::session::traces_end_at_the_edge() {
+        fi.base.base.set_extension_distance(approx_tol);
     }
     Ok(fi)
 }
@@ -5359,6 +5373,11 @@ fn do_point_intersection(
     use crate::intersect::surface_intersector::p1::SrfIndex;
     use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 
+    let trace = [
+        fi.base.base.surface(SrfIndex::First),
+        fi.base.base.surface(SrfIndex::Second),
+    ];
+    seat_points_on_extensions(&mut *ops, cx.k, trace, points, args.approx_tol_3d)?;
     let ids: Vec<_> = points
         .iter()
         .map(|p| fi.base.base.alloc_point(p.clone()))
@@ -5490,6 +5509,135 @@ fn sync_solver_extensions(ops: &dyn FilletSolverOps, trace: [&Surface; 2]) -> Re
         }
     }
     Ok(())
+}
+
+/// Not upstream: puts the feet of `points` back on their rails' surfaces where a surface
+/// was continued further since a point was solved. The continuation is made from the base
+/// each time it has to reach further, and its parameters past the base's side shift as it
+/// grows: a corner's point solved on a shorter continuation then names a place beside its
+/// foot (0.02 mm on a loft's leaning wall), and the round or chamfer traced through it
+/// bulges there. Which corner was solved first decided it, so the result depended on the
+/// order the edges were named in.
+///
+/// The solver's surfaces take the trace surfaces' continuations first and hand theirs back
+/// after. A point keeps its values where both centres agree within `tol`, and every point does
+/// outside [`crate::blend::fillet_executive::session::with_corner_stations`].
+///
+/// # Errors
+///
+/// A surface missing from the solver, and a cancellation.
+pub(crate) fn seat_points_on_extensions(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    trace: [&Surface; 2],
+    points: &mut [TsectPnt],
+    tol: f64,
+) -> Result<()> {
+    if !crate::blend::fillet_executive::session::corner_stations() {
+        return Ok(());
+    }
+    sync_solver_extensions(&*ops, trace)?;
+    let distances = [
+        offset_surface(&*ops, 0)?.offset_distance(),
+        offset_surface(&*ops, 1)?.offset_distance(),
+    ];
+    let weights = ops.solver().station_weights;
+    let mut seated = Ok(());
+    for point in points {
+        match seated_foot(&mut *ops, k, point, tol) {
+            Ok(Some((side, uv))) => *point.uv_pos_mut(side) = uv,
+            Err(e) if e.is_unported_or_cancelled() => {
+                seated = Err(e);
+                break;
+            }
+            // (a point that can't be evaluated is left for the trace to report)
+            Ok(None) | Err(_) => {}
+        }
+    }
+    ops.solver_mut().station_weights = weights;
+    for (rail, d) in distances.into_iter().enumerate() {
+        offset_surface_mut(&mut *ops, rail)?.set_offset_distance(d);
+    }
+    sync_trace_offsets(&*ops, trace)?;
+    seated
+}
+
+/// Where the foot of `point` past its rail's base surface belongs
+/// ([`seat_points_on_extensions`]): the place whose offset point is the other rail's, which
+/// lies on its base and gives the centre. `None` where neither or both feet are past
+/// their bases, where the two centres already agree within `tol`, and where no such place is
+/// found from the foot.
+fn seated_foot(
+    ops: &mut dyn FilletSolverOps,
+    k: &Kernel,
+    point: &TsectPnt,
+    tol: f64,
+) -> Result<Option<(crate::intersect::surface_intersector::p1::SrfIndex, Point2)>> {
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+
+    let mut uvs = [
+        point.uv_pos(SrfIndex::First),
+        point.uv_pos(SrfIndex::Second),
+    ];
+    let mut past = [false; 2];
+    for (rail, (past, uv)) in past.iter_mut().zip(uvs).enumerate() {
+        let domain = offset_surface(&*ops, rail)?
+            .base_surface()
+            .natural_uv_domain_with_nurb(k)?;
+        *past = !domain.contains_point(uv, 0.0);
+        // (a point not solved yet has no foot)
+        if (uv - domain.clamp_point(uv)).length() > (domain.max - domain.min).length() {
+            return Ok(None);
+        }
+    }
+    let (side, moves_second) = match past {
+        [true, false] => (SrfIndex::First, false),
+        [false, true] => (SrfIndex::Second, true),
+        _ => return Ok(None),
+    };
+    // the centre by the foot that stays, and the offset point and its derivatives at the other
+    let at = |ops: &mut dyn FilletSolverOps, uvs: [Point2; 2]| -> Result<(Vec3, Vec3, Vec3)> {
+        let mut here = point.clone();
+        FilletSolver::compute_surface_values(k, ops, uvs, &mut here)?;
+        let [first, second] = &here.surface_pv;
+        let (moving, fixed) = if moves_second {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        Ok((fixed[0][0] - moving[0][0], moving[1][0], moving[0][1]))
+    };
+    let (mut gap, mut du, mut dv) = at(&mut *ops, uvs)?;
+    if gap.length() <= tol {
+        return Ok(None);
+    }
+    for _ in 0..12 {
+        // the step in the surface's tangent plane that closes the gap best
+        let (a, b, c) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = a * c - b * b;
+        if det <= crate::math::EFF_ZERO * a * c {
+            return Ok(None);
+        }
+        let (gu, gv) = (gap.dot(du), gap.dot(dv));
+        let step = Point2::new((c * gu - b * gv) / det, (a * gv - b * gu) / det);
+        let [first, second] = uvs;
+        let stepped = if moves_second {
+            [first, second + step]
+        } else {
+            [first + step, second]
+        };
+        let next = at(&mut *ops, stepped)?;
+        if next.0.length() >= gap.length() {
+            break;
+        }
+        uvs = stepped;
+        (gap, du, dv) = next;
+        if gap.length() <= 1.0e-6 * tol {
+            break;
+        }
+    }
+    let [first, second] = uvs;
+    Ok((gap.length() <= 1.0e-3 * tol).then_some((side, if moves_second { second } else { first })))
 }
 
 impl<'b> IntersectorSolver<'b> {
@@ -5647,7 +5795,8 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     fn cuts_ends_back(&mut self) -> bool {
         self.ops
             .variable_radius_mut()
-            .is_some_and(|v| v.fillet_law().measured)
+            // (a chamfer between two others ends where their strips meet it, not past there)
+            .is_some_and(|v| v.fillet_law().measured && v.ratio.is_none())
     }
 
     /// The solver's virtual `IsAtRadiusCorner` (the fork's 6eecf04).

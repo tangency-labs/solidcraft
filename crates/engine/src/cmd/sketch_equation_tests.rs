@@ -529,6 +529,78 @@ fn helix(s: &mut Session, r: &str) -> String {
     made["curve"].as_str().unwrap().to_string()
 }
 
+/// A curve in spherical coordinates (#35574): its points are on the ball its formulas describe,
+/// it follows a parameter, and a saved design keeps it under a tag an older build leaves unread.
+#[test]
+fn a_curve_in_spherical_coordinates_follows_its_parameter_and_is_saved_apart() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let spherical = json!({"coordinates": "spherical", "x": "a", "y": "t / 2", "z": "4 * t", "start": 0, "end": 360});
+    let id = run(&mut s, "sketch.equation_curve", spherical)["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    let on_ball = |s: &Session, r: f64| {
+        let points = wire_points(s, &id);
+        assert!(points.iter().all(|p| (p.dist(Vec3::ZERO) - r).abs() < 1e-9), "{points:?}");
+        let (first, last) = (points.first().unwrap(), points.last().unwrap());
+        assert!((first.z - r).abs() < 1e-9 && (last.z + r).abs() < 1e-9, "from the top to the bottom: {first:?} {last:?}");
+    };
+    on_ball(&s, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "a", "expression": "30 mm"}));
+    no_trouble(&s);
+    on_ball(&s, 30.0);
+    let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn records<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                out.extend(m.get("equations").and_then(|e| e.as_array()).into_iter().flatten());
+                m.values().for_each(|v| records(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| records(v, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    records(&saved, &mut found);
+    assert!(!found.is_empty() && found.iter().all(|r| r["polar"]["coordinates"] == "spherical" && r.get("x").is_none()), "{found:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    no_trouble(&reopened);
+    on_ball(&reopened, 30.0);
+}
+
+/// An edit keeps the coordinates it doesn't name; the explicit form, y = f(x), has none of its own.
+#[test]
+fn an_edit_keeps_an_equation_curves_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let id = run(&mut s, "sketch.equation_curve", json!({"coordinates": "cylindrical", "x": 10, "y": "t", "start": 0, "end": 360}))["curve"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end =
+        |s: &Session| (*curve_points(s, &id).last().unwrap(), s.doc.sketch(s.active_sketch.unwrap()).unwrap().equation_of(&id).unwrap().clone());
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "x": 20, "end": 90}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(0.0, 20.0)).len() < 1e-9 && eq.coordinates == solidcraft_sketch::Coordinates::Cylindrical, "{at:?} {eq:?}");
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "coordinates": "cartesian"}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(20.0, 90.0)).len() < 1e-9 && eq.coordinates.is_cartesian(), "{at:?} {eq:?}");
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "coordinates": "cylindrical"}));
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "explicit": true, "y": "x"}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(90.0, 90.0)).len() < 1e-9 && eq.coordinates.is_cartesian(), "{at:?} {eq:?}");
+    for params in [
+        json!({"curve": id, "coordinates": "cylindrical"}),
+        json!({"curve": id, "coordinates": "spherical", "explicit": false, "x": 1, "y": "x"}),
+        json!({"curve": id, "coordinates": "polar"}),
+    ] {
+        assert!(s.execute("sketch.equation_curve.edit", &params).is_err(), "{params}");
+    }
+    assert_eq!(end(&s).1, eq, "a refused edit changes nothing");
+}
+
 /// A radius changed by its parameter so far that the curve's points no longer keep it within
 /// its tolerance: the curve is fitted again, to the curve a new design of that radius has
 /// (#29376).

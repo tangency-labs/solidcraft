@@ -629,6 +629,80 @@ fn a_design_kept_open_gives_what_a_new_read_gives() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Two 10 mm cubes, `B` on a slider above `A` at 10 mm, with limits of 0 and `lim` (20 mm), saved
+/// at `path`.
+fn save_slider(path: &Path) {
+    let mut part = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut part, "component.activate", json!({"component": "root"}));
+        run(&mut part, "component.create", json!({"name": name}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    let a = part.doc.find_component("A").and_then(|c| part.doc.occurrence_of(c)).map(|o| o.id).unwrap();
+    run(&mut part, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut part, "parameters.add", json!({"name": "lim", "expression": "20 mm"}));
+    run(
+        &mut part,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": [10], "limits": [[0, "lim"]], "name": "Rail"}),
+    );
+    run(&mut part, "file.save", json!({"path": path}));
+}
+
+/// How far up each body reaches, lowest first: `A` to 10 mm, `B` to 20 mm and the slider's value.
+fn tops(s: &mut Session) -> Vec<f64> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let mut tops: Vec<f64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["bbox"]["max"][2].as_f64().unwrap()).collect();
+    tops.sort_by(f64::total_cmp);
+    tops
+}
+
+fn near(got: &[f64], want: &[f64]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6)
+}
+
+/// Values that hold a joint at a limit don't stay with the design kept open: at `lim` = 6 mm the
+/// slider saved at 10 mm stands at 6 mm, and at 15.5 mm it stands at 10 mm again, as in a design
+/// read anew.
+#[test]
+fn a_joint_held_at_a_limit_is_free_again_with_the_next_values() {
+    let dir = folder("held-joint");
+    let part = dir.join("slider.sc");
+    save_slider(&part);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Slider", "parameters": {"lim": "6 mm"}}));
+    let held = tops(&mut s);
+    assert!(near(&held, &[10.0, 26.0]), "{held:?}");
+    run(&mut s, "component.set_link_parameters", json!({"component": "Slider", "parameters": {"lim": "15.5 mm"}}));
+    let free = tops(&mut s);
+    assert!(near(&free, &[10.0, 30.0]), "{free:?}");
+    run(&mut s, "component.update_links", json!({}));
+    let updated = tops(&mut s);
+    assert!(near(&updated, &[10.0, 30.0]), "{updated:?}");
+
+    let mut anew = Session::default();
+    run(&mut anew, "component.insert_design", json!({"path": part, "name": "Slider", "parameters": {"lim": "15.5 mm"}}));
+    let read = tops(&mut anew);
+    assert!(near(&read, &[10.0, 30.0]), "{read:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same design inserted twice in one session, with `lim` at 6 mm and at 15.5 mm: the second
+/// one's slider stands at 10 mm, whatever the first one's values held it at.
+#[test]
+fn a_second_insert_does_not_start_from_the_first_ones_held_joint() {
+    let dir = folder("held-joint-twice");
+    let part = dir.join("slider.sc");
+    save_slider(&part);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Low", "parameters": {"lim": "6 mm"}}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "High", "parameters": {"lim": "15.5 mm"}}));
+    let both = tops(&mut s);
+    assert!(near(&both, &[10.0, 10.0, 26.0, 30.0]), "{both:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `component.set_link_parameters` gives plain values (#23175). It is refused for a parameter the
 /// link works out, naming the expression or the match by name, and the values the link last gave
 /// stay with it.
