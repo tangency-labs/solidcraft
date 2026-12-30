@@ -201,7 +201,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
@@ -902,13 +902,16 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
         return Err(bad(cmd, "isolate requires visible:true"));
     }
     if ["folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
-        return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
+        return Err(bad(cmd, "isolate takes `paths` or `items` (bodies, sketches or construction items)"));
     }
     let keys = item_keys(p, cmd)?;
     if keys.is_empty() {
-        return Err(bad(cmd, "isolate needs `paths` or `items` (bodies)"));
+        return Err(bad(cmd, "isolate needs `paths` or `items` (bodies, sketches or construction items)"));
     }
     let world = s.world_state()?;
+    if let Some((folder, features)) = isolated_features(s, &world, &keys) {
+        return isolate_features(s, folder, &features);
+    }
     let keep: Vec<String> = keys
         .iter()
         .map(|k| match shown_item(s, &world, k) {
@@ -950,12 +953,83 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
         BrowserVisibilityResult {
             visible: true,
             changed: None,
-            isolated: Some(Isolated::Bodies(keep)),
+            isolated: Some(Isolated::Named(keep)),
             hidden_by_folder: Vec::new(),
             visibility,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The Browser folder and the feature ids of the sketches, or of the construction items, that an
+/// Isolate names; `None` when they are not all of one of these two kinds.
+fn isolated_features(s: &Session, world: &solidcraft_doc::ModelState, keys: &[ItemKey]) -> Option<(&'static str, Vec<u64>)> {
+    let found: Vec<(&'static str, u64)> = keys
+        .iter()
+        .map(|key| match (shown_item(s, world, key)?, key) {
+            (Shown::Sketch(id), _) => Some(("sketches", id)),
+            (Shown::Origin(name), ItemKey::Id(id)) if s.doc.feature(*id).is_some_and(|f| f.name == name) => Some(("construction", *id)),
+            (Shown::Origin(name), _) => s.doc.features.iter().find(|f| f.kind.is_construction() && f.name == name).map(|f| ("construction", f.id)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let folder = found.first()?.0;
+    found.iter().all(|(of, _)| *of == folder).then(|| (folder, found.into_iter().map(|(_, id)| id).collect()))
+}
+
+/// Isolate sketches or construction items (#17864): the picked ones are shown, and the others of
+/// the same Browser folder, those of the same component, are hidden with their own eyes. Bodies,
+/// placements and the other folders stay as they are, so this is no Isolate for Unisolate to end.
+fn isolate_features(s: &mut Session, folder: &'static str, keep: &[u64]) -> Result<Value> {
+    let sketches = folder == "sketches";
+    let components: BTreeSet<u64> = keep.iter().filter_map(|id| s.doc.feature(*id)).map(|f| f.component).collect();
+    let kept: Vec<&solidcraft_doc::Feature> = keep.iter().filter_map(|id| s.doc.feature(*id)).collect();
+    let mut shown_folders = BTreeSet::new();
+    for f in &kept {
+        folders_holding_item(s, &Session::folder_scope(&s.feature_path(f.component)), f.component, folder, &f.id.to_string(), &mut shown_folders);
+    }
+    let names: Vec<String> = kept.iter().map(|f| f.name.clone()).collect();
+    let others = s.doc.features.iter().filter(|f| components.contains(&f.component) && !keep.contains(&f.id));
+    // A sketch a feature uses is not drawn anyway: hiding it too would keep it hidden once that
+    // feature is gone. Construction items are hidden by name, so one of a kept name stays.
+    let others: Vec<Shown> = others
+        .filter_map(feature_item)
+        .filter(|item| match item {
+            Shown::Sketch(id) => sketches && crate::view::sketch_drawn_unless_hidden(s, *id),
+            Shown::Origin(name) => !sketches && !names.contains(name),
+            _ => false,
+        })
+        .collect();
+    let items: Vec<Shown> =
+        if sketches { keep.iter().map(|id| Shown::Sketch(*id)).collect() } else { names.iter().cloned().map(Shown::Origin).collect() };
+    s.visibility.hidden_folders.retain(|k| !shown_folders.contains(k));
+    set_items_visible(s, &others, false);
+    set_items_visible(s, &items, true);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        "browser.visibility",
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: Some(if sketches { Isolated::Sketches(keep.to_vec()) } else { Isolated::Named(names) }),
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// Adds the tree keys of the Browser folder `folder` under `scope` and of the groups in it, inner
+/// and outer, that hold `item` of `component`.
+fn folders_holding_item(s: &Session, scope: &str, component: u64, folder: &str, item: &str, keys: &mut BTreeSet<String>) {
+    keys.insert(format!("{scope}/{folder}"));
+    for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder && g.has_item(item)) {
+        for id in std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+        {
+            keys.insert(format!("{scope}/g{id}"));
+        }
+    }
 }
 
 /// Tree keys of every `"components"` browser group (and its ancestor groups) holding any
@@ -996,14 +1070,7 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
             if !world.contains(&names.name(b, component, &path)) {
                 continue;
             }
-            keys.insert(format!("{scope}/bodies"));
-            for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == "bodies" && g.has_item(b)) {
-                for id in std::iter::successors(Some(g.id), |id| s.doc.browser_group(*id).and_then(|g| g.parent))
-                    .take(solidcraft_doc::MAX_GROUP_NESTING + 1)
-                {
-                    keys.insert(format!("{scope}/g{id}"));
-                }
-            }
+            folders_holding_item(s, &scope, component, "bodies", b, &mut keys);
             component_groups_holding_path(s, &path, &mut keys);
         }
     }

@@ -420,6 +420,11 @@ fn browser_commands_reply_with_their_schemas() {
     assert_eq!(cleared, json!({}), "{cleared}");
     run("browser.ungroup", json!({"group": inner["group"]}), output_schema_for::<BrowserUngrouped>());
 
+    let any = || schemars::json_schema!(true);
+    run("sketch.create", json!({"plane": "XY", "name": "Drawn"}), any());
+    run("sketch.finish", json!({}), any());
+    run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Level"}), any());
+
     let visibility = output_schema_for::<BrowserVisibilityResult>;
     for p in [
         json!({"visible": false, "items": ["A", "xy"]}),
@@ -432,6 +437,8 @@ fn browser_commands_reply_with_their_schemas() {
         json!({"visible": false, "paths": [[occ]]}),
         json!({"visible": true, "paths": [[occ]], "isolate": true}),
         json!({"visible": true, "items": ["B"], "isolate": true}),
+        json!({"visible": true, "items": ["Drawn"], "isolate": true}),
+        json!({"visible": true, "items": ["Level"], "isolate": true}),
     ] {
         let r = run("browser.visibility", p.clone(), visibility());
         assert!(r["visibility"].is_object(), "{p}: {r}");
