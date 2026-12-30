@@ -1454,7 +1454,8 @@ pub fn link_cell(ui: &mut Ui, value: &str, name: &str, hint: &str) -> Response {
     let size = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), ink).size();
     let elided = super::text::paint_text_elided(ui, rect, value, font, ink, false);
     let line = egui::Stroke::new(if response.hovered() { 2.0 } else { 1.0 }, ink);
-    ui.painter().hline(rect.left()..=(rect.left() + size.x).min(rect.right()), rect.center().y + size.y / 2.0, line);
+    let written = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), size).intersect(rect);
+    ui.painter().hline(written.x_range(), written.bottom(), line);
     if response.has_focus() {
         ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, ink), egui::StrokeKind::Inside);
     }
