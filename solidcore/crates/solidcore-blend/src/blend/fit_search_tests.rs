@@ -495,15 +495,17 @@ fn search_serving_beside(
 #[test]
 fn sizes_past_a_failure_that_do_not_serve_give_way_to_the_one_before_it() {
     let serves = |n| n <= 519;
-    let past = |budget| search_serving_beside(9.0, &[520..=524], serves, budget);
+    let band = &(520..=524);
+    let bands = std::slice::from_ref(band);
+    let past = |budget| search_serving_beside(9.0, bands, serves, budget);
     // no face wider than the size refused: nothing is tried past it
-    let (plain, tried) = search_serving_beside(1.0, &[520..=524], serves, FIT_CANDIDATES);
+    let (plain, tried) = search_serving_beside(1.0, bands, serves, FIT_CANDIDATES);
     assert_eq!((plain, tried), (Some(519), 2));
     let (found, tried) = past(FIT_CANDIDATES);
     assert_eq!(found, plain, "{tried} tried");
     assert_eq!(past(11), (plain, 11));
     // where the sizes past the band serve, the largest of them is found
-    let (found, _) = search_serving_beside(9.0, &[520..=524], |_| true, FIT_CANDIDATES);
+    let (found, _) = search_serving_beside(9.0, bands, |_| true, FIT_CANDIDATES);
     assert_eq!(found, Some(900));
 }
 
