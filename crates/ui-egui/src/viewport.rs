@@ -11385,6 +11385,50 @@ fn hidden_face_outline(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, fac
     }
 }
 
+/// A picked face or edge lit on a body drawn moved by `at`: only its own points are moved, not the
+/// body's mesh, so it can follow each frame of an eased move. `shown` is the mesh the body is
+/// shaded with, `drawn` the one its edges come from.
+fn moved_pick(
+    sc: &mut GpuScene,
+    shown: &solidcraft_engine::geom::Mesh,
+    drawn: &solidcraft_engine::geom::Mesh,
+    pick: &Sel,
+    at: &solidcraft_engine::doc::Mat,
+    colour: Color32,
+) {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+    let wide = |v: [f32; 3]| Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+    match pick {
+        Sel::Face { index, .. } => {
+            let fill = sc.color(c4(colour));
+            mesh_faces(
+                shown,
+                |f| f as usize == *index,
+                |_, p, n| sc.tri(apply_point(at, wide(p)).to_f32(), apply_vector(at, wide(n)).to_f32(), fill),
+            );
+            let rim = sc.color(c4(colour.gamma_multiply(0.45)));
+            for (i, (e, faces)) in drawn.edges.iter().zip(&drawn.edge_faces).enumerate() {
+                if !faces.iter().any(|f| *f as usize == *index) || !drawn.edge_pickable(i) {
+                    continue;
+                }
+                for p in e.windows(2) {
+                    sc.hidden_line(apply_point(at, p[0]).to_f32(), apply_point(at, p[1]).to_f32(), rim, 1.4);
+                }
+            }
+        }
+        Sel::Edge { index, point, .. } => {
+            if let Some(e) = edge_of(drawn, *index, *point) {
+                let turned = |n: [f32; 3]| apply_vector(at, wide(n)).to_f32();
+                let normals: Vec<_> = edge_normals(drawn, e).into_iter().map(|pair| pair.map(turned)).collect();
+                let moved: Vec<Vec3> = e.iter().map(|p| apply_point(at, *p)).collect();
+                let cols = EdgeColours::new(sc, colour, colour);
+                edge_lines(sc, &moved, cols, 3.5, &normals);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// How far a sketch's profile fill is lifted off its plane, so that it shows over a face it lies
 /// on: 0.01 mm, and less in a view under 10 mm tall, where that would draw the fill visibly away
 /// from its outline when the plane is seen at a slant (#37727).
@@ -11819,6 +11863,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // Two themes may share a light/dark base while drawing different geometry colours.
     crate::theme_files::color_key(&Tokens::base()).hash(&mut h);
     app.preview.effective_replaced().hash(&mut h);
+    // Align's From pick is lit where the preview shows its body.
+    app.preview.align_shown_at().map(|m| m.map(|c| c.map(f64::to_bits))).hash(&mut h);
     refined_weld_dialog(app).hash(&mut h);
     for (name, m) in &app.preview.outlines {
         (name, std::sync::Arc::as_ptr(m)).hash(&mut h);
@@ -13224,8 +13270,21 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             hidden_face_outline(&mut feedback, &drawn(b), *index, t.sel_face_kept);
         }
     }
-    let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
-    for (x, colour) in align_lit {
+    // Both stay lit once both are picked: the one on the part the preview moves, where it shows
+    // the part.
+    let align_at = app.preview.align_shown_at();
+    for (x, colour) in &align_picks {
+        if let Sel::Face { body, .. } | Sel::Edge { body, .. } = x
+            && replaced(body)
+            && !moving(body)
+        {
+            if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body))
+                && let Some(at) = &align_at
+            {
+                moved_pick(&mut feedback, &base_shown(b), &drawn_mesh(app, b), x, at, *colour);
+            }
+            continue;
+        }
         match x {
             Sel::Face { body, index, .. } => {
                 if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {

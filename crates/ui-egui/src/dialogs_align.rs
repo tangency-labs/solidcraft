@@ -385,17 +385,17 @@ pub(crate) fn snap_as_face(app: &SolveApp, at: Vec3, kind: solidcraft_engine::sn
     }
 }
 
-/// Whether the open Align has both its picks: the preview then shows the part where it lands, so
-/// its From and To picks are no longer lit.
-pub(crate) fn picked_both(app: &SolveApp) -> bool {
-    app.preview.active
-        && app.preview.error.is_none()
-        && app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Align { .. })).is_some_and(|d| !sels(d, 1).is_empty() && !sels(d, 2).is_empty())
+/// The open Align's From and To picks once it has both: snap points shown before the last pick then
+/// go to sleep (`snap_wake::update`), and again when one is replaced.
+pub(crate) fn both_picks(app: &SolveApp) -> Option<[Sel; 2]> {
+    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Align { .. }))?;
+    Some([sels(d, 1).first()?.clone(), sels(d, 2).first()?.clone()])
 }
 
 /// The move a previewed `solid.align` (`cmds`, run on `s` into `p`) makes of its bodies in the
 /// world: the feature's own ([`solidcraft_engine::doc::align_motion`]) taken out of the bodies'
-/// frame. `None` for other commands.
+/// frames, before and after joints are solved again. `None` for other commands, and when the parts
+/// that move do so in different ways.
 pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[(String, Value)]) -> Option<Mat> {
     use solidcraft_engine::doc::{align_motion, mat_inverse, mat_mul};
     let [(command, params)] = cmds else { return None };
@@ -431,14 +431,36 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
             }
         }
     }
-    let frame_of =
-        |body: &str| frames.iter().find(|(world, own, ..)| world == body || own == body).map_or(solidcraft_engine::doc::IDENTITY, |(.., m)| *m);
-    // Bodies in differently placed frames each move otherwise in the world: no one move to ease.
-    let frame = frame_of(bodies.first()?);
-    if bodies.iter().any(|b| frame_of(b) != frame) || p.replies.first()?.get("changed_bodies")?.as_array()?.len() != bodies.len() {
+    if p.replies.first()?.get("changed_bodies")?.as_array()?.len() != bodies.len() {
         return None;
     }
-    Some(mat_mul(&mat_mul(&frame, &local), &mat_inverse(&frame)?))
+    // Joints are solved again after the feature and can put a part back, wholly or partly: where a
+    // body lands is the feature's move in its frame as placed afterwards.
+    let after = p.shown_doc.body_frames_with_source(&p.model.state());
+    let after: std::collections::HashMap<(&str, &[u64]), &Mat> =
+        after.iter().map(|(_, own, _, path, frame)| ((own.as_str(), path.as_slice()), frame)).collect();
+    let first = bodies.first()?;
+    let motion = match frames.iter().find(|(world, own, ..)| world == first || own == first) {
+        Some((_, own, _, path, frame)) => {
+            let now = after.get(&(own.as_str(), path.as_slice()))?;
+            mat_mul(&mat_mul(now, &local), &mat_inverse(frame)?)
+        }
+        None => local,
+    };
+    // Every placement of a component used more than once moves, each in its own frame, and a joint
+    // can take other parts along: unless all make this move, there is no one move to ease.
+    for (world, own, _, path, frame) in &frames {
+        let now = *after.get(&(own.as_str(), path.as_slice()))?;
+        let aligned = bodies.iter().any(|b| b == world || b == own);
+        if !aligned && near_pose(now, frame) {
+            continue;
+        }
+        let lands = if aligned { mat_mul(now, &local) } else { *now };
+        if !near_pose(&lands, &mat_mul(&motion, frame)) {
+            return None;
+        }
+    }
+    Some(motion)
 }
 
 /// The part of the way from move `from` to move `to` (both in the world) that Align's eased move

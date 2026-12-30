@@ -876,6 +876,13 @@ impl PreviewState {
         self.show(key, job);
     }
 
+    /// The move in the world the preview draws an Align's bodies at, part of the way while it
+    /// eases: a pick on one of them is lit there. `None` while the preview is hidden, or where
+    /// the move is not known.
+    pub(crate) fn align_shown_at(&self) -> Option<solidcraft_engine::doc::Mat> {
+        self.align_pose.filter(|_| self.active && !self.rolled_back)
+    }
+
     /// Whether Align's eased move is under way, and the move in the world its bodies are shown at.
     #[cfg(test)]
     pub(crate) fn align_ease(&self) -> (bool, Option<solidcraft_engine::doc::Mat>) {
