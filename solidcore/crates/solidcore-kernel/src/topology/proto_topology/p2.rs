@@ -1368,7 +1368,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if nearest.is_some_and(|(d, _)| dist >= d) {
                 continue;
             }
-            let factor = self.vertex_combine_factor(brep, vd, other)?;
+            let factor = self.vertex_combine_factor(k, brep, vd, other)?;
             let pair_tol = factor * (v.tolerance(k) + o.tolerance(k));
             if dist > pair_tol
                 && crate::geom::tol::vertex_tol_covering_gap(dist, o.position())
@@ -2437,7 +2437,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 };
                 let mut recentered_old: Option<(f64, Vec<Point3>)> = None;
                 let combined = self
-                    .vertex_combine_factor(brep, vd1, vd2)
+                    .vertex_combine_factor(k, brep, vd1, vd2)
                     .and_then(|factor| {
                         let which = self
                             .can_combine_vertex_definitions_within(k, brep, vd1, vd2, factor)?;
@@ -3011,9 +3011,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Not upstream: the combine radius of two vertex definitions in units of their summed
     /// tolerances: [`EXACT_TOL_FACTOR`] when both are exactly placed (each source object a
     /// vertex, an edge on a line or a face on a plane), upstream's `VD_TOL_FACTOR`
-    /// otherwise.
+    /// otherwise. Between the two it is for the operation's readings to say
+    /// ([`crate::kernel::ContactReadings::points_by_tolerance`], #42578), so a pair
+    /// there is noted.
     fn vertex_combine_factor(
         &self,
+        k: &Kernel,
         brep: &impl ProtoBrep<O>,
         vd1: VertexDefId,
         vd2: VertexDefId,
@@ -3022,11 +3025,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let d = self.vd_ref(vd)?;
             Ok(exactly_placed(brep, d.src_topo(1)) && exactly_placed(brep, d.src_topo(2)))
         };
-        Ok(if exact(vd1)? && exact(vd2)? {
-            EXACT_TOL_FACTOR
-        } else {
-            VD_TOL_FACTOR
-        })
+        if exact(vd1)? && exact(vd2)? {
+            return Ok(EXACT_TOL_FACTOR);
+        }
+        let (d1, d2) = (self.vd_ref(vd1)?, self.vd_ref(vd2)?);
+        let apart = d1.position().distance(d2.position());
+        let reach = d1.tolerance(k) + d2.tolerance(k);
+        let between = apart > EXACT_TOL_FACTOR * reach && apart <= VD_TOL_FACTOR * reach;
+        Ok(
+            if between && k.contact_readings().reads_points_by_tolerance() {
+                EXACT_TOL_FACTOR
+            } else {
+                VD_TOL_FACTOR
+            },
+        )
     }
 
     /// Not upstream: the combine radius of two edge definitions of one proto edge in units
