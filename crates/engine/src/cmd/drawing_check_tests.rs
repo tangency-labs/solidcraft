@@ -809,7 +809,7 @@ fn a_dimension_off_the_paper_is_listed() {
 }
 
 /// A sheet's drawing space, and the box round `table` on it as the sheet shows it.
-fn space_and_table(s: &Session, table: &Value) -> (Aabb2, Aabb2) {
+fn space_and_table(s: &mut Session, table: &Value) -> (Aabb2, Aabb2) {
     let drawing = s.drawing(CHECK).unwrap().clone();
     let sheet = drawing.sheets[0].id;
     let shown = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
@@ -829,7 +829,7 @@ fn a_parts_list_too_wide_for_the_frame_is_listed() {
         run(&mut s, "component.metadata.set", json!({"component": name, "part_number": name}));
         run(&mut s, "drawing.create", json!({"template": "iso-a3-assembly", "omit_first_sheet_title_block": true}));
         let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}))["table"].clone();
-        let (space, placed) = space_and_table(&s, &table);
+        let (space, placed) = space_and_table(&mut s, &table);
         assert_eq!((placed.min.x < space.min.x, placed.min.x > 0.0), (over, true), "{letters}: {placed:?}");
         let reply = checked(&mut s, json!({}));
         let expected = if over { vec![named("table", &table)] } else { Vec::new() };
@@ -846,14 +846,14 @@ fn a_table_is_held_to_the_frame_across_from_its_corner() {
     let (sheet, _) = drawn(&mut s);
     for kind in ["parts_list", "revision"] {
         let table = run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind}))["table"].clone();
-        let (space, placed) = space_and_table(&s, &table);
+        let (space, placed) = space_and_table(&mut s, &table);
         let (free, size) = (space.size() - placed.size(), placed.size());
         assert!(free.x > 10.0 && free.y > 10.0, "{space:?} {placed:?}");
         let size_mm = s.drawing(CHECK).unwrap().sheets[0].sheet.size_mm().unwrap();
         let paper = Aabb2 { min: Vec2::ZERO, max: size_mm };
         let mut listed = |place: Value| {
             run(&mut s, "drawing.table.edit", json!({"table": table, "set": {"place": place}}));
-            let (_, now) = space_and_table(&s, &table);
+            let (_, now) = space_and_table(&mut s, &table);
             assert!(paper.contains(now.min) && paper.contains(now.max), "{place}: {now:?}");
             of_kind(&checked(&mut s, json!({})), "outside_sheet").contains(&named("table", &table))
         };
