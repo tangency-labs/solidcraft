@@ -5581,6 +5581,8 @@ mod face_snap_tests {
         }
         let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // The refusal names the pick that doesn't fit, as its chip does.
+        assert!(refused.contains("Sketch1 · curve l2 is a sketch curve among body edges"), "{refused}");
         // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
         // bulging away in between. Either is meant as itself.
         h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
@@ -5592,6 +5594,34 @@ mod face_snap_tests {
             let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
             assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
         }
+    }
+
+    /// A refused path names the pick of the fewer kind, or the odd body's edge (#39616).
+    #[test]
+    fn a_refused_path_names_the_odd_pick() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, y) in [("Box", 0), ("Other", 100)] {
+            h.app
+                .run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, y, 0], "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 60], [60, 60]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 70], [60, 70]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = |body: &str, index: usize, y: f64| Sel::Edge { body: body.into(), index, point: Vec3::new(60.0, y, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let refused = |picks: &[Sel]| put_path(&h.app, picks, &mut json!({})).unwrap_err();
+        // Two curves and one edge: the edge is the odd one.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0), line("l2")]);
+        assert!(e.contains("Box · edge 3 is a body edge among sketch curves"), "{e}");
+        // As many of each: the curve is named, in the order picked or not.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0)]);
+        assert!(e.contains("Sketch1 · curve l1 is a sketch curve among body edges"), "{e}");
+        // Edges of two bodies: the body with fewer of them, wherever it was picked.
+        let e = refused(&[edge("Other", 5, 120.0), edge("Box", 1, 20.0), edge("Box", 2, 20.0)]);
+        assert!(e.contains("must be of one body: Other · edge 5 is on another body"), "{e}");
     }
 
     /// An arc drawn on a round edge is still taken as that edge (#39616).
@@ -12946,7 +12976,7 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -13673,7 +13703,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
