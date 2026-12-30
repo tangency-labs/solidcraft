@@ -205,12 +205,13 @@ pub fn fit_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, too
     fitted(member, (end_point, toward, middle), tools, gap, id, (false, false))?.ok_or_else(|| gone(id))
 }
 
-/// [`fit_end`] to tubes of the member's own frame that share its point: it ends at each of them, however far its
-/// profile is offset from its line, so a piece sticking out past one goes (as a butt cuts it) and is not taken for
-/// what lies past a crossing (#41021). The piece kept is the one reaching farthest from the end, not the one holding
-/// `middle`: a tube offset past the middle leaves that one on the end's side.
-pub fn fit_corner_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Traced> {
-    fitted(member, (end_point, toward, middle), tools, gap, id, (true, true))?.ok_or_else(|| gone(id))
+/// [`fit_end`] to tubes of the member's own frame that share its point, at a corner or a crossing: it ends at each of
+/// them, however far its profile is offset from its line, so a piece sticking out past one goes (as a butt cuts it) and
+/// is not taken for what lies past a crossing (#41021). The piece kept is the one reaching farthest from the end, not
+/// the one holding `middle`: a tube offset past the middle leaves that one on the end's side. `None` when nothing is
+/// left.
+pub fn fit_corner_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec3, tools: &[&Traced], gap: f64, id: &str) -> Result<Option<Traced>> {
+    fitted(member, (end_point, toward, middle), tools, gap, id, (true, true))
 }
 
 /// [`fit_end`] for a piece of a line cut where tubes cross (#4003 stage 3, ruling C4): the piece kept is the one
@@ -221,7 +222,7 @@ pub fn fit_piece_end(member: &Traced, end_point: Vec3, toward: Vec3, middle: Vec
     fitted(member, (end_point, toward, middle), tools, gap, id, (true, false))
 }
 
-fn gone(id: &str) -> DocError {
+pub fn gone(id: &str) -> DocError {
     DocError::Invalid(format!("the member on line `{id}` was cut away completely"))
 }
 

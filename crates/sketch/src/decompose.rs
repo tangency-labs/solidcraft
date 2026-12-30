@@ -101,12 +101,15 @@ pub struct Budget {
     numeric_stops: bool,
     /// Dense arithmetic operations charged as one unit ([`Budget::try_charge`]).
     dense_per_unit: usize,
+    /// The seed may read a line's direction from two placed points on it
+    /// ([`Budget::reading_through`]).
+    through: bool,
 }
 
 impl Budget {
     /// A budget of `work` units: membership scans or estimated dense arithmetic operations.
     pub fn new(work: usize) -> Budget {
-        Budget { left: work, spent: 0, cut: false, numeric_left: None, numeric_stops: false, dense_per_unit: 1 }
+        Budget { left: work, spent: 0, cut: false, numeric_left: None, numeric_stops: false, dense_per_unit: 1, through: false }
     }
     /// The budget of one solve: about 0.3 s, so a hostile sketch can't stall it.
     pub fn full() -> Budget {
@@ -129,6 +132,15 @@ impl Budget {
     /// This budget with `work` units for its numerical solves, which stop when it is spent.
     pub(crate) fn for_edit(self, work: usize) -> Budget {
         Budget { numeric_left: Some(work), numeric_stops: true, ..self }
+    }
+    /// This budget for a solve whose seed also reads a line's direction from two placed points on
+    /// it, so that it places the line's far end: the second try of a refused value edit.
+    pub(crate) fn reading_through(self) -> Budget {
+        Budget { through: true, ..self }
+    }
+    /// Whether the seed does ([`Budget::reading_through`]).
+    pub(crate) fn reads_through(&self) -> bool {
+        self.through
     }
     /// The numerical solves' work left, when it is counted.
     pub(crate) fn numeric_left(&self) -> Option<usize> {

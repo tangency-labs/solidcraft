@@ -24,6 +24,17 @@ fn piece_names_parse_into_stem_and_bounding_faces() {
     assert_eq!(strip_piece("#[]"), "#[]");
 }
 
+/// The pieces a Split Face or a Fold makes had names told by the rims around them, and are told by
+/// their side of the cut now: those rims are no earlier name of a converted sheet's rim (#42684).
+#[test]
+fn a_cut_pieces_neighbours_are_no_rim_by_the_bend() {
+    let piece = "F2:top#[F3:end0:F1:-y]";
+    assert!(names_rim_by_bend(piece, "F2:top#[F3:side(F1:+x|F1:-y)]"));
+    assert!(!names_rim_by_bend(piece, "F2:top:split:1"));
+    assert!(!names_rim_by_bend(piece, "F2:top:fold:3"));
+    assert!(names_rim_by_bend("F3:far:F1:-y", "F3:side(F1:+z|F1:-y)"));
+}
+
 fn named(names: &[&str]) -> Vec<Named> {
     names.iter().map(|n| Named { name: n.to_string(), verified: true, ..Named::default() }).collect()
 }
@@ -935,7 +946,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {

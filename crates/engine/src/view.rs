@@ -10,7 +10,8 @@ use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
@@ -1407,7 +1408,7 @@ pub fn scene_with_palette(
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, Guides::default(), sampler, p, false, None)
+    build_scene(s, cam, section, Guides::default(), sampler, p, false, SceneScope::Shown)
 }
 
 /// [`scene_with_palette`] with the ground grid and the origin's axes shown or left out.
@@ -1419,7 +1420,7 @@ pub fn scene_with_palette_and_guides(
     p: &Palette,
     guides: Guides,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, false, None)
+    build_scene(s, cam, section, guides, sampler, p, false, SceneScope::Shown)
 }
 
 /// A picture of the view with cosmetic thread markings explicitly enabled or disabled.
@@ -1433,7 +1434,7 @@ pub fn scene_with_thread_markings(
     guides: Guides,
     cosmetic_threads: bool,
 ) -> crate::Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, None)
+    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, SceneScope::Shown)
 }
 
 /// An occurrence path tracked by a GPU motion-table slot during animation export.
@@ -1457,8 +1458,60 @@ pub fn scene_with_motion_slots(
     guides: Guides,
 ) -> Result<(Scene, Option<Vec<TrackedOccurrence>>)> {
     let mut tracked = None;
-    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, Some(&mut tracked))?;
+    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, SceneScope::Track(&mut tracked))?;
     Ok((scene, tracked))
+}
+
+/// The axis face `face` of `body` was turned about, for the grooves of brushed metal: its
+/// cylinder's, cone's or torus's, or for a flat face bounded only by circles about one centre (a
+/// lug's end, a boss's top) the normal through that centre, or for a sphere its centre and world Z
+/// (rings of latitude, one groove direction all over). `None` for other faces.
+pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
+    use solidcraft_kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
+    let (at, along) = match face_surface(body, face)? {
+        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+        FaceSurface::Torus { center, axis, .. } => (center, axis),
+        FaceSurface::Plane { normal, .. } => {
+            let tol = (body.size() * 1e-6).max(1e-6);
+            let mut centre = None;
+            for edge in face_edge_indices(body, face) {
+                let circle = edge_circle(body, edge)?;
+                if !cad_geom::affine::directions_parallel((*circle.axis).into(), (*normal).into(), cad_geom::affine::PARALLEL_ANGLE) {
+                    return None;
+                }
+                match centre {
+                    None => centre = Some(circle.center),
+                    Some(c) if circle.center.dist(c) <= tol => {}
+                    Some(_) => return None,
+                }
+            }
+            (centre?, normal)
+        }
+        FaceSurface::Sphere { center, .. } => return Some(Turn { at: center, along: Vec3::Z, sphere: true }),
+    };
+    Some(Turn { at, along: *along, sphere: false })
+}
+
+/// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
+/// of their own `face_colors`.
+fn brushed_turns(
+    body: &solidcraft_kernel::Body,
+    finish: Option<&OpaqueSurface>,
+    face_colors: &[(u32, Rgb, Option<OpaqueSurface>)],
+) -> Vec<(u32, Turn)> {
+    let brushed = |s: Option<&OpaqueSurface>| s.is_some_and(|s| is_brushed(s.metallic(), s.roughness()));
+    let own: std::collections::HashMap<u32, bool> = face_colors.iter().map(|(f, _, s)| (*f, brushed(s.as_ref()))).collect();
+    let rest = brushed(finish);
+    if !rest && !own.values().any(|b| *b) {
+        return Vec::new();
+    }
+    (0..body.face_count())
+        .filter_map(|f| {
+            let at = u32::try_from(f).ok()?;
+            own.get(&at).copied().unwrap_or(rest).then(|| face_turn(body, f)).flatten().map(|t| (at, t))
+        })
+        .collect()
 }
 
 /// The design's shown bodies in the order they become meshes in a model render.
@@ -1469,6 +1522,42 @@ pub(crate) fn visible_body_meshes<'a>(
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
 }
 
+/// Keep the backend's reason and identify the occurrence the viewer could not draw.
+pub fn tessellation_error(body: &solidcraft_doc::ModelBody, error: &solidcraft_kernel::KernelError) -> String {
+    format!("{} {error}", tessellation_hint(body)).replace(char::is_control, " ")
+}
+
+pub(crate) fn tessellation_hint(body: &solidcraft_doc::ModelBody) -> String {
+    format!("{} — Tessellation failed for this body.", body.name).replace(char::is_control, " ")
+}
+
+/// Pictures must account for every visible body before the renderer can write anything.
+pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solidcraft_geom::Mesh>> {
+    body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
+}
+
+/// The selected bodies in their placed positions, without highlights, sketches, guides or
+/// other objects. A Browser pick may itself be hidden in the main view. The camera fits
+/// exactly the same bodies that are drawn, independently of visibility and isolation.
+pub fn selection_scene(s: &Session, cam: &mut Camera, bodies: &[String], palette: &Palette) -> Result<Scene> {
+    let names: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let world = s.world_state()?;
+    let selected: Vec<_> = world.bodies.iter().filter(|body| names.contains(body.name.as_str())).collect();
+    warm_visible_meshes(&selected);
+    let bounds = selected.iter().fold(Aabb3::EMPTY, |bounds, body| bounds.union(&body.mesh_bounds()));
+    if !cam.fit_aspect(&crate::render::view_bounds(&bounds), 1.0) {
+        return Err(crate::params::bad("tab.view.preview_selection", "nothing to frame"));
+    }
+    let guides = Guides { grid: false, axes: false, ..Default::default() };
+    build_scene(s, cam, &[], guides, world_curve_parts, palette, true, SceneScope::Preview { names, bounds })
+}
+
+enum SceneScope<'a> {
+    Shown,
+    Track(&'a mut Option<Vec<TrackedOccurrence>>),
+    Preview { names: std::collections::HashSet<&'a str>, bounds: Aabb3 },
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1477,13 +1566,18 @@ fn build_scene(
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
     cosmetic_threads: bool,
-    tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
+    scope: SceneScope<'_>,
 ) -> Result<Scene> {
+    let (preview, tracked_out) = match scope {
+        SceneScope::Shown => (None, None),
+        SceneScope::Track(out) => (None, Some(out)),
+        SceneScope::Preview { names, bounds } => (Some((names, bounds)), None),
+    };
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
     let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
-    let st = s.drawn_world_state()?;
+    let st = if preview.is_some() { s.world_state()? } else { s.drawn_world_state()? };
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1494,10 +1588,13 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
+        analysis: if preview.is_some() { None } else { s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }) },
         ..Default::default()
     };
-    let b = bounds(s)?;
+    let b = match &preview {
+        Some((_, b)) => *b,
+        None => bounds(s)?,
+    };
     sc.radius = (b.diagonal() * 0.5).max(cam.half_height()).max(10.0) + b.center().dist(cam.target);
     // Grid on the ground plane (XY with Z up, XZ with Y up), drawn under the model as in the viewport.
     if guides.grid {
@@ -1571,8 +1668,8 @@ fn build_scene(
             });
         }
     }
-    let selected_occurrences: Vec<String> = s
-        .selection
+    let selection: &[Sel] = if preview.is_some() { &[] } else { &s.selection };
+    let selected_occurrences: Vec<String> = selection
         .iter()
         .filter_map(|x| match x {
             Sel::Occurrence { path } => s.occurrence_bodies(path, true).ok(),
@@ -1592,7 +1689,10 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
+    let visible_with_idx: Vec<_> = match &preview {
+        Some((names, _)) => st.bodies.iter().enumerate().filter(|(_, body)| names.contains(body.name.as_str())).collect(),
+        None => visible_body_meshes(s, &st).collect(),
+    };
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
@@ -1622,9 +1722,9 @@ fn build_scene(
             0
         };
         // How much of its opacity the body is shown with.
-        let shown = s.display_opacity(&body.name) as f32;
-        let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
-        let mesh = body.mesh();
+        let shown = if preview.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
+        let selected = selected_occurrences.contains(&body.name) || selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
+        let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1685,11 +1785,13 @@ fn build_scene(
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
             None => (Arc::clone(&mesh), None),
         };
+        let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,
             color,
             face_colors,
             finish,
+            turns,
             opacity,
             shown,
             closed: body.is_closed(),
@@ -1748,6 +1850,9 @@ fn build_scene(
                 m.hatch = hatch;
             }
         }
+    }
+    if preview.is_some() {
+        return Ok(sc);
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
@@ -2299,9 +2404,11 @@ fn plane_face_anchor<'a>(
     use solidcraft_doc::PlaneRef;
     match plane {
         PlaneRef::Face { anchor, .. } => anchor.as_deref(),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            plane_face_anchor(doc, base, depth + 1)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => plane_face_anchor(doc, base, depth + 1),
         PlaneRef::Construction { feature, .. } if depth < 32 => match &doc.feature(feature.0)?.kind {
             solidcraft_doc::FeatureKind::ConstructionPlane { plane } => plane_face_anchor(doc, plane, depth + 1),
             _ => None,
@@ -2453,6 +2560,27 @@ mod tests {
         let state = s.model.state();
         let body = state.bodies.first().unwrap().mesh();
         assert!(sc.meshes.iter().any(|m| Arc::ptr_eq(&m.mesh, &body)));
+    }
+
+    #[test]
+    fn snapshot_and_product_scenes_only_require_visible_meshes() {
+        let mut s = Session::default();
+        let cam = Camera::default();
+        let empty = |s: &Session| {
+            assert!(scene(s, &cam).unwrap().meshes.is_empty());
+            assert!(crate::product_scene::extract(s).unwrap().meshes.is_empty());
+        };
+        empty(&s);
+        s.execute("solid.box", &json!({"length": 4, "width": 3, "height": 2, "body_name": "Plate"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": false})).unwrap();
+        empty(&s);
+        assert!(!body.reference_ready());
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": true})).unwrap();
+        let mesh = scene(&s, &cam).unwrap().meshes[0].mesh.clone();
+        assert_eq!(mesh.triangles.len(), 12);
+        assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
     }
 
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut
@@ -2639,6 +2767,30 @@ mod tests {
         let values = m.values.as_ref().expect("thickness values");
         assert_eq!(values.len(), m.mesh.positions.len());
         assert!(values.iter().all(|v| [-20.0, -30.0, -40.0].iter().any(|t| (v - t).abs() < 1e-4)), "{values:?}");
+    }
+
+    /// A picture's brushed faces carry the axis their grooves run around, as the window's do
+    /// (#29067); a face with a polished look of its own, and a body without a finish, have none.
+    #[test]
+    fn a_pictures_brushed_faces_have_turn_axes() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"center": [1, 2, 3], "diameter": 40, "body_name": "Ball", "operation": "new"})).unwrap();
+        s.execute("solid.cone", &json!({"base": [60, 0, -20], "axis": [0, 0, 1], "diameter": 30, "top_diameter": 0, "height": 40, "body_name": "Cone", "operation": "new"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Box", "operation": "new"}))
+            .unwrap();
+        let turns = |s: &Session| {
+            let cam = home_camera(s).unwrap();
+            scene(s, &cam).unwrap().meshes.iter().map(|m| m.turns.clone()).collect::<Vec<_>>()
+        };
+        assert!(turns(&s).iter().all(Vec::is_empty), "no finish, no grooves");
+        s.execute("appearance.assign", &json!({"bodies": ["Ball", "Cone", "Box"], "appearance": "Steel - Satin PBR"})).unwrap();
+        let [ball, cone, cube] = turns(&s).try_into().unwrap();
+        assert_eq!(ball, [(0, Turn { at: Vec3::new(1.0, 2.0, 3.0), along: Vec3::Z, sphere: true })]);
+        assert_eq!(cone.len(), 2, "the cone's side and its base: {cone:?}");
+        for (_, t) in &cone {
+            assert!(!t.sphere && (t.at.x - 60.0).abs() < 1e-9 && t.at.y.abs() < 1e-9 && t.along.z.abs() > 1.0 - 1e-9, "{t:?}");
+        }
+        assert!(cube.is_empty(), "a box has no turned face: {cube:?}");
     }
 
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter

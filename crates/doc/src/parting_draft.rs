@@ -1435,7 +1435,7 @@ pub(crate) fn evaluate(
         let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m)).copied();
         let placed = |side: Traced| -> Result<Traced> {
             Ok(match offset {
-                Some(m) => Traced::step(kernel::transform_matrix(&side.body, m)?, &[&side]),
+                Some(m) => side.moved(&m)?,
                 None => side,
             })
         };

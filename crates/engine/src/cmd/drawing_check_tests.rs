@@ -27,6 +27,18 @@ fn checked(s: &mut Session, p: Value) -> Value {
     reply
 }
 
+#[test]
+fn a_shaded_view_reports_the_part_it_could_not_tessellate() {
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        let reply = checked(&mut s, json!({"sheet": ids::encode(sheet)}));
+        assert_eq!(of_kind(&reply, "failed"), [named("view", &json!(ids::encode(view)))], "{reply}");
+        let failure = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+        let why = failure["why"].as_str().unwrap();
+        assert!(why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+    }
+}
+
 /// Each finding as (kind, the kind of what it names, its id), sorted.
 fn found(reply: &Value) -> Vec<(String, String, String)> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -557,14 +569,21 @@ fn each_status_gives_its_kind() {
         why: None,
         label: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         records: None,
         left_out: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A section view that is drawn but leaves two cut bodies unhatched is listed once for each.
+    let whys = ["Cap isn't hatched: too many lines", "Pin isn't hatched: too many lines"];
+    let unhatched = ViewState { status: ViewStatus::Drawn, unhatched: whys.map(String::from).to_vec(), ..failed.clone() };
+    let listed: Vec<_> = unhatched_findings(7, &unhatched).map(|f| (f.kind, f.object, f.why)).collect();
+    assert_eq!(listed, whys.map(|why| (FindingKind::Failed, object_of(CheckedKind::View, 9), why.to_string())));
     // A drawn view that leaves its perforations' holes out (#38911) says so.
-    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let left_out =
+        ViewState { status: ViewStatus::Drawn, left_out: Some(crate::drawing_scene::ViewOmission::Perforations("40 holes".into())), ..failed };
     let finding = view_finding(7, &left_out).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
