@@ -275,6 +275,7 @@ impl ModelFrame {
             characteristic: self.characteristic,
             feature: self.controls.feature(),
             zone: self.zone.clone(),
+            tolerance_text: String::new(),
             datums: self.datums.clone(),
         }
     }

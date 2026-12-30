@@ -181,8 +181,13 @@ fn edit_starts_from_the_section_as_it_was_left() {
     let (offset, flip, plane) = section_dialog(&h);
     assert_eq!((offset.as_str(), flip), ("12 mm", false));
     assert_eq!(plane, vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }]);
-    crate::dialogs::cancel(&mut h.app);
+    assert!(h.widget("Save").is_some() && h.widget("Apply").is_none());
+    set_offset(&mut h, "8 mm");
+    h.frames(3);
+    h.step(&json!({"widget":"Cancel"})).unwrap();
     h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(only_cut(&h), cut, "Cancel leaves the saved cut unchanged");
 
     // Hidden and shown again, it is still the section the dialog made.
     click(&mut h, "eye:Section 1");
@@ -290,13 +295,14 @@ fn the_hatch_option_carries_through_the_section() {
 }
 
 /// One section per dialog: Save keeps a new one beside the sections on show, as a saved section
-/// of the design; Done throws it away. Save waits for a plane (#2410).
+/// of the design. Cancel discards only the preview (#39150). Save waits for a plane (#2410).
 #[test]
-fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
+fn cancelling_a_new_section_keeps_the_earlier_cut() {
     let mut h = harness();
     h.app.preferences.viewport_section_status = false;
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
     h.app.run("inspect.section", json!({"plane": "XZ", "offset": 10})).unwrap();
+    let earlier = only_cut(&h);
     h.app.session.selection.clear();
     h.app.start("inspect.section");
     h.frames(3);
@@ -307,9 +313,13 @@ fn a_new_section_joins_those_on_show_and_done_throws_it_away() {
     if let Some(d) = h.app.dialog.as_mut() {
         d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
     }
-    h.step(&json!({"widget":"Done"})).unwrap();
     h.frames(3);
-    assert!(h.app.dialog.is_none() && h.app.session.section.len() == 1, "Done keeps only the section there was");
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 2, "the preview cuts alongside the earlier cut");
+    assert!(h.widget("Apply").is_some() && h.widget("Save").is_some());
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(only_cut(&h), earlier, "Cancel discards only the preview");
     assert!(h.app.session.doc.saved_sections.is_empty());
 
     h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
