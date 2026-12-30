@@ -1981,7 +1981,7 @@ fn feature_is_sheet(b: &ModelBody, fid: u64) -> bool {
 }
 
 /// Feature `fid` in the history of body `b`: the features that made or changed it, latest first.
-fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
+pub(crate) fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
     history_origin(b, fid).map(|o| &o.feature)
 }
 
