@@ -794,3 +794,112 @@ fn plane_at_angle_takes_a_construction_axis_as_saved() {
     let plane = construction_planes(&s).into_iter().find(|p| p.1 == "Turned").map(|p| p.2).unwrap();
     assert!((plane.normal().dot(Vec3::Z).abs() - cad_geom::det::cos(PI / 6.0)).abs() < 1e-9, "turned 30 degrees: {plane:?}");
 }
+
+/// #39321's block: `len` (40 mm) long in X, 30 wide and 20 high, one corner at the origin. Its far
+/// end, the face x = `len` and the edges round it, moves when the block is made 60 mm long.
+fn growing_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block", "name": "Base"}));
+    s
+}
+
+fn make_60_long(s: &mut Session) {
+    run(s, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+}
+
+/// The upright edge of [`growing_block`] at x = 40, y = 0, or the same line in numbers, as a design
+/// saved before straight edges were followed has it.
+fn end_edge(followed: bool) -> Value {
+    if followed { json!({"edge": [40, 0, 10]}) } else { json!({"origin": [40, 0, 0], "dir": [0, 0, 1]}) }
+}
+
+/// `s` again from its saved form.
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+fn body_volume(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(body).unwrap().body).unwrap().volume
+}
+
+#[test]
+fn a_revolve_about_a_straight_edge_follows_the_edge() {
+    for followed in [true, false] {
+        let mut s = growing_block();
+        ring_profile(&mut s);
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "Profile", "axis": end_edge(followed), "operation": "new", "name": "Turn", "body_name": "Ring"}),
+        );
+        // The profile's middle, x = 47, is 7 mm from x = 40 and 13 mm from x = 60.
+        assert!(rel(body_volume(&s, "Ring"), ring(7.0)) < 1e-4, "{}", body_volume(&s, "Ring"));
+        let mut again = reopened(&s);
+        for s in [&mut s, &mut again] {
+            make_60_long(s);
+            let want = ring(if followed { 13.0 } else { 7.0 });
+            assert!(rel(body_volume(s, "Ring"), want) < 1e-4, "followed {followed}: {} against {want}", body_volume(s, "Ring"));
+        }
+    }
+}
+
+#[test]
+fn a_surface_revolve_about_a_straight_edge_follows_the_edge() {
+    for followed in [true, false] {
+        let mut s = growing_block();
+        ring_profile(&mut s);
+        run(&mut s, "surface.revolve", json!({"sketch": "Profile", "axis": end_edge(followed), "angle": "180 deg"}));
+        let ends = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let b = st.bodies.last().map(|b| b.mesh().bounds()).unwrap();
+            (b.min.x, b.max.x)
+        };
+        // A half turn takes the profile, x 46 to 48, to 2 · 40 − 48 = 32, or to 2 · 60 − 46 = 74.
+        let (min, max) = ends(&s);
+        assert!((min - 32.0).abs() < 1e-3 && (max - 48.0).abs() < 1e-3, "{min} {max}");
+        make_60_long(&mut s);
+        let (min, max) = ends(&s);
+        let want = if followed { (46.0, 74.0) } else { (32.0, 48.0) };
+        assert!((min - want.0).abs() < 1e-3 && (max - want.1).abs() < 1e-3, "followed {followed}: {min} {max}");
+    }
+}
+
+#[test]
+fn a_circular_pattern_about_a_straight_edge_follows_the_edge() {
+    for followed in [true, false] {
+        let mut s = growing_block();
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [44, -5, 0], "body_name": "Cube"}));
+        run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cube"], "axis": end_edge(followed), "count": 2, "name": "Copies"}));
+        // A half turn takes the cube's middle (44.5, −4.5) to (2x − 44.5, 4.5): beside the 40 mm
+        // block's end at 35.5, and 75.5 for x = 60.
+        assert_eq!(cube_at(&s, Vec3::new(35.5, 4.5, 0.5)), 1);
+        make_60_long(&mut s);
+        assert_eq!(cube_at(&s, Vec3::new(75.5, 4.5, 0.5)), usize::from(followed), "followed {followed}");
+        assert_eq!(cube_at(&s, Vec3::new(35.5, 4.5, 0.5)), usize::from(!followed), "followed {followed}");
+    }
+}
+
+/// How many bodies called Cube, copies too, hold `at`.
+fn cube_at(s: &Session, at: Vec3) -> usize {
+    let st = s.world_state().unwrap();
+    let cubes = st.bodies.iter().filter(|b| b.name.starts_with("Cube"));
+    cubes.filter(|b| b.body.classify_point(at).unwrap() == solidcraft_kernel::PointClass::Inside).count()
+}
+
+#[test]
+fn a_plane_at_angle_with_a_plane_follows_the_straight_edge_it_turns_about() {
+    for followed in [true, false] {
+        let mut s = growing_block();
+        // Turned 45° from XY about the top edge of the far end, along Y.
+        let axis = if followed { json!({"edge": [40, 15, 20]}) } else { json!({"origin": [40, 0, 20], "dir": [0, 1, 0]}) };
+        run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": "45 deg", "through_axis": true, "name": "Slanted"}));
+        let plane = |s: &Session| construction_planes(s).into_iter().find(|p| p.1 == "Slanted").map(|p| p.2).unwrap();
+        assert!(plane(&s).height(Vec3::new(40.0, 7.0, 20.0)).abs() < 1e-6, "{:?}", plane(&s));
+        make_60_long(&mut s);
+        let x = if followed { 60.0 } else { 40.0 };
+        let now = plane(&s);
+        assert!(now.height(Vec3::new(x, 7.0, 20.0)).abs() < 1e-6, "followed {followed}: {now:?}");
+        assert!((now.normal().z.abs() - 0.5_f64.sqrt()).abs() < 1e-9, "still 45°: {now:?}");
+    }
+}

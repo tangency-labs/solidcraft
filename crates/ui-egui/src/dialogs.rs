@@ -13290,7 +13290,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // A sketch line by reference, so the pattern follows the line when its sketch or
                 // parameters change (#33822).
                 Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
-                Some(x) => kept_straight_edge_axis(app, d, x).map_or_else(|| axis_param(app, x), Ok)?,
+                Some(x) => axis_param(app, x)?,
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
@@ -13643,7 +13643,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             let axis = match sels(d, 1).first() {
                 // The edge itself, so the command finds the face along it and the plane follows
-                // the edge (`axis_param` gives a straight edge as a fixed line).
+                // the edge.
                 Some(Sel::Edge { point, .. }) if edge_only => json!({"edge": pt(*point)}),
                 // A sketch line by reference, so the plane follows the line when its sketch
                 // changes (#28545): as a fixed line it stayed where the line had been. A sketch
@@ -15134,7 +15134,7 @@ pub(crate) fn round_axis(s: &Session, sel: &Sel) -> Option<(Vec3, Vec3)> {
 
 /// An axis pick that the command keeps as a reference to the model (`{edge: [x,y,z]}`, or a face
 /// as `{type: face, at, name}`), so the feature follows the edge or face: a circular edge, or a
-/// cylinder, cone or torus face. Straight edges stay a fixed line, as they always have.
+/// cylinder, cone or torus face. A straight edge is kept by [`straight_edge_ref`].
 fn round_axis_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
     round_axis(&app.session, sel)?;
     match sel {
@@ -15142,6 +15142,40 @@ fn round_axis_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
         Sel::Face { body, index, point } => Some(clicked_face_ref(app, body, *index, *point)),
         _ => None,
     }
+}
+
+/// A straight edge picked as an axis or a direction, as the reference to it that the command keeps, so
+/// the feature follows the edge (#39321): by its name as well as its point, as a face is
+/// ([`clicked_face_ref`]), because the edge of another body can lie at the same place. `None` for
+/// any other pick and for an edge of a mesh body, which has no exact edge to find again.
+fn straight_edge_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
+    let Sel::Edge { body, index, point } = sel else { return None };
+    if !is_straight_edge(&app.session, sel) {
+        return None;
+    }
+    let state = crate::open_meshing::session_world(&app.session);
+    let name = state.body(body).filter(|b| !b.body.is_mesh())?.picked_edge_name(*index, *point);
+    Some(match name {
+        Some(name) => json!({"type": "edge", "at": pt(*point), "name": name}),
+        None => json!({"edge": pt(*point)}),
+    })
+}
+
+/// [`picked_axis`], pointing the way the command turns or runs when it keeps the pick as a
+/// reference: a straight edge has no direction of its own, so the model gives it one
+/// (`construct::canonical_dir`), in the frame of the active component.
+pub(crate) fn followed_axis(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
+    let (origin, drawn) = picked_axis(app, sel)?;
+    let dir = if straight_edge_ref(app, sel).is_some() { model_dir(&app.session, drawn) } else { drawn };
+    Some((origin, dir))
+}
+
+/// `drawn` or its opposite, whichever way the model points an axis it finds again in the active
+/// component.
+fn model_dir(s: &Session, drawn: Vec3) -> Vec3 {
+    let local = solidcraft_engine::doc::mat_inverse(&s.active_component_frame())
+        .map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
+    if solidcraft_engine::doc::construct::canonical_dir(local) == local { drawn } else { -drawn }
 }
 
 /// A clicked face as a reference by its name as well as its point. Where two faces touch at the
@@ -15334,33 +15368,17 @@ fn same_axis((o1, d1): (Vec3, Vec3), (o2, d2): (Vec3, Vec3)) -> bool {
 }
 
 /// An axis input's pick as a command's `axis`: a world axis or construction axis by name, a
-/// circular edge or round face by reference, anything else (a sketch line, a straight edge) as
-/// its line.
+/// straight or circular edge or a round face by reference, anything else (a sketch line, an edge of
+/// a mesh body) as its line.
 pub(crate) fn axis_param(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     if let Sel::Axis { name, feature } = sel {
         return Ok(json!(Sel::pick_key(name, *feature)));
     }
-    if let Some(r) = round_axis_ref(app, sel) {
+    if let Some(r) = round_axis_ref(app, sel).or_else(|| straight_edge_ref(app, sel)) {
         return Ok(r);
     }
     let (o, dir) = axis_of(app, sel).ok_or(AXIS_PICK)?;
     Ok(json!({"origin": pt(o), "dir": pt(dir)}))
-}
-
-/// The straight edge a circular pattern was saved turning about, still the axis pick of its
-/// dialog: sent back as the reference to the edge, so OK on an unchanged form keeps the pattern
-/// following the edge. A straight edge picked new stays a fixed line (`axis_param`).
-fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Value> {
-    let (id, _) = d.editing?;
-    // In the world, as the form was filled: the pick is compared with where the form found it.
-    let mut f = app.session.doc.feature(id)?.clone();
-    pattern_to_world(&app.session, &mut f);
-    let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
-        return None;
-    };
-    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel))
-        .then(|| serde_json::to_value(saved).ok())
-        .flatten()
 }
 
 const AXIS_PICK: &str =
@@ -16093,11 +16111,7 @@ pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) ->
     match kept() {
         Some(true) => drawn,
         Some(false) => -drawn,
-        None => {
-            let frame = app.session.active_component_frame();
-            let local = solidcraft_engine::doc::mat_inverse(&frame).map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
-            if solidcraft_engine::doc::construct::canonical_dir(local) == local { drawn } else { -drawn }
-        }
+        None => model_dir(&app.session, drawn),
     }
 }
 
@@ -16112,7 +16126,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
             return axis_of(app, sel).map(|(origin, drawn)| (origin, turning_dir(app, d, sel, drawn)));
         }
-        return picked_axis(app, sel);
+        return followed_axis(app, sel);
     }
     let stored = d.extra.get("axis")?;
     // The numbers an edited feature stored: an origin and a direction.
@@ -16136,7 +16150,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             }
         }
     }?;
-    picked_axis(app, &sel)
+    followed_axis(app, &sel)
 }
 
 /// A stored point reference back into a dialog pick: a body vertex, sketch point or construction point.
