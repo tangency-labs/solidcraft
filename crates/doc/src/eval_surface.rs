@@ -2983,6 +2983,16 @@ fn forced_to_fail(step: SeamStep) -> Result<()> {
     }
 }
 
+/// The blend of the seams as they are, `whole`, refused where a test makes the one with their ends
+/// set apart fail ([`SeamStep::EndsApart`]), which is only tried then.
+#[cfg(test)]
+fn refused_as_it_is(whole: Result<kernel::Body>) -> Result<kernel::Body> {
+    match SEAM_STEP_FAILS.get() {
+        Some((SeamStep::EndsApart, _)) => Err(DocError::Kernel(kernel::KernelError::Failed("forced by a test".into()))),
+        _ => whole,
+    }
+}
+
 /// Every seam of `sewn` (two surfaces sewn along the edges where they were cut, by a stitch whose
 /// history it carries) rounded or bevelled by `round`, all in one blend, so that each trim makes
 /// the same rounds. A seam is a chain of the edges between a face of one surface and a face of
@@ -3015,7 +3025,10 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
         }
         picks.push(middles);
     }
-    let rounded = match round(&sewn.body, &picks, true) {
+    let whole = round(&sewn.body, &picks, true);
+    #[cfg(test)]
+    let whole = refused_as_it_is(whole);
+    let rounded = match whole {
         Ok(rounded) => rounded,
         Err(e) if stopped(&e) || !does_not_fit(&e) => return Err(e),
         Err(e) => {
