@@ -1831,7 +1831,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             p["axis"] = match items(inputs, 1).first() {
                 Some(Sel::Axis { name, feature }) => json!(Sel::pick_key(name, *feature)),
                 Some(curve @ Sel::SketchCurve { .. }) => crate::dialogs::sketch_curve_axis(app, curve, profile_sketch)?,
-                Some(x) => crate::dialogs::axis_param(app, x)?,
+                Some(x) => crate::dialogs::followed_axis_param(app, x, crate::follow_model::on(app, extra))?,
                 None => axis.clone().ok_or("select an axis")?,
             };
             p["angle"] = json!(angle);
@@ -2434,6 +2434,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
                 && k.as_str() != crate::dialogs::FOLLOWED_DIRECTIONS
+                && k.as_str() != crate::follow_model::FOLLOWS
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {

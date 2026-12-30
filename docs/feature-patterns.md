@@ -38,8 +38,11 @@ Centred, the list runs out from the original on both sides. Extents and total
 lengths must be greater than zero: use Flip to run a direction the other way.
 Patterns of bodies, components and faces have the same Flip and Center controls.
 Directions can meet at any angle. A missing second direction
-produces a single row. Direction vectors are saved with the
-feature; editing a picked guide later does not change these saved vectors.
+produces a single row. A direction picked on an edge, a sketch line or an axis built
+in the design is saved with it, and the pattern follows it when the model changes; a
+direction of a design saved before this stays as it was. **Follow the model**, in the
+form while such a pick is there, keeps the direction as it is now instead. If the edge
+or line is gone, the pattern reports it.
 
 **To Object** uses a straight edge perpendicular to the pattern direction, a
 planar face, or a plane to set the last copy's position for features and bodies.
@@ -95,7 +98,7 @@ centered circular pattern. Rectangular directions have independent controls.
 
 Double-click a saved feature in the timeline to edit it. Mirrors and patterns
 retain their feature sources, including features that created bodies, and
-patterns retain their placement controls and arbitrary direction vectors after
+patterns retain their placement controls and arbitrary directions after
 save/reopen. Source edits recompute the copies. Undo and redo cover the whole edit.
 
 The command forms share sketch patterns' alignment names:

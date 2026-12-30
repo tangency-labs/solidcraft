@@ -995,8 +995,25 @@ Revolve, Surface Revolve, Circular Pattern and Plane at Angle keep the picked ed
 reference (`{edge: [x, y, z]}` or `{face: [x, y, z]}` from a script), found again by its
 persistent name every time the design is evaluated. If a parameter moves the cylinder, the
 feature turns about it where it is now. The axis always points the same way, with its largest
-component positive, so a rebuild that reverses the edge doesn't flip the turn. Straight edges
-picked as axes keep working as before, as a fixed line.
+component positive, so a rebuild that reverses the edge doesn't flip the turn.
+
+### Following the model
+
+A straight edge picked as the axis of Revolve, Surface Revolve, Circular Pattern or Plane at Angle
+is kept as a reference too, and so are a flat face picked for **To Object** in Revolve, as the
+neutral plane of Draft or as the parting plane of Parting Draft, and an edge, sketch line or built
+axis picked as a direction in Rectangular Pattern, Sweep, Surface Sweep, Ruled Surface or Split
+Face. Make the block longer, and the feature moves with its end. If the edge, face or line is gone,
+the feature reports it and does not jump to another place.
+
+**Follow the model**, in the tool's form while such a pick is there, turns this off: the feature
+then keeps the place the pick has now. It is one option for all of these tools and stays as you set
+it. A design saved before references were kept opens with its fixed axes, planes and directions and
+builds as before; pick the edge or face again in Edit Feature to follow it.
+
+A script gives a direction's reference beside the direction, which says the way along it:
+`{"dir1": [1, 0, 0], "dir1_ref": {"edge": [20, 0, 0]}}`, and in the same way `dir2_ref`,
+`orientation_ref` (Sweep, Surface Sweep) and `direction_ref` (Ruled Surface, Split Face).
 
 Where a 3D command takes a point (the construction points, axes and planes built from points,
 Revolve and Extrude's To Object, a surface patch's pass-through points, and Move's pivot and

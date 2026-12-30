@@ -148,6 +148,11 @@ macro_rules! unpaged_preferences {
             /// Personal Sheet Metal Rules, offered by the rule manager of every design in this profile
             /// (#9346). No page reset discards this user-authored library.
             personal_sheet_rules: crate::personal_sheet_rules::Library = crate::personal_sheet_rules::Library::default();
+            /// An edge, face or line picked in a tool that can follow it is kept as a reference, so the
+            /// feature follows it when the model changes (#39321). Off: its place as picked, as before. One
+            /// option of those tools, set in their forms ([`crate::follow_model`]) and kept for the next
+            /// time, across restarts too; no Preferences page shows or resets it.
+            picks_follow_model: bool = true;
             /// Approved install permissions survive page resets and Cancel, like installed files.
             plugin_grants: std::collections::BTreeMap<String, solidcraft_engine::plugin::Grants> = std::collections::BTreeMap::new();
             /// Importer options, by plugin id and entry name: each entry's own "Remember these options"

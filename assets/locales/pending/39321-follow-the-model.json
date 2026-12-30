@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.follow_model": "Follow the model",
+    "ui.follow_model_tip": "The feature follows the picked edge, face or line when the model changes. Off: it keeps the place the pick has now. For every tool with this option, and kept after SolidCraft restarts."
+  },
+  "de": {
+    "ui.follow_model": "Dem Modell folgen",
+    "ui.follow_model_tip": "Das Feature folgt der gewählten Kante, Fläche oder Linie, wenn sich das Modell ändert. Aus: Es behält die Lage, die die Auswahl jetzt hat. Gilt für jedes Werkzeug mit dieser Option und bleibt nach einem Neustart von SolidCraft erhalten."
+  },
+  "ja": {
+    "ui.follow_model": "モデルに追従",
+    "ui.follow_model_tip": "モデルが変わると、フィーチャは選択したエッジ、面、線に追従します。オフ: 選択した時点の位置を保ちます。このオプションがあるすべてのツールに適用され、SolidCraft を再起動しても保持されます。"
+  },
+  "zh": {
+    "ui.follow_model": "跟随模型",
+    "ui.follow_model_tip": "模型更改时，特征会跟随所选的边、面或线。关闭：保持所选对象当前的位置。适用于所有带此选项的工具，重启 SolidCraft 后仍会保留。"
+  },
+  "ar": {
+    "ui.follow_model": "اتباع النموذج",
+    "ui.follow_model_tip": "تتبع الميزة الحافة أو الوجه أو الخط المحدد عندما يتغير النموذج. عند الإيقاف: تحتفظ بالموضع الحالي للتحديد. ينطبق على كل أداة فيها هذا الخيار، ويبقى محفوظًا بعد إعادة تشغيل SolidCraft."
+  },
+  "he": {
+    "ui.follow_model": "מעקב אחרי המודל",
+    "ui.follow_model_tip": "התכונה עוקבת אחרי הקצה, הפאה או הקו שנבחרו כשהמודל משתנה. כבוי: היא שומרת על המקום הנוכחי של הבחירה. חל על כל כלי שיש בו אפשרות זו, ונשמר גם אחרי הפעלה מחדש של SolidCraft."
+  },
+  "vi": {
+    "ui.follow_model": "Đi theo mô hình",
+    "ui.follow_model_tip": "Tính năng đi theo cạnh, mặt hoặc đường đã chọn khi mô hình thay đổi. Tắt: tính năng giữ vị trí hiện tại của lựa chọn. Áp dụng cho mọi công cụ có tùy chọn này và vẫn được giữ sau khi khởi động lại SolidCraft."
+  },
+  "ko": {
+    "ui.follow_model": "모델 따라가기",
+    "ui.follow_model_tip": "모델이 바뀌면 피처가 선택한 모서리, 면 또는 선을 따라갑니다. 끔: 선택한 대상의 현재 위치를 유지합니다. 이 옵션이 있는 모든 도구에 적용되며 SolidCraft를 다시 시작해도 유지됩니다."
+  }
+}

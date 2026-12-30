@@ -12741,6 +12741,7 @@ fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<
 /// [`dialog_commands`] as each window builds them.
 fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
+    let follow = crate::follow_model::on(app, &d.extra);
     let need = |i: usize, what: &str| -> Result<(), String> { if sels(d, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) } };
     let profiles = || -> (Value, Value) {
         let ps: Vec<(u64, usize)> = sels(d, 0).profiles();
@@ -12959,7 +12960,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // handle follow the pick's sketch, and a bare id would revolve about whatever line
             // the profile sketch happens to number the same.
             let axis = match sels(d, 1).first() {
-                Some(pick) => selected_axis_param(app, pick, sketch.as_u64())?,
+                Some(pick) => selected_axis_param(app, pick, sketch.as_u64(), follow)?,
                 None => stored_axis.clone().ok_or("select an axis")?,
             };
             if idx == json!("all") {
@@ -12995,15 +12996,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["to"] = to_object_point(&d.inputs).ok_or("select the object to turn to")?;
                 // The To Object an edit opened with, a plane or face the pick only shows as a point,
                 // keeps its reference when the pick is unchanged.
-                if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
+                let to = d.inputs.iter().find(|i| i.label == TO_OBJECT).and_then(|i| i.items.first());
+                let face =
+                    to.filter(|x| !square_to_axis(app, x, sels(d, 1).first())).and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
+                let kept = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send"));
+                if let Some(kept) = kept.filter(|_| follow || face.is_none()) {
                     p["to"] = kept.clone();
-                } else if let Some(face) = d
-                    .inputs
-                    .iter()
-                    .find(|i| i.label == TO_OBJECT)
-                    .and_then(|i| i.items.first())
-                    .and_then(|x| crate::sketch_attachment_ui::followed_face(app, x))
-                {
+                } else if let Some(face) = face.filter(|_| follow) {
                     // A flat face picked: the revolve ends in its plane and follows it (#39321).
                     p["to"] = face;
                 }
@@ -13185,7 +13184,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     need(1, "the neutral plane")?;
                     let picked = sels(d, 1).first();
                     // A flat face is sent as itself, so the draft follows it (#39321).
-                    let face = picked.and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
+                    let face = picked.filter(|_| follow).and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
                     face.or_else(|| plane_value(s, picked)).ok_or("the neutral plane must be a plane or a planar face")?
                 }
             };
@@ -13198,7 +13197,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => {
                     need(0, "the parting plane")?;
                     // A flat face is sent as itself, so the draft follows it (#39321).
-                    let face = sels(d, 0).first().and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
+                    let face = sels(d, 0).first().filter(|_| follow).and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
                     face.or_else(|| parting_draft_picked_plane(app, &d.inputs, d.editing.map(|(id, _)| id)))
                         .ok_or("the parting plane must be a plane or a planar face")?
                 }
@@ -13305,7 +13304,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // A sketch line by reference, so the pattern follows the line when its sketch or
                 // parameters change (#33822).
                 Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
-                Some(x) => axis_param(app, x)?,
+                Some(x) => followed_axis_param(app, x, follow)?,
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
@@ -13664,7 +13663,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // changes (#28545): as a fixed line it stayed where the line had been. A sketch
                 // circle or arc has no line; its axis goes on as before.
                 Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
-                Some(x) => axis_param(app, x)?,
+                Some(x) => followed_axis_param(app, x, follow)?,
                 None => d.extra.get("axis").cloned().ok_or("pick an axis")?,
             };
             let mut p = json!({"axis": axis, "direction_only": direction_only});
@@ -14670,7 +14669,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Edit state of a Revolve's face To Object, sent as `to` above, and of directions that
             // follow a line, sent with it.
-            if k == REVOLVE_TO_FACE || k == FOLLOWED_DIRECTIONS {
+            if k == REVOLVE_TO_FACE || k == FOLLOWED_DIRECTIONS || k == crate::follow_model::FOLLOWS {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -15164,7 +15163,7 @@ fn round_axis_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
 /// the feature follows the edge (#39321): by its name as well as its point, as a face is
 /// ([`clicked_face_ref`]), because the edge of another body can lie at the same place. `None` for
 /// any other pick and for an edge of a mesh body, which has no exact edge to find again.
-fn straight_edge_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
+pub(crate) fn straight_edge_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
     let Sel::Edge { body, index, point } = sel else { return None };
     if !is_straight_edge(&app.session, sel) {
         return None;
@@ -15180,7 +15179,7 @@ fn straight_edge_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
 /// A pick for a direction as the reference the command keeps beside the direction, so the feature
 /// follows it (#39321): a straight or circular edge, a round face, a sketch line, and an axis built in
 /// the design. `None` for the design's own X, Y and Z, which never move, and for an edge of a mesh.
-fn direction_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
+pub(crate) fn direction_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
     match sel {
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Axis { feature: Some(_), .. } => construct_ref(app, sel).ok(),
         Sel::Axis { name, feature: None } => solidcraft_engine::origins::datum(name).and_then(|_| construct_ref(app, sel).ok()),
@@ -15228,7 +15227,8 @@ pub(crate) fn keep_followed_direction(extra: &mut Map<String, Value>, place: usi
 
 /// The direction a dialog's input gives, in the world, with the line of the model it follows: the pick
 /// `sel`, else `fixed`, the one Edit Feature kept. An edge that is picked again keeps the way the
-/// feature runs along it. `None` when the pick gives no direction, or there is none.
+/// feature runs along it. No line when the tool keeps its picks in place ([`crate::follow_model`]).
+/// `None` when the pick gives no direction, or there is none.
 pub(crate) fn input_direction(
     app: &SolveApp,
     sel: Option<&Sel>,
@@ -15237,14 +15237,15 @@ pub(crate) fn input_direction(
     place: usize,
 ) -> Option<(Vec3, Option<Value>)> {
     let saved = extra.get(FOLLOWED_DIRECTIONS).and_then(|kept| kept.get(place));
+    let follow = crate::follow_model::on(app, extra);
     let Some(sel) = sel else {
-        return fixed.map(|dir| (dir, saved.and_then(|kept| kept.get("line")).cloned()));
+        return fixed.map(|dir| (dir, saved.and_then(|kept| kept.get("line")).filter(|_| follow).cloned()));
     };
     let drawn = picked_axis(app, sel)?.1;
     let line = direction_ref(app, sel);
     let was = saved.and_then(|kept| kept.get("dir")).and_then(vec3_of).filter(|_| line.is_some());
     let against = was.is_some_and(|was| cad_geom::vector::parallel_sense(was.into(), drawn.into(), 1e-4, f64::MIN_POSITIVE) == (true, Some(true)));
-    Some((if against { -drawn } else { drawn }, line))
+    Some((if against { -drawn } else { drawn }, line.filter(|_| follow)))
 }
 
 /// Put a direction and the line it follows into the parameters, as `key` and `<key>_ref`.
@@ -15382,11 +15383,11 @@ pub(crate) fn sketch_curve_axis(app: &SolveApp, sel: &Sel, profile_sketch: Optio
 
 /// The shared axis-pick serializer for Revolve and Coil. Sketch lines keep their owner so
 /// repeated curve ids in different sketches cannot select a different axis on evaluation.
-fn selected_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -> Result<Value, String> {
+fn selected_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>, follow: bool) -> Result<Value, String> {
     match sel {
         Sel::Axis { name, feature } => Ok(json!(Sel::pick_key(name, *feature))),
         Sel::SketchCurve { .. } => sketch_curve_axis(app, sel, profile_sketch),
-        _ => axis_param(app, sel),
+        _ => followed_axis_param(app, sel, follow),
     }
 }
 
@@ -15422,7 +15423,7 @@ fn coil_axis_param(app: &SolveApp, sel: &Sel, profile_sketch: Option<u64>) -> Re
                 sketch_curve_axis(app, sel, profile_sketch)
             }
         }
-        _ => selected_axis_param(app, sel, profile_sketch),
+        _ => selected_axis_param(app, sel, profile_sketch, false),
     }
 }
 
@@ -15461,14 +15462,34 @@ fn same_axis((o1, d1): (Vec3, Vec3), (o2, d2): (Vec3, Vec3)) -> bool {
     sep <= 1e-6 * (1.0 + o1.len() + o2.len())
 }
 
+/// Whether the flat face `face` stands square to the picked `axis`: a turn about it never meets the
+/// face's plane, so a Revolve turns to the point picked on it.
+fn square_to_axis(app: &SolveApp, face: &Sel, axis: Option<&Sel>) -> bool {
+    let Sel::Face { body, index, .. } = face else { return false };
+    let normal = planar_face(&app.session, body, *index).map(|(_, normal)| normal);
+    let along = axis.and_then(|axis| axis_of(app, axis)).map(|(_, along)| along);
+    normal
+        .zip(along)
+        .is_some_and(|(normal, along)| cad_geom::affine::directions_parallel(normal.into(), along.into(), cad_geom::affine::PARALLEL_ANGLE))
+}
+
+/// [`axis_param`], with a straight edge by reference when the tool follows its picks (`follow`,
+/// [`crate::follow_model::on`]).
+pub(crate) fn followed_axis_param(app: &SolveApp, sel: &Sel, follow: bool) -> Result<Value, String> {
+    match straight_edge_ref(app, sel).filter(|_| follow) {
+        Some(edge) => Ok(edge),
+        None => axis_param(app, sel),
+    }
+}
+
 /// An axis input's pick as a command's `axis`: a world axis or construction axis by name, a
-/// straight or circular edge or a round face by reference, anything else (a sketch line, an edge of
-/// a mesh body) as its line.
+/// circular edge or round face by reference, anything else (a sketch line, a straight edge) as
+/// its line.
 pub(crate) fn axis_param(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     if let Sel::Axis { name, feature } = sel {
         return Ok(json!(Sel::pick_key(name, *feature)));
     }
-    if let Some(r) = round_axis_ref(app, sel).or_else(|| straight_edge_ref(app, sel)) {
+    if let Some(r) = round_axis_ref(app, sel) {
         return Ok(r);
     }
     let (o, dir) = axis_of(app, sel).ok_or(AXIS_PICK)?;
@@ -16220,7 +16241,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
             return axis_of(app, sel).map(|(origin, drawn)| (origin, turning_dir(app, d, sel, drawn)));
         }
-        return followed_axis(app, sel);
+        return if crate::follow_model::on(app, &d.extra) { followed_axis(app, sel) } else { picked_axis(app, sel) };
     }
     let stored = d.extra.get("axis")?;
     // The numbers an edited feature stored: an origin and a direction.
@@ -18924,6 +18945,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     // existing Name row also works when creating the feature.
     let key = if matches!(f.kind, FeatureKind::Extrude { .. }) { "name" } else { "feature_edit_name" };
     d.extra.insert(key.into(), json!(f.name));
+    crate::follow_model::refill(&f.kind, &mut d.extra);
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;

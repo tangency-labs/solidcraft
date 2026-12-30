@@ -1802,6 +1802,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     reverse_row(d, host);
     fixed_plane_rows(app, d, host);
+    crate::follow_model::option(app, host, d);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
