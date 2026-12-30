@@ -35,6 +35,7 @@ fn nan() -> cad_values::Vec3 {
 /// Control cages: primitives, extrusion, projection, offsets and cubic tensor fits.
 pub mod form_cage {
     use super::{Result, refused};
+    use crate::stub::unanswered;
     use cad_values::Vec3;
 
     /// The most controls an editable cage may have (solidcore's bound).

@@ -1,6 +1,7 @@
 //! Bridge between picked rim edges: only those are joined, not the openings they lie on.
 use crate::Session;
 use serde_json::{Value, json};
+use solidcraft_geom::PlaneGeom;
 
 const COMMAND: &str = "form.prototype.topology";
 
@@ -24,6 +25,17 @@ fn id(s: &Session, [x, y]: [f64; 2]) -> usize {
 fn counts(s: &Session) -> [usize; 3] {
     let cage = &form(s).cage;
     [cage.points.len(), cage.faces.len(), cage.boundary_loops().unwrap().len()]
+}
+/// A sheet of 2 by 2 faces with Match on the top of a box, as the active Form. It extrudes on a path of its own.
+fn matched() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner":[-2,-3,-1],"length":4,"width":6,"height":1,"body_name":"Support","operation":"new"})).unwrap();
+    let body = s.model.state().body("Support").unwrap().body.clone();
+    let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|plane| plane.normal().z > 0.99)).unwrap();
+    s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,1],"levels":1})).unwrap();
+    let rim = form(&s).cage.boundary_loops().unwrap().remove(0);
+    s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":[rim[0], rim[1]],"order":0,"tolerance":0.01})).unwrap();
+    s
 }
 fn refused(s: &mut Session, params: Value) -> String {
     let before = (form(s).definition(), form(s).inspect());
@@ -106,6 +118,8 @@ fn requests_that_are_no_bridge_between_edges_are_refused_and_change_nothing() {
         refused(&mut s, asked);
     }
     assert!(refused(&mut s, json!({"tool":"thicken","distance":1,"picked":true})).contains("only the bridge tool takes it"));
+    let extrude = json!({"tool":"extrude_faces","faces":[0],"displacement":[0,0,1],"picked":true});
+    assert!(refused(&mut matched(), extrude).contains("only the bridge tool takes it"));
     s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
     assert!(refused(&mut s, json!({"tool":"bridge","picked":true,"edges":sides})).contains("requires a base cage"));
 }

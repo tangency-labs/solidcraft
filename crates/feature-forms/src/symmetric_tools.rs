@@ -197,12 +197,23 @@ impl Cage {
             all.extend(&copy);
         }
         if all.len() == symmetry.order() * picked {
-            if !one_side(self, joined.iter().flatten().copied(), &symmetry.map()?)? {
+            let map = symmetry.map()?;
+            let runs = || joined.iter().flatten().copied();
+            if !one_side(self, runs(), &map)? {
                 return Err(bad(
                     "this bridge would cross its mirror image in the mirror plane; select two runs on one side of it, or a run and its mirror image",
                 ));
             }
-            return self.with_bridge_and_copies(strands, joined, faces, options, symmetry);
+            let bridged = self.with_bridge_and_copies(strands, joined, faces, options, symmetry)?;
+            // The new points between the runs follow the faces at both and can swing over the plane.
+            // The bridge's own come first, before those of its copies.
+            let own = self.points.len()..self.points.len() + (options.segments - 1) * strands.len();
+            if !one_side(&bridged, runs().chain(own), &map)? {
+                return Err(bad(
+                    "between its two ends this bridge would swing over the mirror plane and cross its mirror image; lower Blend, or use one segment",
+                ));
+            }
+            return Ok(bridged);
         }
         if all.len() != picked {
             return Err(bad(

@@ -307,8 +307,9 @@ one segment: with more, the new points lie beside the bottom of the notch and le
 slit there. With symmetry on, select the edges of one side and the copies are bridged
 too; a bridge from a run to its own mirror image stays one. A bridge that lies across
 the mirror plane needs a pairing that is its own mirror image: the same number of edges
-on both sides always has one, three edges to one has none. This choice needs a Form
-without local refinement or dissolved seams. The tool starts with it where two or more
+on both sides always has one, three edges to one has none. A bridge beside the plane
+whose new points would swing over it is refused; lower **Blend** or use one segment.
+This choice needs a Form without local refinement or dissolved seams. The tool starts with it where two or more
 edges are selected and all lie on one opening. Scripts add `picked: true`.
 
 Bridge keeps the points and creases of both openings, gives the new edges no

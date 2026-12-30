@@ -1173,6 +1173,9 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if new_cap && args.tool != "fill_hole" {
         return Err(EngineError::Other("New cap is a Fill Hole mode".into()));
     }
+    if args.picked && args.tool != "bridge" {
+        return Err(crate::params::bad("form.prototype.topology", "`picked` joins only the picked edges in a Bridge; only the bridge tool takes it"));
+    }
     if matches!(args.tool.as_str(), "extrude_faces" | "extrude_edges") && form(s)?.matching.is_some() {
         let state = match_state(s)?;
         let form = form(s)?;
@@ -1183,9 +1186,6 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
             form.extrude_once_with_match(&state, &[], &args.edges, displacement)?;
         }
         return Ok(form.inspect());
-    }
-    if args.picked && args.tool != "bridge" {
-        return Err(crate::params::bad("form.prototype.topology", "`picked` joins only the picked edges in a Bridge; only the bridge tool takes it"));
     }
     let hierarchy = s.forms_prototype.as_ref().and_then(|form| form.hierarchy.as_ref());
     if args.within.is_some() {

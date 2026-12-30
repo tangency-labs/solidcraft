@@ -291,6 +291,31 @@ mod tests {
         assert!(refusal(both).ends_with("these make 4; with symmetry on, select them on one side only"));
     }
 
+    /// Two upright squares whose picked edges stand 1 mm beside the plane x = 0, 20 mm apart, and which
+    /// lean toward it by 45 degrees, each with its mirror image. With full Blend the middle row of a
+    /// bridge between them follows both and lies 2.54 mm past the plane.
+    #[test]
+    fn a_bridge_that_swings_over_the_mirror_plane_is_refused() {
+        let squares = [[[1.0, 0.0], [11.0, -10.0]], [[11.0, 30.0], [1.0, 20.0]]];
+        let mut cage = Cage::default();
+        for ([[x, y], [u, v]], side) in squares.into_iter().flat_map(|square| [(square, 1.0), (square, -1.0)]) {
+            let first = cage.points.len();
+            cage.points.extend([[x, y, 0.0], [x, y, 10.0], [u, v, 10.0], [u, v, 0.0]].map(|[x, y, z]| Vec3::new(side * x, y, z)));
+            let face = [0, 1, 2, 3].map(|corner| first + corner);
+            cage.faces.push(if side > 0.0 { face.to_vec() } else { face.into_iter().rev().collect() });
+        }
+        let symmetry = Symmetry::new(&cage, 0).unwrap();
+        // The squares have the points 0..4 and 8..12, and their images the ones between and after.
+        let edges = [[0, 1], [10, 11]];
+        let bridge = |segments, blend| cage.bridge_edges(&edges, BridgeOptions { segments, offset: 0, blend }, Some(&symmetry));
+        assert!(bridge(2, 1.0).unwrap_err().to_string().contains("would swing over the mirror plane"));
+        for (segments, blend) in [(1, 1.0), (2, 0.0)] {
+            let joined = bridge(segments, blend).unwrap();
+            assert_eq!(joined.faces.len(), 4 + 2 * segments);
+            assert!(joined.points.iter().all(|point| point.x.abs() > 0.9));
+        }
+    }
+
     #[test]
     fn copies_around_an_axis_are_bridged_too() {
         let turned = |cage: &Cage, quarters: usize| {
