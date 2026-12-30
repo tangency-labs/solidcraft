@@ -1970,12 +1970,12 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // tool body is (#23542).
     // The design as the view shows it: with occurrence moves not captured yet.
     let shown = s.placed_document();
-    if let Some(k) = combine.as_mut() {
-        k.placed = combine_feature(cmds, &p).and_then(|id| {
-            let (target, tool) = combine_bodies(&p, id)?;
-            let frames = Frames { shown: &shown, evaluated: &p.doc, st: &p.model.state_before(id) };
-            frames.placed_move(&target, &tool, p.model.combine_tool_move(&p.doc, id)?)
-        });
+    if let Some(k) = combine.as_mut()
+        && let Some(id) = combine_feature(cmds, &p)
+    {
+        let frames = Frames { shown: &shown, evaluated: &p.doc, st: &p.model.state_before(id) };
+        let moves = p.model.combine_tool_moves(&p.doc, id);
+        k.placed = moves.into_iter().filter_map(|(tool, m)| frames.placed_move(&k.target, &tool, m).map(|m| (tool, m))).collect();
     }
     // (A plugin run never comes here: `world_preview` draws it, [`build_plugin_run`].)
     // A Join's result keeps its target's own colour: only the material it adds is tinted
@@ -2496,13 +2496,14 @@ fn combine_feature(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> 
     })
 }
 
-/// A combine being previewed: its operation, its target and its tools, and where its placement
-/// moves the tool's copy (a transform of the tool's own coordinates, #23542).
+/// A combine being previewed: its operation, its target and its tools, and where the copies of
+/// those it does not combine where they stand go (transforms of the tools' meshes as the view
+/// shows them): a placed tool's (#23542), and one that keeps its place at the target (#15374).
 struct Combine {
     op: String,
     target: String,
     tools: Vec<String>,
-    placed: Option<solidcraft_engine::doc::Mat>,
+    placed: HashMap<String, solidcraft_engine::doc::Mat>,
 }
 
 /// `m` moved by `place`: a placed tool's copy, drawn where it cuts.
@@ -2558,7 +2559,7 @@ fn combine_of(s: &Session, before: &ModelState, cmds: &[(String, Value)]) -> Opt
             op: p.get("operation").and_then(Value::as_str).unwrap_or("join").to_string(),
             target: p.get("target").and_then(Value::as_str)?.to_string(),
             tools,
-            placed: None,
+            placed: HashMap::new(),
         })
     })
 }
@@ -2881,7 +2882,7 @@ fn build_scene(
         if !gone && !changed.contains(b.name.as_str()) && !kept_cutter {
             continue;
         }
-        let m = match combine.and_then(|k| k.placed.as_ref()) {
+        let m = match combine.and_then(|k| k.placed.get(&b.name)) {
             Some(place) if tool => std::sync::Arc::new(placed_mesh(&b.mesh(), place)),
             _ => b.mesh(),
         };
@@ -3013,13 +3014,6 @@ fn mark_grown(
     );
 }
 
-/// Combine `id`'s target and first tool, the body its placement moves.
-fn combine_bodies(p: &solidcraft_engine::Preview, id: u64) -> Option<(String, String)> {
-    let f = p.doc.features.iter().find(|f| f.id == id)?;
-    let solidcraft_engine::doc::FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
-    Some((target.to_string(), tools.first()?.to_string()))
-}
-
 /// The frame `body`'s geometry in `st` is in, placed in the world by `doc` (#29475): its
 /// component's occurrence and its own offset. `None` without occurrences, where the world is the
 /// model and the geometry is drawn as it is.
@@ -3058,7 +3052,7 @@ impl Frames<'_> {
     }
 
     /// A placed Combine's move `m` of its tool, given in the tool's own frame
-    /// ([`Model::combine_tool_move`]), as a move of the tool's mesh as the view shows it onto
+    /// ([`Model::combine_tool_moves`]), as a move of the tool's mesh as the view shows it onto
     /// where the cut is (reviews of #29480): out of the tool as shown, the move, into the target
     /// as evaluated places them, and out to the target as shown. Without occurrence moves not
     /// captured, `F m F⁻¹` for the tool's frame `F`; without occurrences, `m` as given.

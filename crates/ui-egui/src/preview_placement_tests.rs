@@ -267,7 +267,7 @@ fn whole_preview_of_a_fillet_in_a_turned_component_is_drawn_where_the_view_shows
 }
 
 /// Reviews of #29480: the whole preview draws world meshes, so a placed Combine's tool move,
-/// given in the tool's own frame (`combine_tool_move`), goes from the tool as the view shows it
+/// given in the tool's own frame (`combine_tool_moves`), goes from the tool as the view shows it
 /// to where the cut is. In the turned rail's component (90° about Y), a quarter turn about the
 /// tool's own Z must take each point of the shown mesh to where the moved tool lies (the move as
 /// given turns it about the world's Z, which does not commute with the placement). With the

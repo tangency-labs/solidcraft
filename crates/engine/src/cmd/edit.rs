@@ -3683,6 +3683,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         super::component::pin_picked_placements_in(s, &mut nf.kind, nf.component, &before);
     }
+    // New tools of a Combine are met where its target stands now, those it had from where it stood.
+    if matches!(nf.kind, FeatureKind::Combine { .. }) && nf.kind != f.kind && !unbuilt_before {
+        s.flush_deferred_edits();
+        let before = s.model.state_before(id);
+        super::component::pin_combine_target(s, &mut nf.kind, &before);
+        solidcraft_doc::keep_combine_target_places(&before, &f.kind, &mut nf.kind);
+    }
     if !sets_path(set, "extent.from_level") {
         keep_from_level_on_the_same_face(s, &f, &mut nf);
     }

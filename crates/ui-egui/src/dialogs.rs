@@ -17996,6 +17996,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             offset_faces,
             offset_radius,
             placement,
+            target_places: _,
         } => {
             let mut d = start("solid.combine")?;
             d.kind = Kind::Combine {

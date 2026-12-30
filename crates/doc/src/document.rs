@@ -2034,6 +2034,13 @@ pub enum FeatureKind {
         /// the tool is combined where it is.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         placement: Vec<CombineConstraint>,
+        /// Where the target's body stood when the Combine was made, in the nearest component that
+        /// holds both it and a tool of another component that is used up (#15374). Such a tool is
+        /// met from there: the target's component takes the result along wherever it goes, and a
+        /// move of the tool's own still moves the tool. A tool held with the target by none of
+        /// them, as every one of an older design, is met where both stand now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_places: Vec<PickedPlacement>,
     },
     /// Alternating rectangular cuts in the intersection of two crossing rectangular blocks.
     FingerJoint {

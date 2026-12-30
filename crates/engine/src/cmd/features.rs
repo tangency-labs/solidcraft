@@ -1734,6 +1734,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         super::construct::attach(s, p, UNKNOWN_COMMAND, plane)?;
     }
     super::component::pin_picked_placements(s, &mut kind);
+    super::component::pin_combine_target(s, &mut kind, &before);
+    // Redefined, it meets the tools it had from where its target stood, already in this trial: an
+    // intersection could be empty from where the target stands now.
+    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) {
+        solidcraft_doc::keep_combine_target_places(&before, &old.kind, &mut kind);
+    }
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
@@ -5939,6 +5945,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             offset_faces,
             offset_radius,
             placement,
+            target_places: Vec::new(),
         },
     )?;
     if !made_independent.is_empty() {

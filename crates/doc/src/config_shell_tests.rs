@@ -439,6 +439,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_faces: Vec::new(),
             offset_radius: None,
             placement: Vec::new(),
+            target_places: Vec::new(),
         },
         None,
     )
@@ -465,6 +466,7 @@ fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_materi
             offset_faces: Vec::new(),
             offset_radius: None,
             placement: Vec::new(),
+            target_places: Vec::new(),
         },
         Some("Pocket"),
     )

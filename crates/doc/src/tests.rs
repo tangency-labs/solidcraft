@@ -4592,6 +4592,7 @@ fn primitives_and_combine() {
             offset_faces: Vec::new(),
             offset_radius: None,
             placement: Vec::new(),
+            target_places: Vec::new(),
         },
         None,
     )
@@ -4791,6 +4792,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
                             offset_faces: Vec::new(),
                             offset_radius: None,
                             placement: Vec::new(),
+                            target_places: Vec::new(),
                         },
                         None,
                     )
@@ -5718,6 +5720,7 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
                 offset_faces: Vec::new(),
                 offset_radius: None,
                 placement: Vec::new(),
+                target_places: Vec::new(),
             },
             None,
         )
@@ -5830,6 +5833,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
             offset_faces: Vec::new(),
             offset_radius: None,
             placement: Vec::new(),
+            target_places: Vec::new(),
         },
         None,
     )
@@ -5931,6 +5935,7 @@ fn a_join_splits_off_only_what_touches_along_an_edge() {
                 offset_faces: Vec::new(),
                 offset_radius: None,
                 placement: Vec::new(),
+                target_places: Vec::new(),
             },
             None,
         )
