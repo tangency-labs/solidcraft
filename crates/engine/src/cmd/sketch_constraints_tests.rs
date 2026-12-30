@@ -362,6 +362,33 @@ fn auto_constrain_refuses_parameter_exhaustion_without_changing_the_design() {
     assert_eq!(s.doc.params.len(), solidcraft_doc::MAX_PARAMS - 1);
 }
 
+/// Three loose lines, 12 degrees of freedom: out of solves, Auto Constrain says it stopped, and
+/// run again it goes on from there (#40053).
+#[test]
+fn auto_constrain_says_when_it_stops_early_and_goes_on_when_run_again() {
+    let mut s = new_sketch();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    }
+    let id = s.active_sketch.unwrap();
+    let mut sk = crate::cmd::sketch_store::read(&s.doc, id).unwrap().clone();
+    let mut doc = (*s.doc).clone();
+    let mut dof = 12;
+    // The first solve is for the horizontal line, the next run's for the vertical one.
+    for left in [11, 10] {
+        let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 1).unwrap();
+        assert_eq!((r.dof, r.stopped, r.added.len()), (left, true, 1));
+        dof = r.dof;
+    }
+    // Three lengths in one solve, then seven more freedoms among the points' positions.
+    let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 100).unwrap();
+    assert_eq!((r.dof, r.stopped, r.added.len()), (0, false, 10));
+    // Relations alone leave freedom, but nothing untried.
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!(r["dof"], 10);
+    assert!(r.get("stopped").is_none(), "{r}");
+}
+
 #[test]
 fn auto_constrain_fully_constrains_a_rough_sketch() {
     let mut s = new_sketch();
@@ -5854,6 +5881,11 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     }
 }
 
+/// A search that has used `trials` of its solves.
+fn search(trials: usize) -> super::Search {
+    super::Search { trials, max_trials: super::MAX_TRIALS, judged: 0, total: 0, stopped: false }
+}
+
 /// At the limit of solves a group's count is not handed to a half that nobody judged: it would
 /// keep both sizes of one circle and report the other's freedom as gone (#40053).
 #[test]
@@ -5870,7 +5902,7 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     ];
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let kept = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
     };
@@ -5904,11 +5936,11 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         .collect();
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let judge = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
         assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
-        (dims.kept.len(), dims.trials - trials)
+        (dims.kept.len(), dims.search.trials - trials)
     };
     let (all, needed) = judge(0);
     assert!(all == 6 && needed > 2, "{all} {needed}");

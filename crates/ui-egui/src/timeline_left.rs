@@ -1590,6 +1590,31 @@ mod tests {
         assert_eq!(names, vec!["Third", "First", "Second"]);
     }
 
+    /// A picked folder lets go when something else is clicked, so Delete takes what was picked
+    /// last.
+    #[test]
+    fn delete_after_a_folder_pick_takes_what_was_picked_since() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Grouped"})).unwrap();
+        harness
+            .app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Loose"}))
+            .unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap().folder();
+        harness.frames(4);
+
+        harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
+        assert_eq!(harness.app.tree.picked_timeline_groups, vec![group]);
+        let body = harness.app.session.world_state().unwrap().bodies[1].name.clone();
+        crate::viewport::select(&mut harness.app, Some(solidcraft_engine::Sel::Body { name: body.clone() }), false, false);
+        assert!(harness.app.tree.picked_timeline_groups.is_empty(), "a click on the model lets the folder go");
+        harness.step(&json!({"key": "Delete"})).unwrap();
+        harness.settle();
+        assert_eq!(harness.app.session.doc.timeline_groups.len(), 1, "the folder stays");
+        assert!(harness.app.session.world_state().unwrap().body(&body).is_none(), "the body picked last is removed");
+    }
+
     #[test]
     fn selected_folders_and_features_can_be_dragged_into_a_folder() {
         let mut harness = Harness::new();

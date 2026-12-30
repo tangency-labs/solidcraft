@@ -1941,6 +1941,7 @@ solid.scale .about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] Le
 solid.scale .about<ScaleAboutParam><GeoRef>.point Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.vertex Point3
 solid.scale .origin Point3
+solid.scale .size<ScaleSize>[] LengthExpr
 solid.shell .faces<FaceRefs>[]<FaceRef> Point3
 solid.shell .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.shell .thickness LengthExpr

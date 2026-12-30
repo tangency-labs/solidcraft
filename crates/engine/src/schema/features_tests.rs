@@ -256,7 +256,10 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<BoundingSolidParams>(),
         &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
+    assert_keys(
+        input_schema_for::<ScaleParams>(),
+        &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants", "size"],
+    );
     assert_keys(input_schema_for::<OffsetPlaneParams>(), &["attachment", "base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),

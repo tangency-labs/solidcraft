@@ -16210,3 +16210,152 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
     let quarter = std::f64::consts::PI * 3.0 * 11.5;
     assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
 }
+
+/// The least and the greatest corner of body `B`, on its exact shape.
+fn scaled_box(s: &Session) -> [[f64; 3]; 2] {
+    let b = s.model.state().body("B").expect("body B").body.exact_bounds().unwrap();
+    [b.min, b.max].map(|p| [p.x, p.y, p.z])
+}
+
+fn assert_box(s: &Session, min: [f64; 3], max: [f64; 3], what: &str) {
+    let got = scaled_box(s);
+    let off = got.iter().flatten().zip([min, max].iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-6, "{what}: {got:?}, expected {min:?} to {max:?}");
+}
+
+fn box_to_size(length: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "50 mm"}));
+    run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B", "name": "Block"}));
+    s
+}
+
+/// The sizes Scale `name` can be edited as.
+fn sizes_shown(s: &Session, name: &str) -> Option<[Option<String>; 3]> {
+    crate::cmd::scale_size::saved_sizes(s, s.doc.find_feature(name).expect("the Scale").id)
+}
+
+/// Scale takes the size its bodies get along X, Y and Z (#41676). A 40 x 20 x 10 box from the
+/// origin, asked to be 100 long and 5 high, runs to (100, 20, 5) and keeps its width exactly. A
+/// redefine measures the box from before the Scale, so 60 is 60 and not 60 times 100 / 40.
+#[test]
+fn scale_reaches_the_size_asked_for() {
+    let mut s = box_to_size(json!(40));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": [100, null, "5 mm"], "name": "Sized"}));
+    assert_box(&s, [0.0; 3], [100.0, 20.0, 5.0], "made");
+    assert_eq!(sizes_shown(&s, "Sized"), Some([Some("100 mm".to_string()), None, Some("5 mm".to_string())]));
+    run(&mut s, "timeline.redefine", json!({"feature": "Sized", "command": "solid.scale", "params": {"bodies": ["B"], "size": ["60 mm", 30, null]}}));
+    assert_box(&s, [0.0; 3], [60.0, 30.0, 10.0], "redefined");
+}
+
+/// A parameter in the size drives it: 50, then 80. The box growing from 40 to 60 before the Scale
+/// grows with the factor it has, 80 / 40 = 2, to 120.
+#[test]
+fn a_parameter_in_a_scales_size_drives_it() {
+    let mut s = box_to_size(json!("w - 10"));
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "50 mm"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["long", null, null]}));
+    assert_box(&s, [0.0; 3], [50.0, 20.0, 10.0], "made");
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "80 mm"}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "the size changed");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "70 mm"}));
+    assert_box(&s, [0.0; 3], [120.0, 20.0, 10.0], "the box changed");
+}
+
+/// Bodies picked together get the size as one: a box to x = 40 and one from 60 to 80 are 80 long
+/// together, so 160 doubles both, and `B` runs to 80. A bare number is in the design's unit, and
+/// so is a count: 2 in = 50.8 mm.
+#[test]
+fn a_scales_size_is_that_of_all_its_bodies_in_the_designs_unit() {
+    let mut s = box_to_size(json!(40));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "C"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["B", "C"], "size": [160, null, null]}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "both");
+    let mut s = box_to_size(json!("40 mm"));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": [2, "n * 2", "1 in"]}));
+    let [min, max] = scaled_box(&s);
+    assert!((max[0] - 50.8).abs() < 1e-6 && (max[1] - 50.8).abs() < 1e-6 && (max[2] - 25.4).abs() < 1e-6, "{min:?} {max:?}");
+}
+
+/// In an inch design the 1 of `w + 1` is an inch, as in every other length: with `w` 25.4 mm the box
+/// gets 25.4 + 25.4 = 50.8 mm, and with `w` 50.8 mm it gets 76.2 mm. A number that can't be given its
+/// unit is refused, and in a millimetre design `w + 1` stays as typed.
+#[test]
+fn a_number_added_to_a_parameter_in_a_scales_size_is_in_the_designs_unit() {
+    let mut s = box_to_size(json!("40 mm"));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "25.4 mm"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let e = s.execute("solid.scale", &json!({"bodies": ["B"], "size": ["max(w, 1)", null, null]})).unwrap_err().to_string();
+    assert!(e.contains("`size` along X") && e.contains("its unit"), "{e}");
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["w + 1", null, null], "name": "Sized"}));
+    assert_box(&s, [0.0; 3], [50.8, 20.0, 10.0], "made");
+    assert_eq!(sizes_shown(&s, "Sized"), Some([Some("w + 1 in".to_string()), None, None]));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "50.8 mm"}));
+    assert_box(&s, [0.0; 3], [76.2, 20.0, 10.0], "the parameter changed");
+    let mut s = box_to_size(json!(40));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["w + 1", null, null], "name": "Sized"}));
+    assert_box(&s, [0.0; 3], [51.0, 20.0, 10.0], "in mm");
+    assert_eq!(sizes_shown(&s, "Sized"), Some([Some("w + 1".to_string()), None, None]));
+}
+
+/// A Scale is edited as sizes only while asking for them again gives the factors it has. The factor
+/// (100 mm) / (40 mm) = 2.5 makes a box of 40 to 100; the box grown to 80 is 200 then, and 100 is no
+/// longer its size. The same goes for a number that would now be read in another unit.
+#[test]
+fn a_scale_whose_factors_give_another_size_now_keeps_its_factors() {
+    let mut s = box_to_size(json!("w - 10"));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "factors": ["(100 mm) / (40 mm)", "1", "1"], "name": "Older"}));
+    assert_eq!(sizes_shown(&s, "Older"), Some([Some("100 mm".to_string()), None, None]));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "90 mm"}));
+    assert_box(&s, [0.0; 3], [200.0, 20.0, 10.0], "the box changed");
+    assert_eq!(sizes_shown(&s, "Older"), None);
+    let mut s = box_to_size(json!("40 mm"));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "factors": ["(w + 1) / (40 mm)", "1", "1"], "name": "Older"}));
+    assert!(sizes_shown(&s, "Older").is_some());
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let before = scaled_box(&s);
+    if let Some(shown) = sizes_shown(&s, "Older") {
+        let params = json!({"bodies": ["B"], "size": shown});
+        run(&mut s, "timeline.redefine", json!({"feature": "Older", "command": "solid.scale", "params": params}));
+    }
+    assert_box(&s, before[0], before[1], "edited as it is shown");
+}
+
+/// Beside a feature whose body is there, a listed body that is gone is skipped, as with a factor.
+#[test]
+fn a_scales_size_skips_a_body_that_is_gone_beside_a_feature() {
+    let mut s = box_to_size(json!(40));
+    let r = run(&mut s, "solid.scale", json!({"bodies": ["Gone"], "body_features": ["Block"], "size": [100, null, null]}));
+    assert_box(&s, [0.0; 3], [100.0, 20.0, 10.0], "made");
+    assert!(r.to_string().contains("`Gone` is missing"), "{r}");
+}
+
+/// What gives no size is refused, naming it, and makes no feature.
+#[test]
+fn a_scales_size_that_gives_none_is_refused() {
+    let mut s = box_to_size(json!(40));
+    let features = s.doc.features.len();
+    for (size, says) in [
+        (json!({"size": [0, null, null]}), "along X must be more than 0"),
+        (json!({"size": [null, "-5 mm", null]}), "along Y must be more than 0"),
+        (json!({"size": [null, null, "30 deg"]}), "size"),
+        (json!({"size": [10, 10]}), "three values"),
+        (json!({"size": [10, 10, 10], "factor": 2}), "not two of them"),
+        (json!({}), "`size`"),
+    ] {
+        let mut params = size.clone();
+        params["bodies"] = json!(["B"]);
+        let e = s.execute("solid.scale", &params).unwrap_err().to_string();
+        assert!(e.contains(says), "{size}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), features);
+    // A flat sheet has no height to reach one from.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Flat"}));
+    let e = s.execute("solid.scale", &json!({"bodies": ["Flat"], "size": [null, null, 5]})).unwrap_err().to_string();
+    assert!(e.contains("flat along Z"), "{e}");
+}

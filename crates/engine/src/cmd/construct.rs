@@ -493,7 +493,10 @@ pub(super) fn attach(s: &Session, p: &Value, cmd: &str, plane: &mut PlaneRef) ->
     use crate::schema::construct::{AttachmentAxis, AttachmentParams};
     use solidcraft_doc::construct::{AttachmentDirection, PlaneAttachment};
     let Some(value) = p.get("attachment").filter(|v| !v.is_null()) else { return Ok(()) };
-    let input: AttachmentParams = serde_path_to_error::deserialize(value).map_err(|e| bad(cmd, format!("attachment: {e}")))?;
+    let input: AttachmentParams = crate::schema::path_de::deserialize_value(value).map_err(|e| {
+        let at = if e.path().is_empty() { String::new() } else { format!("{}: ", e.path()) };
+        bad(cmd, format!("attachment: {at}{}", e.inner()))
+    })?;
     // frames maps the support of a sketch or edited plane, but never these independent picks.
     let frame = s.active_component_frame();
     let moved = s.active_component != 0 && !solidcraft_doc::is_identity(&frame);
