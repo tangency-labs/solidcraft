@@ -366,8 +366,9 @@ def run_design(cli, path, timeout):
     said = [w for w in opened.get("warnings", []) if "Saved Model" not in w and "kernel route" not in w]
     if bodies is None:
         late = why.startswith("over ")
-        # What opening said names the step that failed; the last command only finds no rebuilt body.
-        return {"verdict": LATE if late else REFUSED, "why": (not late and " ".join(said)[:600]) or why or "its bodies could not be measured", "seconds": seconds, "errors": errors}
+        why = why or "its bodies could not be measured"
+        # What opening said may name the step that failed, or have nothing to do with it: both are given.
+        return {"verdict": LATE if late else REFUSED, "why": f"{' '.join(said)[:600]} Last command: {why}" if said and not late else why, "seconds": seconds, "errors": errors}
     return {"verdict": REFUSED if errors else RIGHT, "why": f"{errors} steps fail: {' '.join(said)}"[:600] if errors else "", "seconds": seconds, "errors": errors, "bodies": bodies,
             "volume_mm3": sum(b.get("volume_mm3") or 0 for b in bodies), "area_mm2": sum(b.get("area_mm2") or 0 for b in bodies)}
 
@@ -613,7 +614,8 @@ def report(rows, names):
     out = [f"# {new} beside {old}: {ran:,} {'saved designs' if only else 'parts'}", ""]
     wrong = "" if only else f"{n['wrong shape']} wrong without a message, {n[SHARP]} with a sharp edge along a round, "
     fell_back = "" if only else f"{n[FELL_BACK]} that fell back to the old kernel, "
-    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {wrong}{n[OPENS_DIFFERENTLY]} {'' if only else 'saved designs '}that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {fell_back}{sum(map(is_slower, rows))} slower. A {part} can be in more than one of these.")
+    counted = f"come out differently, are refused or are slower on {new}" if only else f"are worse on {new}" + (", or are saved designs that come out differently" if designs else "")
+    out.append(f"**{len(worse):,} of {ran:,} {counted}:** {wrong}{n[OPENS_DIFFERENTLY]} {'' if only else 'saved designs '}that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {fell_back}{sum(map(is_slower, rows))} slower. A {part} can be in more than one of these.")
     if designs:
         out.append(f"Saved designs have no expected shape, so whether one is wrong is not judged: \"right\" means that it rebuilds without an error, and one that comes out differently may be right on either build. They are rebuilt here from their steps; opening one shows the bodies it was saved with.")
     apart = [f"{n[k]} {what}" for k, what in ((OTHER, "where another check fails (smoothness, a reading, the proved mesh)"), (UNDECIDED, "that the kernel's own check can't decide"), (DIFFERS, "whose measures differ"), (NOT_CHOSEN, "that differ from the rule we chose")) if n[k]]
@@ -650,7 +652,7 @@ def report(rows, names):
         a, b = (sum(r[k]["seconds"] for r in both) for k in ("old", "new"))
         ratios = sorted(r["new"]["seconds"] / r["old"]["seconds"] for r in both)
         out += ["", f"**Time**, over the {len(both):,} {part}s {'that rebuild without an error' if only else 'right'} on both: {old} {a:.1f} s, {new} {b:.1f} s in all. The middle {part} takes {ratios[len(ratios) // 2]:.2f} times as long on {new}.{' These are saved designs, most of them made for an old fault, not everyday parts.' if only else ''}"]
-    if worse:
+    if worse and not only:
         groups = collections.defaultdict(collections.Counter)
         size = collections.Counter(r["group"] for r in rows)
         for r in worse:

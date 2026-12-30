@@ -353,7 +353,17 @@ else:
             cli.chmod(0o755)
             saved.write_bytes(b"")
             r = compare.run_design(cli, saved, 30)
-            self.assertEqual((r["verdict"], r["why"]), (compare.REFUSED, "Loft1 can't be rebuilt (the wall turns over)"))
+            self.assertEqual((r["verdict"], r["why"]), (compare.REFUSED, "Loft1 can't be rebuilt (the wall turns over) Last command: timeline.use_rebuilt: no longer builds `B`"))
+
+    def test_a_harmless_warning_does_not_hide_why_a_design_is_refused(self):
+        said = {"errors": 0, "warnings": ["the units were read as mm"]}
+        real = compare.design_bodies
+        compare.design_bodies = lambda *_: (said, None, "exit 1: B can't be measured")
+        try:
+            why = compare.run_design("cli", Path("part.sc"), 30)["why"]
+        finally:
+            compare.design_bodies = real
+        self.assertEqual(why, "the units were read as mm Last command: exit 1: B can't be measured")
 
     def test_the_report_does_not_judge_saved_designs(self):
         side = {"verdict": compare.RIGHT, "why": "", "seconds": 1.0, "bodies": [], "volume_mm3": 0}
@@ -363,7 +373,10 @@ else:
         text, worse = compare.report([row], ("old", "new"))
         self.assertFalse(worse)
         self.assertIn("is not judged", text)
-        for claim in ("wrong without a message", "right on both", "Common ones", "fell back to the old kernel,"):
+        other = {**row, "finding": compare.OPENS_DIFFERENTLY}
+        text += compare.report([row, other], ("old", "new"))[0]
+        self.assertIn("**1 of 2 come out differently, are refused or are slower on new:**", text)
+        for claim in ("worse", "Wrong or different", "wrong without a message", "right on both", "Common ones", "fell back to the old kernel,"):
             self.assertNotIn(claim, text)
 
 
