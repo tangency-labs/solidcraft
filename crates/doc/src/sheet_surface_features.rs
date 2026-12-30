@@ -322,6 +322,14 @@ pub struct FreeEdge {
     pub far_face: bool,
 }
 
+impl FreeEdge {
+    /// Whether `other` is this very edge of the sheet, whichever of its two faces each was picked
+    /// on. Two stretches a notch parts lie along one line and are two edges.
+    pub(crate) fn is_same_edge(&self, other: &FreeEdge) -> bool {
+        self.panel == other.panel && self.a.dist(other.a) <= AT_CORNER && self.b.dist(other.b) <= AT_CORNER
+    }
+}
+
 /// A straight free edge to bend from: its ends and its way along it.
 fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     let d = (e.b - e.a).normalized().ok_or_else(|| DocError::Invalid("the edge has no length".into()))?;
@@ -331,6 +339,10 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
 /// How far (mm) an edge's end may lie from a corner of its panel's outline or holes and still be
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
+
+/// How near an end of a bend's sharp the outline of its panel turns for the edge there to be the
+/// end of the bend's strip (mm): a set-back this small leaves no step the outline keeps.
+const AT_SET_BACK: f64 = 1e-4;
 
 /// The hole of `region` the straight edge from `a` to `b` runs along, if it is a hole's edge: a
 /// flange there is an internal flange, or tongue, its flat lying in the hole.
@@ -344,6 +356,12 @@ fn edge_hole(region: &Region2, a: Vec2, b: Vec2) -> Option<&Loop2> {
 /// follow, are that loop's.
 fn edge_loop(region: &Region2, a: Vec2, b: Vec2) -> &Loop2 {
     edge_hole(region, a, b).unwrap_or(&region.outer)
+}
+
+/// Which way the outline of `region` runs past the rounded corner at each end of `e`, one of its
+/// edges: see [`cad_geom::loop_corner::past_rounds`].
+fn past_rounds(region: &Region2, e: &FreeEdge) -> [Option<bool>; 2] {
+    cad_geom::loop_corner::past_rounds(&edge_loop(region, e.a, e.b).segs, e.a, e.b, AT_CORNER)
 }
 
 /// A turn sharper than this (its sine) between two edges of an outline is a corner. The outline is
@@ -604,6 +622,15 @@ impl SurfaceSheet {
         let at = line.point_at(if s > 1e-3 && s < 1.0 - 1e-3 { s } else { 0.5 });
         let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
         Ok((place.point(Vec3::new(at.x, at.y, z)), place.vector((edge.b - edge.a).extend(0.0))))
+    }
+
+    /// The start and the end of the free edge `edge`, as [`FlangeEnds`] has them, in the body's
+    /// coordinates: each with how far in from it the edge's flat ends (see `bent_back`).
+    pub fn free_edge_ends(&self, edge: &FreeEdge) -> Result<[(Vec3, f64); 2]> {
+        let (a, b, d) = straight(edge)?;
+        let place = crate::sheet_surface_profile::panel_place(self, edge.panel)?;
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        Ok([b, a].map(|p| (place.point(Vec3::new(p.x, p.y, z)), self.bent_back(edge.panel, d, p))))
     }
 
     /// Where bend `joint` leaves the panel it stands on, in the folded sheet: its anchor's ends.
@@ -875,8 +902,9 @@ impl SurfaceSheet {
 
     /// The free edge of the sheet nearest the point `p` (the body's coordinates), on a face of a
     /// planar panel or its rim: one no joint runs along. `None` when no such edge is within twice
-    /// the thickness of `p`; refused where a bend's edge is nearer than any free one. The edges are
-    /// the panels' material's. A panel's outline runs to its rips' edges, and each rip's lap cuts
+    /// the thickness of `p`; refused where a bend's edge is nearer than any free one (as the
+    /// corner's where that is past the end of the bend's zone, in a corner the sheet closes). The
+    /// edges are the panels' material's. A panel's outline runs to its rips' edges, and each rip's lap cuts
     /// the material back from there when the sheet is built: an edge of the outline in that band
     /// has no material beside it and is no edge (a cut that took the material beside the band
     /// leaves the band in the outline). A rip's edge joins its panel to the one across it; where a
@@ -884,20 +912,34 @@ impl SurfaceSheet {
     /// free along the line where its lap leaves its material (see
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
+        self.edge_near(p)?.map(|(_, edge)| edge).transpose()
+    }
+
+    /// How far off the point `p` the edge lies that a feature on an edge of the sheet reads there
+    /// (see [`SurfaceSheet::free_edge_at`]): a free one, one a cut left inside a panel (see
+    /// [`SurfaceSheet::take_cuts_into_panel_at`]), or a bend's, which the feature refuses. `None`
+    /// where the sheet has no edge near enough.
+    pub fn edge_off(&self, p: Vec3) -> Option<f64> {
+        let mut sheet = std::borrow::Cow::Borrowed(self);
+        if !self.sheet.cuts.is_empty() {
+            sheet.to_mut().take_cuts_into_panel_at(p);
+        }
+        sheet.edge_near(p).ok().flatten().map(|(off, _)| off)
+    }
+
+    /// The edge [`SurfaceSheet::free_edge_at`] reads at the point `p` and how far off it lies:
+    /// why it is refused in place of the edge where a bend's is nearer than any free one.
+    fn edge_near(&self, p: Vec3) -> Result<Option<(f64, Result<FreeEdge>)>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
         let reach = t * 2.0 + 1e-3;
         let mut best: Option<(f64, FreeEdge)> = None;
-        let mut bent = f64::INFINITY;
+        // The nearest bend's edge the pick lies beside the bend's zone on, and past its end.
+        let (mut bent, mut past) = (f64::INFINITY, f64::INFINITY);
         for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
             let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
-            let q = place.inverse().point(p);
-            if !(q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6) {
-                continue;
-            }
-            let at = Vec2::new(q.x, q.y);
-            let off = (q.z.clamp(0.0, t) - q.z).abs();
+            let Some((at, off, far_face)) = pick_in_chart(place, p, t) else { continue };
             // The straight edges of its outline, then the free stretches of its rips' edges (which
             // lie inside the outline, at the rips' laps).
             let mut edges: Vec<(Vec2, Vec2, bool)> = std::iter::once(&panel.region.outer)
@@ -916,8 +958,13 @@ impl SurfaceSheet {
                 // A free stretch lies along its own rip, at the rip's lap: there only a bend or
                 // a seam stands on it.
                 if let Some(j) = self.joint_along(i, a, b, own) {
-                    if matches!(j.kind, JointKind::Bend(_)) {
-                        bent = bent.min(dist);
+                    // A bend's line runs as far as its zone does, which a corner the bend closes
+                    // ends short of the edge's end.
+                    if let JointKind::Bend(bend) = &j.kind {
+                        let zones = [(&j.a, bend.ends.near), (&j.b, bend.ends.far)];
+                        let beside = zones.into_iter().any(|(on, zone)| on.panel == i && beside_zone(&s, at, (on, zone)));
+                        let nearest = if beside { &mut bent } else { &mut past };
+                        *nearest = nearest.min(dist);
                     }
                     continue;
                 }
@@ -925,14 +972,94 @@ impl SurfaceSheet {
                     continue;
                 }
                 if dist <= reach && best.as_ref().is_none_or(|(x, _)| dist < *x) {
-                    best = Some((dist, FreeEdge { panel: i, a, b, far_face: q.z > t / 2.0 }));
+                    best = Some((dist, FreeEdge { panel: i, a, b, far_face }));
                 }
             }
         }
-        if bent <= reach && best.as_ref().is_none_or(|(x, _)| bent < *x) {
-            return err("that edge is the bend line of a flange; pick a free edge of the sheet");
+        let nearer = |d: f64| d <= reach && best.as_ref().is_none_or(|(x, _)| d < *x);
+        // Past the end of a bend's zone in a corner the sheet closes there, the edge is the
+        // corner's (see [`SurfaceSheet::closes_corner_at`]), not the bend's line (#25042). It is
+        // refused all the same, so the pick stays this sheet's and takes no other edge.
+        if nearer(past) && !nearer(bent) && self.closes_corner_at(p) {
+            return Ok(Some((past, Err(no_room_in_corner(p)))));
         }
-        Ok(best.map(|(_, e)| e))
+        if nearer(bent) || nearer(past) {
+            return Ok(Some((bent.min(past), err("that edge is the bend line of a flange; pick a free edge of the sheet"))));
+        }
+        Ok(best.map(|(off, e)| (off, Ok(e))))
+    }
+
+    /// Refuses a pick read at `p` (the body's coordinates) whose nearest edge is one a corner
+    /// closes: a panel's edge along a rip, with the panel across the rip still there. Where the
+    /// panel covers the corner it runs on past the rip's edge, and the free edge found within
+    /// reach could be another (#34762). `taken` is the free edge the pick finds, if any: a free
+    /// stretch of the closed edge itself is the edge picked, and a free edge as near as the
+    /// closed one wins, as at a corner point.
+    pub(crate) fn refuse_closed_corner(&self, p: Vec3, taken: Option<&FreeEdge>) -> Result<()> {
+        // Where the nearest edge is refused, as a bend's is, `free_edge_at` gives that reason.
+        let free = match self.edge_near(p) {
+            Err(_) | Ok(Some((_, Err(_)))) => return Ok(()),
+            Ok(Some((off, Ok(_)))) => off,
+            Ok(None) => f64::INFINITY,
+        };
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
+        let t = self.sheet.thickness;
+        let reach = t * 2.0 + 1e-3;
+        // Each closed stretch within reach: how far it is, its panel and its rip's band.
+        let mut closed: Vec<(f64, usize, LapBand)> = Vec::new();
+        for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
+            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
+            let Some((at, off, _)) = pick_in_chart(place, p, t) else { continue };
+            for (band, other, own, there) in self.flat_rips(i) {
+                if dist_to_segment(at, band.inner(0.0), band.inner(band.length)) > reach {
+                    continue;
+                }
+                // The panel's material along the rip. Covering it (a cut below 0), the panel runs
+                // on past the rip's edge, where its outline stops: read it at that edge, and it is
+                // closed only as far as the panel across the rip reaches.
+                let held = reaches(own, &LapBand { cut: band.cut.max(0.0), ..band });
+                let beside = reaches(there, &other);
+                let open = if band.cut < 0.0 { less(&held, &beside) } else { less(&reaches(own, &band), &beside) };
+                for (lo, hi) in less(&held, &open) {
+                    let s = Seg2::Line { a: band.inner(lo), b: band.inner(hi) };
+                    let d = s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at);
+                    let dist = (d * d + off * off).sqrt();
+                    if dist <= reach {
+                        closed.push((dist, i, band));
+                    }
+                }
+            }
+        }
+        let nearest = closed.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        if nearest >= free - 1e-6 {
+            return Ok(());
+        }
+        let on_it = |e: &FreeEdge, band: &LapBand| [e.a, e.b].into_iter().all(|q| (band.at(q).1 - band.cut).abs() <= ON_LAP);
+        if taken.is_some_and(|e| closed.iter().any(|(d, i, band)| *d <= nearest + 1e-6 && *i == e.panel && on_it(e, band))) {
+            return Ok(());
+        }
+        Err(no_room_in_corner(p))
+    }
+
+    /// Panel `i`'s straight rips cut alike all along, between flat panels (see [`lap_band`]): the
+    /// band each one's lap takes off the panel and off the panel across it, and their outlines.
+    fn flat_rips(&self, i: usize) -> Vec<(LapBand, LapBand, &Region2, &Region2)> {
+        let t = self.sheet.thickness;
+        let plane = |k: usize| self.sheet.panels.get(k).filter(|x| matches!(x.surface, Surface::Plane));
+        let mut out = Vec::new();
+        for joint in &self.sheet.joints {
+            let JointKind::Rip(rip) = &joint.kind else { continue };
+            for (mine, across, on_a) in [(joint.a.panel, joint.b.panel, true), (joint.b.panel, joint.a.panel, false)] {
+                if mine != i {
+                    continue;
+                }
+                let (Some(band), Some(other)) = (lap_band(rip, on_a, t), lap_band(rip, !on_a, t)) else { continue };
+                let (Some(own), Some(there)) = (plane(mine), plane(across)) else { continue };
+                out.push((band, other, &own.region, &there.region));
+            }
+        }
+        out
     }
 
     /// Whether the sheet closes a corner at the point `p` (the body's coordinates): a rip runs along
@@ -967,12 +1094,7 @@ impl SurfaceSheet {
         let mut best: Option<(f64, bool)> = None;
         for (panel, place) in self.sheet.panels.iter().zip(&folded.places) {
             let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
-            let q = place.inverse().point(p);
-            if !(q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6) {
-                continue;
-            }
-            let at = Vec2::new(q.x, q.y);
-            let off = (q.z.clamp(0.0, t) - q.z).abs();
+            let Some((at, off, _)) = pick_in_chart(place, p, t) else { continue };
             for s in std::iter::once(&panel.region.outer).chain(&panel.region.holes).flat_map(|l| &l.segs) {
                 let d = s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at);
                 let dist = (d * d + off * off).sqrt();
@@ -991,24 +1113,14 @@ impl SurfaceSheet {
     /// Only a straight rip cut alike all along, between flat panels, is read (see [`lap_band`]);
     /// along any other the edge stays the rip's.
     fn free_rip_stretches(&self, i: usize, at: Vec2, reach: f64) -> Vec<(Vec2, Vec2)> {
-        let t = self.sheet.thickness;
-        let plane = |k: usize| self.sheet.panels.get(k).filter(|x| matches!(x.surface, Surface::Plane));
         let mut out = Vec::new();
-        for joint in &self.sheet.joints {
-            let JointKind::Rip(rip) = &joint.kind else { continue };
-            for (mine, across, on_a) in [(joint.a.panel, joint.b.panel, true), (joint.b.panel, joint.a.panel, false)] {
-                if mine != i {
-                    continue;
-                }
-                let (Some(band), Some(other)) = (lap_band(rip, on_a, t), lap_band(rip, !on_a, t)) else { continue };
-                let (Some(own), Some(there)) = (plane(mine), plane(across)) else { continue };
-                if dist_to_segment(at, band.inner(0.0), band.inner(band.length)) > reach {
-                    continue;
-                }
-                for (lo, hi) in less(&reaches(&own.region, &band), &reaches(&there.region, &other)) {
-                    let (a, b) = (band.inner(lo), band.inner(hi));
-                    out.push(if band.way.perp().dot(band.into) > 0.0 { (a, b) } else { (b, a) });
-                }
+        for (band, other, own, there) in self.flat_rips(i) {
+            if dist_to_segment(at, band.inner(0.0), band.inner(band.length)) > reach {
+                continue;
+            }
+            for (lo, hi) in less(&reaches(own, &band), &reaches(there, &other)) {
+                let (a, b) = (band.inner(lo), band.inner(hi));
+                out.push(if band.way.perp().dot(band.into) > 0.0 { (a, b) } else { (b, a) });
             }
         }
         out
@@ -1193,7 +1305,7 @@ impl SurfaceSheet {
     /// or, a bend's, the edge lies beside the bend in the strip its band takes, up to a thickness
     /// past its anchor away from the panel's material (where the bend's sharp was drawn inside the
     /// panel's edge). A rip counts only where `rips`.
-    fn joint_along(&self, i: usize, a: Vec2, b: Vec2, rips: bool) -> Option<&Joint> {
+    pub(crate) fn joint_along(&self, i: usize, a: Vec2, b: Vec2, rips: bool) -> Option<&Joint> {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().find(|j| {
             let (band, length) = match &j.kind {
@@ -1262,9 +1374,11 @@ impl SurfaceSheet {
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
     /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
     /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside a
-    /// straight edge, where the bend starts on the edge, or where the outline turns on past the
-    /// line without crossing it on lines and arcs.
+    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
+    /// while it runs into the panel: where it turns along the edge or back out before the line, the
+    /// end is as far along as it got, which at an inside corner is the edge's own end (#43317).
+    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
+    /// outline doesn't cross the line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1311,15 +1425,30 @@ impl SurfaceSheet {
             if matches!(at(1)?, Seg2::Line { .. }) {
                 return None;
             }
+            let along = |p: Vec2| Some((p - end).dot(d));
+            let mut deepest = end;
             for m in 1..n {
                 let s = at(m)?;
                 if !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
                     return None;
                 }
+                // An arc that bends out from the edge is an inside corner: the panel runs on beside
+                // the edge, and the outline would be followed round all of it to the line on its
+                // far side.
+                if matches!(s, Seg2::Arc { .. }) && depth(s.point_at(0.5)) < -1e-9 {
+                    return along(deepest);
+                }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
-                    return Some((p - end).dot(d));
+                    return along(p);
                 }
+                // However shallow its slant, a line that runs into the panel is followed to the
+                // bend's start; one that runs along the edge (to 1e-7 mm) or back out is not.
+                let to = s.point_at(if back { 0.0 } else { 1.0 });
+                if depth(to) <= depth(deepest) + 1e-7 {
+                    return along(deepest);
+                }
+                deepest = to;
             }
             None
         };
@@ -1329,7 +1458,9 @@ impl SurfaceSheet {
     /// How far along the edge `a`–`b` (way `d`) of panel `i` the lines of the outline beside it
     /// run for each mm out from it, at its start and its end: 0 where they are square to it,
     /// round, or run nearly along it. An edge of a hole has the hole's edges beside it (see
-    /// [`edge_loop`]). An edge inside the outline (a free stretch of a rip's edge, where the rip's
+    /// [`edge_loop`]). Beside the end of another flange set back there, 0 too: that line ends the
+    /// strip the flange's edge moved out by, square across, and is no side of the plate to carry
+    /// on (#34074). An edge inside the outline (a free stretch of a rip's edge, where the rip's
     /// lap leaves the material) has at each end the straight edge of the outline that runs across
     /// it there, where one does.
     fn edge_slants(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2)) -> (f64, f64) {
@@ -1341,7 +1472,7 @@ impl SurfaceSheet {
             let Some(Seg2::Line { a: x, b: y }) = s.copied() else { return 0.0 };
             let Some(w) = (y - x).normalized() else { return 0.0 };
             let across = w.dot(out);
-            if across.abs() < 0.1 { 0.0 } else { w.dot(d) / across }
+            if across.abs() < 0.1 || self.is_set_back_end(i, x, y) { 0.0 } else { w.dot(d) / across }
         };
         let Some(k) = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9)) else {
             let through = |p: Vec2| {
@@ -1354,6 +1485,26 @@ impl SurfaceSheet {
             return (through(a), through(b));
         };
         (slant(segs.get((k + n - 1) % n)), slant(segs.get((k + 1) % n)))
+    }
+
+    /// Whether the edge `x`–`y` of panel `i` is the end of the strip an earlier flange's edge moved
+    /// out by, where that flange is set back: on the panel the flange stands on, square across its
+    /// bend, starting at an end of the bend's sharp that keeps its place (see `kept_ends`), and no
+    /// longer than the bend's band is deep. The flange's own panel has its free side there, which
+    /// is a side to carry on.
+    fn is_set_back_end(&self, i: usize, x: Vec2, y: Vec2) -> bool {
+        self.kept_ends.iter().any(|&(joint, at_end)| {
+            let Some(Joint { a: on, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else { return false };
+            let end = on.origin + on.dir * if at_end { bend.length } else { 0.0 };
+            on.panel == i
+                && (end.dist(x) <= AT_SET_BACK || end.dist(y) <= AT_SET_BACK)
+                && x.dist(y) <= bend.setback(self.sheet.thickness) + self.sheet.thickness
+                && cad_geom::affine::directions_parallel(
+                    on.dir.perp().extend(0.0).into(),
+                    (y - x).extend(0.0).into(),
+                    cad_geom::affine::PARALLEL_ANGLE,
+                )
+        })
     }
 
     /// A new flat panel `len` along and `depth` deep, joined to a free edge by `bend` with its
@@ -1533,6 +1684,24 @@ impl SurfaceSheet {
         Ok((joint, square))
     }
 
+    /// How far in from the end `p` of an edge of panel `panel`, which runs along `d`, its flat ends:
+    /// past a bend at that end, the bend's tangent line, its setback in from the sharp the panel's
+    /// outline runs to. An edge flange's set-back counts from there.
+    fn bent_back(&self, panel: usize, d: Vec2, p: Vec2) -> f64 {
+        let t = self.sheet.thickness;
+        let joints = self.sheet.joints.iter();
+        joints
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => [&j.a, &j.b]
+                    .into_iter()
+                    .filter(|an| an.panel == panel)
+                    .find_map(|an| cad_geom::sketch::sine_onto_segment(p, d, an.origin, an.dir, bend.length, 1e-6))
+                    .map(|sine| bend.setback(t) / sine),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
+    }
+
     /// Flanges on stretches of the free edge `edge`, as [`SurfaceSheet::flange_on`] makes one on
     /// all of it: `runs` tile the edge in order along it, each `(from, to, height, angle, flip)`
     /// the stretch from the fraction `from` of the edge to the fraction `to`, with its own height,
@@ -1644,27 +1813,7 @@ impl SurfaceSheet {
             _ => (false, false),
         };
         let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
-        // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
-        // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
-        let bent_back = |p: Vec2| {
-            let joints = self.sheet.joints.iter();
-            joints
-                .filter_map(|j| match &j.kind {
-                    JointKind::Bend(bend) => [&j.a, &j.b]
-                        .into_iter()
-                        .find(|an| {
-                            let along = (p - an.origin).dot(an.dir);
-                            an.panel == edge.panel
-                                && an.dir.cross(d).abs() > 1e-6
-                                && an.dir.cross(p - an.origin).abs() <= 1e-6
-                                && along >= -1e-6
-                                && along <= bend.length + 1e-6
-                        })
-                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
-                    _ => None,
-                })
-                .fold(0.0, f64::max)
-        };
+        let bent_back = |p: Vec2| self.bent_back(edge.panel, d, p);
         // How far in behind the edge the panel reaches at most, across its whole outline. A bend
         // starting deeper in than that would start before the sheet does: its zone would take
         // more than the panel has, and the flange would stand on a base that is not there
@@ -2049,7 +2198,9 @@ impl SurfaceSheet {
     /// through material (its chords, ending at the outline or at a cut-out) that the drawn line
     /// touches, and as few more as it takes for each to part the panel; on the side that moves,
     /// each piece they free folds on its own bend, and a piece that still reaches across the line
-    /// (a tab beside them on the same line, the plate round a tongue's slot) stays. A fold that
+    /// (a tab beside them on the same line, the plate round a tongue's slot) stays. Where that
+    /// leaves the side that stays in pieces, a piece that hangs only from the bend goes with it
+    /// however far back past the line's ends it reaches (a lip's wings, #20001). A fold that
     /// would leave the side that stays in pieces, or free nothing on the side that moves, is
     /// refused: the side was chosen when the fold was made ([`SurfaceSheet::fold_side`]) so that
     /// it does not, and it is never chosen again. Returns the fold's joint.
@@ -2057,7 +2208,7 @@ impl SurfaceSheet {
     pub fn add_fold(&mut self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, flip: bool, stays: FoldSide) -> Result<usize> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
-        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        match self.plan_fold_kept(&f, n, position)? {
             Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
@@ -2089,9 +2240,20 @@ impl SurfaceSheet {
         f.bend.toward_material = qb.z > qm.z;
         let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
-        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        match self.plan_fold_kept(&f, n, position)? {
             Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
+        }
+    }
+
+    /// The plan of the fold `f` whose moving side, along `n`, is already chosen
+    /// ([`Self::fold_side`]): the pieces past the line where they can be the ones that move,
+    /// else those that reach back past its ends too.
+    fn plan_fold_kept(&self, f: &FoldSetup, n: Vec2, position: &str) -> Result<std::result::Result<FoldPlan, &'static str>> {
+        let plan = |frees: Frees| self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position, frees);
+        match plan(Frees::PastLine)? {
+            Ok(plan) => Ok(Ok(plan)),
+            Err(why) => Ok(plan(Frees::ReachingBack)?.map_err(|_| why)),
         }
     }
 
@@ -2102,9 +2264,11 @@ impl SurfaceSheet {
     /// panel, the larger side), a tie keeping the line's left. Where that side would fall apart
     /// (a tab on an inside edge of an L, the fixed point on the far leg), the other side's pieces
     /// the line frees fold instead: the other side is the one that stays, so long as the fixed
-    /// point's material does (#639). Where
-    /// only the fixed point's side frees anything (the fixed point on a tongue the line frees),
-    /// the fold is refused.
+    /// point's material does (#639). Where neither side can move so without the fixed point's
+    /// material, the side that moves may hold material that reaches back past the ends of the
+    /// line (a lip whose wings hang down beside the strip that bends, the fixed point on the
+    /// plate: #20001). Where the fixed point's material would move all the same (the fixed point
+    /// on a tongue the line frees from the plate round it), the fold is refused.
     /// `as_before` (a fold saved before folds kept their side, with no fixed point: see
     /// `FeatureKind::SheetFold::side_as_before`) weighs the sides as the builds that saved such
     /// folds did ([`Self::held_before`]).
@@ -2135,7 +2299,8 @@ impl SurfaceSheet {
             }
         };
         let n = if moves_across { f.across } else { -f.across };
-        let at = (&f.place, f.places.as_slice());
+        let plan =
+            |n: Vec2, frees: Frees| self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position, frees);
         // Whether a plan turns the material at `q`: a piece that moves holds it, or the zone of
         // that piece's bend does.
         let turns = |plan: &FoldPlan, q: Vec2| {
@@ -2145,18 +2310,34 @@ impl SurfaceSheet {
                 crate::sheet_surface_cuts::region_holds(&m.region, q) || (s > -1e-9 && s < plan.ba + 1e-9 && t > -1e-9 && t < m.bend.length + 1e-9)
             })
         };
-        let n = match self.plan_fold(f.i, at, (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+        let n = match plan(n, Frees::PastLine)? {
             Ok(_) => n,
-            Err(why) => match self.plan_fold(f.i, at, (&f.region, &f.cuts), f.line, -n, &f.bend, position) {
-                Ok(Ok(plan)) if fixed.is_none_or(|q| !turns(&plan, q)) => -n,
-                // Only the side the fixed point lies on frees anything (it lies on a tongue the
-                // line frees): the fold can't keep it still.
-                Ok(Ok(_)) => return err(FOLD_FIXED_ON_FREED),
-                // The other side would free a piece but can't fold it (a slit's end in its zone,
-                // #11903's collar tabs): its own reason says what to change, the first side's
-                // only that it can't be the one that moves.
-                Err(e) => return Err(e),
-                Ok(Err(_)) => return err(why),
+            Err(why) => match plan(-n, Frees::PastLine) {
+                Ok(Ok(other)) if fixed.is_none_or(|q| !turns(&other, q)) => -n,
+                other => {
+                    // The side that moves may reach back past the line's ends, so long as the
+                    // material of the fixed point, if any, stays.
+                    let holds_still =
+                        |n: Vec2| -> Result<bool> { Ok(plan(n, Frees::ReachingBack)?.is_ok_and(|p| fixed.is_none_or(|q| !turns(&p, q)))) };
+                    let back = holds_still(n);
+                    if matches!(back, Ok(true)) {
+                        n
+                    } else if matches!(holds_still(-n), Ok(true)) {
+                        -n
+                    } else {
+                        return match other {
+                            // The fixed point's own side is the one that frees a piece: the other
+                            // can't fold for a reason of its own, or the fold can't keep the
+                            // fixed point still (it lies on a tongue the line frees).
+                            Ok(Ok(_)) => back.and_then(|_| err(FOLD_FIXED_ON_FREED)),
+                            // The other side would free a piece but can't fold it (a slit's end in
+                            // its zone, #11903's collar tabs): its own reason says what to change,
+                            // the first side's only that it can't be the one that moves.
+                            Err(e) => Err(e),
+                            Ok(Err(_)) => err(why),
+                        };
+                    }
+                }
             },
         };
         // The side that stays lies against `n`; the line's left, seen from the surface (against
@@ -2343,7 +2524,8 @@ impl SurfaceSheet {
     /// chart), the side along `n` moving: worked out before
     /// anything of the sheet changes (see [`SurfaceSheet::add_fold`]). `Ok(Err(why))` where that
     /// side can't be the one that moves, the other side perhaps can: the side that stays falls
-    /// apart, or nothing on the moving side is freed (it all runs back across the line).
+    /// apart, or nothing on the moving side is freed (it all runs back across the line). `frees`:
+    /// which pieces the line frees on the side that moves.
     #[allow(clippy::too_many_arguments)]
     fn plan_fold(
         &self,
@@ -2354,8 +2536,9 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
-        let planned = self.plan_fold_drawn(i, (here, places), (region, sheet_cuts), line, n, bend, position);
+        let planned = self.plan_fold_drawn(i, (here, places), (region, sheet_cuts), line, n, bend, position, frees);
         // A round-ended notch can connect the zone while separating the material beyond it
         // (#18560). Close its mouth for the panel/joint recipe, then keep the original notch
         // as a cross-joint cut: the rebuilt surface model cuts it from panels and bends alike.
@@ -2381,7 +2564,7 @@ impl SurfaceSheet {
             return planned;
         }
         let closed = Region2 { outer, holes: region.holes.clone() };
-        match self.plan_fold_outline(i, (here, places), (&closed, sheet_cuts), origins, line, n, bend, position)? {
+        match self.plan_fold_outline(i, (here, places), (&closed, sheet_cuts), origins, line, n, bend, position, frees)? {
             Ok(mut plan) => {
                 plan.cuts.extend(notches.into_iter().map(|outer| Region2 { outer, holes: Vec::new() }));
                 Ok(Ok(plan))
@@ -2405,8 +2588,9 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
-        let planned = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), line, n, bend, position);
+        let planned = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), line, n, bend, position, frees);
         if matches!(planned, Ok(Ok(_))) {
             return planned;
         }
@@ -2415,7 +2599,9 @@ impl SurfaceSheet {
         if length > 4.0 * hair {
             let d = (line[1] - line[0]) * (hair / length);
             let inner = [line[0] + d, line[1] - d];
-            if let Ok(Ok(plan)) = self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), inner, n, bend, position) {
+            if let Ok(Ok(plan)) =
+                self.plan_fold_outline(i, (here, places), (region, sheet_cuts), self.panel_origins(i), inner, n, bend, position, frees)
+            {
                 return Ok(Ok(plan));
             }
         }
@@ -2433,6 +2619,7 @@ impl SurfaceSheet {
         n: Vec2,
         bend: &Bend,
         position: &str,
+        frees: Frees,
     ) -> Result<std::result::Result<FoldPlan, &'static str>> {
         let t = self.sheet.thickness;
         let ba = bend.allowance(t, self.sheet.k_factor);
@@ -2839,13 +3026,27 @@ impl SurfaceSheet {
         // so it turns with the rest of the piece.
         let held_below: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(below, _)| below.contains(&k))).collect();
         let hung_beyond: Vec<bool> = (0..pieces.len()).map(|k| sides.iter().any(|(_, beyond)| beyond.contains(&k))).collect();
+        // Where the fold may free material that reaches back past the line's ends (a lip's wings,
+        // hanging down beside the strip that bends), so is a piece that hangs only from the far
+        // side of the chords, however far back it reaches. The bend is then only as long as the
+        // line was drawn: where the two sides also join round its end, so that it took more
+        // chords to part them, none is. Nor is a ring round another piece (the plate round a
+        // tongue's slot).
+        let rings = |k: usize, g: &Region2| {
+            g.holes.iter().any(|h| {
+                let inside = Region2 { outer: h.ccw(), holes: Vec::new() };
+                let within = |o: &Region2| o.outer.segs.iter().any(|s| crate::sheet_surface_cuts::region_holds(&inside, s.point_at(0.5)));
+                pieces.iter().enumerate().any(|(j, o)| j != k && within(o))
+            })
+        };
+        let reaching = frees == Frees::ReachingBack && taken == picked;
+        let hangs_only = |k: usize| hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true);
         let freed: Vec<bool> = pieces
             .iter()
             .enumerate()
             .map(|(k, g)| {
                 let from = extent(g, n).0;
-                from >= s0 + ba - tol
-                    || (from > s0 + tol && hung_beyond.get(k).copied().unwrap_or(false) && !held_below.get(k).copied().unwrap_or(true))
+                from >= s0 + ba - tol || (hangs_only(k) && (from > s0 + tol || (reaching && !rings(k, g))))
             })
             .collect();
         let mut hangs: Vec<Vec<usize>> = vec![Vec::new(); pieces.len()];
@@ -3083,6 +3284,21 @@ impl SurfaceSheet {
                 _ => None,
             }
         };
+        // What lies on the material of a piece that reaches back past the line goes with it, on
+        // either side of the zone or beside it (a flange or a hole on a lip's wing).
+        let back: Vec<&FoldPiece> = moves.iter().filter(|m| frees == Frees::ReachingBack && extent(&m.region, n).0 < s0 + ba - tol).collect();
+        let on_back = |pts: &[Vec2]| -> Option<usize> {
+            let nudge = (tol * 10.0).max(1e-6);
+            let near = [-1.0, 0.0, 1.0].map(|a| [-1.0, 0.0, 1.0].map(|b| (n * a + u * b) * nudge)).concat();
+            let touches = |r: &Region2| pts.iter().any(|q| near.iter().any(|d| crate::sheet_surface_cuts::region_holds(r, *q + *d)));
+            if touches(&stays) {
+                return None;
+            }
+            // A piece a cut left loose touches nothing: it goes with the piece it was cut out of.
+            let round = |r: &Region2| Region2 { outer: r.outer.clone(), holes: Vec::new() };
+            let holder = back.iter().find(|m| touches(&m.region)).or_else(|| back.iter().find(|m| touches(&round(&m.region))));
+            holder.map(|m| m.panel)
+        };
         // A joint wholly past the zone goes with the piece whose outline it runs along, never the one
         // its ends lie across from along the line: a rim on a flared wall runs past the wall's root
         // at the bend, and goes up with the wall all the same (#15655). A joint whose anchor lies
@@ -3107,11 +3323,12 @@ impl SurfaceSheet {
                             continue;
                         }
                         let s: Vec<f64> = edge.iter().map(|q| side(*q)).collect();
+                        let through = !s.iter().all(|x| *x <= tol) && edge.windows(2).any(|w| matches!(w, [a, b] if on_bend(*a, *b)));
                         if s.iter().all(|x| *x >= ba - tol) {
                             if let Some(p) = edge.first().and_then(|q| piece_at(*q)) {
                                 anchors.push((k, on_a, p));
                             }
-                        } else if !s.iter().all(|x| *x <= tol) && edge.windows(2).any(|w| matches!(w, [a, b] if on_bend(*a, *b))) {
+                        } else if through {
                             let folds = edge.iter().find(|q| side(**q) >= ba - tol).and_then(|q| piece_at(*q));
                             let parted =
                                 folds.filter(|_| joint.a.panel != joint.b.panel).and_then(|p| part_rip(joint, rip, on_a, p, (n, s0, ba), t, tol));
@@ -3119,6 +3336,8 @@ impl SurfaceSheet {
                             rips.push((k, kept, moved));
                             cuts.extend(lap);
                             beside.push((p, if on_a { joint.b.panel } else { joint.a.panel }, cut_edge));
+                        } else if let Some(p) = on_back(edge) {
+                            anchors.push((k, on_a, p));
                         }
                     }
                 }
@@ -3146,6 +3365,8 @@ impl SurfaceSheet {
                             }
                         } else if s.max(e) > tol && on_bend(an.origin, an.origin + an.dir * length) {
                             return err(if matches!(kind, JointKind::Bend(_)) { FOLD_THROUGH_BEND } else { ZONE_ON_JOINT });
+                        } else if let Some(p) = on_back(&left.iter().map(|&(a, b)| an.origin + an.dir * f64::midpoint(a, b)).collect::<Vec<_>>()) {
+                            anchors.push((k, on_a, p));
                         }
                     }
                 }
@@ -3208,8 +3429,8 @@ impl SurfaceSheet {
             }
         }
         // Each outline of `of` (its points, where it is the panel's) that lies past the zone, by
-        // its index: on the piece it goes with. One across the zone stays, or is refused as
-        // `across` says.
+        // its index: on the piece it goes with. So is one on a piece's material beside the zone
+        // or before it. One across the zone stays, or is refused as `across` says.
         let beyond = |of: Vec<Option<(Vec<Vec2>, (f64, f64))>>, across: Option<&str>| -> Result<Vec<(usize, usize)>> {
             let mut out = Vec::new();
             for (k, pts) in of.into_iter().enumerate() {
@@ -3219,8 +3440,12 @@ impl SurfaceSheet {
                     if let Some(p) = pts.first().and_then(|q| piece_at(*q)) {
                         out.push((k, p));
                     }
-                } else if let Some(what) = across.filter(|_| !s.iter().all(|x| *x <= tol) && on_bend(u * lo, u * hi)) {
-                    return err(format!("the fold's bend zone runs through {what}: not supported yet"));
+                } else if !s.iter().all(|x| *x <= tol) && on_bend(u * lo, u * hi) {
+                    if let Some(what) = across {
+                        return err(format!("the fold's bend zone runs through {what}: not supported yet"));
+                    }
+                } else if let Some(p) = on_back(&pts) {
+                    out.push((k, p));
                 }
             }
             Ok(out)
@@ -3406,6 +3631,7 @@ impl SurfaceSheet {
     fn turn_charts_over(&mut self) {
         use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
         let f = |p: Vec2| Vec2::new(-p.x, p.y);
+        self.held = self.held.map(f);
         let r = |g: &Region2| crate::sheet_surface_convert::rigid_region(g, f);
         let seg =
             |s: &Seg2| crate::sheet_surface_convert::rigid_region(&Region2 { outer: Loop2 { segs: vec![*s] }, holes: Vec::new() }, f).outer.segs;
@@ -3471,7 +3697,7 @@ impl SurfaceSheet {
         for pair in &mut self.junctions {
             pair.swap(0, 1);
         }
-        for (_, end) in &mut self.kept_ends {
+        for (_, end) in self.kept_ends.iter_mut().chain(&mut self.leaning) {
             *end = !*end;
         }
         for (pair, _) in &mut self.junction_tears {
@@ -3646,7 +3872,7 @@ impl SurfaceSheet {
                     // [`bent_box`]); laid out flat, its slab's, the flat's placing an affine map.
                     let zone = dev.zones.get(z)?;
                     let (b, metal) = match fold.as_ref() {
-                        Some(fold) => (bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t), PieceMetal::Bent(region.clone())),
+                        Some(fold) => (bent_box(&fold.bends.get(zone.joint).copied().flatten()?, region, t, |p| p), PieceMetal::Bent(region.clone())),
                         None => (slab(&self.flat, region), PieceMetal::Unknown),
                     };
                     boxes.push((Some(*piece), b, metal));
@@ -3887,26 +4113,33 @@ impl SurfaceSheet {
         Ok([first, second])
     }
 
-    /// Whether the line from `a` to `b` lies on a face of one of the sheet's flat panels, across
-    /// it: what [`Self::add_fold`] folds.
-    pub fn fold_panel_at(&self, a: Vec3, b: Vec3) -> bool {
+    /// How far, in mm, the line from `a` to `b` runs on a face of one of the sheet's flat panels
+    /// that it lies across: what [`Self::add_fold`] folds. 0 where it only touches the panel, `None`
+    /// where it lies on none.
+    pub fn fold_panel_at(&self, a: Vec3, b: Vec3) -> Option<f64> {
         let t = self.sheet.thickness;
-        let Ok(dev) = self.develop() else { return false };
-        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let dev = self.develop().ok()?;
+        let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?;
         let on_face = |z: f64| z.abs() < 1e-4 || (z - t).abs() < 1e-4;
-        self.sheet.panels.iter().zip(&folded.places).any(|(panel, place)| {
-            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return false };
+        let runs = self.sheet.panels.iter().zip(&folded.places).filter_map(|(panel, place)| {
+            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return None };
             let back = place.inverse();
             let (qa, qb) = (back.point(a), back.point(b));
+            if !(on_face(qa.z) && on_face(qb.z) && (qa.z - qb.z).abs() < 1e-4) {
+                return None;
+            }
             let (a2, b2) = (Vec2::new(qa.x, qa.y), Vec2::new(qb.x, qb.y));
-            on_face(qa.z)
-                && on_face(qb.z)
-                && (qa.z - qb.z).abs() < 1e-4
-                && (b2 - a2).normalized().is_some_and(|d| {
-                    crate::sheet_surface_convert::extent_across(&panel.region, (a2, d))
-                        .is_some_and(|(lo, hi)| hi >= -1e-9 && lo <= a2.dist(b2) + 1e-9)
-                })
-        })
+            let length = a2.dist(b2);
+            let at = crate::sheet_surface_convert::crossings_across(&panel.region, (a2, (b2 - a2).normalized()?));
+            let (first, last) = at.first().zip(at.last())?;
+            // Within the panel from each crossing to the next of a pair.
+            let within = |pair: &[f64]| match pair {
+                [from, to] => (to.min(length) - from.max(0.0)).max(0.0),
+                _ => 0.0,
+            };
+            (*last >= -1e-9 && *first <= length + 1e-9).then(|| at.chunks(2).map(within).sum::<f64>())
+        });
+        runs.max_by(f64::total_cmp)
     }
 
     /// The place of the flat panel whose material holds `p` (a point on or in the folded sheet),
@@ -4162,8 +4395,9 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
     /// the same: the cuts still take that material from the flat. So it does where the edge is one
-    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
-    /// that they leave whole, or the cuts would part the panel in pieces
+    /// of the outline that the cuts shortened, or one with a rounded corner that runs on into an
+    /// edge a cut left: the flange's side follows the outline past the round. None where the nearest
+    /// edge is one of the outline that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
     /// is the one there.
@@ -4230,7 +4464,8 @@ impl SurfaceSheet {
             }
             let mut taken = self.clone();
             taken.set_panel_region(i, region, source)?;
-            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && !along(i, &e)) {
+            let beside = |sheet: &SurfaceSheet, e: &FreeEdge| sheet.sheet.panels.get(i).map(|x| past_rounds(&x.region, e));
+            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && (!along(i, &e) || beside(self, &e) != beside(&taken, &e))) {
                 *self = taken;
                 return Ok(Some(i));
             }
@@ -4238,9 +4473,22 @@ impl SurfaceSheet {
         Ok(None)
     }
 
+    /// Whether one of the sheet's cuts across joints (see [`Cut`]) left the free edge `e`: just
+    /// past its middle, in the flat `dev`, the cut takes the material.
+    fn on_a_cut(&self, dev: &Development, e: &FreeEdge) -> bool {
+        let at = |panel: usize| dev.placements.get(panel).copied().flatten();
+        let (Some(place), Ok((a, b, d))) = (at(e.panel), straight(e)) else { return false };
+        // The panel's material lies on the edge's left.
+        let past = place.point(a.lerp(b, 0.5) - d.perp() * CUT_REACH);
+        self.sheet.cuts.iter().any(|c| at(c.panel).is_some_and(|x| c.region.contains(x.inverse().point(past))))
+    }
+
     /// Gives back from the sheet's cuts across joints (see [`Cut`]) what the panels and bends
     /// added since `before` cover in the flat, and what `panels`, whose outlines took the cuts in
-    /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. A flange on an edge
+    /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. `panels` is empty where
+    /// an earlier flange had the outline take them in: then it goes by the edges the flanges are on,
+    /// `edges`, and a sheet with none of them on a cut (see [`SurfaceSheet::on_a_cut`]) stays as it
+    /// is. A fold across slanted edges leaves cuts too, beside its bend. A flange on an edge
     /// such a cut left lies flat where the cut took the material: the cut takes what was there
     /// when it was made, not what is added on its edge later, as a tab over it fills it (see
     /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
@@ -4248,13 +4496,16 @@ impl SurfaceSheet {
     /// A stopgap: it rewrites `Sheet.cuts` from the built flat, and it goes when cuts across a
     /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
     /// on it.
-    pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
-        if self.sheet.cuts.is_empty() || panels.is_empty() {
+    pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize], edges: &[FreeEdge]) -> Result<()> {
+        if self.sheet.cuts.is_empty() {
             return Ok(());
         }
         let (n0, j0) = (before.sheet.panels.len(), before.sheet.joints.len());
-        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let old = before.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        if panels.is_empty() && !edges.iter().any(|e| before.on_a_cut(&old, e)) {
+            return Ok(());
+        }
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         // What is new, in the flat: the new panels and bends, and the strips the panels that
         // took the cuts in gained.
         let placed = |d: &Development, i: usize| d.panels.get(i).cloned().flatten().map(|f| f.region);
@@ -4296,7 +4547,7 @@ impl SurfaceSheet {
                 let both = solidcraft_kernel::planar_regions_boolean(&back, std::slice::from_ref(r), BoolOp::Intersect, 1e-9)?;
                 if area(&both) > 1e-6 {
                     return err(
-                        "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower",
+                        "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower, or set its ends back from the corners",
                     );
                 }
             }
@@ -4975,6 +5226,9 @@ const ON_LAP: f64 = 1e-6;
 /// What lies past the curve is cut off again.
 const CURVE_REACH: f64 = 1e-3;
 
+/// How far (mm) past an edge a point is taken to ask whether a cut left the edge.
+const CUT_REACH: f64 = 1e-6;
+
 /// How wide (mm) a piece the planar booleans leave must be to be one: where two of their edges
 /// coincide they leave slivers of no width, about their tolerance (1e-9 mm) across.
 pub(crate) const SLIVER: f64 = 1e-8;
@@ -5009,6 +5263,20 @@ pub struct FlangeEnds {
 }
 
 impl FlangeEnds {
+    /// These ends at the edge `edge`, one of a feature's `edges`: at a corner where it meets another
+    /// of them, a flange neither stops short nor runs on, for the feature closes that corner as it
+    /// would without them.
+    pub(crate) fn at(self, edge: &FreeEdge, edges: &[FreeEdge]) -> FlangeEnds {
+        let free =
+            |p: Vec2| !edges.iter().any(|o| o.panel == edge.panel && !o.is_same_edge(edge) && (o.a.dist(p) <= AT_CORNER || o.b.dist(p) <= AT_CORNER));
+        let keep = |on: bool, v: f64| if on { v } else { 0.0 };
+        let (start, end) = (free(edge.b), free(edge.a));
+        FlangeEnds {
+            setback: (keep(start, self.setback.0), keep(end, self.setback.1)),
+            extension: (keep(start, self.extension.0), keep(end, self.extension.1)),
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
@@ -5030,6 +5298,15 @@ pub struct SquareSides {
     joint: usize,
     slants: (f64, f64),
     sides: [[Vec2; 2]; 2],
+}
+
+/// Which pieces on the side that moves a fold's line frees (see [`SurfaceSheet::plan_fold`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Frees {
+    /// Those that lie past the start of the bend's zone.
+    PastLine,
+    /// Those that reach back past the line's ends too, beside the strip that bends (#20001).
+    ReachingBack,
 }
 
 /// A fold worked out before anything of the sheet changes (see [`SurfaceSheet::add_fold`]).
@@ -5091,7 +5368,7 @@ struct FoldSetup {
 }
 
 /// What of `region` lies between the lines `x · n = from` and `x · n = to` (`n` a unit vector).
-fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
+pub(crate) fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let d = n.perp();
@@ -5138,7 +5415,7 @@ fn zone_start(position: &str, (l, n): (f64, Vec2), ba: f64, bend: &Bend, t: f64,
 
 /// Where the straight edges of a region's outline run along the line `x · n = level`, within
 /// `tol` of it: each one's stretch along `u`.
-fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
+pub(crate) fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
     r.outer
         .segs
         .iter()
@@ -5332,7 +5609,8 @@ pub(crate) enum PieceMetal {
     Unknown,
 }
 
-/// A box that holds a bend's zone `region` (in the flat), `t` thick, as `bent` folds it. A point
+/// A box that holds a bend's zone `region` (in the flat), `t` thick, as `bent` folds it, in the
+/// frame `to` carries space to. A point
 /// of the flat goes to a length along the bend and a turn round it, both affine in the point, so
 /// over the zone each lies between its least and greatest on the zone's outline, read off the
 /// outline's points furthest along the bend and across it (see
@@ -5344,7 +5622,7 @@ pub(crate) enum PieceMetal {
 /// linear in the depth), so least and greatest at their ends; and round the turn least and
 /// greatest at its ends, or where the arc faces along the axis (φ = atan2(b, a)) or against it
 /// (half a turn on), where that lies within the turn.
-fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f64) -> solidcraft_geom::Aabb3 {
+pub(crate) fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f64, to: impl Fn(Vec3) -> Vec3) -> solidcraft_geom::Aabb3 {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let way = bent.flat_way();
     let (mut along, mut turn) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
@@ -5359,7 +5637,7 @@ fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f6
     }
     for depth in [0.0, t] {
         // At length 0 and this depth, the point turned φ is `c + x cos φ + y sin φ`.
-        let (p0, p_half, p_pi) = (bent.at(0.0, 0.0, depth), bent.at(0.0, FRAC_PI_2, depth), bent.at(0.0, PI, depth));
+        let (p0, p_half, p_pi) = (to(bent.at(0.0, 0.0, depth)), to(bent.at(0.0, FRAC_PI_2, depth)), to(bent.at(0.0, PI, depth)));
         let c = (p0 + p_pi) * 0.5;
         let (x, y) = (p0 - c, p_half - c);
         let mut turns = vec![turn.0, turn.1];
@@ -5374,7 +5652,7 @@ fn bent_box(bent: &solidcraft_feature_sheet_metal::Bent, region: &Region2, t: f6
         }
         for l in [along.0, along.1] {
             for phi in &turns {
-                out.add(bent.at(l, *phi, depth));
+                out.add(to(bent.at(l, *phi, depth)));
             }
         }
     }
@@ -5418,7 +5696,7 @@ fn bent_max(bent: &solidcraft_feature_sheet_metal::Bent, f: &dyn Fn(Vec3) -> f64
 
 /// The point where two lines, each a point and a direction, cross.
 /// What of `region` lies along `n` from the line `x . n = from` (n a unit vector).
-fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
+pub(crate) fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let (o, d) = (n * from, n.perp());
@@ -5428,13 +5706,21 @@ fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     Ok(solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(region), std::slice::from_ref(&half), BoolOp::Intersect, tol)?)
 }
 
-fn area(r: &[Region2]) -> f64 {
+pub(crate) fn area(r: &[Region2]) -> f64 {
     r.iter().map(Region2::area).sum()
 }
 
 /// `r` with its outer loop counter-clockwise and its holes clockwise.
 fn ccw_region(r: Region2) -> Region2 {
     Region2 { outer: r.outer.ccw(), holes: r.holes.iter().map(|h| h.ccw().reversed()).collect() }
+}
+
+/// The point `p` (the body's coordinates) in the chart of a flat panel lying at `place`, `t`
+/// thick: where it is there, how far off the panel's faces, and whether it is nearer the far
+/// one. None where it is too far off them to pick the panel.
+fn pick_in_chart(place: &Rigid3, p: Vec3, t: f64) -> Option<(Vec2, f64, bool)> {
+    let q = place.inverse().point(p);
+    (q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6).then(|| (Vec2::new(q.x, q.y), (q.z.clamp(0.0, t) - q.z).abs(), q.z > t / 2.0))
 }
 
 /// How far a point lies from the segment `a`–`b`.
@@ -5572,6 +5858,27 @@ pub(crate) fn reaches(region: &Region2, band: &LapBand) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+/// Why nothing bends on the sheet's edge at `p` (the body's coordinates) where the sheet closes a
+/// corner: the edge is there to see, but the wall beside it takes the room (#24682).
+pub(crate) fn no_room_in_corner(p: Vec3) -> DocError {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first, or pick another edge of this wall, such as its top";
+    DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z))
+}
+
+/// Whether the point `at` lies beside the bend zone that runs from `lo` to `hi` along the anchor
+/// `on`, read on the straight edge `edge` along that anchor: its foot on the edge lies between
+/// the zone's ends there, within a rounding. A zone with no length says nothing: the whole edge
+/// is beside it.
+fn beside_zone(edge: &Seg2, at: Vec2, (on, (lo, hi)): (&Anchor, (f64, f64))) -> bool {
+    if !(hi > lo) {
+        return true;
+    }
+    let len = edge.point_at(0.0).dist(edge.point_at(1.0));
+    let along = |p: Vec2| edge.closest_param(p) * len;
+    let (s0, s1, s) = (along(on.origin + on.dir * lo), along(on.origin + on.dir * hi), along(at));
+    s >= s0.min(s1) - ON_LAP && s <= s0.max(s1) + ON_LAP
 }
 
 /// The stretches `a` less the stretches `b` (each in order and apart): what is left of them,
@@ -6896,7 +7203,7 @@ mod tests {
         let Ok(dev) = develop(&sheet, &[(0, Rigid2::IDENTITY)]) else { panic!("the bracket lays out") };
         let Ok(folded) = fold(&sheet, &dev, &[Rigid3::IDENTITY]) else { panic!("the bracket folds") };
         let (Some(Some(bent)), Some(zone)) = (folded.bends.first(), dev.zones.first()) else { panic!("one bend: {dev:?}") };
-        let b = bent_box(bent, &zone.region, 2.0);
+        let b = bent_box(bent, &zone.region, 2.0, |p| p);
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let top = 4.0 + 4.0 * (PI / 18.0).det_sin();
         assert!(near(b.min, Vec3::new(0.0, -4.0, 0.0)) && near(b.max, Vec3::new(100.0, 0.0, top)), "{b:?}");
@@ -7601,6 +7908,7 @@ mod tests {
             end_extension: None,
             k_factor: None,
             bend_allowance: None,
+            open_picks: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;
@@ -7978,7 +8286,7 @@ mod tests {
         let tool =
             solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
         let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None, None).unwrap();
+        let (mut s, ..) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None, None).unwrap();
         let dev = s.develop().unwrap();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
         let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
@@ -8008,7 +8316,7 @@ mod tests {
             let tool2 =
                 solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
             let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None, None).unwrap();
+            let (mut s2, ..) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None, None).unwrap();
             s2.unfolded = false;
             let refolded2 = s2.build().unwrap();
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");

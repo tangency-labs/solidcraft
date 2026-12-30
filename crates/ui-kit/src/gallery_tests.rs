@@ -16,7 +16,7 @@ pub struct Sample {
 }
 
 /// The style names a host passes to [`text_emphasis`].
-const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels { bold: "Bold", italic: "Italic", no_bold: "This font has no bold face" };
+const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels { bold: "Bold", italic: "Italic" };
 
 /// The paging arrows' names a host passes to [`theme_browser`].
 const SAMPLE_ARROWS: PageLabels<'static> = PageLabels { previous: "Previous themes", next: "Next themes" };
@@ -1926,7 +1926,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("text_emphasis", "dialog:row:Gallery", Some("dialog:Bold"), |ui, s| {
         row(ui, "Gallery", |ui| {
-            text_emphasis(ui, &mut s.checked, &mut false, true, &SAMPLE_EMPHASIS);
+            text_emphasis(ui, &mut s.checked, &mut false, &SAMPLE_EMPHASIS);
         });
     }),
     element!("value_pair_named", "dialog:row:Position", Some("dialog:Distance X"), |ui, s| {
@@ -2534,7 +2534,7 @@ fn emphasis_and_compact_modes_keep_independent_actions_in_both_themes() {
         let mut italic = false;
         let mut selected = 0;
         let mut draw = |ui: &mut Ui| {
-            row(ui, "Style", |ui| text_emphasis(ui, &mut bold, &mut italic, true, &SAMPLE_EMPHASIS));
+            row(ui, "Style", |ui| text_emphasis(ui, &mut bold, &mut italic, &SAMPLE_EMPHASIS));
             row(ui, "Alignment", |ui| {
                 segmented(
                     ui,

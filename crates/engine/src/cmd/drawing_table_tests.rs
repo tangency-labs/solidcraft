@@ -128,11 +128,9 @@ fn a_table_draws_where_its_record_says() {
     assert!(near(bounds.unwrap().min, drawing.min), "{bounds:?} {drawing:?}");
     let d = s.drawing("test").unwrap().clone();
     let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
-    // A sheet's tables paint in id order, and ids don't follow the order the tables were added.
+    // A sheet's tables paint from its top down, whatever ids they have.
     let kinds: Vec<_> = built.objects.iter().filter(|o| o.object == list || o.object == revisions).map(|o| (o.object, o.kind)).collect();
-    let mut by_id = vec![(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)];
-    by_id.sort_by_key(|(id, _)| *id);
-    assert_eq!(kinds, by_id);
+    assert_eq!(kinds, [(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)]);
 
     let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
     let scene = s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();
@@ -159,6 +157,23 @@ fn a_design_of_one_part_lists_the_part() {
     assert_eq!(rows.len(), 1, "{reply}");
     let bounds = on_sheet(&s, list).1.unwrap();
     assert!((bounds.size().y - 2.0 * 7.0).abs() < 1e-9, "a heading and one row: {bounds:?}");
+}
+
+/// A part too light for the column's decimals is listed with two significant digits, never as zero.
+#[test]
+fn a_parts_list_never_prints_a_small_part_as_weighing_nothing() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8, "body_name": "Pin"})).unwrap();
+    s.execute("material.assign", &json!({"bodies": ["Pin"], "material": "Steel"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let d = s.drawing("test").unwrap().clone();
+    let table = d.tables.by_id(list).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(&s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let words: Vec<&str> = placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
+    assert!(words.contains(&"0.0040"), "{words:?}");
 }
 
 /// A new parts list has no FINISH column, so its width and columns are what they were; a column named

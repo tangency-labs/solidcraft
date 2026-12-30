@@ -1,0 +1,1 @@
+blend: where a round's rail ends on a straight edge held as an unbounded line (a straight edge of a body read from its record is one) is worked out from a point on the edge, not from the line's far start, which lost up to 1e-2 mm against a cylinder (#24318)

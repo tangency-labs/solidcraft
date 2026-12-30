@@ -1,0 +1,968 @@
+//! `file.export` to `.scad` (#14193): the code written is read back by a small reader of the
+//! language, which knows nothing of the writer, and has to hold the points the bodies hold.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+
+use crate::Session;
+
+/// Whether a point lies in a shape; a flat shape reads x and y alone.
+type Holds = Rc<dyn Fn([f64; 3]) -> bool>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    Num(f64),
+    List(Vec<Val>),
+}
+
+impl Val {
+    fn num(&self) -> f64 {
+        match self {
+            Val::Num(v) => *v,
+            Val::List(l) => panic!("a list where a number belongs: {l:?}"),
+        }
+    }
+    fn list(&self) -> Vec<Val> {
+        match self {
+            Val::List(l) => l.clone(),
+            Val::Num(v) => panic!("{v} where a list belongs"),
+        }
+    }
+    fn nums(&self) -> Vec<f64> {
+        self.list().iter().map(Val::num).collect()
+    }
+}
+
+type Scope = BTreeMap<String, Val>;
+
+/// The words of the file, comments left out.
+fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let text = text.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let text = text.replace("/* [Hidden] */", "");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let mut word = c.to_string();
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            loop {
+                // `1e-9` is one word.
+                let power = c.is_ascii_digit() && word.ends_with('e');
+                let Some(d) = chars.next_if(|d| d.is_ascii_alphanumeric() || "_.".contains(*d) || power && *d == '-') else { break };
+                word.push(d);
+            }
+        } else if "<>=!".contains(c) && chars.peek() == Some(&'=') {
+            word.push(chars.next().unwrap());
+        }
+        out.push(word);
+    }
+    out
+}
+
+struct Reader {
+    words: Vec<String>,
+    /// Where each module's body starts.
+    modules: BTreeMap<String, usize>,
+    /// Each function's parameters, with their defaults, and where its expression starts.
+    functions: BTreeMap<String, (Vec<(String, Option<Val>)>, usize)>,
+}
+
+impl Reader {
+    /// Reads the file: the shapes it draws, one a statement at the top.
+    fn read(text: &str) -> (Vec<Holds>, Scope) {
+        let mut r = Reader { words: words(text), modules: BTreeMap::new(), functions: BTreeMap::new() };
+        for i in 0..r.words.len() {
+            if r.words[i] == "module" {
+                assert_eq!(r.words[i + 2..i + 5].join(""), "(){");
+                assert!(r.modules.insert(r.words[i + 1].clone(), i + 4).is_none(), "{} twice", r.words[i + 1]);
+            }
+        }
+        // Assignments first, wherever they stand, as OpenSCAD reads them.
+        let mut scope = Scope::from([("PI".into(), Val::Num(std::f64::consts::PI)), ("true".into(), Val::Num(1.0)), ("false".into(), Val::Num(0.0))]);
+        let mut statements = Vec::new();
+        let mut i = 0;
+        while i < r.words.len() {
+            if r.words[i] == "module" {
+                i = r.end(i + 4);
+            } else if r.words[i] == "function" {
+                let (name, mut at, mut takes) = (r.words[i + 1].clone(), i + 3, Vec::new());
+                while r.words[at] != ")" {
+                    let parameter = r.words[at].clone();
+                    at += 1;
+                    let default = (r.words[at] == "=").then(|| {
+                        at += 1;
+                        r.expr(&mut at, &scope)
+                    });
+                    takes.push((parameter, default));
+                    at += usize::from(r.words[at] == ",");
+                }
+                assert_eq!(r.words[at + 1], "=");
+                r.functions.insert(name, (takes, at + 2));
+                i = at + r.words[at..].iter().position(|w| w == ";").unwrap() + 1;
+            } else if r.words[i + 1] == "=" {
+                let mut at = i + 2;
+                let v = r.expr(&mut at, &scope);
+                scope.insert(r.words[i].clone(), v);
+                assert_eq!(r.words[at], ";");
+                i = at + 1;
+            } else {
+                statements.push(i);
+                i = r.skip(i);
+            }
+        }
+        let shapes = statements
+            .into_iter()
+            .map(|mut i| {
+                let all = r.statement(&mut i, &scope);
+                any(all)
+            })
+            .collect();
+        (shapes, scope)
+    }
+
+    /// Past the bracket that closes the one at `i`.
+    fn end(&self, i: usize) -> usize {
+        let mut deep = 0;
+        for (k, w) in self.words.iter().enumerate().skip(i) {
+            match w.as_str() {
+                "(" | "[" | "{" => deep += 1,
+                ")" | "]" | "}" => deep -= 1,
+                _ => {}
+            }
+            if deep == 0 {
+                return k + 1;
+            }
+        }
+        panic!("a bracket is never closed");
+    }
+    fn skip(&self, i: usize) -> usize {
+        let mut i = if self.words[i] == "{" { return self.end(i) } else { self.end(i + 1) };
+        if self.words[i] == ";" {
+            return i + 1;
+        }
+        i = self.skip(i);
+        i
+    }
+
+    fn block(&self, i: &mut usize, scope: &Scope) -> Vec<Holds> {
+        if self.words[*i] == ";" {
+            *i += 1;
+            return Vec::new();
+        }
+        if self.words[*i] != "{" {
+            return self.statement(i, scope);
+        }
+        *i += 1;
+        let mut out = Vec::new();
+        while self.words[*i] != "}" {
+            // Each statement is one child, whatever it draws.
+            let child = self.statement(i, scope);
+            out.push(any(child));
+        }
+        *i += 1;
+        out
+    }
+
+    fn arguments(&self, i: &mut usize, scope: &Scope) -> BTreeMap<String, Val> {
+        assert_eq!(self.words[*i], "(");
+        *i += 1;
+        let mut out = BTreeMap::new();
+        while self.words[*i] != ")" {
+            let named = self.words[*i + 1] == "=";
+            let name = if named { self.words[*i].clone() } else { out.len().to_string() };
+            *i += if named { 2 } else { 0 };
+            let v = self.expr(i, scope);
+            assert!(out.insert(name.clone(), v).is_none(), "{name} twice");
+            if self.words[*i] == "," {
+                *i += 1;
+            }
+        }
+        *i += 1;
+        out
+    }
+
+    fn statement(&self, i: &mut usize, scope: &Scope) -> Vec<Holds> {
+        let name = self.words[*i].clone();
+        *i += 1;
+        if name == "for" {
+            return self.each(i, scope);
+        }
+        if name == "if" {
+            *i += 1;
+            let yes = self.expr(i, scope).num() != 0.0;
+            assert_eq!(self.words[*i], ")");
+            *i += 1;
+            let mut out = self.block(i, scope);
+            if !yes {
+                out.clear();
+            }
+            if self.words.get(*i).is_some_and(|w| w == "else") {
+                *i += 1;
+                let other = self.block(i, scope);
+                if !yes {
+                    out = other;
+                }
+            }
+            return out;
+        }
+        let a = self.arguments(i, scope);
+        if let Some(&body) = self.modules.get(&name) {
+            assert_eq!(self.words[*i], ";");
+            *i += 1;
+            let mut at = body;
+            return self.block(&mut at, scope);
+        }
+        let children = self.block(i, scope);
+        vec![shape(&name, &a, children)]
+    }
+
+    fn each(&self, i: &mut usize, scope: &Scope) -> Vec<Holds> {
+        *i += 1;
+        let mut scopes = vec![scope.clone()];
+        while self.words[*i] != ")" {
+            let name = self.words[*i].clone();
+            *i += 2;
+            // A range `[a : step : b]` (counted up, so none when `b` is less than `a`), or a list.
+            let start = *i;
+            let close = self.end(start);
+            let mut deep = 0;
+            let range = self.words[start..close].iter().any(|w| {
+                deep += i32::from("([".contains(w.as_str())) - i32::from(")]".contains(w.as_str()));
+                deep == 1 && w == ":"
+            });
+            let values = if range {
+                let mut at = start + 1;
+                let from = self.expr(&mut at, scope).num();
+                at += 1;
+                // Without a step OpenSCAD 2021.01 swaps the ends of a range that runs down.
+                let step = self.expr(&mut at, scope).num();
+                assert_eq!(self.words[at], ":", "every range names its step");
+                at += 1;
+                let to = self.expr(&mut at, scope).num();
+                (0..).map(|k| from + step * f64::from(k)).take_while(|v| *v <= to).map(Val::Num).collect()
+            } else {
+                let mut at = start;
+                self.expr(&mut at, scope).list()
+            };
+            *i = close;
+            if self.words[*i] == "," {
+                *i += 1;
+            }
+            scopes = scopes
+                .into_iter()
+                .flat_map(|s| {
+                    values
+                        .iter()
+                        .map(|v| {
+                            let mut s = s.clone();
+                            s.insert(name.clone(), v.clone());
+                            s
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        *i += 1;
+        let start = *i;
+        let mut out = Vec::new();
+        for s in &scopes {
+            *i = start;
+            out.extend(self.block(i, s));
+        }
+        if scopes.is_empty() {
+            *i = self.skip(start);
+        }
+        vec![any(out)]
+    }
+
+    /// `a ? b : c`, then comparisons, sums, products and signs.
+    fn expr(&self, i: &mut usize, scope: &Scope) -> Val {
+        let a = self.sum(i, scope);
+        let op = self.words[*i].clone();
+        let a = if ["<", ">", "<=", ">=", "==", "!="].contains(&op.as_str()) {
+            *i += 1;
+            let (x, y) = (a.num(), self.sum(i, scope).num());
+            Val::Num(f64::from(u8::from(match op.as_str() {
+                "<" => x < y,
+                ">" => x > y,
+                "<=" => x <= y,
+                ">=" => x >= y,
+                "==" => x == y,
+                _ => x != y,
+            })))
+        } else {
+            a
+        };
+        if self.words[*i] != "?" {
+            return a;
+        }
+        *i += 1;
+        let then = self.expr(i, scope);
+        assert_eq!(self.words[*i], ":");
+        *i += 1;
+        let otherwise = self.expr(i, scope);
+        if a.num() != 0.0 { then } else { otherwise }
+    }
+    fn sum(&self, i: &mut usize, scope: &Scope) -> Val {
+        let mut a = self.product(i, scope);
+        while ["+", "-"].contains(&self.words[*i].as_str()) {
+            let less = self.words[*i] == "-";
+            *i += 1;
+            let b = self.product(i, scope).num();
+            a = Val::Num(if less { a.num() - b } else { a.num() + b });
+        }
+        a
+    }
+    fn product(&self, i: &mut usize, scope: &Scope) -> Val {
+        let mut a = self.atom(i, scope);
+        while ["*", "/", "%"].contains(&self.words[*i].as_str()) {
+            let op = self.words[*i].clone();
+            *i += 1;
+            let (x, y) = (a.num(), self.atom(i, scope).num());
+            a = Val::Num(match op.as_str() {
+                "*" => x * y,
+                "/" => x / y,
+                _ => x % y,
+            });
+        }
+        a
+    }
+    fn atom(&self, i: &mut usize, scope: &Scope) -> Val {
+        let w = self.words[*i].clone();
+        *i += 1;
+        match w.as_str() {
+            "-" => Val::Num(-self.atom(i, scope).num()),
+            "(" => {
+                let v = self.expr(i, scope);
+                assert_eq!(self.words[*i], ")");
+                *i += 1;
+                v
+            }
+            "[" => {
+                let mut out = Vec::new();
+                while self.words[*i] != "]" {
+                    out.push(self.expr(i, scope));
+                    if self.words[*i] == "," {
+                        *i += 1;
+                    }
+                }
+                *i += 1;
+                Val::List(out)
+            }
+            w if w.starts_with(|c: char| c.is_ascii_digit()) => Val::Num(w.parse().unwrap_or_else(|e| panic!("{w}: {e}"))),
+            w if self.words[*i] == "(" => {
+                let a: Vec<f64> = self.arguments(i, scope).values().map(Val::num).collect();
+                if let Some((takes, body)) = self.functions.get(w) {
+                    assert!(a.len() <= takes.len(), "{w} takes {}", takes.len());
+                    let mut own = scope.clone();
+                    for (k, (name, default)) in takes.iter().enumerate() {
+                        let given = a.get(k).map(|v| Val::Num(*v)).or_else(|| default.clone());
+                        own.insert(name.clone(), given.unwrap_or_else(|| panic!("{w} without {name}")));
+                    }
+                    return self.expr(&mut body.clone(), &own);
+                }
+                Val::Num(match (w, a.as_slice()) {
+                    ("tan", [a]) => a.to_radians().det_tan(),
+                    ("sqrt", [a]) => a.sqrt(),
+                    ("floor", [a]) => a.floor(),
+                    ("round", [a]) => a.round(),
+                    ("abs", [a]) => a.abs(),
+                    ("min", all) => all.iter().copied().fold(f64::INFINITY, f64::min),
+                    ("max", all) => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    _ => panic!("no function {w}"),
+                })
+            }
+            w => scope.get(w).unwrap_or_else(|| panic!("{w} is not assigned")).clone(),
+        }
+    }
+}
+
+fn any(all: Vec<Holds>) -> Holds {
+    Rc::new(move |p| all.iter().any(|h| h(p)))
+}
+
+/// `p` turned about X, Y or Z (0, 1, 2) by `degrees`.
+fn turned(p: [f64; 3], about: usize, degrees: f64) -> [f64; 3] {
+    let (s, c) = degrees.to_radians().det_sin_cos();
+    let (a, b) = ((about + 1) % 3, (about + 2) % 3);
+    let mut q = p;
+    q[a] = c * p[a] - s * p[b];
+    q[b] = s * p[a] + c * p[b];
+    q
+}
+
+/// Even-odd in a ring of corners.
+fn in_ring(ring: &[Vec<f64>], p: [f64; 3]) -> bool {
+    let mut inside = false;
+    for (k, a) in ring.iter().enumerate() {
+        let b = &ring[(k + 1) % ring.len()];
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// What one of the language's own modules draws.
+fn shape(name: &str, a: &BTreeMap<String, Val>, children: Vec<Holds>) -> Holds {
+    let get = |keys: &[&str]| keys.iter().find_map(|k| a.get(*k)).cloned();
+    let need = |keys: &[&str]| get(keys).unwrap_or_else(|| panic!("{name} without {keys:?}: {a:?}"));
+    let child = any(children.clone());
+    match name {
+        "cube" => {
+            let size = need(&["0", "size"]).nums();
+            let off = if get(&["center"]).is_some_and(|c| c.num() != 0.0) { 0.5 } else { 0.0 };
+            Rc::new(move |p| (0..3).all(|k| (0.0..=size[k]).contains(&(p[k] + off * size[k]))))
+        }
+        "cylinder" => {
+            let (h, r1, r2) = (need(&["h"]).num(), need(&["r", "r1"]).num(), need(&["r", "r2"]).num());
+            Rc::new(move |p| (0.0..=h).contains(&p[2]) && p[0].det_powi(2) + p[1].det_powi(2) <= (r1 + (r2 - r1) * p[2] / h).det_powi(2))
+        }
+        "sphere" => {
+            let r = need(&["r"]).num();
+            Rc::new(move |p| p.iter().map(|v| v * v).sum::<f64>() <= r * r)
+        }
+        "circle" => {
+            let r = need(&["r"]).num();
+            Rc::new(move |p| p[0].det_powi(2) + p[1].det_powi(2) <= r * r)
+        }
+        "square" => {
+            let size = need(&["0"]).nums();
+            Rc::new(move |p| (0..2).all(|k| (0.0..=size[k]).contains(&p[k])))
+        }
+        "polygon" => {
+            let points: Vec<Vec<f64>> = need(&["0", "points"]).list().iter().map(Val::nums).collect();
+            let rings = match get(&["paths"]) {
+                Some(paths) => paths.list().iter().map(|r| r.nums().iter().map(|i| points[*i as usize].clone()).collect()).collect(),
+                None => vec![points],
+            };
+            Rc::new(move |p| rings.iter().filter(|r| in_ring(r, p)).count() % 2 == 1)
+        }
+        "polyhedron" => {
+            let points: Vec<Vec<f64>> = need(&["points"]).list().iter().map(Val::nums).collect();
+            let faces: Vec<Vec<f64>> = need(&["faces"]).list().iter().map(Val::nums).collect();
+            let corner = move |i: f64| Vec3::new(points[i as usize][0], points[i as usize][1], points[i as usize][2]);
+            // Clockwise from outside: the solid angle the faces take is minus a whole turn within.
+            Rc::new(move |p| {
+                use solidcraft_geom::Vec3Geom as _;
+                let p = Vec3::from(p);
+                let turn: f64 = faces
+                    .iter()
+                    .map(|f| {
+                        let [a, b, c] = [f[0], f[1], f[2]].map(|i| corner(i) - p);
+                        let (la, lb, lc) = (a.length(), b.length(), c.length());
+                        2.0 * a.dot(b.cross(c)).det_atan2(la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+                    })
+                    .sum();
+                turn < -std::f64::consts::TAU
+            })
+        }
+        "translate" => {
+            let by = need(&["0"]).nums();
+            Rc::new(move |p| child([p[0] - by[0], p[1] - by[1], p[2] - by.get(2).copied().unwrap_or(0.0)]))
+        }
+        "rotate" => match get(&["a"]) {
+            Some(angle) => {
+                use solidcraft_geom::Vec3Geom as _;
+                let v = need(&["v"]).nums();
+                let axis = Vec3::new(v[0], v[1], v[2]).normalized().unwrap();
+                let (s, c) = (-angle.num()).to_radians().det_sin_cos();
+                Rc::new(move |p| {
+                    let p = Vec3::from(p);
+                    child((p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c))).into())
+                })
+            }
+            None => {
+                let by = need(&["0"]).nums();
+                Rc::new(move |p| child(turned(turned(turned(p, 2, -by[2]), 1, -by[1]), 0, -by[0])))
+            }
+        },
+        "multmatrix" => {
+            let m: Vec<Vec<f64>> = need(&["0"]).list().iter().map(Val::nums).collect();
+            // The writer's matrices turn and mirror only, so the inverse is the transpose.
+            Rc::new(move |p| {
+                let q: Vec<f64> = (0..3).map(|r| p[r] - m[r].get(3).copied().unwrap_or(0.0)).collect();
+                child([0, 1, 2].map(|c| (0..3).map(|r| m[r][c] * q[r]).sum()))
+            })
+        }
+        "linear_extrude" => {
+            let h = need(&["height"]).num();
+            Rc::new(move |p| (0.0..=h).contains(&p[2]) && child(p))
+        }
+        "rotate_extrude" => {
+            let whole = get(&["angle"]).map_or(360.0, |v| v.num());
+            Rc::new(move |p| p[1].det_atan2(p[0]).to_degrees().rem_euclid(360.0) <= whole && child([(p[0] * p[0] + p[1] * p[1]).sqrt(), p[2], 0.0]))
+        }
+        "union" => child,
+        "difference" => Rc::new(move |p| children[0](p) && !children[1..].iter().any(|h| h(p))),
+        "intersection" => Rc::new(move |p| children.iter().all(|h| h(p))),
+        _ => panic!("no module {name}"),
+    }
+}
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// The file `file.export` writes with these parameters beside the path, and the reply.
+fn exported(s: &mut Session, name: &str, mut p: Value) -> (String, Value) {
+    let folder = std::env::temp_dir().join(format!("solidcraft-openscad-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("{name}.scad"));
+    p["path"] = json!(path.to_string_lossy());
+    let reply = run(s, "file.export", p);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    (text, reply)
+}
+
+/// The design written out: the text and the reply. Each solid the world shows is one statement, in
+/// order. It holds the points of a grid through its box that the body holds, and of grids through
+/// every other body and through all the space round them only what the body holds there, so that
+/// nothing drawn beside it, near or far, passes.
+fn written(s: &mut Session, name: &str) -> (String, Value) {
+    let (text, reply) = exported(s, name, json!({}));
+    let (shapes, _) = Reader::read(&text);
+    let world = s.world_state().unwrap();
+    let bodies: Vec<_> = world.bodies.iter().filter(|b| b.is_closed()).collect();
+    assert_eq!(shapes.len(), bodies.len(), "{text}");
+    let boxes: Vec<_> = bodies.iter().map(|b| b.body.exact_bounds().unwrap()).collect();
+    let (low, high) = boxes.iter().fold((boxes[0].min, boxes[0].max), |(l, h), b| {
+        (Vec3::new(l.x.min(b.min.x), l.y.min(b.min.y), l.z.min(b.min.z)), Vec3::new(h.x.max(b.max.x), h.y.max(b.max.y), h.z.max(b.max.z)))
+    });
+    let round = cad_geom::csg::spread(low - (high - low), high + (high - low), 21);
+    for (k, (body, holds)) in bodies.iter().zip(&shapes).enumerate() {
+        let mut points = cad_geom::csg::spread(boxes[k].min, boxes[k].max, 17);
+        points.extend(&round);
+        points.extend(boxes.iter().enumerate().filter(|(i, _)| *i != k).flat_map(|(_, b)| cad_geom::csg::spread(b.min, b.max, 7)));
+        let sides = body.body.classify_points(&points).unwrap();
+        let wrong: Vec<_> = points
+            .iter()
+            .zip(&sides)
+            .filter(|(p, side)| {
+                **side != solidcraft_kernel::PointClass::OnBoundary && holds([p.x, p.y, p.z]) != (**side == solidcraft_kernel::PointClass::Inside)
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}: {} of {} points, first {:?}\n{text}", body.name, wrong.len(), points.len(), wrong.first());
+    }
+    (text, reply)
+}
+
+fn warnings(reply: &Value) -> String {
+    reply.get("warnings").map(Value::to_string).unwrap_or_default()
+}
+
+/// A plate with a counterbored hole repeated in a grid is written with its parameters, its box,
+/// one hole and a loop, and no facets. Changing the variable in the text changes the solid.
+#[test]
+fn a_plate_with_a_grid_of_holes_is_written_with_its_parameters() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "80 mm", "comment": "along the wall"}));
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "width / 4"}));
+    run(&mut s, "solid.box", json!({"length": "width", "width": 60, "height": 12}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4}),
+    );
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 4, "spacing1": "pitch", "dir2": [0, 1, 0], "count2": 3, "spacing2": 20}),
+    );
+    let (text, reply) = written(&mut s, "grid");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    for says in [
+        "width = 80;  // along the wall",
+        "pitch = width / 4;",
+        "cube([width, 60, 12]);",
+        "translate([j * pitch, i * 20, 0])",
+        "cylinder(h = 4 + 0.01, r = 9 / 2);",
+    ] {
+        assert!(text.contains(says), "no `{says}` in\n{text}");
+    }
+    let (wide, _) = Reader::read(&text.replace("width = 80;", "width = 100;"));
+    let (was, _) = Reader::read(&text);
+    assert!(wide[0]([90.0, 5.0, 5.0]) && !was[0]([90.0, 5.0, 5.0]), "the plate follows its width");
+    assert!(!wide[0]([85.0, 10.0, 5.0]) && wide[0]([70.0, 10.0, 5.0]), "and so do its holes");
+}
+
+/// Sketches on three planes, a ring of cut slots, a half-turned revolve and a mirrored body: turns
+/// about every axis and the ways a profile is drawn, all as code.
+#[test]
+fn profiles_turned_and_mirrored_are_written_as_code() {
+    let mut s = crate::session();
+    let sketch = |s: &mut Session, plane: &str| run(s, "sketch.create", json!({"plane": plane}));
+    sketch(&mut s, "XY");
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "profiles": [{"point": [20, 0]}], "distance": 10}));
+    sketch(&mut s, "XY");
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [16, -2], "p1": [24, 2]}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 10, "operation": "cut"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Extrude2"], "axis": "Z", "count": 5}));
+    sketch(&mut s, "XZ");
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [55, 0], [48, -12]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch3", "axis": "Z", "angle": "120 deg", "operation": "new_body"}));
+    sketch(&mut s, "YZ");
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 20], "radius": 6}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch4", "distance": 25, "direction": "symmetric", "operation": "new_body"}));
+    let body = s.model.state().bodies.last().unwrap().name.clone();
+    run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "XZ"}));
+    let (text, reply) = written(&mut s, "turned");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    for says in ["for (i = [1 : 1 : 5 - 1]) rotate(a = i * (360 / 5), v = [0, 0, 1])", "rotate_extrude(angle = 120)", "square([8, 4]);"] {
+        assert!(text.contains(says), "no `{says}` in\n{text}");
+    }
+}
+
+/// A fillet has no OpenSCAD code: the body is written as its facets from there on, the reply names
+/// the step, a hole drilled later is still a cylinder, and without the facets the plate and the
+/// hole are left.
+#[test]
+fn a_fillet_is_written_as_facets_and_named() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 6}));
+    run(&mut s, "solid.hole", json!({"position": [25, 15, 10], "direction": [0, 0, -1], "diameter": 8}));
+    let (text, reply) = written(&mut s, "fillet");
+    assert_eq!(text.matches("polyhedron(").count(), 1, "one step as facets\n{text}");
+    assert!(text.contains("cylinder(h = ") && warnings(&reply).contains("Fillet1"), "{reply}\n{text}");
+    let (plain, _) = Reader::read(&text.replace("facets = true;", "facets = false;"));
+    let (whole, _) = Reader::read(&text);
+    assert!(plain[0]([0.2, 0.2, 5.0]) && !whole[0]([0.2, 0.2, 5.0]), "the corner the fillet rounds");
+    assert!(!plain[0]([25.0, 15.0, 5.0]) && plain[0]([35.0, 25.0, 5.0]), "the hole stays");
+}
+
+/// Bodies in placed components are written where the design shows them, a design in inches keeps
+/// its bare numbers in inches, and `bodies` picks what is written.
+#[test]
+fn placed_components_and_inches_are_written_where_they_are() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "side", "expression": "2"}));
+    run(&mut s, "solid.box", json!({"length": "side + 1", "width": "side", "height": 0.5}));
+    run(&mut s, "solid.cylinder", json!({"base": [1, 1, 0.5], "radius": "side / 4", "height": 1, "operation": "join"}));
+    let first = s.model.state().bodies[0].name.clone();
+    run(&mut s, "component.from_bodies", json!({"bodies": [first]}));
+    run(&mut s, "solid.pattern.circular", json!({"components": ["Body1"], "axis": "Z", "count": 3}));
+    let (text, _) = written(&mut s, "placed");
+    assert!(text.contains("side = 50.8;") && text.contains("side + 25.4") && text.contains("r = side / 4"), "{text}");
+    assert_eq!(text.matches("module ").count(), 2, "three placements share their modules\n{text}");
+}
+
+/// Outlines apart from each other give a body each, extruded or turned: each is written alone, and
+/// taken by itself draws nothing of the other.
+#[test]
+fn profiles_apart_are_written_as_a_body_each() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [500, 0], "p1": [512, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [250, 40], "radius": 6}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 50], "p1": [30, 60]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 90], "p1": [30, 95]}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "Z", "angle": "90 deg", "operation": "new_body"}));
+    assert_eq!(s.model.state().bodies.len(), 5);
+    let (text, reply) = written(&mut s, "apart");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    let one = s.model.state().bodies[0].name.clone();
+    let (text, _) = exported(&mut s, "one-apart", json!({"bodies": [one]}));
+    assert!(!text.contains("500") && !text.contains("circle("), "nothing of the others\n{text}");
+}
+
+/// A thin strip far beside a body, drawn in the same sketch, is not written with that body: no point
+/// spread through the strip's box meets it.
+#[test]
+fn a_thin_profile_beside_a_body_is_not_written_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 3], [200, 90], [200, 90.1], [100, 3.1]], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let (text, _) = written(&mut s, "strip");
+    assert_eq!(text.matches("polygon(").count(), 1, "{text}");
+}
+
+/// A cut that leaves a clearance round its tool is not written as a cut by the tool itself, however
+/// small the clearance: 0.005 mm lies between the points the code is checked at. Without a
+/// clearance it is.
+#[test]
+fn a_cut_with_a_clearance_is_written_as_facets() {
+    for (offset, facets) in [("0.005 mm", 1), ("0 mm", 0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+        let tool = json!({"length": 10, "width": 10, "height": 40, "corner": [10, 10, -10], "operation": "new_body", "body_name": "Tool"});
+        run(&mut s, "solid.box", tool);
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "offset": offset}));
+        let (text, reply) = written(&mut s, "clearance");
+        assert_eq!(text.matches("polyhedron(").count(), facets, "{offset}: {text}");
+        assert_eq!(warnings(&reply).contains("Combine1"), facets == 1, "{offset}: {reply}");
+    }
+}
+
+/// A loop over one copy draws none beside the first: in OpenSCAD a range without a step that runs
+/// down is taken from its smaller end, so a count of 1 would bring a copy back.
+#[test]
+fn a_count_of_one_draws_no_copy() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "4", "unit": "none"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5}));
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Row"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 12}));
+    let (text, _) = written(&mut s, "one-copy");
+    let (one, _) = Reader::read(&text.replace("n = 4;", "n = 1;"));
+    for (x, hole) in [(10.0, true), (22.0, false), (34.0, false), (46.0, false), (-2.0, true)] {
+        assert_eq!(!one[0]([x, 30.0, 2.0]), hole, "at {x}\n{text}");
+    }
+}
+
+/// A pattern of one copy keeps its count and its step: with more of them in the text more copies are
+/// drawn, along a row and round an axis, where two make a half turn.
+#[test]
+fn a_pattern_of_two_keeps_its_parameters() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+    run(&mut s, "parameters.add", json!({"name": "step", "expression": "12 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0]}));
+    run(&mut s, "solid.hole", json!({"position": [-20, -20, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Row"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": "n", "spacing1": "step"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Round"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Round"], "axis": "Z", "count": "n"}));
+    let (text, _) = written(&mut s, "two");
+    let (more, _) = Reader::read(&text.replace("n = 2;", "n = 4;").replace("step = 12;", "step = 15;"));
+    for (x, y, hole) in [(-5.0, -20.0, true), (10.0, -20.0, true), (25.0, -20.0, true), (-8.0, -20.0, false), (0.0, 15.0, true), (0.0, -15.0, true)] {
+        assert_eq!(!more[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");
+    }
+}
+
+/// What turns follows the parameters it is made of: a whole revolve that becomes a half or is symmetric,
+/// a Move about its own line, and a pattern over part of a turn, whose gaps are shared by one copy
+/// fewer than a whole turn's, about an axis whose place is nought for now.
+#[test]
+fn turns_follow_their_parameters() {
+    let mut s = crate::session();
+    for (name, value, unit) in
+        [("sweep", "360 deg", "deg"), ("tilt", "30 deg", "deg"), ("part", "180 deg", "deg"), ("n", "3", "none"), ("shift", "0 mm", "mm")]
+    {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": unit}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0], [20, 5], [10, 5]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Z", "angle": "sweep", "operation": "new_body"}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 30, "width": 4, "height": 5, "body_name": "Bar", "operation": "new_body"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Bar"], "axis": [0, 0, 1], "origin": [100, 0, 0], "angle": "tilt"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 200, 0], "radius": 40, "height": 5, "body_name": "Disc", "operation": "new_body"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 200, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Drill"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Drill"], "axis": {"origin": ["shift", 200, 0], "dir": [0, 0, 1]}, "count": "n", "angle": "part"}),
+    );
+    let (text, _) = written(&mut s, "turning");
+    assert!(!text.contains("polyhedron"), "{text}");
+    let of = |from: &str, to: &str| {
+        assert_eq!(text.matches(from).count(), 1, "`{from}` in\n{text}");
+        Reader::read(&text.replace(from, to)).0
+    };
+    let any = |bodies: &[Holds], p: [f64; 3]| bodies.iter().any(|b| b(p));
+    let half = of("sweep = 360;", "sweep = 180;");
+    s.execute("parameters.change", &json!({"changes": {"sweep": "180 deg"}})).unwrap();
+    let ring = s.model.state().bodies[0].body.clone();
+    for y in [15.0, -15.0] {
+        let inside = ring.classify_points(&[Vec3::new(0.0, y, -2.0)]).unwrap()[0] == solidcraft_kernel::PointClass::Inside;
+        assert_eq!(any(&half, [0.0, y, -2.0]), inside, "the half the design keeps, at y = {y}\n{text}");
+    }
+    let upright = of("tilt = 30;", "tilt = 90;");
+    assert!(any(&upright, [98.0, 20.0, 2.0]) && !any(&upright, [120.0, 14.0, 2.0]), "the bar turns\n{text}");
+    let four = of("n = 3;", "n = 4;");
+    let at = |degrees: f64| {
+        let (s, c) = degrees.to_radians().det_sin_cos();
+        [30.0 * c, 200.0 + 30.0 * s, 2.0]
+    };
+    for (degrees, hole) in [(0.0, true), (60.0, true), (120.0, true), (180.0, true), (90.0, false), (270.0, false)] {
+        assert_eq!(!any(&four, at(degrees)), hole, "at {degrees}\n{text}");
+    }
+    let whole = of("part = 180;", "part = 360;");
+    for (degrees, hole) in [(0.0, true), (120.0, true), (240.0, true), (180.0, false)] {
+        assert_eq!(!any(&whole, at(degrees)), hole, "a whole turn, at {degrees}\n{text}");
+    }
+    let beside = of("shift = 0;", "shift = 5;");
+    assert!(!any(&beside, [-20.0, 200.0, 2.0]) && any(&beside, [-30.0, 200.0, 2.0]), "the axis moves\n{text}");
+}
+
+/// A pattern that makes bodies writes each as its own, and their places follow the spacing.
+#[test]
+fn bodies_of_a_pattern_follow_its_spacing() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "pitch", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Post"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [-1, 0, 0], "count1": 3, "spacing1": "pitch"}));
+    let (text, _) = written(&mut s, "posts");
+    let (wide, _) = Reader::read(&text.replace("pitch = 20;", "pitch = 50;"));
+    assert_eq!(wide.len(), 3);
+    for (x, there) in [(5.0, true), (-45.0, true), (-95.0, true), (-15.0, false), (-35.0, false)] {
+        assert_eq!(wide.iter().any(|b| b([x, 5.0, 2.0])), there, "at {x}\n{text}");
+    }
+}
+
+/// Posts and holes by turns nest the solid the code is compared with: past 64 its facets stand for
+/// it, and every step is still written as code.
+#[test]
+fn steps_by_turns_stay_code_and_shallow() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"}));
+    for i in 0..36 {
+        let (x, y) = (5 + 8 * (i % 9), 5 + 12 * (i / 9));
+        run(&mut s, "solid.box", json!({"corner": [x, y, 5], "length": 4, "width": 4, "height": 5, "operation": "join", "targets": ["Plate"]}));
+        run(&mut s, "solid.hole", json!({"position": [x + 2, y + 2, 10], "direction": [0, 0, -1], "diameter": 2}));
+    }
+    let (text, reply) = written(&mut s, "turns");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}");
+    let file = solidcraft_doc::write_openscad(&s.placed_document(), &s.model, &[]).unwrap();
+    assert!((60..=68).contains(&file.deepest), "{} in each other", file.deepest);
+}
+
+/// A step that changes a body is compared where it changes it: the points asked about a plate
+/// drilled hole by hole are a tenth of what looking at the whole plate after each hole takes. The
+/// fillet, a hole through its facets and a boss on them are compared the same way.
+#[test]
+fn each_step_is_compared_where_it_changes_the_body() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 90, "width": 50, "height": 6, "body_name": "Plate"}));
+    for i in 0..24 {
+        let (x, y) = (10 + 10 * (i % 8), 10 + 15 * (i / 8));
+        run(&mut s, "solid.hole", json!({"position": [x, y, 6], "direction": [0, 0, -1], "diameter": 3 + i % 3}));
+    }
+    let (text, reply) = written(&mut s, "drilled");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}");
+    let file = solidcraft_doc::write_openscad(&s.placed_document(), &s.model, &[]).unwrap();
+    // The box once (729 points and its faces), then for each hole at most 27 points through the
+    // plate and 125 round the drill.
+    assert!(file.asked <= 800 + 24 * 152, "{} points", file.asked);
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 3]], "radius": 4}));
+    run(&mut s, "solid.hole", json!({"position": [85, 45, 6], "direction": [0, 0, -1], "diameter": 4}));
+    run(&mut s, "solid.box", json!({"corner": [80, 20, 5], "length": 8, "width": 8, "height": 5, "operation": "join", "targets": ["Plate"]}));
+    let (text, reply) = written(&mut s, "drilled-on");
+    assert!(warnings(&reply).contains("Fillet1"), "{reply}");
+    assert_eq!(text.matches("polyhedron").count(), 1, "the steps after the fillet are code again");
+}
+
+/// The two ways of a grid keep their own parameters when both have the same count and spacing now:
+/// changing the second pair moves the second way alone.
+#[test]
+fn a_square_grid_keeps_the_parameters_of_each_way() {
+    let mut s = crate::session();
+    for (name, value, unit) in [("across", "3", "none"), ("up", "3", "none"), ("step_x", "10", "mm"), ("step_y", "10", "mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": unit}));
+    }
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 5], "direction": [0, 0, -1], "diameter": 4}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": "across", "spacing1": "step_x", "dir2": [0, 1, 0], "count2": "up", "spacing2": "step_y"}),
+    );
+    let (text, _) = written(&mut s, "square-grid");
+    let (wide, _) = Reader::read(&text.replace("step_y = 10;", "step_y = 20;").replace("up = 3;", "up = 2;"));
+    for (x, y, hole) in
+        [(5.0, 5.0, true), (25.0, 5.0, true), (5.0, 25.0, true), (25.0, 25.0, true), (5.0, 15.0, false), (5.0, 45.0, false), (45.0, 5.0, false)]
+    {
+        assert_eq!(!wide[0]([x, y, 2.0]), hole, "at {x}, {y}\n{text}");
+    }
+}
+
+/// A chosen body comes with what it reads and nothing else: the facets of the other body of its
+/// step are not named, nor is a parameter only the rest of the design has. The whole design keeps
+/// every parameter, and each has all it reads, a dimension's own one included.
+#[test]
+fn a_chosen_body_brings_only_what_it_reads() {
+    let mut s = crate::session();
+    // Listed before what they read.
+    for name in ["side", "half", "third", "price", "secret"] {
+        let comment = if name == "price" { "not for the customer" } else { "" };
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "10 mm", "comment": comment}));
+    }
+    run(&mut s, "parameters.change", json!({"changes": {"side": "half * 2", "half": "third * 1.5", "price": "secret + 1 mm"}}));
+    for (name, x, length) in [("Left", 0, "side"), ("Right", 100, "20")] {
+        let corner = json!([x, 0, 0]);
+        run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 10, "corner": corner, "operation": "new_body", "body_name": name}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 5]], "radius": 3}));
+    let (whole, reply) = written(&mut s, "both");
+    let line = |text: &str, says: &str| text.find(says).unwrap_or_else(|| panic!("no `{says}` in\n{text}"));
+    assert!(line(&whole, "third = 10;") < line(&whole, "half = third * 1.5;") && line(&whole, "half = ") < line(&whole, "side = half * 2;"));
+    assert!(line(&whole, "secret = 10;") < line(&whole, "price = secret + 1;") && warnings(&reply).contains("Fillet1"), "{reply}");
+    let (left, reply) = exported(&mut s, "left", json!({"bodies": ["Left"]}));
+    assert!(left.contains("third = 10;") && !left.contains("secret") && !left.contains("customer"), "{left}");
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    let (right, reply) = exported(&mut s, "right", json!({"bodies": ["Right"]}));
+    assert!(!right.contains("third") && warnings(&reply).contains("Fillet1"), "{reply}\n{right}");
+}
+
+/// A parameter called as OpenSCAD's `cube` or as an argument is no reason to give away what it reads:
+/// a chosen body brings it only when it reads it. One in a named group is written before those that
+/// read it, wherever it stands in the list.
+#[test]
+fn a_parameter_is_read_by_its_own_name() {
+    let mut s = crate::session();
+    for name in ["cube", "h", "confidential", "half"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "5 mm"}));
+    }
+    run(&mut s, "parameters.group.create", json!({"name": "motor", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "motor.width", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"changes": {"cube": "confidential + 1 mm", "h": "confidential * 2", "half": "motor.width / 2"}}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 4, "height": 9, "operation": "new_body", "body_name": "Pin"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "cube", "width": "half", "height": 10, "corner": [90, 0, 0], "operation": "new_body", "body_name": "Reads"}),
+    );
+    let (whole, _) = written(&mut s, "names");
+    let at = |says: &str| whole.find(says).unwrap_or_else(|| panic!("no `{says}` in\n{whole}"));
+    assert!(at("motor_width = 30;") < at("half = motor_width / 2;"), "{whole}");
+    let (plain, _) = exported(&mut s, "names-plain", json!({"bodies": ["Plain", "Pin"]}));
+    assert!(!plain.contains("confidential") && !plain.contains("// Parameters"), "{plain}");
+    let (reads, _) = exported(&mut s, "names-reads", json!({"bodies": ["Reads"]}));
+    assert!(reads.contains("cube = confidential + 1;") && reads.contains("half = motor_width / 2;") && !reads.contains("\nh = "), "{reads}");
+}
+
+/// A sheet has no inside and so no code: beside a solid it is left out and named, alone it is
+/// refused.
+#[test]
+fn a_sheet_is_left_out_and_named() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sketch1", "body_name": "Leaf"}));
+    let (_, reply) = written(&mut s, "sheet");
+    assert_eq!(reply["skipped"], json!(["Leaf"]), "{reply}");
+    let path = std::env::temp_dir().join(format!("solidcraft-openscad-{}-leaf.scad", std::process::id()));
+    let refused = s.execute("file.export", &json!({"path": path.to_string_lossy(), "bodies": ["Leaf"]})).unwrap_err().to_string();
+    assert!(refused.contains("no solid body") && !path.exists(), "{refused}");
+}
+
+/// A component moved without capturing the move is written where the view shows it.
+#[test]
+fn a_component_is_written_where_it_was_moved() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Block"]}));
+    let placed = s.doc.occurrences.last().unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": placed, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 70, 0], "capture": false}));
+    let (text, _) = written(&mut s, "moved");
+    assert!(text.contains("translate([0, 70, 0])"), "{text}");
+}
