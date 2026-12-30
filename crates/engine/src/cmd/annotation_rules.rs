@@ -429,7 +429,10 @@ pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &Annotation
             let member = annotations.group(*id).and_then(|g| if let [only] = g.members.as_slice() { only.faces.first() } else { None });
             let on = member.and_then(|face| match of {
                 GroupOf::Axis => axis_element(s, Reference::Face(face)),
-                GroupOf::Surface => found(Reference::Face(face)),
+                GroupOf::Surface => found(Reference::Face(face)).or_else(|| {
+                    let (part, shape) = s.doc.round_wall_shape(&s.model, Reference::Face(face))?;
+                    Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)) })
+                }),
             });
             on.unwrap_or(Element::UNKNOWN)
         }
@@ -444,8 +447,7 @@ pub(crate) fn element(s: &Session, annotations: &Annotations, plane: &Annotation
 
 /// The axis of the hole or boss that `reference` is the wall or a rim of, a round feature about it.
 pub(crate) fn axis_element(s: &Session, reference: Reference<'_>) -> Option<Element> {
-    let wall = s.doc.round_wall(&s.model, reference).ok()?;
-    let (part, shape) = s.doc.reference_shape(&s.model, Reference::Face(wall.first()?))?;
+    let (part, shape) = s.doc.round_wall_shape(&s.model, reference)?;
     let ReferenceShape::CylinderFace(axis) = shape else { return None };
     Some(Element { shape: Shape::Diameter(Some(axis)), place: Some(Place::Axis(part)) })
 }

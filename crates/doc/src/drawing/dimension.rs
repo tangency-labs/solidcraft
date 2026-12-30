@@ -2426,6 +2426,25 @@ impl Document {
         Ok(wall)
     }
 
+    /// The wall of the one whole round hole or boss `reference` is the wall or a rim of
+    /// ([`Document::whole_round`]), as [`Document::reference_shape`] reads its first face: a cylinder,
+    /// with its axis. The same for each of the wall's faces and rims, also when faces of it share a name.
+    pub fn round_wall_shape(&self, model: &Model, reference: Reference<'_>) -> Option<(ReferencePart, ReferenceShape)> {
+        let mut lookup = Lookup::new(self, model);
+        let (body, feature) = lookup.whole_round(reference).ok()?;
+        let path = match reference {
+            Reference::Face(face) => face.path.as_slice(),
+            Reference::Edge(edge) => edge.path.as_slice(),
+            Reference::Point(_) => return None,
+        };
+        let b = lookup.state.bodies.get(body)?;
+        let index = *feature.faces.first()?;
+        let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(&b.body, index) else { return None };
+        let frame = self.body_frame_at(b, path).ok()?;
+        let part = ReferencePart { body, path: self.own_path(b, path), edge: false, index };
+        Some((part, ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec()))))
+    }
+
     /// Whether `faces` are walls of one whole round hole or boss, as [`Document::whole_round`] asks of
     /// one: else the status that says why not.
     pub fn whole_round_wall(&self, model: &Model, faces: &[ModelFace]) -> std::result::Result<(), Status> {

@@ -303,8 +303,16 @@ fn plane_list(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `controls` as the record saves it, read on `plane`: refused when it names nothing, or not one
 /// thing, or a dimension that isn't a size dimension on the plane. A point is looked for on the parts
-/// where `placed`, the design or the design as it is shown, has them.
-fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, controls: &ModelControlsParam, cmd: &str) -> Result<ModelControls> {
+/// where `placed`, the design or the design as it is shown, has them. With `axis`, for a type that
+/// takes an axis, a face's name may find several faces that are all the wall of one hole or boss.
+fn read_controls(
+    s: &Session,
+    placed: &Document,
+    plane: &AnnotationPlane,
+    controls: &ModelControlsParam,
+    axis: bool,
+    cmd: &str,
+) -> Result<ModelControls> {
     let controls = match controls {
         ModelControlsParam::Face(face) => {
             let named = placed.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
@@ -334,7 +342,8 @@ fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, contro
         }
     };
     let (status, _) = s.doc.resolve_model_controls(&s.model, &s.doc.annotations, plane, &controls);
-    if !matches!(status, Status::Ok) {
+    let whole = || axis && matches!(controls, ModelControls::Face { .. }) && no_axis(s, &controls).is_none();
+    if !matches!(status, Status::Ok) && !whole() {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
     }
@@ -365,7 +374,7 @@ fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
 fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
     let plane = plane_of(s, request.plane, FRAME_ADD)?;
-    let controls = read_controls(s, &s.doc, &plane, &request.controls, FRAME_ADD)?;
+    let controls = read_controls(s, &s.doc, &plane, &request.controls, axis_takes(request.characteristic.0), FRAME_ADD)?;
     let zone = Zone {
         value_mm: request.tolerance_mm,
         shape: if request.diameter { ZoneShape::Diameter } else { ZoneShape::Width },
@@ -411,7 +420,8 @@ fn frame_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &request.set;
     let mut new = old.clone();
     if let Some(controls) = &set.controls {
-        new.controls = read_controls(s, &s.doc, &plane, controls, FRAME_EDIT)?;
+        let characteristic = set.characteristic.map_or(old.characteristic, |c| c.0);
+        new.controls = read_controls(s, &s.doc, &plane, controls, axis_takes(characteristic), FRAME_EDIT)?;
     }
     if let Some(at) = set.at {
         new.at = at;
@@ -662,7 +672,7 @@ fn check_free_letters(s: &Session, component: u64, letters: &str, except: Option
 fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
     let plane = plane_of(s, request.plane, DATUM_ADD)?;
-    let controls = read_controls(s, &s.doc, &plane, &request.controls, DATUM_ADD)?;
+    let controls = read_controls(s, &s.doc, &plane, &request.controls, false, DATUM_ADD)?;
     let letters = match request.letters {
         Some(letters) => letters,
         None => s.doc.annotations.next_datum_letter(plane.component).ok_or_else(|| bad(DATUM_ADD, "every datum letter is taken"))?,
@@ -693,7 +703,7 @@ fn datum_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(why) = s.doc.annotations.group_not_editable(&old.controls) {
             return Err(bad(DATUM_EDIT, format!("{why}: delete the datum feature and add it again")));
         }
-        new.controls = read_controls(s, &s.doc, &plane, controls, DATUM_EDIT)?;
+        new.controls = read_controls(s, &s.doc, &plane, controls, false, DATUM_EDIT)?;
     }
     if let Some(at) = request.set.at {
         new.at = at;
@@ -889,7 +899,7 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
         return Err(bad(CHOICES, format!("the plane belongs to component {component}, not {}", request.component)));
     }
     // A point is picked where the part is shown, also after a move that isn't captured.
-    let controls = read_controls(s, &s.placed_document(), &plane, controls, CHOICES)?;
+    let controls = read_controls(s, &s.placed_document(), &plane, controls, true, CHOICES)?;
     let pick = if matches!(controls, ModelControls::Dimension { .. }) { ModelPickKind::Size } else { ModelPickKind::Surface };
     if request.pick.is_some_and(|p| p != pick) {
         return Err(bad(CHOICES, "`pick` isn't what `controls` names: leave it out"));

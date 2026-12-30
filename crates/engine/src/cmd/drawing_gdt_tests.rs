@@ -2443,7 +2443,7 @@ fn a_rule_not_listed_for_a_standard_leaves_its_frames_unchecked() {
         .iter()
         .flat_map(|frame| [(frame, iso), (frame, asme)])
         .map(|(frame, standard)| {
-            let on = element(&s, on_plane, &now, &frame.controls);
+            let on = element(&s, &s.doc.annotations, on_plane, &now, &frame.controls);
             let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known, named: true };
             let verdict = judge(&iso_only, standard, &asked);
             (verdict.mismatches.len(), verdict.unchecked.len())
@@ -5769,32 +5769,44 @@ fn a_model_position_is_refused_where_there_is_no_whole_round_hole_or_boss() {
         let position = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "position").unwrap();
         assert!(position["why_not"].as_str().is_some_and(|w| w.contains("whole round hole or boss")), "{what}: {position}");
     }
-    let on_mesh = on_model(plane, &json!({"face": {"point": [205, 0, 65], "body": mesh}}), "position", true);
+    let on_mesh = on_model(plane, &json!({"face": {"body": mesh, "index": 0}}), "position", true);
     let why = refused(&mut s, "annotation.frame.add", on_mesh);
     assert!(why.contains("mesh"), "{why}");
     assert_eq!(s.doc.annotations, before);
 }
 
+/// How many faces of the first body are on the upright cylinder of `radius` about `centre`.
+fn cylinder_faces(s: &Session, centre: [f64; 2], radius: f64) -> usize {
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    let on = |face: &usize| match solidcraft_kernel::face_surface(body, *face) {
+        Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius: r, .. }) => {
+            (origin.x - centre[0]).hypot(origin.y - centre[1]) < 1e-9 && (r - radius).abs() < 1e-9
+        }
+        _ => false,
+    };
+    (0..body.face_count()).filter(on).count()
+}
+
 /// A boss, a blind hole and a bore whose wall is two faces have their axis too, whichever is picked.
 #[test]
-fn a_model_position_takes_a_boss_a_blind_hole_and_a_wall_of_two_faces() {
+fn a_model_position_takes_a_boss_a_blind_hole_and_a_wall_of_several_faces() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
     run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 6, "base": [28, 15, 5], "axis": "Z", "operation": "join", "targets": ["Plate"]}));
-    // A bore drawn as two half circles: two half cylinders, joined along two lines.
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    for (mid, from, to) in [([10, 24], [7, 21], [13, 21]), ([10, 18], [13, 21], [7, 21])] {
-        run(&mut s, "sketch.arc.three_point", json!({"start": from, "end": to, "through": mid}));
-    }
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut", "targets": ["Plate"]}));
+    // A bore whose wall is cut into two halves, one of them again along the wall's own seam: two of its
+    // faces have one name but for their number.
+    run(&mut s, "solid.hole", json!({"position": [10, 21, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 5}));
+    run(&mut s, "solid.split_face", json!({"faces": [[10, 24, 2.5]], "plane": {"origin": [10, 21, 0], "normal": [0, 1, 0]}}));
     let plane = front_plane(&mut s);
     datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    let split = cylinder_faces(&s, [10.0, 21.0], 3.0);
+    assert!(split > 1);
     for (what, faces, picks) in [
         ("blind hole", 1, vec![json!({"face": [13, 10, 3.5]}), json!({"edge": {"edge": [13, 10, 5]}}), json!({"edge": {"edge": [13, 10, 2]}})]),
         ("boss", 1, vec![json!({"face": [32, 15, 8]}), json!({"edge": {"edge": [32, 15, 11]}}), json!({"edge": {"edge": [32, 15, 5]}})]),
-        ("two faces", 2, vec![json!({"face": [10, 24, 2.5]}), json!({"face": [10, 18, 2.5]}), json!({"edge": {"edge": [10, 24, 5]}})]),
+        ("several faces", split, vec![json!({"face": [10, 24, 2.5]}), json!({"face": [10, 18, 2.5]}), json!({"edge": {"edge": [10, 24, 5]}})]),
     ] {
         let added: Vec<Value> = picks.iter().map(|p| run(&mut s, "annotation.frame.add", on_model(plane, p, "position", true))).collect();
         let groups: Vec<_> = added.iter().map(group_of).collect();
@@ -5808,6 +5820,21 @@ fn a_model_position_takes_a_boss_a_blind_hole_and_a_wall_of_two_faces() {
         assert_near([at.x, at.y, at.z], [picked[0], picked[1], picked[2]], &added[0]);
     }
     assert_eq!(s.doc.annotations.groups.len(), 3);
+    let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": {"face": [10, 24, 2.5]}, "characteristic": "position"}));
+    let position = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "position").unwrap();
+    assert!(choices["of"] == "axis" && position.get("why_not").is_none(), "{choices}");
+    // On the axis its tolerance is checked; it stays one, on the wall's surface, for another type.
+    let several = s.doc.annotations.planes[0].frames.iter().find(|f| f.controls.group() == s.doc.annotations.groups.last().map(|g| g.id)).unwrap().id;
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert!(!checked.to_string().contains("unchecked"), "{checked}");
+    let set = json!({"characteristic": "cylindricity", "diameter": false, "datums": []});
+    run(&mut s, "annotation.frame.edit", json!({"frame": several, "set": set}));
+    let shown = run(&mut s, "annotation.frame.inspect", json!({"frame": several}));
+    assert_eq!((shown["status"].as_str(), group_of(&shown).1.as_str()), (Some("ok"), "surface"), "{shown}");
+    // A wall cut into two faces after it was picked is still the whole hole.
+    run(&mut s, "solid.split_face", json!({"faces": [[13, 10, 3.5]], "plane": {"origin": [10, 10, 0], "normal": [0, 1, 0]}}));
+    let listed = run(&mut s, "annotation.list", json!({"kind": "frame"}));
+    assert!(listed["items"].as_array().unwrap().iter().all(|i| i["status"] == "ok"), "{listed}");
 }
 
 /// Changing the type changes what is controlled, there and back; a new pick is read for the type; any
@@ -5873,8 +5900,10 @@ fn an_older_model_position_on_a_wall_stays_until_it_is_picked_again() {
     old.refresh();
     let opened = run(&mut old, "annotation.frame.inspect", json!({"frame": frame}));
     assert!(opened.get("group").is_none() && opened["attention"].to_string().contains("feature of size"), "{opened}");
-    run(&mut old, "annotation.frame.edit", json!({"frame": frame, "set": {"at": [70, 30]}}));
-    assert!(old.doc.annotations.groups.is_empty());
+    let kept = old.doc.annotations.clone();
+    let why = refused(&mut old, "annotation.frame.edit", json!({"frame": frame, "set": {"at": [70, 30], "characteristic": "position"}}));
+    assert!(why.contains("feature of size"), "{why}");
+    assert_eq!(old.doc.annotations, kept, "never read as the axis by itself");
     run(&mut old, "annotation.frame.edit", json!({"frame": frame, "set": {"controls": {"face": [46, 20, 15]}, "diameter": true}}));
     let now = run(&mut old, "annotation.frame.inspect", json!({"frame": frame}));
     assert_eq!((group_of(&now).1.as_str(), now["text"].as_str()), ("axis", Some("⌖ | ⌀0.1")), "{now}");
@@ -6024,12 +6053,8 @@ fn step_export_with_pmi_writes_a_holes_axis_on_all_its_cylinder_faces() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 5, "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    for (mid, from, to) in [([40, 19], [36, 15], [44, 15]), ([40, 11], [44, 15], [36, 15])] {
-        run(&mut s, "sketch.arc.three_point", json!({"start": from, "end": to, "through": mid}));
-    }
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 5], "direction": [0, 0, -1], "diameter": 8, "depth": 5}));
+    run(&mut s, "solid.split_face", json!({"faces": [[40, 19, 2.5]], "plane": {"origin": [40, 15, 0], "normal": [0, 1, 0]}}));
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
     datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
     run(
@@ -6050,8 +6075,11 @@ fn step_export_with_pmi_writes_a_holes_axis_on_all_its_cylinder_faces() {
     found.sort_by_key(Vec::len);
     assert_eq!(found.len(), 6);
     assert!(found[..3].iter().all(|f| *f == found[0]) && found[3..].iter().all(|f| *f == found[3]), "{found:?}");
-    let radii = |f: &[(u64, f64)]| f.iter().map(|(_, r)| *r).collect::<Vec<_>>();
-    assert_eq!((radii(&found[0]), radii(&found[3])), (vec![3.0], vec![4.0, 4.0]));
+    // To a nanometre: the radius in the file is the kernel's, off by its last digit.
+    let radii = |f: &[(u64, f64)]| f.iter().map(|(_, r)| (r * 1e9).round() / 1e9).collect::<Vec<_>>();
+    let split = cylinder_faces(&s, [40.0, 15.0], 4.0);
+    assert!(split > 1);
+    assert_eq!((radii(&found[0]), radii(&found[3])), (vec![3.0], vec![4.0; split]));
     // The bore of two faces cut open from the front to its axis: its three tolerances stay out.
     run(&mut s, "solid.box", json!({"length": 8, "width": 15, "height": 5, "corner": [36, 0, 0], "operation": "cut", "targets": ["Plate"]}));
     let (report, _, text) = pmi_written(&mut s, json!({}));

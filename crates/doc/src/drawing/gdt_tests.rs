@@ -499,7 +499,10 @@ fn a_damaged_group_is_refused_when_read() {
         a.validate().unwrap_err().to_string()
     };
     assert!(broken(&|a| a.groups.clear()).contains("group 20"));
-    assert!(broken(&|a| a.groups[0].id = 11).contains("repeats an id"));
+    // Another group's number, and the datum's.
+    for id in [20, 11] {
+        assert!(broken(&|a| a.groups.push(ModelGroup { id, ..a.groups[0].clone() })).contains("repeats an id"), "{id}");
+    }
     assert!(broken(&|a| a.groups[0].members.clear()).contains("members"));
     assert!(broken(&|a| a.groups[0].members[0].faces.clear()).contains("faces"));
     assert!(broken(&|a| a.groups[0].members[0].faces = vec![wall(); MAX_MEMBER_FACES + 1]).contains("faces"));

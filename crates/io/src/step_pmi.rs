@@ -513,6 +513,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                         format!("it names datum {label}, which is not written")
                     });
                 }
+                let items = items(bodies, annotations, plane, &f.controls)?;
                 if let Some(above) = f.composite_of {
                     return Err(format!("it is a row of a composite tolerance under frame {above}, which is not written yet"));
                 }
@@ -522,7 +523,6 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                 if f.zones.is_some() {
                     return Err("how its tolerance zones stand to each other is not written yet".to_owned());
                 }
-                let items = items(bodies, annotations, plane, &f.controls)?;
                 let on_size = f.controls.is_axis() || matches!(f.controls, ModelControls::Dimension { .. });
                 Ok(PmiTolerance {
                     kind: kind(f.characteristic, on_size),

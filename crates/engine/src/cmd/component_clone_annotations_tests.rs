@@ -230,10 +230,11 @@ fn a_copys_tolerances_on_a_holes_axis_are_on_its_own_hole() {
     ids.dedup();
     assert_eq!(ids.len(), s.doc.annotations.ids().count());
     let on: Vec<ModelControls> = planes(&s, new)[0].frames.iter().map(|f| f.controls.clone()).collect();
+    // Where the leaders end moved along: on the copy's hole, 6 mm across at (20, 75).
     for (controls, z) in on.iter().zip([4.0, 8.0]) {
         let ModelControls::Group { id, at, .. } = controls else { panic!("{controls:?}") };
         assert_eq!(*id, copied.id);
-        near(Vec3::new(0.0, at.y, at.z), [0.0, 75.0, z]);
+        assert!((at.dist(Vec3::new(20.0, 75.0, z)) - 3.0).abs() < 1e-3, "{at:?}");
     }
     s.doc.annotations.validate().unwrap();
     run(&mut s, "component.delete", json!({"component": part}));
