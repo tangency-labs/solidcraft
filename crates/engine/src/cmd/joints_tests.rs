@@ -5136,7 +5136,7 @@ fn placement_analysis_preserves_held_loop_constraints_and_diagnostics() {
     }
     // A degenerate origin remains an error even in a placement-only trial.
     let mut broken = (*s.doc).clone();
-    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None };
+    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None, slot_faces: None };
     let full = joints::solve(&broken, &s.model.state());
     let placement = joints::solve_holding_with_analysis(&broken, &s.model.state(), &BTreeMap::new(), Analysis::Placement);
     assert!(!full.errors.is_empty());
@@ -10105,4 +10105,132 @@ fn a_joint_on_an_edge_of_an_imported_body_sits_on_that_body() {
         assert!((at[0] - x).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6, "{name} sits at {at:?}, not on its edge at x = {x}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A joint driven after a Capture Position opens where it was saved, not at its captured value, and
+/// can still be captured or put back there (#44017).
+#[test]
+fn a_joint_driven_after_a_capture_opens_where_it_was_saved() {
+    let b = Vec3::new(25.0, 5.0, 0.0);
+    for (kind, first) in [("slider", Some(3.0)), ("slider", None), ("revolute", Some(30.0)), ("revolute", None)] {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+        if let Some(first) = first {
+            run(&mut s, "joint.drive", json!({"joint": "Rail", "value": first}));
+        }
+        run(&mut s, "component.capture_position", json!({}));
+        let captured = (s.doc.assembly.joints[0].values.clone(), place(&s, "B", b), place(&s, "B", Vec3::ZERO));
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+        let saved = (s.doc.assembly.joints[0].values.clone(), place(&s, "B", b), place(&s, "B", Vec3::ZERO));
+        assert_ne!(captured.0, saved.0);
+
+        let open = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let is_at = |s: &Session, at: &(Vec<f64>, Vec3, Vec3), when: &str| {
+            assert!((s.doc.assembly.joints[0].values[0] - at.0[0]).abs() < 1e-9, "{kind} {first:?} {when}: {:?}", s.doc.assembly.joints[0].values);
+            assert!(near(place(s, "B", b), at.1) && near(place(s, "B", Vec3::ZERO), at.2), "{kind} {first:?} {when}: B has moved");
+        };
+        let mut opened = open(&s);
+        is_at(&opened, &saved, "opened");
+        assert!(opened.model.is_current(&opened.doc), "the model is the design's");
+        assert_eq!(opened.uncaptured_joint_count(), 1, "the drive is still not captured");
+        opened.refresh();
+        is_at(&opened, &saved, "computed again");
+        run(&mut opened, "parameters.add", json!({"name": "other", "expression": "5 mm"}));
+        is_at(&opened, &saved, "after another command");
+        is_at(&open(&opened), &saved, "opened twice");
+
+        let mut back = open(&s);
+        run(&mut back, "component.revert_position", json!({}));
+        is_at(&back, &captured, "reverted");
+        run(&mut opened, "component.capture_position", json!({}));
+        assert_eq!(opened.uncaptured_joint_count(), 0);
+        is_at(&open(&opened), &saved, "captured and opened");
+    }
+}
+
+/// Where the timeline no longer comes to the captured value, opening the design places the joint by
+/// the timeline, as before (#44017).
+#[test]
+fn a_captured_joint_opens_by_a_timeline_that_changed() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::CapturePosition { joints, .. } = &mut f.kind {
+            joints[0].values = vec![8.0];
+        }
+    }
+    let opened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert_eq!(opened.doc.assembly.joints[0].values, vec![8.0]);
+    assert_eq!(opened.uncaptured_joint_count(), 0);
+}
+
+/// A typed value that an older file keeps on a joint standing at its captured value is let go on
+/// opening, also beside another joint that was driven on and stays where it is (#44017).
+#[test]
+fn a_driven_joint_opens_beside_one_with_a_typed_value_of_an_older_file() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 60, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Other"}));
+    for joint in ["Rail", "Other"] {
+        run(&mut s, "joint.drive", json!({"joint": joint, "value": 3}));
+    }
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.assembly.joints[1].exprs.set_value(0, Some("3 mm".into()));
+    let mut opened = Session::new(doc);
+    let values = |s: &Session| (s.doc.assembly.joints[0].values[0], s.doc.assembly.joints[1].values[0]);
+    assert_eq!(values(&opened), (5.0, 3.0));
+    assert_eq!(opened.doc.assembly.joints[1].exprs.value(0), None);
+    run(&mut opened, "joint.drive", json!({"joint": "Other", "value": 9}));
+    assert_eq!(values(&opened), (5.0, 9.0));
+}
+
+/// A joint captured by an old version, without a start value or a Capture Position step, does not
+/// put another joint, driven after its own capture, back on opening (#44017).
+#[test]
+fn a_driven_joint_opens_beside_one_captured_without_a_step() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [0, 60, 0], "body_name": "CubeC"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "A:1", "b": "C:1", "name": "Old"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let old = doc.assembly.joints.iter_mut().find(|j| j.name == "Old").unwrap();
+    (old.captured, old.base_values) = (Some(vec![0.0]), None);
+    let opened = Session::new(doc);
+    assert_eq!(opened.doc.assembly.joints[0].values, vec![5.0]);
+}
+
+/// Of a joint with several values, the driven one opens where it was saved and a typed value that an
+/// older file keeps on another is let go (#44017).
+#[test]
+fn a_joint_driven_along_opens_free_to_turn() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rod"}));
+    let kind = s.doc.assembly.joints[0].kind;
+    let (turn, along) = if kind.is_angle(0) { (0, 1) } else { (1, 0) };
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": turn, "value": 30}));
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": along, "value": 3}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "joint.drive", json!({"joint": "Rod", "index": along, "value": 5}));
+    let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    doc.assembly.joints[0].exprs.set_value(turn, Some("30 deg".into()));
+    let opened = Session::new(doc);
+    let rod = &opened.doc.assembly.joints[0];
+    assert!((rod.values[along] - 5.0).abs() < 1e-9 && (rod.values[turn] - 30_f64.to_radians()).abs() < 1e-9, "{:?}", rod.values);
+    assert_eq!(rod.exprs.value(turn), None);
 }
