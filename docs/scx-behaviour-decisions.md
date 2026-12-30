@@ -2098,3 +2098,15 @@ these ends only, where Run on was refused.
 - **Seen in:** 4 of the 1045 designs in the repository. Only the one above came out in another shape.
 - **Decided:** the port coordinator, 2026-12-30.
 - **Tests:** doc `a_number_inside_a_walls_name_gives_way_to_the_saved_point`, `a_round_saved_under_another_walls_number_is_on_the_edge_it_was_picked_on`, `numbers_inside_a_blends_name_are_told_from_what_it_is_named_after`; engine `a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds`.
+
+### 255. A spline wall goes on past its end by its own curve, and an end moved in cuts a crest of the wall off
+- **What it is about:** a part whose wall is a spline that leans or rises past the part's flat end, and Offset Face on the wall or Transform Face (Move Face) on the end.
+- **SolidCraft's main:** the wall goes on straight past the spline's end. An end moved in so far that it would cut a crest of the wall off is refused.
+- **Now** (scx's rules, D201 for the second):
+  - The wall goes on by its own curve. The lip or crest beside the moved wall stays, as in main.
+  - The end cuts the wall where its new plane meets it, and what stood past that plane is gone.
+- **Example:** a part turn of 219.17° whose wall leans over the end by 0.22 mm, the wall moved out by 0.3: 2890.298 mm³, in main 2890.807. A part whose wall dips by 0.016 mm beside the end and rises to a crest 1.27 mm past it, the end moved in by 0.05: 5205.408 mm³ without the crest, 5370.842 before.
+- **Not yet:** a message that the crest was cut off (scx PF12327).
+- **Existing designs:** the same rule; the port has built them so since scx 0.3.0 at the latest. A design saved by SolidCraft that differs is reported as come out differently.
+- **Decided:** scx, 2026-12-30.
+- **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).

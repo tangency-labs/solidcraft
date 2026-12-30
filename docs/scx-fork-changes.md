@@ -442,3 +442,6 @@ The groups are those of section 1. The figures above don't count these rows.
 | Surfaces | A Match saved before 0.77.0 on a target turned over by Reverse Normal is rebuilt on the turned side; the opened design says so and keeps the saved body. | C | 253 |
 | Messages | A body printed for debugging shows its name, counts and measured volume, not its geometry. | A | – |
 | Files | The bodies an older version saved in a design are read once while it opens, not twice. | A | – |
+| Bodies | A piece that only the rebuild has is shown and named beside a body kept as saved. | C | 247 |
+| Names | A number inside a face's name gives way to the saved point, as an edge's own number does. | C | 254 |
+| Faces | A spline wall goes on past its end by its own curve when it is moved, not straight, and an end moved in cuts off a crest of the wall beside it. | C | 255 |
