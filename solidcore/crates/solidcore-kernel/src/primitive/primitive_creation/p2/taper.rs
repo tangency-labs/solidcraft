@@ -28,8 +28,9 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
-//! With round corners, a profile of lines and arcs whose draft closes a tip and opens no
-//! corner keeps its curvature too: it has nothing to round (#16003).
+//! With round corners, a profile of lines and arcs whose draft opens no corner has nothing to
+//! round: where one of its corners closes beside an arc its walls keep their curvature too, as
+//! they meet there along a conic, where upstream's meet along a straight line (#16003).
 //! A wall of the offset method whose generator rail is its generator refined onto the
 //! offset's knots has the generator itself as its edge on the profile plane (#26829;
 //! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
@@ -479,15 +480,6 @@ fn taper(
     // arcs (WR-521): their walls continue exactly as their tangent planes. Other curves
     // keep the offset method.
     let mut corner = corner;
-    // (not in the fork, #16003) round corners, and the draft closes a tip and opens no corner:
-    // there is nothing to round, and the walls at the tip meet along a curved seam, which the
-    // offset method's straight-sided walls cannot; the walls that keep their curvature do
-    if corner == OffsetCornerType::FilletCorner
-        && lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?
-        && composite.closes_a_tip(a.kernel(brep)?, *normal, direction, brep_tol)?
-    {
-        corner = OffsetCornerType::CurveExtension;
-    }
     let tangent_rule = corner == OffsetCornerType::LinearExtension;
     let has_corner = (corner == OffsetCornerType::CurveExtension || tangent_rule)
         && has_corner(a.kernel(brep)?, &composite, *normal);
@@ -495,7 +487,7 @@ fn taper(
     if has_corner && tangent_rule {
         exact = lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?;
     }
-    let keep_curvature = has_corner && corner == OffsetCornerType::CurveExtension;
+    let mut keep_curvature = has_corner && corner == OffsetCornerType::CurveExtension;
     let tangent_planes = exact && corner == OffsetCornerType::LinearExtension;
     if corner == OffsetCornerType::CurveExtension {
         corner = OffsetCornerType::LinearExtension;
@@ -517,6 +509,34 @@ fn taper(
             OP,
             "the draft height must be finite and its size over the B-rep's tolerance",
         ));
+    }
+    // (not in the fork, #16003) round corners, and the draft opens none: there is nothing to
+    // round. Where one closes beside an arc its two walls meet along a conic, which the offset
+    // method's straight-sided walls cannot; the walls that keep their curvature do
+    let mut nothing_to_round = false;
+    if corner == OffsetCornerType::FilletCorner
+        && height.is_finite()
+        && height.abs() > brep_tol
+        && lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?
+        && composite.closes_curved_corners_only(a.kernel(brep)?, *normal, direction, brep_tol)?
+    {
+        let input = WallsInput {
+            tangent: false,
+            composite: &composite,
+            inputs: &input,
+            normal: *normal,
+            height,
+            offset,
+            side: direction,
+            tol: brep_tol,
+            exact: false,
+        };
+        if let Some(far_curves) = walls_that_need_no_round(a, brep, &input)? {
+            trim_curves = far_curves;
+            nothing_to_round = true;
+            // (their far end is capped as those walls' is)
+            keep_curvature = true;
+        }
     }
     // a circle drafted inward past its centre (#22149): its cone to the apex, where nothing
     // of the profile is left to offset or to cap
@@ -541,6 +561,8 @@ fn taper(
         a.stitch_faces(scratch, brep_tol)?;
         let faces = a.faces(scratch)?;
         a.copy_faces_into(scratch, &faces, brep)?;
+    } else if nothing_to_round {
+        // (its walls are in `brep` already)
     } else if keep_curvature || tangent_planes {
         let walls = curvature_keeping_walls(
             a,
@@ -771,6 +793,45 @@ fn taper(
         a.stitch_and_orient(brep)?;
     }
     Ok(None)
+}
+
+/// (not in the fork, #16003) The side faces of a draft with round corners that opens no corner:
+/// the walls that keep their curvature ([`curvature_keeping_walls`]), stitched and copied into
+/// `brep`. The far end's curves; `None`, with nothing built, where a wall cannot be closed so (one
+/// that closes across the profile before the far end), which the offset method may still build.
+fn walls_that_need_no_round(
+    a: &mut impl PrimitiveCreationAccess,
+    brep: BrepId,
+    input: &WallsInput<'_>,
+) -> Result<Option<Vec<Curve>>> {
+    let walls = a.new_brep(brep)?;
+    let built = stitched_walls(a, brep, walls, input);
+    let copied = match built {
+        Ok(Ok(far_curves)) => a
+            .faces(walls)
+            .and_then(|faces| a.copy_faces_into(walls, &faces, brep))
+            .map(|()| Some(far_curves)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok(Err(_)) | Err(_) => Ok(None),
+    };
+    a.delete_brep(walls);
+    copied
+}
+
+/// The walls that keep their curvature, stitched, in the B-rep `walls`.
+fn stitched_walls(
+    a: &mut impl PrimitiveCreationAccess,
+    brep: BrepId,
+    walls: BrepId,
+    input: &WallsInput<'_>,
+) -> Result<core::result::Result<Vec<Curve>, CornerRefusal>> {
+    a.set_editing(walls, true)?;
+    a.set_brep_tolerance(walls, input.tol)?;
+    let made = curvature_keeping_walls(a, brep, walls, input)?;
+    if made.is_ok() {
+        a.stitch_faces(walls, input.tol)?;
+    }
+    Ok(made)
 }
 
 /// The planar cap bounded by `curves`, in `region`; with `exact`, curves that run end to end by

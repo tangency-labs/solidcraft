@@ -799,6 +799,18 @@ fn run_at_end(
     Ok((d.unitize()?, bend))
 }
 
+/// About how long `curve` is.
+fn rough_length(k: &Kernel, curve: &Curve) -> Result<f64> {
+    Ok(curve
+        .approximate_length(k, &curve.natural_interval(), 3, false)?
+        .0)
+}
+
+/// How far a curve that bends by `bend` leaves its tangent over `length`.
+fn leaves_tangent(bend: f64, length: f64) -> f64 {
+    0.5 * bend.abs() * length * length
+}
+
 /// (not upstream, #16003) The turn about `normal` from curve `before` to `after`, each with the
 /// sense it is run along, at the corner where one runs into the other: in (-pi, pi), and pi or
 /// -pi at a tip, where `after` runs back beside `before` within the angle a corner counts from.
@@ -820,13 +832,9 @@ fn corner_turn(
     if angle.abs() < PI - EFF_ZERO_SQRT {
         return Ok(Some(angle));
     }
-    let long = |c: &Curve| -> Result<f64> {
-        Ok(c.approximate_length(k, &c.natural_interval(), 3, false)?.0)
-    };
-    let shorter = min2(long(before)?, long(after)?);
+    let shorter = min2(rough_length(k, before)?, rough_length(k, after)?);
     let parting = bend1 + bend2;
-    // (how far a curve that bends by `parting` leaves its tangent over that length)
-    if !(0.5 * parting.abs() * shorter * shorter > tol) {
+    if !(leaves_tangent(parting, shorter) > tol) {
         return Ok(None);
     }
     Ok(Some(if parting > 0.0 { -PI } else { PI }))
@@ -1071,14 +1079,16 @@ impl CompositeCurve {
         Ok(Self::create_offsets_of_many_curves(k, &[self], &[side], &p)?.offsets)
     }
 
-    /// (not upstream, #16003) Whether the offset of this closed profile to `side` closes a tip
-    /// (a corner where the profile turns back by half a turn) and opens no corner: then no
-    /// corner rule has a gap to fill. `tol` as [`corner_turn`]'s.
+    /// (not upstream, #16003) Whether the offset of this closed profile to `side` opens no corner,
+    /// so that no corner rule has a gap to fill, and closes one where a curve ends that is not
+    /// straight: that corner moves along a curve as the offset grows. A curve is straight that
+    /// leaves its tangent by no more than `tol` over its length, and a tip is told as
+    /// [`corner_turn`] tells it.
     ///
     /// # Errors
     ///
     /// Those of the evaluations and angles at the corners.
-    pub(crate) fn closes_a_tip(
+    pub(crate) fn closes_curved_corners_only(
         &self,
         k: &Kernel,
         normal: Vec3,
@@ -1090,22 +1100,28 @@ impl CompositeCurve {
             OffsetDirection::RightHandSide => -1.0,
             OffsetDirection::BothSides | OffsetDirection::Unknown => return Ok(false),
         };
-        let mut tip = false;
-        let mut before = self.segments.last();
-        for after in &self.segments {
-            let Some(b) = before.replace(after) else {
+        let mut curved = false;
+        let mut last = self.segments.last();
+        for segment in &self.segments {
+            let Some(before) = last.replace(segment) else {
                 return Ok(false);
             };
-            let (b, a) = ((&b.curve, b.same_sense), (&after.curve, after.same_sense));
-            let Some(turn) = corner_turn(k, normal, b, a, tol)? else {
+            let before = (&before.curve, before.same_sense);
+            let after = (&segment.curve, segment.same_sense);
+            let Some(turn) = corner_turn(k, normal, before, after, tol)? else {
                 return Ok(false);
             };
             if toward * turn < -EFF_ZERO_SQRT {
                 return Ok(false);
             }
-            tip |= turn.abs() >= PI - EFF_ZERO_SQRT;
+            if toward * turn > EFF_ZERO_SQRT {
+                for ((curve, sense), ends) in [(before, true), (after, false)] {
+                    let (_, bend) = run_at_end(k, normal, curve, sense, ends)?;
+                    curved |= leaves_tangent(bend, rough_length(k, curve)?) > tol;
+                }
+            }
         }
-        Ok(tip)
+        Ok(curved)
     }
 
     /// `CreateOffsetsOfManyCurves`: the simultaneous offset of `curves` at

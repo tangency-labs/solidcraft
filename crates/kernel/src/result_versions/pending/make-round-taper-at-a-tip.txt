@@ -1,1 +1,1 @@
-make: a taper with round corners builds where the outline runs to a tip, and leaning in it meets there along its curved seam, where the solid came out slightly too large with a straight one (#16003)
+make: a taper with round corners builds where the outline runs to a tip; where a corner beside an arc closes and none opens, its two walls meet along their curved seam, where a straight one made the solid slightly too large or too small (#16003)
