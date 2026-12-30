@@ -1,5 +1,6 @@
 //! Reviewable sketch-plane rebinding. Saved lost planes are repair guides, never model geometry.
 
+use crate::dialogs::attachment::{self as placement, Form, Reference};
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Control, Field};
 use cad_values::{Plane, Vec3};
@@ -63,6 +64,9 @@ pub struct Draft {
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
+    saved: Option<Box<Form>>,
+    local: Option<Box<Form>>,
+    pub(crate) attachment_pick: Option<usize>,
     /// The face or plane the sketch is built on now, as the view lights it until a new plane is
     /// chosen (#30297). Found again only when the design changes ([`Draft::current_at`]).
     current: Vec<Sel>,
@@ -79,7 +83,18 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
+        let saved = app.session.doc.feature(sketch).and_then(|feature| {
+            let FeatureKind::Sketch { plane: PlaneRef::Attached { attachment, .. }, .. } = &feature.kind else { return None };
+            let frame = author_path
+                .as_deref()
+                .and_then(|path| EmbossFace::component_frame(&app.session.placed_document(), feature.component, path).ok())
+                .unwrap_or_else(|| crate::dialogs::feature_frame(&app.session, feature.component));
+            Some(Box::new(Form::from_saved(&app.session, attachment, &frame)))
+        });
         Self {
+            local: saved.clone(),
+            saved,
+            attachment_pick: None,
             sketch,
             candidate: None,
             label: String::new(),
@@ -94,17 +109,35 @@ impl Draft {
     }
 
     fn choose(&mut self, plane: Value, label: String) {
+        self.attachment_pick = None;
         self.candidate = Some(plane);
         self.label = label;
         self.error = None;
     }
 
     pub fn commands(&self, doc: &Document) -> Option<Vec<(String, Value)>> {
-        let plane = self.candidate.as_ref()?;
-        let mut params = json!({"sketch":self.sketch,"plane":plane});
+        let mut params = json!({"sketch":self.sketch});
+        if self.local != self.saved {
+            params["attachment"] = match &self.local {
+                Some(form) => {
+                    let value = form.value(doc);
+                    if value.is_null() {
+                        return None;
+                    }
+                    value
+                }
+                None => Value::Null,
+            };
+        }
         if let Some(path) = &self.author_path {
             params["author_path"] = json!(path);
         }
+        let Some(plane) = self.candidate.as_ref() else {
+            // A local edit keeps the exact support. Flip and offset describe a new plane only.
+            return (self.local != self.saved && self.flip == Flip::Auto && self.offset.trim().is_empty())
+                .then(|| vec![("sketch.redefine".into(), params)]);
+        };
+        params["plane"] = plane.clone();
         if !is_face(plane)
             && let Some(flip) = self.flip.param()
         {
@@ -116,6 +149,39 @@ impl Draft {
             params["offset"] = json!(crate::length_input::expression(doc, offset, Kind::Length));
         }
         Some(vec![("sketch.redefine".into(), params)])
+    }
+
+    fn take_selection(&mut self, app: &SolveApp) {
+        let Some(index) = self.attachment_pick else {
+            let picked = picked_plane(app);
+            if picked != self.taken {
+                self.taken.clone_from(&picked);
+                if let Some((plane, label)) = picked.as_ref().and_then(|selection| pick(app, selection)) {
+                    self.choose(plane, label);
+                }
+            }
+            return;
+        };
+        let picked = app.session.selection.last();
+        if picked == self.taken.as_ref() {
+            return;
+        }
+        self.taken = picked.cloned();
+        let (Some(item), Some(form)) = (picked, &mut self.local) else { return };
+        let item = match item {
+            Sel::ExternalSketchPoint { sketch, id } => Sel::SketchPoint { id: format!("{sketch}:{id}") },
+            Sel::ExternalSketchCurve { sketch, id } if index == 1 => Sel::SketchCurve { sketch: Some(*sketch), id: id.clone() },
+            Sel::Axis { .. } | Sel::Edge { .. } | Sel::SketchCurve { .. } if index == 1 => item.clone(),
+            item if crate::selection::is_point(item) => item.clone(),
+            _ => return,
+        };
+        match Reference::pick(app, index, &item) {
+            Ok(reference) => {
+                form.refs[index] = Some(reference);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
     }
 
     pub fn choose_saved_fixed(&mut self, app: &SolveApp, world: Plane) -> Result<(), String> {
@@ -170,6 +236,7 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
             PlaneRef::Offset { base: b, .. }
             | PlaneRef::Flipped { base: b, .. }
             | PlaneRef::AtAngle { base: b, .. }
+            | PlaneRef::Attached { base: b, .. }
             | PlaneRef::ThroughPoint { base: b, .. } => base = b.as_ref(),
             _ => break,
         }
@@ -315,6 +382,7 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
             PlaneRef::Offset { base: b, distance } => {
                 tr!("sketch_panel.plane_offset", plane = &base(b), distance = &crate::length_input::stored(doc, distance.as_str()))
             }
+            PlaneRef::Attached { base: b, .. } => base(b),
             PlaneRef::AtAngle { base: b, angle, .. } => tr!("sketch_panel.plane_angle", plane = &base(b), angle = angle),
             PlaneRef::Flipped { base: b, .. } => tr!("sketch_panel.plane_flipped", plane = &base(b)),
             // A face a sketch is attached to: its body, and the placement holding it when the body
@@ -369,14 +437,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let mut draft = app.tree.redefine_draft.take().filter(|draft| draft.sketch == sketch).unwrap_or_else(|| Draft::new(app, sketch));
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let name = app.session.doc.feature(sketch).map(|feature| feature.name.as_str()).unwrap_or("Sketch");
-    // A face or plane picked in the view while the panel is open fills the Plane field (#12540).
-    let picked = picked_plane(app);
-    if picked != draft.taken {
-        draft.taken.clone_from(&picked);
-        if let Some((plane, label)) = picked.as_ref().and_then(|selection| pick(app, selection)) {
-            draft.choose(plane, label);
-        }
-    }
+    draft.take_selection(app);
     let mut apply = false;
     let mut cancel = false;
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
@@ -407,8 +468,14 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, card_room, side, frame);
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: &title };
-    let host =
-        ToolHost::new(panel, header, ToolActions::confirm(draft.candidate.is_some() && app.preview.error.is_none()), "sc_redefine", moved, docked);
+    let host = ToolHost::new(
+        panel,
+        header,
+        ToolActions::confirm(draft.commands(&app.session.doc).is_some() && app.preview.error.is_none()),
+        "sc_redefine",
+        moved,
+        docked,
+    );
     let mut painted = false;
     let response = host.panel.window(ctx).show(ctx, |ui| {
         painted = ui.is_visible() && !ui.is_sizing_pass();
@@ -461,7 +528,8 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
     let name = app.session.doc.feature(sketch).map(|feature| feature.name.as_str()).unwrap_or("Sketch");
     let selected = app.session.selection.iter().find(|selection| matches!(selection, Sel::Face { .. })).cloned();
     const HELP: &str = "Choose a new plane. Sketch geometry and dimensions stay unchanged in its two-dimensional coordinates.";
-    render(host, [Field::hint("tool", solidcraft_ui_text::tr_label(HELP))]);
+    let help = if draft.local.is_some() && draft.candidate.is_none() { tr!("attachment.keep") } else { solidcraft_ui_text::tr_label(HELP) };
+    render(host, [Field::hint("tool", help)]);
     let saved_plane = match &status {
         // Where the sketch is, in the words the other planes get: "A face of Body1, offset by
         // 10 mm" (#30297), instead of the body and its placement path.
@@ -517,6 +585,7 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
             render(host, [Field::hint("author", &tr!("sketch_panel.author", path = &path_label(app, path)))]);
         }
     }
+    local_fields(app, draft, host);
     let filled = draft.candidate.is_some();
     let text = if filled { draft.label.as_str() } else { tr!("dialog.select") };
     let (mut pick_plane, mut clear) = (false, false);
@@ -527,7 +596,7 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
             Control::Pick {
                 label: "Plane",
                 text,
-                active: true,
+                active: draft.attachment_pick.is_none(),
                 filled,
                 tip: solidcraft_ui_text::tr_label(HELP),
                 clear_tip: "",
@@ -537,8 +606,18 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
             },
         )],
     );
-    if pick_plane && let Some((plane, label)) = draft.taken.as_ref().and_then(|selection| pick(app, selection)) {
-        draft.choose(plane, label);
+    if clear {
+        draft.candidate = None;
+        draft.label.clear();
+        draft.error = None;
+        draft.taken = picked_plane(app);
+    }
+    if pick_plane {
+        draft.attachment_pick = None;
+        draft.taken = picked_plane(app);
+        if let Some((plane, label)) = draft.taken.as_ref().and_then(|selection| pick(app, selection)) {
+            draft.choose(plane, label);
+        }
     }
     for plane in crate::prefs::OriginPlaneNames::PLANES {
         let label = app.preferences.origin_plane_names.label(plane);
@@ -617,6 +696,55 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
     }
     if let Some(error) = draft.error.as_ref().or(app.preview.error.as_ref()) {
         render(host, [Field::error_status("error", error)]);
+    }
+}
+
+fn local_fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody) {
+    let enabled = placement::enabled(host, draft.local.is_some());
+    if enabled != draft.local.is_some() {
+        draft.local = enabled.then(|| draft.saved.clone().unwrap_or_default());
+        draft.attachment_pick = None;
+        draft.taken = picked_plane(app);
+        draft.error = None;
+    }
+    let Some(form) = &mut draft.local else { return };
+    for (index, (id, label)) in [("attachment_origin", tr!("ui.origin")), ("attachment_direction", tr!("ui.direction"))].into_iter().enumerate() {
+        let slot = &mut form.refs[index];
+        let text = slot.as_ref().map(|reference| match &reference.item {
+            Sel::Vertex { point, .. } => crate::snap_wake::label(*point),
+            item => crate::select_other::label(app, item),
+        });
+        let (mut pick, mut clear) = (false, false);
+        render(
+            host,
+            [Field::control(
+                id,
+                Control::Pick {
+                    label,
+                    text: text.as_deref().unwrap_or(tr!("dialog.select")),
+                    active: draft.attachment_pick == Some(index),
+                    filled: slot.is_some(),
+                    tip: tr!("attachment.help"),
+                    clear_tip: tr!("ui.clear"),
+                    handles: [&format!("dialog:{id}"), &format!("dialog:clear_{id}")],
+                    pick: &mut pick,
+                    clear: &mut clear,
+                },
+            )],
+        );
+        if clear {
+            *slot = None;
+            draft.error = None;
+        }
+        if pick || clear {
+            draft.attachment_pick = Some(index);
+            draft.taken = app.session.selection.last().cloned();
+        }
+    }
+    let directed = form.refs[1].is_some();
+    form.placement(host, &app.session.doc, directed);
+    if form.value(&app.session.doc).is_null() {
+        render(host, [Field::hint("attachment_empty", tr!("attachment.empty"))]);
     }
 }
 
