@@ -15,6 +15,7 @@ use solidcraft_sketch::{
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
+use super::sketch_cut_notes as cut_notes;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{
@@ -646,6 +647,7 @@ fn release_extent(sk: &mut Sketch, ci: usize) {
             None => false,
         },
         ConstraintKind::Equal { a, b } if ends.is_some() && (a == ci || b == ci) => false,
+        ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => false,
         ConstraintKind::Midpoint { p, l } if l == ci => {
             k.kind = ConstraintKind::PointOnCurve { p, c: ci };
             true
@@ -986,18 +988,22 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(wire) = str_(p, "curve")
         && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
     {
-        let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
-        return reply(cmd, TrimResult { result: out, sketch: info, released_patterns: Vec::new(), created: None, param_warnings: Vec::new() });
+        let (out, info, warnings) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
+        return reply(
+            cmd,
+            TrimResult { result: out, sketch: info, released_patterns: Vec::new(), warnings, created: None, param_warnings: Vec::new() },
+        );
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
     if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let (ci, released) = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), live_driven.as_ref(), ci, at, cmd)?;
@@ -1009,6 +1015,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &[(cut, pieces)]);
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -1021,7 +1028,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, created: None, param_warnings: Vec::new() })
+    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, warnings, created: None, param_warnings: Vec::new() })
 }
 
 /// A trim of a projected curve that nothing crosses takes all of it, as Delete does (#8979): the
@@ -1050,7 +1057,7 @@ fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Res
     let sketch = done.get("sketch").cloned().unwrap_or(Value::Null);
     let result = TrimOutcome::Deleted { deleted: id.to_string(), offset_released: Vec::new() };
     let released_patterns = crate::params::string_list_or_default(&done, "released_patterns");
-    reply(cmd, TrimResult { result, sketch, released_patterns, created: None, param_warnings: Vec::new() }).map(Some)
+    reply(cmd, TrimResult { result, sketch, released_patterns, warnings: Vec::new(), created: None, param_warnings: Vec::new() }).map(Some)
 }
 
 /// Which family of curve an offset Trim can release: lines, or circles and arcs (round).
@@ -1813,10 +1820,11 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
@@ -1830,6 +1838,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             for gone in cuts.iter().flat_map(|(_, pieces)| pieces).filter(|p| !before_ids.contains(*p) && sk.curve_index(p).is_none()) {
                 doc.follow_split_curve(sketch, gone, &[]);
             }
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -1840,7 +1849,17 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         Ok(trims)
     })?;
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, released_patterns, dry_run: None, created: None, param_warnings: Vec::new() })
+    Ok(TrimPathResult {
+        trimmed,
+        removed,
+        skipped,
+        sketch: info,
+        released_patterns,
+        warnings,
+        dry_run: None,
+        created: None,
+        param_warnings: Vec::new(),
+    })
 }
 
 /// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
@@ -1925,16 +1944,20 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
     }
     let live_driven = measured_now(s);
     let preview = super::sketch::preview_edit(s, p, cmd, |sk, doc| {
-        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), live_driven.as_ref(), &mut Vec::new(), path, cmd)?;
-        Ok(solve_reads_only(sk, &kept).then_some(trims))
+        let watch = cut_notes::watch(sk, doc, Some(id));
+        let mut cuts = Vec::new();
+        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), live_driven.as_ref(), &mut cuts, path, cmd)?;
+        let notes = cut_notes::notes(doc, watch.as_ref(), sk, &cuts);
+        Ok(solve_reads_only(sk, &kept).then_some((trims, notes)))
     })?;
-    Ok(preview.map(|((trimmed, removed, skipped), info)| TrimPathResult {
+    Ok(preview.map(|(((trimmed, removed, skipped), warnings), info)| TrimPathResult {
         trimmed,
         removed,
         skipped,
         sketch: info,
         // A sketch with patterns is left to the scratch session ([`solve_reads_only`]).
         released_patterns: Vec::new(),
+        warnings,
         dry_run: Some(true),
         created: None,
         param_warnings: Vec::new(),
@@ -1995,16 +2018,25 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             Some(list) => list,
             None => vec![req_vec2(cmd, p, "at")?],
         };
-        let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
+        let (out, info, warnings) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
         return reply(
             cmd,
-            BreakResult { curves: out, sketch: info, released_patterns: Vec::new(), created: None, follows: None, param_warnings: Vec::new() },
+            BreakResult {
+                curves: out,
+                sketch: info,
+                released_patterns: Vec::new(),
+                warnings,
+                created: None,
+                follows: None,
+                param_warnings: Vec::new(),
+            },
         );
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
@@ -2181,13 +2213,14 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &[(cut, pieces)]);
         }
         follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, created: None, follows, param_warnings: Vec::new() })
+    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, warnings, created: None, follows, param_warnings: Vec::new() })
 }
 
 /// The end of curve `ci` at `at` that another curve also ends at or passes through: Break there
@@ -2929,7 +2962,7 @@ fn constraint_on_the_line(sk: &Sketch, ci: usize) -> Option<&'static str> {
     for c in &sk.constraints {
         let phrase = match c.kind {
             ConstraintKind::Length { l, .. } if l == ci => Some("a length dimension"),
-            ConstraintKind::Equal { a, b } if a == ci || b == ci => Some("an Equal constraint"),
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => Some("an Equal constraint"),
             ConstraintKind::Midpoint { l, .. } if l == ci => Some("a Midpoint constraint"),
             ConstraintKind::LineAngle { l, .. } if l == ci => Some("an angle dimension"),
             _ => None,
@@ -3536,10 +3569,7 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: x, .. } | ConstraintKind::Midpoint { l: x, .. } if x == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: x, .. } if x == l) || side_relation(&k.kind, l));
         if sized {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its length is held: extending or cutting it would change that")));
         }
@@ -4088,15 +4118,18 @@ fn reattach(sk: &mut Sketch, l: usize, corner: usize, np: usize) {
     }
 }
 
+/// A relation that measures the whole line before a corner cuts it back.
+pub(super) fn side_relation(k: &ConstraintKind, line: usize) -> bool {
+    matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line)
+        || matches!(*k, ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } if l == line)
+}
+
 /// Equal lengths and midpoints describe the original side, not its shortened tangent
 /// segment. Keep that side as construction geometry sharing the original corner points.
 /// Later corner cuts retain those points through `keep_corner`, so this also works when
 /// the other end is rounded in a separate command.
 fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
-    let affected = |k: &ConstraintKind| {
-        matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == line)
-    };
-    if !sk.constraints.iter().any(|k| affected(&k.kind)) {
+    if !sk.constraints.iter().any(|k| side_relation(&k.kind, line)) {
         return Ok(Vec::new());
     }
     let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else { return Ok(Vec::new()) };
@@ -4106,7 +4139,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
     }
     let mut moved = Vec::new();
     for k in &mut sk.constraints {
-        if !affected(&k.kind) {
+        if !side_relation(&k.kind, line) {
             continue;
         }
         match &mut k.kind {
@@ -4118,7 +4151,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
                     *b = support;
                 }
             }
-            ConstraintKind::Midpoint { l, .. } => *l = support,
+            ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } => *l = support,
             _ => {}
         }
         moved.push(k.id.clone());
@@ -4638,10 +4671,7 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: y, .. } | ConstraintKind::Midpoint { l: y, .. } if y == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: y, .. } if y == l) || side_relation(&k.kind, l));
         if e == 0 || other_curve || positioned || sized || sk.constraints.iter().any(|k| k.kind.refers_to_point(e)) {
             return Err(bad(cmd, format!("`{id}` must be cut back to the half circle, and its end or its length is held by other geometry")));
         }
