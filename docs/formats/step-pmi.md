@@ -78,6 +78,53 @@ Not brought in yet, each listed in `not_read`: dimensions (on the model they are
 
 A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.
 
+### Reading tables without applying them
+
+With `pmi: true`, the built-in STEP reader can also return `pmi.table_sources` in
+`file.insert_step` and `doc.open`. This is a list of source records in STEP instance number
+order. It is absent when the file has no supported table or structured text. It describes the
+source file, even when only one body was requested. These records add no model annotations
+and do not change what an export writes.
+
+Each record has an `id`, a `kind` (the long STEP name), outgoing `links` and a list of source
+ids in `referenced_by`. An empty list means no referring record was found in this result.
+Use a link's `role` and `target` to follow it. A target can also be outside the list, for
+example a part shape, unit, dimension or presentation record. The numbers belong to this
+file only. They are not persistent identifiers.
+
+| Source | What to follow |
+| --- | --- |
+| `TABLE_REPRESENTATION_ITEM` | Follow each `row` to a `ROW_REPRESENTATION_ITEM`, then its `cell` links to the items. A table's name can supply a heading. A text item carries its own `text`. |
+| `STRUCTURED_TEXT_REPRESENTATION` | Follow the items and their compositions. A block of text by itself does not establish a table or a manufacturing requirement. |
+| `DEFAULT_TOLERANCE_TABLE` | Follow `tolerance_cell` links, then each cell's `member` links. Use measure names such as `lower limit` and `upper limit`, never the positions in a set. |
+| Individual dimensions alongside defaults | A `DIMENSIONAL_CHARACTERISTIC_REPRESENTATION` links the dimension to its nominal representation. A `PLUS_MINUS_TOLERANCE` names its own dimension and range. A `TOLERANCE_VALUE` points to the individual lower and upper measures. |
+
+For a list, `ordered: true` means the links preserve its order, including missing slots.
+For a set, `ordered: false` means the order has no significance. An absent flag gives no
+ordering guarantee. Moving a row does not redirect an explicit use of that row. The reader
+reports property, representation, item, identification and document links where supplied.
+An identified use can name one item or a list or set of items. A missing reference keeps its
+slot even if another row has the same words. The reader does not reconstruct a view from a
+row number or a matching caption.
+
+A representation named `default tolerances` can carry a descriptive item named
+`tolerance class`. Its name and text are source data. Look for an explicit relationship
+between the representation and a table. Matching class names alone establish no link.
+A document or other external target is identified by its file number only.
+
+A supported length or angle gives its original `measure` with `quantity`, `value`, `unit_id`
+and `unit` (for example `MILLIMETRE`). A conversion-based unit uses its stated name. No
+conversion or interval selection is made. For example, two ranges meeting at 10 mm do not
+say which includes 10 mm. Two sizes of 12 mm can have different ids. An individual ±0.05 mm
+on one of them stays with that id, even when the table says ±0.2 mm.
+
+Check `problem` on both the record and its links. A dangling reference keeps its target
+number, a missing slot has no target, and a duplicate id is ambiguous. A missing or
+unsupported unit cannot supply a numeric result. Source records are evidence, not a check
+that a table is complete, non-overlapping or applicable. If the reader exceeds 4,096 records,
+16,384 links or 1 MiB of copied text, it omits the entire list and explains why in
+`pmi.not_read`. Other PMI and the imported bodies are unaffected.
+
 ## Review the text of a drawn annotation
 
 Import without `split_to_files` to review annotations, because the linked design created by a split does not retain the original STEP text. After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.

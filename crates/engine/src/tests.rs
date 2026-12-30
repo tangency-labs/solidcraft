@@ -3801,6 +3801,7 @@ mod short_trim_saved;
 mod sketch_line_beside_a_projected_edge;
 mod slope_foot_round_saved;
 mod slot_across_two_breaks_refused_saved;
+mod slot_under_a_leaning_tool_saved;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
@@ -3810,6 +3811,7 @@ mod spline_corner_side_saved;
 mod split_copies;
 mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
+mod split_part_passed_by_saved;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
@@ -3824,6 +3826,7 @@ mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
 mod surface_pick_on_seam_saved;
 mod surface_sweep_corner_saved;
+mod sweep_beside_short_piece_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -3844,6 +3847,7 @@ mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
+mod uprights_between_unequal_rims_saved;
 mod variable_round_of_cut_rims_saved;
 mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
@@ -8001,6 +8005,251 @@ fn saved_sections_are_kept_switched_and_saved_with_the_design() {
     assert!(!serde_json::to_string(&*again.doc).unwrap().contains("saved_sections"));
 }
 
+/// A box in one step is the section its three slices make one by one (#39286): the block 60 x 40 x
+/// 30 shows the same 20 x 10 x 10 mm of itself, whose six cut faces are 1000 mm². It is one step of
+/// the undo history, a section of its own to save, and the design opened again shows it.
+#[test]
+fn a_section_box_is_its_three_slices_in_one_step() {
+    let block = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+        s
+    };
+    let (mut s, mut by_slices) = (block(), block());
+    run(&mut by_slices, "inspect.section", json!({"plane": "YZ", "at": 30, "slice": 20}));
+    run(&mut by_slices, "inspect.section", json!({"plane": "XZ", "at": 20, "slice": 10, "add": true}));
+    let third = run(&mut by_slices, "inspect.section", json!({"plane": "XY", "at": 15, "slice": 10, "add": true}));
+    let (steps, doc) = (s.undo.len(), s.doc.clone());
+    let made = run(&mut s, "inspect.section", json!({"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}));
+    let size = json!({"min": [20.0, 15.0, 10.0], "max": [40.0, 25.0, 20.0], "size": [20.0, 10.0, 10.0]});
+    assert_eq!((&made["box"], &made["section"]), (&size, &Value::Null), "{made}");
+    assert_eq!(s.section_state(), by_slices.section_state());
+    assert_eq!((&third["box"], &third["planes"]), (&size, &made["planes"]), "three slices are recognised as a box");
+    assert_eq!(s.section_cuts().len(), 6);
+    let walls = [
+        (1, [20.0, 20.0, 15.0]),
+        (1, [40.0, 20.0, 15.0]),
+        (2, [30.0, 15.0, 15.0]),
+        (2, [30.0, 25.0, 15.0]),
+        (3, [30.0, 20.0, 10.0]),
+        (3, [30.0, 20.0, 20.0]),
+    ];
+    let area = |s: &Session| -> f64 {
+        let face = |(plane, point): (u64, [f64; 3])| cut_face_size(s, json!({"type": "cut_face", "body": "Block", "plane": plane, "point": point})).0;
+        walls.into_iter().map(face).sum()
+    };
+    assert!((area(&s) - 1000.0).abs() < 1e-6, "{}", area(&s));
+    assert!(Arc::ptr_eq(&doc, &s.doc), "the design is untouched");
+    assert_eq!(s.undo.len(), steps + 1);
+    let boxed = s.section_state();
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.section.is_empty() && s.section_slices.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.section_state(), boxed);
+
+    // Kept by name in the same step, opened again and shown, it is the same box.
+    let steps = s.undo.len();
+    run(&mut s, "inspect.section", json!({"box": {"min": [20, 15, 10], "max": [40, 25, 20]}, "save": "Seat", "hatch": false}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let mut again = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    let listed = run(&mut again, "inspect.section.list", json!({}));
+    assert_eq!((&listed["sections"][0]["name"], &listed["sections"][0]["box"]), (&json!("Seat"), &size), "{listed}");
+    let shown = run(&mut again, "inspect.section.show", json!({"section": "Seat"}));
+    assert_eq!((&shown["box"], &shown["hatch"]), (&size, &json!(false)), "{shown}");
+    assert_eq!(again.section_cuts(), s.section_cuts());
+    assert!((area(&again) - 1000.0).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.saved_sections.is_empty() && s.section_state() == boxed);
+}
+
+/// A box goes around parts by their exact size (#39286): a cylinder of diameter 20 and height 10 with 5 mm of
+/// space is 30 x 30 x 20 mm, however coarse its display mesh. Names are bodies or components with
+/// everything inside them, hidden or not; without any it goes around every visible body.
+#[test]
+fn a_section_box_goes_around_parts_with_space() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "radius": 10, "height": 10, "body_name": "Seat"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    let of = |s: &mut Session, b: Value| run(s, "inspect.section", json!({ "box": b }))["box"].clone();
+    let near = |b: &Value, min: [f64; 3], max: [f64; 3]| {
+        for (key, want) in [("min", min), ("max", max), ("size", [max[0] - min[0], max[1] - min[1], max[2] - min[2]])] {
+            for (i, w) in want.into_iter().enumerate() {
+                assert!((b[key][i].as_f64().unwrap() - w).abs() < 1e-9, "{key} {i}: {b}");
+            }
+        }
+    };
+    let seat = of(&mut s, json!({"around": ["Seat"], "space": 5}));
+    near(&seat, [85.0, -15.0, -5.0], [115.0, 15.0, 15.0]);
+    assert_eq!((&seat["around"], &seat["note"]), (&json!(["Seat"]), &Value::Null), "{seat}");
+    // One name, the usual space, and an expression in another unit.
+    assert_eq!(of(&mut s, json!({"around": "Seat"})), seat);
+    assert_eq!(of(&mut s, json!({"around": "Seat", "space": "0.5 cm"})), seat);
+    near(&of(&mut s, json!({"around": ["Seat"], "space": 0})), [90.0, -10.0, 0.0], [110.0, 10.0, 10.0]);
+    let whole = of(&mut s, json!({"space": 0}));
+    near(&whole, [0.0, -10.0, 0.0], [110.0, 20.0, 30.0]);
+    assert_eq!(whole["around"], Value::Null, "{whole}");
+    assert_eq!(of(&mut s, json!({"around": ["Seat", "Block", "Seat"], "space": 0}))["around"], json!(["Seat", "Block"]));
+    // A hidden body is no part of the whole design; named, it is measured all the same.
+    run(&mut s, "browser.visibility", json!({"items": ["Seat"], "visible": false}));
+    near(&of(&mut s, json!({"space": 0})), [0.0, 0.0, 0.0], [10.0, 20.0, 30.0]);
+    let hidden = of(&mut s, json!({"around": "Seat", "space": 0}));
+    near(&hidden, [90.0, -10.0, 0.0], [110.0, 10.0, 10.0]);
+    assert_eq!(hidden["note"], "The box contains no part.", "a hidden part does not show: {hidden}");
+    run(&mut s, "browser.visibility", json!({"items": ["Seat"], "visible": true}));
+    // A component is every body in it and in the components inside it.
+    run(&mut s, "component.create", json!({"name": "Outer"}));
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
+    near(&of(&mut s, json!({"around": "Outer", "space": 0})), [200.0, 0.0, 0.0], [310.0, 10.0, 10.0]);
+    near(&of(&mut s, json!({"around": ["Inner"], "space": 1})), [299.0, -1.0, -1.0], [311.0, 11.0, 11.0]);
+    let why = s.execute("inspect.section", &json!({"box": {"around": ["Seet"]}})).unwrap_err().to_string();
+    assert!(why.contains("Seet") && why.contains("Seat"), "{why}");
+}
+
+#[test]
+fn a_section_box_expands_repeated_and_overlapping_components_in_first_pick_order() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Outer"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Case"}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Seat"}));
+    let mut names = vec!["Seat".to_string(), "Inner".to_string(), "Outer".to_string(), "0".to_string()];
+    names.resize(10_000, "Outer".to_string());
+    let parts = s.section_box_parts(&names).unwrap();
+    assert_eq!(parts.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Seat", "Case"]);
+}
+
+#[test]
+fn a_minimum_width_section_box_still_checks_a_thousandth_inside_each_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-1, 2, 2], "length": 1.0005, "width": 6, "height": 6}));
+    let cut = |s: &mut Session, x: f64| run(s, "inspect.section", json!({"box": {"min": [x, 0, 0], "max": [x + 0.01, 10, 10]}}));
+    // The block ends at 0.0005 mm. Moving the box left by 0.001 mm takes it past the inset.
+    assert_eq!(cut(&mut s, 0.0)["box"]["note"], "The box contains no part.");
+    assert_eq!(cut(&mut s, -0.001)["box"]["note"], Value::Null);
+}
+
+/// A box that shows nothing says so (#39286), decided on the bodies' exact faces: one in a hollow
+/// or beside a round is empty although it lies within the part's own box, and one wholly inside
+/// the material is not.
+#[test]
+fn a_section_box_without_a_part_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 10, "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 10, "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 60, "width": 40, "height": 30, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [120, 10, 10], "length": 20, "width": 20, "height": 20, "operation": "cut", "targets": ["Block"]}));
+    for (min, max, empty) in [
+        ([-5, -5, 2], [5, 5, 8], true),
+        ([15, 15, 0], [20, 20, 10], true),
+        ([50, 0, 0], [60, 10, 10], true),
+        // resting on the ring's top
+        ([-20, -20, 10], [20, 20, 20], true),
+        ([14, -1, 4], [16, 1, 6], false),
+        // through the wall, with no corner of the ring inside
+        ([0, -1, 4], [30, 1, 6], false),
+        ([-30, -30, -10], [30, 30, 20], false),
+        // just the pocket, flush with its walls and floor, then a little of the floor, then just the block
+        ([120, 10, 10], [140, 30, 30], true),
+        ([120, 10, 9], [140, 30, 30], false),
+        ([100, 0, 0], [160, 40, 30], false),
+    ] {
+        let made = run(&mut s, "inspect.section", json!({"box": {"min": min, "max": max}}));
+        let note = if empty { json!("The box contains no part.") } else { Value::Null };
+        assert_eq!(made["box"]["note"], note, "{min:?} {max:?}: {made}");
+        assert_eq!(s.section.len(), 3, "it is on show either way");
+    }
+}
+
+/// A box takes all six cut planes: with `add` it is refused while the section has any, hidden or
+/// not, and without it takes their place (#39286). A side stops 0.01 mm before the opposite one,
+/// and what makes no box is refused with the section left as it was.
+#[test]
+fn a_section_box_refuses_what_makes_no_box() {
+    let mut s = Session::default();
+    let empty = s.execute("inspect.section", &json!({"box": {}})).unwrap_err().to_string();
+    assert!(empty.contains("no visible body"), "{empty}");
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "inspect.section", json!({"box": {}, "add": true}));
+    assert_eq!(s.section.len(), 3, "with no plane to join, `add` starts the section");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 5}));
+    run(&mut s, "inspect.section", json!({"hide": 1}));
+    let before = s.section_state();
+    let whole = json!({"min": [0, 0, 0], "max": [10, 10, 10]});
+    let refused = |s: &mut Session, p: Value, says: &str| {
+        let why = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(why.contains(says), "{p}: {why}");
+        assert_eq!(s.section_state(), before, "{p}");
+    };
+    refused(&mut s, json!({"box": whole, "add": true}), "A box uses all 6 cut planes. Remove the other cuts first.");
+    for (key, v) in
+        [("plane", json!("XY")), ("offset", json!(1)), ("at", json!(1)), ("flip", json!(true)), ("slice", json!(2)), ("folder", json!(true))]
+    {
+        refused(&mut s, json!({"box": whole, key: v}), &format!("without `{key}`"));
+    }
+    for key in ["replace", "remove", "hide", "show"] {
+        refused(&mut s, json!({"box": whole, key: 1}), &format!("without `{key}`"));
+    }
+    for (b, says) in [
+        (json!({"min": [0, 0, 0]}), "both `min` and `max`"),
+        (json!({"max": [0, 0, 0]}), "both `min` and `max`"),
+        (json!({"min": [0, 0, 0], "max": [10, 10, 10], "space": 5}), "either"),
+        (json!({"min": [0, 0, 0], "max": [10, 10, 10], "around": ["Block"]}), "either"),
+        (json!({"min": [0, 0, 0], "max": [10, 0.005, 10]}), "along Y"),
+        (json!({"min": [0, 0, 9], "max": [10, 10, 3]}), "along Z"),
+        (json!({"min": [0, 0, 0], "max": [1e12, 10, 10]}), "`max`"),
+        (json!({"min": "corner", "max": [10, 10, 10]}), "`min`"),
+        (json!({"space": -1}), "`space`"),
+        (json!({"space": 1e300}), "space"),
+        (json!({"space": [1]}), "`space`"),
+        (json!({"around": [1]}), "`around`"),
+        (json!({"spcae": 1}), "`spcae`"),
+        (json!([0, 0, 0]), "`box` must be"),
+        (json!("Block"), "`box` must be"),
+    ] {
+        refused(&mut s, json!({ "box": b }), says);
+    }
+    // 0.01 mm is still a box, and so is one around a sheet with no thickness and no space.
+    let made = run(&mut s, "inspect.section", json!({"box": {"min": [0, 0, 0], "max": [10, 0.01, 10]}}));
+    assert_eq!((s.section.len(), s.section_hidden.len()), (3, 0));
+    assert!((made["box"]["size"][1].as_f64().unwrap() - 0.01).abs() < 1e-9, "{made}");
+    // Moving one side by its slice leaves the others where they are, and the section is still a box.
+    run(&mut s, "inspect.section", json!({"box": whole}));
+    let moved = run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 6, "slice": 8, "replace": 2}));
+    assert_eq!((&moved["box"]["min"], &moved["box"]["max"]), (&json!([0.0, 2.0, 0.0]), &json!([10.0, 10.0, 10.0])), "{moved}");
+    let gone = run(&mut s, "inspect.section", json!({"remove": 3}));
+    assert_eq!(gone["box"], Value::Null, "two slices are no box: {gone}");
+}
+
+/// A box follows no reference: it is refused with one, it lets go of the plane it replaces, and
+/// its three planes are saved as they stand. A saved section that follows one keeps doing so.
+#[test]
+fn a_section_box_follows_no_reference() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "station", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Datum", "base": "XY", "offset": "station"}));
+    run(&mut s, "inspect.section", json!({"plane": "Datum", "follow": true, "save": "Cut"}));
+    let (before, whole) = (s.section_state(), json!({"min": [20, 15, 10], "max": [40, 25, 20]}));
+    assert_eq!(before.sources.len(), 1);
+    for (key, v) in [("follow", json!(true)), ("x_direction", json!([1, 0, 0])), ("pivot", json!([0, 0, 10]))] {
+        let why = s.execute("inspect.section", &json!({"box": whole, "save": "Box", key: v})).unwrap_err().to_string();
+        assert!(why.contains(&format!("without `{key}`")), "{why}");
+        assert_eq!(s.section_state(), before, "{key}");
+    }
+    run(&mut s, "inspect.section", json!({"box": whole, "save": "Box"}));
+    assert!(s.section_sources.is_empty(), "{:?}", s.section_sources);
+    assert!(s.doc.saved_sections[1].planes.iter().all(|p| p.attachment.is_none()));
+    let boxed = s.section.clone();
+    run(&mut s, "parameters.change", json!({"name": "station", "expression": "20 mm"}));
+    assert_eq!(s.section, boxed, "the box stays where it is");
+    assert_eq!(s.doc.saved_sections[0].planes[0].origin.z, 20.0, "the section saved before still follows");
+    // Kept under the name of the section that follows, the box takes its place, reference and all.
+    run(&mut s, "inspect.section", json!({"box": whole, "save": "Cut"}));
+    assert!(s.doc.saved_sections[0].planes.len() == 3 && s.doc.saved_sections[0].planes.iter().all(|p| p.attachment.is_none()));
+}
+
 /// Two cuts far from the origin that differ by 0.05 are told apart: only the one on show is shown.
 #[test]
 fn saved_sections_far_from_the_origin_are_told_apart() {
@@ -10661,6 +10910,56 @@ fn volumes_of(s: &Session, prefix: &str) -> Vec<f64> {
         st.bodies.iter().filter(|b| b.name.starts_with(prefix)).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
     v.sort_by(f64::total_cmp);
     v
+}
+
+/// A part of the body the curves pass by comes out once, not once for each side of the cut. The body
+/// is two blocks of 20 × 10 × 10 that do not touch.
+#[test]
+fn split_body_by_a_curve_beside_a_part_of_the_body_keeps_that_part_once() {
+    let ring = std::f64::consts::PI * 4.0 * 10.0;
+    for (curves, extend, want) in [
+        (vec!["ring"], true, vec![ring, 2000.0 - ring, 2000.0]),
+        (vec!["a", "b"], true, vec![500.0, 1500.0, 2000.0]),
+        (vec!["short"], false, vec![1000.0, 1000.0, 2000.0]),
+        // Across both parts, each is cut.
+        (vec!["c", "d"], true, vec![1000.0; 4]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "operation": "join", "targets": ["Two"]}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 2, "id": "ring"}));
+        for (id, a, b) in
+            [("a", [10, -5], [10, 5]), ("b", [10, 5], [30, 5]), ("short", [10, -5], [10, 15]), ("c", [10, -5], [10, 35]), ("d", [10, 35], [30, 35])]
+        {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": curves, "extend": extend}));
+        let got = volumes_of(&s, "Two");
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
+    }
+    // By a face of another body, a point on the part passed by naming the piece that keeps the name.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Two"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "join", "targets": ["Two"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [15, 5, -10], "body_name": "Pin"}));
+    run(&mut s, "solid.split_body", json!({"body": "Two", "tool": {"body": "Pin", "point": [17, 5, 15]}, "keep_name_at": [10, 25, 5]}));
+    let got = volumes_of(&s, "Two");
+    assert!(got.len() == 3 && got.iter().zip([ring, 2000.0 - ring, 2000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "by a face: {got:?}");
+    let kept = solidcraft_kernel::measure(&s.world_state().unwrap().body("Two").unwrap().body).unwrap().volume;
+    assert!(rel(kept, 2000.0) < 1e-9, "{kept}");
+    // Both pieces of a rod cut to its middle have faces of the same three, and both stay.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Rod"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, a, b) in [("a", [0, -10], [0, 0]), ("b", [0, 0], [10, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "Rod", "sketch": sk, "curves": ["a", "b"]}));
+    let (got, quarter) = (volumes_of(&s, "Rod"), std::f64::consts::PI * 62.5);
+    assert!(got.len() == 2 && got.iter().zip([quarter, 3.0 * quarter]).all(|(a, b)| rel(*a, b) < 1e-9), "a rod: {got:?}");
 }
 
 /// Split Body by sketch curves that are not one straight line (#1552, #7492): the curve, or the
@@ -21345,6 +21644,214 @@ fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
     run(&mut s, "solid.extrude", json!({"distance": "3 mm", "direction": "negative", "taper": "-45 deg", "operation": "join"}));
     assert_eq!(s.model.state().bodies.len(), 1);
     assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
+}
+
+/// An extrude To a ball asks the ball's exact box how far to run, not its display mesh (#42580). A circle of radius 4 runs to a ball of radius 10 whose centre is 20 straight above
+/// the circle's, so the post is as tall as 20 - √(100 - r²) at the radius r from its middle:
+/// ∫ 2πr (20 - √(100 - r²)) dr from 0 to 4 = 320π - 2π/3 (1000 - 84√84) mm³. On a plane that leans by the
+/// 3-4-5 triangle it is the same post, turned.
+#[test]
+fn an_extrude_to_a_ball_runs_out_by_its_exact_box() {
+    let want = 320.0 * PI - 2.0 * PI / 3.0 * (1000.0 - 84.0 * 84_f64.sqrt());
+    for (x_dir, centre, near) in [([1.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 0.0, 10.0]), ([0.8, 0.0, -0.6], [12.0, 0.0, 16.0], [6.0, 0.0, 8.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": centre, "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": [0, 1, 0]}, "name": "P"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": near, "operation": "new", "body_name": "Post"}));
+        let post = volume(&mut s) - 4000.0 * PI / 3.0;
+        assert!(rel(post, want) < 1e-6, "{x_dir:?}: {post} {want}");
+    }
+}
+
+/// A revolve To a ball turns 0.05 rad past the farthest the ball itself reaches round the axis, not
+/// its display mesh (#42580). The ball, of radius 5, has its centre 10 from the axis Z and 90° on from
+/// the profile, so it reaches 90° + asin(5/10) = 2π/3. The profile, x 2 to 18 and z -8 to 8, is larger
+/// than the ball all round, so what is kept goes on past it to the end of the turn, with the ball's
+/// room in it: (18² - 2²)/2 · 16 (2π/3 + 0.05) - 4π/3 · 5³ mm³.
+#[test]
+fn a_revolve_to_a_ball_turns_past_the_ball_itself() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -8], [18, -8], [18, 8], [2, 8]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, side * 10.0, 0], "body_name": "Ball"}));
+    let ball = volume(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [5, side * 10.0, 0], "operation": "new"}));
+    let made = volume(&mut s) - ball;
+    let want = 160.0 * 16.0 * (2.0 * PI / 3.0 + 0.05) - 500.0 * PI / 3.0;
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
+/// A revolve To a cylinder across its own start, which the profile only meets from behind, goes round to
+/// it (#42580). The cylinder, of radius 5, has its centre 10 from the axis Z at 350°, so it reaches from
+/// 320° past the start to 20°, and its seam is at 18°. At the radius r from Z it begins at
+/// 350° - acos((r² + 10² - 5²) / 20 r). The profile, x 14.7 to 14.9 and z -2 to 2, is just outside it at
+/// the start and first meets it at 341.9° to 345.3°: 4 ∫ r (350° - acos(…)) dr mm³.
+#[test]
+fn a_revolve_to_a_cylinder_across_its_start_goes_round_to_it() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let centre = 350_f64.to_radians();
+    let on = |r: f64, z: f64| [r * centre.det_cos(), side * r * centre.det_sin(), z];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": on(10.0, -6.0), "x_dir": [0, side, 0], "y_dir": [-side, 0, 0]}, "name": "C"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "C", "distance": 12, "operation": "new", "body_name": "Round"}));
+    let round = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[14.7, -2], [14.9, -2], [14.9, 2], [14.7, 2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": on(15.0, 0.0), "operation": "new"}));
+    let made = volume(&mut s) - round;
+    // Simpson's rule over 200 steps.
+    let ring = |r: f64| 4.0 * r * (centre - ((r * r + 75.0) / (20.0 * r)).det_acos());
+    let step = 0.2 / 200.0;
+    let weight = |k: u32| {
+        if k == 0 || k == 200 {
+            1.0
+        } else if k % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        }
+    };
+    let want = (0..=200).map(|k| weight(k) * ring(14.7 + step * f64::from(k))).sum::<f64>() * step / 3.0;
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
+/// A revolve To a cylinder that holds the axis makes one body: what lies past the cylinder ends just
+/// behind the profile's plane, and is not at its start (#42580). The cylinder, of radius 20, has its
+/// centre `off` from the axis. At an angle a from that centre its wall is off cos a + √(20² - off² sin² a)
+/// from the axis, so the profile, 25 wide and 4 high, is past it down to
+/// cos a = (25² + off² - 20²)/(2 · 25 off), and the volume is 4 ∫ (25² - wall²)/2 da.
+#[test]
+fn a_revolve_to_a_cylinder_round_its_axis_makes_one_body() {
+    let volume_from = |off: f64, from: f64| {
+        let end = ((225.0 + off * off) / (50.0 * off)).det_acos();
+        let step = (from - end) / 2000.0;
+        let at = |k: u32| {
+            let a = end + step * f64::from(k);
+            let wall = off * a.det_cos() + (400.0 - off * off * a.det_sin() * a.det_sin()).sqrt();
+            2.0 * (625.0 - wall * wall)
+        };
+        // Simpson's rule.
+        (0..1000).map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2)).sum::<f64>() * step / 3.0
+    };
+    // The body made with the cylinder's centre `off` from the axis, `angle` from the profile's side.
+    let made = |convention: &str, side: f64, off: f64, angle: f64| {
+        let (c, z) = (side * angle.det_cos(), angle.det_sin());
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [off * c, off * z, -40], "axis": [0, 0, 1], "radius": 20, "height": 80, "body_name": "Round"}));
+        let round = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -2], [side * 25.0, -2], [side * 25.0, 2], [0, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        // To the cylinder's point farthest from the axis.
+        let to = [(off + 20.0) * c, (off + 20.0) * z, 0.0];
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "to": to, "operation": "new", "convention": convention}));
+        assert_eq!(s.model.state().bodies.len(), 2, "{convention} {side} {off} {angle}");
+        volume(&mut s) - round
+    };
+    for (convention, side) in [("sketch_normal", 1.0), ("sketch_normal", -1.0), ("legacy_axis_start", 1.0), ("legacy_axis_start", -1.0)] {
+        // Mirrored, the centre is met after 135° one way and after 225° the other.
+        let mut both = [135_f64, 225.0].map(|a| made(convention, side, 16.0, a.to_radians()));
+        both.sort_by(f64::total_cmp);
+        for (made, from) in both.into_iter().zip([135_f64, 225.0]) {
+            let want = volume_from(16.0, from.to_radians());
+            assert!(rel(made, want) < 1e-6, "{convention} {side} {from}: {made} {want}");
+        }
+        // Here the wall is 0.1 from the axis at the start, and the piece there is kept.
+        let (made, want) = (made(convention, side, 19.9, PI), volume_from(19.9, PI));
+        assert!(rel(made, want) < 1e-6, "{convention} {side}: {made} {want}");
+    }
+}
+
+/// An older revolve To a cylinder leaves out a profile that lies inside it, and makes the others
+/// (#42580). The cylinder, of radius 20, has its centre 16 from the axis, 135° or 225° from the
+/// profiles' side, so its wall is 4 from the axis at the nearest: the profile up to 4 lies in it all the
+/// way round. The one from 10 to 25, 4 high, is past the wall from the start. The wall passes 10 where
+/// cos a = (10² + 16² - 20²)/(2 · 10 · 16) and 25 where cos a = (25² + 16² - 20²)/(2 · 25 · 16), a from the
+/// centre: the volume is 4 (25² - 10²)/2 per radian before that, and 4 ∫ (25² - wall²)/2 da between.
+#[test]
+fn an_older_revolve_to_a_cylinder_leaves_out_a_profile_inside_it() {
+    let (ten, end) = ((-44.0_f64 / 320.0).det_acos(), (481.0_f64 / 800.0).det_acos());
+    let step = (ten - end) / 2000.0;
+    let at = |k: u32| {
+        let a = end + step * f64::from(k);
+        let wall = 16.0 * a.det_cos() + (400.0 - 256.0 * a.det_sin() * a.det_sin()).sqrt();
+        2.0 * (625.0 - wall * wall)
+    };
+    // Simpson's rule.
+    let past_ten = (0..1000).map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2)).sum::<f64>() * step / 3.0;
+    let mut both = [135_f64, 225.0].map(|a| {
+        let a = a.to_radians();
+        let mut s = Session::default();
+        let base = [16.0 * a.det_cos(), 16.0 * a.det_sin(), -40.0];
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 20, "height": 80, "body_name": "Round"}));
+        let round = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -2], [4, -2], [4, 2], [0, 2]], "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -2], [25, -2], [25, 2], [10, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let to = [36.0 * a.det_cos(), 36.0 * a.det_sin(), 0.0];
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "S", "profiles": "all", "axis": "y", "to": to, "operation": "new", "convention": "legacy_axis_start"}),
+        );
+        assert_eq!(s.model.state().bodies.len(), 2, "{a}");
+        volume(&mut s) - round
+    });
+    both.sort_by(f64::total_cmp);
+    for (made, from) in both.into_iter().zip([135_f64, 225.0]) {
+        let want = 1050.0 * (from.to_radians() - ten) + past_ten;
+        assert!(rel(made, want) < 1e-6, "{from}: {made} {want}");
+    }
+}
+
+/// A revolve To a cylinder turns the same with everything leaning by the 3-4-5 triangle as upright, with
+/// its profile on either side of the axis and in either convention (#42580). The cylinder, of radius 10,
+/// has its centre 30 from the axis and 90° or 270° on, so it reaches asin(10/30) past that. The profile,
+/// 10 to 50 from the axis and 4 high, passes beside it and ends 0.05 rad past it: 90° on that is
+/// (50² - 10²)/2 · 4 (π/2 + asin(1/3) + 0.05) - 4 · 10² π = 8154.40 mm³, and 270° on 23234.05 mm³.
+#[test]
+fn a_revolve_to_a_leaning_cylinder_turns_as_an_upright_one() {
+    let section = |s: &mut Session, x: [f64; 3], up: [f64; 3], p: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": up}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[p * 10.0, 0], [p * 50.0, 0], [p * 50.0, 4], [p * 10.0, 4]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    // Which way a turn about the sketch's own axis goes, from a quarter turn: the same way from
+    // either side of the axis, the sketch's normal.
+    let quarter = |p: f64| {
+        let mut probe = Session::default();
+        section(&mut probe, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], p);
+        run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "y", "angle": "90 deg"}));
+        let m = run(&mut probe, "inspect.measure", json!({}));
+        if m["bodies"][0]["bbox"]["max"][1].as_f64().unwrap() > 1.0 { 1.0 } else { -1.0 }
+    };
+    let on = quarter(1.0);
+    assert_eq!(on, quarter(-1.0));
+    for (x, up) in [([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.8, 0.0, -0.6], [0.6, 0.0, 0.8])] {
+        for (p, convention) in [(1.0, "sketch_normal"), (-1.0, "sketch_normal"), (1.0, "legacy_axis_start"), (-1.0, "legacy_axis_start")] {
+            for (side, turn) in [(on, 0.5 * PI), (-on, 1.5 * PI)] {
+                let want = 4800.0 * (turn + (1.0_f64 / 3.0).det_asin() + 0.05) - 400.0 * PI;
+                let at = |a: f64, h: f64| [a * x[0] + h * up[0], 30.0 * side, a * x[2] + h * up[2]];
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"base": at(0.0, -10.0), "axis": up, "radius": 10, "height": 30, "body_name": "Round"}));
+                let round = volume(&mut s);
+                section(&mut s, x, up, p);
+                run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "to": at(10.0, 2.0), "operation": "new", "convention": convention}));
+                let made = volume(&mut s) - round;
+                assert!(rel(made, want) < 1e-6, "{x:?} {p} {convention} {turn}: {made} {want}");
+            }
+        }
+    }
 }
 
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),

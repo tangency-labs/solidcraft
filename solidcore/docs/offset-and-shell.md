@@ -686,7 +686,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. The exact arcs of one conic that end where the two surfaces are tangent (two
+  equal cylinders cross in two ellipses, which cross there) are then one arc
+  (`offset_geometry_creation/whole_conics.rs`), its UV curves dropped anew and their lifts proved
+  within the edge's tolerance; an edge that runs past the tangent point lies on it whole. They
+  are joined only at a tangent point the edge itself runs through: where it ends there, or
+  another edge does (two equal pipes that cross, a tee of two equal bars), the arcs stay apart.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent
@@ -762,6 +767,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   until the face is extended, and neither raises the edge by more than upstream's distance.
   Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
   own distance, as any trim does, and the edge spans the gap there.
+- **Beside a tangent edge already mated** an edge ends where that edge's offset does, at the
+  end that stands for the corner the two edges share (`MatchedEnds`, paired in the parameters
+  when the offset edges are matched to the input's). The far corner can lie on the curve too,
+  where the face between them is a lens whose offset is empty. Where no end stands for the
+  shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
@@ -1210,7 +1220,14 @@ blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFaces
 back on the edges its removal made. Its two faces can also meet along an edge it was never on (a notch
 cuts a rim into two stretches, one of them rounded): that edge, known by its curve from before the
 removal, stays sharp (`sharp_edges_of`, solidcraft#38796), and a blend that ends part way along such
-an edge is refused. A named
+an edge is refused. The edge a round hides can also lie past the end of a face's surface: a round
+at the foot of a wall that rolls onto the wall's own round, with no flat between them, hides where the
+ground, carried on under it, meets that round's cylinder further down. That cylinder is then carried on
+round its axis to the edge, as the same cylinder, and the round taken off exactly
+(`FilletRemoval::set_continue_cylinders`). Ground that passes the cylinder without meeting it leaves no
+such edge, and the move is refused. So is one after which the round, put back, touches that cylinder past
+where it ended before (`refuse_past_carried_ends`): the two rounds no longer meet there, and the wall
+between them would have to come back. A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
@@ -1927,9 +1944,15 @@ local operation.
 - A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
   offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
   except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
-  that face is fitted densely, which on spline patches of 20 and more knots a side takes many
-  minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
-  the face can then be refused.
+  that face is fitted. Beside such a knot its distance only halves with every division, and not at
+  all where the surface steps there: where the step keeps every division the fit makes above
+  the tolerance, or the divisions the jumps take would come to more patches than its budget
+  (`MAX_PATCHES`, `surface/surface/approximate.rs`), each patch is read from the surface on its
+  own side of the knot, a kink within the angle tolerance (the turn of a step) is turned out of the
+  fit, and the fit is refused where the fitted face, which passes midway between the two sides, is
+  read farther than twice the tolerance from one of them. Only where the fit is refused or ends
+  above the tolerance is the certified net written, and a later offset of the face can then be
+  refused.
 - A face extended by a rounding width (its neighbour smooth across the edge, so the reach between
   their offsets is rounding) leaves its net an end span whose control points coincide. A net that
   the check's internal pole test refuses is made again without such ends
