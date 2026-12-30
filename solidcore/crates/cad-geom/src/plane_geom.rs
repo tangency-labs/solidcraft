@@ -217,7 +217,7 @@ impl PlaneGeom for Plane {
         }
     }
     fn turned(&self, angle: f64) -> Plane {
-        let (s, c) = crate::det::DetMath::det_sin_cos(angle);
+        let (s, c) = angle.det_sin_cos();
         Plane {
             origin: self.origin,
             x: self.x * c + self.y * s,
@@ -1763,6 +1763,11 @@ mod swept_through_tests {
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
     }
+}
+
+#[cfg(test)]
+mod planes_lie_tests {
+    use super::*;
 
     /// A plane is one with itself moved within it, turned in it or flipped over, and not with one
     /// 1/1000 off it or turned 1/1000 rad about a line in it.
