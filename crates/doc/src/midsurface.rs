@@ -7375,15 +7375,24 @@ fn faces_first(solid: &Body, wall: &HalfWall, at: Vec3, normal: Vec3) -> Result<
 #[must_use]
 pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSide], now: &[[[f64; 3]; 2]]) -> Vec<SheetSide> {
     let faces = |[a, b]: &[[f64; 3]; 2]| Some([face_at(body, *a)?, face_at(body, *b)?]);
-    let had: HashMap<[usize; 2], SheetSide> =
-        points.iter().zip(sides).filter(|(_, side)| side.is_said()).filter_map(|(pair, side)| Some((faces(pair)?, *side))).collect();
-    now.iter()
-        .map(|pair| {
-            let Some([a, b]) = faces(pair) else { return SheetSide::Unknown };
-            let same = had.get(&[a, b]).copied().or_else(|| had.get(&[b, a]).map(|side| side.other()));
-            same.unwrap_or(SheetSide::Unknown)
-        })
-        .collect()
+    let mut had: HashMap<[usize; 2], SheetSide> = HashMap::new();
+    for (pair, side) in points.iter().zip(sides).filter(|(_, side)| side.is_said()) {
+        if let Some((pair, side)) = faces(pair).map(|pair| one_way(pair, *side)) {
+            had.entry(pair).or_insert(side);
+        }
+    }
+    now.iter().map(|pair| faces(pair).and_then(|pair| side_of(&had, pair)).unwrap_or(SheetSide::Unknown)).collect()
+}
+
+/// A pair of faces the lower number first, with `side` of it the same.
+fn one_way([a, b]: [usize; 2], side: SheetSide) -> ([usize; 2], SheetSide) {
+    if a <= b { ([a, b], side) } else { ([b, a], side.other()) }
+}
+
+/// The side of `pair` in `sides`, which hold each pair [`one_way`].
+fn side_of(sides: &HashMap<[usize; 2], SheetSide>, pair: [usize; 2]) -> Option<SheetSide> {
+    let side = *sides.get(&one_way(pair, SheetSide::Unknown).0)?;
+    Some(one_way(pair, side).1)
 }
 
 /// `built`, the sheets of `solid` made as `made` says, facing as the design saved them (`sides`, one a
@@ -7412,7 +7421,6 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         built.notes.push(format!("the side saved for {unread} of its {} sheets could not be read: check which way they face", sides.len()));
     }
     // A pair a damaged file lists twice has one sheet, which the first side said of it decides.
-    let one_way = |[a, b]: [usize; 2], side: SheetSide| if a <= b { ([a, b], side) } else { ([b, a], side.other()) };
     let mut said_of: HashMap<[usize; 2], SheetSide> = HashMap::new();
     for (pair, side) in made.asked.iter().zip(sides).filter(|(_, side)| side.is_said()) {
         let (pair, side) = one_way(*pair, *side);
@@ -7422,11 +7430,7 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
                 .push(format!("the pair of faces {pair:?} is there twice, with sides that contradict each other: check which way its sheet faces"));
         }
     }
-    let saved_side = |pair: usize| {
-        let pair = *made.asked.get(pair)?;
-        let side = *said_of.get(&one_way(pair, SheetSide::Unknown).0)?;
-        Some(if pair[0] <= pair[1] { side } else { side.other() })
-    };
+    let saved_side = |pair: usize| side_of(&said_of, *made.asked.get(pair)?);
     let mut shown: Vec<Option<SheetSide>> = vec![None; sides.len()];
     // The pairs of closed bodies.
     let mut outward: HashSet<usize> = HashSet::new();
