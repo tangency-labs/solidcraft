@@ -1285,7 +1285,15 @@ form_case!(revolve, "solid.revolve", ["Angle", "Direction", "Type"]);
 form_case!(shell, "solid.shell", ["Thickness", "Direction"]);
 form_case!(draft, "solid.draft", ["Angle"]);
 form_case!(dogbone, "solid.dogbone", ["Bit diameter", "Style", "Largest angle"]);
-form_case!(move_edge, "solid.move_edge", ["X Distance", "Y Distance", "Z Distance"]);
+/// The window starts with three distances of 0, which move nothing: one is typed first.
+#[test]
+fn move_edge() {
+    check_form_with("solid.move_edge", &["X Distance", "Y Distance", "Z Distance"], &[], |d| {
+        if let Kind::MoveEdge(k) = &mut d.kind {
+            k.translate[0] = "0.2".into();
+        }
+    });
+}
 form_case!(
     living_hinge,
     "solid.living_hinge",
