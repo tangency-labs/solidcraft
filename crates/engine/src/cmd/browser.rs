@@ -1515,9 +1515,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 10_000)
             .ok_or_else(|| bad(cmd, "`tree_folders` must list 1..10000 browser folder or group keys"))?;
+        // A script recorded up to 0.77.0 names one weld's symbol by a folder key.
+        let (symbols, keys): (Vec<&Value>, Vec<&Value>) =
+            keys.iter().partition(|k| !contents && !isolate && k.as_str().and_then(solidcraft_doc::weld_symbol_key).is_some());
         // Every key is checked before anything changes.
         let keys: Vec<String> = keys
-            .iter()
+            .into_iter()
             .map(|k| {
                 k.as_str().filter(|k| tree_folder_key(k)).map(str::to_string).ok_or_else(|| {
                     bad(cmd, "a browser folder or group key is `<c0 | o:ids>/<folder | g<group id>>`, such as `c0/bodies` or `o:4/g7`")
@@ -1541,6 +1544,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             shown.extend(keys.iter().filter_map(|key| crate::origins::folder_path(key)));
             if shown.len() > crate::origins::MAX_SHOWN {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
+            }
+        }
+        for id in symbols.into_iter().filter_map(Value::as_str).filter_map(solidcraft_doc::weld_symbol_key) {
+            s.visibility.hidden_weld_symbols.retain(|h| *h != id);
+            if !visible && s.doc.welds.iter().any(|w| w.id == id) {
+                s.visibility.hidden_weld_symbols.push(id);
             }
         }
         for k in &keys {

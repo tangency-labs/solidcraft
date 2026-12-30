@@ -9466,6 +9466,12 @@ impl Visibility {
     }
 }
 
+/// The weld whose symbol the folder key `key` stood for up to 0.77.0: `c0/annotations/welds/<weld id>`. It is in
+/// [`Visibility::hidden_weld_symbols`] now.
+pub fn weld_symbol_key(key: &str) -> Option<u64> {
+    key.strip_prefix("c0/annotations/welds/")?.parse().ok()
+}
+
 impl Visibility {
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
@@ -9804,6 +9810,12 @@ impl Document {
     pub fn take_visibility(&mut self) -> Visibility {
         let mut view = std::mem::take(&mut self.visibility);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
+        // Up to 0.77.0 the browser hid one weld's symbol by a folder key of its own.
+        for id in view.hidden_folders.extract_if(.., |key| weld_symbol_key(key).is_some()).filter_map(|key| weld_symbol_key(&key)) {
+            if !view.hidden_weld_symbols.contains(&id) {
+                view.hidden_weld_symbols.push(id);
+            }
+        }
         view
     }
 

@@ -552,7 +552,7 @@ pub(crate) fn follow(s: &mut Session, before: &Document, was: &ModelState) -> Re
     }
     for Shift { joint, point, z, x, .. } in shifts {
         if let Some(joint) = s.doc_mut().assembly.joints.iter_mut().find(|j| j.id == joint) {
-            joint.a.snap = Snap::Point { point, z: Some(z), x };
+            joint.a.snap = Snap::Point { point, z: Some(z), x, slot_faces: None };
         }
     }
     s.refresh();
@@ -613,7 +613,7 @@ fn shifts(s: &Session, before: &Document, was: &ModelState) -> Vec<Shift> {
                 let (_, occurrence, _) = new.get(ring.body.as_deref()?)?;
                 let joint = seat_joint(s, *occurrence)?;
                 let joint = s.doc.assembly.joints.iter().find(|j| j.id == joint)?;
-                let Snap::Point { point, z: Some(z), x } = &joint.a.snap else { return None };
+                let Snap::Point { point, z: Some(z), x, slot_faces: None } = &joint.a.snap else { return None };
                 // (set out anew by the command itself)
                 before.assembly.joints.iter().find(|j| j.id == joint.id && j.a == joint.a)?;
                 let ((name, _, stood), (source, _, stands)) = (old.get(a.body.as_deref()?)?, new.get(b.body.as_deref()?)?);

@@ -1062,7 +1062,7 @@ impl JsonSchema for PlacementPaths {
     }
 }
 
-/// A browser folder or group key, as `tree_folder_key` reads one.
+/// A browser folder or group key, as `tree_folder_key` reads one, or one weld's symbol by its key up to 0.77.0.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeFolderKeys(pub Vec<String>);
 
@@ -1074,7 +1074,7 @@ impl<'de> Deserialize<'de> for TreeFolderKeys {
         };
         list.into_iter()
             .map(|k| match k {
-                Value::String(k) if crate::cmd::browser::tree_folder_key(&k) => Some(k),
+                Value::String(k) if crate::cmd::browser::tree_folder_key(&k) || solidcraft_doc::weld_symbol_key(&k).is_some() => Some(k),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()

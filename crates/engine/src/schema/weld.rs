@@ -2516,6 +2516,27 @@ mod tests {
         assert!(!s.welds_folder_hidden() && s.visibility.hidden_folders.is_empty(), "no folder is left to show");
     }
 
+    /// Up to 0.77.0 the browser's eye hid one weld's symbol by the folder key `c0/annotations/welds/<weld id>`. A design
+    /// saved so opens with that symbol hidden and the key gone, unchanged since it was saved; a script with the key runs.
+    #[test]
+    fn a_weld_symbol_hidden_by_its_old_folder_key_stays_hidden() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let params = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let id = s.execute("weld.create", &params).unwrap()["id"].as_u64().unwrap();
+        let key = format!("c0/annotations/welds/{id}");
+        let view = crate::Visibility { hidden_folders: vec![key.clone(), "c0/sketches".into()], ..Default::default() };
+        let mut opened = Session::new(crate::as_saved(&s.doc, &view, &s.dimension_values).into_owned());
+        let hidden = |s: &Session| (s.visibility.hidden_weld_symbols.clone(), s.visibility.hidden_folders.clone());
+        assert_eq!(hidden(&opened), (vec![id], vec!["c0/sketches".to_string()]));
+        assert!(!opened.visibility_differs(), "opening it is no change to save");
+        opened.execute("weld.symbol.visibility", &json!({"ids":[id],"visible":true})).unwrap();
+        assert_eq!(hidden(&opened).0, Vec::<u64>::new(), "its eye shows it again");
+        for (visible, now) in [(false, vec![id]), (true, vec![])] {
+            let reply = s.execute("browser.visibility", &json!({"tree_folders":[&key],"visible":visible})).unwrap();
+            assert_eq!((hidden(&s), &reply["changed"]), ((now, vec![]), &json!(1)));
+        }
+    }
+
     /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
     /// what is already so adds none; hidden ids save in the design's visibility list only while it
     /// is not empty; bad lists are refused.

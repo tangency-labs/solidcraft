@@ -5640,7 +5640,14 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
     // One weld's symbol goes by weld.symbol.visibility, its beads by a key of the Welds folder (W124).
-    let wrong = ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames", "c0/annotations/welds/3", "c0/welds/x"];
+    let wrong = [
+        "c0/annotations/widgets",
+        "c0/annotations/frames/x",
+        "o:4/annotations/frames",
+        "c0/annotations/welds/x",
+        "c0/annotations/frames/3",
+        "c0/welds/x",
+    ];
     for key in wrong {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
