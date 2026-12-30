@@ -3866,12 +3866,16 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
 }
 
 /// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
-/// faces its links outline (a face extrude's sketch), and no sketch projects its curves.
+/// faces its links outline (a face extrude's sketch), and no sketch projects its curves. A thin
+/// extrude always names them: its sides are called after the curves of its outline.
 pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
     doc.features.iter().filter(|g| g.id != id).all(|g| {
         if let crate::FeatureKind::Sketch { sketch, .. } = &g.kind
             && sketch.links.iter().any(|l| source_sketches(&l.source).is_ok_and(|ids| ids.contains(&id)))
         {
+            return false;
+        }
+        if matches!(&g.kind, crate::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == id) {
             return false;
         }
         let refs = g.kind.input_sketches().into_iter().filter(|s| *s == id).count();

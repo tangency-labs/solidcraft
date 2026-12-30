@@ -259,6 +259,33 @@ fn a_wall_along_curves_stores_no_profile() {
     close(volume(&mut s), 16.0 * 10.0);
 }
 
+/// #44879: a line drawn across the picked rectangle cuts it in two. The wall keeps to the outline
+/// of both pieces together, the rectangle that was picked, and says what it took, as a solid
+/// extrude of the same pick does.
+#[test]
+fn an_outline_wall_says_when_its_profile_is_cut_in_two() {
+    let mut s = Session::default();
+    rectangles(&mut s, false);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Path", "profiles": [1], "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Path", "profiles": [1], "distance": 10, "operation": "new", "name": "Solid"}));
+    let warning = |s: &Session, name: &str| s.model.result(s.doc.find_feature(name).unwrap().id).unwrap().warning.clone().unwrap_or_default();
+    assert_eq!([warning(&s, "Wall"), warning(&s, "Solid")], ["", ""]);
+    // The wall's 16 mm² and the whole rectangle's 24 mm², 10 high.
+    close(volume(&mut s), 160.0 + 240.0);
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[22, 0], [22, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_errors(&s, "cut in two");
+    close(volume(&mut s), 160.0 + 240.0);
+    let says = warning(&s, "Wall");
+    assert!(says.contains("is cut by another curve now; using the 2 pieces inside it"), "{says}");
+    assert_eq!(says, warning(&s, "Solid"));
+}
+
 /// The sketch `Path` with a 2 x 3 rectangle, a 4 x 6 one from (20, 0) and, for `third`, a 10 x 20
 /// one from (40, 0): the curves of the first.
 fn rectangles(s: &mut Session, third: bool) -> Vec<String> {

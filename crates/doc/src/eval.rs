@@ -12013,10 +12013,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         hash_placement(&owner_in_lca, &mut h);
         has_captured_profile = true;
     } else {
-        // Thin extrudes skip `profile_sels` (they follow curves, not profiles) yet still map
-        // their sketch through `constructor_profile_in_frame`.
+        // A thin extrude along curves skips `profile_sels` (it follows no profile) yet still maps
+        // its sketch through `constructor_profile_in_frame`.
         let thin_extrude = match &f.kind {
-            FeatureKind::Extrude { sketch, thin: Some(_), .. } => Some(sketch.0),
+            FeatureKind::Extrude { sketch, thin: Some(thin), .. } if !thin.outline => Some(sketch.0),
             _ => None,
         };
         for sketch in f.kind.profile_sels().into_iter().map(|(s, _)| s).chain(thin_extrude) {
@@ -15629,9 +15629,8 @@ impl Model {
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
-                    let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                     for (sketch, sel) in f.kind.profile_sels() {
-                        if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
+                        if let Some(ss) = state.sketch(sketch) {
                             for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                                 append_warning(&mut warning, note);
                             }
