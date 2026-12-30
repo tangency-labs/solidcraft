@@ -2760,6 +2760,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         tolerance: 0.01,
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     });
     let before = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);

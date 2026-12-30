@@ -1,1 +1,0 @@
-blend: a chamfer whose last step along a rim is cut short at the edge of a face, such as on a notched ring at a few sizes, keeps its size all along, where it came out up to about twice too large without a message (#42199)

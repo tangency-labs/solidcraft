@@ -125,6 +125,11 @@ pub struct State {
     pub(crate) sheet_selection: std::collections::HashMap<(u64, u64), u64>,
     pub(crate) sheet_picks: std::collections::HashMap<(u64, u64), Vec<solidcraft_engine::Sel>>,
     selection_sheet: Option<(u64, u64)>,
+    /// The drawings, by session and id, whose projection was compared with the default since their
+    /// design was opened: each is spoken of once (#32695).
+    pub(crate) projection_seen: std::collections::HashSet<(u64, u64)>,
+    /// Those of them whose notice wasn't closed yet, in the order they were shown.
+    projection_notices: Vec<(u64, u64)>,
 }
 
 pub fn active(app: &SolveApp) -> bool {
@@ -420,7 +425,55 @@ pub fn reset_document(app: &mut SolveApp) {
     if active(app) {
         app.ui.tab = "MODEL".into();
     }
-    app.drawing_workspace = State::default();
+    let uid = app.session.uid;
+    let (mut projection_seen, mut projection_notices) =
+        (std::mem::take(&mut app.drawing_workspace.projection_seen), std::mem::take(&mut app.drawing_workspace.projection_notices));
+    projection_seen.retain(|(session, _)| *session != uid);
+    projection_notices.retain(|(session, _)| *session != uid);
+    app.drawing_workspace = State { projection_seen, projection_notices, ..State::default() };
+}
+
+/// What to say of a drawing whose projection isn't the one of your new drawings; `None` when they
+/// match or `Prefs::warn_other_projection` is off.
+fn other_projection(app: &SolveApp, drawing: &solidcraft_engine::doc::drawing::Drawing) -> Option<String> {
+    use solidcraft_engine::geom::cell::Projection;
+    if !app.preferences.warn_other_projection || drawing.projection == app.preferences.default_projection {
+        return None;
+    }
+    Some(match drawing.projection {
+        Projection::First => tr!(app, "drawing.other_projection_first", drawing = &drawing.name),
+        Projection::Third => tr!(app, "drawing.other_projection_third", drawing = &drawing.name),
+    })
+}
+
+/// Says once, when a sheet of a drawing is first shown after its design or drawing file is opened,
+/// that its projection isn't the one of your new drawings (`Prefs::warn_other_projection`, #32695),
+/// in whichever view the sheet is. A drawing made here isn't spoken of.
+pub(crate) fn say_other_projection(app: &mut SolveApp, ctx: &egui::Context, drawing: &solidcraft_engine::doc::drawing::Drawing) {
+    let key = (app.session.uid, drawing.id);
+    if !app.preferences.warn_other_projection || !app.drawing_workspace.projection_seen.insert(key) {
+        return;
+    }
+    if let Some(text) = other_projection(app, drawing) {
+        app.messages.push(&text, false, crate::now_ms());
+        app.drawing_workspace.projection_notices.push(key);
+        ctx.request_repaint();
+    }
+}
+
+fn projection_notice_key((session, drawing): (u64, u64)) -> String {
+    format!("other_projection:{session}:{drawing}")
+}
+
+/// The notices about the design's drawings, by their keys. They are kept apart from the status
+/// message, so that no later message takes their place: each stays until it is closed.
+pub(crate) fn projection_notices(app: &SolveApp) -> Vec<(String, String)> {
+    let here = app.drawing_workspace.projection_notices.iter().filter(|(session, _)| *session == app.session.uid);
+    here.filter_map(|key| Some((projection_notice_key(*key), other_projection(app, app.session.doc.drawing(key.1)?)?))).collect()
+}
+
+pub(crate) fn close_projection_notice(app: &mut SolveApp, id: &str) {
+    app.drawing_workspace.projection_notices.retain(|key| id.rsplit('/').next() != Some(projection_notice_key(*key).as_str()));
 }
 
 /// A command in hand, excluding the inspector that simply follows selection.
@@ -2399,6 +2452,74 @@ mod tests {
         let first = h.app.session.drawing("test").unwrap().sheets[0].id;
         assert_eq!(active_sheet(&h.app), Some(first), "on its first sheet");
         assert!(crate::scenario::handle_at("drawing:first:standard").is_none(), "not the new-drawing page");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With the option on, a drawing whose projection isn't the default's is spoken of once each
+    /// time its design is opened, in a notice that later messages leave alone and that also comes
+    /// for a sheet beside the focused model; one made here, one that matches and any with the
+    /// option off are not (#32695).
+    #[test]
+    fn an_opened_drawing_with_the_other_projection_is_spoken_of_once() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-drawing-projection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        let mut h = Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.app.preferences.warn_other_projection = true;
+        h.app.home.open = false;
+        let says = |h: &Harness| {
+            let shown = projection_notices(&h.app);
+            assert_eq!(crate::scenario::rect_of("toast:other_projection").is_some(), !shown.is_empty(), "{shown:?}");
+            shown.iter().any(|(_, text)| text.contains("uses first angle projection"))
+        };
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", serde_json::json!({"projection": "first"})).unwrap();
+        h.frames(2);
+        assert!(!says(&h), "a drawing just made was not opened");
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        let reopened = |h: &mut Harness| {
+            h.app.run("doc.open", serde_json::json!({"path": path})).unwrap();
+            crate::workspace::enter(&mut h.app, "drawing").unwrap();
+            h.frames(2);
+            says(h)
+        };
+        assert!(reopened(&mut h), "said when the design is opened again");
+        h.app.set_status("Saved plate", false);
+        h.frames(2);
+        h.app.status = None;
+        h.frames(2);
+        assert!(says(&h), "another message doesn't take its place");
+        h.step(&serde_json::json!({"click": {"handle": "toast:other_projection:close"}})).unwrap();
+        h.frames(2);
+        assert!(!says(&h), "closed");
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(2);
+        assert!(!says(&h), "once while the design stays open");
+        h.app.preferences.default_projection = solidcraft_engine::geom::cell::Projection::First;
+        assert!(!reopened(&mut h), "the projections match");
+        h.app.preferences.default_projection = solidcraft_engine::geom::cell::Projection::Third;
+        h.app.preferences.warn_other_projection = false;
+        assert!(!reopened(&mut h), "the option is off");
+
+        // the model has the focus, the sheet is only shown beside it
+        h.app.preferences.warn_other_projection = true;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.run("doc.open", serde_json::json!({"path": path})).unwrap();
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        h.frames(2);
+        assert!(!says(&h), "no sheet is shown yet");
+        let drawing = &h.app.session.doc.drawings[0];
+        let subject = crate::sheet_views::subject(drawing.id, drawing.sheets[0].id);
+        let model = h.app.docs.views.active().id;
+        crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Sheet, Some(subject), false);
+        h.app.docs.views.set_layout_padded(solidcraft_views::Preset::SideBySide);
+        crate::documents::view_activate(&mut h.app, model);
+        assert!(!active(&h.app) && !says(&h));
+        h.frames(2);
+        assert!(!active(&h.app) && says(&h), "said of the sheet beside the model");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4796,6 +4917,30 @@ mod tests {
         pick(&mut h, "Second unit", "None");
         assert_eq!(now(&h), None);
         assert!(h.widget("cm").is_none(), "gone, it isn't offered");
+    }
+
+    /// The settings panel's checkbox (#34893) shows the unit after the drawing's lengths and hides it
+    /// again, one undo step each; Undo puts it back.
+    #[test]
+    fn the_settings_panel_shows_the_units() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let now = |h: &Harness| h.app.session.drawing("test").unwrap().show_units;
+        let steps = h.app.session.undo.len();
+        for on in [true, false] {
+            assert_eq!(now(&h), !on);
+            h.step(&json!({"widget": "Show the unit after each length"})).unwrap();
+            h.frames(3);
+            assert_eq!(now(&h), on);
+        }
+        assert_eq!(h.app.session.undo.len(), steps + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(now(&h), "Undo takes back the last click");
     }
 
     /// The dimension panel's Second unit row (#22084) gives a dimension its own, or none, over the
