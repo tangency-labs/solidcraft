@@ -408,7 +408,8 @@ mod smlib {
         let mut points: Vec<[f64; 3]> = Vec::new();
         for body in [a, b] {
             // (a spacing this small is coarsened to give the most points allowed)
-            points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
+            let samples = body.area_samples(1e-3, HELD_AGAINST, solidcraft_kernel_api::AreaPart::ALL)?;
+            points.extend(samples.points.into_iter().map(|p| p.point));
         }
         let loosest = |body: &Body| (0..body.edge_count()).filter_map(|e| body.edge_tolerance(e)).fold(0.0, f64::max);
         let moved = MOVED.max(loosest(a)).max(loosest(b));
