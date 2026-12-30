@@ -97,7 +97,7 @@ fn a_panel_over_and_in_a_ball_is_measured_to_its_round_face() {
     let low = ball.form_clearance(&panel(0.75), &all(), WANT, looks).unwrap();
     assert_eq!(low.answer, Answer::Broken);
     let (distance, at) = low.least.unwrap();
-    assert!((distance - 0.75).abs() < 1e-6 && (at - Vec3::new(2.0, 2.0, 0.75)).length() < 1e-2, "{low:?}");
+    assert!((distance - 0.75).abs() < 1e-6 && (at - Vec3::new(2.0, 2.0, 0.75)).len() < 1e-2, "{low:?}");
     for (deep, answer) in [(7.0, Answer::Kept), (7.3, Answer::Broken)] {
         let want = Want { offset: -deep, tolerance: 0.005 };
         let found = ball.form_clearance(&panel(-10.0), &all(), want, looks).unwrap();
