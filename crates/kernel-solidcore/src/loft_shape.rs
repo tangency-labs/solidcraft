@@ -38,7 +38,7 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if g != Continuity::G0 {
             *end = if angle == 0.0 {
-                OpsEnd::Square { weight: 1.0, order: g.order() }
+                OpsEnd::Square { weight: 1.0, order: g.order(), by_control_points: shape.control_point_ends }
             } else {
                 OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
             };
@@ -75,17 +75,24 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
     Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })
 }
 
-/// The refusal of end angles and strengths, and of ends above `g0`, on a loft that follows guide
-/// rails.
+/// The refusal of end angles and strengths, and of ends above `g0`, on a surface loft that
+/// follows guide rails.
 pub(crate) fn refuse_leave_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
+    refuse_angle_with_rails(shape, rails)?;
+    if rails > 0 && !shape.free_ends() {
+        return Err(KernelError::Invalid("not supported yet: guide rails on a loft whose ends are above g0".into()));
+    }
+    Ok(())
+}
+
+/// The refusal of end angles and strengths on a loft that follows guide rails: the rails set how
+/// the loft leaves its sections.
+pub(crate) fn refuse_angle_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
     if rails > 0 && !shape.leaves_default() {
         return Err(KernelError::Invalid(
             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                 .into(),
         ));
-    }
-    if rails > 0 && !shape.free_ends() {
-        return Err(KernelError::Invalid("not supported yet: guide rails on a loft whose ends are above g0".into()));
     }
     Ok(())
 }
@@ -308,26 +315,33 @@ pub fn profile_curve_fraction(pieces: &[Seg2], point: Vec2, hint: Option<usize>)
     solidcore_ops::sweep::profile_curve_fraction(pieces, point, hint).map_err(|e| query_error("curve fraction", e))
 }
 
+/// Whether closed sections all in one plane bound the flat sheet between them (#33031) in a surface
+/// loft along `rails` with `shape`: nothing draws it off the plane.
+pub(crate) fn makes_ring(rails: &[Vec<Vec3>], shape: &LoftShape) -> bool {
+    rails.is_empty() && shape.leaves_default() && shape.free_ends()
+}
+
 /// The points the skin of the loft through `sections` (plane and segments, in the order given;
 /// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
 /// `point` on section `section`: one on every section, in the order given (solidcore's
 /// `solidcore_ops::sweep::loft_paired_points`, asked in the order the loft is matched in). `None`
-/// where the skin's pairing cannot be read there.
+/// where the skin's pairing cannot be read there. `ring` as [`crate::loft_shown`] takes it.
 pub fn loft_paired_points(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     shape: &LoftShape,
+    ring: bool,
     section: usize,
     point: LoftPoint,
 ) -> Result<Option<Vec<LoftPoint>>> {
     let closed = sections.iter().all(|(_, chain)| crate::surfaces::loft_section_closed(chain));
-    let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
-    let reversed = closed && crate::build::loft_reversed(&loops)?;
+    let mut loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
+    let reversed = closed && crate::build::closed_loft_reversed(&mut loops, ring && makes_ring(rails, shape))?;
     let guides = if closed { crate::build::rail_guides(&loops, rails) } else { Vec::new() };
     let (connectors, guides) = Pins { connectors: &shape.connectors, guides: &guides }.ops(reversed);
     let mut given: Vec<solidcore_ops::sweep::LoftSection> =
-        sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
+        loops.into_iter().map(|(plane, l)| solidcore_ops::sweep::LoftSection { plane, segs: l.segs }).collect();
     let mut flags: Vec<Vec<bool>> = sections
         .iter()
         .enumerate()
@@ -340,7 +354,8 @@ pub fn loft_paired_points(
         k = sections.len().saturating_sub(1).saturating_sub(section);
     }
     let asked = LoftSectionPoint { piece: point.piece, fraction: point.fraction };
-    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS)
+    let by_rounding = !shape.steady_halves;
+    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS, by_rounding)
         .map_err(|e| query_error("loft pairing", e))?;
     Ok(paired.map(|mut points| {
         if reversed {

@@ -53,6 +53,7 @@ use super::{Continuity, ExtendRefusal, Turn};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
 use crate::math::INFINITE_PARAMETER;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -104,6 +105,20 @@ pub fn round_the_axis(s: &Surface, side: BoxSide) -> Option<bool> {
     Some(side.is_u() != swap)
 }
 
+/// A run round a surface's axis that an extension is asked to hold
+/// ([`Surface::extended_sides_to_hold`]): the turn from a point over the surface's box to another
+/// point, the short way round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisRun {
+    /// Where the run starts, over the surface's own box.
+    pub from: Point3,
+    /// Where it ends: past a side round the axis, or still over the box.
+    pub to: Point3,
+    /// How far past [`Self::to`] the extension is to go on, along the circle about the axis
+    /// there.
+    pub beyond: f64,
+}
+
 /// A surface extended past several sides ([`Surface::extended_sides`]).
 #[derive(Debug, Clone)]
 pub struct ExtendedSides {
@@ -139,7 +154,40 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, false)
+        self.extended_sides_with(k, asked, how, distance, false, &[], true)
+    }
+
+    /// [`Surface::extended_sides`] of a cone, cylinder, sphere or torus (a revolved circle arc
+    /// too), its sides in `asked` round its axis turned past the quarter of the open turn where
+    /// one of `runs` asks it: far enough to hold every run that ends past one of them, the two
+    /// sides together always short of lapping the surface (`analytic`, **Runs**). A side not in
+    /// `asked` is not extended for a run: the caller asks for the sides its runs end past. Every
+    /// other side and every other kind is extended as [`Surface::extended_sides`] extends it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::extended_sides`]; [`ExtendRefusal::OverATurn`] where the runs together
+    /// take the whole turn the surface leaves open; invalid input where a run's points or its
+    /// distance beyond are not finite.
+    pub fn extended_sides_to_hold(
+        &self,
+        k: &Kernel,
+        asked: &[BoxSide],
+        how: Continuity,
+        distance: f64,
+        runs: &[AxisRun],
+    ) -> Result<ExtendedSides> {
+        let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        if !runs
+            .iter()
+            .all(|r| finite(r.from) && finite(r.to) && r.beyond.is_finite())
+        {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a run's points or its distance beyond are not finite",
+            ));
+        }
+        self.extended_sides_with(k, asked, how, distance, false, runs, true)
     }
 
     /// [`Surface::extended_sides`] for a caller that keeps the face's UV trims on the result
@@ -158,9 +206,29 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, true)
+        self.extended_sides_with(k, asked, how, distance, true, &[], true)
     }
 
+    /// As [`Surface::extended_sides_keeping_parameters`], without searching for the longest
+    /// shorter reachable distance on an [`ExtendRefusal::NotExact`] refusal (for callers that
+    /// fall back immediately when the requested margin cannot be met, avoiding up to
+    /// [`NAMING_TRIES`] redundant multi-side retries).
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::extended_sides_keeping_parameters`], with `distance` left as reported by
+    /// the single failed pass.
+    pub fn extended_sides_keeping_parameters_no_naming(
+        &self,
+        k: &Kernel,
+        asked: &[BoxSide],
+        how: Continuity,
+        distance: f64,
+    ) -> Result<ExtendedSides> {
+        self.extended_sides_with(k, asked, how, distance, true, &[], false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn extended_sides_with(
         &self,
         k: &Kernel,
@@ -168,6 +236,8 @@ impl Surface {
         how: Continuity,
         distance: f64,
         keeping: bool,
+        runs: &[AxisRun],
+        name_reach: bool,
     ) -> Result<ExtendedSides> {
         // a label its form does not prove is dropped (owner 22254, as a face's read label is,
         // `face_surface::labelled`): the surface is its exact NURBS, extended as one. A body
@@ -176,7 +246,7 @@ impl Surface {
         if !AnalyticSupport::label_stands(k, self)? {
             if let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, self)? {
                 return Surface::from(form.into_owned())
-                    .extended_sides_with(k, asked, how, distance, keeping);
+                    .extended_sides_with(k, asked, how, distance, keeping, runs, name_reach);
             }
         }
         // a ball patch as its sphere (`ball`)
@@ -189,16 +259,16 @@ impl Surface {
         // a torus asked for another continuity (`Ruled`, `Tangent`, `Curvature`) turns on round
         // its axis as a torus below and extends along its tube as asked, matching a revolved arc
         if let Some(e) =
-            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keeping)?
+            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keeping, runs)?
         {
             return Ok(e);
         }
-        match self.extended_in_turn(k, asked, how, distance) {
+        match self.extended_in_turn(k, asked, how, distance, runs) {
             Err(SolidError::ExtendRefused {
                 operation,
                 refusal: ExtendRefusal::NotExact,
                 distance: reached,
-            }) if reached.is_none() || asked.len() > 1 => {
+            }) if name_reach && (reached.is_none() || asked.len() > 1) => {
                 // A reach measured for one side may be too far for a later side. Check the
                 // complete operation, using a shorter certified reach when a side gives one.
                 let mut tried = reached
@@ -209,7 +279,7 @@ impl Surface {
                     if tried <= 0.0 {
                         break;
                     }
-                    match self.extended_in_turn(k, asked, how, tried) {
+                    match self.extended_in_turn(k, asked, how, tried, runs) {
                         Ok(e) => {
                             // Below every side's resolution the operation extends nothing.
                             if e.sides.iter().any(|s| {
@@ -241,13 +311,14 @@ impl Surface {
     }
 
     /// The sides of `asked` extended `distance` in turn, each on the box the sides before it
-    /// left.
+    /// left; those of a revolved circle arc round its axis to hold `runs`.
     fn extended_in_turn(
         &self,
         k: &Kernel,
         asked: &[BoxSide],
         how: Continuity,
         distance: f64,
+        runs: &[AxisRun],
     ) -> Result<ExtendedSides> {
         let mut current: Option<Surface> = None;
         // the face: the source's own box. Every extension keeps the source's net bit for bit,
@@ -266,7 +337,7 @@ impl Surface {
         // a revolution of one circle arc: its sides round the axis as a torus's, first (its
         // net, parameters and sides kept, so `on` stays), each measured there in closed form
         let mut turned = [false; 4];
-        if let Some(t) = super::analytic::revolution_turned_on(k, self, asked, distance)? {
+        if let Some(t) = super::analytic::revolution_turned_on(k, self, asked, distance, runs)? {
             for ((done, turned), &by) in sides.iter_mut().zip(&mut turned).zip(&t.sides) {
                 if by != SideExtension::NotAsked {
                     (*done, *turned) = (by, true);

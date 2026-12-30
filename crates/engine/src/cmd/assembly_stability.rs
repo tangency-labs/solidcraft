@@ -72,7 +72,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(pl), Some(raw)) = (params.payload.as_ref(), p.get("payload")) {
         let mass = pl.mass_kg;
         if !(mass.is_finite() && mass > 0.0 && mass < 1e12) {
-            return Err(bad(CMD, "`payload.mass_kg` must be a positive number of kg"));
+            return Err(bad(
+                CMD,
+                if mass.is_finite() && mass > 0.0 {
+                    "`payload.mass_kg` must be a number of kg above 0 and below 1e12"
+                } else {
+                    "`payload.mass_kg` must be a positive number of kg"
+                },
+            ));
         }
         let occurrence = match (&pl.occurrence, raw.get("occurrence")) {
             (Some(_), Some(v)) => Some(occurrence_id(s, Some(v), CMD)?),

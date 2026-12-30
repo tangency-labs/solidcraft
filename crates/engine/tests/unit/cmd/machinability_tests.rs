@@ -1,6 +1,7 @@
 //! Tests for `inspect.machinability`: bodies built with real commands, the expected findings
 //! derived by hand from each fixture's geometry.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -346,16 +347,21 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     assert!((widths[0] - 3.0).abs() < 1e-6 && (widths[1] - 4.0).abs() < 1e-6, "{widths:?}");
     assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([6.0]), "{r}");
 
-    // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
-    // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
+    // An untested blend surface only leaves the gap segments its enclosing box could reach
+    // unknown (#24333). The R1 round on the cylinder's top edge lies in x 83..97, y 38..52,
+    // z 19..20, and the 4 mm groove's segment runs along y at x = 60, z = 9, so the box rules
+    // the round out and the groove is a proven narrow_gap. A box a segment can reach still
+    // leaves it unknown: solidcore-kernel's
+    // `an_unreadable_face_only_affects_rays_that_reach_its_parameter_net` covers that case.
     let mut s = crate::session();
     plate(&mut s, 120.0, 60.0, 12.0);
     run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));
     run(&mut s, "solid.fillet", json!({"edges": [[93.535534, 48.535534, 20]], "radius": 1}));
     let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
-    assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
-    assert_eq!(r["narrow_gaps_checked"], false, "{r}");
+    assert_eq!(found(&r, "narrow_gap"), 1, "{r}");
+    let width = r["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "narrow_gap").and_then(|i| i["measured_mm"].as_f64());
+    assert!(width.is_some_and(|w| (w - 4.0).abs() < 1e-6), "{r}");
 }
 
 /// The surface kinds of the faces the reply names as not judged, sorted.
@@ -402,4 +408,66 @@ fn a_prismatic_body_names_no_unjudged_faces() {
     assert_eq!(r["unjudged_faces"], json!([]), "{r}");
     assert_eq!(r["warnings"], json!([]), "{r}");
     assert_eq!(r["summary"]["unjudged_faces"], 0, "{r}");
+}
+
+/// With no body named, a shown mesh or surface body is not checked, and the reply says so: a clean
+/// report of the plate is not one of the whole design. A hidden one is not mentioned.
+#[test]
+fn a_shown_body_that_is_no_solid_is_named_as_not_checked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-machinability-{}-mesh", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Scan.stl");
+    let facet = |v: [[i32; 3]; 3]| {
+        let v: String = v.iter().map(|p| format!("vertex {} {} {}\n", p[0] + 100, p[1], p[2])).collect();
+        format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+    };
+    let (o, x, y, z) = ([0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]);
+    let body: String = [[o, y, x], [o, x, z], [o, z, y], [x, y, z]].into_iter().map(facet).collect();
+    std::fs::write(&path, format!("solid scan\n{body}endsolid scan\n")).unwrap();
+
+    let mut s = crate::session();
+    plate(&mut s, 40.0, 30.0, 10.0);
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    run(&mut s, "file.insert_mesh", json!({"path": path}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["bodies_checked"], json!(["Plate"]), "{r}");
+    assert_eq!(r["warnings"], json!(["not checked, as only solid bodies are: `Scan` (mesh)"]), "{r}");
+    // Naming the solid asks for it alone.
+    let r = run(&mut s, "inspect.machinability", json!({"bodies": ["Plate"]}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    run(&mut s, "browser.visibility", json!({"items": ["Scan"], "visible": false}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #41968: an undercut stays one when the part and its setups are turned together. A pin of radius 2
+/// stands half over a pocket: the half of its foot over the pocket faces down, and of the setups from
+/// above, from below and from the side none reaches it. From the side alone seven faces are not
+/// reached. Turned, a ray toward the cutter can meet the plane of a wall it runs along, by rounding,
+/// some 10¹⁵ mm away. The kernel can't place a point there on the wall, and the whole ray was given up.
+#[test]
+fn an_undercut_is_found_at_every_angle_the_part_is_turned() {
+    let checked = |height: f64, degrees: f64, side_only: bool| {
+        let mut s = crate::session();
+        plate(&mut s, 40.0, 30.0, 10.0);
+        pocket(&mut s, (20.0, 10.0), (10.0, 10.0), 5.0);
+        run(&mut s, "solid.cylinder", json!({"radius": 2, "height": height, "base": [25, 10, 8], "operation": "join"}));
+        if degrees != 0.0 {
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{degrees} deg")}));
+        }
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
+        let setups = if side_only { json!([[cos, sin, 0]]) } else { json!([[0, 0, 1], [0, 0, -1], [cos, sin, 0]]) };
+        let r = run(&mut s, "inspect.machinability", json!({"setups": setups}));
+        (r["summary"].clone(), r)
+    };
+    for (height, degrees) in [3.0, 3.5, 5.0].map(|h| (h, 45.0)).into_iter().chain((1..=17).map(|k| (4.0, 5.0 * f64::from(k)))) {
+        for (side_only, undercuts) in [(false, 1), (true, 7)] {
+            let (upright, was) = checked(height, 0.0, side_only);
+            assert_eq!((&upright["undercuts"], &was["shadows_checked"]), (&json!(undercuts), &json!(true)), "{height} high: {was}");
+            let (turned, r) = checked(height, degrees, side_only);
+            assert_eq!((turned, &r["shadows_checked"]), (upright, &json!(true)), "{height} high, turned {degrees}, side only: {side_only}: {r}");
+        }
+    }
 }

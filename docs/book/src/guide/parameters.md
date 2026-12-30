@@ -102,6 +102,7 @@ The **Filter** box lists the parameters whose name, expression, comment or group
 you type, in any case. It also finds a name by the starts of its words, in order: `toodia`,
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
+The bar with the filter, import and export stays at the top while the list scrolls under it.
 
 Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
 for its Unit and Comment columns, both fields sit below the new row.
@@ -116,12 +117,16 @@ applies what you typed, and **Up/Down** picks one of them first. A unit right af
 (`10 mm`) is left alone; anywhere else a unit is a prefix like any other, so `rad` followed by
 **Enter** gives `radius`.
 
-With **Preferences › Design › Step values with the arrow keys and the wheel** on (it is off
-by default) and no suggestions open, **Up/Down** step a plain number in any value field (a dialog's rows,
-the value box beside the geometry, a sketch dimension, a parameter's expression) by 1 in the
-unit it is written in: `20 mm` becomes `21 mm`, `2,5 mm` becomes `3,5 mm`. Hold **Shift** for 10
-or **Alt/Option** for 0.1. The mouse wheel over the focused field does the same, a step a notch,
-and the preview follows each step. An expression such as `width / 2` is left as typed.
+Turn on **Preferences › Design › Step values with arrows and wheel** to adjust plain numbers.
+Use **Up/Down** in the field you are editing. For the mouse wheel, choose **On hover** to step
+the number under the pointer, or **Focused only** to require a click or **Tab** into that field first.
+With **Focused only**, scrolling over another field leaves its value alone.
+
+In an expression field, each step changes the number by 1 in its written unit. For example,
+`20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. **Key for fine steps**,
+below the stepping option, chooses another key for 0.1: with **Shift**, **Alt/Option** makes the steps
+of 10. The preview follows each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
+arrow keys move through the list.
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt
@@ -185,7 +190,10 @@ Fillet's radius opens at the 2 mm the tool ships with, shown in the design's uni
 an inch design), because a radius is bound by the faces beside its edges. Canvas handles and live
 sketch values use the same units as the operation. Angles, counts and scale factors keep their own
 units. Preferences selects the default units for new designs; existing designs use their own
-Document Settings.
+Document Settings. A STEP, mesh, DXF or other file you open becomes a design in mm, or in the units
+of new designs when **Open STEP and other files in the units of new designs** is ticked in
+Preferences (a script gives `design_units` to `doc.open`). Its parts keep their size. This does not apply
+to files that an importer plugin opens, or to STEP files opened with **Save as separate files**.
 
 Explicit units override that choice: `2 mm` is still two millimetres in an inch design.
 Parameter expressions such as `width / 2` remain driving expressions. Editing a saved feature
@@ -274,9 +282,26 @@ over to the next. For example, compare a pair of bracket sizes:
 ]}}
 ```
 
-The command accepts up to 12 variants with up to 16 existing parameters each. It returns
+A variant can also switch features on or off, with `suppress` beside `set` or instead of it. Name
+each feature, or give its id as text: `true` suppresses it, `false` brings it back. This tells you
+whether a suppressed feature would build before you switch it on in the design:
+
+```json
+{"command": "inspect.parameter_variants", "params": {"variants": [
+  {"name": "With the fillet", "suppress": {"Fillet3": false}},
+  {"name": "Wide, no rib", "set": {"Width": "60 mm"}, "suppress": {"Rib1": true}}
+]}}
+```
+
+A feature behind the history marker isn't built, so a variant can't switch it on: move the marker
+past it first.
+
+The parameters change first, so `suppress` wins over a configuration rule that switches the same
+feature.
+
+The command accepts up to 12 variants with up to 16 existing parameters and 16 existing features each. It returns
 the baseline's volume, mass and body counts, then one result per variant in input order.
 The result reports new feature, joint or sketch regressions using the same checks as
-Parameter Sweep. A refused expression is an error for that variant; later variants still
+Parameter Sweep. A refused expression or feature switch is an error for that variant; later variants still
 run. A variant with a rebuild regression has no metrics. Open bodies do not count toward
 volume or mass. The design and its undo history are unchanged.

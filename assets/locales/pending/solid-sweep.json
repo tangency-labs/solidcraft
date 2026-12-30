@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid_solid_sweep": "Solid Sweep"
+  },
+  "ar": {
+    "cmd.solid_solid_sweep": "كنس صلب"
+  },
+  "fr": {
+    "cmd.solid_solid_sweep": "Balayage de solide"
+  },
+  "he": {
+    "cmd.solid_solid_sweep": "סחיפת גוף מוצק"
+  },
+  "ja": {
+    "cmd.solid_solid_sweep": "ソリッドスイープ"
+  },
+  "vi": {
+    "cmd.solid_solid_sweep": "Quét khối đặc"
+  },
+  "zh": {
+    "cmd.solid_solid_sweep": "实体扫掠"
+  },
+  "de": {
+    "cmd.solid_solid_sweep": "Volumenkörper-Pfadaustragung"
+  }
+}

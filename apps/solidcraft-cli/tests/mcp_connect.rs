@@ -22,7 +22,7 @@ fn mcp_connect_serves_before_the_app_runs_and_reaches_it_once_it_does() {
     let addr = format!("127.0.0.1:{port}");
     let control_dir = std::env::temp_dir().join(format!("solidcraft-mcp-connect-{}-{port}", std::process::id()));
     std::fs::create_dir_all(&control_dir).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let mut child = crate::cli_support::command()
         .args(["mcp", "--connect", &addr, "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .env_remove("SOLIDCRAFT_CONTROL_TOKEN")
@@ -93,7 +93,7 @@ fn mcp_connect_serves_before_the_app_runs_and_reaches_it_once_it_does() {
 #[test]
 fn mcp_connect_without_a_port_is_refused_at_start() {
     for addr in ["localhost", "127.0.0.1:0"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["mcp", "--connect", addr]).stdin(Stdio::null()).output().unwrap();
+        let output = crate::cli_support::command().args(["mcp", "--connect", addr]).stdin(Stdio::null()).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{addr}: {stderr}");
         assert!(stderr.contains("HOST:PORT"), "{addr}: {stderr}");
@@ -137,7 +137,7 @@ fn mcp_without_arguments_finds_the_running_app() {
             lines.read_line(&mut line).unwrap();
         }
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let mut child = crate::cli_support::command()
         .args(["mcp", "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .env_remove("SOLIDCRAFT_CONTROL_TOKEN")
@@ -163,7 +163,7 @@ fn mcp_without_arguments_finds_the_running_app() {
     let dead = closed.local_addr().unwrap().port();
     drop(closed);
     std::fs::write(control_dir.join("current.port"), format!("{dead}\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let out = crate::cli_support::command()
         .args(["mcp", "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .stdin(Stdio::null())
@@ -177,7 +177,6 @@ fn mcp_without_arguments_finds_the_running_app() {
 mod setup {
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     fn home(name: &str) -> PathBuf {
         let h = std::env::temp_dir().join(format!("solidcraft-mcp-setup-{name}-{}", std::process::id()));
@@ -187,7 +186,7 @@ mod setup {
     }
 
     fn run(home: &Path, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        crate::cli_support::command()
             .args(["mcp", "setup"])
             .args(args)
             .env_clear()
@@ -319,7 +318,7 @@ mod scratch_cleanup {
     fn command(case: &str) -> (PathBuf, Command) {
         let dir = std::env::temp_dir().join(format!("solidcraft-mcp-lifecycle-{case}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
+        let mut command = crate::cli_support::command();
         command
             .args(["mcp", "--headless"])
             .env("TMPDIR", &dir)
@@ -431,6 +430,66 @@ mod scratch_cleanup {
                 }
                 assert!(scratch_folders(&dir).is_empty(), "a terminated server left {:?}", scratch_folders(&dir));
             }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// #42749: Windows 10 refuses to save a file straight in the scratch folder while the server
+    /// holds it open to remove it. A call that names the folder, in its arguments or in the script
+    /// file it runs, has it let go first. Asked by opening the folder without sharing deletion,
+    /// which every Windows refuses while it is held; a newer Windows would save the file regardless.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_named_in_the_scratch_folder_is_saved_with_the_folder_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let held = |folder: &Path| {
+            let opened =
+                std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder);
+            match opened {
+                Ok(_) => false,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => true,
+                Err(e) => panic!("{}: {e}", folder.display()),
+            }
+        };
+        for from_file in [false, true] {
+            let (dir, mut command) = command(if from_file { "named-in-script" } else { "named" });
+            // The server refuses paths with short (8.3) names, as the temporary folder can have.
+            let dir = solidcraft_engine::io::vfs::long_names(&dir);
+            let mut child = command.arg("--allow-path").arg(&dir).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap());
+            let mut ask = |request: Value| {
+                writeln!(input, "{request}").unwrap();
+                let mut reply = String::new();
+                replies.read_line(&mut reply).unwrap();
+                serde_json::from_str::<Value>(&reply).unwrap()
+            };
+            let call = |name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            ask(initialize());
+            let scratch = scratch_folders(&dir).pop().expect("the server made its scratch folder");
+            let reply = ask(call("inspect_design", json!({})));
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+            assert!(held(&scratch), "a call that does not name the folder leaves it held");
+
+            let saved = scratch.join("part.sc");
+            let step = json!({"command": "file.save_as", "params": {"path": saved}});
+            let reply = if from_file {
+                let script = dir.join("steps.json");
+                std::fs::write(&script, json!([step]).to_string()).unwrap();
+                ask(call("batch", json!({"path": script})))
+            } else {
+                ask(call("execute", step))
+            };
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+            assert!(!held(&scratch), "the folder is still held: {reply}");
+            let left: Vec<_> = std::fs::read_dir(&scratch).unwrap().map(|e| e.unwrap().path()).collect();
+            assert_eq!(left, [saved], "only the file asked for is there");
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(left[0].exists(), "the saved file outlives the server");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

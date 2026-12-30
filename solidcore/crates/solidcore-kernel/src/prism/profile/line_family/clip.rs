@@ -1,6 +1,11 @@
 //! Analytic polygon and canonical-circle clipping. Uncertain predicates refuse
 //! the whole operation.
 //!
+//! Where a line meets the outline is decided from the represented inputs alone: enclosures
+//! decide what they can, and exact arithmetic ([`exact`]) or the exact orientation of input
+//! points decides the rest. So a line through a corner, within rounding of one, or along an
+//! edge has one answer. Only products below 2^-968 can leave it uncertain.
+//!
 //! Preparation proves simple, exactly closed loops and disjoint interior holes.
 //! Consequently even-odd crossings equal outer minus the union of holes. Boundary
 //! intervals are removed separately; isolated contacts split, never join, spans.
@@ -14,13 +19,17 @@ use super::phase::Param;
 use super::{Invalid, MAX_LENGTH_MM};
 
 mod circle;
+mod exact;
+mod sweep;
+
+use exact::{Exact, Line};
 
 type Result<T> = std::result::Result<T, Invalid>;
 const UNCERTAIN: Invalid = Invalid("unresolved clipping arithmetic");
 
 /// An enclosure of a real arithmetic result on represented f64 inputs.
 /// Open endpoints retain a strict certificate; rounding never decides contact.
-/// This is deliberately a filter, not an arbitrary-precision fallback.
+/// A sign that an enclosure leaves open is read from the exact value ([`Exact`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bound {
     lo: f64,
@@ -270,12 +279,11 @@ fn difference(a: f64, b: f64) -> Result<Bound> {
     sum(a, -b)
 }
 
+/// The exact side of the directed line `a -> b` that `p` lies on: 1 left, -1 right, 0 on it.
 fn orient(a: Vec2, b: Vec2, p: Vec2) -> Result<i8> {
-    let ax = difference(b.x, a.x)?;
-    let ay = difference(b.y, a.y)?;
-    let px = difference(p.x, a.x)?;
-    let py = difference(p.y, a.y)?;
-    ax.mul(py)?.sub(ay.mul(px)?)?.sign()
+    crate::geom::expansion::orient2d_sign([a.x, a.y], [b.x, b.y], [p.x, p.y])
+        .map(|side| side as i8)
+        .ok_or(UNCERTAIN)
 }
 
 fn in_box(p: Vec2, a: Vec2, b: Vec2) -> bool {
@@ -307,71 +315,6 @@ fn push<T>(items: &mut Vec<T>, item: T) -> Result<()> {
         .map_err(|_| Invalid("clipping allocation failed"))?;
     items.push(item);
     Ok(())
-}
-
-fn edge(points: &[Vec2], i: usize) -> Result<(Vec2, Vec2)> {
-    let a = points
-        .get(i)
-        .copied()
-        .ok_or(Invalid("invalid prepared edge"))?;
-    let next = if i + 1 == points.len() { 0 } else { i + 1 };
-    let b = points
-        .get(next)
-        .copied()
-        .ok_or(Invalid("invalid prepared edge"))?;
-    Ok((a, b))
-}
-
-fn simple(points: &[Vec2], budget: &mut Budget) -> Result<()> {
-    for i in 0..points.len() {
-        let (a, b) = edge(points, i)?;
-        for j in i + 1..points.len() {
-            budget.work(1)?;
-            let (c, d) = edge(points, j)?;
-            if j == i + 1 || (i == 0 && j + 1 == points.len()) {
-                let (p, q, r) = if j == i + 1 { (a, b, d) } else { (c, d, b) };
-                if orient(p, q, r)? == 0 && !in_box(q, p, r) {
-                    return Err(Invalid("overlapping adjacent boundary edges"));
-                }
-            } else if intersect(a, b, c, d)? {
-                return Err(Invalid("boundary is not a simple loop"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn separate(a: &[Vec2], b: &[Vec2], budget: &mut Budget) -> Result<()> {
-    for i in 0..a.len() {
-        let (p, q) = edge(a, i)?;
-        for j in 0..b.len() {
-            budget.work(1)?;
-            let (r, s) = edge(b, j)?;
-            if intersect(p, q, r, s)? {
-                return Err(Invalid("region boundaries touch or intersect"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn inside(points: &[Vec2], p: Vec2, budget: &mut Budget) -> Result<bool> {
-    let mut parity = false;
-    for i in 0..points.len() {
-        budget.work(1)?;
-        let (a, b) = edge(points, i)?;
-        let crosses = (a.y > p.y) != (b.y > p.y);
-        if crosses || in_box(p, a, b) {
-            let side = orient(a, b, p)?;
-            if side == 0 && in_box(p, a, b) {
-                return Err(Invalid("region boundaries touch"));
-            }
-            if crosses && (side > 0) == (b.y > a.y) {
-                parity = !parity;
-            }
-        }
-    }
-    Ok(parity)
 }
 
 /// Owned and immutable after complete, bounded topology validation.
@@ -422,32 +365,31 @@ impl PreparedRegion {
                 }
                 push(&mut points, a)?;
             }
-            simple(&points, budget)?;
             push(&mut loops, points)?;
         }
-        let (outer, holes) = loops
-            .split_first()
-            .ok_or(Invalid("missing outer boundary"))?;
-        for (i, hole) in holes.iter().enumerate() {
-            separate(outer, hole, budget)?;
-            let p = hole.first().copied().ok_or(Invalid("empty hole"))?;
-            if !inside(outer, p, budget)? {
-                return Err(Invalid("hole is not strictly inside outer boundary"));
-            }
-            for other in holes.iter().skip(i + 1) {
-                separate(hole, other, budget)?;
-                let q = other.first().copied().ok_or(Invalid("empty hole"))?;
-                if inside(hole, q, budget)? || inside(other, p, budget)? {
-                    return Err(Invalid("holes must not overlap or nest"));
-                }
-            }
+        if loops.is_empty() {
+            return Err(Invalid("missing outer boundary"));
         }
+        sweep::validate_loops(&loops, budget)?;
         Ok(Self {
             shape: PreparedShape::Polygon(loops),
         })
     }
 
+    /// Projects the region once into `frame` and prepares a monotone active-edge
+    /// scanline for clipping a family's ascending (`ascending == true`) or
+    /// descending (`ascending == false`) normal offsets in O(E log E + K log K).
+    pub fn prepare_family(
+        &self,
+        frame: Frame,
+        ascending: bool,
+        budget: &mut Budget,
+    ) -> Result<PreparedFamily<'_>> {
+        PreparedFamily::new(self, frame, ascending, budget)
+    }
+
     /// Encloses the complete boundary's normal range, including extremal candidates.
+    #[cfg(test)]
     pub fn normal_bounds(&self, frame: &Frame, budget: &mut Budget) -> Result<(f64, f64)> {
         let loops = match &self.shape {
             PreparedShape::Polygon(loops) => loops,
@@ -470,11 +412,12 @@ impl PreparedRegion {
     /// Exact scalar offsets retained for the existing clipping fixtures.
     #[cfg(test)]
     pub fn clip(&self, frame: &Frame, offset: f64, budget: &mut Budget) -> Result<ClippedLine> {
-        self.clip_bound(frame, Bound::point(offset)?, budget)
+        self.clip_line(&Line::new(frame, Exact::sum(&[offset])?)?, budget)
     }
 
-    /// Classify the exact represented-input normal offset through its enclosure.
+    /// Classify the exact represented-input normal offset, through its enclosure first.
     /// `nearest()` is used only later, when constructing rounded output points.
+    #[cfg(test)]
     pub fn clip_parameter(
         &self,
         frame: &Frame,
@@ -482,13 +425,14 @@ impl PreparedRegion {
         budget: &mut Budget,
     ) -> Result<ClippedLine> {
         budget.work(1)?;
-        self.clip_bound(frame, Bound::parameter(offset)?, budget)
+        self.clip_line(&Line::new(frame, Exact::parameter(offset)?)?, budget)
     }
 
-    fn clip_bound(&self, frame: &Frame, offset: Bound, budget: &mut Budget) -> Result<ClippedLine> {
+    #[cfg(test)]
+    fn clip_line(&self, line: &Line<'_>, budget: &mut Budget) -> Result<ClippedLine> {
         let loops = match &self.shape {
             PreparedShape::Polygon(loops) => loops,
-            PreparedShape::Circular(region) => return region.clip(frame, offset, budget),
+            PreparedShape::Circular(region) => return region.clip(line, budget),
         };
         let mut events = Vec::new();
         let mut base = 0usize;
@@ -496,14 +440,19 @@ impl PreparedRegion {
             let mut projected = Vec::new();
             for (i, &p) in points.iter().enumerate() {
                 budget.work(1)?;
-                let (t, height) = frame.project(p)?;
-                let h = height.sub(offset)?;
-                let sign = h.sign()?;
+                let (t, height) = line.frame.project(p)?;
+                // An enclosure that reaches both sides of the line leaves the side to the
+                // exact height.
+                let sign = if let Ok(sign) = height.sub(line.offset)?.sign() {
+                    sign
+                } else {
+                    budget.work(1)?;
+                    line.scaled_height(p)?.bound()?.sign()?
+                };
                 let key = base.checked_add(i).ok_or(UNCERTAIN)?;
                 let vertex = Projected {
                     point: p,
                     t,
-                    h,
                     sign,
                     key,
                 };
@@ -529,12 +478,10 @@ impl PreparedRegion {
                     .copied()
                     .ok_or(UNCERTAIN)?;
                 if a.sign == 0 && b.sign == 0 {
-                    let (first, last) = if a.t.hi < b.t.lo {
+                    let (first, last) = if before_on_line(a.point, b.point, line.frame.tangent) {
                         (a, b)
-                    } else if b.t.hi < a.t.lo {
-                        (b, a)
                     } else {
-                        return Err(UNCERTAIN);
+                        (b, a)
                     };
                     event(
                         &mut events,
@@ -564,16 +511,20 @@ impl PreparedRegion {
                     } else if b.sign == 0 {
                         (b.t, Key::Vertex(b.key), Site::Point(b.point))
                     } else {
-                        let fraction = a.h.neg().div(b.h.sub(a.h)?)?;
-                        let (below, above) = if a.sign < 0 {
-                            (a.point, b.point)
-                        } else {
-                            (b.point, a.point)
-                        };
+                        // Both heights are enclosed within a few units in the last place of
+                        // their own size, and they have opposite signs. So the fraction of the
+                        // edge below the line is as narrow, however flat the edge lies to it.
+                        let (below, above) = if a.sign < 0 { (a, b) } else { (b, a) };
+                        let down = line.scaled_height(below.point)?.bound()?.neg();
+                        let up = line.scaled_height(above.point)?.bound()?;
+                        let fraction = down.div(down.add(up)?)?;
                         (
-                            a.t.add(b.t.sub(a.t)?.mul(fraction)?)?,
+                            below.t.add(above.t.sub(below.t)?.mul(fraction)?)?,
                             Key::Edge(a.key),
-                            Site::Crossing { below, above },
+                            Site::Crossing {
+                                below: below.point,
+                                above: above.point,
+                            },
                         )
                     };
                     event(
@@ -591,7 +542,293 @@ impl PreparedRegion {
             }
             base = base.checked_add(points.len()).ok_or(UNCERTAIN)?;
         }
-        sweep(events, budget)
+        sweep(events, line.frame.tangent, budget)
+    }
+}
+
+/// One polygon edge pre-projected into a `LineFamily`'s `Frame`, with certified
+/// conservative normal bounds `[h_lo, h_hi]` for monotone scanline filtering.
+#[derive(Clone, Copy)]
+struct ProjectedEdge {
+    a_point: Vec2,
+    b_point: Vec2,
+    a_t: Bound,
+    b_t: Bound,
+    a_h: Bound,
+    b_h: Bound,
+    a_key: usize,
+    b_key: usize,
+    h_lo: f64,
+    h_hi: f64,
+}
+
+/// Per-`LineFamily` scanline state: projects every polygon vertex once (`O(E)`)
+/// and maintains an active edge set across ascending or descending offsets.
+pub(super) struct PreparedFamily<'a> {
+    frame: Frame,
+    normal_bounds: (f64, f64),
+    state: PreparedFamilyState<'a>,
+}
+
+enum PreparedFamilyState<'a> {
+    Polygon {
+        edges: Vec<ProjectedEdge>,
+        active: Vec<usize>,
+        next_edge: usize,
+        ascending: bool,
+    },
+    Circular(&'a circle::CircularRegion),
+}
+
+impl<'a> PreparedFamily<'a> {
+    /// Builds a scanline-indexed view of `region` in `frame`.
+    /// Assumes callers pass offsets monotonically in the direction of `ascending`.
+    fn new(
+        region: &'a PreparedRegion,
+        frame: Frame,
+        ascending: bool,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        match &region.shape {
+            PreparedShape::Circular(circular) => {
+                let normal_bounds = circular.normal_bounds(&frame, budget)?;
+                Ok(Self {
+                    frame,
+                    normal_bounds,
+                    state: PreparedFamilyState::Circular(circular),
+                })
+            }
+            PreparedShape::Polygon(loops) => {
+                let mut edges = Vec::new();
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                let mut base = 0usize;
+                for points in loops {
+                    let mut projected = Vec::new();
+                    for (i, &p) in points.iter().enumerate() {
+                        budget.work(1)?;
+                        let (t, h) = frame.project(p)?;
+                        lo = lo.min(h.lo);
+                        hi = hi.max(h.hi);
+                        let key = base.checked_add(i).ok_or(UNCERTAIN)?;
+                        push(&mut projected, (p, t, h, key))?;
+                    }
+                    let len = projected.len();
+                    for i in 0..len {
+                        budget.work(1)?;
+                        let (a_point, a_t, a_h, a_key) = *projected.get(i).ok_or(UNCERTAIN)?;
+                        let next = if i + 1 == len { 0 } else { i + 1 };
+                        let (b_point, b_t, b_h, b_key) = *projected.get(next).ok_or(UNCERTAIN)?;
+                        push(
+                            &mut edges,
+                            ProjectedEdge {
+                                a_point,
+                                b_point,
+                                a_t,
+                                b_t,
+                                a_h,
+                                b_h,
+                                a_key,
+                                b_key,
+                                h_lo: a_h.lo.min(b_h.lo),
+                                h_hi: a_h.hi.max(b_h.hi),
+                            },
+                        )?;
+                    }
+                    base = base.checked_add(len).ok_or(UNCERTAIN)?;
+                }
+                let bounds = Bound::new(lo, hi)?;
+                if ascending {
+                    sweep::merge_sort(&mut edges, budget, |a, b| {
+                        Ok(a.h_lo
+                            .total_cmp(&b.h_lo)
+                            .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                } else {
+                    sweep::merge_sort(&mut edges, budget, |a, b| {
+                        Ok(b.h_hi
+                            .total_cmp(&a.h_hi)
+                            .then_with(|| a.a_key.cmp(&b.a_key))
+                            .is_lt())
+                    })?;
+                }
+                Ok(Self {
+                    frame,
+                    normal_bounds: (bounds.lo, bounds.hi),
+                    state: PreparedFamilyState::Polygon {
+                        edges,
+                        active: Vec::new(),
+                        next_edge: 0,
+                        ascending,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Returns the certified normal bounds computed during projection.
+    pub fn normal_bounds(&self) -> (f64, f64) {
+        self.normal_bounds
+    }
+
+    /// Clips the next monotone normal offset against only the active edges whose
+    /// certified `[h_lo, h_hi]` interval overlaps `offset`.
+    pub fn clip_parameter(&mut self, offset: Param, budget: &mut Budget) -> Result<ClippedLine> {
+        budget.work(1)?;
+        let line = Line::new(&self.frame, Exact::parameter(offset)?)?;
+        let offset = line.offset;
+        match &mut self.state {
+            PreparedFamilyState::Circular(circular) => circular.clip(&line, budget),
+            PreparedFamilyState::Polygon {
+                edges,
+                active,
+                next_edge,
+                ascending,
+            } => {
+                // Admit all edges whose leading bound has reached `offset`.
+                while let Some(edge) = edges.get(*next_edge) {
+                    let entered = if *ascending {
+                        edge.h_lo <= offset.hi
+                    } else {
+                        edge.h_hi >= offset.lo
+                    };
+                    if !entered {
+                        break;
+                    }
+                    budget.work(1)?;
+                    push(active, *next_edge)?;
+                    *next_edge = next_edge.checked_add(1).ok_or(UNCERTAIN)?;
+                }
+                // Compact `active` in place, retaining only edges still straddling `offset`,
+                // and emit exact contact/crossing events for each active edge.
+                let mut events = Vec::new();
+                let mut write = 0usize;
+                for read in 0..active.len() {
+                    budget.work(1)?;
+                    let idx = *active.get(read).ok_or(UNCERTAIN)?;
+                    let edge = *edges.get(idx).ok_or(UNCERTAIN)?;
+                    let still_active = if *ascending {
+                        edge.h_hi >= offset.lo
+                    } else {
+                        edge.h_lo <= offset.hi
+                    };
+                    if !still_active {
+                        continue;
+                    }
+                    *active.get_mut(write).ok_or(UNCERTAIN)? = idx;
+                    write += 1;
+
+                    let a_sign = if let Ok(sign) = edge.a_h.sub(offset)?.sign() {
+                        sign
+                    } else {
+                        budget.work(1)?;
+                        line.scaled_height(edge.a_point)?.bound()?.sign()?
+                    };
+                    let b_sign = if let Ok(sign) = edge.b_h.sub(offset)?.sign() {
+                        sign
+                    } else {
+                        budget.work(1)?;
+                        line.scaled_height(edge.b_point)?.bound()?.sign()?
+                    };
+                    // Each vertex is `a` of exactly one edge in its closed loop, so
+                    // emitting the vertex contact here visits every on-line vertex once.
+                    if a_sign == 0 {
+                        event(
+                            &mut events,
+                            Event {
+                                at: edge.a_t,
+                                key: Key::Vertex(edge.a_key),
+                                toggle: false,
+                                boundary: 0,
+                                site: Site::Point(edge.a_point),
+                            },
+                            budget,
+                        )?;
+                    }
+                    if a_sign == 0 && b_sign == 0 {
+                        let (first_t, first_key, first_pt, last_t, last_key, last_pt) =
+                            if before_on_line(edge.a_point, edge.b_point, line.frame.tangent) {
+                                (
+                                    edge.a_t,
+                                    edge.a_key,
+                                    edge.a_point,
+                                    edge.b_t,
+                                    edge.b_key,
+                                    edge.b_point,
+                                )
+                            } else {
+                                (
+                                    edge.b_t,
+                                    edge.b_key,
+                                    edge.b_point,
+                                    edge.a_t,
+                                    edge.a_key,
+                                    edge.a_point,
+                                )
+                            };
+                        event(
+                            &mut events,
+                            Event {
+                                at: first_t,
+                                key: Key::Vertex(first_key),
+                                toggle: false,
+                                boundary: 1,
+                                site: Site::Point(first_pt),
+                            },
+                            budget,
+                        )?;
+                        event(
+                            &mut events,
+                            Event {
+                                at: last_t,
+                                key: Key::Vertex(last_key),
+                                toggle: false,
+                                boundary: -1,
+                                site: Site::Point(last_pt),
+                            },
+                            budget,
+                        )?;
+                    } else if (a_sign > 0) != (b_sign > 0) {
+                        let (at, key, site) = if a_sign == 0 {
+                            (edge.a_t, Key::Vertex(edge.a_key), Site::Point(edge.a_point))
+                        } else if b_sign == 0 {
+                            (edge.b_t, Key::Vertex(edge.b_key), Site::Point(edge.b_point))
+                        } else {
+                            let (below_pt, below_t, above_pt, above_t) = if a_sign < 0 {
+                                (edge.a_point, edge.a_t, edge.b_point, edge.b_t)
+                            } else {
+                                (edge.b_point, edge.b_t, edge.a_point, edge.a_t)
+                            };
+                            let down = line.scaled_height(below_pt)?.bound()?.neg();
+                            let up = line.scaled_height(above_pt)?.bound()?;
+                            let fraction = down.div(down.add(up)?)?;
+                            (
+                                below_t.add(above_t.sub(below_t)?.mul(fraction)?)?,
+                                Key::Edge(edge.a_key),
+                                Site::Crossing {
+                                    below: below_pt,
+                                    above: above_pt,
+                                },
+                            )
+                        };
+                        event(
+                            &mut events,
+                            Event {
+                                at,
+                                key,
+                                toggle: true,
+                                boundary: 0,
+                                site,
+                            },
+                            budget,
+                        )?;
+                    }
+                }
+                active.truncate(write);
+                sweep(events, line.frame.tangent, budget)
+            }
+        }
     }
 }
 
@@ -648,11 +885,17 @@ impl Frame {
 
     /// Rounded endpoint on the represented frame; never an accuracy certificate.
     pub fn point(&self, offset: f64, t: f64) -> Result<Vec2> {
+        output(self.rounded(offset, t)?)
+    }
+
+    /// The rounded point at `t` on the member at `offset`, not checked against the output range:
+    /// for comparing a stroke's ends, which are output only where they are drawn ([`output`]).
+    pub fn rounded(&self, offset: f64, t: f64) -> Result<Vec2> {
         if !offset.is_finite() || !t.is_finite() {
             return Err(UNCERTAIN);
         }
         let p = self.origin + self.normal() * offset + self.tangent * t;
-        if !p.is_finite() || p.x.abs() > MAX_LENGTH_MM || p.y.abs() > MAX_LENGTH_MM {
+        if !p.is_finite() {
             return Err(Invalid("non-finite or excessive hatch output point"));
         }
         Ok(p)
@@ -672,6 +915,14 @@ impl Frame {
             .div(self.norm_squared)?;
         Ok((t, h))
     }
+}
+
+/// `p`, where it is in the output range.
+pub(super) fn output(p: Vec2) -> Result<Vec2> {
+    if p.x.abs() > MAX_LENGTH_MM || p.y.abs() > MAX_LENGTH_MM {
+        return Err(Invalid("non-finite or excessive hatch output point"));
+    }
+    Ok(p)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -840,11 +1091,11 @@ impl ClippedLine {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Projected {
     point: Vec2,
     t: Bound,
-    h: Bound,
     sign: i8,
     key: usize,
 }
@@ -865,7 +1116,7 @@ struct Event {
     site: Site,
 }
 
-/// Where a polygon contact lies, in the region's own represented coordinates.
+/// Where a contact lies, in the region's own represented coordinates.
 /// The line itself is not needed: each site is certified to touch or cross it.
 #[derive(Clone, Copy)]
 enum Site {
@@ -874,54 +1125,62 @@ enum Site {
     /// An edge crossing the line strictly, `below` on the negative normal side
     /// and `above` on the positive one.
     Crossing { below: Vec2, above: Vec2 },
-    /// A contact that only its enclosure orders.
-    Enclosed,
+    /// A contact with one of a region's concentric circles, by its place among
+    /// them along the line: a wider circle is met before and after a narrower one.
+    Circle(i8),
 }
 
 const UNORDERED: Invalid = Invalid("unresolved boundary contact ordering");
 
-/// The side of the directed line `below -> above` that a site's contact lies on.
-/// A crossing lies strictly inside its edge, so it shares the side of an endpoint
-/// off that line. Endpoints on opposite strict sides would mean two boundary
-/// edges cross, which prepared regions exclude.
-fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<i8> {
-    match site {
-        Site::Point(p) => orient(below, above, p),
-        Site::Crossing { below: c, above: d } => {
-            let (sc, sd) = (orient(below, above, c)?, orient(below, above, d)?);
-            if sc == 0 || sc == sd {
-                Ok(sd)
-            } else if sd == 0 {
-                Ok(sc)
-            } else {
-                Err(UNORDERED)
-            }
-        }
-        Site::Enclosed => Err(UNORDERED),
+/// Whether `p` precedes `q` along `tangent`, for two points of one line in that
+/// direction: their coordinates change with the tangent's, so no product is needed.
+fn before_on_line(p: Vec2, q: Vec2, tangent: Vec2) -> bool {
+    if tangent.x == 0.0 {
+        (p.y < q.y) == (tangent.y > 0.0)
+    } else {
+        (p.x < q.x) == (tangent.x > 0.0)
     }
+}
+
+/// The side of the directed line `below -> above` that `site`'s contact lies on: the side of
+/// its point, or the one its edge keeps to. `None` when the edge reaches both sides.
+fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<Option<i8>> {
+    let (p, q) = match site {
+        Site::Point(p) => (p, p),
+        Site::Crossing { below: p, above: q } => (p, q),
+        Site::Circle(_) => return Err(UNORDERED),
+    };
+    let (sp, sq) = (orient(below, above, p)?, orient(below, above, q)?);
+    Ok((sp * sq >= 0 && sp + sq != 0).then(|| (sp + sq).signum()))
 }
 
 /// Whether `a`'s contact strictly precedes `b`'s along the frame tangent, decided
 /// from the input coordinates alone. In the frame's right-handed (t, h)
 /// coordinates a contact on the line left of an upward crossing edge comes
-/// before that crossing.
-fn exactly_before(a: Event, b: Event) -> Result<bool> {
-    let side = match (a.site, b.site) {
-        (_, Site::Crossing { below, above }) => side_of(a.site, below, above)?,
-        (Site::Crossing { below, above }, _) => -side_of(b.site, below, above)?,
-        _ => return Err(UNORDERED),
-    };
-    match side {
-        1 => Ok(true),
-        -1 => Ok(false),
-        // Another contact exactly at a crossing makes the boundary non-simple.
-        _ => Err(UNORDERED),
+/// before that crossing. Two edges that do not cross have one that keeps to a
+/// side of the other's line, and prepared regions have no other edges.
+fn exactly_before(a: Event, b: Event, tangent: Vec2) -> Result<bool> {
+    match (a.site, b.site) {
+        (Site::Point(p), Site::Point(q)) => return Ok(before_on_line(p, q, tangent)),
+        (Site::Circle(a), Site::Circle(b)) => return Ok(a < b),
+        _ => {}
     }
+    if let Site::Crossing { below, above } = b.site {
+        if let Some(side) = side_of(a.site, below, above)? {
+            return Ok(side > 0);
+        }
+    }
+    if let Site::Crossing { below, above } = a.site {
+        if let Some(side) = side_of(b.site, below, above)? {
+            return Ok(side < 0);
+        }
+    }
+    Err(UNORDERED)
 }
 
 /// One key's repeated events coincide; disjoint enclosures order themselves;
-/// overlapping ones are ordered by the exact predicate or refused.
-fn precedes(a: Event, b: Event) -> Result<bool> {
+/// overlapping ones are ordered by the exact predicate.
+fn precedes(a: Event, b: Event, tangent: Vec2) -> Result<bool> {
     if a.key == b.key {
         Ok(false)
     } else if a.at.hi < b.at.lo {
@@ -929,7 +1188,7 @@ fn precedes(a: Event, b: Event) -> Result<bool> {
     } else if b.at.hi < a.at.lo {
         Ok(false)
     } else {
-        exactly_before(a, b)
+        exactly_before(a, b, tangent)
     }
 }
 
@@ -939,29 +1198,14 @@ fn event(events: &mut Vec<Event>, e: Event, budget: &mut Budget) -> Result<()> {
     push(events, e)
 }
 
-// Fallible insertion sort charges every comparison/move and can stop immediately
-// at the work limit. Ordinary polygon scanlines have few events; large cases may
-// honestly exhaust this budget rather than run an unaccounted sorting phase.
-fn sort(events: &mut [Event], budget: &mut Budget) -> Result<()> {
-    for i in 1..events.len() {
-        let current = events.get(i).copied().ok_or(UNCERTAIN)?;
-        let mut j = i;
-        while j > 0 {
-            budget.work(1)?;
-            let previous = events.get(j - 1).copied().ok_or(UNCERTAIN)?;
-            if !precedes(current, previous)? {
-                break;
-            }
-            *events.get_mut(j).ok_or(UNCERTAIN)? = previous;
-            j -= 1;
-        }
-        *events.get_mut(j).ok_or(UNCERTAIN)? = current;
-    }
-    Ok(())
+// Stable, recursion-free iterative merge sort charging every comparison and move
+// to `budget`, avoiding O(K^2) blowups on scanlines crossing many holes.
+fn sort(events: &mut [Event], tangent: Vec2, budget: &mut Budget) -> Result<()> {
+    sweep::merge_sort(events, budget, |a, b| precedes(a, b, tangent))
 }
 
-fn sweep(mut events: Vec<Event>, budget: &mut Budget) -> Result<ClippedLine> {
-    sort(&mut events, budget)?;
+fn sweep(mut events: Vec<Event>, tangent: Vec2, budget: &mut Budget) -> Result<ClippedLine> {
+    sort(&mut events, tangent, budget)?;
     let mut spans = Vec::new();
     let mut ends = Vec::new();
     let mut events = events.into_iter().peekable();
@@ -971,12 +1215,11 @@ fn sweep(mut events: Vec<Event>, budget: &mut Budget) -> Result<ClippedLine> {
     while let Some(first) = events.next() {
         budget.work(1)?;
         if let Some(start) = previous {
-            // `sort` ordered every adjacent pair. Ink between two contacts also
-            // needs enclosures that certify a positive length.
-            if parity && boundary == 0 {
-                if start.hi >= first.at.lo {
-                    return Err(UNORDERED);
-                }
+            // `sort` ordered every adjacent pair exactly, so there is ink between two
+            // contacts here. Their enclosures are as narrow as rounding makes them. Where
+            // those still meet, the ink is shorter than that rounding and has no two ends
+            // to draw it between.
+            if parity && boundary == 0 && start.hi < first.at.lo {
                 push(
                     &mut spans,
                     Span {

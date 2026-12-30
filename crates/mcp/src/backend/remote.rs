@@ -3,7 +3,7 @@
 //! app through the page instead.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, BatchCallError, ChangeEvent, DesignState, Headless, SubscribeOutcome, step_command};
+use super::{Backend, BatchCallError, ChangeEvent, DesignState, Headless, Revisions, SubscribeOutcome, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
@@ -24,9 +24,6 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long connecting a `control.subscribe` stream may take (matches `solidcraft_control::client`).
-const SUBSCRIBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Default `assistant.wait` duration when `timeout_ms` is omitted.
 const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
@@ -43,6 +40,14 @@ pub(crate) use solidcraft_control::client::Waits;
 /// The level a control reply says its request was checked at (#9184), if it says one.
 fn echoed(v: &Value) -> Option<ParamCheck> {
     v.get("param_check").and_then(Value::as_str).and_then(ParamCheck::parse)
+}
+
+/// The design's revisions around a command, from its reply; `resent` when it was sent twice.
+fn revisions(reply: &Value, resent: bool) -> Revisions {
+    match (reply["revisions"]["before"].as_u64(), reply["revisions"]["after"].as_u64()) {
+        (Some(before), Some(after)) => Revisions::Said { before: (!resent).then_some(before), after },
+        _ => Revisions::Unsaid,
+    }
 }
 
 /// A running SolidCraft app reached through its loopback control port
@@ -63,6 +68,8 @@ pub struct Remote {
     optional_capabilities: Option<(u64, OptionalCapabilities)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
+    /// The design's revisions around the last command, as its reply said them.
+    revisions: Revisions,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -71,6 +78,10 @@ struct OptionalCapabilities {
     body_labels: bool,
     /// `ui.render` takes `isolate`, `hide` and `opacity` for that one picture.
     picture_shown: bool,
+    /// `ui.render` takes `threads`.
+    threads: bool,
+    /// `ui.render` takes `transparent`.
+    transparent: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -130,6 +141,7 @@ impl Remote {
             app_checks: None,
             optional_capabilities: None,
             echoed: None,
+            revisions: Revisions::NoReply,
         }
     }
 
@@ -144,6 +156,12 @@ impl Remote {
     #[cfg(test)]
     pub(crate) fn set_waits(&mut self, waits: Waits) {
         self.conn.set_waits(waits);
+    }
+
+    /// Look the app's address up with `resolve` (tests: a remapped `localhost`).
+    #[cfg(test)]
+    pub(crate) fn set_resolver(&mut self, resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>) {
+        self.conn.set_resolver(resolve);
     }
 
     /// Shorter progress interval for tests verifying `control.pending` progress notifications.
@@ -196,6 +214,7 @@ impl Remote {
 
     fn call_once_raw(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, CallError> {
         self.echoed = None;
+        self.revisions = Revisions::NoReply;
         let body_labels = method == "ui.render" && params.get("labels").and_then(Value::as_str) == Some("bodies");
         if body_labels && !self.optional_capabilities()?.body_labels {
             return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
@@ -204,6 +223,16 @@ impl Remote {
         let picture_shown = method == "ui.render" && solidcraft_engine::view::picture_shown_asked(&params);
         if picture_shown && !self.optional_capabilities()?.picture_shown {
             return Err(CallError::Refused(super::PICTURE_SHOWN_NOT_ADVERTISED.into()));
+        }
+        // An older app ignores `threads` and draws the marks, so only leaving them out needs it.
+        let no_threads = method == "ui.render" && params.get("threads").and_then(Value::as_bool) == Some(false);
+        if no_threads && !self.optional_capabilities()?.threads {
+            return Err(CallError::Refused(super::THREADS_NOT_ADVERTISED.into()));
+        }
+        // An older app ignores it and would answer with a background.
+        let transparent = method == "ui.render" && params.get("transparent") == Some(&Value::Bool(true));
+        if transparent && !self.optional_capabilities()?.transparent {
+            return Err(CallError::Refused(super::TRANSPARENT_NOT_ADVERTISED.into()));
         }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
@@ -228,7 +257,7 @@ impl Remote {
             params: Self::scoped(params),
         };
         // Sent on the connection whose app said it takes them, never on a new one to another app.
-        let reply = if body_labels || picture_shown {
+        let reply = if body_labels || picture_shown || no_threads || transparent {
             self.conn.exchange_on_current(request, retry_busy)?
         } else {
             self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
@@ -236,10 +265,19 @@ impl Remote {
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
+            // Sent twice, its first run may still be changing the design.
+            if !self.conn.resent() {
+                self.revisions = Revisions::Unsaid;
+            }
             return Err(CallError::Refused(format_too_many_connections(self.conn.addr(), &reply)));
         }
         self.echoed = echoed(&reply);
-        self.conn.outcome(&reply)
+        let out = self.conn.outcome(&reply);
+        self.revisions = match &out {
+            Ok(_) | Err(CallError::Refused(_)) => revisions(&reply, self.conn.resent()),
+            Err(_) => Revisions::NoReply,
+        };
+        out
     }
 }
 
@@ -314,6 +352,8 @@ impl Remote {
     /// `strict` refuses a call that breaks its command's contract without sending it, and `warn`
     /// sends it and adds the issues to the app's reply.
     fn execute_checked(&mut self, params: Value) -> Result<Value, String> {
+        // Until it is sent: the last command's are not this one's.
+        self.revisions = Revisions::Unsaid;
         if let Some(id) = step_command(&params).filter(|id| solidcraft_engine::panels::commands::is_command(id)) {
             let empty = json!({});
             solidcraft_engine::panels::commands::parse_command(id, params.get("params").filter(|p| !p.is_null()).unwrap_or(&empty))
@@ -391,6 +431,8 @@ impl Remote {
                 picture_shown: c["screenshot_shown"]
                     .as_array()
                     .is_some_and(|keys| solidcraft_engine::view::PICTURE_SHOWN_KEYS.iter().all(|k| keys.iter().any(|key| key == k))),
+                threads: c["screenshot_threads"] == true,
+                transparent: c["screenshot_transparent"] == true,
             },
             Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
             Err(e) => return Err(e),
@@ -435,6 +477,9 @@ impl Backend for Remote {
             CallError::Lost(m) | CallError::BadReply(m) => BatchCallError::Transport(m),
         })
     }
+    fn last_revisions(&self) -> Revisions {
+        self.revisions
+    }
     fn param_check(&self) -> ParamCheck {
         self.param_check
     }
@@ -460,6 +505,10 @@ impl Backend for Remote {
     }
     fn design_state(&mut self) -> Option<DesignState> {
         let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
+        DesignState::from_revision_reply(&reply)
+    }
+    fn design_state_of(&mut self, document: &Value) -> Option<DesignState> {
+        let reply = self.conn.quick("document.revision", Self::scoped(json!({"document": document})), REVISION_TIMEOUT).ok()?;
         DesignState::from_revision_reply(&reply)
     }
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
@@ -511,21 +560,6 @@ impl Drop for SubscriptionGuard {
             let _ = handle.join();
         }
     }
-}
-
-fn connect_control_stream(addr: &str) -> std::io::Result<TcpStream> {
-    let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}"));
-    for sa in addr.to_socket_addrs().map_err(not_connected)? {
-        match TcpStream::connect_timeout(&sa, SUBSCRIBE_CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(not_connected(last))
 }
 
 fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
@@ -587,7 +621,7 @@ fn format_idle_seconds(secs: u64) -> String {
 /// Open a dedicated `control.subscribe` push connection alongside `conn` so idle MCP servers wait
 /// on kernel socket I/O instead of waking the app every 500 ms with `document.revision` polls.
 fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
-    let Ok(mut stream) = connect_control_stream(conn.addr()) else {
+    let Ok(mut stream) = conn.open_stream() else {
         return SubscribeOutcome::Unavailable;
     };
     let _ = stream.set_read_timeout(Some(REVISION_TIMEOUT));
@@ -750,8 +784,8 @@ impl Auto {
         self.remote = Some(remote);
     }
 
-    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
-    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    /// The bridged app stopped listening: when the app is now found on another port (from each
+    /// app's own files, as at the first bridge), bridge there instead (#24255). True when it moved.
     fn follow_app(&mut self) -> bool {
         let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
         match (self.discover)() {
@@ -766,6 +800,10 @@ impl Auto {
 }
 
 impl Backend for Auto {
+    /// The session of its own, if it has one, holds the design until the app takes over.
+    fn holds_work(&self) -> bool {
+        self.headless.as_ref().is_some_and(Backend::holds_work)
+    }
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         if self.remote.is_none() {
             self.look_for_app();
@@ -880,6 +918,9 @@ impl Backend for Auto {
             _ => None,
         }
     }
+    fn last_revisions(&self) -> Revisions {
+        self.remote.as_ref().map(Remote::last_revisions).unwrap_or_default()
+    }
     fn param_check(&self) -> ParamCheck {
         match (&self.remote, &self.headless) {
             (Some(r), _) => r.param_check(),
@@ -920,6 +961,13 @@ impl Backend for Auto {
             (None, None) => None,
         }
     }
+    fn design_state_of(&mut self, document: &Value) -> Option<DesignState> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.design_state_of(document),
+            (None, Some(h)) => h.design_state_of(document),
+            (None, None) => None,
+        }
+    }
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
         match &mut self.remote {
             Some(r) => r.subscribe_changes(on_event),
@@ -929,6 +977,27 @@ impl Backend for Auto {
     fn disconnect(&mut self) {
         if let Some(r) = &mut self.remote {
             r.disconnect();
+        }
+    }
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.take_internal_checkpoint(),
+            (None, Some(h)) => h.take_internal_checkpoint(),
+            (None, None) => None,
+        }
+    }
+    fn save_camera(&mut self) -> Option<Value> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.save_camera(),
+            (None, Some(h)) => h.save_camera(),
+            (None, None) => None,
+        }
+    }
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.restore_camera(saved),
+            (None, Some(h)) => h.restore_camera(saved),
+            (None, None) => {}
         }
     }
     fn notice(&self) -> Option<String> {

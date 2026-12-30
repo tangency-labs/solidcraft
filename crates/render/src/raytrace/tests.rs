@@ -291,3 +291,11 @@ fn optical_contact_hierarchy_matches_bounds_and_scales_without_triangle_pair_sca
     cancel.cancel();
     assert_eq!(index.query_step(&mut query, &cancel).unwrap_err().code, crate::job::ErrorCode::Cancelled);
 }
+
+#[test]
+fn an_exhausted_work_budget_names_what_to_change() {
+    let message = TraceError::WorkLimit.to_string();
+    assert!(message.starts_with("ray tracing work budget exhausted"), "{message}");
+    assert!(message.contains("Studio CPU resource profile"), "{message}");
+    assert!(message.contains("fewer samples"), "{message}");
+}

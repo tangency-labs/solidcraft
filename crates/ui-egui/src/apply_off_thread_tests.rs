@@ -89,6 +89,31 @@ fn ok_computes_off_the_window_thread_saying_so_then_applies() {
 }
 
 #[test]
+fn pipe_keeps_its_path_while_ok_computes() {
+    let mut h = Harness::new();
+    let mut sketch = || {
+        let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,40]],"ids":["path"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let (first, second) = (sketch(), sketch());
+    h.app.start("solid.pipe");
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, first));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.viewport.hover =
+        Some(crate::viewport::Hit::SketchCurve { sketch: first, id: "path".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None });
+    assert!(!crate::sketch_modify_ui::double_click_entities(&mut h.app));
+    assert!(!crate::browser::pick_sketch_into_dialog(&mut h.app, second));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [crate::selection::curve_pick("path", first, None)]);
+    finish.send(prepared).ok().unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn cancel_while_computing_applies_nothing() {
     let mut h = square_on_a_block();
     let prepared = result(&h);
@@ -1037,6 +1062,43 @@ fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value
     reply.try_recv().expect("answered")
 }
 
+/// #13480: the reported plate must be built beside the window, including adoption of each
+/// successive modelled thread. Count evaluations on the window instead of timing frames.
+/// Priming reuses feature results while still visiting the timeline. The cumulative
+/// recomputed counter counts actual feature builds, unlike Progress::features(), which
+/// counts visits even when a primed result supplies the exact geometry.
+#[test]
+fn four_modelled_plate_threads_do_not_evaluate_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let mut commands = vec![("solid.box", json!({"length": "60", "width": "40", "height": "5"}))];
+    for (x, y) in [(15, 10), (45, 10), (15, 30), (45, 30)] {
+        commands.push(("solid.hole", json!({"position": [x, y, 5], "diameter": "5"})));
+    }
+    for (x, y) in [(12.5, 10), (42.5, 10), (12.5, 30), (42.5, 30)] {
+        commands.push(("solid.thread", json!({"face": [x, y, 2.5], "designation": "M6", "modeled": true})));
+    }
+    for (index, (command, params)) in commands.into_iter().enumerate() {
+        let built_before = h.app.session.model.recomputed;
+        {
+            let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+            assert!(left.is_none(), "{command} computes beside the window");
+            let response = answered(&mut h, &reply);
+            assert_eq!(response["ok"], true, "{command}: {response}");
+        }
+        // Model::evaluate increments recomputed only on a cache/primed miss that builds
+        // a feature. Progress counts every timeline visit, so its nonzero count cannot
+        // establish window-thread geometry work. No feature needs rebuilding on adoption.
+        assert_eq!(h.app.session.model.recomputed, built_before, "{command}: adoption must reuse the worker's geometry");
+        assert_eq!(h.app.session.doc.features.len(), index + 1);
+    }
+    h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+}
+
 /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
 fn untimed(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
@@ -1493,6 +1555,312 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
 }
 
+/// An agent's `engine.batch` sent through the control channel, run as `run_control` runs it: at
+/// once on the window thread in a headless app (`apply_off_thread` unset), otherwise with the save
+/// it ends with written on the save worker, as that save sent alone is (#29137). Its reply.
+fn batch_ending_with_a_save(h: &mut Harness, steps: serde_json::Value, off_thread: bool) -> serde_json::Value {
+    h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "param_check": "warn"}));
+    h.app.run_control(&h.ctx, req);
+    if off_thread {
+        // The steps before the save ran here. The save is under way on the worker, and only the
+        // window's tick takes it up and answers the batch.
+        assert_eq!(h.app.saving.as_ref().map(crate::save_job::Saving::command), Some("file.save"), "the save is written on the worker");
+        assert!(reply.try_recv().is_err(), "answered once the save is taken up");
+        crate::save_job::tick(&mut h.app, true);
+    }
+    assert!(h.app.saving.is_none());
+    reply.try_recv().expect("the batch is answered")
+}
+
+/// A batch's reply, status line (text, error) and last echo, and whether the design is unsaved,
+/// with the file it saved to written `<file>`.
+type LeftByBatch = (serde_json::Value, Option<(String, bool)>, Option<String>, bool);
+
+fn left_by_batch(h: &Harness, reply: &serde_json::Value, path: &std::path::Path) -> LeftByBatch {
+    let path = path.to_string_lossy();
+    let named = |text: &str| text.replace(path.as_ref(), "<file>");
+    let mut reply = reply.clone();
+    if let Some(save) = reply.pointer_mut("/result/results/1")
+        && save.get("path").and_then(serde_json::Value::as_str) == Some(path.as_ref())
+    {
+        save["path"] = json!("<file>");
+    }
+    if let Some(err) = reply.pointer_mut("/result/failed/error")
+        && let Some(s) = err.as_str()
+    {
+        *err = json!(named(s));
+    }
+    let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
+    (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
+}
+
+/// The entries of two `.sc` files that differ, apart from the saved model's manifest
+/// (`cache/model.json`), which two saves by the same path already write differently (#28896).
+/// Both files have the same entries.
+fn sc_entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let entries = |path: &std::path::Path| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect::<std::collections::BTreeMap<String, Vec<u8>>>()
+    };
+    let (a, b) = (entries(a), entries(b));
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "the same entries");
+    a.iter().filter(|(name, bytes)| name.as_str() != "cache/model.json" && b.get(*name) != Some(*bytes)).map(|(name, _)| name.clone()).collect()
+}
+
+/// An agent's batch that sets the design's properties and then saves it held the window while
+/// the file was written, 3.5 to 4.7 s on a large assembly: a `file.save` sent alone is written on
+/// the save worker (#29137), but one ending a batch was written on the window thread. The steps
+/// before the save still run here; the save is now written on the worker, and the batch is
+/// answered once it is taken up, with the reply, file, design, history, echo and status line of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_ending_with_a_save_writes_it_on_the_save_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    // The design gets its name and a file; each batch below writes it again to another file.
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    let worker_left = left_by_batch(&h, &worker, &worker_file);
+    assert_eq!(h.app.session.path.as_deref(), worker_file.to_str());
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    // The same batch from the same design, at once on the window thread.
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+    let here_left = left_by_batch(&h, &here, &here_file);
+    assert_eq!(worker["ok"], true, "{worker}");
+    assert_eq!(worker["result"]["completed"], 2, "{worker}");
+    assert_eq!(worker["param_check"], "warn", "{worker}");
+    assert_eq!(worker_left, here_left);
+    assert!(!worker_left.3, "saved");
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
+    assert_eq!(sc_entries_differing(&worker_file, &here_file), Vec::<String>::new());
+}
+
+/// A batch whose save, written on the save worker, fails answers as the batch run at once on the
+/// window thread: failed at the save's step, its design back at the batch's checkpoint, nothing
+/// written, and the same status line and echo.
+#[test]
+fn a_batch_whose_save_fails_on_the_save_worker_rolls_back_as_on_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    let here = batch_ending_with_a_save(&mut h, steps.clone(), false);
+    let here_left = left_by_batch(&h, &here, &bad);
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.status = None;
+    let worker = batch_ending_with_a_save(&mut h, steps, true);
+    assert_eq!(worker["result"]["failed"]["index"], 1, "{worker}");
+    assert_eq!(worker["result"]["rolled_back"], true, "{worker}");
+    assert_eq!(left_by_batch(&h, &worker, &bad), here_left);
+    assert!(here_left.1.as_ref().is_some_and(|(_, error)| *error), "{here_left:?}");
+    assert_eq!(h.app.session.doc.to_json(), doc, "back at the checkpoint, as at once");
+    assert_eq!(h.app.session.undo.len(), history);
+    assert!(!bad.exists());
+}
+
+/// A batch that starts a new design over unsaved work runs in a tab of its own (#42238). When the save
+/// it ends with fails on the worker, that tab closes and the unsaved design is shown as it was. (No other
+/// tab can be shown while a save is under way.) What someone did in the new design by then is
+/// kept: nothing is taken back, and the reply says so.
+#[test]
+fn a_new_design_whose_save_fails_leaves_the_unsaved_one_as_it_was() {
+    let boxed = json!({"length": 10, "width": 10, "height": 10});
+    for case in ["left alone", "worked on"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", boxed.clone()).unwrap();
+        let (kept, history) = (h.app.session.document_id.clone(), crate::control::tests::undo_list(&h.app.session));
+        let tabs = h.app.docs.count();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let steps = json!([
+            {"command": "file.new", "params": {}},
+            {"command": "solid.box", "params": boxed},
+            {"command": "file.save", "params": {"path": h.dir.join("missing").join("Plate.sc")}},
+        ]);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "{case}: the save is under way");
+        assert_eq!(h.app.docs.count(), tabs + 1, "{case}");
+        let made = h.app.session.document_id.clone();
+        if case == "worked on" {
+            h.app.session.execute("solid.box", &boxed).unwrap();
+        }
+        crate::save_job::tick(&mut h.app, true);
+        let reply = reply.try_recv().expect("the batch is answered");
+        assert_eq!(reply["result"]["failed"]["index"], 2, "{case}: {reply}");
+        if case == "worked on" {
+            assert_eq!(reply["result"]["rolled_back"], false, "{reply}");
+            assert!(reply["result"]["note"].as_str().is_some_and(|note| note.contains("stays open")), "{reply}");
+            assert_eq!(reply["result"]["kept_open"]["document_id"], json!(kept), "{reply}");
+            assert_eq!((h.app.docs.count(), &h.app.session.document_id), (tabs + 1, &made), "{reply}");
+            assert_eq!(h.app.session.doc.features.len(), 2, "{reply}");
+            continue;
+        }
+        assert_eq!(reply["result"]["rolled_back"], true, "{case}: {reply}");
+        assert_eq!(h.app.docs.count(), tabs, "{case}: the batch's tab is gone");
+        assert_eq!(h.app.session.document_id, kept, "{case}: {reply}");
+        assert!(h.app.session.is_dirty() && h.app.session.doc.features.len() == 1, "{case}: {reply}");
+        assert_eq!(crate::control::tests::undo_list(&h.app.session), history, "{case}: {reply}");
+    }
+}
+
+/// A dry run that starts a new design over unsaved work and ends with a save written on the worker leaves
+/// no tab behind either, and says it was discarded, as one saved at once does. A tab someone worked
+/// on in the meantime stays.
+#[test]
+fn a_dry_run_that_ends_in_a_save_closes_its_tab() {
+    let boxed = json!({"length": 10, "width": 10, "height": 10});
+    for worked_on in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", boxed.clone()).unwrap();
+        let kept = h.app.session.document_id.clone();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let steps = json!([
+            {"command": "file.new", "params": {}},
+            {"command": "solid.box", "params": boxed},
+            {"command": "file.save", "params": {"path": h.dir.join("Dry.sc")}},
+        ]);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "discard": true}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "the save is under way");
+        if worked_on {
+            h.app.session.execute("solid.box", &boxed).unwrap();
+        }
+        crate::save_job::tick(&mut h.app, true);
+        let reply = reply.try_recv().expect("the batch is answered");
+        assert_eq!(reply["result"]["discarded"] == true, !worked_on, "{reply}");
+        assert_eq!((h.app.docs.count(), h.app.session.document_id == kept), if worked_on { (2, false) } else { (1, true) }, "{reply}");
+    }
+}
+
+#[test]
+fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("document.metadata.set", json!({"key": "also_export", "value": ["stl"]})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-101"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    assert!(h.app.also_exports.is_empty(), "worker batch must write also_export inline, not start after_save twice");
+    assert!(worker_file.with_extension("stl").is_file(), "STL export must exist when batch save answers");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+
+    let norm_export = |v: &serde_json::Value, dir: &std::path::Path| -> serde_json::Value {
+        let unquote = |p: std::path::PathBuf| {
+            let j = serde_json::to_string(&p).unwrap();
+            j[1..j.len() - 1].to_string()
+        };
+        let s = v.to_string().replace(&unquote(dir.join("Plate.sc")), "<sc>").replace(&unquote(dir.join("Plate.stl")), "<stl>");
+        let mut v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        // The design file's own size: its picture is drawn by the renderer of the whole process,
+        // which another test may have swapped between the two saves (#41382).
+        let bytes = v.as_object_mut().and_then(|v| v.remove("bytes"));
+        assert!(bytes.is_some_and(|bytes| bytes.as_u64() > Some(0)), "{s}");
+        v
+    };
+    let w_save = &worker["result"]["results"][1];
+    let h_save = &here["result"]["results"][1];
+    assert!(w_save["also_exported"].as_array().is_some_and(|a| !a.is_empty()), "{worker}");
+    assert_eq!(norm_export(w_save, worker_file.parent().unwrap()), norm_export(h_save, here_file.parent().unwrap()));
+
+    // Directory blocking the STL export path reports `also_exported[0].error` identically to inline.
+    let worker_bad = file(&h, "worker_bad");
+    std::fs::create_dir_all(worker_bad.with_extension("stl")).unwrap();
+    let here_bad = file(&h, "here_bad");
+    std::fs::create_dir_all(here_bad.with_extension("stl")).unwrap();
+    let wb_reply = batch_ending_with_a_save(&mut h, steps(&worker_bad), true);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let hb_reply = batch_ending_with_a_save(&mut h, steps(&here_bad), false);
+    assert!(wb_reply["result"]["results"][1]["also_exported"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{wb_reply}");
+    assert_eq!(
+        norm_export(&wb_reply["result"]["results"][1], worker_bad.parent().unwrap()),
+        norm_export(&hb_reply["result"]["results"][1], here_bad.parent().unwrap()),
+    );
+}
+
+#[test]
+fn a_batch_whose_save_fails_rolls_back_even_when_file_load_is_queued() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.preferences.file_operations_wait = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let other_file = h.dir.join("other.sc");
+    h.app.run("file.save", json!({"path": other_file})).unwrap();
+    let before_doc = h.app.session.doc.to_json();
+    let before_history = h.app.session.undo.len();
+
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-202"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+    h.app.run_control(&h.ctx, req);
+    assert!(h.app.saving.is_some());
+
+    // Queue a file load while the batch's save is in flight (`file_operations_wait` holds it).
+    crate::file_load::begin(&mut h.app, other_file.to_str().unwrap(), false);
+    assert!(h.app.file_load.busy(), "load queued while save is in flight");
+
+    crate::save_job::tick(&mut h.app, true);
+    let got = reply.try_recv().expect("batch answers after save fails");
+    assert_eq!(got["result"]["rolled_back"], json!(true), "{got}");
+    assert_eq!(h.app.session.doc.to_json(), before_doc);
+    assert_eq!(h.app.session.undo.len(), before_history);
+    assert!(h.app.file_load.busy(), "queued load stays queued after rollback");
+}
+
 /// A model render (`ui.render`) of the active design, with its bodies labelled or not or hidden
 /// for that picture only, and of a design in a background tab: the desktop app draws it beside
 /// the window. The frames that take it answer nothing, the render waiting beside the window; its
@@ -1707,6 +2075,44 @@ fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
     h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
 }
 
+/// A 40 × 30 × 20 block with its bottom face picked, and Parting Draft started on it: the bottom
+/// is its plane (a flat-back pattern), so every side is a wall to draft.
+fn parting_draft_on_a_block() -> Harness {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, 0], "body_name": "Part"})).unwrap();
+    let state = h.app.session.model.state();
+    let part = state.body("Part").unwrap();
+    let point = cad_values::Vec3::new(0.0, 0.0, 0.0);
+    let name = naming::face_name_at_body(part, point).unwrap();
+    let (index, _) = naming::face_on_body(part, &name, point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Part".into(), index, point }];
+    h.app.start("solid.parting_draft");
+    h
+}
+
+/// C56: OK pressed on a Parting Draft while its preview is still computing does what OK does on
+/// every dialog with a preview: it computes the feature itself, as one transaction beside the
+/// window, and applies it once it is in. It doesn't wait for the preview, and it doesn't apply a
+/// half-done one.
+#[test]
+fn ok_on_a_parting_draft_while_its_preview_computes_computes_and_applies_it() {
+    let mut h = parting_draft_on_a_block();
+    h.frames(1);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::PartingDraft { .. })));
+    let features = h.app.session.doc.features.len();
+    // the preview still computing, as on a slow body
+    h.app.preview.busy = true;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "OK applied the feature and closed the dialog");
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+    assert!(matches!(h.app.session.doc.features.last().map(|f| &f.kind), Some(solidcraft_engine::doc::FeatureKind::PartingDraft { .. })));
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
 /// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
 /// button would undo what the dialog just made.
 #[test]
@@ -1726,4 +2132,150 @@ fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
         assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
         assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
     }
+}
+
+fn background_dry_run_setup() -> (Harness, String, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    h.frames(1);
+    let (doc, tab) = (h.app.session.document_id.clone(), h.app.docs.current_tab());
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc);
+    (h, doc, tab)
+}
+
+fn measure_volume(session: &mut solidcraft_engine::Session) -> f64 {
+    session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+fn background_dry_batch(doc: &str) -> (crate::control::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::control::ControlRequest::new(
+        "engine.batch",
+        json!({
+            "document": doc,
+            "rollback": true,
+            "discard": true,
+            "commands": [
+                {"command": "inspect.measure", "params": {}},
+                {"command": "solid.box", "params": {"corner": [30, 0, 0], "length": 30, "width": 30, "height": 30, "body_name": "DryBox"}},
+                {"command": "inspect.measure", "params": {}},
+            ],
+        }),
+    )
+}
+
+#[test]
+fn background_dry_run_batch_leaves_doc_revision_undo_and_measure_intact() {
+    use std::sync::{Arc, Mutex};
+
+    let (mut h, doc, tab) = background_dry_run_setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+
+    let (before_doc, before_rev, before_undo, before_volume) = {
+        let s = &mut slot(&mut h, tab).session;
+        (s.doc.clone(), s.revision, s.undo.len(), measure_volume(s))
+    };
+    assert!((before_volume - 4000.0).abs() < 1e-3, "expected 4000 mm3 base box, got {before_volume}");
+
+    let (go_on, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+    let (req, answered) = background_dry_batch(&doc);
+    tx.send(req).unwrap();
+    h.frames(2);
+
+    assert!(answered.try_recv().is_err(), "dry-run batch must wait behind apply_gate on copy worker");
+    {
+        let bg = slot(&mut h, tab);
+        assert!(bg.jobs.chat_jobs.job.is_none(), "dry-run batch must not enqueue Work::Ahead on background session");
+        assert_eq!(bg.jobs.chat_jobs.answering.len(), 1, "dry-run batch runs in chat_jobs.answering");
+        assert!(Arc::ptr_eq(&bg.session.doc, &before_doc));
+        assert_eq!((bg.session.revision, bg.session.undo.len()), (before_rev, before_undo));
+    }
+
+    go_on.send(()).unwrap();
+    let got = frames_until_answered(&mut h, &answered);
+    h.app.apply_gate = None;
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(got["result"]["discarded"], true, "{got}");
+    let v0 = got["result"]["results"][0]["total"]["volume_mm3"].as_f64().unwrap();
+    let v2 = got["result"]["results"][2]["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v0 - 4000.0).abs() < 1e-3, "initial reading in copy: {v0}");
+    assert!((v2 - 31000.0).abs() < 1e-3, "dry-run step measured added box in copy: {v2}");
+
+    let s = &mut slot(&mut h, tab).session;
+    assert!(Arc::ptr_eq(&s.doc, &before_doc), "doc must remain intact after discarded background batch");
+    assert_eq!((s.revision, s.undo.len()), (before_rev, before_undo), "revision and undo must remain intact");
+    assert!((measure_volume(s) - before_volume).abs() < 1e-3, "background session measure must remain intact");
+}
+
+#[test]
+fn background_dry_run_batch_holds_at_front_when_answering_is_full() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let (mut h, doc, tab) = background_dry_run_setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+
+    let (before_doc, before_rev, before_undo) = {
+        let s = &slot(&mut h, tab).session;
+        (s.doc.clone(), s.revision, s.undo.len())
+    };
+    let (go_renders, render_gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(Arc::new(Mutex::new(render_gate)));
+    let mut render_replies = Vec::new();
+    for _ in 0..crate::control_job::MAX_ANSWERING {
+        let (r, r_rx) = ControlRequest::new("ui.render", json!({"document": doc, "width": 32, "height": 32}));
+        tx.send(r).unwrap();
+        render_replies.push(r_rx);
+    }
+    h.frames(2);
+    assert_eq!(slot(&mut h, tab).jobs.chat_jobs.answering.len(), crate::control_job::MAX_ANSWERING);
+
+    let (dry_req, dry_reply) = background_dry_batch(&doc);
+    let (real_req, real_reply) = ControlRequest::new(
+        "engine.execute",
+        json!({"document": doc, "command": "solid.box", "params": {"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "RealBox"}}),
+    );
+    tx.send(dry_req).unwrap();
+    tx.send(real_req).unwrap();
+    h.frames(2);
+
+    {
+        let bg = slot(&mut h, tab);
+        assert_eq!(bg.jobs.chat_jobs.held.len(), 2, "dry-run batch must wait at front of held when answering is full");
+        assert_eq!(bg.jobs.chat_jobs.held.front().map(|r| r.method.as_str()), Some("engine.batch"));
+        assert!(bg.jobs.chat_jobs.job.is_none());
+        assert!(Arc::ptr_eq(&bg.session.doc, &before_doc));
+        assert_eq!((bg.session.revision, bg.session.undo.len()), (before_rev, before_undo));
+    }
+
+    // Clear the gate before releasing the renders so the held dry-run batch starting as soon as a
+    // render finishes does not inherit `render_gate` and wait for an extra token.
+    h.app.apply_gate = None;
+    for _ in 0..crate::control_job::MAX_ANSWERING {
+        go_renders.send(()).unwrap();
+    }
+    drop(go_renders);
+    for r_rx in render_replies {
+        assert_eq!(frames_until_answered(&mut h, &r_rx)["ok"], true);
+    }
+
+    let got_dry = frames_until_answered(&mut h, &dry_reply);
+    let got_real = frames_until_answered(&mut h, &real_reply);
+    assert_eq!(got_dry["ok"], true, "{got_dry}");
+    assert_eq!(got_dry["result"]["discarded"], true, "{got_dry}");
+    let dry_v0 = got_dry["result"]["results"][0]["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((dry_v0 - 4000.0).abs() < 1e-3, "held dry-run ran before later box command: {dry_v0}");
+    assert_eq!(got_real["ok"], true, "{got_real}");
+
+    let final_volume = measure_volume(&mut slot(&mut h, tab).session);
+    assert!((final_volume - 5000.0).abs() < 1e-3, "only the real 1000 mm3 box should persist, got {final_volume}");
 }

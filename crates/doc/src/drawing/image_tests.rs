@@ -447,6 +447,7 @@ fn a_logo_stays_when_a_template_replaces_the_format() {
         name: "Frame".into(),
         sketch,
         format: true,
+        weights: Default::default(),
     }));
     template::check(&saved).unwrap();
     let (target, _) = with_blocks();

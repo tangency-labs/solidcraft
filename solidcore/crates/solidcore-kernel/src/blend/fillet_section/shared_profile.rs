@@ -37,6 +37,7 @@ use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::math::gamma;
 use crate::surface::implicit::{lies_on, Implicit};
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The operations a net's profile value takes (the homogeneous division, a dot product with
@@ -55,16 +56,21 @@ pub enum StationRule {
     /// current oriented normals, instead of fixed offsets or a radius prescribed along the
     /// leader.
     EqualSetback([f64; 2]),
+    /// A distance along one face and the angle to it, measured at the current oriented
+    /// normals.
+    HeldAngle(HeldAngle),
     /// Supports of one height profile: the profile parameters equal, instead of the heights.
     SharedProfile(SharedProfile),
 }
 
 impl StationRule {
-    /// The setbacks of [`Self::EqualSetback`].
+    /// The chamfer's size held at the current normals ([`Self::EqualSetback`],
+    /// [`Self::HeldAngle`]).
     #[must_use]
-    pub const fn equal_setback(self) -> Option<[f64; 2]> {
+    pub const fn station_size(self) -> Option<StationSize> {
         match self {
-            Self::EqualSetback(d) => Some(d),
+            Self::EqualSetback(d) => Some(StationSize::Setbacks(d)),
+            Self::HeldAngle(held) => Some(StationSize::Angle(held)),
             Self::SharedProfile(_) => None,
         }
     }
@@ -74,7 +80,16 @@ impl StationRule {
     pub const fn shared_profile(self) -> Option<SharedProfile> {
         match self {
             Self::SharedProfile(p) => Some(p),
-            Self::EqualSetback(_) => None,
+            Self::EqualSetback(_) | Self::HeldAngle(_) => None,
+        }
+    }
+}
+
+impl From<StationSize> for StationRule {
+    fn from(size: StationSize) -> Self {
+        match size {
+            StationSize::Setbacks(d) => Self::EqualSetback(d),
+            StationSize::Angle(held) => Self::HeldAngle(held),
         }
     }
 }
@@ -96,6 +111,22 @@ pub struct SharedProfile {
 
 /// The system's first three equations from `V1 - V2` as `d` and the unknowns `x`.
 impl SharedProfile {
+    /// Writes every field into `d`.
+    pub(crate) fn content(&self, d: &mut crate::geom::content::Digest) {
+        let Self {
+            across: [a, b],
+            at: [first, second],
+            slope,
+            shift,
+            scale,
+        } = self;
+        d.f64s(a);
+        d.f64s(b);
+        d.usize(*first);
+        d.usize(*second);
+        d.f64s(&[*slope, *shift, *scale]);
+    }
+
     /// `V1 - V2` across the plane's normal, and the parameters' equality, at a point.
     pub(crate) fn close<T: GnScalar>(&self, d: [T; 3], x: &[T; 4]) -> [T; 3] {
         let [a, b] = self.across.map(|e| dot(&d, e));
