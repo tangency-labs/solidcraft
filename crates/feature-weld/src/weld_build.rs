@@ -2159,8 +2159,8 @@ fn across_a_butt<'a>(s: &WeldSettings, parts: &[(&'a str, &'a Body)]) -> Vec<(&'
 
 /// `beads` with those that cross (share some volume: beads of one weld meeting in a corner or
 /// across each other, FO42, FO43) joined into one body each; beads that only touch stay apart, and
-/// so do the passes of one bead ([`bead_of`]), which are not compared: they are cells of one section,
-/// each less the ones laid after it. A pass that crosses another bead is one with it, and that body
+/// so do the passes of one straight bead ([`bead_of`]), which are not compared: they are cells of one
+/// section, each less the ones laid after it. A pass that crosses another bead is one with it, and that body
 /// with every pass the other bead runs through. A union the kernel refuses leaves the two apart.
 fn crossings_joined(beads: Vec<Body>) -> Vec<Body> {
     // (each with the bead it is a pass of: none once it is one with another bead)
@@ -4963,8 +4963,8 @@ fn known_clear(bead: &Body, part: &Body) -> bool {
     ASKED.with(|asked| asked.borrow().last().is_some_and(|a| a.clear.iter().any(|(b, p)| b.same_shape(bead) && p.same_shape(part))))
 }
 
-/// Keeps that `passes` are the passes of one bead, while the outermost [`Asked`] is open, whatever parts that
-/// is for ([`crossings_joined`]).
+/// Keeps that `passes` are the passes of one bead that share nothing with each other, while the outermost
+/// [`Asked`] is open, whatever parts that is for ([`crossings_joined`]).
 fn keep_passes(passes: &[Body]) {
     ASKED.with(|open| {
         if let Some(a) = open.borrow_mut().first_mut() {
@@ -5243,7 +5243,10 @@ fn passes_at(
             }
             tell(WeldNotice::PassLayout { layout });
             let passes: Vec<Body> = passes.into_iter().map(|p| p.body).collect();
-            keep_passes(&passes);
+            // (where a run turns, a pass at one place may meet another at another: those are compared)
+            if section.runs_straight() {
+                keep_passes(&passes);
+            }
             Ok(Some(passes))
         }
         // a layout the user saved is refused in its own words; passes laid by themselves, or ones
