@@ -57,8 +57,8 @@ use solidcore::blend::blend_corner::separate_ends::{
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
     chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches,
-    law_corner_where_it_closes, swallowed_tangent_bridges, BlendRefusal, CornerTouches,
-    NotBlendable, SetbackTooShortWhy,
+    inside_beside_outside, law_corner_where_it_closes, rim_between, swallowed_tangent_bridges,
+    BlendRefusal, CornerTouches, InsideFirst, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
@@ -8840,6 +8840,48 @@ fn blend_routes(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#15407) chamfers at a corner of four edges where
+        // an inside edge lies next to an outside one: the inside ones first ([`inside_first`]).
+        // Tried after every route above, so whatever one of them builds keeps its result
+        Err(refused)
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && edges.len() > 1
+                && (refused.is_generic_kernel_failure()
+                    || matches!(refused, Error::BlendFailed { .. })
+                    || refused_as_mixed_corner(&refused))
+                && !estimated_sizes() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.inside_first", || {
+                inside_first(body, asked, options)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
     match (blended, under_a_wall) {
         // refused as too large, so that a caller that reduces the size looks for one that fits
         (Err(refused), Some(under))
@@ -8979,6 +9021,83 @@ fn touching_at_corners(
         }
         Ok((!touches.pairs.is_empty()).then_some((touches, inside)))
     })
+}
+
+/// (tangency-labs/solidcraft#15407) The chamfers of `asked` where an inside edge and an outside
+/// one lie next to each other at a corner of four edges ([`inside_beside_outside`]): the foot of a
+/// wall that stands flush with a notch in its plate. The two bevels lie on opposite sides of the
+/// wall between their edges, so there is no line to mitre them on. The inside bevels are built
+/// first, on a copy of `body`: the material each adds carries the faces beyond the corner on to
+/// its bevel, and all the other chamfers then end on that, as on any part made with the notch
+/// already bevelled. The other order would measure the inside bevel on walls the outside ones
+/// have taken a piece off. Where an inside bevel ends between two asked edges of a face's rim (the
+/// plate's underside), the end it leaves there is chamfered with them ([`Caps::Between`]).
+/// `body` takes the result. `None`, `body` untouched, where there is no such corner, a turn is
+/// refused or the turns leave some of an asked edge sharp ([`left_sharp`]).
+///
+/// # Errors
+/// The kernel's errors from reading the body; a turn's cancellation.
+fn inside_first(body: &Body, asked: Asked<'_>, options: BlendOptions) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let found = measure_body("blend_inside_first", body, |k, b| {
+        let native = b.edge_list();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        Ok(Ok(inside_beside_outside(
+            k,
+            b,
+            &picked,
+            BAND_CHAIN_TANGENCY,
+        )?))
+    })??;
+    let Some(InsideFirst { first, rims }) = found else {
+        return Ok(None);
+    };
+    let turn_of: Vec<Option<usize>> = first.iter().map(|&f| Some(usize::from(!f))).collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind: Blend::Chamfer,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: Caps::Between(&rims),
+        whole: false,
+        strips: 0,
+        measured: false,
+        tag: SIDE_PICKED_ID,
+        alone: false,
+        later_contact: LaterContact::Allow,
+        feet: TurnFeet::AsMade,
+    };
+    let Some((out, made, seen)) = in_turns(body, turned, &[0, 1])? else {
+        return Ok(None);
+    };
+    if left_sharp(body, &places, &out)? {
+        return Ok(None);
+    }
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
 }
 
 /// The attribute id, on [`TurnMade`], of a piece's faces that its join onto a round must leave
@@ -9133,7 +9252,7 @@ fn crossing_in_turns(
                 options,
                 split,
             },
-            caps: None,
+            caps: Caps::None,
             whole: kind == Blend::Chamfer,
             strips: 0,
             measured: false,
@@ -9270,7 +9389,7 @@ fn sides_in_turns(
             options,
             split,
         },
-        caps: None,
+        caps: Caps::None,
         whole: false,
         strips: 0,
         measured: false,
@@ -9997,7 +10116,7 @@ fn pinched_wall_in_turns(
                 options,
                 split,
             },
-            caps: None,
+            caps: Caps::None,
             whole: false,
             strips: 0,
             measured: false,
@@ -10192,7 +10311,7 @@ fn turned_over_in_turns(
             options,
             split,
         },
-        caps: None,
+        caps: Caps::None,
         whole: false,
         strips: 0,
         measured: false,
@@ -10321,7 +10440,7 @@ fn sides_turned_over_in_turns(
             second,
             contract,
         },
-        caps: None,
+        caps: Caps::None,
         whole: false,
         strips: 0,
         measured: false,
@@ -10377,9 +10496,8 @@ struct Turned<'a> {
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     build: TurnBuild<'a>,
-    /// (#23551) The radius at which every turn after the first also rounds the sharp edges of
-    /// the faces the earlier turns made ([`full_round_in_turns`]).
-    caps: Option<f64>,
+    /// What every turn after the first blends beside its asked edges.
+    caps: Caps<'a>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
     /// (tangency-labs/solidcraft#36478) How many of the turns, from the first, are each the two
@@ -10401,6 +10519,20 @@ struct Turned<'a> {
     later_contact: LaterContact,
     /// Where a turn's rounds end at an inside corner's two flats.
     feet: TurnFeet<'a>,
+}
+
+/// The edges of the faces the earlier turns of [`in_turns`] made that a later turn blends too.
+#[derive(Clone, Copy, PartialEq)]
+enum Caps<'a> {
+    /// None of them.
+    None,
+    /// (#23551) The sharp ones, at this radius ([`full_round_in_turns`]).
+    Sharp(f64),
+    /// (tangency-labs/solidcraft#15407) The end an earlier blend left between the two asked edges
+    /// of each pair, by their places in the asking, where the two have one size: at that size, so
+    /// the blend of their face's rim runs on round the corner the earlier one cut across
+    /// ([`inside_first`], [`rim_between`]).
+    Between(&'a [[usize; 2]]),
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -10673,7 +10805,7 @@ fn in_turns_noting(
                     return Ok(Ok::<_, Error>(None));
                 }
             }
-            if let (Some(r), true) = (caps, later) {
+            if let (Caps::Sharp(r), true) = (caps, later) {
                 let cap_turn = match build {
                     TurnBuild::Blend {
                         edge_turns,
@@ -10698,6 +10830,34 @@ fn in_turns_noting(
                         if let Some(et) = cap_turn {
                             turns_for_at.push(et);
                         }
+                    }
+                }
+            }
+            if let (Caps::Between(pairs), true) = (caps, later) {
+                let of = |i: usize| -> Vec<(EdgeId, f64)> {
+                    at.iter()
+                        .zip(&sizes)
+                        .filter_map(|(&place, &size)| Some((*edges.get(place)?, size)))
+                        .filter(|&(e, _)| picked_under(b, e, tag).is_some_and(|(_, p)| p == i))
+                        .collect()
+                };
+                let mut rims = Vec::new();
+                for &[i, j] in pairs {
+                    for (e, size) in of(i) {
+                        for (f, other) in of(j) {
+                            if size == other {
+                                rims.extend(rim_between(b, e, f)?.map(|rim| (rim, size)));
+                            }
+                        }
+                    }
+                }
+                for (rim, size) in rims {
+                    let Some(place) = edges.iter().position(|&e| e == rim) else {
+                        return Ok(Err(Error::Exception));
+                    };
+                    if !at.contains(&place) {
+                        at.push(place);
+                        sizes.push(size);
                     }
                 }
             }
@@ -11005,7 +11165,7 @@ fn full_round_in_turns(
             options,
             split,
         },
-        caps: Some(radius),
+        caps: Caps::Sharp(radius),
         whole: false,
         strips: 0,
         measured: false,
@@ -11115,7 +11275,7 @@ fn square_walls(
             options,
             split,
         },
-        caps: None,
+        caps: Caps::None,
         whole: false,
         strips: 0,
         measured: false,
@@ -14676,7 +14836,7 @@ fn strips_then_the_rest(
             options,
             split,
         },
-        caps: None,
+        caps: Caps::None,
         whole: kind == Blend::Round,
         strips: pairs.len(),
         measured,
@@ -14817,7 +14977,7 @@ fn strips_without_their_ends(
             options,
             split,
         },
-        caps: None,
+        caps: Caps::None,
         whole: true,
         strips,
         measured: false,

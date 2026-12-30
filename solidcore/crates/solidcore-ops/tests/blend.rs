@@ -13878,8 +13878,41 @@ fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
     );
 }
 
-/// A wall on a plate's notch (#23148): the plate (0, 0), (15, 0), (15, 4), (27.5, 14),
-/// (0, 14), 4 thick, and the wall [0, 15] x [0, 4] x [0, 21.5]. At V = (15, 4, 4) the wall's
+/// A wall on a plate's notch (#23148), mirrored in x and y where `sx` and `sy` are -1: the plate
+/// (0, 0), (15, 0), (15, 4), (27.5, 14), (0, 14), 4 thick, and the wall
+/// [0, 15] x [0, 4] x [0, 21.5].
+fn wall_on_a_plates_notch(sx: f64, sy: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let corners = [
+        [0.0, 0.0],
+        [15.0, 0.0],
+        [15.0, 4.0],
+        [27.5, 14.0],
+        [0.0, 14.0],
+    ];
+    let profile: Vec<Curve> = (0..5)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % 5]);
+            Curve::Line {
+                start: [sx * a[0], sy * a[1], 0.0],
+                end: [sx * b[0], sy * b[1], 0.0],
+            }
+        })
+        .collect();
+    let plate = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        4.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let wall = make_box([7.5 * sx - 7.5, 2.0 * sy - 2.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
+    boolean(plate, wall, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// A wall on a plate's notch ([`wall_on_a_plates_notch`]). At V = (15, 4, 4) the wall's
 /// vertical edge above the plate (convex) and the plate's notch edge below it (concave, the
 /// air between x = 15 and the slant opening alpha = acos(-10 / |(12.5, 10)|)) are collinear;
 /// the plate's slant and the wall's side y = 4 meet them there: a notch. Rounded at r = 0.5 in
@@ -13888,7 +13921,6 @@ fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
 /// notch's fillet r^2 (cot(alpha / 2) - (pi - alpha) / 2) over 4.
 #[test]
 fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
-    use solidcore_ops::{boolean::boolean, BooleanOp};
     rig_fixes();
     let r = 0.5;
     let alpha = det::acos(-10.0 / 12.5_f64.hypot(10.0));
@@ -13896,33 +13928,7 @@ fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
     let want = 2140.0 - 17.5 * (1.0 - PI / 4.0) * r * r + 4.0 * fill;
     // its mirror images in x and in y and its half turn about z build alike (#23148)
     for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
-        let corners = [
-            [0.0, 0.0],
-            [15.0, 0.0],
-            [15.0, 4.0],
-            [27.5, 14.0],
-            [0.0, 14.0],
-        ];
-        let profile: Vec<Curve> = (0..5)
-            .map(|i| {
-                let (a, b) = (corners[i], corners[(i + 1) % 5]);
-                Curve::Line {
-                    start: [sx * a[0], sy * a[1], 0.0],
-                    end: [sx * b[0], sy * b[1], 0.0],
-                }
-            })
-            .collect();
-        let plate = extrude(
-            &profile,
-            [0.0, 0.0, 1.0],
-            4.0,
-            0.0,
-            DraftCorner::default(),
-            true,
-        )
-        .unwrap();
-        let wall = make_box([7.5 * sx - 7.5, 2.0 * sy - 2.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
-        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let b = wall_on_a_plates_notch(sx, sy);
         assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
         let up = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 12.75]);
         let down = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 2.0]);
@@ -13931,6 +13937,89 @@ fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
         let v = b.volume(1e-12).unwrap();
         assert!(rel(v, want) < 1e-11, "{sx} {sy}: {v} {want}");
     }
+}
+
+/// The foot of a bracket's leg (tangency-labs/solidcraft#15407, #23148): on the wall on a plate's
+/// notch, a chamfer `d` on the wall's upright edge (outside), on the notch's edge below it
+/// (inside) and on the plate's slanted top rim (outside), in one step, in any order of picking.
+/// The inside bevel goes first; the other two end on it. By hand, with `t` = (12.5, 10) / L the
+/// slant's direction, `L = |(12.5, 10)|`, and `c = 10 / L`:
+/// - the notch's bevel adds a triangle of two sides `d` with the sine `12.5 / L` between them,
+///   4 high;
+/// - the wall's bevel takes `d^2 / 2` over 17.5;
+/// - the rim's bevel takes a triangle `d^2 / 2`, whose centroid stands `d / 3` in from the rim.
+///   There it runs from the notch bevel's plane, `d` past the corner on the rim and
+///   `(1 + c) L / 12.5` further along for each unit inward, to the plate's end y = 14, met
+///   `12.5 / 10` sooner for each unit inward: `L - d - (d / 3) ((1 + c) L / 12.5 + 12.5 / 10)`.
+///
+/// With the plate's two lower rims beside the corner picked too, the bevel runs on across the
+/// notch bevel's foot, `2 d cos(phi / 2)` long (`phi` the turn from the wall's side to the
+/// slant), mitred at both its ends: `d^2 / 2` over the three lengths at the centroid.
+#[test]
+fn a_wall_on_a_plates_notch_chamfers_its_corner_in_one_step() {
+    rig_fixes();
+    let long = 12.5_f64.hypot(10.0);
+    let (sin, c) = (12.5 / long, 10.0 / long);
+    let phi = det::acos(c);
+    for d in [0.5, 1.0, 1.5] {
+        let bar = 0.5 * d * d;
+        let fill = 4.0 * bar * sin;
+        let rim = long - d - d / 3.0 * ((1.0 + c) / sin + 12.5 / 10.0);
+        let want = 2140.0 + fill - bar * 17.5 - bar * rim;
+        // the lower rims' lengths at the centroid: the wall's side, the bevel's foot, the slant
+        let mitre = d / 3.0 * det::tan(phi / 4.0);
+        let lower = (4.0 - d + mitre)
+            + (2.0 * d * det::cos(phi / 2.0) + 2.0 * mitre)
+            + (long - d - d / 3.0 * (12.5 / 10.0) + mitre);
+        for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let at = |p: [f64; 3]| [sx * p[0], sy * p[1], p[2]];
+            let edges = |b: &Body, points: &[[f64; 3]]| -> Vec<usize> {
+                points.iter().map(|&p| nearest_edge(b, at(p))).collect()
+            };
+            let up = [15.0, 4.0, 12.75];
+            let down = [15.0, 4.0, 2.0];
+            let slant = [21.25, 9.0, 4.0];
+            for picked in [[up, down, slant], [slant, up, down], [down, slant, up]] {
+                let b = wall_on_a_plates_notch(sx, sy);
+                let e = edges(&b, &picked);
+                blend(&b, Blend::Chamfer, &e, &[d], &[], Corners::Filled).unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                let v = b.volume(1e-12).unwrap();
+                assert!(rel(v, want) < 1e-11, "{d} {sx} {sy}: {v} {want}");
+            }
+            let b = wall_on_a_plates_notch(sx, sy);
+            let feet = [[15.0, 2.0, 0.0], [21.25, 9.0, 0.0]];
+            let e = edges(&b, &[up, down, slant, feet[0], feet[1]]);
+            blend(&b, Blend::Chamfer, &e, &[d], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let (v, want) = (b.volume(1e-12).unwrap(), want - bar * lower);
+            assert!(
+                rel(v, want) < 1e-11,
+                "{d} {sx} {sy}, lower rims: {v} {want}"
+            );
+        }
+    }
+}
+
+/// The same corner with the wall's foot on the plate (inside) picked as well: two inside edges
+/// that touch only at the corner have no order of their own, so the four stay refused, and the
+/// body stays as it was.
+#[test]
+fn all_four_edges_of_a_walls_corner_on_a_notch_stay_refused() {
+    rig_fixes();
+    let b = wall_on_a_plates_notch(1.0, 1.0);
+    let e: Vec<usize> = [
+        [15.0, 4.0, 12.75],
+        [15.0, 4.0, 2.0],
+        [21.25, 9.0, 4.0],
+        [7.5, 4.0, 4.0],
+    ]
+    .iter()
+    .map(|&p| nearest_edge(&b, p))
+    .collect();
+    let got = blend(&b, Blend::Chamfer, &e, &[0.5], &[], Corners::Filled);
+    assert!(matches!(got, Err(Error::BlendFailed { .. })), "{got:?}");
+    assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
 }
 
 /// The sloped rib (#23148, width 2) just under full width (`r = 1.999`) rounds in all four

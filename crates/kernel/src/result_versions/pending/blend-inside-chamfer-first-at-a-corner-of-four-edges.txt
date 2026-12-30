@@ -1,0 +1,1 @@
+blend: chamfers at a corner of four edges where an inside edge lies beside an outside one build in one step, where they were refused (#15407)

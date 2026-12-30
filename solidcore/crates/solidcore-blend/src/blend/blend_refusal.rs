@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 use crate::error::blend::BlendFailure;
 use crate::math::det;
@@ -265,6 +266,117 @@ pub fn corner_touches(
         pairs,
         group: dsu.finish(),
     })
+}
+
+/// The inside (concave) blends that go before the others ([`inside_beside_outside`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsideFirst {
+    /// Whether each edge asked is one of them.
+    pub first: Vec<bool>,
+    /// The pairs of the other edges that meet where one of them ends, each by its places in the
+    /// edges asked: at a vertex of three edges, all asked. Once the inside blend stands, its end
+    /// lies between the two ([`rim_between`]).
+    pub rims: Vec<[usize; 2]>,
+}
+
+/// Which of `edges` are inside edges whose blends go before the others: at a vertex of four
+/// edges, one of them lies next to an outside edge of `edges` (a face there holds both). The
+/// blend of the inside edge fills beside that face and the outside one's cuts into it, so the two
+/// have no crossing. The whole chain of such an edge goes with it ([`chains_among`], within
+/// `tangency` radians). `None` where there is no such vertex.
+///
+/// # Errors
+/// Those of [`chains_among`]; the kernel's, reading the edges' ends, faces and convexity.
+pub fn inside_beside_outside(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Option<InsideFirst>> {
+    let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let (mut faces, mut inside) = (Vec::new(), Vec::new());
+    for (i, &e) in edges.iter().enumerate() {
+        faces.push(edge::faces(b, e, None)?);
+        inside.push(is_concave_edge(k, b, e)?);
+        let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+        for v in start.into_iter().chain(end.filter(|_| end != start)) {
+            at.entry(v).or_default().push(i);
+        }
+    }
+    let is_inside = |i: usize| inside.get(i).copied().unwrap_or(false);
+    let beside = |i: usize, j: usize| match (faces.get(i), faces.get(j)) {
+        (Some(own), Some(other)) => own.iter().any(|f| other.contains(f)),
+        _ => false,
+    };
+    let mut seeds = HashSet::new();
+    for (&v, here) in &at {
+        let mut found = Vec::new();
+        for &i in here {
+            if is_inside(i) && here.iter().any(|&j| !is_inside(j) && beside(i, j)) {
+                found.push(i);
+            }
+        }
+        if !found.is_empty() && vertex::edges(b, v, None)?.len() == 4 {
+            seeds.extend(found);
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(None);
+    }
+    let chains = chains_among(k, b, edges, tangency)?;
+    let of_first: HashSet<usize> = seeds
+        .iter()
+        .filter_map(|&i| chains.get(i).copied())
+        .collect();
+    let first: Vec<bool> = chains.iter().map(|c| of_first.contains(c)).collect();
+    let goes_first = |i: usize| first.get(i).copied().unwrap_or(false);
+    let mut rims = Vec::new();
+    for (&v, here) in &at {
+        let others: Vec<usize> = here.iter().copied().filter(|&i| !goes_first(i)).collect();
+        if let (3, &[i, j]) = (here.len(), others.as_slice()) {
+            if beside(i, j) && vertex::edges(b, v, None)?.len() == 3 {
+                rims.push([i, j]);
+            }
+        }
+    }
+    rims.sort_unstable();
+    Ok(Some(InsideFirst { first, rims }))
+}
+
+/// The edge of a blend's end that carries on a rim: it joins an end of `e` to an end of `f`, two
+/// edges of one face that met before that blend cut across their corner, along that face. `None`
+/// where they still meet, or where no one edge joins them.
+///
+/// # Errors
+/// The kernel's, reading the edges' ends and faces.
+pub fn rim_between(b: &Brep, e: EdgeId, f: EdgeId) -> Result<Option<EdgeId>> {
+    let of_f = [edge::start_vertex(b, f)?, edge::end_vertex(b, f)?];
+    let on = edge::faces(b, f, None)?;
+    let mut found = None;
+    for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+        .into_iter()
+        .flatten()
+    {
+        if of_f.contains(&Some(v)) {
+            return Ok(None);
+        }
+        for face in edge::faces(b, e, None)? {
+            if !on.contains(&face) {
+                continue;
+            }
+            for g in vertex::edges(b, v, Some(face))? {
+                let ends = [edge::start_vertex(b, g)?, edge::end_vertex(b, g)?];
+                if g == e || g == f || !ends.iter().flatten().any(|w| of_f.contains(&Some(*w))) {
+                    continue;
+                }
+                if found.is_some_and(|h| h != g) {
+                    return Ok(None);
+                }
+                found = Some(g);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
