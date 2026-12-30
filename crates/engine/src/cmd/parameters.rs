@@ -296,7 +296,7 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
 
 // These edits participate in Session::execute's snapshot alongside the document.
 // Returning an error here restores all pending steps, joint bases and the name tree.
-fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+pub(super) fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
     let mut rewrite = |input: &str| -> Result<Option<String>> {
         let updated = expr::rename_references(input, lookup);
@@ -422,7 +422,7 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before);
     }
@@ -1326,7 +1326,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
@@ -1442,9 +1442,11 @@ fn namespace_prefixes(s: &Session) -> Vec<String> {
 }
 
 /// Cache the full catalogue once per document revision. The public command's
-/// 200-row limit must not prevent typing a more specific prefix in a large design.
-pub fn completion_catalog(s: &Session) -> Vec<Completion> {
-    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+/// 200-row limit must not prevent typing a more specific prefix in a large design. With it come
+/// the parameters it was made from, for their values.
+pub fn completion_catalog(s: &Session) -> (Vec<Completion>, Vec<solidcraft_doc::ParamRow>) {
+    let rows = completion_rows(s);
+    (matching(&rows, "", &namespace_prefixes(s), true).suggestions, rows)
 }
 
 /// Trailing expression token before the caret, measured in the original text.

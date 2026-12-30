@@ -196,8 +196,8 @@ pub struct DrawingSetParams {
     pub fraction_denominator: Option<u8>,
     /// How an angular dimension writes its angle: `decimal` (degrees) or `taper` (`1:50`).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub angle_format: Option<String>,
+    #[schemars(with = "AngleFormatParam")]
+    pub angle_format: Option<AngleFormatParam>,
     /// Whether a dimension writes the unit after its length, as `80 mm`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -210,6 +210,24 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "dates", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "dates_schema")]
     pub dates: Option<DateFormat>,
+}
+
+/// How a drawing or angular dimension formats angles in command parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AngleFormatParam {
+    Decimal,
+    Taper,
+}
+
+impl AngleFormatParam {
+    /// Convert this command parameter into the document's [`solidcraft_doc::drawing::angle_format::AngleFormat`].
+    pub fn format(self) -> solidcraft_doc::drawing::angle_format::AngleFormat {
+        match self {
+            Self::Decimal => solidcraft_doc::drawing::angle_format::AngleFormat::Decimal,
+            Self::Taper => solidcraft_doc::drawing::angle_format::AngleFormat::Taper,
+        }
+    }
 }
 
 /// The JSON schema of a second unit (#22084), as a drawing saves it.

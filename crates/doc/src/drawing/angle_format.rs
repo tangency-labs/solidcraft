@@ -50,6 +50,21 @@ impl AngleFormat {
 /// places (respecting `number.marker`). Returns `None` for zero, right/straight, obtuse,
 /// non-finite, or extreme angles so the caller can fall back to decimal degrees.
 pub fn format_taper(radians: f64, is_included: bool, decimals: u8, number: &NumberFormat) -> Option<String> {
+    taper_parts(radians, is_included, decimals, number).map(|(text, _)| text)
+}
+
+/// The angle in radians represented by the diametral taper ratio [`format_taper`] prints.
+///
+/// Used when checking whether rounding a displayed taper puts the unrounded measurement outside
+/// its tolerance, mirroring [`super::length_format::rounded_to_fraction`]. Returns `None` when
+/// [`format_taper`] falls back to decimal degrees.
+pub fn rounded_to_taper(radians: f64, is_included: bool, decimals: u8, number: &NumberFormat) -> Option<f64> {
+    taper_parts(radians, is_included, decimals, number).map(|(_, shown_radians)| shown_radians)
+}
+
+/// Shared taper formatting and back-conversion so [`format_taper`] and [`rounded_to_taper`] always
+/// agree on the exact rounded ratio.
+fn taper_parts(radians: f64, is_included: bool, decimals: u8, number: &NumberFormat) -> Option<(String, f64)> {
     if !radians.is_finite() {
         return None;
     }
@@ -69,13 +84,23 @@ pub fn format_taper(radians: f64, is_included: bool, decimals: u8, number: &Numb
             return None;
         }
         let shown = format_number(run, places, &compact).ok()?;
-        Some(format!("1:{}", shown.text))
+        if !shown.value.is_finite() || shown.value <= 0.0 {
+            return None;
+        }
+        let half = 0.5_f64.det_atan2(shown.value);
+        let shown_rad = if is_included { 2.0 * half } else { half };
+        Some((format!("1:{}", shown.text), shown_rad))
     } else {
         if taper > MAX_TAPER {
             return None;
         }
         let shown = format_number(taper, places, &compact).ok()?;
-        Some(format!("{}:1", shown.text))
+        if !shown.value.is_finite() || shown.value <= 0.0 {
+            return None;
+        }
+        let half = (shown.value * 0.5).det_atan2(1.0);
+        let shown_rad = if is_included { 2.0 * half } else { half };
+        Some((format!("{}:1", shown.text), shown_rad))
     }
 }
 
@@ -83,7 +108,7 @@ pub fn format_taper(radians: f64, is_included: bool, decimals: u8, number: &Numb
 mod tests {
     use cad_geom::det::DetMath;
 
-    use super::{AngleFormat, format_taper};
+    use super::{AngleFormat, format_taper, rounded_to_taper};
     use crate::display_units::{DecimalMarker, NumberFormat};
 
     #[test]
@@ -103,6 +128,8 @@ mod tests {
             let included = 2.0 * half_angle;
             assert_eq!(format_taper(half_angle, false, decimals, &f).as_deref(), Some(expected), "half-angle {change}:{run}");
             assert_eq!(format_taper(included, true, decimals, &f).as_deref(), Some(expected), "cone {change}:{run}");
+            assert!((rounded_to_taper(half_angle, false, decimals, &f).unwrap() - half_angle).abs() < 1e-12);
+            assert!((rounded_to_taper(included, true, decimals, &f).unwrap() - included).abs() < 1e-12);
         }
     }
 

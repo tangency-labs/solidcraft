@@ -13,7 +13,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
-use solidcraft_doc::drawing::angle_format::AngleFormat;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
@@ -882,8 +881,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if request.length_format.is_some() || request.fraction_denominator.is_some() {
             d.length_format = length_format(cmd, d.length_format, request.length_format.as_deref(), request.fraction_denominator)?;
         }
-        if let Some(format) = request.angle_format.as_deref() {
-            d.angle_format = angle_format(cmd, format)?;
+        if let Some(format) = request.angle_format {
+            d.angle_format = format.format();
         }
         if let Some(show) = request.show_units {
             d.show_units = show;
@@ -917,15 +916,6 @@ pub(super) fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, 
         (None, Some(_)) => Err(crate::params::bad(cmd, "fraction_denominator needs length_format fractional_inch")),
         (Some(_), _) => Err(crate::params::bad(cmd, "length_format is decimal or fractional_inch")),
         (None, None) => Ok(now),
-    }
-}
-
-/// Parse an angle format name (`decimal` or `taper`) for `drawing.set` and `drawing.dimension.*`.
-pub(super) fn angle_format(cmd: &str, format: &str) -> Result<AngleFormat> {
-    match format {
-        "decimal" => Ok(AngleFormat::Decimal),
-        "taper" => Ok(AngleFormat::Taper),
-        _ => Err(crate::params::bad(cmd, "angle_format is decimal or taper")),
     }
 }
 

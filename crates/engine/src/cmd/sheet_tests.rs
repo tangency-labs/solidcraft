@@ -1703,6 +1703,27 @@ fn a_contour_flange_along_an_elliptical_arc_is_refused() {
     }
 }
 
+/// #40695: `flange-beside-a-small-chamfer-0.72.0.sc` is a 100 x 60 x 2.5 sheet with one corner
+/// chamfered 1 mm and a 15 mm flange, its outer face on the edge beside it, saved by the 0.72.0
+/// release with the flange 1.5 mm past the sheet's side. It opens as saved, says that it came out
+/// differently, and Undo shows the flange ending with the sheet. The bend (radius 2.5) takes the
+/// last 5 mm of the sheet, chamfer and all, so that part is the plate 100 x 55, the flange's flat
+/// 100 x 10 and a quarter ring between radii 2.5 and 5, 100 long.
+#[test]
+fn a_flange_0_72_0_ran_past_a_small_chamfer_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-beside-a-small-chamfer-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 17_576.303_1;
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let right = 2.5 * 100.0 * (55.0 + 10.0) + 100.0 * PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5);
+    assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
 /// A 150 x 100 base on a 2 mm rule with one 40 mm wall on its left edge: the part a chained
 /// flap (#4094) is made on.
 fn wall_bracket(s: &mut Session) {
@@ -12949,6 +12970,44 @@ fn a_perforation_cut_into_the_solid_has_its_holes_in_the_b_rep() {
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
 }
 
+/// #42640: Split Body leaves the perforation on the piece that keeps the name. The reply names another piece
+/// that has holes of it, as they no longer come off its volume; one without holes, or whose holes are cut
+/// into the solid, isn't named. Pieces and volumes are as before.
+#[test]
+fn split_body_names_the_piece_whose_perforation_holes_no_longer_count() {
+    for (cut, normal, x, moved, named) in [
+        ("annotate", [1, 0, 0], 40, 0, true),
+        ("annotate", [1, 0, 1], 40, 0, true),
+        ("annotate", [1, 0, 0], 40, 200, true),
+        ("annotate", [1, 0, 0], 1, 0, false),
+        ("model", [1, 0, 0], 40, 0, false),
+    ] {
+        let what = format!("{cut}, {normal:?} at {x}, moved by {moved}");
+        let mut s = Session::default();
+        outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
+        run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 20, "margin": 2, "cut": cut}));
+        let sheet = s.model.state().bodies[0].name.clone();
+        if moved != 0 {
+            run(&mut s, "solid.move", json!({"bodies": [sheet], "translate": [moved, 0, 0]}));
+        }
+        let split = json!({"body": sheet, "plane": {"origin": [x + moved, 0, 0], "normal": normal}, "name": "Halves"});
+        let reply = run(&mut s, "solid.split_body", split);
+        let warns = |warning: &str| {
+            warning.contains(&format!("the perforation holes on `{sheet} (1)` are no longer taken off the volume and mass, as only `{sheet}` keeps"))
+        };
+        assert_eq!(warns(reply["warning"].as_str().unwrap_or_default()), named, "{what}: {reply}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let piece = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == format!("{sheet} (1)")).unwrap();
+        if named && normal == [1, 0, 0] {
+            assert!(rel(piece["volume_mm3"].as_f64().unwrap(), 40.0 * 60.0 * 0.8) < 1e-9, "{what}: {piece}");
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let halves = reopened.doc.find_feature("Halves").unwrap().id;
+        let warning = reopened.model.result(halves).unwrap().warning.clone().unwrap_or_default();
+        assert_eq!(warns(&warning), named, "{what}, reopened: {warning}");
+    }
+}
+
 /// #732: a bend made through a perforation cut into the solid bends the holes it runs through; those stay in
 /// the flat pattern and the measure only, and the solid has the others. The volume is the same as with the
 /// field left in the flat pattern only.
@@ -13502,6 +13561,46 @@ fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
     drop(state);
     for n in names {
         run(&mut s, "sheet.flat_pattern", json!({"body": n}));
+    }
+}
+
+/// `sheet-mirrored-0.73.0.sc` is a sheet with two flanges and a hole mirrored into a new body, saved
+/// by the 0.73.0 release, whose mirror made each edge's curves on its faces again (#41017). The
+/// mirror calls no numbered kernel family, so only its fingerprint tells the saved copy from this
+/// build's. Opened, it shows as saved; the rebuild makes the same two sheets, 2 thick: a 100 x 52
+/// base, flanges 16 and 11 straight, two bends of radius 2 to 4, less a hole of radius 5.
+/// `sheet-mirrored-before-41017.sc` is the same design saved by a development build of 27 December
+/// 2026. With its results numbered as this build numbers them only the mirror's fingerprint is
+/// another than in the file.
+#[test]
+fn a_mirrored_sheet_saved_by_0_73_0_rebuilds_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let released = fixtures.join("sheet-mirrored-0.73.0.sc");
+    let before = crate::tests::retagged(&fixtures.join("sheet-mirrored-before-41017.sc"), dir.path());
+    let one = 2.0 * 100.0 * (52.0 + 16.0 + 11.0) + 2.0 * FRAC_PI_2 * (16.0 - 4.0) / 2.0 * 100.0 - PI * 25.0 * 2.0;
+    let check = |s: &mut Session, when: &str| {
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        assert_eq!(bodies.len(), 2, "{when}: {bodies:?}");
+        for body in &bodies {
+            let got = body["volume_mm3"].as_f64().unwrap_or_default();
+            assert!(rel(got, one) < 1e-9, "{when}: {} is {got}, not {one}", body["name"]);
+        }
+        let flat = |s: &mut Session, body: &str| run(s, "sheet.flat_pattern", json!({"body": body}))["flat_size_mm"].clone();
+        assert_eq!(flat(s, "Body1 (2)"), flat(s, "Body1"), "{when}");
+    };
+    for (file, mirror) in [(released, "3f440871e5d7f7ce"), (before, "dd317976e40a929c")] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        check(&mut s, "as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file:?}: {said:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file:?}");
+        // `mirror` is the mirror's fingerprint in the file: this build's is another, so the saved copy was not kept.
+        let now = s.model.saved(&s.doc).expect("saved").records["features"].as_array().and_then(|f| f.last()).cloned().expect("a mirror");
+        assert_ne!(now["fingerprint"], mirror, "{file:?}: {now}");
+        check(&mut s, "rebuilt");
     }
 }
 
@@ -19959,6 +20058,57 @@ fn edge_flange_feature_copies_keep_their_segments_on_a_longer_edge() {
     assert!(why.contains("too short for the segments"), "{why}");
 }
 
+/// #43327: the same on an edge that leans. The segments of a flange along y = 40, 100 long, meet at x = 40.
+/// Mirrored, that is (40, -40), and the edge there runs from (0, -77.5) to (100, -2.5), 125 long the way
+/// (0.8, 0.6). Square to the edge, the point is 0.8 40 + 0.6 37.5 = 54.5 along it, so the segments meet
+/// there. With the copied edge's 100 taken for the 80 it spans on this one, they met at 62.5.
+#[test]
+fn edge_flange_feature_copies_keep_their_segments_on_a_leaning_edge() {
+    let leaning = [[0.0, -77.5], [100.0, -2.5], [100.0, 40.0], [0.0, 40.0]];
+    // The edge y = 40 runs from x = 100 to 0.
+    for (high, classes) in [([15, 30], ["inside", "outside"]), ([30, 15], ["outside", "inside"])] {
+        let segments = json!([{"from": 0, "to": 0.6, "height": high[0]}, {"from": 0.6, "to": 1, "height": high[1]}]);
+        let mut s = plate_to_copy_a_flange_on(&leaning, json!({"edges": [{"point": [50, 40, 1], "segments": segments}]}), &[]);
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+        // In the middle of the wall, 0.5 in from the edge, where only the higher segment is.
+        let wall = |along: f64| [0.8 * along - 0.3, 0.6 * along - 77.5 + 0.4, 25.0];
+        let points = [[39.9, 39.5, 25.0], [40.1, 39.5, 25.0], wall(54.4), wall(54.6)];
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let found: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(found, [classes, classes].concat(), "{high:?}: {got}");
+    }
+}
+
+/// #43327: the set-backs of a flange copied onto that leaning edge shorten with it. Mirrored, or turned
+/// half round (50, 0), an end at x on y = -40 is square across from 0.8 x + 22.5 along the edge. Set back
+/// 20 at both ends the flange is 60 long, from x = 20 to 80, and its copy 48, from 38.5 to 86.5. With
+/// the set-backs' own length it was 40 long, from 42.5 to 82.5.
+#[test]
+fn edge_flange_feature_copies_keep_their_ends_on_a_leaning_edge() {
+    let leaning = [[0.0, -77.5], [100.0, -2.5], [100.0, 40.0], [0.0, 40.0]];
+    let mirror = ("solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    let turn = ("solid.pattern.circular", json!({"features": ["F"], "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "count": 2}));
+    // The first edge runs from x = 100 to 0: set back 20 and 30, the flange stands from x = 80 to 30.
+    for ((command, params), end_setback, from, to) in
+        [(&mirror, 20.0, 38.5, 86.5), (&turn, 20.0, 38.5, 86.5), (&mirror, 30.0, 46.5, 86.5), (&turn, 30.0, 38.5, 78.5)]
+    {
+        let what = format!("{command}, {end_setback} at the end");
+        let flange = json!({"edges": [[50, 40, 1]], "start_setback": 20, "end_setback": end_setback});
+        let mut s = plate_to_copy_a_flange_on(&leaning, flange, &[]);
+        run(&mut s, command, params.clone());
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let mut bends = bend_lengths(&mut s);
+        bends.sort_by(f64::total_cmp);
+        assert!(bends.len() == 2 && (bends[0] - (to - from)).abs() < 1e-6 && (bends[1] - (80.0 - end_setback)).abs() < 1e-6, "{what}: {bends:?}");
+        // In the middle of the wall, 0.5 in from the edge.
+        let wall = |along: f64| [0.8 * along - 0.3, 0.6 * along - 77.5 + 0.4, 10.0];
+        let points = [wall(from - 0.01), wall(from + 0.01), wall(to - 0.01), wall(to + 0.01)];
+        let got = run(&mut s, "inspect.classify_points", json!({"body": "Body1", "points": points}));
+        let found: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+        assert_eq!(found, ["outside", "inside", "inside", "outside"], "{what}: {got}");
+    }
+}
+
 /// `flange-copied-to-a-rounded-edge-0.76.0.sc`, saved by the released SolidCraft 0.76.0, is the part of
 /// #43327: a flange 40 long, mirrored onto an edge whose corner was rounded by 10 before, where it came
 /// out 30 long. It opens as saved, says that it came out differently, and Undo shows both 40 long. The
@@ -19977,6 +20127,25 @@ fn a_mirrored_flange_0_76_0_made_too_short_opens_as_saved() {
     assert!((exact_volume(&s) - (right - ten)).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
     run(&mut s, "edit.undo", json!({}));
     assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
+/// A flange 60 long, set back 20 at each end and mirrored onto an edge 125 long that leans 3 across to
+/// 4 along: the copy is 48 long. `flange-copied-to-a-leaning-edge-0.76.0.sc`, saved by the released
+/// SolidCraft 0.76.0, has it 85 long, set back 20 from the ends of its edge. It opens as saved, says
+/// that it came out differently, and Undo shows the copy 48 long. A flange adds 16 + 0.75 pi for each
+/// millimetre of its length, less 5.
+#[test]
+fn a_flange_mirrored_onto_a_leaning_edge_before_opens_as_saved() {
+    let with_copy = |long: f64| 8000.0 + (60.0 + long) * (16.0 + 0.75 * PI) - 10.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-copied-to-a-leaning-edge-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&s) - with_copy(85.0)).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - with_copy(85.0)).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((exact_volume(&s) - with_copy(48.0)).abs() < 1e-3, "rebuilt: {} against {}", exact_volume(&s), with_copy(48.0));
 }
 
 /// A flange's corner choice is copied to the corner the copy makes. A 100 x 60 panel flanged up its

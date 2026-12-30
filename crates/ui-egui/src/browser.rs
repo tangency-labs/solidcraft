@@ -3523,6 +3523,7 @@ fn occurrence_rows_inner(
     if let Some(p) = r.secondary {
         if !selected {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({"items": [Sel::Occurrence { path: path.to_vec() }]}));
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
@@ -3917,6 +3918,13 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 ..Default::default()
             },
         );
+        if r.clicked
+            && !r.eye
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+        {
+            d.pick(&app.session, sel);
+            continue;
+        }
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
@@ -6381,6 +6389,7 @@ fn entry_row(
     {
         if !selected && let Some(s) = &e.sel {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({ "items": [s] }));
         }
         acts.menu = Some((p, t));
@@ -6732,6 +6741,10 @@ pub(crate) fn sketch_dims(
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
+        }
+        if annotation {
+            // A datum feature on this dimension puts its triangle on these.
+            crate::model_annotations::keep_dimension_lines(rect, id, &c.id, lay.lines.get(lay.extensions..).unwrap_or_default(), to);
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {

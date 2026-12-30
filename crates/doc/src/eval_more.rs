@@ -939,9 +939,10 @@ fn directed_rib_to_next(
     let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
     extrude_within_reach([0.0, travel])?;
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
-    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    // The kernel works out the neutral plane from the pull, as `turn` does.
+    let lean = turn.map(|(_, pull)| (pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    let (body, faces, end) = kernel::wall_to_next(wall, travel, thickness, lean, &bodies)?;
     // The long sides answer to the names the same wall gives them with a depth.
     let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
         extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
@@ -3296,8 +3297,14 @@ fn copied_ends(
         let (first, last) = if *turned { (b, a) } else { (a, b) };
         // How far inside the edge's start and its end the copied edge has its own.
         let (before, after) = (along(first.at), length - along(last.at));
+        // How long the copied edge is along this one, which may lean against it, and the part of its
+        // own length that is: what the flange stays inside its edge shortens with it.
+        let whole = a.at.dist(b.at);
+        let here = length - before - after;
+        let copied = if (here - whole).abs() > SAME_END { here } else { whole };
+        let shorter = copied / whole;
         let [(s0, e0), (s1, e1)] = [(first, before, start_back, start), (last, after, end_back, end)].map(|(had, gap, bent_back, at)| {
-            let setback = gap + had.inside - bent_back;
+            let setback = gap + had.inside * shorter - bent_back;
             let (setback, off) = if had.setback <= 0.0 {
                 // A corner closed against a bend is the bend's, not the edge's end.
                 (0.0, if bent_back > 0.0 || had.inside > 0.0 { 0.0 } else { gap })
@@ -3322,7 +3329,6 @@ fn copied_ends(
             (setback, had.extension)
         });
         out.push(crate::sheet_surface_features::FlangeEnds { setback: (s0, s1), extension: (e0, e1) });
-        let copied = a.at.dist(b.at);
         if before.abs() <= SAME_END && after.abs() <= SAME_END {
             continue;
         }
