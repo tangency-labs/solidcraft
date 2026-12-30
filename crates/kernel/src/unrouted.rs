@@ -1117,6 +1117,145 @@ mod tests {
         });
     }
 
+    /// Surface Offset, Fair and Match on bodies `of` gives, each with its name, the volume (a solid)
+    /// or area (a sheet) it has by hand, its faces and shells, and what was made.
+    #[allow(clippy::type_complexity)]
+    fn offset_fair_match(of: impl Fn(Body) -> Body) -> Vec<(&'static str, f64, [usize; 2], Body)> {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        // Made by solidcore, also inside another kernel's work, then handed over by `of`.
+        let given = |make: &dyn Fn() -> Body| of(crate::held_kernel::WorkKernel::solidcore().run(make));
+        let mut out = Vec::new();
+
+        // A 10 mm cube's top and the side at x = 10, 100 each, square to each other. Moved out by 1
+        // as one sheet each grows by 1 across their edge, moved in by 1 it loses 1; apart both stay
+        // 100. All six faces moved out as one sheet close round a 12 mm cube.
+        let cube = given(&|| crate::box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0)).expect("a cube"));
+        let two = [facing(&cube, v(0.0, 0.0, 1.0)), facing(&cube, v(1.0, 0.0, 0.0))];
+        let all: Vec<usize> = (0..6).collect();
+        for (what, picked, distance, corners, by_hand, faces) in [
+            ("offset out, joined", &two[..], 1.0, OffsetCorners::Extended, 220.0, [2, 1]),
+            ("offset in, joined", &two[..], -1.0, OffsetCorners::Extended, 180.0, [2, 1]),
+            ("offset out, apart", &two[..], 1.0, OffsetCorners::Apart, 200.0, [2, 2]),
+            ("offset by nothing", &two[..], 0.0, OffsetCorners::Extended, 200.0, [2, 1]),
+            ("offset all round, joined", &all[..], 1.0, OffsetCorners::Extended, 1728.0, [6, 1]),
+        ] {
+            let (made, notes) = offset_surface_with(&cube, picked, distance, 0.01, corners).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            out.push((what, by_hand, faces, made));
+        }
+
+        // A 10 mm square whose middle control point is raised by 0.5, sewn to a flat 5 x 10 beside
+        // it. Its boundary is flat, so the least energy is the flat square's, reached in one step.
+        let bumped = given(&|| {
+            let at = |i: usize, j: usize| v(2.5 * i as f64, 2.5 * j as f64, if (i, j) == (2, 2) { 0.5 } else { 0.0 });
+            let points: Vec<Vec3> = (0..25).map(|k| at(k % 5, k / 5)).collect();
+            let knots = [vec![0.0; 5], vec![1.0; 5]].concat();
+            let square = nurbs_sheet(&TensorSurface::new([4, 4], [knots.clone(), knots], &points, &[1.0; 25]).expect("a net")).expect("a square");
+            crate::stitch(&[&square, &flat([10.0, 0.0], [15.0, 10.0], 0.0)], 1e-6).expect("sewn")
+        });
+        let bump = (0..2).find(|&f| bumped.planar_face(f).is_none()).expect("the raised square");
+        let (faired, report) = fair_faces(&bumped, &[bump], &FairOptions::default()).expect("faired");
+        assert_eq!(report.steps, 1);
+        assert!((report.movement - 0.5).abs() < 1e-9 && report.energy_before > 1e-3 && report.energy_after < 1e-12, "{report:?}");
+        out.push(("fair", 150.0, [2, 1], faired));
+
+        // A 10 mm square 2 mm beside another, and a 3 x 10 strip on its far side. Matched, the
+        // square reaches over the gap to the other one's edge at x = 0: 12 x 10.
+        let target = given(&|| flat([-10.0, 0.0], [0.0, 10.0], 0.0));
+        let strip = given(&|| {
+            crate::stitch(&[&flat([2.0, 0.0], [12.0, 10.0], 0.0), &flat([12.0, 0.0], [15.0, 10.0], 0.0)], 1e-6).expect("two squares, sewn")
+        });
+        let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
+        for (what, keep_others, by_hand, faces) in [("match", true, 150.0, [2, 1]), ("match, its face alone", false, 120.0, [1, 1])] {
+            let (made, lost) = match_surface(&strip, &on, &target, &edge, Continuity::G1, true, keep_others).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(lost, None, "{what}");
+            out.push((what, by_hand, faces, made));
+        }
+        // Matched to the other square turned over, it shows the side that one shows, or the side of
+        // its surface where the turn is not read.
+        let turned = given(&|| crate::reverse_faces(&flat([-10.0, 0.0], [0.0, 10.0], 0.0), &[]).expect("turned over"));
+        let alone = given(&|| flat([2.0, 0.0], [12.0, 10.0], 0.0));
+        for (what, turned_side, up) in [("match, turned over", true, -1.0), ("match, the turn not read", false, 1.0)] {
+            let (made, lost) = match_surface(&alone, &on, &turned, &edge, Continuity::G1, turned_side, true).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(lost, None, "{what}");
+            let normal = made.face_normal_at(0, v(5.0, 5.0, 0.0)).expect("asked").expect("a normal");
+            assert!((normal.z - up).abs() < 1e-9, "{what}: {normal}");
+            out.push((what, 120.0, [1, 1], made));
+        }
+        out
+    }
+
+    /// Surface Offset, Fair and Match give the shapes worked out by hand on solidcore's bodies.
+    #[test]
+    fn offset_fair_and_match_give_solidcores_shapes() {
+        for (what, want, faces, body) in &offset_fair_match(|b| b) {
+            let mass = crate::measure::measure_mass(body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let got = if body.is_surface() { mass.area } else { mass.volume };
+            assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, by hand {want}");
+            assert_eq!([body.face_count(), body.shell_count()], *faces, "{what}");
+            assert!(body.held_body().is_none(), "{what}: solidcore's own");
+        }
+    }
+
+    /// Curves offset along a face of a body `of` gives, each with its name, its length by hand and
+    /// what was made.
+    fn offsets_on_faces(of: impl Fn(Body) -> Body) -> Vec<(&'static str, f64, FaceOffset)> {
+        use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
+        use solidcraft_kernel_api::record::brep::{Curve, Frame};
+        use std::f64::consts::{PI, TAU};
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let given = |make: &dyn Fn() -> Body| of(crate::held_kernel::WorkKernel::solidcore().run(make));
+        let tolerance = 1e-5;
+        let mut out = Vec::new();
+
+        // The side y = 0 of a 20 x 10 sheet, 3 into it.
+        let sheet = given(&|| flat([0.0, 0.0], [20.0, 10.0], 0.0));
+        let side = v(4.0, 0.0, 0.0);
+        let line = offset_on_face(&sheet, 0, OffsetFrom::Edge(side), 3.0, Vec3::ZERO, tolerance).expect("offset");
+        assert_eq!((line.edge_at, line.side), (Some(side), None));
+        out.push(("a side of a sheet", 20.0, line));
+
+        // A circle of radius 2 on it, 1 to the outside: radius 3, and flipped: radius 1. Seen from
+        // above it runs counter-clockwise, so its outside is on its right.
+        let frame = Frame { origin: [10.0, 5.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let circle = [(Curve::Circle { frame, radius: 2.0 }, [0.0, TAU])];
+        let outside = OffsetToward::Point(v(18.0, 5.0, 0.0));
+        for (what, toward, flip, radius) in [
+            ("a circle, outside", outside, false, 3.0),
+            ("a circle, flipped", outside, true, 1.0),
+            ("a circle, on its right", OffsetToward::Side(CurveSide::Right), false, 3.0),
+            ("a circle, on its left", OffsetToward::Side(CurveSide::Left), false, 1.0),
+        ] {
+            let ring = offset_on_face_to(&sheet, 0, OffsetFrom::Curves(&circle), 1.0, toward, tolerance, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let side = if toward == OffsetToward::Side(CurveSide::Left) { CurveSide::Left } else { CurveSide::Right };
+            assert_eq!((ring.edge_at, ring.side), (None, Some(side)), "{what}");
+            out.push((what, TAU * radius, ring));
+        }
+
+        // The lower rim of a cylinder of radius 5, 4 up its wall: as long as the rim.
+        let can = given(&|| crate::cylinder(Vec3::ZERO, v(0.0, 0.0, 1.0), 5.0, 20.0).expect("a cylinder"));
+        let wall = (0..can.face_count()).find(|&f| can.planar_face(f).is_none()).expect("its wall");
+        let rim = offset_on_face_to(&can, wall, OffsetFrom::Edge(v(5.0, 0.0, 0.0)), 4.0, Vec3::ZERO, tolerance, false).expect("offset");
+        out.push(("a rim up its wall", 10.0 * PI, rim));
+        out
+    }
+
+    /// `made` against the lengths by hand: one whole curve each, in the tolerance asked for.
+    fn lengths(made: &[(&'static str, f64, FaceOffset)]) {
+        for (what, want, offset) in made {
+            assert!(!offset.clipped && offset.curves.len() == 1 && offset.deviation <= 1e-5, "{what}: {offset:?}");
+            let length = |(curve, range): &(_, [f64; 2])| crate::curves::arc_length(curve, Some(*range)).expect("a length");
+            let got: f64 = offset.curves.iter().map(length).sum();
+            assert!((got - want).abs() < 1e-3, "{what}: {got}, by hand {want}");
+        }
+    }
+
+    /// Offsets of curves along a face are as long as worked out by hand on solidcore's bodies.
+    #[test]
+    fn offsets_on_a_face_give_solidcores_curves() {
+        lengths(&offsets_on_faces(|b| b));
+    }
+
     /// The segments of a `side` mm square from `at`, in order round it.
     fn square_at(at: f64, side: f64) -> Loop2 {
         let p = |x: f64, y: f64| solidcraft_kernel_api::Vec2::new(at + x * side, at + y * side);
