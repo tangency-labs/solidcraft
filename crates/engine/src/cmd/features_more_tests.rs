@@ -1021,11 +1021,7 @@ fn inclined_rib_copied_with_its_component_keeps_to_the_copys_line() {
     run(&mut s, "sketch.create", json!({"plane":"XY","offset":10,"name":"R"}));
     run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(
-        &mut s,
-        "solid.rib",
-        json!({"sketch":"R","curves":["l1"],"thickness":2,"depth":5,"operation":"new","direction":{"sketch":"Way","curve":"down"}}),
-    );
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"direction":"custom","growth":{"sketch":"Way","curve":"down"}}));
     let old: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
     run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 100, 0]}));
     let lines: Vec<bool> = s
