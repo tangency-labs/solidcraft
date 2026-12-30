@@ -86,8 +86,8 @@ type Out<T> = std::result::Result<T, Error>;
 
 /// `body`'s faces sewn along the vertices and edges that coincide within `tolerance` (finite,
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
-/// a manifold solid). Where a sewn item's tolerance reaches 1000 times the body's, the body's
-/// is raised to cover it ([`cover_widest_tolerance`]).
+/// a manifold solid). Where a sewn item's tolerance, with the trims the body lacked made, reaches
+/// 1000 times the body's, the body's is raised to cover it ([`cover_widest_tolerance`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
@@ -277,7 +277,6 @@ fn sewn(
         tolerance,
         cover,
         requested,
-        imported,
         ..
     } = how;
     let outcome = if !join_first.is_empty() {
@@ -314,10 +313,10 @@ fn sewn(
         }
         return Ok(Err(status(e)));
     }
-    if imported {
-        give_missing_trims(k, &mut b)?;
-    }
     if cover {
+        // The trims first: making one can raise its edge's tolerance to twice the gap, past what
+        // a body raised for the gap alone allows (tangency-labs/solidcraft#44303).
+        give_missing_trims(k, &mut b)?;
         if let Err(e) = cover_widest_tolerance(k, &mut b) {
             if e.is_cancelled() {
                 return Err(e);

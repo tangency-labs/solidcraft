@@ -10542,6 +10542,42 @@ mod tests {
         assert_eq!(stitch_at_requested_tolerance(&[&level, &upright(0.2, 0.4)], 10.0).unwrap().open_edge_count().unwrap(), 6);
     }
 
+    /// #44303: a patched floor (20 x 40) and an upright patched wall (40 x 20), `gap` past the
+    /// floor's side and sewn to it within the tolerance given. The joined edge ends at twice the
+    /// gap once its trims are made, which the sewn body's own tolerance has to allow. It passes the
+    /// check, as its thickened solid does. Thickened 1 mm to the inside it is the floor's slab, which reaches the wall, and the
+    /// wall's above it: 40 (20 + gap) 1 + 40 1 (20 - 1) = 1560 + 40 gap.
+    #[test]
+    fn sheets_stitched_across_a_small_gap_pass_the_check_and_thicken() {
+        use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
+        let patch = |plane: Plane, [x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| {
+            let outer = Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+            patch_region(&plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = patch(Plane::XY, [-20.0, 0.0], [0.0, 40.0]);
+        for (gap, tol) in [(0.0005, 0.01), (0.002, 0.01), (0.003, 0.01), (0.005, 0.01), (0.005, 0.05), (0.008, 0.01), (0.03, 0.05)] {
+            let wall = patch(Plane { origin: Vec3::new(gap, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z }, [0.0, 0.0], [40.0, 20.0]);
+            for (sewn, how) in [
+                (stitch(&[&floor, &wall], tol), "stitch"),
+                (stitch_at_requested_tolerance(&[&floor, &wall], tol), "requested"),
+                (stitch_sheets_at_requested_tolerance(&[&floor, &wall], tol), "requested sheets"),
+                (stitch_as_surface(&[&floor, &wall], tol, true, true), "surface"),
+            ] {
+                let what = format!("gap {gap}, tolerance {tol}, {how}");
+                let sewn = sewn.unwrap();
+                assert_eq!((sewn.face_count(), sewn.open_edge_count().unwrap()), (2, 6), "{what}");
+                for (body, of) in [(&sewn, "stitched"), (&thicken(&sewn, 1.0, false).unwrap(), "thickened")] {
+                    let check = SmBrep::from_record(body.record(), true).unwrap().check(CheckLevel::All).unwrap();
+                    assert!(check.is_valid(), "{what}, {of}: {check}");
+                    if of == "thickened" {
+                        let volume = measure(body).unwrap().volume;
+                        assert!(rel(volume, 1560.0 + 40.0 * gap) < 1e-9, "{what}: {volume}");
+                    }
+                }
+            }
+        }
+    }
+
     /// #41913: a round and a square tube with a lid below them. The seam closes on itself, so its
     /// corners need a wider tolerance than the straight seam's: a lid 0.24 mm below is sewn, the
     /// tube's top the only rim left open, and one 0.3 mm below is refused, without naming a gap or

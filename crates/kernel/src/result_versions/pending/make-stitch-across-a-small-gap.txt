@@ -1,0 +1,1 @@
+make: a stitch across a small gap gives a body whose tolerance allows its joined edge's (#44303)
