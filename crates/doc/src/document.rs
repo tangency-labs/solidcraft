@@ -9064,6 +9064,10 @@ pub struct Document {
     /// differs; nothing reads it to build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel_stamp::DesignKernel>,
+    /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
+    /// it was given its own. Never saved.
+    #[serde(skip)]
+    pub runs_on: crate::kernel_stamp::RunsOn,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -9932,6 +9936,7 @@ impl Document {
             units: default_units(),
             certify_geometry: false,
             kernel: None,
+            runs_on: Default::default(),
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
@@ -10482,6 +10487,7 @@ impl Document {
             units,
             certify_geometry,
             kernel,
+            runs_on,
             metadata,
             params,
             user_parameter_groups,
@@ -10593,6 +10599,7 @@ impl Document {
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
             && *kernel == other.kernel
+            && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks
             && *deleted_feature_names == other.deleted_feature_names
