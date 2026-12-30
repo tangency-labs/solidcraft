@@ -9155,7 +9155,7 @@ fn a_circle_that_touches_an_ellipse_beside_the_end_of_an_axis_leaves_both_areas(
         let (round, whole) = (radius * radius * PI, a * b * PI);
         for k in 0..160 {
             let quarter = f64::from(k % 4);
-            let along = 1e-6 * 10.0_f64.powf(4.7 * f64::from(k / 8) / 19.0) * if k % 8 < 4 { 1.0 } else { -1.0 };
+            let along = 1e-6 * 10.0_f64.det_powf(4.7 * f64::from(k / 8) / 19.0) * if k % 8 < 4 { 1.0 } else { -1.0 };
             let t = quarter * FRAC_PI_2 + along / if k % 2 == 0 { b } else { a };
             let (sin, cos) = t.det_sin_cos();
             let (at, out) = (v(a * cos, b * sin), v(b * cos, a * sin).normalized().unwrap());

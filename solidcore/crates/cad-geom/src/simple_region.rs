@@ -54,6 +54,42 @@ pub fn prism_proven(region: &Region2, distance: f64) -> bool {
     extent.is_finite() && distance.abs() > gap && proven_simple(region, gap)
 }
 
+/// How near two corners of a region lie for [`may_touch_itself`] to take them for one point.
+const ONE_POINT: f64 = 2e-4;
+
+/// The cosine of the angle below which [`may_touch_itself`] takes a corner for a tip: 20 degrees,
+/// far more than two curves cross at where they are drawn to touch.
+const TIP_COS: f64 = 0.94;
+
+/// Whether `region` may touch itself: its boundary ends in a thin tip, or passes one point twice.
+/// So it does beside every point where two curves of a sketch only just touch, and there a solid
+/// made of it may be another one than drawn, though each of its faces is right.
+#[must_use]
+pub fn may_touch_itself(region: &Region2) -> bool {
+    let mut corners: Vec<Vec2> = Vec::new();
+    for l in region.loops() {
+        for (a, b) in l.segs.iter().zip(l.segs.iter().cycle().skip(1)) {
+            let back = a.reversed().start_tangent().normalized();
+            let on = b.start_tangent().normalized();
+            let (Some(back), Some(on)) = (back, on) else {
+                return true;
+            };
+            if back.dot(on) > TIP_COS {
+                return true;
+            }
+            corners.push(b.start());
+        }
+    }
+    corners.sort_by(|a, b| a.x.total_cmp(&b.x));
+    corners.iter().enumerate().any(|(i, p)| {
+        corners
+            .iter()
+            .skip(i + 1)
+            .take_while(|q| q.x - p.x <= ONE_POINT)
+            .any(|q| p.dist(*q) <= ONE_POINT)
+    })
+}
+
 /// The largest cosine of the angle two segments may make at a joint: past it (about 0.5°) they
 /// fold back over one another, a sliver no check of the solid would pass.
 const FOLD_COS: f64 = 0.99996;
@@ -257,6 +293,52 @@ mod tests {
 
     fn region(outer: Loop2, holes: Vec<Loop2>) -> Region2 {
         Region2 { outer, holes }
+    }
+
+    /// A disc less the smaller one that touches it inside ends in a tip at the touch, also where the
+    /// two are 0.0001 mm past it and cross; a square less a disc in its middle has none, and two
+    /// squares joined at a corner pass that corner twice.
+    #[test]
+    fn a_region_beside_a_touch_may_touch_itself() {
+        let arc = |x: f64, radius: f64, start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::new(x, 0.0),
+            radius,
+            start,
+            sweep,
+        };
+        let tau = core::f64::consts::TAU;
+        let moon = Loop2 {
+            segs: vec![arc(0.0, 10.0, 0.0, tau), arc(4.0, 6.0, 0.0, -tau)],
+        };
+        assert!(may_touch_itself(&region(moon, vec![])));
+        // The two cross where they are the same distance from both centres.
+        let (big, small, off) = (10.0_f64, 6.0_f64, 4.0001_f64);
+        let x = (big * big - small * small + off * off) / (2.0 * off);
+        let y = (big * big - x * x).sqrt();
+        let (a, b) = (y.det_atan2(x), y.det_atan2(x - off));
+        let crossed = Loop2 {
+            segs: vec![
+                arc(0.0, big, a, tau - 2.0 * a),
+                arc(off, small, -b, 2.0 * b - tau),
+            ],
+        };
+        assert!(may_touch_itself(&region(crossed, vec![])));
+        let hole = Loop2::circle(Vec2::new(5.0, 5.0), 2.0).reversed();
+        assert!(!may_touch_itself(&region(
+            square(0.0, 0.0, 10.0),
+            vec![hole]
+        )));
+        let pair = Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(5.0, 5.0),
+            Vec2::new(10.0, 5.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(5.0, 10.0),
+            Vec2::new(5.0, 5.0),
+            Vec2::new(0.0, 5.0),
+        ]);
+        assert!(may_touch_itself(&region(pair, vec![])));
     }
 
     /// Simple regions of lines and whole circles are proven; a crossing, a hole outside the

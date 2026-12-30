@@ -668,6 +668,47 @@ mod planar_tests {
         assert!((regions[0].area() - expected).abs() < 1e-8);
     }
 
+    /// A disc of radius 10 less the one of radius 6 that touches it inside, 3 mm high, holds
+    /// `3 pi (100 - 36)` mm^3 and passes. For that area another body is refused, and so is this one turned
+    /// inside out, as one came out beside such a touch (#44022). A measurement that was stopped is a stop.
+    #[test]
+    fn a_body_that_does_not_hold_the_area_beside_a_touch_is_refused() {
+        use crate::build::holds_region;
+        use std::f64::consts::{PI, TAU};
+        struct Cancelled;
+        impl crate::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+        }
+        let arc = |x: f64, radius: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius, start: 0.0, sweep };
+        let moon = Region2 { outer: Loop2 { segs: vec![arc(0.0, 10.0, TAU), arc(4.0, 6.0, -TAU)] }, holes: vec![] };
+        let made = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&moon), 0.0, 3.0, &|_, _| false).unwrap().remove(0);
+        let volume = crate::measure(&made).unwrap().volume;
+        assert!((volume - 192.0 * PI).abs() < 1e-6, "{volume}");
+        holds_region(&made, &moon, 3.0).unwrap();
+        let other = || crate::cylinder(Vec3::ZERO, Vec3::Z, 6.0, 3.0).unwrap();
+        for wrong in [other(), crate::repair::turned_over(&made).unwrap()] {
+            let refused = holds_region(&wrong, &moon, 3.0).unwrap_err();
+            assert!(matches!(&refused, KernelError::Failed(m) if m.contains("touches itself")), "{refused:?}");
+        }
+        let stopped = crate::watch::watching(std::sync::Arc::new(Cancelled), || holds_region(&other(), &moon, 3.0)).unwrap_err();
+        assert!(!stopped.to_string().contains("touches itself"), "{stopped:?}");
+    }
+
+    /// A wedge of 15 degrees ends in a thin tip and touches nothing: it extrudes as it is drawn,
+    /// `40 x 40 tan(15 deg) / 2 x 5` mm^3, and is not refused.
+    #[test]
+    fn a_sharp_wedge_holds_its_area() {
+        let far = 40.0 * 15.0_f64.to_radians().det_tan();
+        let wedge = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, far)]), holes: vec![] };
+        let made = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&wedge), 0.0, 5.0, &|_, _| false).unwrap().remove(0);
+        crate::build::holds_region(&made, &wedge, 5.0).unwrap();
+        let volume = crate::measure(&made).unwrap().volume;
+        assert!((volume - 100.0 * far).abs() < 1e-6, "{volume}");
+    }
+
     #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
         for k in [1.0, 0.05] {

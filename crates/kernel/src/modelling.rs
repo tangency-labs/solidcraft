@@ -105,9 +105,21 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
     extruded(plane, regions, start, end, ExtrudeSides::Whole(one_curve))
 }
 
+/// An extrusion ([`extrusion_made`]); one with whole sides, a feature's, is refused where a body
+/// does not hold its region ([`solidcraft_kernel_solidcore::build::holds_region`]), whichever kernel made it.
+fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
+    let made = extrusion_made(plane, regions, start, end, sides)?;
+    if matches!(sides, ExtrudeSides::Whole(_)) && made.len() == regions.len() {
+        for (body, region) in made.iter().zip(regions) {
+            solidcraft_kernel_solidcore::build::holds_region(body, region, (end - start).abs())?;
+        }
+    }
+    Ok(made)
+}
+
 /// An extrusion made by the registered kernel the route asks first for it and adopted with the
 /// construction sources solidcore gives its own, else by the kernel [`which`] names.
-fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
+fn extrusion_made(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Body>> {
     let op = OpKind::Extrude;
     if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.extrude(plane, regions, start, end, sides)) {
         return made.and_then(|made| adopt::extrusion(plane, regions, start, end, sides, made));
