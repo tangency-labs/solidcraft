@@ -519,6 +519,115 @@ mod tests {
         assert_eq!(unit_factor(&ex, 6), None);
     }
 
+    /// WR1 counts equal names in one SET, regardless of magnitude or unit.
+    /// The two instances have different dimensions and share no attributes
+    /// except the decoded name in the negative case.
+    #[test]
+    fn uncertainty_names_belong_to_one_context_in_each_ap242_edition() {
+        use crate::step::uncertainty::check;
+
+        for (edition, arc) in [(1, 1), (2, 3), (3, 4), (4, 7)] {
+            for (context, a, b) in [(100, 4, 5), (72, 81, 23)] {
+                let read = |second: &str, together: bool| {
+                    let measures = format!(
+                        "#{a}=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'size','linear');\
+                         #{b}=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'{second}','angular');"
+                    );
+                    let contexts = if together {
+                        format!(
+                            "#{context}=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','', (#{a},#{b}));"
+                        )
+                    } else {
+                        format!(
+                            "#{context}=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','',(#{a}));\
+                                 #200=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('b','',(#{b}));"
+                        )
+                    };
+                    let data = if context == 100 {
+                        format!("{MM}{measures}{contexts}")
+                    } else {
+                        format!("{contexts}{measures}{MM}")
+                    };
+                    let text = format!(
+                        "ISO-10303-21;HEADER;FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 {arc} 1 4 }}'));\
+                         ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;"
+                    );
+                    check(&p21::parse(&text).unwrap())
+                };
+                assert!(read("angle", true).is_empty());
+                assert!(read("Size", true).is_empty());
+                assert!(read("size", false).is_empty());
+                let expected = format!(
+                    "AP242 edition {edition} consistent_uncertainty WR1 failed: context #{context} gives measures #{a} and #{b} the same uncertainty name"
+                );
+                for bad in ["size", r"si\X2\007A\X0\e"] {
+                    let notes = read(bad, true);
+                    assert_eq!(notes.len(), 1);
+                    assert_eq!(notes[0].context, Some(context));
+                    assert_eq!(notes[0].detail, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncertainty_names_are_indeterminate_when_a_duplicate_id_can_hide_a_context() {
+        use crate::step::uncertainty::check;
+
+        let context = "#100=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('a','',(#4,#5));";
+        let other = "#100=REPRESENTATION_CONTEXT('a','');";
+        let read = |records: &str| {
+            let text = format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;{MM}\
+                 #4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'d','');\
+                 #5=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#2,'d','');\
+                 {records}ENDSEC;END-ISO-10303-21;",
+                crate::step::protocol::Ap242Edition::Fourth.schema()
+            );
+            check(&p21::parse(&text).unwrap())
+        };
+        assert!(read(other).is_empty());
+        assert!(read(context)[0].detail.contains("failed: context #100"));
+        let hidden = read(&format!("{other}{context}"));
+        assert_eq!(hidden, read(&format!("{context}{other}")));
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].context, None);
+        assert!(
+            hidden[0]
+                .detail
+                .contains("indeterminate: duplicate entity id #100")
+        );
+    }
+
+    #[test]
+    fn uncertainty_names_need_resolved_records_and_a_known_edition() {
+        use crate::step::uncertainty::check;
+        let mut ex = parse(&format!(
+            "{MM}#4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-5),#1,'d','');\
+             #5=(MEASURE_WITH_UNIT(LENGTH_MEASURE(2.E-5),#1)UNCERTAINTY_MEASURE_WITH_UNIT('d',''));\
+             #7=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.E-5),#1,$,'d');\
+             #8=(GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4,#5,#7,#9,#4))REPRESENTATION_CONTEXT('',''));"
+        ));
+        assert!(check(&ex)[0].detail.contains("not checked"));
+        ex.schemas = vec![crate::step::protocol::Ap242Edition::Fourth.schema()];
+        let notes = check(&ex);
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(
+            notes[0]
+                .detail
+                .contains("failed: context #8 gives measures #4 and #5")
+        );
+        for (note, id) in notes.iter().skip(1).zip(["#7", "#9", "#4"]) {
+            assert!(
+                note.detail.contains("indeterminate") && note.detail.contains(id),
+                "{note:?}"
+            );
+        }
+        ex.schemas
+            .push(crate::step::protocol::Ap242Edition::First.schema());
+        assert!(check(&ex)[0].detail.contains("not checked"));
+    }
+
     #[test]
     fn uncertainty_in_file_units() {
         let inch = format!(

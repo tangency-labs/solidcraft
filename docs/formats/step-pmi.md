@@ -122,3 +122,26 @@ unsupported unit cannot supply a numeric result. Source records are evidence, no
 that a table is complete, non-overlapping or applicable. If the reader exceeds 4,096 records,
 16,384 links or 1 MiB of copied text, it omits the entire list and explains why in
 `pmi.not_read`. Other PMI and the imported bodies are unaffected.
+
+## Review the text of a drawn annotation
+
+Import without `split_to_files` to review annotations, because the linked design created by a split does not retain the original STEP text. After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.
+
+```json
+{
+  "command": "annotation.graphics.read",
+  "params": {"feature": 7, "search": "⌀10"}
+}
+```
+
+Omit `search` to see all callouts and standalone occurrences in the import. The search ignores case and checks the name, kind hints and each supplied text. To narrow the review to particular results, pass their `item` numbers in `items`, for example `[200, 220]`. An empty list selects none. Record numbers belong to one file.
+
+For each reading, compare the literal text with the validation property named `equivalent unicode string`. Each text names its source record and the occurrence or callout that owns it. A literal can also name its placement. The reply lists annotation plane records and directly linked advanced face records. These are references into the file. Check the actual target and units before entering any value.
+
+| State | What to check |
+| --- | --- |
+| `linked` | The file links the drawing to data. Check those records first, even if the importer could not use them. |
+| `unknown` | Look at `reasons` for missing text, a placeholder, differing strings or a broken reference. For example, `+0.02` and `+0.03` stay separate. |
+| `check` | Compare the supplied text with the drawing. A name such as “diameter” is only a hint. |
+
+The command does not recognise strokes, choose a value, or confirm a requirement. No reading enters `annotation.list`, inspection, or export. Reopening the design recomputes the readings on request. The reader refuses duplicate STEP ids and limits a review to 10,000 drawings, 100,000 occurrences, 200,000 link visits and 4 MiB of copied text.
