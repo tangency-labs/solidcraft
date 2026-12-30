@@ -648,6 +648,12 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 /// written back out as text and validated by the same streaming validator as a current one
 /// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
+    read_within(s, crate::json_budget::MAX_SHARED_VALUE_BYTES)
+}
+
+/// [`read`], where everything opaque the design keeps may take `shared` bytes of memory together
+/// ([`crate::json_budget::share_budget`]).
+fn read_within(s: &str, shared: usize) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
         return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
@@ -674,6 +680,8 @@ pub fn read(s: &str) -> Result<Document> {
         // The file's own fields of these names, if it has them, say nothing.
         let own = marked(s);
         let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
+        // The drawings and the design come out of one budget: they are one file.
+        let _shared = crate::json_budget::share_budget(shared);
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -693,6 +701,7 @@ pub fn read(s: &str) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
         d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
@@ -714,6 +723,7 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    tell_rebuilt_welds(&mut d, version, applied.as_deref());
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
@@ -1206,6 +1216,23 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     if before(PIECES_NAMED) {
         d.pieces_named_before = true;
         d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
+const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+
+/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
+/// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
+/// bodies keeps those as they were saved.
+fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+        return;
+    }
+    let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
+    let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
+    if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
+        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
     }
 }
 
@@ -2898,6 +2925,7 @@ mod tests {
             end_extension: None,
             k_factor: None,
             bend_allowance: None,
+            open_picks: Vec::new(),
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -3134,7 +3162,9 @@ mod tests {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -3174,6 +3204,8 @@ mod tests {
         // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
         old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
+        // And its end on a face goes on without a name of its own (`to-object-end-name`).
+        old_kind["extent"]["to_guessed_end"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
         }
@@ -4408,7 +4440,7 @@ mod tests {
         let component =
             |id: u64, parent: u64| crate::Component { id, name: if id == 1 { "Big".into() } else { "P".into() }, parent, ..Default::default() };
         let mut short = Document::new("two short of the cap");
-        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)];
+        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)].into();
         short.occurrences = (1..=99_998).map(|i| occurrence(10 + i, 1, 0, format!("Big:{i}"))).collect();
         short.next_id = 200_000;
         let mut full = short.clone();
@@ -4665,6 +4697,52 @@ mod tests {
         assert!(d.pieces_named_before, "saved unsettled");
         d.pieces_named_before = false;
         assert!(!d.to_json().contains("pieces_named_before"));
+    }
+
+    /// A design with welds saved before beads stopped at holes says once that they were built again:
+    /// saved by a release, or by a build without the change. Not one this build saved, and not where no
+    /// weld shows a bead: none in the design, a suppressed one, one converted to bodies.
+    #[test]
+    fn a_design_with_welds_from_before_beads_stopped_at_holes_says_they_were_built_again() {
+        let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
+        let block = |suppressed: bool| {
+            let mut d = Document::default();
+            let kind =
+                serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "1", "width": "1", "height": "1", "operation": "new_body"});
+            d.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let mut v: Value = serde_json::from_str(&d.to_json()).unwrap();
+            v["features"][0]["suppressed"] = suppressed.into();
+            v
+        };
+        let told = |welds: Value, converted: Option<bool>, format: Option<(u32, &[&str])>| {
+            let mut v = block(converted == Some(false));
+            v["welds"] = welds;
+            if converted.is_some() {
+                v["weld_bodies"] = serde_json::json!([{"weld": 1, "feature": v["features"][0]["id"]}]);
+            }
+            if let Some((format, pending)) = format {
+                v["format"] = format_string(format).into();
+                v.as_object_mut().unwrap().remove("format_pending");
+                if !pending.is_empty() {
+                    v["format_pending"] = pending.into();
+                }
+            }
+            let d = read(&v.to_string()).unwrap();
+            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
+            told(&d)
+        };
+        // (0.77.0's format, and the next one before the change was in it)
+        let before = || Some((107, &[][..]));
+        let shown = || serde_json::json!([weld(1, false)]);
+        assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
+        assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        assert_eq!(told(shown(), None, None), 0, "saved by this build");
+        assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
+        assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
+        assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
+        assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
+        assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
     }
 
     /// #36528: the open gives the steps on faces of rounds their names of today in a design from
@@ -4977,6 +5055,21 @@ mod tests {
         }]);
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// A design file whose components each keep less than one `metadata` may take is refused when
+    /// together they take more than a design may (#43879).
+    #[test]
+    fn metadata_of_many_components_is_refused_past_one_budget() {
+        let metadata = format!(r#"{{"a.b":[{}]}}"#, vec![r#"{"a":1}"#; 100].join(","));
+        let design = |count: usize| {
+            let components: Vec<String> = (1..=count).map(|id| format!(r#"{{"id":{id},"name":"c{id}","metadata":{metadata}}}"#)).collect();
+            format!(r#"{{"format":"solidcraft/100","params":[],"features":[],"name":"m","components":[{}]}}"#, components.join(","))
+        };
+        assert_eq!(read_within(&design(10), 1 << 20).unwrap().components.len(), 10);
+        assert_eq!(read(&design(50)).unwrap().components.len(), 50);
+        let refused = read_within(&design(50), 1 << 20).unwrap_err().to_string();
+        assert!(refused.contains("memory budget"), "{refused}");
     }
 
     /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level

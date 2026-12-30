@@ -257,7 +257,12 @@ fn references(doc: &Document, snap: &Snap) -> Vec<Reference> {
                 to: Referent::SketchPoint(SketchPointReference { sketch: *sketch, sketch_name, point: point.clone(), error }),
             });
         }
-        Snap::Frame { .. } | Snap::Point { .. } => {}
+        Snap::Point { slot_faces: Some(names), .. } => {
+            for name in names.iter() {
+                face(ReferenceRole::Face, Some(name));
+            }
+        }
+        Snap::Frame { .. } | Snap::Point { slot_faces: None, .. } => {}
     }
     let x = match snap {
         Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {

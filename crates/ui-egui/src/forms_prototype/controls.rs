@@ -657,6 +657,11 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.edit_curve.button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_edit_curve", r.rect.center());
+    if r.clicked() {
+        action = Some(tool_panel::Mode::EditCurve);
+    }
     if let Some(mode) = action {
         tool_panel::start(app, mode);
     }

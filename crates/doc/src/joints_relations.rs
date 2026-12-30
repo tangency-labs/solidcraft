@@ -129,7 +129,7 @@ mod tests {
     use cad_values::Vec3;
 
     fn joint(kind: JointKind) -> Joint {
-        let at = |occurrence| JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let at = |occurrence| JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
         Joint {
             id: 1,
             name: "R".into(),

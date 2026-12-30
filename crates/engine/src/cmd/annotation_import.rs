@@ -104,6 +104,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         }
     };
     out.not_read = read.not_read;
+    out.table_sources = read.table_sources.into_iter().map(Into::into).collect();
     let (pmi, ids) = (read.pmi, read.datum_ids);
     for d in &pmi.dimensions {
         let what = match &d.measured {
@@ -367,7 +368,7 @@ fn add_frame(
     (controls, at, characteristic, zone, datums): FrameParts,
 ) -> Result<()> {
     let id = s.doc.next_item_id()?;
-    let frame = ModelFrame { id, controls, at, characteristic, zone, datums };
+    let frame = ModelFrame { id, controls, at, characteristic, zone, datums, filters: Vec::new(), checks: Vec::new() };
     frame.frame(standard).validate().map_err(|e| EngineError::Other(e.0.to_string()))?;
     let mut probe = s.doc.annotations.clone();
     probe.plane_mut(plane).ok_or_else(|| EngineError::Other("the plane is gone".into()))?.frames.push(frame);

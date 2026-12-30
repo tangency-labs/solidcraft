@@ -8,6 +8,7 @@
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::protocol::Ap242Edition;
+pub use solidcore_record::step::tables::TableSource;
 use std::collections::BTreeSet;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
@@ -294,6 +295,33 @@ pub struct ReadPmi {
     pub pmi: StepPmi,
     /// Which of the file's datums the records of `pmi` establish and name.
     pub datum_ids: PmiDatumIds,
+    /// Table evidence from this exchange, independent of the annotations brought in.
+    pub table_sources: Vec<TableSource>,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
+}
+
+/// Evidence for reviewing a drawn annotation. All numbers are STEP entity ids in one file.
+/// A text carries the id of the record that supplied it. Nothing here is an authored value.
+#[derive(Debug, Default)]
+pub struct CalloutEvidence {
+    pub item: u64,
+    pub name: String,
+    pub occurrences: Vec<u64>,
+    pub kinds: Vec<String>,
+    pub texts: Vec<CalloutText>,
+    pub planes: Vec<u64>,
+    pub faces: Vec<u64>,
+    pub semantic: Vec<u64>,
+    pub missing: Vec<u64>,
+}
+
+/// A decoded literal or validation string, with the drawing record it describes.
+#[derive(Debug)]
+pub struct CalloutText {
+    pub owner: u64,
+    pub record: u64,
+    pub placement: Option<u64>,
+    pub source: &'static str,
+    pub text: String,
 }

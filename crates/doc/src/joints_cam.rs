@@ -1101,7 +1101,7 @@ mod tests {
     /// a guide only on the cam's own side is refused.
     #[test]
     fn the_guide_is_the_side_fewer_moving_joints_from_the_frame() {
-        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
         let joint = |id: u64, kind: JointKind, a: u64, b: u64| super::super::Joint {
             id,
             name: format!("J{id}"),
@@ -1194,7 +1194,7 @@ mod tests {
     /// and components involved, and notes that cams on sliding parts are not supported yet.
     #[test]
     fn profile_not_on_cam_refusal_explains_cams_on_sliding_parts_not_supported() {
-        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let origin = JointOrigin::new(0, super::super::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
         let joint = |id: u64, name: &str, kind: JointKind, a: u64, b: u64| super::super::Joint {
             id,
             name: name.to_string(),
@@ -1238,7 +1238,7 @@ mod tests {
         // 7: Rigid bracket on base
         let mut doc = Document {
             occurrences: vec![occ(1, true), occ(4, false), occ(5, false), occ(6, false), occ(7, false)],
-            components: vec![comp(1, "Base"), comp(4, "Link4"), comp(5, "Component5"), comp(6, "Component6"), comp(7, "Component7")],
+            components: vec![comp(1, "Base"), comp(4, "Link4"), comp(5, "Component5"), comp(6, "Component6"), comp(7, "Component7")].into(),
             ..Document::default()
         };
         let (r, v, s) = (JointKind::Rigid, JointKind::Revolute, JointKind::Slider);
