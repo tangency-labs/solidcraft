@@ -3606,10 +3606,14 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         solidcraft_engine::sketch::ConstraintKind::Midpoint { .. } => crate::sketch_group_canvas::held(&hidden, &glyph_group(&ss.sketch, &c.id)),
         _ => hidden.contains(c.id.as_str()),
     };
+    // What ties the two dimensions of a refused value is lit up while its ways out are offered.
+    let involved = crate::dim_view::repair::involved();
     let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
     for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
-            && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
+            && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| {
+                ss.report.failing.contains(id) || involved.contains(id)
+            })
         {
             continue;
         }
@@ -3751,7 +3755,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
         let selected = picked.as_deref() == Some(id.as_str())
             || app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::SketchConstraint { id: x } if group.contains(x)));
-        let lit = selected || hovered.as_deref() == Some(id.as_str());
+        let lit = selected || hovered.as_deref() == Some(id.as_str()) || group.iter().any(|g| involved.contains(g));
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if lit {

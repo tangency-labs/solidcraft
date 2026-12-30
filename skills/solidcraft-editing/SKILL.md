@@ -28,6 +28,7 @@ Inspect one feature of each kind, not every copy.
 - **A number:** `parameters.change {"name":"d9","expression":"..."}`.
   - **To make a fixed value parametric:** add a user parameter first (`parameters.add standoff_d`), then set each input to an expression of it (`standoff_d/2`).
   - **Several changes:** one `batch`.
+  - **Refused because another dimension already sets the size:** add `"repair":{"dimension":"d2","how":"link"}` to make the named dimension follow, or `"how":"reference"` to make it only measure. Choose from the part's intent, not because the two numbers are equal.
 - **A user parameter:** `set_parameter` or `parameters.change`. Every expression that uses it follows.
 - **Structure:** `timeline.edit {"feature":..., "set":{...}}`, with the field shapes `timeline.inspect` shows.
   After `timeline.edit`, `timeline.redefine`, `timeline.suppress`, `sketch.redefine`, or `sketch.finish`, check the reply for `failing`. Each entry names a feature that previously built and gives its rebuild error.

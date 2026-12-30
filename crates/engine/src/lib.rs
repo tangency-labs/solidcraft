@@ -181,6 +181,9 @@ pub enum EngineError {
     LinkCycle { paths: Vec<String> },
     #[error("{0}")]
     Other(String),
+    /// A dimension change another dimension refuses, or a repair of one that can't be made (#44694).
+    #[error("{0}")]
+    Dimension(Box<cmd::DimensionRefusal>),
     /// A feature that failed with a kernel call's error: its error, as [`EngineError::Other`]
     /// words it, and the call's stable code ([`solidcraft_kernel::failure`]).
     #[error("{}", .0.error)]
@@ -6801,7 +6804,7 @@ impl Session {
                 continue;
             }
             if !report.keeps_orientation() {
-                return Err(sketch_conflict_error(&self.doc, &f.name, before, solved_geometry.get(&f.id), &sk, &report));
+                return Err(sketch_conflict_error(&self.doc, (f.id, &f.name), before, solved_geometry.get(&f.id), &sk, &report));
             }
             if let Some(before_sketch) = solved_geometry.get(&f.id)
                 && let Some(why) = cmd::collapse_reason(before_sketch, &sk)
@@ -6982,7 +6985,7 @@ impl Session {
                 // The solve names the constraints it gave up on, which may take in ones the
                 // conflict does not need: the dimensions the value changed, with the constraints
                 // they conflict with (as a refused edit names them), when that set can be found.
-                return Err(sketch_conflict_error(&self.doc, &r.name, before, solved_geometry.get(&r.id), &k.sketch, &k.report));
+                return Err(sketch_conflict_error(&self.doc, (r.id, &r.name), before, solved_geometry.get(&r.id), &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -7139,7 +7142,7 @@ impl Session {
         let replacements = self.replacements;
         let mut out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
-        let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
+        let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Dimension(_) | EngineError::Other(_)));
         let live = params.get("live").and_then(Value::as_bool) == Some(true);
         if refused && spec.undoable && !keeps && !live && frames::depth() == 0 {
             if self.take_matching_rebuild() {
@@ -10338,7 +10341,7 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
 /// Format the refusal error for a sketch whose own parameter values make its constraints conflict.
 fn sketch_conflict_error(
     doc: &solidcraft_doc::Document,
-    name: &str,
+    (id, name): (u64, &str),
     before: &std::collections::BTreeMap<String, f64>,
     solved_before: Option<&solidcraft_sketch::Sketch>,
     sketch: &solidcraft_sketch::Sketch,
@@ -10362,11 +10365,22 @@ fn sketch_conflict_error(
     let expr_of = |name: &str| doc.param(name).map(|p| p.expr.clone());
     let anchored = if report.folded.is_empty() { cmd::held_in_conflict(sketch, &report.failing) } else { String::new() };
     let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, &expr_of);
-    let why = report.failure(|f| match held {
-        Some(held) => format!("its constraints would conflict ({f}): {held}{anchored}"),
+    let why = report.failure(|f| match &held {
+        Some(held) => format!("its constraints would conflict ({f}): {}{anchored}", held.text),
         None => format!("its constraints would conflict ({f}){anchored}"),
     });
-    EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
+    let error = format!("sketch `{name}`: {why}; the values were not changed");
+    let Some((changed, [by])) = held.as_ref().map(|h| (&h.changed, h.others.as_slice())) else { return EngineError::Other(error) };
+    // One other dimension holds the value: what the ways out need goes with the refusal (#44694).
+    let named = |id: &String| changed.iter().chain([by]).any(|d| d.constraint == *id);
+    let through = report.failing.iter().filter(|id| !named(id)).cloned().collect();
+    EngineError::Dimension(Box::new(cmd::DimensionRefusal::Held(cmd::HeldDimension {
+        error,
+        sketch: id,
+        changed: changed.clone(),
+        by: by.clone(),
+        through,
+    })))
 }
 
 /// Whether `plane` resolves from origin/datum planes and expressions alone, without upstream bodies.

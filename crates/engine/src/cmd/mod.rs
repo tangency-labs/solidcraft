@@ -95,6 +95,7 @@ mod control_net;
 pub(crate) mod delete;
 mod design_notes;
 pub(crate) mod diagnostics;
+mod dimension_repair;
 mod dogbone;
 mod drag_scope;
 mod drawing;
@@ -188,6 +189,9 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use dimension_repair::{
+    DimensionRef, DimensionRefusal, ExpressionChange, HeldDimension, RepairKind, RepairPreview, RepairRefusal, held_dimension, preview_repair,
+};
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;

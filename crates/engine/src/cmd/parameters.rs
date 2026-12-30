@@ -12,7 +12,7 @@ use solidcraft_sketch::{
     Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner,
 };
 
-use super::{CommandSpec, sketch_store};
+use super::{CommandSpec, dimension_repair, sketch_store};
 use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
@@ -59,7 +59,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
-         parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
+         parameters, checked together and rebuilt once, all or nothing); repair?: {dimension, how: link|reference}: for a value refused because \
+         another dimension already sets the size, that dimension's parameter and the way out: link makes it follow the changed dimension, \
+         reference makes it only measure (refused where a formula would be lost or a reference would go in a circle; without repair the value \
+         stays refused) → repaired?: {dimension, constraint, how, follows?}, changed?: {name: value} (with changes), recomputed: features rebuilt, \
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
          features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
@@ -423,6 +426,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
+    if p.get("repair").is_some_and(|r| !r.is_null()) && (p.get("changes").is_some() || str_(p, "delete").is_some()) {
+        return Err(EngineError::Other(format!("{cmd}: `repair` goes with a single `name` and `expression`")));
+    }
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before);
     }
@@ -442,6 +448,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let mut name = param_name(cmd, p)?.to_string();
+    // Checked before anything is changed: the dimension it names must refuse this value now.
+    let repair = dimension_repair::asked(s, p, &solved)?;
     let warned = WarnedFeature::before(&s.model.results);
     let mut renamed: Option<ParamRename> = None;
     let mut changed_through: Option<String> = None;
@@ -522,6 +530,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let repaired = repair.map(|repair| repair.apply(s)).transpose()?;
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
@@ -548,6 +557,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let one = ParamChangedOne {
         renamed,
         changed_through,
+        repaired,
         switched,
         text,
         value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),

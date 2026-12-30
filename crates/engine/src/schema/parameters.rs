@@ -413,6 +413,30 @@ pub struct ParamChangeKeys {
     /// With an `expression` the new value is set too.
     #[serde(default, deserialize_with = "new_name_key")]
     pub new_name: Option<String>,
+    /// For a value that is refused because another dimension already sets the size: what to do
+    /// with that dimension, in the same undo step. Without it the value stays refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<ParamRepair>,
+}
+
+/// What happens to the dimension that refuses a value.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamRepair {
+    /// The parameter of the dimension that already sets the size, as the refusal names it. The
+    /// repair is refused when it is not that one any more.
+    pub dimension: String,
+    pub how: RepairKind,
+}
+
+/// The ways out of a value another dimension refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairKind {
+    /// The other dimension takes the changed one's name as its expression and follows it.
+    Link,
+    /// The other dimension only measures (driven).
+    Reference,
 }
 
 fn changes_map<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Value>>, D::Error> {
@@ -514,6 +538,9 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
             } else {
                 None
             };
+            if only.is_some() && keys.contains_key("repair") {
+                return Err(D::Error::custom(whole("`repair` goes with a single `name` and `expression`")));
+            }
             // Otherwise a single change: `changes` isn't there, and `delete` isn't text.
             if let Some(only) = only {
                 keys.retain(|k, _| k == only || !CHANGE_KEYS.contains(&k.as_str()));
@@ -678,6 +705,9 @@ pub struct ParamChangedOne {
     /// the name asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_through: Option<String>,
+    /// What `repair` did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaired: Option<ParamRepaired>,
     /// The features the configuration rules switched, when they did.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub switched: Vec<SwitchedFeature>,
@@ -702,6 +732,19 @@ pub struct ParamChangedOne {
     /// The features whose warning the change gave, changed or ended, when there are any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<WarnedFeature>,
+}
+
+/// What a `repair` did to the other dimension.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamRepaired {
+    /// Its parameter's name.
+    pub dimension: String,
+    /// Its constraint id.
+    pub constraint: String,
+    pub how: RepairKind,
+    /// The parameter it follows now, for `link`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
 }
 
 /// List the parameters: the user's, the sketch dimensions' and the feature inputs', favourites

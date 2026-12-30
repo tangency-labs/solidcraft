@@ -65,6 +65,7 @@ pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<eg
 mod auto_place;
 mod gap;
 mod name_prompt;
+pub(crate) mod repair;
 pub(crate) mod tap_size;
 pub(crate) mod window;
 
@@ -185,6 +186,8 @@ pub(super) struct Edit {
     sheet: Option<SheetText>,
     /// An explicit variable definition offered after an unknown name is refused.
     create_variable: Option<VariableOffer>,
+    /// The ways out of a value another dimension refuses ([`repair`]).
+    repair: Option<repair::Offer>,
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
     opened: u64,
@@ -597,6 +600,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -644,6 +648,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -1466,6 +1471,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -1635,6 +1641,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden,
@@ -1667,6 +1674,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             params: Default::default(),
             sheet: Some(target),
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -2820,6 +2828,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     // on one of them steps clear of it (#44).
     let mut placed: Vec<Rect> = Vec::new();
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
+    let involved = repair::involved();
     let hidden = crate::sketch_group_canvas::hidden_set(&ss.sketch);
     for (source, c, is_draft) in constraints {
         if !is_draft && (ss.sketch.view.hide_dimensions || hidden.contains(c.id.as_str())) {
@@ -2849,6 +2858,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
+            tk.accent
+        } else if !is_draft && involved.contains(&c.id) {
             tk.accent
         } else if !is_draft && held.contains(c.id.as_str()) {
             // A group holds it: kept, not solved, until the group is ungrouped.
@@ -3128,6 +3139,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            repair: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -3606,6 +3618,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     if r.changed() || completed {
                         e.create_variable = None;
                     }
+                    repair::refresh(app, &mut e);
                     // Solved now, so the next frame draws the sketch at the new value from its start.
                     if (r.changed() || completed)
                         && let Some(draft) = e.draft.as_mut()
@@ -3620,6 +3633,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     taper_hint(ui, app, &e);
                     let mut create = create_variable_button(ui, e.create_variable.as_ref());
+                    let repair = repair::show(app, ui, &mut e, true);
+                    let on_repair = repair::pressed(ui, e.opened);
                     let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -3634,6 +3649,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
+                        repair::confirm(&mut e);
                         // Only a fresh press can confirm the offer. Holding Enter must not accept a typo.
                         create |= pad_key == Some(crate::ui_kit::PadKey::Enter)
                             || ui.input(|i| {
@@ -3644,6 +3660,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // leaves the keyboard focus to the menu.
                     } else if e.fresh > 0
                         || on_pad
+                        || on_repair
                         // The click that places a value being typed lands where the value is to
                         // go, which with Automatic placement is not under its box (#29994): it
                         // places the value, it does not close it. Only a click: Tab also takes
@@ -3679,6 +3696,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         done = Some(false);
                         // Esc cancels the whole dimension, picks included.
                         escaped = true;
+                    }
+                    if repair.cancel {
+                        done = Some(false);
+                    } else if repair.apply && !escaped && repair::confirm(&mut e) {
+                        done = Some(true);
                     }
                     if create
                         && !escaped
@@ -3796,7 +3818,9 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 } else {
                     Err("The sketch changed; place the dimension again".into())
                 }
-            } else if let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params) {
+            } else if repair::change(&e).is_none()
+                && let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params)
+            {
                 with_parameters(app, &e, changes)
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
@@ -3804,7 +3828,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 // The rebuild computes off the window thread when it takes a while, as the
                 // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
-                let change = value_change(app, &e.param, &submitted);
+                let change = repair::change(&e).unwrap_or_else(|| value_change(app, &e.param, &submitted));
                 let result = app.run_heavy_as("parameters.change", change, serial);
                 if app.heavy_waiting(serial) {
                     app.dim_waiting.push(Waiting { serial, edit: e });
@@ -3963,6 +3987,7 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
     match result {
         Err(err) => {
             e.create_variable = variable_offer(app, &e, &err);
+            repair::offer(app, &mut e);
             app.set_status(err, true);
             // Keep the refused expression until the person corrects or opts in.
             EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));

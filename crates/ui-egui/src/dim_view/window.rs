@@ -236,7 +236,8 @@ pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some((param, (expr, changes), draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
-        if !shows_window(app, e) {
+        // The box shows only a chosen way out of a refusal.
+        if !shows_window(app, e) && super::repair::previewed().is_none() {
             return None;
         }
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
@@ -246,10 +247,11 @@ pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         return;
     };
     let Some(sketch) = app.session.active_sketch else { return };
+    let repaired = super::repair::previewed().filter(|(id, _)| *id == sketch).map(|(_, after)| after);
     let after = match draft {
         Some((id, preview, false)) => preview.sketches.iter().find(|s| s.feature == id).cloned(),
         Some((_, _, true)) => None,
-        None => existing(app, &param, &expr, &changes).0,
+        None => repaired.or_else(|| existing(app, &param, &expr, &changes).0),
     };
     let state = app.session.world_state().ok();
     let changes = after.and_then(|after| crate::preview::sketch_changes(state.as_ref().and_then(|state| state.sketch(sketch)), &after));
@@ -457,6 +459,12 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                 }
                 let create = super::create_variable_button(ui, e.create_variable.as_ref());
+                if error.is_some() || row_error.is_some() {
+                    super::repair::offer(app, e);
+                } else {
+                    e.repair = None;
+                }
+                super::repair::show(app, ui, e, false);
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
@@ -505,6 +513,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 } else {
                     None
                 };
+                // The check or Enter makes the way out shown; a click elsewhere only sends the value.
+                if answer == Some(true) || (field == Some(true) && enter) {
+                    super::repair::confirm(e);
+                }
                 answer = answer.or(field);
                 if create && let Some(offer) = e.create_variable.take() {
                     e.expr = offer.definition;

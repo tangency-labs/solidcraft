@@ -6718,3 +6718,156 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
 }
+
+/// Two lengths of 60 tied by vertical lines (#44694), `d1` above and `d2` below, with `d1` open
+/// for editing in the window or the box.
+fn tied_lengths(window: bool) -> Harness {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"dimension_input": if window { "window" } else { "view" }}));
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    for (line, y) in [("top", 20), ("low", 0)] {
+        h.app.run("sketch.line", json!({"points":[[0,y],[60,y]],"ids":[line]})).unwrap();
+    }
+    for (line, y) in [("top", 30), ("low", -10)] {
+        h.app.run("sketch.dimension", json!({"entities":[line],"value":"60 mm","text_at":[30,y]})).unwrap();
+    }
+    for end in ["start", "end"] {
+        h.app.run("sketch.line", json!({"points":[format!("top.{end}"), format!("low.{end}")]})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    h.frames(40);
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    h
+}
+
+fn refused_65(window: bool) -> Harness {
+    let mut h = tied_lengths(window);
+    type_value(&mut h, "65");
+    if !window {
+        assert!(crate::scenario::rect_of("dim:repair:link").is_none(), "the box offers nothing before the value is refused");
+        h.step(&json!({"key":"Enter"})).unwrap();
+    }
+    h.settle();
+    h.frames(3);
+    assert!(crate::dim_view::editing());
+    h
+}
+
+fn expression(h: &Harness, name: &str) -> Option<String> {
+    h.app.session.doc.param(name).map(|p| p.expr.clone())
+}
+
+/// #44694: in the box and in the window, the refusal of 65 offers both ways out. Choosing one
+/// draws the sketch it gives and changes nothing; Apply, the window's check or Enter makes it
+/// with the value in one undo step.
+#[test]
+fn a_refused_length_offers_both_ways_out_and_makes_the_chosen_one_in_one_step() {
+    for window in [false, true] {
+        for (choice, after) in [("dim:repair:link", Some("d1")), ("dim:repair:reference", None)] {
+            for key in [false, true] {
+                let mut h = refused_65(window);
+                let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+                let lit = crate::dim_view::repair::involved();
+                assert!(lit.len() > 2, "both dimensions and what ties them are lit: {lit:?}");
+                h.step(&json!({"click":{"handle":choice}})).unwrap();
+                h.frames(3);
+                assert!(crate::dim_view::editing(), "a choice keeps the editor open");
+                assert!(crate::scenario::count_of("dimwin:preview_curves").unwrap_or(0.0) > 0.0, "{choice}: the sketch at 65 is drawn");
+                assert_eq!(h.app.session.doc.to_json(), before, "a preview changes nothing");
+                assert_eq!(h.app.session.undo.len(), undo);
+                if key {
+                    h.step(&json!({"key":"Enter"})).unwrap();
+                } else {
+                    let apply = if window { "dimwin:ok" } else { "dim:repair:apply" };
+                    h.step(&json!({"click":{"handle":apply}})).unwrap();
+                }
+                h.settle();
+                h.frames(2);
+                assert!(!crate::dim_view::editing(), "window {window}, {choice}, key {key}: {:?}", h.app.status);
+                assert_eq!(length(&h, "d1"), 65.0);
+                assert_eq!(expression(&h, "d2").as_deref(), after, "{choice}");
+                assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+                h.app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.app.session.doc.to_json(), before);
+                crate::dim_view::cancel();
+            }
+        }
+    }
+}
+
+/// Cancel, Esc and a click elsewhere make no repair, also with one chosen (#44694).
+#[test]
+fn leaving_a_chosen_way_out_changes_nothing() {
+    for window in [false, true] {
+        let cancel = if window { "dimwin:cancel" } else { "dim:repair:cancel" };
+        for step in [json!({"click":{"handle":cancel}}), json!({"key":"Escape"}), json!({"click":{"world":[-20,-20,0]}})] {
+            let mut h = refused_65(window);
+            let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+            h.step(&json!({"click":{"handle":"dim:repair:link"}})).unwrap();
+            h.frames(3);
+            h.step(&step).unwrap();
+            h.settle();
+            h.frames(2);
+            assert_eq!(h.app.session.doc.to_json(), before, "window {window}, {step}");
+            assert_eq!(h.app.session.undo.len(), undo, "window {window}, {step}");
+            if step.get("click").and_then(|c| c.get("world")).is_none() {
+                assert!(!crate::dim_view::editing(), "window {window}, {step}");
+            }
+            crate::dim_view::cancel();
+        }
+    }
+}
+
+/// Typing another value drops the offer made for the last one, and a value that reads the other
+/// dimension says why neither way works; Apply then makes nothing (#44694).
+#[test]
+fn a_way_out_follows_the_typed_value_and_says_why_it_cannot_be_made() {
+    for window in [false, true] {
+        let mut h = refused_65(window);
+        h.step(&json!({"click":{"handle":"dim:repair:link"}})).unwrap();
+        h.frames(3);
+        type_value(&mut h, "d2 + 5");
+        h.frames(2);
+        assert_eq!(crate::scenario::count_of("dimwin:preview_curves").unwrap_or(0.0), 0.0, "window {window}: the sketch at 65 is gone");
+        if !window {
+            assert!(crate::scenario::rect_of("dim:repair:link").is_none(), "typing drops the offer");
+            h.step(&json!({"key":"Enter"})).unwrap();
+        }
+        h.settle();
+        h.frames(3);
+        let before = h.app.session.doc.to_json();
+        for choice in ["dim:repair:link", "dim:repair:reference"] {
+            h.step(&json!({"click":{"handle":choice}})).unwrap();
+            h.frames(3);
+            assert!(crate::scenario::rect_of("dialog:report:dimension_repair_refused").is_some(), "window {window}, {choice}: the reason shows");
+        }
+        h.step(&json!({"click":{"handle":if window { "dimwin:ok" } else { "dim:repair:apply" }}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.to_json(), before);
+        crate::dim_view::cancel();
+    }
+}
+
+/// The sketch changes while the offer is open: once the vertical lines are gone nothing refuses
+/// the value, so the old offer goes and cannot be applied (#44694).
+#[test]
+fn a_way_out_is_checked_again_when_the_sketch_changed() {
+    for window in [false, true] {
+        let mut h = refused_65(window);
+        h.step(&json!({"click":{"handle":"dim:repair:link"}})).unwrap();
+        h.frames(3);
+        let ties: Vec<String> = crate::dim_view::repair::involved().into_iter().skip(2).collect();
+        h.app.run("sketch.delete", json!({"entities":ties})).unwrap();
+        h.settle();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("dim:repair:link").is_none(), "window {window}: the old offer is gone");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert_eq!(length(&h, "d1"), 65.0);
+        assert_eq!(expression(&h, "d2").as_deref(), Some("60 mm"), "window {window}: the other dimension stays");
+        crate::dim_view::cancel();
+    }
+}

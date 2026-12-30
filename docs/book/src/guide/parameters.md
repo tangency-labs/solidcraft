@@ -232,6 +232,24 @@ to clear an appearance override. Custom looks retain their colour and opacity ac
 activation, undo and save/reopen. See
 [configuration commands and examples](https://github.com/tangency-labs/solidcraft/blob/main/docs/configurations.md).
 
+## When another dimension already sets the size
+
+A value can be refused because another dimension holds the same size, for example the lower edge of
+a rectangle when you change the upper one from 60 to 65 mm. The dimension's box or window then
+offers two ways out, and the view lights up both dimensions and the constraints that tie them:
+
+- **Link the dimensions** makes the other dimension follow the one you change.
+- **Make the other dimension a reference** makes the other dimension only measure.
+
+Choosing one changes nothing yet. The view shows the sketch it gives, and the lines below list what
+happens to each expression, what reads the other dimension's value and which features follow. A
+way that cannot work says why instead: a formula would be lost, the new value would refer to itself,
+or the two dimensions only happen to be equal. **Apply**, the window's check or Enter makes the
+repair and the new value in one undo step. **Cancel** or Esc leaves everything as it was.
+
+Commands refuse such a value until the call names the way out: `parameters.change` takes
+`repair: {"dimension": "d2", "how": "link"}`, or `"how": "reference"`.
+
 ## Using what a driven dimension measures
 
 A driven (reference) dimension only shows what the sketch measures. Give it a name

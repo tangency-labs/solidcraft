@@ -3,6 +3,8 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
+use crate::cmd::{DimensionRefusal, ExpressionChange, HeldDimension, RepairPreview, RepairRefusal, held_dimension, preview_repair};
+use crate::schema::parameters::RepairKind::{self, Link, Reference};
 use crate::{EngineError, Session};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -2277,6 +2279,251 @@ fn a_value_held_by_another_dimension_names_that_dimension() {
     assert_eq!(r["errors"], json!([]), "{r}");
 }
 
+/// Two lengths of 60 tied by vertical lines (#44694), `d1` above and `d2` below, in the open sketch.
+fn two_tied_lengths() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    tied_lengths(&mut s);
+    s
+}
+
+fn tied_lengths(s: &mut Session) {
+    run(s, "sketch.line", json!({"points": [[0, 20], [60, 20]], "ids": ["top"], "infer": true}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [60, 0]], "ids": ["low"], "infer": true}));
+    for (line, y) in [("top", 30), ("low", -10)] {
+        run(s, "sketch.dimension", json!({"entities": [line], "value": "60", "text_at": [30, y]}));
+    }
+    for end in ["start", "end"] {
+        run(s, "sketch.line", json!({"points": [format!("top.{end}"), format!("low.{end}")], "infer": true}));
+    }
+}
+
+fn tried(s: &Session, name: &str, value: &str, how: RepairKind) -> Result<RepairPreview, RepairRefusal> {
+    let held = held_dimension(s, name, value).unwrap_or_else(|| panic!("{name} = {value} is refused by one dimension"));
+    preview_repair(s, name, value, &held, how)
+}
+
+/// The lengths of the lines `ids` of the design's first sketch, as the model solves them.
+fn line_lengths(s: &Session, ids: &[&str]) -> Vec<f64> {
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let state = s.model.state();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    let at = |end: String| sk.point(sk.resolve_point(&end).unwrap()).unwrap();
+    ids.iter().map(|id| (at(format!("{id}.end")) - at(format!("{id}.start"))).length()).collect()
+}
+
+fn dimension<'a>(s: &'a Session, line: &str) -> &'a solidcraft_sketch::Constraint {
+    let sketch = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let sk = s.doc.sketch(sketch).unwrap();
+    let l = sk.curve_index(line).unwrap();
+    sk.constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Length { l: at, .. } if at == l)).unwrap()
+}
+
+/// #44694: the refusal carries both dimensions and what ties them. Each way out is worked out on
+/// a copy, which leaves the design, its history and what a caller without `repair` gets as they
+/// were; made, it goes back with one undo.
+#[test]
+fn a_refused_length_can_be_linked_or_the_other_made_a_reference() {
+    for how in [Link, Reference] {
+        let mut s = two_tied_lengths();
+        let (doc, undo) = (s.doc.clone(), s.undo.len());
+        let held: HeldDimension = held_dimension(&s, "d1", "65").unwrap();
+        assert_eq!((held.changed[0].param.as_str(), held.by.param.as_str()), ("d1", "d2"));
+        assert_eq!(held.changed[0].constraint, dimension(&s, "top").id);
+        assert_eq!(held.by.constraint, dimension(&s, "low").id);
+        assert!(!held.through.is_empty() && !held.through.contains(&held.by.constraint), "{:?}", held.through);
+        let shown = preview_repair(&s, "d1", "65", &held, how).unwrap();
+        let change = |name: &str, after: Option<&str>| ExpressionChange {
+            name: name.into(),
+            before: doc.param(name).unwrap().expr.clone(),
+            after: after.map(str::to_string),
+        };
+        assert_eq!(shown.expressions[0].name, "d1");
+        assert_eq!(shown.expressions[1..], [change("d2", (how == Link).then_some("d1"))]);
+        assert!(shown.sketch.is_some() && shown.readers.is_empty() && shown.features.is_empty());
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc), "a preview leaves the design alone");
+        assert_eq!(s.undo.len(), undo, "and its history");
+        // Without a way out named, the value is refused as before.
+        assert_eq!(err(&mut s, "parameters.change", json!({"name": "d1", "expression": "65"})), held.error);
+        assert_eq!(s.doc.to_json(), doc.to_json());
+        let r = run(&mut s, "parameters.change", json!({"name": "d1", "expression": "65", "repair": {"dimension": "d2", "how": how}}));
+        assert_eq!(r["repaired"]["dimension"], "d2");
+        assert_eq!(r["repaired"]["follows"], if how == Link { json!("d1") } else { Value::Null });
+        for length in line_lengths(&s, &["top", "low"]) {
+            assert!((length - 65.0).abs() < 1e-9, "{how:?}: {length}");
+        }
+        assert_eq!(dimension(&s, "low").driven, how == Reference);
+        assert_eq!(s.undo.len(), undo + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), doc.to_json(), "{how:?}: one undo takes back the repair and the value");
+        // Linked, or measured, the next change goes through by itself.
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": "70"}));
+        assert!(line_lengths(&s, &["top", "low"]).iter().all(|l| (l - 70.0).abs() < 1e-9));
+    }
+}
+
+/// What reads the other dimension keeps reading it, by the same name: a formula and a feature.
+/// The preview names both.
+#[test]
+fn a_repair_keeps_what_reads_the_other_dimension() {
+    for how in [Link, Reference] {
+        let mut s = two_tied_lengths();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.add", json!({"name": "half", "expression": "d2 / 2"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": "half"}));
+        let before = volume(&mut s);
+        assert!(rel(before, 60.0 * 20.0 * 30.0) < 1e-9, "{before}");
+        let shown = tried(&s, "d1", "65", how).unwrap();
+        assert_eq!(shown.readers, ["half"]);
+        assert_eq!(shown.features, ["Extrude1"]);
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": "65", "repair": {"dimension": "d2", "how": how}}));
+        assert_eq!(expr_of(&mut s, "half"), "d2 / 2");
+        assert!(rel(volume(&mut s), 65.0 * 20.0 * 32.5) < 1e-9, "{how:?}: {}", volume(&mut s));
+        assert_eq!(dimension(&s, "low").driven_param.as_deref(), (how == Reference).then_some("d2"));
+    }
+}
+
+/// A formula in the other dimension is not thrown away, and a value that reads the other
+/// dimension does not go round in a circle. Both are refused with the reason, and change nothing.
+#[test]
+fn a_repair_that_loses_a_formula_or_goes_in_a_circle_is_refused() {
+    let mut s = two_tied_lengths();
+    let circular = tried(&s, "d1", "d2 + 5", Link).unwrap_err();
+    assert_eq!(circular, RepairRefusal::Circular { param: "d2".into() });
+    assert_eq!(tried(&s, "d1", "d2 + 5", Reference).unwrap_err(), circular);
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "60"}));
+    run(&mut s, "parameters.change", json!({"name": "d2", "expression": "width"}));
+    for how in [Link, Reference] {
+        let formula = RepairRefusal::Formula { param: "d2".into(), formula: "width".into() };
+        assert_eq!(tried(&s, "d1", "65", how).unwrap_err(), formula);
+        let before = s.doc.to_json();
+        let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "65", "repair": {"dimension": "d2", "how": how}}));
+        assert!(e.contains(&formula.to_string()) && e.contains("nothing was changed"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// The value may come through a parameter: `width` drives `d1`, and `d2` holds it. The other
+/// dimension follows `d1`, whose own formula stays.
+#[test]
+fn a_repair_goes_with_a_parameter_that_drives_the_dimension() {
+    for how in [Link, Reference] {
+        let mut s = two_tied_lengths();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "60"}));
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": "width"}));
+        let shown = tried(&s, "width", "65", how).unwrap();
+        assert_eq!(shown.expressions.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["width", "d2"]);
+        run(&mut s, "parameters.change", json!({"name": "width", "expression": "65", "repair": {"dimension": "d2", "how": how}}));
+        assert_eq!(expr_of(&mut s, "d1"), "width");
+        assert!(line_lengths(&s, &["top", "low"]).iter().all(|l| (l - 65.0).abs() < 1e-9));
+    }
+}
+
+/// `w = 65` names the dimension and gives it the value: the other one follows the new name.
+#[test]
+fn a_repair_follows_a_dimension_named_with_its_value() {
+    let mut s = two_tied_lengths();
+    let shown = tried(&s, "d1", "w = 65", Link).unwrap();
+    assert!(shown.expressions[0].after.as_deref().unwrap().starts_with("w = "), "{shown:?}");
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "w = 65", "repair": {"dimension": "d2", "how": "link"}}));
+    assert_eq!(expr_of(&mut s, "d2"), "w");
+}
+
+/// Equal numbers are no proof of one size: two lengths of 25 that together reach a fixed line at
+/// 50 can't follow each other. The second can measure what is left.
+#[test]
+fn equal_lengths_that_share_a_distance_are_not_linked() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [25, 0]], "ids": ["top"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["top.end", [50, 0]], "ids": ["low"], "infer": true}));
+    run(&mut s, "sketch.line", json!({"points": ["low.end", [50, 30]], "ids": ["wall"], "infer": true}));
+    for (line, x) in [("top", 12), ("low", 38)] {
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": "25", "text_at": [x, 10]}));
+    }
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["wall"], "fixed": true}));
+    assert_eq!(tried(&s, "d1", "35", Link).unwrap_err(), RepairRefusal::Unequal { param: "d2".into() });
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "35", "repair": {"dimension": "d2", "how": "reference"}}));
+    let lengths = line_lengths(&s, &["top", "low"]);
+    assert!((lengths[0] - 35.0).abs() < 1e-9 && (lengths[1] - 15.0).abs() < 1e-9, "{lengths:?}");
+}
+
+/// A repair is checked against the sketch as it is: once nothing ties the two lengths, or another
+/// dimension is the one in the way, the repair that was shown is not made.
+#[test]
+fn a_repair_for_a_sketch_that_changed_is_refused() {
+    let mut s = two_tied_lengths();
+    let held = held_dimension(&s, "d1", "65").unwrap();
+    run(&mut s, "sketch.delete", json!({"entities": [held.through[0]]}));
+    assert!(held_dimension(&s, "d1", "65").is_none(), "nothing refuses it any more");
+    let changed = RepairRefusal::Changed { param: "d2".into() };
+    assert_eq!(preview_repair(&s, "d1", "65", &held, Link).unwrap_err(), changed);
+    let before = s.doc.to_json();
+    for dimension in ["d2", "nothing"] {
+        let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "65", "repair": {"dimension": dimension, "how": "link"}}));
+        assert!(e.contains("the sketch changed"), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A third dimension of the same size still refuses the value, and is named. Two repairs in turn
+/// are not made up: the change stays refused.
+#[test]
+fn a_repair_with_a_third_dimension_in_the_way_names_it() {
+    let mut s = two_tied_lengths();
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [60, 40]], "ids": ["third"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["third"], "value": "60", "text_at": [30, 50]}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "third", "b": "top"}));
+    let held = held_dimension(&s, "d1", "65").unwrap();
+    let other = if held.by.param == "d2" { "d3" } else { "d2" };
+    for how in [Link, Reference] {
+        let why = preview_repair(&s, "d1", "65", &held, how).unwrap_err();
+        let still = RepairRefusal::StillHeld { param: other.into() };
+        // Linking is tried with equal values first, which the third refuses there already.
+        assert!(why == still || (how == Link && matches!(why, RepairRefusal::Unequal { .. })), "{how:?}: {why:?}");
+    }
+}
+
+/// A feature before the sketch reads the other dimension: measured, its value would come from a
+/// later step, so that way out is refused and the link is not.
+#[test]
+fn a_reference_an_earlier_feature_reads_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 5, "corner": [-100, -100, -50]}));
+    let height =
+        s.doc.features[0].param_names.iter().find(|n| s.doc.param_defs().iter().any(|d| d.name == **n && d.expr.starts_with('5'))).cloned().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    tied_lengths(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    let by = dimension(&s, "low").param.clone().unwrap();
+    let own = dimension(&s, "top").param.clone().unwrap();
+    run(&mut s, "parameters.change", json!({"name": height, "expression": format!("{by} / 10")}));
+    assert!(matches!(tried(&s, &own, "65", Reference).unwrap_err(), RepairRefusal::Other(why) if why.contains("forward reference")));
+    assert_eq!(tried(&s, &own, "65", Link).unwrap().features.len(), 1);
+}
+
+/// A dimension the configuration table sets is not repaired behind the table's back.
+#[test]
+fn a_repair_of_a_configured_dimension_is_refused() {
+    let mut s = two_tied_lengths();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "config.column", json!({"param": "d2"}));
+    for how in [Link, Reference] {
+        assert_eq!(tried(&s, "d1", "65", how).unwrap_err(), RepairRefusal::Configured { param: "d2".into() });
+    }
+}
+
+/// `repair` belongs to one value: with `changes` it is refused rather than left out unsaid.
+#[test]
+fn a_repair_with_several_changes_is_refused() {
+    let mut s = two_tied_lengths();
+    let e = err(&mut s, "parameters.change", json!({"changes": {"d1": "65"}, "repair": {"dimension": "d2", "how": "link"}}));
+    assert!(e.contains("`repair` goes with a single"), "{e}");
+    let held = s.execute("parameters.change", &json!({"changes": {"d1": "65"}})).unwrap_err();
+    assert!(matches!(&held, EngineError::Dimension(why) if matches!(**why, DimensionRefusal::Held(_))), "{held}");
+}
+
 /// A circle of diameter 36 centred on the origin, with line `rim` from (18,0) out to (40,10)
 /// starting on it, and line `far` that has nothing to do with either.
 fn line_from_a_dimensioned_circle() -> (Session, String) {
@@ -3702,6 +3949,9 @@ fn a_diameter_held_by_a_radius_is_not_told_to_equal_it() {
     let e = err(&mut s, "parameters.change", json!({"name": r, "expression": "12"}));
     assert!(e.contains(&format!("`{r}` is already set by `{d}`")), "{e}: names the diameter");
     assert!(!e.contains("to keep them equal"), "{e}: a diameter is not kept equal to a radius");
+    // The diameter can't follow the radius, but it can measure it (#44694).
+    assert_eq!(tried(&s, r, "12", Link).unwrap_err(), RepairRefusal::Unequal { param: d.clone() });
+    assert!(tried(&s, r, "12", Reference).is_ok());
 }
 
 fn occ_of(s: &Session, component: &str) -> u64 {

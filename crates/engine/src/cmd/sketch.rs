@@ -4606,7 +4606,7 @@ fn joined_to(sk: &Sketch, q: usize, new: &[String]) -> Vec<usize> {
 const CONFLICT_PROBE_MAX: usize = 64;
 
 /// Whether a probed sketch solves without collapsing or flinging anything.
-fn probe_holds(s: &Sketch) -> bool {
+pub(super) fn probe_holds(s: &Sketch) -> bool {
     let mut t = s.clone();
     let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
     rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
@@ -4686,6 +4686,14 @@ fn joined_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
     }
 }
 
+/// The dimensions that hold a refused value, and the sentence that names them ([`dimensions_holding`]).
+pub(crate) struct Holding {
+    pub text: String,
+    /// The changed dimensions, and the others in the conflict.
+    pub changed: Vec<super::DimensionRef>,
+    pub others: Vec<super::DimensionRef>,
+}
+
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
@@ -4703,7 +4711,7 @@ pub(crate) fn dimensions_holding(
     conflict: &[String],
     before: &std::collections::BTreeMap<String, f64>,
     expr_of: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<Holding> {
     let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
     // (the dimension's own parameter, the label the message shows)
     let param = |c: &solidcraft_sketch::Constraint| {
@@ -4769,10 +4777,14 @@ pub(crate) fn dimensions_holding(
     } else {
         format!("changing {} conflicts with {}", and(&own), and(&others))
     };
-    Some(format!(
+    let text = format!(
         "{held} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
         and(&others),
-    ))
+    );
+    let refs = |names: &[Named]| {
+        names.iter().map(|(p, _, _, id)| super::DimensionRef { constraint: id.clone(), param: p.trim_matches('`').to_string() }).collect()
+    };
+    Some(Holding { text, changed: refs(&own), others: refs(&others) })
 }
 
 /// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
