@@ -3678,7 +3678,7 @@ fn wall_params(sketch: &str, wall: &Value) -> Value {
 fn wall_of(s: &Session, part: u64) -> (u64, String, String) {
     let is_wall = |f: &&solidcraft_doc::Feature| f.component == part && matches!(f.kind, solidcraft_doc::FeatureKind::Rib { .. });
     let wall = s.doc.features.iter().find(is_wall).unwrap();
-    let solidcraft_doc::FeatureKind::Rib { sketch, .. } = &wall.kind else { unreachable!() };
+    let solidcraft_doc::FeatureKind::Rib { sketch, .. } = &wall.kind else { panic!("not a rib") };
     (wall.id, s.doc.feature(sketch.0).unwrap().name.clone(), wall.param_names[0].clone())
 }
 
@@ -3771,7 +3771,7 @@ fn a_copied_rib_and_its_original_change_apart() {
             near(volume(&mut s, other), built);
             let unmet = |s: &Session| match &s.doc.feature(id).unwrap().kind {
                 solidcraft_doc::FeatureKind::Rib { unmet_components, .. } => unmet_components.clone(),
-                _ => unreachable!(),
+                _ => panic!("not a rib"),
             };
             let before = unmet(&s);
             assert_eq!(before, if changed == new { vec![part] } else { Vec::new() }, "{what}");
