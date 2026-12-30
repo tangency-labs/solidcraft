@@ -379,7 +379,8 @@ fn result_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
                 Some(body) => tr!("dialog.hole_access_radius_to", radius = &mm(v("radius_mm")), body = body),
                 None => tr!("dialog.hole_access_radius_over", radius = &mm(widest)),
             };
-            let (low, high) = (-v("from_mm"), -v("to_mm"));
+            // From 0.0, as `-0.0` would read "-0.00".
+            let (low, high) = (0.0 - v("from_mm"), 0.0 - v("to_mm"));
             let span = tr!("dialog.hole_access_span", from = &mm(low), to = &mm(high)).to_string();
             host.show([Field::value(&format!("hole_access_band_{i}"), &span, &radius)]);
         }

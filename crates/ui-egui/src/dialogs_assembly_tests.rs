@@ -8112,6 +8112,17 @@ fn hole_access_compares_before_and_after_the_rib_goes_in() {
     // Without a tool: the free space, and no word on whether a tool fits.
     let (free, shown) = check(&mut app);
     assert_eq!((&free["clear"], &free["free"]["clear_length_mm"], shown), (&Value::Null, &json!(16.0), 1), "{free}");
+    // Its heights count from the hole's start, which reads 0.00 and not -0.00.
+    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    let drawn: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None })
+        .filter(|t| t.starts_with("Height "))
+        .collect();
+    assert_eq!(drawn[..2], ["Height -4.00 mm to 0.00 mm", "Height 0.00 mm to 10.00 mm"], "{drawn:?}");
     // A tool needs its sizes; the empty ones take the hole's and the cutter's.
     form(&mut app).sizes.with_tool = true;
     frame(&mut app);
