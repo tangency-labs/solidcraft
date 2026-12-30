@@ -149,6 +149,12 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
     font_data_styled_in(name, bold, italic, font_dirs)
 }
 
+/// Whether `face` is its family's Bold: by the bold flag, or by weight 700, which is all that
+/// some of macOS's Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) set.
+pub(crate) fn marks_bold(face: &ttf_parser::Face) -> bool {
+    face.is_bold() || face.weight().to_number() == 700
+}
+
 fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
     // An explicit request for the built-in family's bold style can use the
@@ -171,7 +177,7 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     if !installed || !(bold || italic) {
         let mut data = font_data(name)?;
         let (face_bold, face_italic) = ttf_parser::Face::parse(data.bytes(), data.index)
-            .map(|face| (face.is_bold(), face.is_italic() || face.is_oblique()))
+            .map(|face| (marks_bold(&face), face.is_italic() || face.is_oblique()))
             .map_err(|e| SketchError::Invalid(format!("font: {e}")))?;
         if bold && !face_bold {
             data.embolden();
@@ -944,11 +950,8 @@ fn face_names_read(path: &Path) -> Names {
                     Some((n.name_id, normalize(&text)))
                 })
                 .collect();
-            // Some of macOS's Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) set
-            // only their weight, not the bold flag.
-            let weight = face.weight().to_number();
-            let bold = face.is_bold() || weight == 700;
-            faces.push(FaceNames { index, bold, italic: face.is_italic() || face.is_oblique(), weight, names });
+            let (bold, italic, weight) = (marks_bold(&face), face.is_italic() || face.is_oblique(), face.weight().to_number());
+            faces.push(FaceNames { index, bold, italic, weight, names });
         }
     }
     let faces = Arc::new(faces);

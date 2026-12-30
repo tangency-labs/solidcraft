@@ -1044,7 +1044,7 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold()) {
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !crate::fonts::marks_bold(&f)) {
                     face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {

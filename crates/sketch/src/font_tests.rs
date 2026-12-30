@@ -1196,5 +1196,12 @@ fn a_family_style_is_chosen_by_weight_as_well_as_by_the_bold_flag() {
     let first = folder.0.join("first");
     std::fs::create_dir_all(&first).unwrap();
     std::fs::write(first.join("Beta.ttf"), face("Beta", 400, 32)).unwrap();
-    assert_eq!(chosen(&[first.clone(), dir.clone()], "Beta", true, false), (first, 0));
+    assert_eq!(chosen(&[first.clone(), dir.clone()], "Beta", true, false), (first.clone(), 0));
+    // A file given by its path: an unflagged Bold is not made heavier again, a Regular is.
+    for (weight, heavier) in [(700, false), (400, true)] {
+        let file = first.join(format!("Gamma{weight}.ttf"));
+        std::fs::write(&file, face("Gamma", weight, 0)).unwrap();
+        let (data, _) = crate::fonts::font_data_styled(file.to_str(), true, false).unwrap();
+        assert_eq!(data.heavier, heavier, "weight {weight}");
+    }
 }
