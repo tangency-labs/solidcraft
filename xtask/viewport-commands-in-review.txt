@@ -20,7 +20,6 @@ form.prototype.merge_edge
 form.prototype.slide_edge
 frame.joint_plate.joints
 frame.profile_file.inspect
-inspect.check_body
 inspect.value_at
 material.contact
 parameters.break_link

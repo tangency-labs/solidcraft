@@ -23,6 +23,8 @@ use solidcraft_engine::schema::check_body::{
 };
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
 use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
 use solidcraft_ui_text::format;
 
@@ -216,9 +218,31 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
+/// The length below which an edge or a face is listed as tiny.
+fn limit(tiny: &mut String) -> Field<'_> {
+    Field::expr("tiny", tr!("check_body.tiny"), tiny, "").with_help(tr!("check_body.tiny_help"))
+}
+
+/// The window for the command registry's check: where each of the command's inputs comes from.
+pub(crate) fn registration() -> Result<Registration, String> {
+    let boundary = NodeId::new(format!("dialog:{COMMAND}")).map_err(|e| e.to_string())?;
+    let field = boundary.child("tiny").map_err(|e| e.to_string())?;
+    let system = |parameter, reason| Input { parameter: Some(parameter), route: Route::System { reason } };
+    let inputs = [
+        Input { parameter: Some("tiny_mm"), route: Route::NonSpatial { field, reason: "a limit on what is listed, not a size in the model" } },
+        system("bodies", "the check runs one body at a time, each given in a list"),
+        system("bodies[]", "the window's own Bodies selector, or every body when none is picked"),
+        system("tolerance_mm", "the window checks with the command's default"),
+    ];
+    let mut tiny = String::new();
+    let key = NodeId::new("check").map_err(|e| e.to_string())?;
+    let mode = Mode::bind(key, &boundary, &[limit(&mut tiny)], &inputs, None)?;
+    Ok(Registration::Interactive { command: COMMAND, boundary, modes: vec![mode], inventory: None })
+}
+
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inputs: &[SelInput]) -> bool {
     let picked = inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
-    let enter = host.show([Field::expr("tiny", tr!("check_body.tiny"), &mut c.tiny, "").with_help(tr!("check_body.tiny_help"))]);
+    let enter = host.show([limit(&mut c.tiny)]);
     // After the field, which may have changed just now: no answer is drawn beside a limit it is not
     // about.
     forget_other_checks(app, c, picked);
