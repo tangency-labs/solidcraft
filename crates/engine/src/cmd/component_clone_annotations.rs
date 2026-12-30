@@ -1,10 +1,12 @@
 //! The annotation planes, datums, tolerance frames and notes of a copied component: its copy has its own,
 //! on its own faces and edges and as far from them as the original's are (#42642).
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
+use crate::cmd::annotation_check::measures_askew;
+use crate::cmd::notes::MAX_NOTES;
 use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
-use solidcraft_doc::{Document, FeatureKind, PlaneRef};
+use solidcraft_doc::{Document, FeatureKind, ModelState, PlaneRef};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the copy of a component has in place of what the component has.
@@ -25,6 +27,8 @@ pub(super) struct CopyMaps<'a> {
     pub(super) parameters: &'a BTreeMap<String, String>,
     /// The bodies an import stands in for.
     pub(super) frozen: &'a BTreeMap<String, FrozenBodyInfo>,
+    /// The source's model.
+    pub(super) state: &'a ModelState,
 }
 
 impl CopyMaps<'_> {
@@ -131,6 +135,7 @@ fn datum_name(datum: &ModelDatum, plane: &str) -> String {
 pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<String>> {
     let source = maps.source;
     let mut left = Vec::new();
+    let (mut planes_past_limit, mut notes_past_limit) = (0, 0);
     let mut planes: BTreeMap<u64, u64> = BTreeMap::new();
     let copied = |component: u64| maps.new_component(component).is_some();
     if !source.annotations.planes.iter().any(|p| copied(p.component))
@@ -151,25 +156,37 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
     for plane in &source.annotations.planes {
         let Some(component) = maps.new_component(plane.component) else { continue };
         let on = match &plane.on {
-            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| PlaneSource::Plane { plane }),
-            PlaneSource::Face { face, plane, offset_mm } => maps.face(&scratch.doc, &places, face).and_then(|(face, motion)| {
-                Some(PlaneSource::Face { face, plane: solidcraft_doc::map_plane(&motion, plane)?, offset_mm: *offset_mm })
+            PlaneSource::Plane { plane } => maps.plane(&scratch.doc, plane).ok().map(|plane| (PlaneSource::Plane { plane }, None)),
+            PlaneSource::Face { face: on, plane: at, offset_mm } => maps.face(&scratch.doc, &places, on).and_then(|(face, motion)| {
+                // The part of the copy's plane stood as far from the original's as the plane is. An older version
+                // didn't say where that one stood: where it stands now, when it is known to have been turned already.
+                let original = match plane.sketch.plane_placement {
+                    Some(stood) => stood,
+                    None if measures_askew(source, maps.state, plane) == Some(true) => source.annotated_part_placement(plane.component, on).ok()?,
+                    None => solidcraft_doc::IDENTITY,
+                };
+                let stood = solidcraft_doc::exact_placement(&solidcraft_doc::mat_mul(&motion, &original))?;
+                let stood = Some(stood).filter(|stood| !solidcraft_doc::is_identity(stood));
+                Some((PlaneSource::Face { face, plane: solidcraft_doc::map_plane(&motion, at)?, offset_mm: *offset_mm }, stood))
             }),
         };
-        let Some(on) = on else {
+        let Some((on, stood)) = on else {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             continue;
         };
         if scratch.doc.annotations.planes.len() >= MAX_PLANES {
-            return Err(bad(CMD, format!("a design has at most {MAX_PLANES} annotation planes")));
+            planes_past_limit += 1;
+            continue;
         }
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.plane_placement = stood;
         // Each field by name: another kind of record on a plane has ids and faces to map here too.
         let mut copy = AnnotationPlane {
             id: scratch.doc_mut().allocate_id()?,
             component,
             name: plane.name.clone(),
             on,
-            sketch: solidcraft_sketch::Sketch::new(),
+            sketch,
             frames: Vec::new(),
             datums: Vec::new(),
             hidden: plane.hidden,
@@ -199,8 +216,9 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             left.push(stays(&format!("the note \"{text}\"")));
             continue;
         };
-        if scratch.doc.notes.len() >= crate::cmd::notes::MAX_NOTES {
-            return Err(bad(CMD, "too many notes"));
+        if scratch.doc.notes.len() >= MAX_NOTES {
+            notes_past_limit += 1;
+            continue;
         }
         let copy = Note {
             id: scratch.doc_mut().new_object_id()?,
@@ -214,12 +232,26 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
         };
         scratch.doc_mut().notes.push(copy);
     }
+    // A full design still gets the part, or its history (Break Link): only these stay.
+    if planes_past_limit > 0 {
+        left.push(past_limit(planes_past_limit, "annotation plane", MAX_PLANES));
+    }
+    if notes_past_limit > 0 {
+        left.push(past_limit(notes_past_limit, "note", MAX_NOTES));
+    }
     Ok(left)
 }
 
+/// The notice that `count` of `what` have no room beside those the design has.
+fn past_limit(count: usize, what: &str, most: usize) -> String {
+    let (what_stays, stay) = if count == 1 { (what.to_string(), "stays") } else { (format!("{what}s"), "stay") };
+    format!("{count} {what_stays} {stay} with the original: a design has at most {most} {what}s")
+}
+
 /// Take away what the copy, evaluated now, does not have a face or an edge for, on its planes from place `from` on, and
-/// return it as notices: a copy starts with no lost annotation.
-pub(super) fn drop_lost(scratch: &mut Session, from: usize) -> Vec<String> {
+/// return it as notices: a copy starts with no lost annotation. A frame whose own datum stayed with the original is
+/// kept and named. `components` are the copies of the components of `source`.
+pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, components: &BTreeMap<u64, u64>) -> Vec<String> {
     let mut left = Vec::new();
     let mut kept = Vec::new();
     let mut gone = BTreeSet::new();
@@ -253,5 +285,19 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize) -> Vec<String> {
             note.plane = None;
         }
     }
+    let annotations = &scratch.doc.annotations;
+    let mut incomplete = BTreeSet::new();
+    for plane in annotations.planes.iter().skip(from) {
+        let Some((original, _)) = components.iter().find(|(_, new)| **new == plane.component) else { continue };
+        for frame in &plane.frames {
+            for datum in frame.datums.iter().map(|datum| datum.identifier.as_str()) {
+                // One the original misses too is no news.
+                if annotations.datum_lettered(plane.component, datum).is_none() && source.annotations.datum_lettered(*original, datum).is_some() {
+                    incomplete.insert(format!("{} names datum {datum}, which the copy does not have", frame_name(frame, &plane.name)));
+                }
+            }
+        }
+    }
+    left.extend(incomplete);
     left
 }

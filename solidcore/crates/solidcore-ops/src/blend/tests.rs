@@ -25,6 +25,121 @@ fn laws_are_checked_as_their_data() {
     ));
 }
 
+/// A ball of radius 10 with a bore of radius 6 through its centre leaning 45 degrees, and the
+/// bore's rim on the upper side (#41978). A pole of the ball lies 1.418 from it, so a round of 1
+/// is refused until the ball is placed with its poles off the rim.
+#[allow(clippy::disallowed_methods)] // finds the edges the test picks, not ops computing geometry
+fn ball_with_a_leaning_bore() -> (Body, Vec<usize>) {
+    let tool = crate::make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+    let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_4);
+    tool.transform(&lean.unwrap()).unwrap();
+    let ball = crate::make_sphere([0.0; 3], 10.0).unwrap();
+    let part = crate::boolean::boolean(ball, tool, crate::BooleanOp::Subtract);
+    let part = part.unwrap().unwrap();
+    let rim = measure_body("rim", &part, |k, b| {
+        let mut rim = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, along.evaluate(0.5))?;
+            let height = (at.x + at.z) * std::f64::consts::FRAC_1_SQRT_2;
+            if edge::faces(b, e, None)?.len() == 2 && (height - 8.0).abs() < 1e-6 {
+                rim.push(i);
+            }
+        }
+        Ok(rim)
+    })
+    .unwrap();
+    assert!(!rim.is_empty());
+    (part, rim)
+}
+
+/// One run of a round of 1 on `rim`, with none of the tries around it.
+fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
+    blend_routes(
+        body,
+        None,
+        Blend::Round,
+        rim,
+        &[1.0],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+        InTurn::No,
+        SplitEnds::No,
+        &WallsRefused::default(),
+    )
+}
+
+/// Of two refusals beside a ball's pole the one returned comes with its own words: the first's,
+/// or the second's where its largest fit is larger and builds.
+#[test]
+fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+        builds: false,
+        below: None,
+    };
+    for (size, builds, words) in [
+        (0.2, true, "first"),
+        (0.9, true, "second"),
+        (0.9, false, "first"),
+    ] {
+        let second = too_large(size);
+        let runs = std::cell::Cell::new(0);
+        let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+        let made = or_with_poles_off(
+            &asked,
+            |at| Ok(builds && at == size),
+            || {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    assert!(round_once(&body, &rim).is_err());
+                    crate::session::failure_back((None, Some("first".into())));
+                    Err::<(), _>(too_large(0.5))
+                } else {
+                    crate::session::failure_back((None, Some("second".into())));
+                    Err(second.clone())
+                }
+            },
+        );
+        assert_eq!(runs.get(), 2, "a pole beside the rim");
+        let first = words == "first";
+        assert_eq!(made, Err(if first { too_large(0.5) } else { second }));
+        assert_eq!(crate::session::failed_so_far().1.as_deref(), Some(words));
+    }
+}
+
+/// Another call that changes the body between the two runs beside a ball's pole: the picks may
+/// name other edges now, so the second run doesn't start.
+#[test]
+fn a_body_changed_before_the_second_run_beside_a_pole_is_left_alone() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let runs = std::cell::Cell::new(0);
+    let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+    let made = or_with_poles_off(
+        &asked,
+        |_| Ok(false),
+        || {
+            runs.set(runs.get() + 1);
+            let made = round_once(&body, &rim);
+            body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
+                .unwrap();
+            made
+        },
+    );
+    assert_eq!(made.err(), Some(Error::ChangedMeanwhile));
+    assert_eq!(runs.get(), 1);
+}
+
 /// The crease trim's refusal (a blend past its faces would crease the face that runs on
 /// tangentially from a face it rolls on) names why: its rail leaves the face it rolls on.
 #[test]
@@ -33,6 +148,67 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
         room_reason(NoRoomReason::CreaseAcrossTangentEdge),
         Some(RoomReason::RailLeavesFace)
     );
+}
+
+/// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
+/// that name, with the corner's vertex by its place; another refusal is none.
+#[test]
+fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy as Kernels;
+    use solidcore::error::SM_ERR;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, solidcore::Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    let vertex = b.vertex_list()[3];
+    let of =
+        |refusal: BlendRefusal| uncertified_corner(Names::of(&b), &refusal.error("op", SM_ERR));
+    for (why, want) in [
+        (Kernels::ConcaveFill, UncertifiedWhy::ConcaveFill),
+        (Kernels::ConvexFill, UncertifiedWhy::ConvexFill),
+        (Kernels::PastRoom, UncertifiedWhy::PastRoom),
+        (Kernels::PieceHoldsEdge, UncertifiedWhy::PieceHoldsEdge),
+        (Kernels::SpringLeaves, UncertifiedWhy::SpringLeaves),
+    ] {
+        let refusal = BlendRefusal::SetbackUncertified { vertex, why };
+        assert_eq!(of(refusal), Some((Some(3), want)));
+    }
+    assert_eq!(
+        of(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach: 2.5 }),
+        Some((Some(3), UncertifiedWhy::RailsReach { reach: 2.5 }))
+    );
+    let least = BlendRefusal::SetbackTooShort {
+        vertex,
+        least: 2.5,
+        why: SetbackTooShortWhy::RailsCross,
+    };
+    assert_eq!(of(least), None);
+}
+
+/// #13832: of two sides refused without room, the answer is the first that names its corner or
+/// gives its reason, whichever side it is; where neither does, the first.
+#[test]
+fn of_two_refusals_without_room_the_one_naming_its_corner_is_kept() {
+    let named = |vertex| Error::SetbackUncertified {
+        vertex: Some(vertex),
+        at: None,
+        why: UncertifiedWhy::ConvexFill,
+    };
+    let of = |first: Error, second: Error| {
+        clearer_no_room(Some(clearer_no_room(None, (first, 1))), (second, 2))
+    };
+    assert_eq!(of(Error::NoRoom, named(7)), (named(7), 2));
+    assert_eq!(of(named(7), Error::NoRoom), (named(7), 1));
+    assert_eq!(of(named(7), named(8)), (named(7), 1));
+    assert_eq!(of(Error::NoRoom, Error::NoRoom), (Error::NoRoom, 1));
+    let because = || Error::NoRoomBecause {
+        kind: FitKind::Radius,
+        why: RoomReason::RailLeavesFace,
+        said: None,
+        at: None,
+        face: None,
+    };
+    assert_eq!(of(Error::NoRoom, because()), (because(), 2));
+    assert_eq!(of(because(), named(7)), (because(), 1));
 }
 
 /// A blend certificate that ran out of its work budget (the kernel's
@@ -488,6 +664,51 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     assert!(coupled.is_ok(), "{coupled:?}");
 }
 
+/// A variable round is tried as before first, and in the other ways only where that is refused
+/// (#29650): the first that builds is the round, and where none does the first refusal is the
+/// answer. A stop, and a refusal that no run-on changes, is passed on at once.
+#[test]
+fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
+    use RunOn::{Held, NearerEnd, ShortOfOtherEnd};
+    let tried_of = |says: [Result<()>; 3]| {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let done =
+            first_run_on_that_builds(held_then(|| &[ShortOfOtherEnd, NearerEnd]), |run_on| {
+                tried.borrow_mut().push(run_on);
+                let [held, short, nearer] = &says;
+                match run_on {
+                    Held => held.clone(),
+                    ShortOfOtherEnd => short.clone(),
+                    _ => nearer.clone(),
+                }
+            });
+        (done, tried.into_inner())
+    };
+    // (the other ways are not even asked for where the first builds)
+    let built = first_run_on_that_builds(held_then(|| unreachable!()), |_| Ok(()));
+    assert_eq!(built, Ok(()));
+    let no = |why| Err(Error::Unsupported(why));
+    let stop = || Err(Error::Cancelled);
+    for (says, want, tried) in [
+        ([Ok(()), no("b"), no("c")], Ok(()), &[Held][..]),
+        ([no("a"), Ok(()), no("c")], Ok(()), &[Held, ShortOfOtherEnd]),
+        (
+            [no("a"), no("b"), no("c")],
+            no("a"),
+            &[Held, ShortOfOtherEnd, NearerEnd],
+        ),
+        ([stop(), Ok(()), Ok(())], stop(), &[Held]),
+        ([no("a"), stop(), Ok(())], stop(), &[Held, ShortOfOtherEnd]),
+        (
+            [Err(Error::Argument), Ok(()), Ok(())],
+            Err(Error::Argument),
+            &[Held],
+        ),
+    ] {
+        assert_eq!(tried_of(says), (want, tried.to_vec()));
+    }
+}
+
 /// The ledge's concave foot and a convex edge meet at its end. Even when the
 /// blend is refused, separating them would discard their corner construction.
 #[test]
@@ -530,7 +751,14 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
-                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                let made = sides_in_turns(
+                    &body,
+                    asked,
+                    BlendOptions::default(),
+                    sides,
+                    alone,
+                    OntoEarlier::Allowed,
+                );
                 assert!(made.unwrap().is_none());
             }
         }
@@ -593,7 +821,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_none());
@@ -605,7 +834,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -636,7 +866,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -645,11 +876,91 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
     assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
+}
+
+/// An elliptic cylinder (10 x 6 x 8) with its top rim chamfered by 2: the chamfer's faces are
+/// proved where they are made, so reading the body's record back proves none of them again. The
+/// record weighs every point 1, and the nets are made without weights
+/// (tangency-labs/solidcraft#36674).
+#[test]
+fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::Surface;
+    crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (a, c, w) = (10.0, 6.0, std::f64::consts::FRAC_1_SQRT_2);
+    let axes = [[a, 0.0], [0.0, c], [-a, 0.0], [0.0, -c]];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (p, q) = (axes[i], axes[(i + 1) % 4]);
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [p[0], p[1], 0.0, 1.0],
+                    [p[0] + q[0], p[1] + q[1], 0.0, w],
+                    [q[0], q[1], 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&profile, up, 8.0, 0.0, DraftCorner::default(), true).unwrap();
+    let rim = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|s| {
+        let q = Vec3::new(s[0] * a * w, s[1] * c * w, 8.0);
+        measure_body("rim", &body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    crate::session::certifying(true, || {
+        blend(&body, Blend::Chamfer, &rim, &[2.0], &[], Corners::Filled).unwrap();
+        let (mut record, _) = body.to_record().unwrap();
+        let mut blends = 0;
+        for f in &mut record.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            blends += 1;
+            if let Some(Surface::Spline {
+                u_knots,
+                v_knots,
+                points,
+            }) = f.nurbs.as_deref().cloned()
+            {
+                let weigh = |p: &[f64; 3]| [p[0], p[1], p[2], 1.0];
+                f.nurbs = Some(
+                    Surface::RationalSpline {
+                        u_knots,
+                        v_knots,
+                        homogeneous: points
+                            .iter()
+                            .map(|row| row.iter().map(weigh).collect())
+                            .collect(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        assert_eq!(blends, 4, "the chamfer kept its definitions");
+        let (_, proofs) = crate::session::counted(WorkCounters::blends_recertified, || {
+            Body::from_record(&record, true).unwrap()
+        });
+        assert_eq!(proofs, 0);
+    });
 }
 
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
@@ -678,10 +989,138 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     for r in [0.5, 1.0] {
         let out = part.copy().unwrap();
         blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
-        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
-        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
-        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[foot], &out).unwrap().is_some(), "{r}");
+        assert!(
+            left_sharp(&part, &[top, foot], &out).unwrap().is_some(),
+            "{r}"
+        );
+        assert!(left_sharp(&part, &[top], &out).unwrap().is_none(), "{r}");
     }
+}
+
+/// #41948: a chamfer that runs onto a round notes its width, and where that attempt is refused
+/// afterwards, the retry that builds in full must not be reported with the refused one's width.
+/// The part is an L 10 long whose 3 mm strip ends in a round of 2, so 1 mm of flat is left and a
+/// chamfer of 1.5 runs onto the round. The first attempt chamfers a copy so, and also half the rim
+/// of a leaning hole, whose wedge runs from 60 to 120 degrees and so asks for the retry, and is
+/// refused; the second builds without a chamfer. An attempt that builds keeps its width.
+#[test]
+fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_strip_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+    let strip = crate::make_box([-10.0, -5.0, 0.0], [13.0, 5.0, 10.0]).unwrap();
+    let wall = crate::make_box([-10.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let part = crate::boolean::boolean(strip, wall, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rim = find_edge(&part, Vec3::new(3.0, 0.0, 5.0));
+    blend(&part, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let foot = find_edge(&part, Vec3::new(0.0, 0.0, 5.0));
+    let rolled = || {
+        let copy = part.copy()?;
+        blend(&copy, Blend::Chamfer, &[foot], &[1.5], &[], Corners::Filled)
+    };
+    let block = crate::make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = crate::make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    #[allow(clippy::disallowed_methods)] // the test part's own angle, not ops geometry
+    let (s, c) = (0.5, 0.75f64.sqrt());
+    let leaning = [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    hole.transform(&leaning).unwrap();
+    let holed = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let leaning_rim = find_edge(&holed, Vec3::new(0.0, 12.0, 0.0));
+    let _ = take_narrow_rim_chamfer();
+
+    let runs = std::cell::Cell::new(0);
+    let made = held_or_one_offset(
+        Blend::Chamfer,
+        &part,
+        true,
+        |_| Ok(false),
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                blend(
+                    &holed,
+                    Blend::Chamfer,
+                    &[leaning_rim],
+                    &[1.0],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+                rolled().unwrap();
+                return Err(Error::Argument);
+            }
+            Ok(())
+        },
+        || Ok(None),
+    );
+    assert_eq!((made, runs.get()), (Ok(()), 2));
+    assert_eq!(take_narrow_rim_chamfer(), None);
+
+    held_or_one_offset(
+        Blend::Chamfer,
+        &part,
+        true,
+        |_| Ok(false),
+        || rolled().map(|_| ()),
+        || Ok(None),
+    )
+    .unwrap();
+    let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
+    assert!(
+        width < asked && (asked - 1.5).abs() < 1e-9,
+        "{width} of {asked}"
+    );
+}
+
+/// A box's top front edge, from (0, 0, 10) to (20, 0, 10), against another box with an edge
+/// from (10, -5, 10) to (10, 5, 10): the two cross at each other's middle, and neither runs
+/// along the other. Against the box itself the edge is named, by its place among those asked.
+#[test]
+fn an_edge_crossing_a_picked_edge_at_its_middle_does_not_leave_it_sharp() {
+    let part = crate::make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let across = crate::make_box([10.0, -5.0, 5.0], [20.0, 10.0, 5.0]).unwrap();
+    let [back, front] = [10.0, 0.0].map(|y| {
+        measure_body("box_edge", &part, |k, b| {
+            let q = Vec3::new(5.0, y, 10.0);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    assert_eq!(left_sharp(&part, &[front], &across).unwrap(), None);
+    assert_eq!(
+        left_sharp(&part, &[back, front], &part.copy().unwrap()).unwrap(),
+        Some(0)
+    );
+    assert_eq!(left_sharp(&part, &[front], &part).unwrap(), Some(0));
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
@@ -875,4 +1314,693 @@ fn blend_with_crossing_in_turns_propagates_changed_meanwhile() {
         counts_before,
         "concurrent edit body was not overwritten"
     );
+}
+
+/// A 28 x 20 x 7 base and a 28 x 6 x 9 wall: 3920 + 1512 = 5432 mm^3.
+/// The R3 inside foot adds 28 * 9 * (1 - pi/4) = 252 - 63 pi mm^3.
+/// `side` mirrors all the geometry; a caller can also swap the order of the loose pieces.
+fn loose_piece_wall(side: f64) -> Body {
+    let base_y = if side < 0.0 { -20.0 } else { 0.0 };
+    let wall_y = if side < 0.0 { -6.0 } else { 0.0 };
+    let base = crate::make_box([0.0, base_y, 0.0], [28.0, 20.0, 7.0]).unwrap();
+    let wall = crate::make_box([0.0, wall_y, 7.0], [28.0, 6.0, 9.0]).unwrap();
+    crate::boolean::boolean(base, wall, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+fn round_loose_piece_wall(body: &Body, side: f64) -> Result<Blended> {
+    let picked =
+        crate::pick::edges(body, &[[2.0, side * 6.0, 7.0]], 1e-8)?.map_err(|_| Error::Argument)?;
+    blend(body, Blend::Round, &picked, &[3.0], &[], Corners::Filled)
+}
+
+/// Of 200 loose pieces only the r0.2 ball at section (0.4, 0.4) is reached:
+/// its nearest distance to the R3 axis is 2.6 sqrt(2) - 0.2 > 3, so it is wholly
+/// swallowed, and its centre is 0.4 from both original supports. The other 199 pieces
+/// are boxes, each 0.5 * 0.75 * 1.5 = 9/16 mm^3, beyond x = 50. Thus the final
+/// volume is 5684 - 63 pi + 199 * 9/16, in 200 solids. Only the united pair is
+/// processed, then inserted into the untouched body once by a topology merge.
+/// The first-round helper sends all 201 regions through the union tree, so this work
+/// assertion fails even if its volume is right. Main instead counts the swallowed ball.
+#[test]
+fn a_fillet_reaches_one_of_many_loose_pieces_without_uniting_the_others() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for side in [-1.0, 1.0] {
+        let wall = loose_piece_wall(side);
+        let mut pieces = vec![
+            wall,
+            crate::make_sphere([14.0, side * 6.4, 7.4], 0.2).unwrap(),
+        ];
+        for i in 0..199 {
+            pieces.push(
+                crate::make_box(
+                    [50.0 + 2.0 * f64::from(i), side * 24.0, 12.0],
+                    [0.5, 0.75, 1.5],
+                )
+                .unwrap(),
+            );
+        }
+        if side > 0.0 {
+            pieces.reverse();
+        }
+        let refs: Vec<_> = pieces.iter().collect();
+        let body = crate::stitch::gather(&refs).unwrap();
+        assert_eq!(body.solid_count().unwrap(), 201);
+        let (made, apart) =
+            crate::session::counted(solidcore::kernel::WorkCounters::apart_unions, || {
+                round_loose_piece_wall(&body, side)
+            });
+        assert!(!made.unwrap().made.is_empty(), "side {side}: face log");
+        assert_eq!(apart, 0, "side {side}: no union of untouched pieces");
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 200, "side {side}");
+        let want = 5684.0 - 63.0 * std::f64::consts::PI + 199.0 * 9.0 / 16.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+    }
+}
+
+/// The loose ball is inside the wall region's box, but in the fillet's empty quadrant:
+/// section centre (2.25, 2.25), r0.2, distance to the R3 axis 0.75 sqrt(2) + 0.2 < 3.
+/// It is clear of the wall and base before and after. The volume is the rounded wall's
+/// 5684 - 63 pi plus 4 pi * 0.2^3 / 3 = 4 pi/375. No union is justified by the
+/// box overlap: the first-round helper runs a boolean here, so its work count fails.
+/// The sided D3/D2 chamfer is also clear (2.25/3 + 2.25/2 > 1, by a margin greater
+/// than the ball radius). It adds 28 * 3 * 2 / 2 = 84, for volume 5516 + 4 pi/375,
+/// and exercises a pass without the ordinary blend face log.
+#[test]
+fn a_loose_piece_with_a_meeting_box_but_a_clear_boundary_needs_no_union() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, sided) in [(-1.0, false), (1.0, false), (-1.0, true), (1.0, true)] {
+        let wall = loose_piece_wall(side);
+        let ball = crate::make_sphere([14.0, side * 8.25, 9.25], 0.2).unwrap();
+        let pieces = if side < 0.0 {
+            [&wall, &ball]
+        } else {
+            [&ball, &wall]
+        };
+        let body = crate::stitch::gather(&pieces).unwrap();
+        let (made, booleans) =
+            crate::session::counted(solidcore::kernel::WorkCounters::booleans, || {
+                if sided {
+                    let picked = crate::pick::edges(&body, &[[2.0, side * 6.0, 7.0]], 1e-8)?
+                        .map_err(|_| Error::Argument)?;
+                    chamfer_sides_facing(
+                        &body,
+                        &picked,
+                        3.0,
+                        ChamferSecond::Distance(2.0),
+                        [0.0, 0.0, 1.0],
+                    )
+                } else {
+                    round_loose_piece_wall(&body, side).map(|_| ())
+                }
+            });
+        made.unwrap();
+        assert_eq!(booleans, 0, "side {side}: boxes alone justify no boolean");
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 2, "side {side}");
+        let bare = if sided {
+            5516.0
+        } else {
+            5684.0 - 63.0 * std::f64::consts::PI
+        };
+        let want = bare + 4.0 * std::f64::consts::PI / 375.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+    }
+}
+
+/// The wall, a loose r0.2 ball and a clear 2*0.25*0.25 box. `reached` puts the
+/// ball at section (0.4,0.4), swallowed by R3 since 2.6 sqrt(2)-0.2 > 3.
+/// Otherwise its section is (2.25,2.25), clear since 0.75 sqrt(2)+0.2 < 3.
+/// The box is beyond the wall's end and contributes 1/8. Turning cycles XYZ and swaps
+/// the operand order as well; `side` mirrors Y.
+fn material_union_fixture(side: f64, turned: bool, reached: bool) -> (Body, [f64; 3]) {
+    let wall = loose_piece_wall(side);
+    let offset = if reached { 0.4 } else { 2.25 };
+    let ball = crate::make_sphere([14.0, side * (6.0 + offset), 7.0 + offset], 0.2).unwrap();
+    let clear = crate::make_box([35.0, side * 24.0, 12.0], [2.0, 0.25, 0.25]).unwrap();
+    if turned {
+        let cycle = [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for piece in [&wall, &ball, &clear] {
+            piece.transform(&cycle).unwrap();
+        }
+    }
+    let pieces = if turned {
+        [&clear, &ball, &wall]
+    } else {
+        [&wall, &ball, &clear]
+    };
+    let foot = if turned {
+        [7.0, 2.0, side * 6.0]
+    } else {
+        [2.0, side * 6.0, 7.0]
+    };
+    (crate::stitch::gather(&pieces).unwrap(), foot)
+}
+
+/// A failed union is no evidence of overlap. The clear fixture above builds today
+/// with volume 5432 + 28*9*(1-pi/4) + 4*pi*0.2^3/3 + 1/8,
+/// or 5684.125 - 63*pi + 4*pi/375, in three solids. No natural union failure is
+/// established for it: the crate's test-only failure seam leaves the contact
+/// unresolved and fails the union after editing its private operand. Every face,
+/// including the fillet and both neighbours, must match the ordinary successful blend.
+/// Before the repair `done` refuses instead, even though this geometry is clear.
+#[test]
+fn an_unproved_failed_union_keeps_the_fillet_and_every_face() {
+    use crate::boolean::{MaterialUnionTest, MATERIAL_UNION_TEST};
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, turned) in [(-1.0, false), (1.0, true)] {
+        let (reference, foot) = material_union_fixture(side, turned, false);
+        let picks = crate::pick::edges(&reference, &[foot], 1e-8)
+            .unwrap()
+            .unwrap();
+        let ordinary = blend(
+            &reference,
+            Blend::Round,
+            &picks,
+            &[3.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(!ordinary.made.is_empty());
+        let expected = reference.to_record().unwrap().0;
+        let (body, foot) = material_union_fixture(side, turned, false);
+        let picks = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+        MATERIAL_UNION_TEST.with(|test| test.set(Some(MaterialUnionTest::Unproved)));
+        let made = blend(&body, Blend::Round, &picks, &[3.0], &[], Corners::Filled);
+        let unused = MATERIAL_UNION_TEST.with(std::cell::Cell::take);
+        assert!(
+            unused.is_none(),
+            "the failing union must have been attempted"
+        );
+        assert_eq!(made.unwrap().made.len(), ordinary.made.len());
+        assert_eq!(body.to_record().unwrap().0, expected);
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 3);
+        let want = 5684.125 - 63.0 * std::f64::consts::PI + 4.0 * std::f64::consts::PI / 375.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+        measure_body("material provenance", &body, |_, b| {
+            assert!(!crate::boolean::has_material_contacts(b));
+            assert!(b.face_list().iter().all(|&f| b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .all(|(_, a)| a.attribute_id() != UNITED_FACE_ID)));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// The reached fixture has the same input volume, 5432.125 + 4*pi/375, with the
+/// ball clear of both original supports. R3 swallows the ball, so a successful
+/// result would be 5684.125 - 63*pi, in two solids. With contact proved, a failed
+/// union must refuse and leave every input face and edge as it was. This guards
+/// the required refusal while the unproved-error policy changes beside it.
+#[test]
+fn a_proved_failed_union_refuses_the_fillet_and_keeps_the_input() {
+    use crate::boolean::{MaterialUnionTest, MATERIAL_UNION_TEST};
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, turned) in [(-1.0, false), (1.0, true)] {
+        let (body, foot) = material_union_fixture(side, turned, true);
+        let before = body.to_record().unwrap().0;
+        let picks = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+        MATERIAL_UNION_TEST.with(|test| test.set(Some(MaterialUnionTest::Proved)));
+        let made = blend(&body, Blend::Round, &picks, &[3.0], &[], Corners::Filled);
+        let unused = MATERIAL_UNION_TEST.with(std::cell::Cell::take);
+        assert!(
+            unused.is_none(),
+            "the failing union must have been attempted"
+        );
+        assert_eq!(
+            made,
+            Err(Error::Refused {
+                operation: "blend",
+                reason: "could not unite the pieces reached by the blend",
+            })
+        );
+        assert_eq!(body.to_record().unwrap().0, before);
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 3);
+        let want = 5432.125 + 4.0 * std::f64::consts::PI / 375.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+    }
+}
+
+/// A unit cube already sits on the base, with its nearest side 6 mm from the wall's foot:
+/// it meets the base before the R3 round, and the round never reaches its face. Lowering
+/// it by 0.25 instead gives a pre-existing overlap. The input's two-region decomposition
+/// is preserved as on main: the sum 5684 - 63 pi + 1, including its old common material.
+/// The first-round helper unites that pre-existing contact/overlap and fails the region-count
+/// and work assertions. The blend must not repair unrelated contacts in its input.
+#[test]
+fn a_blend_keeps_a_contact_that_was_already_in_its_input() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, z) in [(-1.0, 7.0), (1.0, 7.0), (-1.0, 6.75), (1.0, 6.75)] {
+        let wall = loose_piece_wall(side);
+        let cube_y = if side < 0.0 { -13.0 } else { 12.0 };
+        let cube = crate::make_box([8.0, cube_y, z], [1.0; 3]).unwrap();
+        let pieces = if side < 0.0 {
+            [&wall, &cube]
+        } else {
+            [&cube, &wall]
+        };
+        let body = crate::stitch::gather(&pieces).unwrap();
+        let (made, booleans) =
+            crate::session::counted(solidcore::kernel::WorkCounters::booleans, || {
+                round_loose_piece_wall(&body, side)
+            });
+        made.unwrap();
+        assert_eq!(booleans, 0, "side {side}: pre-existing contact");
+        assert_eq!(body.solid_count().unwrap(), 2, "side {side}");
+        let want = 5685.0 - 63.0 * std::f64::consts::PI;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+    }
+}
+
+/// The wall has volume 5432. Its R3 round adds 28 * 3^2 * (1 - pi/4), so the
+/// filled wall has volume 5684 - 63 pi. A ball of radius 0.2 at section (0.4, 0.4)
+/// is swallowed: 2.6 sqrt(2) - 0.2 > 3, and both supports are at least 0.2 away.
+/// A neighbouring 0.2 cube occupies [2.2, 2.4]^2 in section. Its farthest corner
+/// from the rolling axis is 0.8 sqrt(2) < 3, so it stays wholly in the empty quadrant.
+/// The final volume is therefore 5684 - 63 pi + 0.2^3, in two solids. Each cube face
+/// must keep its geometry and history even though the swallowed ball forces a union.
+/// Before the fix the swallowed shell contaminates the filled region's boundary selection,
+/// and the result fails the solid check (as the measured swallowed-ball cases do).
+/// Mirroring Y, cycling XYZ and reversing the operands preserve this derivation.
+#[test]
+fn an_inside_round_swallows_a_ball_and_keeps_a_clear_pieces_faces() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, turned, swapped) in [
+        (-1.0, false, false),
+        (1.0, false, true),
+        (-1.0, true, true),
+        (1.0, true, false),
+    ] {
+        let wall = loose_piece_wall(side);
+        let ball = crate::make_sphere([14.0, side * 6.4, 7.4], 0.2).unwrap();
+        let cube_y = if side < 0.0 { -8.4 } else { 8.2 };
+        let clear = crate::make_box([14.0, cube_y, 9.2], [0.2; 3]).unwrap();
+        if turned {
+            let cycle = [
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            for piece in [&wall, &ball, &clear] {
+                piece.transform(&cycle).unwrap();
+            }
+        }
+        let (cube, _) = clear.to_record().unwrap();
+        let pieces = if swapped {
+            [&clear, &ball, &wall]
+        } else {
+            [&wall, &ball, &clear]
+        };
+        let body = crate::stitch::gather(&pieces).unwrap();
+        let (before, order) = body.to_record().unwrap();
+        let kept: Vec<_> = before
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, face)| {
+                cube.faces
+                    .iter()
+                    .any(|f| f.parameters() == face.parameters())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(kept.len(), 6);
+        let foot = if turned {
+            [7.0, 2.0, side * 6.0]
+        } else {
+            [2.0, side * 6.0, 7.0]
+        };
+        let picked = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+        let history = recorded(&body, &order, Made::Plain, || {
+            blend(&body, Blend::Round, &picked, &[3.0], &[], Corners::Filled).map(|_| ())
+        })
+        .unwrap();
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 2);
+        let want = 5684.0 - 63.0 * std::f64::consts::PI + 0.2 * 0.2 * 0.2;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+        let (after, _) = body.to_record().unwrap();
+        for (at, edge) in before.edges.iter().enumerate() {
+            if edge.uses.iter().any(|u| kept.contains(&(u.face as usize))) {
+                assert_eq!(
+                    history.edges.iter().filter(|from| **from == [at]).count(),
+                    1
+                );
+            }
+        }
+        for face in kept {
+            let copies: Vec<_> = history
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.origins == [FaceOrigin::Face(face)])
+                .collect();
+            assert_eq!(copies.len(), 1);
+            let (at, origin) = copies[0];
+            assert_eq!(origin.change, Change::Kept);
+            assert_eq!(
+                after.faces[at].parameters(),
+                before.faces[face].parameters()
+            );
+        }
+    }
+}
+
+/// Join a loose box to the wall, blend last, and check an unreached box's complete history.
+/// The loose corner and dimensions use (x, outward from the foot, above the foot).
+fn check_reached_box_and_clear_neighbour(
+    placement: (f64, bool, bool),
+    kind: Blend,
+    size: f64,
+    corner: [f64; 3],
+    dimensions: [f64; 3],
+    want: f64,
+) {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+
+    let (side, turned, swapped) = placement;
+    let label = format!("{kind:?}, side {side}, turned {turned}, swapped {swapped}");
+    let wall = loose_piece_wall(side);
+    let y = if side < 0.0 {
+        -6.0 - corner[1] - dimensions[1]
+    } else {
+        6.0 + corner[1]
+    };
+    let reached = crate::make_box([corner[0], y, 7.0 + corner[2]], dimensions).unwrap();
+    let clear_y = if side < 0.0 { -10.25 } else { 10.0 };
+    let clear = crate::make_box([22.0, clear_y, 13.5], [2.0, 0.25, 0.25]).unwrap();
+    if turned {
+        let cycle = [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for piece in [&wall, &reached, &clear] {
+            piece.transform(&cycle).unwrap();
+        }
+    }
+    let (neighbour, _) = clear.to_record().unwrap();
+    let (first, second) = if swapped {
+        (reached, wall)
+    } else {
+        (wall, reached)
+    };
+    let body = crate::boolean::boolean(first, second, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let body = crate::boolean::boolean(body, clear, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.solid_count().unwrap(), 3, "{label}: input");
+    let (before, order) = body.to_record().unwrap();
+    let kept: Vec<_> = before
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| {
+            neighbour
+                .faces
+                .iter()
+                .any(|f| f.parameters() == face.parameters())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(kept.len(), 6, "{label}: neighbour faces");
+    let foot = if turned {
+        [7.0, 2.0, side * 6.0]
+    } else {
+        [2.0, side * 6.0, 7.0]
+    };
+    let picked = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+    let history = recorded(&body, &order, Made::Plain, || {
+        let made = blend(&body, kind, &picked, &[size], &[], Corners::Filled)?;
+        assert_eq!(made.dropped, [false], "{label}");
+        assert!(!made.made.is_empty(), "{label}: made faces");
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    body.check_solid().unwrap();
+    assert_eq!(body.solid_count().unwrap(), 2, "{label}: result");
+    let got = body.volume(1e-8).unwrap();
+    assert!((got - want).abs() < 1e-5, "{label}: {got}, want {want}");
+    let (after, _) = body.to_record().unwrap();
+    assert_eq!(history.faces.len(), after.faces.len(), "{label}");
+    assert_eq!(history.edges.len(), after.edges.len(), "{label}");
+    for (at, edge) in before.edges.iter().enumerate() {
+        if edge.uses.iter().any(|u| kept.contains(&(u.face as usize))) {
+            let copies: Vec<_> = history
+                .edges
+                .iter()
+                .filter(|from| from.contains(&at))
+                .collect();
+            assert_eq!(copies.len(), 1, "{label}: edge {at}");
+            assert_eq!(copies[0].as_slice(), &[at], "{label}: edge {at} origins");
+        }
+    }
+    for face in kept {
+        let copies: Vec<_> = history
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face(face)))
+            .collect();
+        assert_eq!(copies.len(), 1, "{label}: face {face}");
+        let (at, origin) = copies[0];
+        assert_eq!(origin.origins, [FaceOrigin::Face(face)], "{label}");
+        assert_eq!(origin.change, Change::Kept, "{label}");
+        assert_eq!(
+            after.faces[at].parameters(),
+            before.faces[face].parameters()
+        );
+    }
+}
+
+/// A measured loose-box failure, with an independent circle-segment volume oracle.
+/// The 40*30*10 base and 40*10*12 wall hold 16800. R3 adds 40*(9-9*pi/4),
+/// giving 17160-90*pi. Let u measure outward from the foot and v upward. In
+/// rolling-axis coordinates a=3-u, b=3-v, the box has a=[1.4345...,2.1573...],
+/// b=[1.6074...,2.4618...]. Only its far corner lies outside the radius-3 disk.
+/// At `b=b_max` the circle crosses at `a0=sqrt(9-b_max^2)`, strictly inside the
+/// a interval; at `a=a_max` it crosses strictly inside the b interval. The common
+/// area with the fill is `b_max*(a_max-a0) - integral_a0^a_max sqrt(9-a^2) da`.
+/// The antiderivative is (a*sqrt(9-a^2)+9*asin(a/3))/2. Multiply by the box's
+/// length and subtract from its whole volume before adding the rounded wall.
+/// These dimensions are the supplied measured program's first failing box;
+/// its reported Join-last volume is not used as an expected value.
+#[allow(clippy::disallowed_methods)] // closed-form volume oracle, not ops geometry
+fn check_measured_loose_box_round() {
+    let base = crate::make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+    let wall = crate::make_box([0.0, -10.0, 10.0], [40.0, 10.0, 12.0]).unwrap();
+    let wall = crate::boolean::boolean(base, wall, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let corner = [21.598062036099336, -11.565479323499275, 10.538179609621865];
+    let dimensions = [4.693405900536787, 0.7227757463486171, 0.854375];
+    let loose = crate::make_box(corner, dimensions).unwrap();
+    let body = crate::boolean::boolean(wall, loose, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.solid_count().unwrap(), 2);
+    let picked = crate::pick::edges(&body, &[[3.0, -10.0, 10.0]], 1e-8)
+        .unwrap()
+        .unwrap();
+    blend(&body, Blend::Round, &picked, &[3.0], &[], Corners::Filled).unwrap();
+    body.check_solid().unwrap();
+    assert_eq!(body.solid_count().unwrap(), 1);
+
+    let a_max = 3.0 + corner[1] + 10.0 + dimensions[1];
+    let b_max = 3.0 - (corner[2] - 10.0);
+    let a0 = (9.0_f64 - b_max * b_max).sqrt();
+    assert!(a_max - dimensions[1] < a0 && a0 < a_max);
+    let b0 = (9.0_f64 - a_max * a_max).sqrt();
+    assert!(b_max - dimensions[2] < b0 && b0 < b_max);
+    let primitive =
+        |a: f64| (a * (9.0_f64 - a * a).sqrt() + 9.0 * solidcore::math::det::asin(a / 3.0)) / 2.0;
+    let common = b_max * (a_max - a0) - (primitive(a_max) - primitive(a0));
+    assert!(common > 0.0 && common < dimensions[1] * dimensions[2]);
+    let want = 17160.0 - 90.0 * std::f64::consts::PI
+        + dimensions[0] * (dimensions[1] * dimensions[2] - common);
+    let got = body.volume(1e-8).unwrap();
+    assert!(
+        (got - want).abs() < 1e-5,
+        "measured box: {got}, want {want}"
+    );
+}
+
+/// Starts with the measured loose-box failure above, then checks shape and placement variants.
+/// The block and wall hold 28*20*7 + 28*6*9 = 5432 mm^3. The R5 inside round
+/// adds 28*(25 - 25*pi/4), giving 6132 - 175*pi. The loose box is 6*1*1,
+/// with section u,v in [1,2]. Relative to the rolling axis (5,5), its section
+/// is [3,4]^2. The fill occupies the part outside the radius-5 disk. Its common
+/// area is `A = 1 - integral_3^4(sqrt(25-x^2)-3) dx`
+/// = 4 - 25*pi/4 + 25*asin(3/5): the antiderivative is
+/// (x*sqrt(25-x^2) + 25*asin(x/5))/2 and both endpoint products equal 12.
+/// Thus the union has 6132 - 175*pi + 6*(1-A) mm^3 before the clear neighbour.
+/// A chord of 5*sqrt(2) makes the same round. The neighbour contributes 2/16 = 1/8:
+/// u in [4,4.25], v in [6.5,6.75], with distance at most sqrt(1+1.75^2) < 5
+/// from the axis, so it stays in the empty quadrant with its original faces and edges.
+/// Skipping this union would leave two overlapping pieces and an excess 6*A.
+/// Mirrors, a cyclic rotation and exchanged operands keep this answer.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form volume oracle, not ops geometry
+fn inside_blends_unite_reached_boxes_and_keep_clear_neighbours() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    check_measured_loose_box_round();
+    let pi = std::f64::consts::PI;
+    let common = 4.0 - 25.0 * pi / 4.0 + 25.0 * solidcore::math::det::asin(3.0 / 5.0);
+    let want = 6132.0 - 175.0 * pi + 6.0 * (1.0 - common) + 0.125;
+    for placement in [
+        (-1.0, false, false),
+        (1.0, false, true),
+        (-1.0, true, true),
+        (1.0, true, false),
+    ] {
+        check_reached_box_and_clear_neighbour(
+            placement,
+            Blend::Round,
+            5.0,
+            [8.0, 1.0, 1.0],
+            [6.0, 1.0, 1.0],
+            want,
+        );
+    }
+    check_reached_box_and_clear_neighbour(
+        (-1.0, false, true),
+        Blend::Chord,
+        5.0 * std::f64::consts::SQRT_2,
+        [8.0, 1.0, 1.0],
+        [6.0, 1.0, 1.0],
+        want,
+    );
+}
+
+/// The same wall's inside D3 chamfer adds 28*3^2/2 = 126, giving 5558 mm^3.
+/// The loose slab spans x=-2..30 and section u,v=[1/2,6]: it is clear of both
+/// supports, protrudes past both ends of the chamfer and past both section rails.
+/// Its volume is 32*(11/2)^2 = 968. Its common section with the added triangle
+/// u+v <= 3 is (3-1/2-1/2)^2/2 = 2, over the wall's 28 mm run. The result is
+/// 5558 + 968 - 28*2 + 1/8 = 6470.125 mm^3 in two solids. The 1/8 neighbour
+/// above has u+v >= 10.5, so the chamfer cannot reach it. All slab face centres
+/// are outside the triangle: even a near side has 1/2 + 13/4 > 3, and its end
+/// caps are outside x=0..28. A bounded centre-witness search need not find contact;
+/// skipping an undecided answer here would leave 56 mm^3 counted twice.
+fn check_a_slab_protruding_past_several_sides(placement: (f64, bool, bool)) {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let (side, turned, _) = placement;
+    let wall = loose_piece_wall(side);
+    let slab_y = if side < 0.0 { -12.0 } else { 6.5 };
+    let slab = crate::make_box([-2.0, slab_y, 7.5], [32.0, 5.5, 5.5]).unwrap();
+    if turned {
+        let cycle = [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for piece in [&wall, &slab] {
+            piece.transform(&cycle).unwrap();
+        }
+    }
+    // Before blending, the slab clears the base and upright by 1/2 mm each.
+    // The gap is the minimum of those clearances, despite overlapping body boxes.
+    assert!(!wall.meets(&slab, 1e-5).unwrap());
+    assert!(!slab.meets(&wall, 1e-5).unwrap());
+    check_reached_box_and_clear_neighbour(
+        placement,
+        Blend::Chamfer,
+        3.0,
+        [-2.0, 0.5, 0.5],
+        [32.0, 5.5, 5.5],
+        6470.125,
+    );
+}
+
+/// The slab/triangle derivation in `check_a_slab_protruding_past_several_sides`
+/// gives 6470.125 mm^3, in two solids, with the clear neighbour's history unchanged.
+/// The measured unfixed case silently skips the unresolved input pair and leaves three.
+#[test]
+fn an_inside_chamfer_unites_a_protruding_slab_and_keeps_a_clear_neighbour() {
+    check_a_slab_protruding_past_several_sides((-1.0, false, false));
+}
+
+/// Mirroring Y, cycling XYZ and swapping wall/slab leave the same 56 mm^3 overlap
+/// and the same clear neighbour. The unresolved input guard must not depend on axes
+/// or operand order; without the repair it can again skip the required union.
+#[test]
+fn a_turned_mirrored_chamfer_unites_a_protruding_slab_with_swapped_operands() {
+    check_a_slab_protruding_past_several_sides((1.0, true, true));
+}
+
+#[test]
+fn a_selected_run_out_keeps_its_build_failure() {
+    let unbuilt = |()| Ok(None);
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), unbuilt),
+        Err(Error::Empty)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Err(Error::NotSolid)),
+        Err(Error::NotSolid)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
+        Ok(Some(made)) if made == [3]
+    ));
+}
+
+#[test]
+fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
+    let unused = |()| Err(Error::NotSolid);
+    assert!(matches!(run_out_if_planned(Ok(None), unused), Ok(None)));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Argument), unused),
+        Ok(None)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Cancelled), unused),
+        Err(Error::Cancelled)
+    ));
+    let fuel = Error::OutOfFuel {
+        op: "blend_running_out",
+        spent: 8,
+        limit: 8,
+    };
+    assert!(matches!(
+        run_out_if_planned(Err(fuel), unused),
+        Err(Error::OutOfFuel {
+            spent: 8,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
+        Err(Error::ChangedMeanwhile)
+    ));
 }

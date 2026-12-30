@@ -13,10 +13,11 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
 
     let from = Plane::XY.offset(9.);
     let to = Plane::new(Vec3::new(-2., 3., 1.), Vec3::new(0.8, 0., 0.6), Vec3::Y).unwrap();
-    for (control, periodic, rational) in [(false, false, false), (false, true, false), (true, false, false), (true, false, true)] {
+    for (control, periodic, rational) in [(false, false, false), (false, true, false), (true, false, false), (true, false, true), (true, true, false)]
+    {
         let mut sketch = Sketch::default();
         let mut points: Vec<Vec2> = [[0., 0.], [5., 18.], [25., -5.], [40., 9.], [50., 1.]].into_iter().map(|[x, y]| Vec2::new(x, y)).collect();
-        if periodic {
+        if periodic && !control {
             points.push(points[0]);
         }
         let pts = points.iter().map(|p| sketch.add_point(*p, None).unwrap()).collect();
@@ -39,7 +40,7 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
                     let [p0, p1, p2, p3] = spans[span];
                     Seg2::Cubic { p0, p1, p2, p3 }.point_at((u / chords[span]).clamp(0., 1.))
                 } else {
-                    solidcraft_sketch::spline_point_mode(&points, control, 3, false, nurbs.as_ref(), t)
+                    solidcraft_sketch::spline_point_mode(&points, control, 3, periodic, nurbs.as_ref(), t)
                 }
             })
             .map(|p| to.to_local(from.to_world(p)))
@@ -48,6 +49,7 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
         let report = solidcraft_sketch::solve(&mut sketch);
         let mut state = ModelState::default();
         state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "Source".into(),
             plane: from,
@@ -72,7 +74,8 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
         let ci = projected.link_curves(&link)[0];
         assert!(projected.reverse_spline(ci).is_err(), "linked curves follow their source");
         projected.break_link(&link).unwrap();
-        for reversed in [false, true, false] {
+        let directions: &[bool] = if control && periodic { &[false] } else { &[false, true, false] };
+        for &reversed in directions {
             if reversed {
                 projected.reverse_spline(ci).unwrap();
             }
@@ -100,6 +103,54 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
             }
         }
     }
+}
+
+#[test]
+fn edge_on_closed_control_spline_projects_to_its_true_extent() {
+    use solidcraft_sketch::{CurveKind, LinkGeom};
+
+    let from = Plane::XY;
+    let to = Plane::XZ;
+    let mut sketch = Sketch::default();
+    let points: Vec<Vec2> =
+        [[20., 0.], [14., 9.], [-3., 12.], [-20., 0.], [-14., -9.], [3., -12.]].into_iter().map(|[x, y]| Vec2::new(x, y)).collect();
+    let pts = points.iter().map(|p| sketch.add_point(*p, None).unwrap()).collect();
+    let ci = sketch
+        .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, Some("source"))
+        .unwrap();
+    let poly = sketch.polyline(ci);
+    let min_x = poly.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let max_x = poly.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let report = solidcraft_sketch::solve(&mut sketch);
+    let mut state = ModelState::default();
+    state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+        feature: 1,
+        name: "Source".into(),
+        plane: from,
+        sketch,
+        report,
+        profiles: Vec::new(),
+        profiles_3d: Vec::new(),
+        ends: Default::default(),
+        guessed_side_names: false,
+    }));
+    let resolved = crate::project::resolve(
+        &Document::default(),
+        &BTreeMap::new(),
+        &state,
+        &to,
+        LinkKind::Project,
+        &LinkSource::SketchCurve { sketch: 1, curve: "source".into() },
+    )
+    .unwrap();
+    let [LinkGeom::Line(a, b)] = resolved.geom.as_slice() else {
+        panic!("edge-on closed control spline should project to one line: {:?}", resolved.geom);
+    };
+    assert!(a.y.abs() < 1e-9 && b.y.abs() < 1e-9, "line lies on z = 0: {a:?} -> {b:?}");
+    let lo = a.x.min(b.x);
+    let hi = a.x.max(b.x);
+    assert!((lo - min_x).abs() < 1e-2 && (hi - max_x).abs() < 1e-2, "extent [{lo}, {hi}] should match curve [{min_x}, {max_x}]");
+    assert!(lo > -19.5 && hi < 19.5, "true curve extent stays strictly inside control polygon [-20, 20]: [{lo}, {hi}]");
 }
 
 #[test]
@@ -134,6 +185,7 @@ fn projecting_a_fit_spline_keeps_edited_tangent_handles_on_parallel_and_tilted_p
             let expected = solidcraft_sketch::fit_beziers_with_handles(&points, &handles, periodic).unwrap();
             let mut state = ModelState::default();
             state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+                guessed_side_names: false,
                 feature: 1,
                 name: "Source".into(),
                 plane: from,
@@ -2622,6 +2674,54 @@ fn an_offset_of_unnamed_projected_lines_reopens_where_it_was_drawn() {
             let geom = solved.curve_link_geom(solved.curve_index(id).unwrap()).unwrap();
             let LinkGeom::Line(a, b) = geom else { panic!("pass {pass}, {id}: {geom:?}") };
             assert!(a.dist(from) < 1e-6 && b.dist(to) < 1e-6, "pass {pass}, {id}: {a:?} to {b:?}");
+        }
+    }
+}
+
+/// A cylinder's wall, and the wall of a hole, projected along their axis: both rims fall on one
+/// circle (#29732). The saved link stays current when the design is built again, and follows a
+/// new radius, and the extrude made of the circle carries no warning.
+#[test]
+fn a_round_wall_projected_along_its_axis_stays_linked() {
+    use serde_json::json;
+    let block = json!({"type": "box", "corner": [20, -5, 0], "length": "20", "width": "20", "height": "12"});
+    let round = |cut: bool, r: f64| {
+        let operation = if cut { "cut" } else { "new_body" };
+        json!({"type": "cylinder", "axis": [0.0, 0.0, 1.0], "base": [30.0, 5.0, 0.0], "height": "12", "radius": r.to_string(), "operation": operation})
+    };
+    for cut in [false, true] {
+        let mut doc = Document::default();
+        if cut {
+            doc.add_feature(serde_json::from_value(block.clone()).unwrap(), None).unwrap();
+        }
+        let wall = doc.add_feature(serde_json::from_value(round(cut, 4.0)).unwrap(), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(34.0, 5.0, 6.0) };
+        let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, read.source.clone(), &read.geom).unwrap();
+        let names = crate::naming::face_names(&state.bodies[0]);
+        sketch.links[0].face_name = names.get(read.face_index.unwrap()).cloned();
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch).len(), 1, "cut {cut}: {:?}", read.geom);
+        let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XY }, sketch }, None).unwrap();
+        let disc = json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "-3"}, "operation": "new_body"});
+        let disc = doc.add_feature(serde_json::from_value(disc).unwrap(), None).unwrap();
+        for r in [4.0, 5.0] {
+            doc.feature_mut(wall).unwrap().kind = serde_json::from_value(round(cut, r)).unwrap();
+            model.evaluate(&doc);
+            for feature in [sketch, disc] {
+                let result = model.result(feature).unwrap();
+                assert!(result.error.is_none() && result.warning.is_none(), "cut {cut}, radius {r}: {result:?}");
+            }
+            let state = model.state();
+            let shown = &state.sketch(sketch).unwrap().sketch;
+            assert!(!shown.link(&link).unwrap().lost, "cut {cut}, radius {r}");
+            for curve in shown.link_curves(&link) {
+                let Some(LinkGeom::Circle(_, radius)) = shown.curve_link_geom(curve) else { panic!("a whole rim") };
+                assert!((radius - r).abs() < 1e-9, "cut {cut}: {radius}, not {r}");
+            }
         }
     }
 }
