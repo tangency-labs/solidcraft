@@ -4713,3 +4713,93 @@ fn the_wheel_over_the_section_canvas_zooms_it_and_leaves_the_sheet_where_it_is()
     let after = crate::scenario::rect_of("frame_section:canvas").unwrap();
     assert!((after.top() - canvas.top()).abs() < 0.5, "the sheet scrolled under the wheel: {canvas:?} then {after:?}");
 }
+
+/// Exercise the same fields used by the desktop and by semantic form hosts.
+#[test]
+fn section_properties_before_a_path_follow_the_profile_density_and_region() {
+    use crate::dialogs::tool_body::Picks;
+    use crate::tool_form::{Accessory, Content, Element, Report};
+
+    #[derive(Default)]
+    struct Host {
+        density: String,
+        rows: BTreeMap<String, String>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Text { value, .. } if field.id == "section_density" => value.clone_from(&self.density),
+                    Element::Hint(s) | Element::Status(s, _) | Element::Value(_, s) => {
+                        self.rows.insert(field.id.into(), s.into());
+                    }
+                    Element::Content(Content::Report(lines)) => {
+                        for line in lines {
+                            if let Report::Line(id, text) = line {
+                                self.rows.insert(id.clone(), text.clone());
+                            }
+                        }
+                    }
+                    Element::Accessory(Accessory::Readouts { rows, .. }) => {
+                        self.rows.extend(rows.into_iter().map(|r| (r.key, r.copy_text)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut app = frame_app();
+    app.preferences.length_decimals = 6;
+    let before = (app.session.doc.clone(), app.session.undo.len(), app.session.redo.len());
+    let mut d = dialog_on(&mut app, &[]);
+    let m = member(&mut d);
+    m.dims[m.kind] = ["40 mm", "40 mm", "3.2 mm", "4.8 mm", "3.2 mm"].map(str::to_owned).to_vec();
+    let draw = |d: &mut Dialog, density: &str| {
+        let mut host = Host { density: density.into(), ..Default::default() };
+        let Kind::Frame(m) = &mut d.kind else { panic!() };
+        member_rows(&app, &mut host, m, &mut d.inputs, &d.extra);
+        host.rows
+    };
+    let named = app.session.scratch().execute("frame.profile.properties", &json!({"profile":{"size":"SHS 40x40x3.2"},"density":7850})).unwrap();
+    let rows = draw(&mut d, "7850");
+    assert_eq!(rows["ixx_mm4"], crate::prefs::show_mm(&app, named["ixx"].as_f64().unwrap(), 4));
+    assert!(rows["section_area"].ends_with("460.052386 mm²"), "{rows:?}");
+    assert_eq!(rows["ixx_mm4"], "102296.601034 mm⁴");
+    assert_eq!(rows["iyy_mm4"], rows["ixx_mm4"]);
+    assert!(rows["section_mass"].ends_with("3.611411 kg/m"));
+    assert!(member(&mut d).properties.axes);
+    for input in ["", "-1", "0", "NaN", "1e999", "1000001", "steel"] {
+        let now = draw(&mut d, input);
+        assert_eq!(now["section_area"], rows["section_area"]);
+        assert_eq!(now["ixx_mm4"], rows["ixx_mm4"]);
+        assert_eq!(now.contains_key("section_density_error"), !input.is_empty());
+        assert_eq!(now["section_mass"], "Mass per unit length unavailable.");
+    }
+    let kind = member(&mut d).kind;
+    member(&mut d).dims[kind][2] = "25 mm".into();
+    let invalid = draw(&mut d, "7850");
+    assert!(invalid.contains_key("section_invalid"));
+    assert!(!invalid.contains_key("section_area") && !invalid.contains_key("section_mass"));
+    assert!(!member(&mut d).properties.axes);
+    member(&mut d).dims[kind][2] = "3.2 mm".into();
+    assert_eq!(draw(&mut d, "7850")["section_mass"], rows["section_mass"]);
+
+    let ring = sketch_id(&app, "Ring");
+    let model = crate::open_meshing::session_world(&app.session);
+    let index = model.sketch(ring).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap();
+    d.inputs[1].items = vec![Sel::Profile { sketch: ring, index }];
+    let sketch = draw(&mut d, "7850");
+    assert_eq!(sketch["section_area"], "348.716785 mm²");
+    assert!(sketch.contains_key("section_missing"));
+    assert!(!sketch.contains_key("ixx_mm4") && !member(&mut d).properties.axes);
+    assert_ne!(sketch["section_mass"], rows["section_mass"]);
+    d.inputs[1].items.clear();
+    let empty = draw(&mut d, "7850");
+    assert!(empty.contains_key("section_pick") && !empty.contains_key("section_mass"));
+    app.dialog = Some(d);
+    crate::dialogs::cancel(&mut app);
+    assert!(std::sync::Arc::ptr_eq(&before.0, &app.session.doc));
+    assert_eq!((app.session.undo.len(), app.session.redo.len()), (before.1, before.2));
+}

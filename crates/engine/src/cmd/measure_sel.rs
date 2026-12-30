@@ -1513,14 +1513,25 @@ pub(super) fn measure_items(
         (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(st.body(body)?, faces, along),
         _ => None,
     };
-    out.area_moments = match described.as_slice() {
+    let section = match described.as_slice() {
         _ if !area_moments => None,
         [face] => moments(face, None),
         [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
         _ => None,
     };
+    let (moments, area) = section.unzip();
+    out.area_moments = moments;
     if let [one] = described.as_slice() {
         on_mesh = one.on_mesh;
+        // Never derive a section mass from display triangles. The planar
+        // integration already found the area including all inner loops.
+        if on_mesh.area
+            && let Some(area) = area
+            && let Some(item) = out.items.first_mut()
+        {
+            item.insert("area_mm2".into(), json!(area));
+            on_mesh.area = false;
+        }
         let copy = |k: &str| one.json.get(k).cloned();
         out.diameter = copy("diameter");
         out.radius = copy("radius");

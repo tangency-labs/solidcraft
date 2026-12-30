@@ -77,11 +77,11 @@ pub(super) fn of_regions<'a>(regions: impl Iterator<Item = &'a Region2>) -> Opti
     sound.then_some((each, whole))
 }
 
-/// The second moments of area of faces `faces` of `body`, pieces of one flat face, about axes
+/// The area (mm²) and second moments of faces `faces` of `body`, pieces of one flat face, about axes
 /// through its centroid. The X axis runs along `along`, else along the world's X as seen on the
 /// face (its Y on a face square to X). `None` for a mesh body or a face that isn't flat, where
 /// `along` doesn't run along the face, and where the kernel doesn't read the boundary exactly.
-pub(super) fn of_face(body: &ModelBody, faces: &[usize], along: Option<Vec3>) -> Option<AreaMoments> {
+pub(super) fn of_face(body: &ModelBody, faces: &[usize], along: Option<Vec3>) -> Option<(AreaMoments, f64)> {
     if body.body.is_mesh() {
         return None;
     }
@@ -112,12 +112,10 @@ pub(super) fn of_face(body: &ModelBody, faces: &[usize], along: Option<Vec3>) ->
     let (_, near) = section(flat.origin)?;
     let (section, centroid) = section(near)?;
     let figures = [section.ixx, section.iyy, section.ixy];
-    (section.area > 0.0 && centroid.is_finite() && figures.iter().all(|v| v.is_finite())).then(|| AreaMoments {
-        centroid: centroid.into(),
-        x_axis: x,
-        y_axis: y,
-        ixx_mm4: section.ixx,
-        iyy_mm4: section.iyy,
-        ixy_mm4: section.ixy,
+    (section.area.is_finite() && section.area > 0.0 && centroid.is_finite() && figures.iter().all(|v| v.is_finite())).then(|| {
+        (
+            AreaMoments { centroid: centroid.into(), x_axis: x, y_axis: y, ixx_mm4: section.ixx, iyy_mm4: section.iyy, ixy_mm4: section.ixy },
+            section.area,
+        )
     })
 }

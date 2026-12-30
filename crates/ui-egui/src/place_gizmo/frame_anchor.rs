@@ -779,6 +779,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         }
         painter.add(egui::Shape::line(closed, egui::Stroke::new(OUTLINE, t.manipulator)));
     }
+    if handles
+        && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Frame(m)) if m.properties.axes)
+        && let Some(c) = anchor_index(Anchor::Centroid).and_then(|i| sh.points.get(i)).copied().flatten()
+    {
+        // The readout is in library axes. Follow the profile through Mirror
+        // and through live turns without changing its local product of inertia.
+        let world = |p| sh.view.world(moved.apply(sh.view.at, p));
+        let dx = if sh.view.mirror { -1.0 } else { 1.0 };
+        crate::canvas::section_axes(painter, proj, world(c), [world(Vec2::new(c.x + dx, c.y)), world(Vec2::new(c.x, c.y + 1.0))]);
+    }
     let (case, white) = (t.icons.marker_halo, core(true));
     for (i, (dot, s)) in dots.iter().enumerate() {
         let r = dot_hits.get(i).and_then(Option::as_ref);

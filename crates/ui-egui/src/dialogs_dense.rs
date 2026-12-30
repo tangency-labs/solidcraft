@@ -2966,7 +2966,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, density, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2977,10 +2977,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if quick != app.preferences.quick_measure {
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
-            let drawn = labels.hovered_axis;
-            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            let drawn = (labels.hovered_axis, labels.section_axes);
+            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), (labels, density));
             // The view was painted before these rows: paint it again for the new hover.
-            if labels.hovered_axis != drawn {
+            if (labels.hovered_axis, labels.section_axes) != drawn {
                 host.request_repaint();
             }
             if let Some(params) = kept {
@@ -3256,60 +3256,6 @@ fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>,
     keep.params((*value)?, Some(*i))
 }
 
-/// A flat face's second moments of area, folded away at first: the three moments with their copy
-/// buttons, then the centroid and the two axes they are about.
-fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
-    if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
-        return;
-    }
-    let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
-        .into_iter()
-        .filter_map(|(name, key)| {
-            let value = moments[key].as_f64()?;
-            Some(solidcraft_ui_intent::form::Readout {
-                key: key.to_owned(),
-                name: name.to_owned(),
-                value: crate::prefs::show_mm(app, value, 4),
-                secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
-                copy_text: crate::prefs::show_measure(app, value, 4, dual),
-                copy: true,
-                ..Default::default()
-            })
-        })
-        .collect();
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    render(
-        host,
-        [Field::accessory(
-            "measure_area_moment_values",
-            crate::tool_form::Accessory::Readouts {
-                namespace: "measure_moment",
-                secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
-                    "mm" => tr!("unit.mm.short"),
-                    _ => tr!("unit.inch.short"),
-                }),
-                wrapped: false,
-                rows,
-                chosen: &mut chosen,
-                hovered: &mut hovered,
-                acted: &mut acted,
-            },
-        )],
-    );
-    let triple = |key: &str, show: &dyn Fn(f64) -> String| {
-        moments[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect::<Vec<_>>().join(", ")
-    };
-    // A direction's part that is only rounding reads as 0, never as -0.
-    let direction = |v: f64| format!("{:.4}", if v.abs() < 5e-5 { 0.0 } else { v });
-    let lines = [
-        ("centroid", tr!("measure.area_centroid"), triple("centroid", &|v| crate::prefs::show_mm(app, v, 1))),
-        ("x_axis", tr!("measure.area_x_axis"), triple("x_axis", &direction)),
-        ("y_axis", tr!("measure.area_y_axis"), triple("y_axis", &direction)),
-    ]
-    .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
-    render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
-}
-
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
@@ -3323,9 +3269,10 @@ fn measure_rows(
     show: &mut Option<Shown>,
     (dual, part_axes): (&mut bool, &mut bool),
     (spacing, enclosed): (&mut bool, &mut bool),
-    hovered_axis: &mut Option<usize>,
+    (labels, density): (&mut crate::canvas::MeasureLabels, &mut String),
 ) -> Option<Value> {
-    *hovered_axis = None;
+    labels.section_axes = false;
+    labels.hovered_axis = None;
     let before = (*spacing, *enclosed);
     let distance = r.and_then(|result| shown_distance(result, *show));
     let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
@@ -3373,7 +3320,7 @@ fn measure_rows(
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
     let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
-    area_moment_rows(app, host, &r["area_moments"], *dual);
+    labels.section_axes = crate::section_properties::measure(app, host, r, picks, *dual, density);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
@@ -3495,7 +3442,7 @@ fn measure_rows(
     if items_last {
         kept = measured_item_rows(app, host, &keep, items, *dual, false);
     }
-    *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+    labels.hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
@@ -3605,7 +3552,16 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
+                                measure_rows(
+                                    &h.app,
+                                    ui,
+                                    Some(&r),
+                                    &[],
+                                    &mut None,
+                                    (&mut true, &mut false),
+                                    (&mut false, &mut false),
+                                    (&mut Default::default(), &mut String::new()),
+                                )
                             });
                         },
                     );
@@ -3674,7 +3630,16 @@ mod tests {
                     |ui| {
                         ui.set_width(520.0);
                         crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), &[], shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
+                            measure_rows(
+                                app,
+                                ui,
+                                Some(result),
+                                &[],
+                                shown,
+                                (&mut dual, &mut false),
+                                (&mut false, &mut false),
+                                (&mut Default::default(), &mut String::new()),
+                            )
                         });
                     },
                 )

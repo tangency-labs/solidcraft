@@ -134,6 +134,7 @@ pub struct Member {
     /// Each built-in profile's dimensions, its required ones then its optional ones; kept per
     /// profile so switching back finds them again. An empty optional one takes its default.
     pub dims: Vec<Vec<String>>,
+    pub(crate) properties: crate::section_properties::ProfileReadout,
     /// A profile sketch whose whole drawn section is the member's (nested loops alternating), as
     /// a feature made that way keeps it while no section is picked.
     pub whole: Option<u64>,
@@ -570,6 +571,19 @@ fn carry_typed_dims(kinds: &[frame::ProfileKind], dims: &mut [Vec<String>], from
 }
 
 impl Member {
+    /// Exactly the profile sent to frame.member, also available before a path is picked.
+    fn library_profile(&self) -> Option<Value> {
+        let kinds = frame::profile_kinds();
+        let k = kinds.get(self.kind)?;
+        let mut profile = json!({"kind": k.kind});
+        for (name, value) in dim_names(k).zip(self.dims.get(self.kind)?) {
+            if !value.trim().is_empty() {
+                profile[name] = json!(value);
+            }
+        }
+        Some(profile)
+    }
+
     fn new() -> Member {
         let dims = frame::profile_kinds()
             .iter()
@@ -586,6 +600,7 @@ impl Member {
             continuous: false,
             kind,
             dims,
+            properties: Default::default(),
             whole: None,
             section_source: crate::frame_section_picker::SectionSource::Builtin,
             picker: Box::default(),
@@ -1673,6 +1688,11 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             }
         }
     }
+    m.properties.axes = false;
+    if m.section_source != SectionSource::File && host.expanded("frame_properties", tr!(app, "section_properties.title"), false) {
+        let profile = if m.section_source == SectionSource::Builtin { m.library_profile() } else { None };
+        m.properties.rows(app, host, m.section_source, profile, crate::selection::items(inputs, 1));
+    }
     let anchors: Vec<&str> = ANCHORS.iter().map(|a| a.1).collect();
     let [a, b] = &mut m.offset;
     if let Some(group) = m.groups.get(m.current) {
@@ -2072,15 +2092,7 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
                     p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
                 }
             } else {
-                let kinds = frame::profile_kinds();
-                let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
-                let mut profile = json!({"kind": k.kind});
-                for (name, v) in k.required.iter().chain(k.optional).zip(values) {
-                    if !v.trim().is_empty() {
-                        profile[*name] = json!(v);
-                    }
-                }
-                p["profile"] = profile;
+                p["profile"] = m.library_profile().ok_or("choose a profile")?;
             }
         }
     }
