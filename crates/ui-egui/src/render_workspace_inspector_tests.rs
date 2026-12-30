@@ -4987,6 +4987,8 @@ fn the_settings_panel_does_not_repeat_the_steps_of_the_stage_bar() {
 #[test]
 fn every_editor_and_its_pinned_buttons_keep_the_margin_of_the_card() {
     let mut h = fixture();
+    // The Shot editor needs a shot.
+    setups::save(&mut h.app).unwrap();
     let side = crate::ui_kit::Panel::environment_inset().leftf();
     assert!(side >= 6.0);
     for (editor, name) in [
