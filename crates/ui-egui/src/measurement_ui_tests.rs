@@ -727,6 +727,33 @@ fn a_circles_size_rows_can_be_marked_and_copied() {
     assert!(circle_ends(&h).is_some(), "and draws the diameter, not on and off again");
 }
 
+/// A single circle's rows keep their value with the design as any other item's do (#39287), and pressing
+/// Keep shows nothing on the circle: that is the row's own click.
+#[test]
+fn a_circles_size_rows_keep_their_value() {
+    let mut h = plate_with_a_hole(false);
+    let items = vec![rim(&h, cad_values::Vec3::new(10.0, 5.0, 5.0), 2.0)];
+    measure_only(&mut h, items);
+    for (i, (row, value, name, mm)) in [
+        ("diameter", "diameter", "Diameter 1", 4.0),
+        ("radius", "radius", "Radius 1", 2.0),
+        ("measure_item_0_2", "length", "Length 1", 4.0 * std::f64::consts::PI),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut h, &format!("measure:keep:{row}"));
+        assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
+        let list = h.app.run("measurement.list", json!({})).unwrap();
+        let got = list["measurements"][i]["mm"].as_f64().unwrap();
+        assert!((got - mm).abs() < 1e-6, "{row}: {list}");
+        assert!(circle_ends(&h).is_none(), "{row}: Keep draws nothing");
+    }
+    choose(&mut h, "diameter");
+    assert!(circle_ends(&h).is_some());
+    assert_eq!(kept_in_design(&h).len(), 3, "a row's click keeps nothing");
+}
+
 /// A circle of a placed part is drawn where the part is: the plate moved by (30, 20, 10) and turned
 /// a quarter about X has its hole's top rim about (40, 15, 15), with the axis along Y.
 #[test]
