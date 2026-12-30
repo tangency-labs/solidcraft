@@ -33,7 +33,7 @@ use std::ops::RangeInclusive;
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{Content, HAlign, Part, Source};
+use solidcraft_geom::cell::{Content, HAlign, MAX_PARTS, Part, Source, check_text};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
@@ -221,6 +221,80 @@ pub struct Note {
     /// read-only to the note commands, and replaced when a template is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format: bool,
+}
+
+/// Capitalize just the written parts of a note. The editor previews the same content
+/// the command saves. A linked part keeps its source, key and number format.
+pub fn uppercase(content: &Content, except: &[String]) -> Result<Content> {
+    require(except.len() <= MAX_PARTS, || format!("at most {MAX_PARTS} exceptions per note"))?;
+    check_text(except.iter().map(String::as_str)).map_err(|e| DocError::Invalid(e.0.into()))?;
+    require(except.iter().all(|word| !word.trim().is_empty()), || "an exception must have some text".into())?;
+    content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+    let mut result = content.clone();
+    for part in &mut result.0 {
+        if let Part::Text(text) = part {
+            *text = uppercase_text(text, except);
+        }
+    }
+    // A single Unicode letter can become several letters.
+    result.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+    Ok(result)
+}
+
+/// The design's units and symbols used on shop drawings, including electrical units
+/// outside the expression language. Treat "in" as inches after a number, not in prose.
+fn unit_symbol(word: &str, after_number: bool) -> bool {
+    if word == "in" {
+        return after_number;
+    }
+    if crate::expr::UNITS.iter().any(|(name, ..)| *name == crate::expr::canonical_unit(word)) {
+        return true;
+    }
+    if matches!(word, "rpm" | "min" | "s" | "h" | "bar" | "psi" | "lbf") {
+        return true;
+    }
+    let base = |symbol: &str| matches!(symbol, "A" | "V" | "W" | "Hz" | "Pa" | "N" | "J" | "F" | "H" | "Ω" | "Wb" | "C" | "L");
+    base(word)
+        || ["p", "n", "µ", "μ", "u", "m", "c", "d", "k", "M", "G", "T"]
+            .into_iter()
+            .any(|prefix| word.strip_prefix(prefix).is_some_and(|unit| base(unit) || matches!(unit, "s" | "g" | "m" | "l")))
+}
+
+fn uppercase_text(mut text: &str, except: &[String]) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut after_number = false;
+    while let Some(first) = text.chars().next() {
+        if !word(first) {
+            out.push(first);
+            text = &text[first.len_utf8()..];
+            if !first.is_whitespace() {
+                after_number = false;
+            }
+            continue;
+        }
+        // Match whole exceptions first, longest first, including punctuation inside
+        // a part number such as "Ab-12". Never match a prefix of a longer word.
+        let keep = except.iter().filter(|s| text.strip_prefix(s.as_str()).is_some_and(|rest| !rest.starts_with(word))).max_by_key(|s| s.len());
+        if let Some(keep) = keep {
+            out.push_str(keep);
+            text = &text[keep.len()..];
+            after_number = false;
+            continue;
+        }
+        let end = text.find(|c| !word(c)).unwrap_or(text.len());
+        let (token, rest) = text.split_at(end);
+        // Both "12 mm" and "12mm" occur on drawings.
+        let unit = token.trim_start_matches(|c: char| c.is_ascii_digit());
+        if unit_symbol(unit, after_number || unit.len() != token.len()) {
+            out.push_str(token);
+        } else {
+            out.extend(token.chars().flat_map(char::to_uppercase));
+        }
+        after_number = unit.is_empty();
+        text = rest;
+    }
+    out
 }
 
 impl Note {

@@ -2306,6 +2306,20 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate));
 }
 
+#[test]
+fn uppercase_note_exports_the_protected_symbols_and_the_current_field_value() {
+    let (mut s, sheet, _) = front_and_top();
+    let content = json!([{"text": "check Px-1, 2 mm, 5 mA on "}, {"field": {"source": "sheet", "key": "name"}}]);
+    let note = run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 60], "content": content}));
+    run(&mut s, "drawing.note.edit", json!({"note": note["note"], "set": {"uppercase_except": ["Px-1"]}}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "name": "Shop A"}));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "capitalized.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "pdf"}));
+    let read = pdf_text(&bytes);
+    assert!(read.concat().contains("CHECK Px-1, 2 mm, 5 mA ON Shop A"), "{read:?}");
+}
+
 /// The text a reader takes from a PDF, one string for each text object, in page order: each `Tj`
 /// read through its font's `ToUnicode` map, and a span's `ActualText` in place of the glyphs it covers.
 fn pdf_text(bytes: &[u8]) -> Vec<String> {

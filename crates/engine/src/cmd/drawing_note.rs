@@ -77,7 +77,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
              as the list is now, each once], add?: [{edge}, {corner} or {centre}], after those that stay}} → {note, changed: [fields]}. What it \
-             belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
+             belongs to stays: to point at something else, add a new one. Optional set.uppercase_except: up to 64 case-sensitive words or part numbers \
+             (4096 bytes in all). Capitalizes the written text after any content edit, keeping those words, unit symbols and linked fields. \
+             One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(INSPECT, "Inspect Note", crate::checked!("drawing.note.inspect", inspect))
         .icon("inspect")
@@ -228,7 +230,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.at = place;
             changed.push("at".to_string());
         }
-        if let Some(content) = request.set.content.map(|content| content.0).filter(|content| *content != note.content) {
+        let mut content = request.set.content.map(|content| content.0);
+        if let Some(except) = request.set.uppercase_except {
+            if note.hardware.is_some() {
+                return Err(bad(EDIT, "a hardware callout takes its text from the hole"));
+            }
+            let source = content.as_ref().unwrap_or(&note.content);
+            content = Some(solidcraft_doc::drawing::note::uppercase(source, &except).map_err(|e| bad(EDIT, e.to_string()))?);
+        }
+        if let Some(content) = content.filter(|content| *content != note.content) {
             note.content = content;
             changed.push("content".to_string());
         }

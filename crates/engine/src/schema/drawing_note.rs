@@ -183,6 +183,11 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ContentParam")]
     pub content: Option<ContentParam>,
+    /// Uppercase the literal text after any content edit. Keep unit symbols, fields
+    /// and these case-sensitive whole words or part numbers. Use [] for no extra exceptions.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub uppercase_except: Option<Vec<String>>,
     /// Its text height, or `null` for the drawing's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]

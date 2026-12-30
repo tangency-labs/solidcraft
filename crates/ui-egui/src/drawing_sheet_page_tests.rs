@@ -642,6 +642,42 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     );
 }
 
+#[test]
+fn uppercase_note_preview_keeps_links_and_cancel_leaves_the_note_alone() {
+    let (mut h, _) = plate_sheet();
+    let content = json!([{"text": "fit Ab-4 8mm 9mA "}, {"field": {"source": "sheet", "key": "name"}}]);
+    let made = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [60, 40], "content": content})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let click = |h: &mut Harness, name: &str| {
+        let p = crate::scenario::rect_of(name).unwrap().center();
+        h.step(&json!({"click": [p.x, p.y]})).unwrap();
+        h.frames(3);
+    };
+    let open = |h: &mut Harness| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", note);
+        h.frames(4);
+        assert!(crate::scenario::rect_of("drawing:note:text").is_none());
+        click(h, "drawing:note:uppercase");
+        assert!(h.widget("FIT AB-4 8mm 9mA Sheet 1").is_some());
+        click(h, "dialog:widget:Keep these words");
+        h.step(&json!({"text": "Ab-4"})).unwrap();
+        h.frames(3);
+        assert!(h.widget("FIT Ab-4 8mm 9mA Sheet 1").is_some());
+    };
+    let steps = h.app.session.undo.len();
+    open(&mut h);
+    click(&mut h, "dialog:button::Cancel");
+    let read = |h: &mut Harness| h.app.run("drawing.note.inspect", json!({"note": made["note"]})).unwrap();
+    assert_eq!(read(&mut h)["record"], made["record"]);
+    assert_eq!(h.app.session.undo.len(), steps);
+    open(&mut h);
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(read(&mut h)["text"], "FIT Ab-4 8mm 9mA Sheet 1");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&mut h)["record"], made["record"]);
+}
+
 /// An existing sheet sketch crosses the front view. Shift takes both ends, Esc drops
 /// the uncommitted line, and the next click chooses the side in one undoable step.
 #[test]
