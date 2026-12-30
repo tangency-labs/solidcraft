@@ -4470,12 +4470,7 @@ mod tests {
     #[test]
     fn a_new_cut_alone_takes_its_slot_where_an_old_one_is_filled_or_parted() {
         let rect = |x0: f64, x1: f64, y0: f64, y1: f64| polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
-        let slot = |x: f64, past: Region2| Slot {
-            panel: 0,
-            region: rect(x, x + 2.0, 2.0, 6.0),
-            past: vec![past],
-            along: Vec2::new(1.0, 0.0),
-        };
+        let slot = |x: f64, past: Region2| Slot { panel: 0, region: rect(x, x + 2.0, 2.0, 6.0), past: vec![past], along: Vec2::new(1.0, 0.0) };
         let slots = Slots { slots: vec![slot(20.0, rect(14.0, 16.0, 3.0, 5.0)), slot(110.0, rect(104.0, 106.0, 3.0, 5.0))], sides: Vec::new() };
         let dev = Development { placements: vec![Some(Rigid2::IDENTITY)], ..Development::default() };
         let untouched = (rect(50.0, 60.0, 0.0, 10.0), vec![200.0]);
