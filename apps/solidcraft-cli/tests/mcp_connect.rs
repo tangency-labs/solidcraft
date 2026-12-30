@@ -456,6 +456,8 @@ mod scratch_cleanup {
         };
         for from_file in [false, true] {
             let (dir, mut command) = command(if from_file { "named-in-script" } else { "named" });
+            // The server refuses paths with short (8.3) names, as the temporary folder can have.
+            let dir = solidcraft_engine::io::vfs::long_names(&dir);
             let mut child = command.arg("--allow-path").arg(&dir).spawn().unwrap();
             let mut input = child.stdin.take().unwrap();
             let mut replies = BufReader::new(child.stdout.take().unwrap());

@@ -3607,10 +3607,9 @@ fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
     assert!(!folder.exists(), "{}", folder.display());
 }
 
-/// #42749: the scratch folder is let go for a call that names it, however deep in its arguments and
-/// in whatever case, and for no other call.
+/// #42749: a call names the scratch folder however deep in its arguments, and in whatever case.
 #[test]
-fn only_a_call_that_names_the_scratch_folder_has_it_let_go() {
+fn a_folder_named_anywhere_in_a_calls_arguments_is_found() {
     let dir = std::path::Path::new("temp").join("solidcraft-mcp-12-ab34");
     let names = |args: Value| crate::names_folder(&args, &dir);
     assert!(names(json!({"path": "C:\\Temp\\solidcraft-mcp-12-ab34\\part.png"})));

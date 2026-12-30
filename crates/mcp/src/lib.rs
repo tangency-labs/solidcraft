@@ -133,8 +133,8 @@ pub fn scratch_dir() -> Option<PathBuf> {
         .clone()
 }
 
-/// The scratch folder, held open until the process ends or [`cleanup_scratch_dir`] lets it go
-/// (Windows only).
+/// The scratch folder, held open until the process ends, [`cleanup_scratch_dir`] lets it go or a call
+/// names it ([`let_go_if_named`]) (Windows only).
 #[cfg(windows)]
 static SCRATCH_HOLD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
@@ -182,14 +182,25 @@ fn let_go() {}
 
 /// Let the scratch folder go when `args`, a call's arguments or a script file's steps, name it: an
 /// agent may save a file straight in it, which Windows refuses while it is held ([`remove_at_exit`],
-/// #42749). It stays let go, since a file saved there keeps the folder anyway;
-/// [`cleanup_scratch_dir`] still removes it if it is empty at shutdown.
+/// #42749). It stays let go for the rest of the run: [`cleanup_scratch_dir`] still removes it if it
+/// is empty at shutdown, but a server that is terminated then leaves it, empty or not.
 pub(crate) fn let_go_if_named(args: &serde_json::Value) {
     if let Some(Some(dir)) = SCRATCH_DIR.get()
+        && is_held()
         && names_folder(args, dir)
     {
         let_go_and_keep(dir);
     }
+}
+
+#[cfg(windows)]
+fn is_held() -> bool {
+    SCRATCH_HOLD.lock().is_ok_and(|hold| hold.is_some())
+}
+
+#[cfg(not(windows))]
+fn is_held() -> bool {
+    false
 }
 
 /// Whether some text in `args` holds the name of the folder `dir`, in any case, as Windows reads it.
