@@ -689,10 +689,7 @@ impl Sketch {
                 } else {
                     None
                 };
-                let new_width = gt.width * scale_len;
-                if !crate::text::valid_box_width(new_width) {
-                    return false;
-                }
+                let Some(new_width) = crate::text::scaled_box_width(gt.width, scale_len) else { return false };
                 let Some((index, link)) = self.links.iter().enumerate().find(|(_, link)| link.id == gt.link) else { continue };
                 let LinkSource::Text { style, angle, .. } = &link.source else { continue };
                 let flip = style.path.as_deref().is_some_and(|path| self.text_path_swaps_ends(path, new_angle - angle));
@@ -1544,7 +1541,10 @@ impl Sketch {
             for gt in &b.texts {
                 let new_height = gt.height * text_len;
                 let new_ls = gt.letter_spacing * text_len;
-                if !(valid_text_height(new_height) && new_ls.is_finite() && new_ls.abs() <= 1e5 && crate::text::valid_box_width(gt.width * text_len))
+                if !(valid_text_height(new_height)
+                    && new_ls.is_finite()
+                    && new_ls.abs() <= 1e5
+                    && crate::text::scaled_box_width(gt.width, text_len).is_some())
                 {
                     return Err(SketchError::Invalid(format!("group `{}` text size would be out of range", b.id)));
                 }

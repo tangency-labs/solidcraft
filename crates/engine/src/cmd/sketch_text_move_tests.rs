@@ -282,6 +282,11 @@ fn a_text_in_a_box_follows_its_width() {
     assert!(three_lines > two_lines + 5.0 && (middle - 15.0).abs() < 0.1, "{three_lines} {middle}");
     let saved = s.doc.to_json();
     assert_eq!(solidcraft_doc::Document::from_json(&saved).unwrap().to_json(), saved);
+    // Wider than a box can be: the sketch says so.
+    run(&mut s, "parameters.change", json!({"name":"W","expression":"1000001 mm"}));
+    let said = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(said.contains("at most 1000000 mm"), "{said}");
+    run(&mut s, "parameters.change", json!({"name":"W","expression":"20 mm"}));
     // Twice as large: the box too, so the lines break where they did.
     run(&mut s, "sketch.edit", json!({"sketch":1}));
     let before = size(&s);

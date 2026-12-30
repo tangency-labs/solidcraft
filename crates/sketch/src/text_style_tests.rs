@@ -587,6 +587,10 @@ fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
     assert_eq!(left("HH\n\nHH   HH HH", two), plain("HH\n\nHH\nHH HH"));
     // A word wider than the box stays whole on a line of its own.
     assert_eq!(left("H HHHHHH H", wide("HH")), plain("H\nHHHHHH\nH"));
+    // So does one whose row a long word set closer than its letters are wide would make narrower again.
+    let close = |text: &str, width: f64| styled(text, &TextStyle { width, letter_spacing: -4.0, ..TextStyle::default() }, None);
+    assert_eq!(close("WW iiiiiiiiii", 20.0), close("WW\niiiiiiiiii", 0.0));
+    assert_eq!(close("i WW iiiiiiiiii", 20.0), close("i\nWW\niiiiiiiiii", 0.0));
     // Every line lies inside: centred, both lines are about the box's middle; right, they end at its side.
     let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Center));
     assert!((lo.x + hi.x - two).abs() < 0.05, "{lo:?} {hi:?}");
@@ -602,6 +606,16 @@ fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
         let style = TextStyle { width, ..TextStyle::default() };
         assert!(text_geometry_styled(None, "H", Vec2::ZERO, 10.0, 0.0, &style, None).is_err(), "{width}");
     }
+}
+
+/// The widest box a text can have is still one after a group kept it as a part of its axis' length.
+#[test]
+fn the_widest_box_survives_a_groups_rounding() {
+    let scaled = crate::text::scaled_box_width;
+    assert!(1e6 / 30.0 * 30.0 > 1e6, "the rounding this is about");
+    assert_eq!(scaled(1e6 / 30.0, 30.0), Some(1e6));
+    assert_eq!((scaled(0.0, 30.0), scaled(4.0, 10.0)), (Some(0.0), Some(40.0)));
+    assert_eq!((scaled(1e6, 1.0 + 1e-6), scaled(-1.0, 1.0), scaled(f64::NAN, 1.0)), (None, None, None));
 }
 
 /// The longest text in the narrowest box, and words of any script, are laid out in good time.

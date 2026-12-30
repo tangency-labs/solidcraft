@@ -334,7 +334,7 @@ const HEAVIER: f64 = 1.0 / 32.0;
 /// How far a slanted (made-up italic) glyph leans: 12 degrees.
 pub(crate) const SLANT_DEG: f64 = 12.0;
 /// Largest width (mm) of a text's box.
-const MAX_BOX_WIDTH: f64 = 1e6;
+pub const MAX_BOX_WIDTH: f64 = 1e6;
 /// How much wider than its box a line may measure, as a part of the width: rounding alone doesn't
 /// break a line when a text is scaled or turned.
 const BOX_ROUNDING: f64 = 1e-9;
@@ -1047,22 +1047,31 @@ fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) 
 }
 
 /// A width (mm) a text's box can have; 0 is no box.
-pub(crate) fn valid_box_width(width: f64) -> bool {
+fn valid_box_width(width: f64) -> bool {
     (0.0..=MAX_BOX_WIDTH).contains(&width)
+}
+
+/// `width` times `scale` as a box's width: `None` where that is too large. A captured width times
+/// the length it was captured against can come out a rounding above the most a box can have.
+pub(crate) fn scaled_box_width(width: f64, scale: f64) -> Option<f64> {
+    let scaled = width * scale;
+    let most = MAX_BOX_WIDTH * (1.0 + BOX_ROUNDING);
+    (0.0..=most).contains(&scaled).then(|| scaled.min(MAX_BOX_WIDTH))
 }
 
 /// `line` broken between words so that each row holds as many of them as fit in `width`, by what
 /// `measure` says a row takes. A word is never cut: one wider than the box stands on a row of its
-/// own and sticks out. The spaces at a break go; all others stay.
-fn rows_in_box(line: &str, width: f64, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
+/// own and sticks out. The spaces at a break go; all others stay. With `shrinks`, a longer row can
+/// be the narrower one (letters set closer than some are wide), so the words are asked one by one.
+fn rows_in_box(line: &str, width: f64, shrinks: bool, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
     let most = width * (1.0 + BOX_ROUNDING);
     let mut rows = Vec::new();
     let mut rest = line.trim_end_matches(' ');
-    while measure(rest)? > most {
-        // Where a row could end: at the first space after a word.
+    while shrinks || measure(rest)? > most {
+        // Where a row could end: at the first space after a word, or with the line.
         let mut after_word = false;
         let mut end = None;
-        for (at, ch) in rest.char_indices() {
+        for (at, ch) in rest.char_indices().chain([(rest.len(), ' ')]) {
             if ch == ' ' && after_word {
                 if measure(rest.get(..at).unwrap_or(rest))? > most {
                     end = end.or(Some(at));
@@ -1072,7 +1081,7 @@ fn rows_in_box(line: &str, width: f64, mut measure: impl FnMut(&str) -> Result<f
             }
             after_word = ch != ' ';
         }
-        let Some((row, next)) = end.and_then(|at| rest.split_at_checked(at)) else { break };
+        let Some((row, next)) = end.and_then(|at| rest.split_at_checked(at)).filter(|(_, next)| !next.is_empty()) else { break };
         rows.push(row);
         rest = next.trim_start_matches(' ');
     }
@@ -1197,7 +1206,7 @@ pub(crate) fn lay_text_with_missing_in(
     let mut rows = Vec::new();
     for line in text.split('\n') {
         if boxed {
-            rows.extend(rows_in_box(line, style.width, |row| Ok(lay(row)?.width))?);
+            rows.extend(rows_in_box(line, style.width, style.letter_spacing < 0.0, |row| Ok(lay(row)?.width))?);
         } else {
             rows.push(line);
         }

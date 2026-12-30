@@ -38,6 +38,7 @@ struct Frame {
     max: Vec2,
     /// The width of the box the text is laid out in (0: none).
     width: f64,
+    letter_spacing: f64,
 }
 
 impl Frame {
@@ -117,7 +118,16 @@ fn frame(app: &SolveApp, link: &str) -> Option<Frame> {
     if style.path.is_some() {
         return None;
     }
-    let mut f = Frame { link: link.to_owned(), at: *at, height: *height, angle: *angle, min: Vec2::ZERO, max: Vec2::ZERO, width: style.width };
+    let mut f = Frame {
+        link: link.to_owned(),
+        at: *at,
+        height: *height,
+        angle: *angle,
+        min: Vec2::ZERO,
+        max: Vec2::ZERO,
+        width: style.width,
+        letter_spacing: style.letter_spacing,
+    };
     let mut first = true;
     for p in sk.link_curves(link).into_iter().flat_map(|ci| sk.polyline(ci)) {
         let q = f.to_local(p);
@@ -277,9 +287,13 @@ pub(crate) fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         params["angle"] = json!(angle.to_degrees());
     } else {
         params["height"] = json!(height);
-        // The box scales with its text, so the lines break where they did.
+        // The box and the letter spacing scale with the text, so the lines break where they did.
         if d.start.width > 0.0 {
-            params["width"] = json!(d.start.width * height / d.start.height);
+            let scale = height / d.start.height;
+            params["width"] = json!(d.start.width * scale);
+            if d.start.letter_spacing != 0.0 {
+                params["letter_spacing"] = json!(d.start.letter_spacing * scale);
+            }
         }
     }
     if app.session.execute("sketch.edit_text", &params).is_ok() {
@@ -369,7 +383,7 @@ mod tests {
     use super::*;
 
     fn frame_at(at: Vec2, angle: f64) -> Frame {
-        Frame { link: "t".into(), at, height: 10.0, angle, min: Vec2::new(0.0, 0.0), max: Vec2::new(20.0, 10.0), width: 0.0 }
+        Frame { link: "t".into(), at, height: 10.0, angle, min: Vec2::new(0.0, 0.0), max: Vec2::new(20.0, 10.0), width: 0.0, letter_spacing: 0.0 }
     }
 
     fn drag(grab: Grab, start: Frame, press: Vec2) -> Drag {
@@ -505,6 +519,26 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), before.1 + 1);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before.0);
+    }
+
+    /// #16738: the box and the letter spacing grow with the text, so its lines break where they did.
+    #[test]
+    fn dragging_a_corner_of_a_boxed_text_scales_its_box_and_letter_spacing() {
+        let (mut h, link) = setup();
+        h.app.run("sketch.edit_text", json!({"link": link, "text": "I I", "width": 18, "letter_spacing": 2})).unwrap();
+        h.app.cam.distance = 90.0;
+        h.frames(3);
+        let f = frame(&h.app, &link).unwrap();
+        let pivot = f.to_sketch(f.min);
+        let target = pivot + (f.to_sketch(f.max) - pivot) * 0.5;
+        h.step(&json!({"drag":[{"handle":"text_corner_2"},{"sketch":[target.x,target.y]}],"steps":6})).unwrap();
+        h.frames(2);
+        let after = frame(&h.app, &link).unwrap();
+        let s = after.height / f.height;
+        assert!((s - 0.5).abs() < 0.05, "{s}");
+        assert!((after.width - 18.0 * s).abs() < 1e-9 && (after.letter_spacing - 2.0 * s).abs() < 1e-9);
+        // Still one line: as tall as it was, times the scale.
+        assert!((after.max.y - after.min.y - s * (f.max.y - f.min.y)).abs() < 1e-6);
     }
 
     #[test]
