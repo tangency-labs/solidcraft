@@ -337,6 +337,215 @@ fn counts(bodies: usize, faces: usize, searches: usize) -> (usize, usize) {
     (old, new)
 }
 
+/// How an edge's or corner's name reads on `b` with and without the skip, which must be the same;
+/// `true` when it finds one.
+fn same_either_way(b: &ModelBody, name: &str, near: Vec3, corner: bool) -> bool {
+    let ask = |skip: bool| {
+        if corner { format!("{:?}", locate_vertex_as(b, name, near, skip)) } else { format!("{:?}", locate_edge_as(b, name, near, skip)) }
+    };
+    let (now, then) = (ask(true), ask(false));
+    assert_eq!(now, then, "`{name}` at {near:?} on `{}` with {:?}", b.name, naming::names(b));
+    now.starts_with("Ok")
+}
+
+/// Whether the name `name` is left out of `b` without a look at its edges or corners.
+fn left_out(b: &ModelBody, name: &str, corner: bool) -> bool {
+    let faces = naming::names(b);
+    if corner {
+        !name.contains(":face:") && parse_vertex_wanted(name).0.iter().any(|part| no_face_answers_to(&faces, part))
+    } else {
+        no_edge_answers_to(&faces, strip_edge_number(name))
+    }
+}
+
+/// `name` as builds before wrote it, its blends and inner walls with a colon.
+fn in_older_form(name: &str) -> String {
+    let mut out = name.to_string();
+    for role in ["blend", "inner"] {
+        while let Some((before, rest)) = out.split_once(&format!(":{role}(")).map(|(a, b)| (a.to_string(), b.to_string())) {
+            out = format!("{before}:{role}:{}", rest.replacen(')', "", 1));
+        }
+    }
+    out
+}
+
+/// Bodies left out of an edge's or corner's lookup are bodies it is not on: on rounded, shelled,
+/// cut, merged, patterned, mirrored, copied and split bodies, every name any of them had at any
+/// step, in today's form and the older one, reads the same as when no body is left out.
+#[test]
+fn edges_and_corners_are_found_as_when_no_body_is_left_out() {
+    let block = |name: &str, corner: [f64; 3], size: [&str; 3], operation: &str| {
+        serde_json::json!({"type": "box", "corner": corner, "length": size[0], "width": size[1], "height": size[2],
+            "operation": operation, "body_names": [name]})
+    };
+    let steps = [
+        block("Rounded", [0., 0., 0.], ["20", "10", "10"], "new_body"),
+        serde_json::json!({"type": "fillet", "edges": [[20., 10., 5.]], "radius": "2", "body": "Rounded"}),
+        block("Shelled", [0., 40., 0.], ["20", "20", "10"], "new_body"),
+        serde_json::json!({"type": "shell", "faces": [[10., 50., 10.]], "thickness": "2", "body": "Shelled"}),
+        block("Cut", [0., 80., 0.], ["30", "10", "10"], "new_body"),
+        block("", [10., 78., 5.], ["5", "14", "10"], "cut"),
+        block("Merged", [0., 120., 0.], ["20", "10", "10"], "new_body"),
+        block("Tool", [20., 120., 0.], ["20", "10", "10"], "new_body"),
+        serde_json::json!({"type": "combine", "target": "Merged", "tools": ["Tool"], "operation": "join"}),
+        serde_json::json!({"type": "pattern", "features": [], "bodies": ["Cut"],
+            "pattern": {"type": "rectangular", "dir1": [1., 0., 0.], "count1": "3", "spacing1": "50"}}),
+        serde_json::json!({"type": "mirror", "features": [], "bodies": ["Rounded"], "plane": {"type": "origin", "name": "YZ"}}),
+        serde_json::json!({"type": "move", "bodies": ["Merged"], "copy": true, "translate": ["0", "40", "0"]}),
+        block("Halved", [0., 200., 0.], ["20", "10", "10"], "new_body"),
+        serde_json::json!({"type": "split", "body": "Halved",
+            "plane": {"type": "custom", "plane": {"origin": [10., 0., 0.], "x": [0., 1., 0.], "y": [0., 0., 1.]}}}),
+    ];
+    let mut doc = crate::Document::new("every kind of body");
+    let mut bodies: Vec<ModelBody> = Vec::new();
+    let mut names: std::collections::BTreeMap<(bool, String), Vec3> = std::collections::BTreeMap::new();
+    let last = steps.len() - 1;
+    for (i, step) in steps.into_iter().enumerate() {
+        let body_names = step.get("body_names").cloned();
+        let id = doc.add_feature(serde_json::from_value(step).unwrap(), None).unwrap();
+        if let Some(name) = body_names.and_then(|n| n[0].as_str().map(str::to_string)).filter(|n| !n.is_empty()) {
+            doc.feature_mut(id).unwrap().body_names = vec![name];
+        }
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "step {i}: {:?}", model.results);
+        let state = model.state();
+        for b in state.bodies.iter() {
+            let lookup = LookupEdges::of(b);
+            for (e, name) in naming::edge_name_index(b).names.iter().enumerate() {
+                names.entry((false, name.clone())).or_insert_with(|| lookup.middle(e).unwrap());
+            }
+            for (v, name) in naming::vertex_name_index(b).names.iter().enumerate() {
+                names.entry((true, name.clone())).or_insert_with(|| b.body.vertex_point(v).unwrap());
+            }
+            // Each body as it first was, and all as they are in the end.
+            if i == last || !bodies.iter().any(|had| had.name == b.name) {
+                bodies.push(b.clone());
+            }
+        }
+    }
+    let older: Vec<_> =
+        names.iter().map(|((corner, name), at)| ((*corner, in_older_form(name)), *at)).filter(|(k, _)| !names.contains_key(k)).collect();
+    assert!(!older.is_empty(), "some names must have an older form");
+    for (part, what) in [("@", "a copy"), ("blend(", "a round"), ("inner(", "an inner wall"), ("#[", "a piece")] {
+        assert!(names.keys().any(|(_, name)| name.contains(part)), "{what} must be named: {:?}", names.keys());
+    }
+    assert!(bodies.iter().any(|b| naming::names(b).info.iter().any(|i| !i.aliases.is_empty() || !i.synonyms.is_empty())), "a merged face");
+    let mut found_older = 0;
+    let (mut found, mut skipped, mut looked) = ([0; 2], [0; 2], [0; 2]);
+    for (is_older, ((corner, name), at)) in names.iter().map(|(k, at)| (false, (k, at))).chain(older.iter().map(|(k, at)| (true, (k, at)))) {
+        let kind = usize::from(*corner);
+        for b in &bodies {
+            for near in [*at, *at + Vec3::new(3., 0.5, -0.25), Vec3::new(f64::NAN, 0., 0.)] {
+                let hit = same_either_way(b, name, near, *corner);
+                found[kind] += usize::from(hit);
+                found_older += usize::from(hit && is_older);
+            }
+            if left_out(b, name, *corner) {
+                skipped[kind] += 1;
+            } else {
+                looked[kind] += 1;
+            }
+        }
+    }
+    assert!(found_older > 0, "names in the older form must be found too");
+    for kind in 0..2 {
+        assert!(found[kind] > 100 && skipped[kind] > looked[kind] && looked[kind] > 100, "{found:?} {skipped:?} {looked:?}");
+    }
+}
+
+/// The same for faces with any mix of other, merged and former names, those of edge names only
+/// among them, and for names that do not read.
+#[test]
+fn edges_and_corners_of_any_names_are_found_as_when_no_body_is_left_out() {
+    let mut rng = Lcg(44_871);
+    let (mut found, mut skipped) = ([0; 2], [0; 2]);
+    for _ in 0..3000 {
+        let faces: Vec<String> = (0..6).map(|_| POOL[rng.below(POOL.len())].to_string()).collect();
+        let keep_former = rng.below(3) == 0;
+        let mut some = |n: usize| -> Vec<String> { (0..rng.below(n)).map(|_| WANTED[rng.below(WANTED.len())].into()).collect() };
+        let info: Vec<FaceInfo> = (0..6)
+            .map(|_| FaceInfo {
+                aliases: some(2),
+                synonyms: some(2),
+                former: some(2).pop(),
+                edge_former: some(2).pop().filter(|_| keep_former),
+                ..FaceInfo::default()
+            })
+            .collect();
+        let mut body = named_body("B", &faces.iter().map(String::as_str).collect::<Vec<_>>());
+        body.names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+        let topology = body.body.topology();
+        for _ in 0..6 {
+            let corner = rng.below(2) == 0;
+            let mut any = || if rng.below(2) == 0 { POOL[rng.below(POOL.len())] } else { WANTED[rng.below(WANTED.len())] };
+            let mut parts = vec![any(), any()];
+            if corner {
+                parts.push(any());
+            }
+            let number = if rng.below(4) == 0 { "~2" } else { "" };
+            let name = format!("{}{number}", parts.join("|"));
+            let near = if corner {
+                body.body.vertex_point(rng.below(topology.vertex_count())).unwrap()
+            } else {
+                LookupEdges::of(&body).middle(rng.below(topology.edge_count())).unwrap()
+            };
+            let hit = same_either_way(&body, &name, near, corner);
+            found[usize::from(corner)] += usize::from(hit);
+            skipped[usize::from(corner)] += usize::from(left_out(&body, &name, corner));
+        }
+    }
+    assert!(found.iter().chain(&skipped).all(|n| *n > 100), "found {found:?}, left out {skipped:?}");
+
+    // A face that had another name in edge names only: its feature's names are not among those the
+    // body answers to, and the edge is found all the same.
+    let mut body = named_body("B", &[]);
+    let faces: Vec<String> = (1..7).map(|i| format!("F2:side:l{i}")).collect();
+    let [a, b] = body.body.topology().edge_faces(0)[..] else { panic!("an edge has two faces") };
+    let mut info = vec![FaceInfo::default(); 6];
+    info[a].edge_former = Some("F98:top".into());
+    let name = format!("F98:top|{}", faces[b]);
+    body.names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+    assert!(no_face_answers_to(&naming::names(&body), "F98:top"));
+    let near = LookupEdges::of(&body).middle(0).unwrap();
+    assert!(same_either_way(&body, &name, near, false), "`{name}` must be found");
+}
+
+/// An edge's or corner's name is compared with the faces of the body it is on, and with none of
+/// the design's other bodies.
+#[test]
+fn an_edge_and_a_corner_are_compared_with_the_faces_of_their_features_bodies() {
+    let compared = || crate::history_names::COMPARED.with(|n| n.get());
+    let bodies = plain_bodies(50, 6);
+    let own = &bodies[19];
+    let topology = own.body.topology();
+    // The faces in the other order, so that no name is found without a comparison.
+    let turned = |fs: Vec<usize>| {
+        let mut names: Vec<String> = fs.into_iter().map(|f| format!("F20:side:l{}", f + 1)).collect();
+        names.sort();
+        names.reverse();
+        names.join("|")
+    };
+    let edge = turned(topology.edge_faces(0));
+    let incident = naming::vertex_name_index(own).incident[0].iter().map(|f| *f as usize).collect();
+    let corner = turned(incident);
+    for (name, at, is_corner) in [(edge, LookupEdges::of(own).middle(0).unwrap(), false), (corner, own.body.vertex_point(0).unwrap(), true)] {
+        let count = |bodies: &[ModelBody], skip: bool| {
+            let before = compared();
+            let found = bodies
+                .iter()
+                .filter(|b| if is_corner { locate_vertex_as(b, &name, at, skip).is_ok() } else { locate_edge_as(b, &name, at, skip).is_ok() })
+                .count();
+            assert_eq!(found, 1, "{name}");
+            compared() - before
+        };
+        let alone = count(std::slice::from_ref(own), true);
+        assert!(alone > 0, "{name} must be compared");
+        assert_eq!(count(&bodies, true), alone, "{name}: only its own body is looked at");
+        assert!(count(&bodies, false) >= 50 * 6, "{name}: every body was looked at before");
+    }
+}
+
 #[test]
 fn reads_of_the_wanted_name_drop_by_the_number_of_faces() {
     let (old, new) = counts(50, 20, 10);

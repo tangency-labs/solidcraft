@@ -148,6 +148,12 @@ impl BodyEdges {
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
 /// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_edge_as(b, name, near, true)
+}
+
+/// [`locate_edge`]; `skip`: without comparing the edges of a body the name cannot be on
+/// ([`no_edge_answers_to`]). The answer is the same either way.
+fn locate_edge_as(b: &ModelBody, name: &str, near: Vec3, skip: bool) -> Result<EdgeHit, String> {
     let today = with_own_cap_names(b, name, near);
     let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
@@ -171,6 +177,9 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     }
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
+    if skip && no_edge_answers_to(&faces, wanted) {
+        return Err(format!("edge `{name}` no longer exists"));
+    }
     let read = WantedEdge::read(wanted);
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
     for (i, fs) in lookup.faces().iter().enumerate() {
@@ -227,6 +236,26 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// Whether a body with these faces has no face that could answer to the face name `part`: none has
+/// a name of the feature that made it ([`Names::answers_to`]). `false` where the name says no
+/// feature, or has a face's old number (`:face:`), which finds a face by other means.
+fn no_face_answers_to(faces: &Names, part: &str) -> bool {
+    !part.contains(":face:") && crate::persistent_name::made_by(part).is_some_and(|maker| !faces.answers_to(maker))
+}
+
+/// Whether the edge name `wanted` (without its number) cannot be on a body with these faces, so
+/// [`locate_edge`] need not compare its edges: however the name splits into two faces, the body
+/// has none that could answer to one of them. Every way an edge is found asks both its faces of
+/// the body, a face lost since ([`renamed_edge`]) by the feature that made it. Never where a face
+/// had another name in edge names only ([`edge_by_former_faces`]), or for a numbered face.
+fn no_edge_answers_to(faces: &Names, wanted: &str) -> bool {
+    if wanted.contains(":face:") || faces.info.iter().any(|i| i.edge_former.is_some()) {
+        return false;
+    }
+    let mut splits = wanted.match_indices('|').filter_map(|(i, _)| Some([wanted.get(..i)?, wanted.get(i + 1..)?])).peekable();
+    splits.peek().is_some() && splits.all(|sides| sides.iter().any(|side| no_face_answers_to(faces, side)))
 }
 
 /// The one edge builds before named `wanted` (without its number), where a face it separates had
@@ -1262,6 +1291,12 @@ impl VertexHit {
 /// was one of several vertices with the same incident faces, told apart only by where they lay,
 /// so the one vertex left is it only where the reference's point still lies on it.
 pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit, String> {
+    locate_vertex_as(b, name, near, true)
+}
+
+/// [`locate_vertex`]; `skip`: without comparing the corners of a body that has no face for one of
+/// the faces the name lists ([`no_face_answers_to`]). The answer is the same either way.
+fn locate_vertex_as(b: &ModelBody, name: &str, near: Vec3, skip: bool) -> Result<VertexHit, String> {
     let today = with_own_cap_names(b, name, near);
     let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
@@ -1288,6 +1323,9 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
         return hit(v);
     }
     let (wanted, numbered) = parse_vertex_wanted(name);
+    if skip && !name.contains(":face:") && wanted.iter().any(|part| no_face_answers_to(&faces, part)) {
+        return Err(format!("vertex `{name}` no longer exists"));
+    }
     let wanted_parsed: Vec<(String, Option<crate::persistent_name::FaceName>)> =
         wanted.iter().map(|w| (w.clone(), crate::persistent_name::FaceName::parse(w).ok())).collect();
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
