@@ -4,14 +4,33 @@ use super::geometry::{InsertionBody, SurfaceBinding};
 use super::live::{LiveCurveBinding, LiveGeometryInsertion};
 use super::FaceMarker;
 use crate::blend::fillet_corner::p1::CornerInsertionContext;
+use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::session::FilletObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletCornerId};
 use crate::blend::fillet_geom::p4::IntersectionTopologyContext;
-use crate::error::{Result, SolidError};
-use crate::surface::surface::Surface;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::error::{ignored, EntityRef, Result, SolidError};
+use crate::math::{Point3, Vec3};
+use crate::query::api_queries::face_bounding_box;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::fillet_executive::session::insertion::corner";
+
+/// Origin and unit normal of planar `face` in `target`, or `None` if non-planar.
+fn planar_face(target: &Brep, face_id: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(surf) = face::p2::surface(target, face_id)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(p) = surf.kind() else {
+        return Ok(None);
+    };
+    let (origin, normal, _) = p.is_planar();
+    let Ok(unit) = normal.unitize() else {
+        return Ok(None);
+    };
+    Ok(Some((origin, unit)))
+}
 
 impl LiveGeometryInsertion<'_> {
     pub(super) fn insert_corner(
@@ -26,7 +45,144 @@ impl LiveGeometryInsertion<'_> {
         let corner = corners
             .get(index)
             .ok_or_else(|| super::super::invalid("actual insertion corner absent"))?;
-        corner.insert_intersection_topology_with_context(pseudo, target, self)
+        corner.insert_intersection_topology_with_context(pseudo, target, self)?;
+        self.insert_corner_coplanar_continuations(pseudo, target, corner)
+    }
+
+    /// (tangency-labs/solidcraft#44096) When a corner cap edge spans across one or more coplanar
+    /// split faces of its recorded `original_face` (e.g. a foot round rolling across a split floor
+    /// onto a slot's near edge), `insert_intersection_topology_with_context` only merges the edge
+    /// into `original_face`, leaving the unmated remainder on the coplanar split pieces uncut.
+    /// Continue merging any remaining unmated in-plane lamina edges of the cap face into those
+    /// coplanar split pieces so the trim loop closes cleanly.
+    fn insert_corner_coplanar_continuations(
+        &mut self,
+        pseudo: &mut FilletBrep,
+        target: &mut Brep,
+        corner: &FilletCorner,
+    ) -> Result<()> {
+        let tol = target.tolerance();
+        let mut pairs: Vec<(FaceId, FaceId)> = Vec::new();
+        for &rail in &corner.edges {
+            let record = pseudo.fillet_edge(rail)?;
+            let Some(orig_face) = record.original_face() else {
+                continue;
+            };
+            for &mapped in &record.fillet_brep_edges() {
+                if self.intermediate.edge(mapped).is_err() {
+                    continue;
+                }
+                let faces = edge::faces(self.intermediate, mapped, None)?;
+                if let [managed_face] = faces.as_slice() {
+                    let pair = (orig_face, *managed_face);
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                }
+            }
+        }
+        for (orig_face, managed_face) in pairs {
+            if target.face(orig_face).is_err() || self.intermediate.face(managed_face).is_err() {
+                continue;
+            }
+            let Some((o0, n0)) = planar_face(target, orig_face)? else {
+                continue;
+            };
+            // Walk smooth coplanar neighbor faces on `target`.
+            let mut visited = vec![orig_face];
+            let mut coplanar: Vec<FaceId> = Vec::new();
+            let mut stack = vec![orig_face];
+            while let Some(cur) = stack.pop() {
+                if coplanar.len() >= 64 {
+                    break;
+                }
+                for e in face::p4::edges(target, cur, None, false, None)? {
+                    let Some((tangent, _)) =
+                        ignored(test_manifold_tangent_rollover(self.k, target, e, 1e-3))?
+                    else {
+                        continue;
+                    };
+                    if !tangent {
+                        continue;
+                    }
+                    let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != cur)
+                    else {
+                        continue;
+                    };
+                    if visited.contains(&beyond) {
+                        continue;
+                    }
+                    let Some((o1, n1)) = planar_face(target, beyond)? else {
+                        continue;
+                    };
+                    if n0.cross(n1).length() > 1e-6 || (o1 - o0).dot(n0).abs() > tol {
+                        continue;
+                    }
+                    visited.push(beyond);
+                    coplanar.push(beyond);
+                    stack.push(beyond);
+                }
+            }
+            if coplanar.is_empty() {
+                continue;
+            }
+            let mut tried: Vec<(EdgeId, FaceId)> = Vec::new();
+            for _ in 0..64 {
+                let mut next_merge: Option<(EdgeId, FaceId)> = None;
+                let cap_edges =
+                    face::p4::edges(self.intermediate, managed_face, None, false, None)?;
+                'edge_search: for cap_edge in cap_edges {
+                    if self
+                        .ti
+                        .other_mate(Some(FilletObject::IntermediateTopology(EntityRef::Edge(
+                            cap_edge,
+                        ))))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if edge::faces(self.intermediate, cap_edge, None)?.len() != 1 {
+                        continue;
+                    }
+                    let Some(crv) = edge::curve(self.intermediate, cap_edge)? else {
+                        continue;
+                    };
+                    let ivl = edge::interval(self.intermediate, cap_edge)?;
+                    let etol = tol.max(edge::tolerance(self.intermediate, cap_edge)?);
+                    let p0 = crv.evaluate_point(self.k, ivl.min())?;
+                    let pm = crv.evaluate_point(self.k, ivl.evaluate(0.5))?;
+                    let p1 = crv.evaluate_point(self.k, ivl.max())?;
+                    if (p0 - o0).dot(n0).abs() > etol
+                        || (pm - o0).dot(n0).abs() > etol
+                        || (p1 - o0).dot(n0).abs() > etol
+                    {
+                        continue;
+                    }
+                    for &piece in &coplanar {
+                        if target.face(piece).is_err() || tried.contains(&(cap_edge, piece)) {
+                            continue;
+                        }
+                        let bbox = face_bounding_box(self.k, target, piece, false)?;
+                        if bbox.contains_point(pm, etol) {
+                            next_merge = Some((cap_edge, piece));
+                            break 'edge_search;
+                        }
+                    }
+                }
+                let Some((cap_edge, piece)) = next_merge else {
+                    break;
+                };
+                tried.push((cap_edge, piece));
+                let curve = LiveGeometryInsertion::capture_managed_curve(self, cap_edge)?;
+                self.with_corner_face_scope(target, piece, |context, target, marker| {
+                    context.merge_corner_curve(pseudo, target, piece, curve.as_ref(), cap_edge)?;
+                    context.update_corner_topology(pseudo, target, marker, piece)?;
+                    let surface = context.capture_managed_surface(managed_face)?;
+                    context.register_bound_intersection(target, piece, surface.as_ref())
+                })?;
+            }
+        }
+        Ok(())
     }
 }
 

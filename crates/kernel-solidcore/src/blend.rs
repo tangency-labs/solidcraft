@@ -856,26 +856,26 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
             .collect::<Vec<_>>()
     };
     let other_on_carried = on_carried(other);
-    let survives = |f: usize| rh.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: f }));
-    if other_on_carried.iter().any(|&oc| survives(oc)) {
-        return Ok(false);
-    }
     let own_on_carried = on_carried(c_face);
     let rf = Faces::of(rounded)?;
     let mut candidates = Vec::new();
     for (bf, prov) in rh.faces.iter().enumerate() {
-        if !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+        if prov.change != crate::history::Change::Generated && !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
             continue;
         }
         for u in rf.uses(bf) {
             let ue = u.edge as usize;
             let adj = rf.faces_of(ue);
-            let touches_own = adj.iter().any(|&af| {
-                rh.faces
-                    .get(af as usize)
-                    .is_some_and(|p| own_on_carried.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
-            });
-            if !touches_own {
+            let touches = |set: &[usize]| {
+                adj.iter().any(|&af| {
+                    af as usize != bf
+                        && rh
+                            .faces
+                            .get(af as usize)
+                            .is_some_and(|p| set.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
+                })
+            };
+            if !touches(&own_on_carried) && !touches(&other_on_carried) {
                 candidates.push((bf, ue));
             }
         }

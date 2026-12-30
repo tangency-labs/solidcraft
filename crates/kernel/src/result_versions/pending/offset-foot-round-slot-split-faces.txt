@@ -1,0 +1,1 @@
+offset: foot rounds beside a slot re-blended after Move/Offset Face stop on the slot's near edge across split floor/wall faces and past the slot's far edge

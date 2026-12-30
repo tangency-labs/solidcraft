@@ -1002,12 +1002,30 @@ pub fn carry_on<O: CarryOnOps>(
         let joined = ops
             .closed(joined)
             .map_err(failed("checking that the result is closed"))?;
-        if rolled_onto_other
-            && !ops
+        if rolled_onto_other {
+            if !ops
                 .carried_face_survives(c, &joined, history)
                 .map_err(failed("checking the carried face"))?
-        {
-            return Err(None);
+            {
+                return Err(None);
+            }
+            // When the other face has no smooth turn (`c.other_turns.is_none()`, so the roll off it
+            // was onto a sharp edge such as a rib's top or a slot's rim) and the carried face itself
+            // ends before the round's level (either single-face `raised.ledge` or a split face with
+            // no holes/pins), clipping `fill` to `keep` leaves a vertical ridge over the slot or
+            // past the rib's top instead of fitting on both edges (tangency-labs/solidcraft#44096).
+            if c.other_turns.is_none()
+                && (raised.ledge
+                    || (raised.faces.len() > 1 && raised.lids.is_empty() && raised.feet.is_empty()))
+            {
+                let what = "measuring the kept material";
+                let fill_vol = ops.volume(&fill).map_err(failed(what))?;
+                let before_vol = ops.volume(body).map_err(failed(what))?;
+                let joined_vol = ops.volume(&joined).map_err(failed(what))?;
+                if solidcore::blend::carried_face::fill_clipped(fill_vol, before_vol, joined_vol) {
+                    return Err(None);
+                }
+            }
         }
         let what = "measuring the result";
         if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {

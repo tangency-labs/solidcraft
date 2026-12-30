@@ -2028,3 +2028,71 @@ fn a_fillet_over_a_short_tube_beside_a_slot_keeps_the_hole_or_is_refused() {
     assert!(refused.to_string().contains("would remove the hole inside its band"), "{refused}");
     assert!((volume(&mut s) - before).abs() < 1e-9);
 }
+
+/// tangency-labs/solidcraft#44096: a foot round beside a slot stops on the slot's near edge even
+/// when the floor or rib wall is split or when the radius exceeds the slot's far edge, and
+/// refuses cleanly with a message (never building a ridge over the slot via carry-on) when it
+/// exceeds both the rib's height and the slot's near edge.
+#[test]
+fn a_foot_round_beside_a_slot_with_split_floor_or_wall_never_bridges_the_slot() {
+    let build = |rib_h: f64, split_floor: Option<f64>, split_wall: Option<f64>| {
+        let mut s = Session::default();
+        let plane = |y: f64| json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"plane": plane(0.0), "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[-200, 0], [200, 0], [200, 90], [-200, 90]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 120, "operation": "new", "body_name": "P"}));
+        for (name, [x0, x1]) in [("S0", [25.0, 69.0]), ("S1", [-109.0, -65.0])] {
+            run(&mut s, "sketch.create", json!({"plane": plane(30.0), "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [[x0, -10.0], [x1, -10.0], [x1, 60.0], [x0, 60.0]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 80, "operation": "cut", "targets": ["P"]}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": plane(rib_h), "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[-40, 20], [0, 20], [0, 50], [-40, 50]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": rib_h + 5.0, "operation": "join", "targets": ["P"]}));
+        if let Some(sx) = split_floor {
+            run(
+                &mut s,
+                "solid.split_face",
+                json!({"faces": [[sx * 0.5, 0.0, 35.0]], "body": "P", "plane": {"origin": [sx, 0.0, 0.0], "normal": [1, 0, 0]}}),
+            );
+        }
+        if let Some(sy) = split_wall {
+            run(
+                &mut s,
+                "solid.split_face",
+                json!({"faces": [[0.0, sy * 0.5, 35.0]], "body": "P", "plane": {"origin": [0.0, sy, 0.0], "normal": [0, 1, 0]}}),
+            );
+        }
+        s
+    };
+    let on_slot = |w: f64, r: f64| {
+        let past = r - w;
+        let up = (r * r - past * past).sqrt();
+        let disc = 0.5 * (r * r * (PI / 2.0 - (past / r).det_asin()) - past * up);
+        30.0 * (w * up - disc)
+    };
+    for (label, rib_h, r, sf, sw) in [
+        ("issue smallest case: floor split 15", 80.0, 35.0, Some(15.0), None),
+        ("floor split 15 + wall split 15", 80.0, 35.0, Some(15.0), Some(15.0)),
+        ("rib_h=34 wall split 10 + floor split 15", 34.0, 35.0, Some(15.0), Some(10.0)),
+        ("wall split 15, floor whole", 80.0, 35.0, None, Some(15.0)),
+        ("unsplit r=72 past slot far edge 69", 80.0, 72.0, None, None),
+    ] {
+        let mut s = build(rib_h, sf, sw);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[0.0, 0.0, 35.0]], "radius": r}));
+        let added = volume(&mut s) - before;
+        let want = on_slot(25.0, r);
+        assert!((added - want).abs() < 1e-4 * want, "{label}: added {added:.4}, want {want:.4}");
+    }
+    for (label, sf, sw) in [("unsplit rib_h=20 r=35", None, None), ("split rib_h=20 wall 10 floor 15 r=35", Some(15.0), Some(10.0))] {
+        let mut s = build(20.0, sf, sw);
+        let before = volume(&mut s);
+        let err = s.execute("solid.fillet", &json!({"edges": [[0.0, 0.0, 35.0]], "radius": 35.0})).expect_err(label);
+        assert!(!err.to_string().is_empty(), "{label}: empty error");
+        assert!((volume(&mut s) - before).abs() < 1e-9, "{label}: body changed on refusal");
+    }
+}

@@ -416,16 +416,26 @@ impl FilletSession<'_> {
                 None
             };
             // a round main leaves unrolled (its closed form rolls no side, or a straight
-            // edge it does not decide) goes to its sections only by a sharp far edge
+            // edge it does not decide) goes to its sections only by a sharp far edge.
+            // A concave circular round whose closed form rolls onto a coplanar split piece
+            // (or whose other side has a sharp far edge on itself or a coplanar split piece)
+            // also goes to its sections so a slot or sharp rim past the split is found
+            // instead of stopping at the split face (tangency-labs/solidcraft#44096).
+            let closed_rolls = closed
+                .as_ref()
+                .is_some_and(|r| r.iter().any(Option::is_some));
             let sharp = !self.executive.classify_only
                 && !inputs.not_circular
                 && (lone || apart != Apart::No)
                 && match &closed {
-                    Some(r) => r.iter().all(Option::is_none),
+                    Some(r) => {
+                        !closed_rolls
+                            || closed_rolls_only_coplanar_splits(&*self.objects.target, inputs, r)?
+                    }
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
                 }
                 && sharp_far_edge(k, &*self.objects.target, inputs, &mut tangency)?;
-            let onto_edge_only = sharp && closed.is_some();
+            let onto_edge_only = sharp && closed.is_some() && !closed_rolls;
             let mut rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
@@ -502,6 +512,7 @@ impl FilletSession<'_> {
                     &joints,
                     &mut kept,
                     onto_edge_only,
+                    closed.is_some(),
                     alone,
                     &mut tangency,
                 )?;
@@ -509,7 +520,28 @@ impl FilletSession<'_> {
                 if past_a_wall {
                     self.objects.past_walls = PastWalls::Taken;
                 }
-                rolled
+                if closed_rolls && !rolled.iter().flatten().any(|r| r.onto_edge) {
+                    if let Some(closed) = closed {
+                        let same_faces = rolled
+                            .iter()
+                            .zip(&closed)
+                            .all(|(a, b)| a.map(|r| r.face) == b.map(|r| r.face));
+                        if rolled.iter().all(Option::is_none) || same_faces {
+                            let exact = closed.iter().flatten().all(|r| r.prismatic_beyond);
+                            if lone || exact {
+                                self.objects.solver_mut(id)?.base_mut().rollover_proof =
+                                    RolloverProof::ClosedForm;
+                            }
+                            closed
+                        } else {
+                            rolled
+                        }
+                    } else {
+                        rolled
+                    }
+                } else {
+                    rolled
+                }
             };
             if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
                 if let Some(pair) = ignored(crossed_contacts(
@@ -1482,7 +1514,7 @@ fn rolled_end_unbuilt(
     // a side so placed whose rail lies past its face all along the edge
     let saved = solver.base().clone();
     let off = ignored(sides_wholly_off(
-        k, target, solver, inputs, false, false, tangency,
+        k, target, solver, inputs, false, false, false, tangency,
     ));
     *solver.base_mut() = saved.clone();
     let Some(Some(sides)) = off? else {
@@ -1510,7 +1542,7 @@ fn rolled_end_unbuilt(
             seam_split: inputs.seam_split,
         };
         let off = ignored(sides_wholly_off(
-            k, target, solver, &trial, false, false, tangency,
+            k, target, solver, &trial, false, false, false, tangency,
         ));
         *solver.base_mut() = saved.clone();
         let rolls = matches!(off?, Some(Some(ref s)) if s.wholly_off.get(rail) == Some(&true));
@@ -1561,6 +1593,7 @@ fn rails_wholly_past(
     joints: &[VertexId],
     kept: &mut bool,
     onto_edge_only: bool,
+    from_closed: bool,
     alone: bool,
     tangency: &mut Tangency,
 ) -> Result<([Option<Rollover>; 2], bool)> {
@@ -1573,6 +1606,7 @@ fn rails_wholly_past(
         solver,
         inputs,
         onto_edge_only,
+        from_closed,
         alone,
         tangency,
     ));
@@ -1604,8 +1638,6 @@ fn rails_wholly_past(
         if sides.wholly_off.get(rail) != Some(&true) {
             continue;
         }
-        // the first edge that carries the ball, though it reaches over another edge there
-        let mut reaches_over: Option<Rollover> = None;
         for &rollover in found {
             let mut trial = none;
             if let Some(side) = trial.get_mut(rail) {
@@ -1620,26 +1652,29 @@ fn rails_wholly_past(
                 continue;
             }
             // a ball may lie on more than one edge of the face: on the end of a slot from beside
-            // it, and on the slot's far side, as well as on the side next to the round (#43680)
+            // it, and on the slot's far side, as well as on the side next to the round (#43680).
+            // Never pick an edge that reaches over a nearer convex sharp edge.
             if rollover.onto_edge
                 && reaches_over_an_edge(k, on, solver, inputs, &sides, trial, rail)?
             {
-                reaches_over = reaches_over.or(Some(rollover));
                 continue;
             }
             *slot = Some(rollover);
             break;
         }
-        if slot.is_none() {
-            *slot = reaches_over;
-        }
     }
     // a side whose trial failed with the other side on its own face, tried again with the other
-    // side rolled as its trial found: past a tangent seam the ball's contact on one side moves
-    // with the face the other side rolls on, so a side rolls over only with the other
-    // ([`crate::blend::contact_crossings`] splits the edge where both contacts are on their
-    // faces beyond). Only for such a piece (`inputs.seam_split`)
-    if inputs.seam_split && out.iter().filter(|r| r.is_some()).count() == 1 {
+    // side rolled as its trial found:
+    // - past a tangent seam (`inputs.seam_split`), the ball's contact on one side moves with the
+    //   face the other side rolls on, so a side rolls over only with the other;
+    // - when the other side rolled onto a sharp edge (e.g. a slot's near rim), the ball's contact
+    //   on this side drops back onto a smooth coplanar split piece of this face (e.g. a split rib
+    //   wall whose upper piece holds the reduced wall contact, tangency-labs/solidcraft#44096).
+    let retry_split_beside_sharp = out.iter().flatten().any(|r| r.onto_edge)
+        && out.iter().filter(|r| r.is_some()).count() == 1;
+    if (inputs.seam_split || retry_split_beside_sharp)
+        && out.iter().filter(|r| r.is_some()).count() == 1
+    {
         for rail in 0..2 {
             if out.get(rail).is_some_and(Option::is_some)
                 || sides.wholly_off.get(rail) != Some(&true)
@@ -1650,6 +1685,9 @@ fn rails_wholly_past(
                 continue;
             };
             for &rollover in found {
+                if !inputs.seam_split && rollover.onto_edge {
+                    continue;
+                }
                 let mut trial = out;
                 if let Some(side) = trial.get_mut(rail) {
                     *side = Some(rollover);
@@ -1677,19 +1715,21 @@ fn rails_wholly_past(
         };
         if !carried(k, on, solver, inputs, &sides, out, true)? {
             // a side rolled onto a sharp edge beside the other side's whole face is not rolled
-            // where, the other side on its own edge, the ball is back on that side's own face: a
-            // foot's round a little larger than its post is high hangs past the post's top edge
-            // beside the whole floor, but resting on the rim of a narrow ledge the ball touches
-            // the post below its top. The other side rolls alone. A coaxial ledge is asked below.
-            let mut back = [false; 2];
+            // where, the other side on its own edge, the ball is back on that side's own face
+            // (or one of its coplanar smooth split pieces): a foot's round a little larger than
+            // its post is high hangs past the post's top edge beside the whole floor, but resting
+            // on the rim of a narrow ledge the ball touches the post below its top. The other side
+            // rolls alone (or with the split piece). A coaxial ledge is asked below.
+            let mut back = [BackOn::No; 2];
             for (rail, slot) in back.iter_mut().enumerate() {
                 let (mut own, mut other) = (none, out);
                 if let (Some(own), Some(other)) = (own.get_mut(rail), other.get_mut(rail)) {
                     *own = other.take();
                 }
-                *slot = out.iter().flatten().all(|r| r.onto_edge)
+                if out.iter().flatten().all(|r| r.onto_edge)
                     && !rolls_off_coaxial_ledge(target, inputs, &own)?
-                    && back_on_face(
+                {
+                    *slot = back_on_face(
                         k,
                         copy_of(&mut copy, target)?,
                         solver,
@@ -1698,11 +1738,14 @@ fn rails_wholly_past(
                         other,
                         rail,
                     )?;
+                }
             }
-            if back.iter().filter(|b| **b).count() == 1 {
+            if back.iter().filter(|b| !matches!(b, BackOn::No)).count() == 1 {
                 for (slot, back) in out.iter_mut().zip(back) {
-                    if back {
-                        *slot = None;
+                    match back {
+                        BackOn::Own => *slot = None,
+                        BackOn::Split(r) => *slot = Some(r),
+                        BackOn::No => {}
                     }
                 }
                 return Ok((out, sides.past_a_wall));
@@ -1856,6 +1899,10 @@ struct Sides {
     /// Whether only rolls onto an edge were looked for: a lone round the closed form leaves
     /// unrolled, with a sharp far edge ([`sharp_far_edge`]).
     onto_edge_only: bool,
+    /// Whether the closed-form straight-edge rollover decided this round (including when a face
+    /// is split into coplanar pieces, so a single sharp-edge roll keeps the same zero margin off
+    /// the face it rolls off as an unsplit face).
+    from_closed: bool,
     /// Whether each side may roll onto a sharp far edge, so its contact is read past its
     /// base's domain ([`is_ball_at`]).
     onto: [bool; 2],
@@ -1891,9 +1938,133 @@ fn own_edge_concave(k: &Kernel, target: &mut Brep, inputs: &Inputs) -> Result<bo
     Ok(edge_bounds_material(target, inputs.edge)? && is_concave_edge(k, target, inputs.edge)?)
 }
 
-/// Whether a face of `inputs` has a sharp convex far edge the round may roll onto: a
-/// non-tangent edge with a face beyond, convex as seen from the round ([`convex_far_edge`]),
-/// for a concave round only.
+/// Whether every rolled face in `closed` lies in the same plane as its original picked face
+/// (a coplanar split piece, not a curved face or angled face such as a top round).
+fn closed_rolls_only_coplanar_splits(
+    target: &Brep,
+    inputs: &Inputs,
+    closed: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    let tol = target.tolerance().max(1e-6);
+    for (rail, rolled) in closed.iter().enumerate() {
+        let Some(r) = rolled else {
+            continue;
+        };
+        let Some(&orig_face) = inputs.faces.get(rail) else {
+            return Ok(false);
+        };
+        let (Some(Support::Plane(o0, n0)), Some(Support::Plane(o1, n1))) =
+            (support_of(target, orig_face)?, support_of(target, r.face)?)
+        else {
+            return Ok(false);
+        };
+        if n0.dot(n1).abs() < 1.0 - 1e-6 || (o1 - o0).dot(n0).abs() > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Coplanar planar split pieces reachable from `face` across smooth (G1) edges, each with
+/// `(piece_face, entry_edge, opposite_normals_relative_to_face)`. Empty for non-planar faces or
+/// unsplit faces.
+fn coplanar_split_pieces(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    tangency_tol: f64,
+    tangency: &mut Tangency,
+) -> Result<Vec<(FaceId, EdgeId, bool)>> {
+    let Some(Support::Plane(o0, n0)) = support_of(target, face)? else {
+        return Ok(Vec::new());
+    };
+    let tol = target.tolerance();
+    let mut visited = vec![face];
+    let mut out: Vec<(FaceId, EdgeId, bool)> = Vec::new();
+    let mut queue: Vec<(FaceId, bool)> = vec![(face, false)];
+    while let Some((cur, cur_opp)) = queue.pop() {
+        if out.len() >= 64 {
+            break;
+        }
+        let edges = face_p4::edges(target, cur, None, false, None)?;
+        for e in edges {
+            let Some((tangent, opp)) = tangency_of(k, target, e, tangency_tol, tangency)? else {
+                continue;
+            };
+            if !tangent {
+                continue;
+            }
+            let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != cur) else {
+                continue;
+            };
+            if visited.contains(&beyond) {
+                continue;
+            }
+            let Some(Support::Plane(o1, n1)) = support_of(target, beyond)? else {
+                continue;
+            };
+            if n0.cross(n1).length() > 1e-6 || (o1 - o0).dot(n0).abs() > tol {
+                continue;
+            }
+            visited.push(beyond);
+            let next_opp = cur_opp != opp;
+            out.push((beyond, e, next_opp));
+            queue.push((beyond, next_opp));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the straight path in the section plane at `t` on `curve` from the round's own edge
+/// (`at`) out to `contact` crosses a sharp convex candidate edge strictly before `contact`
+/// (tangency-labs/solidcraft#44096: e.g. a ball whose contact lands back on the floor on the far
+/// side of a slot). Edges lying wholly in the section plane are ignored so end-cap boundaries do
+/// not trigger at the edge's ends.
+fn contact_crosses_sharp_edge(
+    k: &Kernel,
+    target: &Brep,
+    curve: &Curve,
+    t: f64,
+    contact: Point3,
+    candidates: &[Rollover],
+    tol: f64,
+) -> Result<bool> {
+    let derivatives = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&at), Some(&along)) = (derivatives.first(), derivatives.get(1)) else {
+        return Ok(false);
+    };
+    let Ok(along) = along.unitize() else {
+        return Ok(false);
+    };
+    let out = contact - at;
+    let out = out - along * out.dot(along);
+    let far = out.length();
+    if !far.is_finite() || far <= tol {
+        return Ok(false);
+    }
+    for r in candidates.iter().filter(|r| r.onto_edge) {
+        let Some(edge_curve) = edge::evaluation_curve(target, r.edge)? else {
+            continue;
+        };
+        let ivl = edge::interval(target, r.edge)?;
+        let p0 = edge_curve.evaluate_point(k, ivl.min())?;
+        let p1 = edge_curve.evaluate_point(k, ivl.max())?;
+        if (p0 - at).dot(along).abs() <= tol && (p1 - at).dot(along).abs() <= tol {
+            continue;
+        }
+        for p in curve_plane_crossings(k, &edge_curve, &ivl, at, along, tol)? {
+            let to = p - at;
+            if to.dot(out) > tol * far && to.length() < far - tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a face of `inputs` (or a coplanar planar split piece of it) has a sharp convex far
+/// edge the round may roll onto: a non-tangent edge with a face beyond, convex as seen from the
+/// round ([`convex_far_edge`]), for a concave round only.
 ///
 /// # Errors
 /// Those of the topology queries and the tangency and convexity tests.
@@ -1905,27 +2076,35 @@ fn sharp_far_edge(
 ) -> Result<bool> {
     // its tests build edge uses' UV trims, which a round that does not roll leaves as they were:
     // asked on the pass's copy
-    let target = tangency.concavity_copy(k, target)?;
-    if !own_edge_concave(k, target, inputs)? {
+    let mut copy = target.clone_standing_for_self()?;
+    if !own_edge_concave(k, &mut copy, inputs)? {
         return Ok(false);
     }
     for &face in &inputs.faces {
-        for e in face_p4::edges(target, face, None, false, None)? {
-            if e == inputs.edge {
-                continue;
-            }
-            let Some((tangent, _)) = ignored(test_manifold_tangent_rollover(
-                k,
-                target,
-                e,
-                inputs.tangency,
-            ))?
-            else {
-                continue;
-            };
-            let has_beyond = edge::faces(target, e, None)?.iter().any(|&f| f != face);
-            if !tangent && has_beyond && convex_far_edge(k, target, e)? {
-                return Ok(true);
+        let mut faces_to_check = vec![face];
+        for (piece, _, _) in coplanar_split_pieces(k, &mut copy, face, inputs.tangency, tangency)? {
+            faces_to_check.push(piece);
+        }
+        for check_face in faces_to_check {
+            for e in face_p4::edges(&copy, check_face, None, false, None)? {
+                if e == inputs.edge {
+                    continue;
+                }
+                let Some((tangent, _)) = ignored(test_manifold_tangent_rollover(
+                    k,
+                    &mut copy,
+                    e,
+                    inputs.tangency,
+                ))?
+                else {
+                    continue;
+                };
+                let has_beyond = edge::faces(&copy, e, None)?
+                    .iter()
+                    .any(|&f| f != check_face);
+                if !tangent && has_beyond && convex_far_edge(k, &mut copy, e)? {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -1939,12 +2118,14 @@ fn sharp_far_edge(
 ///
 /// # Errors
 /// Those of the section solves, the classifications and the topology queries.
+#[allow(clippy::too_many_arguments)]
 fn sides_wholly_off(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    from_closed: bool,
     alone: bool,
     tangency: &mut Tangency,
 ) -> Result<Option<Sides>> {
@@ -2034,6 +2215,75 @@ fn sides_wholly_off(
             });
         }
     }
+    // (tangency-labs/solidcraft#44096) For a concave circular round, a planar face split across
+    // smooth edges can continue across one or more coplanar pieces before meeting a sharp convex
+    // far edge (such as a slot's near rim). Add those coplanar pieces as smooth candidates (tried
+    // first) and their sharp convex far edges as sharp candidates (tried if no smooth piece
+    // carries the ball).
+    let mut has_coplanar_split = [false; 2];
+    if !inputs.not_circular && concave != Some(false) {
+        let mut own = concave;
+        for ((found, &face), has_split) in candidates
+            .iter_mut()
+            .zip(&inputs.faces)
+            .zip(&mut has_coplanar_split)
+        {
+            let pieces = coplanar_split_pieces(k, target, face, inputs.tangency, tangency)?;
+            if pieces.is_empty() {
+                continue;
+            }
+            let ccopy = tangency.concavity_copy(k, target)?;
+            let is_concave = match own {
+                Some(c) => c,
+                None => *own.insert(own_edge_concave(k, ccopy, inputs)?),
+            };
+            if !is_concave {
+                break;
+            }
+            *has_split = true;
+            for &(piece, entry_edge, opp) in &pieces {
+                if !found.iter().any(|r| !r.onto_edge && r.face == piece) {
+                    found.push(Rollover {
+                        edge: entry_edge,
+                        face: piece,
+                        opposite_normals: opp,
+                        prismatic_beyond: false,
+                        onto_edge: false,
+                    });
+                }
+            }
+            for &(piece, _, _) in &pieces {
+                let piece_edges = face_p4::edges(ccopy, piece, None, false, None)?;
+                for e in piece_edges {
+                    if e == inputs.edge || found.iter().any(|r| r.onto_edge && r.edge == e) {
+                        continue;
+                    }
+                    let Some((tangent, _)) =
+                        ignored(test_manifold_tangent_rollover(k, ccopy, e, inputs.tangency))?
+                    else {
+                        continue;
+                    };
+                    if tangent {
+                        continue;
+                    }
+                    let Some(&beyond) = edge::faces(ccopy, e, None)?.iter().find(|&&f| f != piece)
+                    else {
+                        continue;
+                    };
+                    if !convex_far_edge(k, ccopy, e)? {
+                        continue;
+                    }
+                    found.push(Rollover {
+                        edge: e,
+                        face: beyond,
+                        opposite_normals: false,
+                        prismatic_beyond: false,
+                        onto_edge: true,
+                    });
+                }
+            }
+        }
+    }
     // where the round's own edge turns within the tangency, a piece of a split edge has smooth
     // edges that lead to its own other face: the edge's other pieces, and those of a face beyond.
     // Its two contacts lie on either side of that crease, so neither rolls onto the other's face
@@ -2092,12 +2342,18 @@ fn sides_wholly_off(
             }
         }
     }
-    // a face with a smooth far edge rolls over it; a sharp one is rolled onto only where it has none
-    for found in &mut candidates {
+    // a face with a smooth far edge rolls over it; a sharp one is rolled onto only where it has
+    // none, except across coplanar split pieces where smooth pieces are tried first and their
+    // sharp far edges remain available if the ball runs past the split pieces too.
+    for (found, &has_split) in candidates.iter_mut().zip(&has_coplanar_split) {
         if onto_edge_only {
             found.retain(|r| r.onto_edge);
-        } else if found.iter().any(|r| !r.onto_edge) {
+        } else if !has_split && found.iter().any(|r| !r.onto_edge) {
             found.retain(|r| !r.onto_edge);
+        } else if has_split {
+            // Keep smooth candidates before sharp candidates so landing on a coplanar split piece
+            // is always preferred over rolling onto a sharp edge.
+            found.sort_by_key(|r| r.onto_edge);
         }
     }
     if candidates.iter().all(Vec::is_empty) {
@@ -2222,7 +2478,28 @@ fn sides_wholly_off(
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         section.uv_pos(side_of(rail)),
                     )?;
-                *off_face = off(cl) || on_far_edge;
+                let crosses_sharp = if !off(cl) && !on_far_edge && onto.get(rail) == Some(&true) {
+                    if let Some(slot) = solver.base().surface(rail)? {
+                        let contact = slot
+                            .surface
+                            .surface
+                            .base_point_extending_for_call(k, section.uv_pos(side_of(rail)))?;
+                        contact_crosses_sharp_edge(
+                            k,
+                            on,
+                            &curve,
+                            t,
+                            contact,
+                            candidates.get(rail).map_or(&[][..], Vec::as_slice),
+                            tolerance,
+                        )?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                *off_face = off(cl) || on_far_edge || crosses_sharp;
             }
         }
         if wholly_off.iter().all(|&w| !w) {
@@ -2259,6 +2536,7 @@ fn sides_wholly_off(
         candidates,
         wholly_off,
         onto_edge_only,
+        from_closed,
         onto,
         past_a_wall,
     }))
@@ -2441,9 +2719,20 @@ fn carried(
     Ok(trial?.unwrap_or(false))
 }
 
+/// Where the ball lands on `rail` when the other side rolls onto its sharp edge ([`back_on_face`]).
+#[derive(Clone, Copy)]
+enum BackOn {
+    /// Still off both the own face and its smooth coplanar split pieces.
+    No,
+    /// Back on the rail's own face.
+    Own,
+    /// Back on a smooth coplanar split piece of the rail's own face.
+    Split(Rollover),
+}
+
 /// Whether the ball, the other side rolled onto its edge as `other` says, touches the own face of
-/// rail `rail` at every one of `sides`'s sections. A trial that fails is not back ([`ignored`]). The
-/// solver is as before after.
+/// rail `rail` (or one of its smooth coplanar split pieces) at every one of `sides`'s sections.
+/// A trial that fails is not back ([`ignored`]). The solver is as before after.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -2456,13 +2745,13 @@ fn back_on_face(
     sides: &Sides,
     other: [Option<Rollover>; 2],
     rail: usize,
-) -> Result<bool> {
+) -> Result<BackOn> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
     let trial = ignored((|| {
         if !carried_rolled(k, target, solver, inputs, sides, other, true)? {
-            return Ok(false);
+            return Ok(BackOn::No);
         }
         // (`carried_rolled` leaves the solver rolled)
         let mut past = sides.onto;
@@ -2483,21 +2772,39 @@ fn back_on_face(
                 inputs.seam_split,
             )?,
         ) else {
-            return Ok(false);
+            return Ok(BackOn::No);
         };
         let tolerance = target.tolerance();
-        for ball in &balls {
-            let uv = ball.uv_pos(side_of(rail));
-            if off(classify(k, target, face, uv, tolerance)?) {
+        let on_own = balls.iter().try_fold(true, |acc, ball| -> Result<bool> {
+            if !acc {
                 return Ok(false);
             }
+            let uv = ball.uv_pos(side_of(rail));
+            Ok(!off(classify(k, target, face, uv, tolerance)?))
+        })?;
+        if on_own {
+            return Ok(BackOn::Own);
         }
-        Ok(true)
+        if let Some(cands) = sides.candidates.get(rail) {
+            for &split in cands.iter().filter(|r| !r.onto_edge) {
+                let mut pair = other;
+                if let Some(slot) = pair.get_mut(rail) {
+                    *slot = Some(split);
+                }
+                solver.base_mut().set_offsets_data(&saved)?;
+                solver.base_mut().rolled_faces = saved_rolled;
+                solver.base_mut().rolled_edges = saved_edges;
+                if carried_rolled(k, target, solver, inputs, sides, pair, true)? {
+                    return Ok(BackOn::Split(split));
+                }
+            }
+        }
+        Ok(BackOn::No)
     })());
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
-    Ok(trial?.unwrap_or(false))
+    Ok(trial?.unwrap_or(BackOn::No))
 }
 
 /// Whether the ball that rail `rail` rolls onto an edge as `trial` says ([`carried`]) reaches over
@@ -2666,10 +2973,14 @@ fn edge_pipe_support(
     rail: usize,
     rollover: Rollover,
 ) -> Result<Option<EdgeSupport>> {
-    let (Some(&offset), Some(&rolled_off)) = (inputs.offsets.get(rail), inputs.faces.get(rail))
+    let (Some(&offset), Some(&orig_face)) = (inputs.offsets.get(rail), inputs.faces.get(rail))
     else {
         return Ok(None);
     };
+    let rolled_off = edge::faces(target, rollover.edge, None)?
+        .into_iter()
+        .find(|&f| f != rollover.face)
+        .unwrap_or(orig_face);
     // proved at the edge's first use, whichever side that lies on, as before rides (#16948) had
     // the proof at the void's side: this roll and what it leaves to other constructions stay
     let Some(proved_at) = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?
@@ -2838,18 +3149,19 @@ fn carried_rolled(
     // only just too large for the wall, and the caller then built the round on the wall carried on,
     // up to a ledge beside its edge.
     let one_edge = rollovers.iter().flatten().count() == 1;
+    let one_sharp = rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 1;
     let ledge = one_edge
         && !sides.onto_edge_only
         && slight
         && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
-    let off_its_face = one_edge && (sides.onto_edge_only || ledge);
+    let off_its_face =
+        (one_edge && (sides.onto_edge_only || ledge)) || (one_sharp && sides.from_closed);
     let slight = slight
-        && one_edge
+        && one_sharp
         && !sides.onto_edge_only
-        && rollovers.iter().flatten().any(|r| r.onto_edge)
         && !ends_at_own_end(target, inputs, &rollovers)?
         && (ledge || !other_side_wholly_off(k, target, inputs, &rollovers, &rolled)?);
-    let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
+    let fan_margin = if (one_edge && sides.onto_edge_only) || slight || off_its_face {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
@@ -2910,8 +3222,12 @@ fn carried_rolled(
                 // the ball is held to the faces' own normals at its contact instead; a torus's
                 // or a cylinder's fan is the faces' all along
                 let (n0, n1) = if *swept {
-                    let n0 = match inputs.faces.get(rail) {
-                        Some(&rolled_off) => outward_normal_near(k, target, rolled_off, contact)?,
+                    let rolled_off = edge::faces(target, rollover.edge, None)?
+                        .into_iter()
+                        .find(|&f| f != rollover.face)
+                        .or_else(|| inputs.faces.get(rail).copied());
+                    let n0 = match rolled_off {
+                        Some(rolled_off) => outward_normal_near(k, target, rolled_off, contact)?,
                         None => None,
                     };
                     let n1 = outward_normal_near(k, target, rollover.face, contact)?;
@@ -2927,9 +3243,17 @@ fn carried_rolled(
                 };
                 let centre =
                     crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-                let off = match inputs.faces.get(rail) {
-                    Some(&face) if off_its_face => outward_normal_near(k, target, face, contact)?,
-                    _ => None,
+                let off = if off_its_face {
+                    let rolled_off = edge::faces(target, rollover.edge, None)?
+                        .into_iter()
+                        .find(|&f| f != rollover.face)
+                        .or_else(|| inputs.faces.get(rail).copied());
+                    match rolled_off {
+                        Some(face) => outward_normal_near(k, target, face, contact)?,
+                        None => None,
+                    }
+                } else {
+                    None
                 };
                 let held = match off {
                     Some(off) => {
@@ -2955,6 +3279,26 @@ fn carried_rolled(
                     .unwrap_or(false)
             {
                 return Ok(false);
+            }
+            if let Some(cands) = sides.candidates.get(rail) {
+                if cands.iter().any(|r| r.onto_edge) {
+                    if let (Some(slot), Some(&t)) =
+                        (solver.base().surface(rail)?, sides.ts.get(index))
+                    {
+                        let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                        if contact_crosses_sharp_edge(
+                            k,
+                            target,
+                            &sides.curve,
+                            t,
+                            contact,
+                            cands,
+                            tolerance,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
             }
         }
     }

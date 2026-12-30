@@ -12592,3 +12592,275 @@ mod round_consumes_small_arc {
         }
     }
 }
+
+/// tangency-labs/solidcraft#44096: a round at a rib's foot beside a slot must end on the slot's
+/// near edge (or refuse with a message) even when the floor or wall is split across smooth edges,
+/// when the radius reaches past the slot's far edge, or when the radius exceeds both the rib
+/// height and the slot distance.
+#[test]
+fn a_foot_round_beside_a_slot_stops_at_the_slot_across_split_faces_and_past_slot() {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface as RecordSurface;
+    struct FootSlotCase<'a> {
+        label: &'a str,
+        rib_h: f64,
+        slot_near: f64,
+        r: f64,
+        f_splits: &'a [f64],
+        w_splits: &'a [f64],
+        pick: [f64; 3],
+        want: f64,
+    }
+    fixes();
+
+    let bar = |y: f64, depth: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| {
+        let at = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| [x, y, z]);
+        let profile: Vec<Curve> = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, -1.0, 0.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let build_part =
+        |rib_h: f64, slot_near: f64, slot_far: f64, floor_splits: &[f64], wall_splits: &[f64]| {
+            let mut b = bar(0.0, 120.0, [-200.0, 200.0], [0.0, 90.0]);
+            for slot in [[slot_near, slot_far], [-40.0 - slot_far, -40.0 - slot_near]] {
+                b = boolean(b, bar(30.0, 80.0, slot, [-10.0, 60.0]), BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let rib = bar(rib_h, rib_h + 5.0, [-40.0, 0.0], [20.0, 50.0]);
+            b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+            for &sx in floor_splits {
+                let (_, order) = b.to_record().unwrap();
+                let probe = if sx >= 0.0 {
+                    [sx - 0.5, 0.0, 35.0]
+                } else {
+                    [sx + 0.5, 0.0, 35.0]
+                };
+                let floor = b.face_at(&order, probe, 1e-6).unwrap().unwrap();
+                let cut = Tool {
+                    surface: RecordSurface::Plane {
+                        origin: [sx, 0.0, 0.0],
+                        u_axis: [0.0, 1.0, 0.0],
+                        v_axis: [0.0, 0.0, 1.0],
+                    },
+                    domain: [[-200.0, 200.0], [-200.0, 200.0]],
+                };
+                b = split_faces(&b, &order, &[floor], &[cut])
+                    .unwrap()
+                    .unwrap()
+                    .0;
+            }
+            for &sy in wall_splits {
+                let (_, order) = b.to_record().unwrap();
+                let wall = b
+                    .face_at(&order, [0.0, sy - 0.5, 35.0], 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let cut = Tool {
+                    surface: RecordSurface::Plane {
+                        origin: [0.0, sy, 0.0],
+                        u_axis: [1.0, 0.0, 0.0],
+                        v_axis: [0.0, 0.0, 1.0],
+                    },
+                    domain: [[-200.0, 200.0], [-200.0, 200.0]],
+                };
+                b = split_faces(&b, &order, &[wall], &[cut]).unwrap().unwrap().0;
+            }
+            b
+        };
+
+    // Closed-form added volume for a round of radius `r` touching one flat face and the sharp
+    // edge `w` away on the other face, length 30.
+    let on_edge = |w: f64, r: f64| {
+        let past = r - w;
+        let up = (r * r - past * past).sqrt();
+        let disc = 0.5 * (r * r * (PI / 2.0 - det::asin(past / r)) - past * up);
+        30.0 * (w * up - disc)
+    };
+    let quarter = |r: f64| 30.0 * r * r * (1.0 - PI / 4.0);
+
+    // Exact build cases covering rows 1–4 plus double splits, left foot, just past slot, and
+    // landing before the slot.
+    let build_cases = [
+        FootSlotCase {
+            label: "unsplit baseline",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 1: floor split at 15",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[15.0],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 1: double floor split 8 & 18",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[8.0, 18.0],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 1: left foot floor split at -55",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[-55.0],
+            w_splits: &[],
+            pick: [-40.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 1: floor split 15, just past slot r=25.1",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 25.1,
+            f_splits: &[15.0],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 25.1),
+        },
+        FootSlotCase {
+            label: "row 1: floor split 15, before slot r=20",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 20.0,
+            f_splits: &[15.0],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: quarter(20.0),
+        },
+        FootSlotCase {
+            label: "row 2: floor split 15 + wall split 15",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[15.0],
+            w_splits: &[15.0],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 2: rib_h=34, wall split 10 + floor split 15",
+            rib_h: 34.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[15.0],
+            w_splits: &[10.0],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 3: wall split 15, floor whole",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[],
+            w_splits: &[15.0],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 35.0),
+        },
+        FootSlotCase {
+            label: "row 4: unsplit, r=72 past slot far edge 69",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 72.0,
+            f_splits: &[],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 72.0),
+        },
+        FootSlotCase {
+            label: "row 1+4: floor split 15, r=72 past slot far 69",
+            rib_h: 80.0,
+            slot_near: 25.0,
+            r: 72.0,
+            f_splits: &[15.0],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(25.0, 72.0),
+        },
+        FootSlotCase {
+            label: "row 5b: rib_h=10, r=35 lands before slot",
+            rib_h: 10.0,
+            slot_near: 25.0,
+            r: 35.0,
+            f_splits: &[],
+            w_splits: &[],
+            pick: [0.0, 0.0, 35.0],
+            want: on_edge(10.0, 35.0),
+        },
+    ];
+    for FootSlotCase {
+        label,
+        rib_h,
+        slot_near,
+        r,
+        f_splits,
+        w_splits,
+        pick,
+        want,
+    } in build_cases
+    {
+        let b = build_part(rib_h, slot_near, 69.0, f_splits, w_splits);
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, pick);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        let added = b.volume(1e-9).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-4 * want,
+            "{label}: added {added:.4}, want {want:.4}"
+        );
+    }
+
+    // Row 5 (and split Row 2+5): rib_h=20, slot_near=25, r=35 — the round on the rib's top edge
+    // reaches x = sqrt(35^2 - 15^2) = 31.62 > 25 (past the slot) and the round on the slot's near
+    // edge reaches y = sqrt(35^2 - 10^2) = 33.54 > 20 (past the rib's top). Must refuse cleanly
+    // without modifying the body.
+    for (label, f_splits, w_splits) in [
+        ("row 5: unsplit rib_h=20 r=35", &[][..], &[][..]),
+        (
+            "row 2+5: split floor 15 + wall 10 rib_h=20 r=35",
+            &[15.0][..],
+            &[10.0][..],
+        ),
+    ] {
+        let b = build_part(20.0, 25.0, 69.0, f_splits, w_splits);
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, [0.0, 0.0, 35.0]);
+        let err = blend(&b, Blend::Round, &[foot], &[35.0], &[], Corners::Filled)
+            .expect_err(&format!("{label}: must refuse"));
+        assert!(
+            matches!(err, Error::TooLarge { .. }),
+            "{label}: expected TooLarge, got {err:?}"
+        );
+        assert!((b.volume(1e-9).unwrap() - before).abs() < 1e-9);
+    }
+}
