@@ -3,7 +3,9 @@
 
 use cad_geom::det::DetMath;
 #[cfg(feature = "solidcore")]
-use solidcraft_geom::MeshGeom;
+use cad_values::Vec3;
+#[cfg(feature = "solidcore")]
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -944,4 +946,72 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_with_certify_off() {
             assert_eq!(made, shells);
         }
     });
+}
+
+/// A cone read back from a STEP file and moved by 1 m has the normals of a cone up to its tip. All of a
+/// cone's lie at one angle to its base, so against the base's normal every one is 1 (the base) or
+/// `-r / sqrt(r² + h²)`. The file's first knot is a rounding below the tip's parameter, so the tip was
+/// taken for a point like any other, and its normals pointed up to 179 degrees off.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_cone_from_step_keeps_its_tip_s_normals_when_moved() {
+    let (r, h) = (1.5f64, 2.1f64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cone.step");
+    let mut made = script(json!([{"command": "solid.cone", "params": {"radius": r, "height": h, "body_name": "Cone"}}]));
+    run(&mut made, "solid.move", json!({"bodies": ["Cone"], "axis": [1, 2, 0.5], "origin": [0, 0, 0], "angle": "37 deg"}));
+    run(&mut made, "file.export", json!({"path": path}));
+    for to in [[0.0, 0.0, 0.0], [140.0, -990.0, 30.0], [14000.0, -99000.0, 300.0]] {
+        let mut s = script(json!([{"command": "file.insert_step", "params": {"path": path}}]));
+        let body = s.model.state().bodies[0].name.clone();
+        run(&mut s, "solid.move", json!({"bodies": [body], "translate": to, "axis": [0.3, 1, 0.2], "origin": [0, 0, 0], "angle": "33 deg"}));
+        let mesh = s.model.state().bodies[0].mesh();
+        // The base is the one flat face: its corners share their normal.
+        let flat = |t: &&[u32; 3]| t.windows(2).all(|c| mesh.normals[c[0] as usize].dist(mesh.normals[c[1] as usize]) < 1e-12);
+        let base = mesh.normals[mesh.triangles.iter().find(flat).unwrap()[0] as usize];
+        let wall = -r / (r * r + h * h).sqrt();
+        let (mut on_base, mut on_wall) = (0, 0);
+        for (p, n) in mesh.positions.iter().zip(&mesh.normals) {
+            let along = n.dot(base);
+            on_base += usize::from((along - 1.0).abs() < 1e-9);
+            on_wall += usize::from((along - wall).abs() < 1e-6);
+            assert!((along - 1.0).abs() < 1e-9 || (along - wall).abs() < 1e-6, "moved by {to:?}: {n:?} at {p:?}, {along} along the base's");
+        }
+        assert!(on_base > 8 && on_wall > 8, "{on_base} on the base, {on_wall} on the wall");
+    }
+}
+
+/// A fillet weld with a tapered or a rounded end that is built 100 m from the origin is shaded as the
+/// same weld at the origin: each normal of its display mesh is one that the near one has there. The
+/// bead's end runs to a point at the web's corner. So far out a node lies only to 1e-11 mm on it, and
+/// its normals pointed up to 90 degrees off. (A corner is built to 1e-6 mm, which over a bead of some
+/// millimetres turns a normal by less than 1e-5.)
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_bead_s_tip_is_shaded_alike_100_m_from_the_origin() {
+    let bead = |ends: &str, [x, y, z]: [f64; 3]| {
+        let s = script(json!([
+            {"command": "solid.box", "params": {"corner": [x - 40.0, y - 30.0, z], "length": 80, "width": 60, "height": 8, "operation": "new", "body_name": "Base"}},
+            {"command": "solid.box", "params": {"corner": [x - 25.0, y - 4.0, z + 8.0], "length": 50, "width": 8, "height": 30, "operation": "new", "body_name": "Web"}},
+            {"command": "weld.create", "params": {"weld_type": "fillet", "size": {"z": 6}, "size_by_leg": true, "ends": ends,
+                "picks": {"line": [{"body": "Web", "index": 9, "edge": [x, y - 4.0, z + 8.0]}]}}},
+            {"command": "weld.to_bodies", "params": {}}
+        ]));
+        let state = s.model.state();
+        state.bodies.iter().find(|b| b.name.starts_with("W1")).unwrap().mesh()
+    };
+    let away = [14000.0, -99000.0, 300.0];
+    for ends in ["tapered", "rounded"] {
+        let (near, far) = (bead(ends, [0.0; 3]), bead(ends, away));
+        assert_eq!(near.normals.len(), far.normals.len(), "{ends}");
+        let tip = Vec3::new(25.0, -4.0, 8.0);
+        let mut at_tip = 0;
+        for (p, n) in far.positions.iter().zip(&far.normals) {
+            let q = *p - Vec3::from(away);
+            at_tip += usize::from(q.dist(tip) < 1e-6);
+            let same = near.positions.iter().zip(&near.normals).any(|(a, m)| a.dist(q) < 1e-6 && m.dist(*n) < 1e-5);
+            assert!(same, "{ends}: {n:?} at {q:?} is no normal of the weld at the origin");
+        }
+        assert!(at_tip > 4, "{ends}: {at_tip} corners at the tip");
+    }
 }

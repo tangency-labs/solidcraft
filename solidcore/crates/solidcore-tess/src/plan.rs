@@ -260,27 +260,43 @@ impl TessPlan {
         // there, not meshed with a normal made up for it. Its pole nodes have their own rule
         // in [`TessPlan::evaluate`] ([`crate::pole::apply`]).
         let mut failure: Option<String> = None;
+        let mut mid: Option<[f64; 2]> = None;
         for (k, uv) in f.uv.iter().enumerate() {
             let (p, n) = match surface {
                 Some(s) => {
-                    if let Some(pn) = s.regular(uv[0], uv[1]) {
-                        pn
-                    } else {
-                        let ks = kernel.get_or_insert_with(|| crate::mesher::poles::kernel_form(s));
-                        match ks.eval(uv[0], uv[1]) {
-                            Ok(pn) => solidcore_convert::record_pair(pn),
-                            Err(e) => {
-                                if failure.is_none()
-                                    && !f.poles.iter().any(|p| p.node as usize == k)
-                                {
-                                    failure = Some(format!(
-                                        "node {k} at ({}, {}): {}",
-                                        uv[0],
-                                        uv[1],
-                                        crate::eval_message(e)
-                                    ));
+                    let (regular, reach) = s.regular_within(uv[0], uv[1]);
+                    match regular {
+                        Some(pn) if reach == 0.0 => pn,
+                        regular => {
+                            let ks =
+                                kernel.get_or_insert_with(|| crate::mesher::poles::kernel_form(s));
+                            // A pole as far as the coordinates tell; any other node keeps the
+                            // normal it had, and each node its point.
+                            let mid = *mid.get_or_insert_with(|| middle(f));
+                            let limit = crate::pole::beside(ks, *uv, mid, reach, regular.is_some())
+                                .map(solidcore_convert::record_vec3);
+                            if let Some((p, n)) = regular {
+                                (p, limit.unwrap_or(n))
+                            } else {
+                                match ks.eval(uv[0], uv[1]) {
+                                    Ok(pn) => {
+                                        let (p, n) = solidcore_convert::record_pair(pn);
+                                        (p, limit.unwrap_or(n))
+                                    }
+                                    Err(e) => {
+                                        if failure.is_none()
+                                            && !f.poles.iter().any(|p| p.node as usize == k)
+                                        {
+                                            failure = Some(format!(
+                                                "node {k} at ({}, {}): {}",
+                                                uv[0],
+                                                uv[1],
+                                                crate::eval_message(e)
+                                            ));
+                                        }
+                                        s.eval(uv[0], uv[1])
+                                    }
                                 }
-                                s.eval(uv[0], uv[1])
                             }
                         }
                     }
@@ -635,6 +651,19 @@ impl TessPlan {
     }
 }
 
+/// The middle of the parameters of `f`'s nodes: on the face's side of a pole it reaches.
+fn middle(f: &FacePlan) -> [f64; 2] {
+    [0, 1].map(|d| {
+        let (lo, hi) =
+            f.uv.iter()
+                .filter_map(|q| q.get(d))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(*x), hi.max(*x))
+                });
+        0.5 * (lo + hi)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +746,237 @@ mod tests {
             assert!(close(apply(*n) - apply(Vec3::ZERO), *k, 1e-12));
         }
         assert!(close(apply(a.edges[0][0]), b.edges[0][0], 1e-12));
+    }
+
+    /// The weights and corners of a quarter circle of radius 1 from +X to +Y, as a rational arc.
+    const QUARTER: [[f64; 3]; 3] = {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        [[1.0, 0.0, 1.0], [1.0, 1.0, w], [0.0, 1.0, 1.0]]
+    };
+
+    /// The point of [`QUARTER`] at `t`.
+    fn on_quarter(t: f64) -> [f64; 2] {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        [(a + b) / (a + b + c), (b + c) / (a + b + c)]
+    }
+
+    /// The tip of a small cone and the poles of a small ball have their exact normals wherever the
+    /// plan is placed: a cone of radius `r` and height `h` has the normal `(h cos a, h sin a, r)`,
+    /// made unit, on its whole ruling at the angle `a`, its tip too, and a ball its radius. 13 m out
+    /// the points of the tip's row agree to 1e-12 mm, thousands of roundings of the cone's own size,
+    /// and the tangent along the row was taken for one: normals up to 180 degrees off. A node beside
+    /// the tip, by a rounding of the knots (a cone read from STEP can have its first knot at -3e-16)
+    /// or by that of the node's own place, had them too.
+    #[test]
+    fn a_tip_has_its_exact_normals_however_far_the_plan_is_placed() {
+        let (r, h) = (1.5, 2.1);
+        let quarter = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        // Its tip at the end of `v`, but for knots that are a rounding past it.
+        let cone = |past: [f64; 2]| {
+            let ctrl = [(r, 0.0), (0.0, h)]
+                .iter()
+                .flat_map(|(r, z)| QUARTER.map(|[x, y, w]| [r * x * w, r * y * w, z * w, w]))
+                .collect();
+            let v = vec![-1.0, -1.0, past[0], past[1]];
+            EvalSurface::nurbs([2, 1], [quarter.clone(), v], [3, 2], ctrl)
+        };
+        // From the south pole (v = 0) to the north pole (v = 1), the equator halfway.
+        let meridian = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let ball_ctrl = meridian
+            .iter()
+            .zip([1.0, QUARTER[1][2], 1.0, QUARTER[1][2], 1.0])
+            .flat_map(|([d, z], m)| {
+                QUARTER
+                    .map(|[x, y, w]| [r * d * x * w * m, r * d * y * w * m, r * z * w * m, w * m])
+            })
+            .collect();
+        let half = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let ball = EvalSurface::nurbs([2, 2], [quarter.clone(), half], [3, 5], ball_ctrl);
+        let us = [0.0, 0.1, 0.37, 0.5, 0.8, 1.0];
+        let face = |surface: u32, flip: bool, vs: &[f64]| FacePlan {
+            surface: Some(surface),
+            uv: vs.iter().flat_map(|v| us.map(|u| [u, *v])).collect(),
+            flip,
+            ..Default::default()
+        };
+        for far in [0.0f64, 1e2, 1e3, 13447.6, 1e5, 1e6] {
+            // Beside the tip by the rounding of a coordinate and by more, up to the middle.
+            let beside: Vec<f64> = (0..52)
+                .map(|k| -f64::EPSILON * far.max(h) * det::powi(2.0, k))
+                .filter(|v| *v > -0.5)
+                .chain([-0.5])
+                .collect();
+            let plan = TessPlan {
+                surfaces: vec![
+                    cone([0.0, 0.0]),
+                    cone([3e-16, 3e-16]),
+                    ball.clone(),
+                    cone([0.0, 3e-16]),
+                ],
+                faces: vec![
+                    face(0, false, &[0.0, -0.5]),
+                    face(1, true, &[0.0, -0.5]),
+                    face(0, false, &beside),
+                    face(2, true, &[0.0, 0.25, 0.5, 0.9, 1.0]),
+                    face(3, false, &[0.0, -0.5]),
+                ],
+                ..Default::default()
+            };
+            for angle in [0.0f64, 0.7, 2.3] {
+                // Turned about (0, 0.6, 0.8), then moved: by columns.
+                let (c, s) = (det::cos(angle), det::sin(angle));
+                let axis = Vec3::new(0.0, 0.6, 0.8);
+                let turn = |v: Vec3| v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c));
+                let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(turn);
+                let m = [
+                    [x.x, x.y, x.z, 0.0],
+                    [y.x, y.y, y.z, 0.0],
+                    [z.x, z.y, z.z, 0.0],
+                    [0.14 * far, -far, 0.003 * far, 1.0],
+                ];
+                let placed = plan.transformed(&m);
+                for (f, face) in placed.faces.iter().enumerate() {
+                    let normals = placed.nodes(face).normals;
+                    assert_eq!(normals.len(), face.uv.len());
+                    for (n, [u, v]) in normals.iter().zip(&face.uv) {
+                        let [x, y] = on_quarter(*u);
+                        let outward = if f == 3 {
+                            // (d from the axis, z along it)
+                            let [z, d] = on_quarter((2.0 * v - 1.0).abs());
+                            let (d, z) = (z, if *v < 0.5 { -d } else { d });
+                            Vec3::new(d * x, d * y, z)
+                        } else {
+                            Vec3::new(h * x, h * y, r) * (1.0 / (h * h + r * r).sqrt())
+                        };
+                        let exact = turn(if face.flip { -outward } else { outward });
+                        // At a pole only the tangent across it counts: right to the rounding of the
+                        // coordinates over the size. Beside the cone's tip, at `d` of the ruling, the
+                        // one along the circle is `1.4 r d` long or longer. The rounding of a
+                        // difference of two control points, twice `6 * 0.5 (1 + 2 sqrt(3))` epsilons
+                        // of the coordinate, counts twice in it (degree 2), and with that of the sums
+                        // it is under 100 epsilons. A tangent within its rounding is not used; a
+                        // longer one is turned by no more than their ratio.
+                        let exactly = 1e-12 + 4e-15 * far;
+                        let turned = 100.0 * f64::EPSILON * far.max(h) / (1.4 * r * v.abs());
+                        let within = if f == 2 && turned < 4.0 {
+                            turned.min(1.0)
+                        } else {
+                            exactly
+                        };
+                        assert!(
+                            close(*n, exact, within),
+                            "face {f} at ({u}, {v:e}), {far} mm out, turned {angle}: {n:?}, exact {exact:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A face that is very thin but valid is no pole: a strip of 10 mm by 1e-6 mm, flat, round a
+    /// quarter of a cylinder, and flat narrowing to a tenth, keeps its own normals near the origin
+    /// and 1 km out, where the two long sides are only thousands of roundings of a coordinate apart.
+    #[test]
+    fn a_very_thin_face_keeps_its_normals_near_and_far() {
+        let (thin, r) = (1e-6, 5.0);
+        let ends = vec![0.0, 0.0, 1.0, 1.0];
+        let quarter = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let us = [0.0, 0.3, 0.5, 1.0];
+        let uv: Vec<[f64; 2]> = us
+            .iter()
+            .flat_map(|u| [0.0, 0.5, 1.0].map(|v| [*u, v]))
+            .collect();
+        for far in [0.0f64, 1e3, 13447.6, 1e5, 1e6] {
+            let at = Vec3::new(0.14 * far, -far, 0.003 * far);
+            let strip = |end: f64| {
+                let ctrl = [[0.0, 0.0], [10.0, 0.0], [0.0, thin], [10.0, end]]
+                    .map(|[x, y]| [at.x + x, at.y + 0.6 * y, at.z + 0.8 * y, 1.0]);
+                EvalSurface::nurbs([1, 1], [ends.clone(), ends.clone()], [2, 2], ctrl.to_vec())
+            };
+            let round = [0.0, thin].into_iter().flat_map(|z| {
+                QUARTER.map(|[x, y, w]| [(at.x + r * x) * w, (at.y + r * y) * w, (at.z + z) * w, w])
+            });
+            let (narrowest, round) = (0.1 * thin, round.collect());
+            let plan = TessPlan {
+                surfaces: vec![
+                    strip(thin),
+                    EvalSurface::nurbs([2, 1], [quarter.clone(), ends.clone()], [3, 2], round),
+                    strip(narrowest),
+                ],
+                ..Default::default()
+            };
+            for (surface, what, width) in [
+                (0, "flat", thin),
+                (1, "round", thin),
+                (2, "narrowing", narrowest),
+            ] {
+                let face = FacePlan {
+                    surface: Some(surface),
+                    uv: uv.clone(),
+                    ..Default::default()
+                };
+                for (n, [u, v]) in plan.nodes(&face).normals.iter().zip(&uv) {
+                    let [x, y] = on_quarter(*u);
+                    let exact = if surface == 1 {
+                        Vec3::new(x, y, 0.0)
+                    } else {
+                        Vec3::new(0.0, -0.8, 0.6)
+                    };
+                    // Half a rounding of a coordinate at either side, in each of its three
+                    // coordinates, turns it by twice their length over the width at most.
+                    let within = 1e-9 + 2.0 * 3f64.sqrt() * f64::EPSILON * far / width;
+                    assert!(
+                        close(*n, exact, within),
+                        "{what}, {far} mm out, at ({u}, {v}): {n:?}, exact {exact:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A face with a very short knot span is no pole either. Over the span a partial is as short
+    /// against its rounding as at one, but the points along it lie as far apart as ever: a flat face
+    /// 1 mm wide that narrows to 0.1 mm, its first span 1e-9 of the width, keeps the normals that
+    /// its partials give, on its own side.
+    #[test]
+    fn a_very_short_knot_span_is_no_pole() {
+        for (at, span) in [
+            (Vec3::ZERO, 1e-13),
+            (Vec3::new(140.0, -990.0, 30.0), 1e-11),
+            (Vec3::new(14000.0, -99000.0, 300.0), 1e-9),
+        ] {
+            let knots = [
+                vec![0.0, 0.0, 0.0, span, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            ];
+            // Along `u` the points at the means of two knots each: the parameter is the length.
+            let ctrl = [(1.0, 0.0), (0.1, 10.0)]
+                .into_iter()
+                .flat_map(|(width, along)| {
+                    [0.0, 0.5 * span, 0.5 * (1.0 + span), 1.0]
+                        .map(|t| [at.x + width * t, at.y + along, at.z, 1.0])
+                })
+                .collect();
+            let plan = TessPlan {
+                surfaces: vec![EvalSurface::nurbs([2, 1], knots, [4, 2], ctrl)],
+                ..Default::default()
+            };
+            let us = [0.0, 0.5 * span, span, 0.3, 1.0];
+            let face = FacePlan {
+                surface: Some(0),
+                uv: us
+                    .iter()
+                    .flat_map(|u| [0.0, 0.5, 1.0].map(|v| [*u, v]))
+                    .collect(),
+                ..Default::default()
+            };
+            for (n, [u, v]) in plan.nodes(&face).normals.iter().zip(&face.uv) {
+                let own = plan.surfaces[0].regular(*u, *v).map(|(_, n)| n);
+                assert_eq!(own, Some(*n), "at ({u:e}, {v}), {at:?}");
+                assert!(n.z > 0.9, "at ({u:e}, {v}), {at:?}: {n:?}");
+            }
+        }
     }
 
     #[test]

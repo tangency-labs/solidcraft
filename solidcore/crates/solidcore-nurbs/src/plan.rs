@@ -48,6 +48,7 @@ mod differential;
 mod normal;
 pub mod vec;
 pub use differential::{CurveJet, SurfaceJet};
+use normal::Rounding;
 
 pub use crate::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, W};
 
@@ -205,11 +206,45 @@ impl EvalSurface {
     /// Point and unit normal at `(u, v)` where the first partials give one there; `None` at a
     /// degenerate point (a cone's apex, a sphere's pole) or off the surface.
     pub fn regular(&self, u: f64, v: f64) -> Option<(Vec3, Vec3)> {
-        if normal::collapsed_boundary(self, u, v) {
+        self.regular_within(u, v).0
+    }
+
+    /// [`EvalSurface::regular`], and beside it how far apart rounding alone can put points of the
+    /// surface there that are one: zero where the normal can be relied on. It is not zero where
+    /// there is none, and where a partial is no longer than its own rounding, so that its direction
+    /// says nothing: at a pole (a cone's apex, a sphere's pole, the tip of a tapered face), whose
+    /// points agree only to the rounding of their coordinates, and beside one. For display.
+    pub fn regular_within(&self, u: f64, v: f64) -> (Option<(Vec3, Vec3)>, f64) {
+        let Some(((p, du, dv), rounding)) = self.derivs_rounding(u, v) else {
+            return (None, 0.0);
+        };
+        let regular = if normal::collapsed_boundary(self, u, v) {
+            None
+        } else {
+            self.regular_normal(du, dv).map(|n| (p, n))
+        };
+        let [e_u, e_v] = rounding.partials;
+        let reliable = regular.is_some() && !normal::lost(du, e_u) && !normal::lost(dv, e_v);
+        (regular, if reliable { 0.0 } else { rounding.points })
+    }
+
+    /// [`EvalSurface::derivs`], with the largest rounding of the partials where a spline's are so
+    /// short that it can matter ([`nurbs_derivs_rounding`]); zero elsewhere.
+    fn derivs_rounding(&self, u: f64, v: f64) -> Option<((Vec3, Vec3, Vec3), Rounding)> {
+        let EvalSurface::Nurbs {
+            degree,
+            knots,
+            count,
+            ctrl,
+            ..
+        } = self
+        else {
+            return Some((self.derivs(u, v)?, Rounding::default()));
+        };
+        if !(u.is_finite() && v.is_finite()) {
             return None;
         }
-        let (p, du, dv) = self.derivs(u, v)?;
-        Some((p, self.regular_normal(du, dv)?))
+        nurbs_derivs_rounding(*degree, knots, *count, ctrl, self.wrap([u, v]), |c| *c)
     }
 
     /// The active parameter interval along `d` (0: u, 1: v) of a spline, or of a revolution's
@@ -466,9 +501,23 @@ pub fn nurbs_derivs<C>(
     knots: &[Vec<f64>; 2],
     count: [usize; 2],
     ctrl: &[C],
-    [u, v]: [f64; 2],
+    uv: [f64; 2],
     components: impl Fn(&C) -> [f64; 4],
 ) -> Option<(Vec3, Vec3, Vec3)> {
+    nurbs_derivs_rounding(degree, knots, count, ctrl, uv, components).map(|(derivs, _)| derivs)
+}
+
+/// [`nurbs_derivs`], and beside it the largest rounding that they can have. Zero where both partials
+/// are longer than the square root of the machine epsilon times their terms: that is far longer than
+/// their rounding, a few machine epsilons times the same terms.
+fn nurbs_derivs_rounding<C>(
+    degree: [usize; 2],
+    knots: &[Vec<f64>; 2],
+    count: [usize; 2],
+    ctrl: &[C],
+    [u, v]: [f64; 2],
+    components: impl Fn(&C) -> [f64; 4],
+) -> Option<((Vec3, Vec3, Vec3), Rounding)> {
     let [pu, pv] = degree;
     let [nu, nv] = count;
     let ok = |p: usize, n: usize, k: &[f64]| {
@@ -512,7 +561,7 @@ pub fn nurbs_derivs<C>(
         if norm(du) > scale * sum_abs(bu[1].get(..=pu)?) * sum_abs(bv[0].get(..=pv)?)
             && norm(dv) > scale * sum_abs(bv[1].get(..=pv)?) * sum_abs(bu[0].get(..=pu)?)
         {
-            return Some((point, du, dv));
+            return Some(((point, du, dv), Rounding::default()));
         }
     }
     let (bu, bv) = (&bu[0], &bv[0]);
@@ -520,6 +569,9 @@ pub fn nurbs_derivs<C>(
     basis_funs(&knots[0], su, pu - 1, u, &mut bdu)?;
     basis_funs(&knots[1], sv, pv - 1, v, &mut bdv)?;
     let (mut s_u, mut s_v) = ([0.0; 4], [0.0; 4]);
+    let terms = (pu + 1) * (pv + 1);
+    let mut e_u = normal::Terms::new(s, max_xyz, terms);
+    let mut e_v = e_u;
     // Differentiate control points before summing. In particular, a constant
     // pole row has an exactly zero tangent, without cancelling large terms.
     for (b, nv0) in bv.iter().take(pv + 1).enumerate() {
@@ -530,6 +582,7 @@ pub fn nurbs_derivs<C>(
             if denominator > 0.0 {
                 let (a, b) = (components(ctrl.get(k)?), components(ctrl.get(k + 1)?));
                 let weight = nu0 * nv0 * pu as f64 / denominator;
+                e_u.add(weight, a, b);
                 for (sum, (a, b)) in s_u.iter_mut().zip(a.into_iter().zip(b)) {
                     *sum += weight * (b - a);
                 }
@@ -544,6 +597,7 @@ pub fn nurbs_derivs<C>(
             if denominator > 0.0 {
                 let (a, b) = (components(ctrl.get(k)?), components(ctrl.get(k + nu)?));
                 let weight = nu0 * nv0 * pv as f64 / denominator;
+                e_v.add(weight, a, b);
                 for (sum, (a, b)) in s_v.iter_mut().zip(a.into_iter().zip(b)) {
                     *sum += weight * (b - a);
                 }
@@ -552,7 +606,11 @@ pub fn nurbs_derivs<C>(
     }
     let (p, du) = rational(s, s_u)?;
     let (_, dv) = rational(s, s_v)?;
-    Some((p, du, dv))
+    let rounding = Rounding {
+        partials: [e_u.rounding(), e_v.rounding()],
+        points: e_u.points(),
+    };
+    Some(((p, du, dv), rounding))
 }
 
 

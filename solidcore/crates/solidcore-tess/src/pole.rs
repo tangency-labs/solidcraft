@@ -114,6 +114,53 @@ pub(crate) fn limit_normal(
         .map_err(crate::eval_message)
 }
 
+/// The unit normal of `s` (unflipped) at `q` where `q` is a pole, or beside one, as far as the
+/// coordinates tell: where the points along a parameter lie no farther apart than `reach`, which
+/// rounding alone can put them ([`solidcore::eval::plan::EvalSurface::regular_within`]). `middle` is
+/// the middle of the face's parameters. `None` where `q` is no pole, and, unless `any`, at a pole
+/// where the kernel's own evaluation gives the limit.
+///
+/// The kernel's evaluation takes the limit at a pole where the tangent along the collapsed side is
+/// zero and `q` is the end of the parameters. Far from the origin the tangent is the rounding of the
+/// points instead, and its direction would be taken for the surface's. At a node beside the end the
+/// limit would be taken from the other side of the pole, the normal turned round. There the normal
+/// is the limit from the face's side with that tangent zero ([`EvalSurface::normal_along`]).
+pub(crate) fn beside(
+    s: &EvalSurface,
+    q: [f64; 2],
+    middle: [f64; 2],
+    reach: f64,
+    any: bool,
+) -> Option<solidcore::math::Vec3> {
+    let (_, du, dv) = s.derivs(q[0], q[1])?;
+    // The way the kernel's evaluation takes from a pole along each parameter, and the way into the
+    // face (the kernel's, where the face has no other nodes).
+    let kernel = [(0, q[0]), (1, q[1])].map(|(d, x)| {
+        let end = s.interval(d).is_some_and(|(_, hi)| x >= hi);
+        if end { -1.0 } else { 1.0 }
+    });
+    let into = [(kernel[0], middle[0], q[0]), (kernel[1], middle[1], q[1])].map(|(way, m, x)| {
+        if m < x {
+            -1.0
+        } else if m > x {
+            1.0
+        } else {
+            way
+        }
+    });
+    let sides = [
+        (0, du, [0.0, into[1]], into[1] == kernel[1]),
+        (1, dv, [into[0], 0.0], into[0] == kernel[0]),
+    ];
+    sides
+        .into_iter()
+        .filter(|(_, partial, _, same)| any || *partial != solidcore::math::Vec3::ZERO || !same)
+        .filter(|(along, ..)| {
+            solidcore::eval::uv::degenerate_within(s, q, *along, reach).unwrap_or(false)
+        })
+        .find_map(|(_, _, across, _)| s.normal_along(q[0], q[1], across, reach).ok())
+}
+
 /// How far (rad, as the length of the difference of two unit normals) a limit normal is from
 /// the node's own before it is another normal: well above the rounding of either, well below
 /// what shading shows.
