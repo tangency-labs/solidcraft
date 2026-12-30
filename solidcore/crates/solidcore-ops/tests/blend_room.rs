@@ -6822,3 +6822,123 @@ fn a_chamfer_wider_than_a_plate_stands_back_ends_level_with_its_underside() {
         }
     }
 }
+
+/// What a round of `r` takes off a prism `h` high at the corner (`at`) of its outline where the
+/// two top edges and the upright are rounded, beyond the two top rounds alone. At the depth where
+/// the top rounds stand `d` in from the walls, the ball leaves an arc of radius `r - d` in a corner
+/// of angle `a`: `(cot(a / 2) - (pi - a) / 2) (r - d)^2` less. Over the round's height `(r - d)^2`
+/// integrates to `2 r^3 / 3`, and below it `d` is 0.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn ball_corner_takes(from: (f64, f64), at: (f64, f64), to: (f64, f64), h: f64, r: f64) -> f64 {
+    let (ux, uy, vx, vy) = (from.0 - at.0, from.1 - at.1, to.0 - at.0, to.1 - at.1);
+    let (cross, dot) = ((ux * vy - uy * vx).abs(), ux * vx + uy * vy);
+    let a = cross.atan2(dot);
+    // cot(a / 2) = (1 + cos a) / sin a
+    let cot = ((ux.hypot(uy) * vx.hypot(vy)) + dot) / cross;
+    (cot - (std::f64::consts::PI - a) / 2.0) * (2.0 * r.powi(3) / 3.0 + r * r * (h - r))
+}
+
+/// What a round of `r` on the top edges `tops` (by the index of their first corner) and on the
+/// uprights `ups` takes off the prism of `pts`, in one call.
+fn tops_and_uprights_take(
+    pts: &[(f64, f64)],
+    h: f64,
+    r: f64,
+    tops: &[usize],
+    ups: &[usize],
+) -> f64 {
+    let b = prism(pts, h);
+    let before = b.volume(1e-12).unwrap();
+    let mut edges: Vec<usize> = tops
+        .iter()
+        .map(|&i| {
+            let (a, c) = (pts[i], pts[(i + 1) % pts.len()]);
+            nearest_edge(&b, [(a.0 + c.0) / 2.0, (a.1 + c.1) / 2.0, h])
+        })
+        .collect();
+    edges.extend(
+        ups.iter()
+            .map(|&i| nearest_edge(&b, [pts[i].0, pts[i].1, h / 2.0])),
+    );
+    blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("r {r}, tops {tops:?}, uprights {ups:?}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+    before - b.volume(1e-12).unwrap()
+}
+
+/// tangency-labs/solidcraft#44355: a ball closes the corner at (0, 0), and the round along y = 0
+/// ends on a wall 3 deep at 45 degrees, which a larger round runs past. That round went first alone,
+/// so the call was refused, or built without the ball.
+///
+/// The block's volume in closed form. Where the rounds stand `d` in from the walls, the one along
+/// y = 0 takes `20 d + d^2 / 2` of the section, less `(d - 3)^2 / 2` once `d > 3`, and the one along
+/// x = 0 takes `20 d - d^2` more. A third round, past the inside corner at (0, 20), takes
+/// `10 d + d^2`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_corner_keeps_its_ball_when_a_round_runs_past_a_narrow_wall_at_its_other_end() {
+    let pi = std::f64::consts::PI;
+    let h = 12.0;
+    let block = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (23.0, 3.0),
+        (23.0, 20.0),
+        (0.0, 20.0),
+    ];
+    let step = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (23.0, 3.0),
+        (23.0, 30.0),
+        (-10.0, 30.0),
+        (-10.0, 20.0),
+        (0.0, 20.0),
+    ];
+    for r in [2.9_f64, 3.01, 4.0, 6.0] {
+        // the integrals over the round's height u, with d = r - sqrt(r^2 - u^2)
+        let d1 = r * r * (1.0 - pi / 4.0);
+        let d2 = r.powi(3) * (5.0 / 3.0 - pi / 2.0);
+        let past = if r > 3.0 {
+            let q = r - 3.0;
+            let u = (r * r - q * q).sqrt();
+            let root = (r * r * (u / r).acos() - u * q) / 2.0;
+            ((q * q + r * r) * (r - u) - 2.0 * q * root - (r.powi(3) - u.powi(3)) / 3.0) / 2.0
+        } else {
+            0.0
+        };
+        let ball = ball_corner_takes((20.0, 0.0), (0.0, 0.0), (0.0, 20.0), h, r);
+        let two = 40.0 * d1 - d2 / 2.0 - past;
+        let got = tops_and_uprights_take(&block, h, r, &[0, 4], &[0]);
+        assert!(
+            (got - two - ball).abs() < 1e-6 * got,
+            "r {r}: {got} vs {}",
+            two + ball
+        );
+        let three = two + 10.0 * d1 + d2;
+        let got = tops_and_uprights_take(&step, h, r, &[0, 5, 6], &[0]);
+        assert!(
+            (got - three - ball).abs() < 1e-6 * got,
+            "r {r}: {got} vs {}",
+            three + ball
+        );
+    }
+    // At 5 this call was refused, and at 6.65 it built with a crease in place of the ball.
+    let bar = [
+        (2.3, 9.8),
+        (-5.9, 10.7),
+        (-11.3, 6.0),
+        (-12.6, 3.2),
+        (1.4, -4.0),
+    ];
+    for r in [5.0, 6.65] {
+        let ball = ball_corner_takes(bar[0], bar[1], bar[2], 7.0, r);
+        let sharp = tops_and_uprights_take(&bar, 7.0, r, &[0, 1], &[]);
+        let got = tops_and_uprights_take(&bar, 7.0, r, &[0, 1], &[1]);
+        assert!(
+            (got - sharp - ball).abs() < 1e-6 * got,
+            "r {r}: {} vs {ball}",
+            got - sharp
+        );
+    }
+}

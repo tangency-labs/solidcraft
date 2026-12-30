@@ -3554,7 +3554,71 @@ fn chained_to_one_of(
         .any(|&o| chain_of(o).is_some_and(|(_, chain)| chain == own)))
 }
 
-/// The original overflow split first, then, only if refused, the same construction
+/// The pairs of `edges` that must be built in one pass for the ball at a corner of `b`. A ball closes
+/// a corner where three or more edges meet, every one of them is in `edges` with one radius (`sizes`,
+/// one per edge), and all are convex or all concave. The pairs are each two edges at that corner. An
+/// asked edge that ends at one of these edges belongs to them too, and so on along the chain: built
+/// later, it would not meet the first rounds at an inside corner.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn ball_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Vec<[EdgeId; 2]>> {
+    let size = |e: EdgeId| {
+        edges
+            .iter()
+            .position(|&x| x == e)
+            .and_then(|i| sizes.get(i))
+    };
+    let mut corners: Vec<(Vec<EdgeId>, bool)> = Vec::new();
+    let mut seen = Vec::new();
+    for &e in edges {
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let at = vertex::edges(b, v, None)?;
+            let picked: Vec<EdgeId> = at.iter().copied().filter(|x| edges.contains(x)).collect();
+            let mut ball = at.len() > 2
+                && picked.len() == at.len()
+                && picked
+                    .iter()
+                    .all(|&x| size(x).is_some() && size(x) == size(e));
+            if ball {
+                // an edge whose side cannot be told makes no ball here, and refuses nothing
+                let side = is_concave_edge(k, b, e).ok();
+                for &x in &picked {
+                    ball = ball && side.is_some() && is_concave_edge(k, b, x).ok() == side;
+                }
+            }
+            corners.push((picked, ball));
+        }
+    }
+    let mut kept: Vec<EdgeId> = Vec::new();
+    let mut pairs = Vec::new();
+    while let Some(i) = corners
+        .iter()
+        .position(|(picked, ball)| *ball || picked.iter().any(|e| kept.contains(e)))
+    {
+        let (picked, _) = corners.swap_remove(i);
+        pairs.extend(
+            picked
+                .windows(2)
+                .filter_map(|w| <[EdgeId; 2]>::try_from(w).ok()),
+        );
+        kept.extend(picked);
+    }
+    Ok(pairs)
+}
+
+/// The split of [`overflow_first_split`], tried in this order. First the rounds that share a
+/// corner's ball are kept together ([`ball_pairs`]), where there is such a corner. Then
+/// the original overflow split, then, only if refused, the same construction
 /// with fitting tangent joins coupled too. Both attempts keep mandatory pairs.
 /// A saved untouched input supplies the retry; a successful first result is returned
 /// immediately, and two refusals keep the first one's message and session notes.
@@ -3628,6 +3692,43 @@ fn overflow_first(
             Ok(made) => Ok(finish_under(k, made, expect, contract)?.map(|(made, _)| made)),
             Err(e) => Ok(Err(e)),
         }
+    };
+    // A round that goes first alone leaves the others no corner to close with a ball
+    // (tangency-labs/solidcraft#44355), so the rounds of a ball first go together. Where that does
+    // not build, everything below runs as it does without a ball.
+    let balls = if matches!(section(sizes), Section::Round(_)) {
+        ball_pairs(k, b, edges, sizes)?
+    } else {
+        Vec::new()
+    };
+    let before = if balls.is_empty() {
+        None
+    } else {
+        fresh.snapshot().ok().zip(b.snapshot().ok())
+    };
+    let fresh = if let Some((untouched, classified)) = before {
+        let mut joined = coupled.to_vec();
+        joined.extend(balls);
+        let kept = crate::attempts::run_nested("ops.session.overflow_with_balls", || {
+            run(k, b, fresh, &joined, dropped)
+        });
+        match kept {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        k.blend_face_log.clone_from(&log);
+        crate::session::note_back(note);
+        crate::session::failure_back(failure.clone());
+        restore_notes(noted);
+        dropped.copy_from_slice(&dropped_before);
+        let mut again = Brep::default();
+        again.restore(untouched);
+        b.restore(classified);
+        again
+    } else {
+        fresh
     };
     let first = run(k, b, fresh, coupled, dropped);
     match &first {
