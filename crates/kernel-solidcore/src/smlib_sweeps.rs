@@ -2476,8 +2476,8 @@ mod imp {
     /// A round tube's sweep with its corners beside arcs cut by the runs themselves, or `None`
     /// where the plane mitre is to be used instead: the kernel cannot cut them so, the body fails
     /// its check, it has other faces than one wall for each path segment and piece of the circle
-    /// (and two caps on an open path), as a very thin tube or a slight corner leaves slivers, or
-    /// it cannot be shelled. A stop is passed on.
+    /// (and two caps on an open path), as a very thin tube or a slight corner leaves slivers. A stop
+    /// is passed on.
     fn curved_round(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], runs: &[std::ops::Range<usize>]) -> Result<Option<Body>> {
         let unless_stopped = |e: KernelError| match e {
             KernelError::Stopped(_) => Err(e),
@@ -2497,17 +2497,7 @@ mod imp {
             .smlib()
             .and_then(|b| b.try_clone().and_then(|own| own.check_owned(solidcraft_smlib::CheckLevel::All)).map_err(|e| failed("sweep corner", e)));
         match checked {
-            Ok(report) if report.is_valid() => {}
-            Ok(_) => return Ok(None),
-            Err(e) => return unless_stopped(e),
-        }
-        // Where the walls meet in a curve, SMLib's offset can fail by where the seams cross it.
-        // It fails at any thickness then, so a thin shell tells: a tube that shells with the
-        // mitre is not to lose that.
-        let Some(Seg2::Arc { radius, .. }) = pieces.first().map(|x| x.seg) else { return Ok(None) };
-        let open = if closed { Vec::new() } else { vec![start] };
-        match crate::shell(&body, &open, 0.1 * radius) {
-            Ok(_) => Ok(Some(body)),
+            Ok(report) => Ok(report.is_valid().then_some(body)),
             Err(e) => unless_stopped(e),
         }
     }
