@@ -42,3 +42,12 @@ pub fn level_step(
         .all(|&p| (from - tol..=to + tol).contains(&vec(up).dot(vec(p))));
     within.then_some((low, to - from))
 }
+
+/// Whether one of the planes `others` (normal and offset) is the plane `top`: facing the same way,
+/// the offsets no more than `tol` apart.
+pub fn any_level(top: ([f64; 3], f64), others: &[([f64; 3], f64)], tol: f64) -> bool {
+    let vec = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    others
+        .iter()
+        .any(|&(n, d)| vec(n).dot(vec(top.0)) > 1.0 - 1e-9 && (d - top.1).abs() <= tol)
+}

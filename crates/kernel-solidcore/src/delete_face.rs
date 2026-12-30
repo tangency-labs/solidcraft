@@ -1085,8 +1085,12 @@ fn heal_level_step(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         .map(|v| v.point)
         .collect();
     let Some((low, rise)) = solidcore_ops::level_step::level_step(&risers, &beside, &corners, tol) else { return Ok(None) };
-    // (a piece of the lower top joined to it, as Split Face leaves, would move with it)
-    if crate::offset::with_same_surface(body, &[low]) != [low] {
+    // A face across one of the lower top's edges on its plane is more of that top, as Split Face
+    // leaves it: raising only this piece would stand a new step along the line.
+    let at = |f: usize| plane(f).map(|(m, e)| (array(m), e));
+    let Some(across) = neighbours_of(&rec, &BTreeSet::from([low])) else { return Ok(None) };
+    let across: Vec<_> = across.into_iter().filter_map(at).collect();
+    if at(low).is_none_or(|top| solidcore_ops::level_step::any_level(top, &across, tol)) {
         return Ok(None);
     }
     let Some(healed) = crate::offset_faces_numbered(body, &[low], rise)? else { return Ok(None) };
@@ -7847,6 +7851,21 @@ mod tests {
             assert!(grown.added.is_empty(), "{:?}", grown.added);
             assert_eq!(grown.body.face_count(), 6);
         }
+    }
+
+    /// A lower top split across the step's direction (Split Face): raising the piece beside the
+    /// riser alone would stand a new step along the split line, so the pick is refused.
+    #[test]
+    fn a_step_whose_lower_top_is_split_across_is_refused() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let pad = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 21.0)).unwrap();
+        let stepped = boolean(&block, &pad, BoolOp::Union).unwrap().unwrap();
+        let top = picked_faces(&stepped, &[Vec3::new(15.0, 20.0, 20.0)]);
+        let across = crate::splitface::SplitTool::Plane(solidcore_record::Plane { origin: Vec3::new(15.0, 0.0, 0.0), ..solidcore_record::Plane::YZ });
+        let split = crate::split_faces(&stepped, &top, &across).unwrap();
+        let riser = picked_faces(&split, &[Vec3::new(30.0, 20.0, 20.5)]);
+
+        assert!(delete_faces(&split, &riser).is_err());
     }
 
     /// A rib raised across a block leaves two low tops on one plane: levelling the step on one
