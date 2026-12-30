@@ -2597,3 +2597,54 @@ fn from_bodies_with_history_inside_a_turned_component() {
     assert!(s.model.result(s.doc.find_feature("Rise").unwrap().id).is_some_and(|r| r.error.is_none()));
     assert_ne!(placed(&s)["Pole"], at["Pole"]);
 }
+
+/// A kept measurement (#39287) goes with a body whose history moves, by Create Components from
+/// Bodies or by Move Features to Component: to its new component and placement, with the point picked
+/// where it was in the world.
+#[test]
+fn kept_measurements_go_with_a_bodys_history_into_another_frame() {
+    let into_a_new_one = |s: &mut Session| {
+        let made = run(s, "component.from_bodies", json!({"bodies": ["Post"], "history": true}));
+        assert_eq!(made["components"][0]["history"], json!(["Upright"]), "{made}");
+        made["components"][0]["component"].as_u64().unwrap()
+    };
+    let into_the_root = |s: &mut Session| {
+        run(s, "component.move_features", json!({"features": ["Upright"], "component": 0}));
+        0
+    };
+    let ways: [&dyn Fn(&mut Session) -> u64; 2] = [&into_a_new_one, &into_the_root];
+    for go in ways {
+        let mut s = Session::default();
+        let group = run(&mut s, "component.create", json!({"name": "Group"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Floor", "name": "Slab"}));
+        let post = json!({"length": 4, "width": 4, "height": 12, "corner": [5, 5, 8], "operation": "new", "body_name": "Post", "name": "Upright"});
+        run(&mut s, "solid.box", post);
+        let items = json!([{"type": "face", "body": "Floor", "at": [10, 10, 0]}, {"type": "face", "body": "Post", "at": [6, 7, 20]}]);
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        let turn = json!({"occurrence": group["occurrence"], "translate": [50, 0, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let stands = |s: &Session| {
+            let item = &s.doc.measurements[0].items[1];
+            solidcraft_doc::apply_point(&s.doc.component_transform(item.component), Vec3::from(item.at.unwrap()))
+        };
+        // The bottom of the floor is at 0 and the top of the post at 8 + 12.
+        let assert_number = |s: &mut Session| {
+            let row = run(s, "measurement.list", json!({}))["measurements"][0].clone();
+            assert!(row["state"] == "ok" && (row["mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{row}");
+        };
+        assert_number(&mut s);
+        let (was, at) = (s.doc.measurements.clone(), stands(&s));
+        let component = go(&mut s);
+        let item = s.doc.measurements[0].items[1].clone();
+        assert_eq!((item.component, &item.path), (component, &s.doc.first_path(component)), "{item:?}");
+        let name = s.doc.occurrences.iter().find(|o| Some(&o.id) == item.path.last()).map(|o| o.name.clone());
+        assert_eq!(item.placed, name.unwrap_or_default());
+        assert_ne!(item.at, was[0].items[1].at, "the frames differ");
+        assert!(stands(&s).dist(at) < 1e-9, "{:?} was {at:?}", stands(&s));
+        assert_eq!(s.doc.measurements[0].items[0], was[0].items[0], "the floor stays");
+        assert_number(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.measurements, was);
+    }
+}
