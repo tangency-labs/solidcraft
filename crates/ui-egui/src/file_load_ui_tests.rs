@@ -2051,6 +2051,8 @@ fn control_sheet_export_to_file_lands_immediately_without_waiting() {
 
     // 2. Worker finishes while a modal dialog is open on the active tab.
     crate::documents::switch(&mut w.app, 0);
+    // The design comes back in its drawing (#44004); Extrude opens in the model.
+    crate::drawing_workspace::enter(&mut w.app, false).unwrap();
     let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
     let (started, release) = hold_next(&mut w);
     let (req, reply_rx) = crate::control::ControlRequest::new(

@@ -10282,11 +10282,13 @@ mod tests {
             let [sheet, _] = two_sheet_drawing(&mut a);
             crate::drawing_sheet_page::select_sheet(&mut a, sheet);
             assert!(crate::drawing_workspace::active(&a), "on the sheet, keep = {keep}");
+            a.ui.tab = "DRAWING ANNOTATE".into();
             new_design(&mut a);
             assert_eq!(a.ui.tab, "MODEL");
             switch(&mut a, 0);
             assert!(crate::workspace::sheet_scope(&a), "the sheet is back, keep = {keep}");
-            assert!(crate::drawing_workspace::active(&a), "in the drawing, not {}, keep = {keep}", a.ui.tab);
+            let expected = if keep { "DRAWING ANNOTATE" } else { "DRAWING LAYOUT" };
+            assert_eq!(a.ui.tab, expected, "the kept tab, or Layout, keep = {keep}");
             assert!(crate::workspace::visible_tabs(&a).contains(&a.ui.tab.as_str()));
             switch(&mut a, 1);
             assert_eq!(a.ui.tab, "MODEL", "the other design was in its model, keep = {keep}");
