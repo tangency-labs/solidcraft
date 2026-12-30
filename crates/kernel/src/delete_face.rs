@@ -2777,8 +2777,9 @@ mod tests {
     /// names it, and picked too it goes. A 40 x 30 x 20 plate with a hole of radius 10 through it,
     /// its rim chamfered 1 or rounded 2, the wall picked: 24000 with the chamfer or round picked too.
     /// And a 40 x 30 x 5 plate with a pin of radius 8 on it, only the pin's top picked: 6000 with
-    /// its wall. Where the kernel can carry the face on, the pick heals with nothing added: the plate
-    /// less a cone 11 deep (24000 - 1331 pi / 3).
+    /// its wall. The chamfer's cone runs on to its point instead, with nothing added: the plate less a
+    /// cone 11 deep (24000 - 1331 pi / 3). So does a countersink's, from radius 4 to 9: a cone 9 deep
+    /// (24000 - 243 pi).
     #[test]
     fn a_face_that_keeps_a_closed_rim_is_named_and_never_taken_along() {
         use super::delete_faces_grown;
@@ -2795,11 +2796,14 @@ mod tests {
             (0..b.face_count()).filter(|&f| surf_of(b, f).is_some_and(|s| keep(&s))).collect()
         };
         let (chamfered, rounded) = (chamfer(&holed, &rim, 1.0).unwrap(), fillet(&holed, &rim, 2.0).unwrap());
-        let cone = of(&chamfered, &|s| matches!(s, Surf::Cone { .. }));
+        let narrow = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 22.0).unwrap();
+        let sunk = chamfer(&boolean(&plate, &narrow, BoolOp::Cut).unwrap().unwrap(), &[Vec3::new(24.0, 15.0, 20.0)], 5.0).unwrap();
+        let [cone, sink] = [&chamfered, &sunk].map(|b| of(b, &|s| matches!(s, Surf::Cone { .. })));
         let torus = of(&rounded, &|s| matches!(s, Surf::Torus { .. }));
         let pit = 24000.0 - 1331.0 * std::f64::consts::PI / 3.0;
         for (what, body, pick, left, whole, alone) in [
             ("chamfer", &chamfered, cylinder_faces(&chamfered), cone, 24000.0, Some(pit)),
+            ("countersink", &sunk, cylinder_faces(&sunk), sink, 24000.0, Some(24000.0 - 243.0 * std::f64::consts::PI)),
             ("round", &rounded, cylinder_faces(&rounded), torus, 24000.0, None),
             ("pin", &bossed, picked_faces(&bossed, &[Vec3::new(20.0, 15.0, 15.0)]), cylinder_faces(&bossed), 6000.0, None),
         ] {
@@ -2813,6 +2817,7 @@ mod tests {
                     assert!((v - want).abs() < 1e-6 * want, "{what}: {v} against {want}");
                 }
                 Err(e) => {
+                    assert!(alone.is_none(), "{what}: the cone runs on to its point: {e}");
                     let (e, at) = (e.to_string(), crate::surface_untrim::face_point(body, left[0]).unwrap());
                     let (named, _) = super::face_in_words(body, left[0], Some(at));
                     assert!(e.contains(&named) && e.contains("Select it too if it should go"), "{what}: {e}");

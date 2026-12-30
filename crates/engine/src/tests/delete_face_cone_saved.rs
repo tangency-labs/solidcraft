@@ -47,13 +47,11 @@ fn a_chamfered_holes_wall_delete_0_69_0_refused_runs_the_cone_to_its_apex_when_o
 /// chamfered 1, a Delete Face on the hole's wall alone, and a block 10 x 10 x 5 beside it. That
 /// version took the chamfer along unasked and filled the hole: 24000. Now the chamfer is never taken
 /// along (decision 245). Opened, the plate stays as it was saved, a message says so, and it stays
-/// through an edit of the block. The rebuild is never the filled plate: either the step is refused and
-/// names the chamfer's cone, which leaves the chamfered plate, or, where scx carries the cone on to its
-/// tip (PF11984), it is the plate with a pit 11 deep, 24000 - 1331 pi / 3.
+/// through an edit of the block. The rebuild is never the filled plate: scx carries the cone on to its
+/// tip, so it is the plate with a pit 11 deep, 24000 - 1331 pi / 3.
 #[test]
 fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
     use std::f64::consts::PI;
-    let chamfered = 24000.0 - 2000.0 * PI - (331.0 / 3.0 - 100.0) * PI;
     let of = |s: &mut Session, name: &str| {
         let all = run(s, "inspect.measure", json!({}));
         let found: Vec<f64> =
@@ -66,13 +64,8 @@ fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    // A step whose work the kept plate still has is said so.
-    let refused = said.contains("DeleteFace1 can't be rebuilt in this version");
-    if refused {
-        assert!(said.contains("the conical face at") && said.contains("Select it too if it should go"), "{said}");
-    } else {
-        assert!(said.contains("Plate came out differently"), "{said}");
-    }
+    // Test change: with scx 0.4.0 the step was refused here; scx 0.5.0 builds it (decision 245, PF11984).
+    assert!(said.contains("Plate came out differently"), "{said}");
     assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "kept as saved");
     let block = json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 8, "body_name": "Block"});
     run(&mut s, "timeline.redefine", json!({"feature": 5, "command": "solid.box", "params": block}));
@@ -80,11 +73,9 @@ fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
     assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "kept through an edit elsewhere");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    let error = error_of(&s, "DeleteFace1");
-    assert_eq!(error.as_ref().is_some_and(|e| e.contains("the conical face at")), refused, "{error:?}");
-    let want = if refused { chamfered } else { 24000.0 - 1331.0 * PI / 3.0 };
-    let got = of(&mut s, "Plate");
-    assert!(rel(got, want) < 1e-6, "the rebuild, refused {refused}: {got} against {want}");
+    assert_eq!(error_of(&s, "DeleteFace1"), None);
+    let (got, want) = (of(&mut s, "Plate"), 24000.0 - 1331.0 * PI / 3.0);
+    assert!(rel(got, want) < 1e-6, "the rebuild: {got} against {want}");
 }
 
 /// The same file with each step's result numbers set to this build's opens as one this build saved: no step
