@@ -8465,11 +8465,16 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
     // face on each side of the edge's own, a hole's rim included); cut short, it would bunch the
     // spots, so it is refused
     let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
-    let line =
-        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
+    let offset =
+        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE);
+    let line = match offset {
+        // a kernel that does not offset on a face says nothing about where the row falls
+        Err(refused @ solidcraft_kernel::KernelError::Refused { .. }) => return Err(refused.into()),
+        offset => offset
             .ok()
             .filter(|o| !o.clipped && !o.curves.is_empty())
-            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?;
+            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?,
+    };
     // measured where the spots lie: on the line, longer than the edge round a hole's rim, shorter
     // in from a disc's rim
     let mut length = 0.0;

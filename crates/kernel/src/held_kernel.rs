@@ -283,8 +283,7 @@ enum Runner {
 
 /// Who runs operation `what` on `bodies`: the kernel that holds them. In work that runs on one
 /// kernel ([`WorkKernel::run`]) the work's kernel is asked for what is made from nothing and for
-/// its own bodies; solidcore's bodies (an older design's kept ones, a linked design's) stay with
-/// solidcore. Elsewhere the route decides, as it always did.
+/// its own bodies; solidcore's bodies (an older design's kept ones) stay with solidcore. Elsewhere the route decides, as it always did.
 ///
 /// # Errors
 /// [`crate::KernelError::Refused`] in such work: the bodies are of two kernels and this is no
