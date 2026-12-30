@@ -336,6 +336,23 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     Ok((e.a, e.b, d))
 }
 
+/// Whether the segment `a`–`b` lies along the segment `c`–`d` for a positive length (not only at
+/// an end): the seam where the two halves of a doubled sheet meet.
+fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
+    let span = b - a;
+    let len = a.dist(b);
+    if len <= tol {
+        return false;
+    }
+    let off = |q: Vec3| cad_geom::vec_geom::line_point_distance(a, span, q);
+    if off(c) > tol || off(d) > tol {
+        return false;
+    }
+    let along = |q: Vec3| cad_geom::lean_geom::line_param(a, span, q) / len;
+    let (t0, t1) = (along(c), along(d));
+    t0.max(t1).min(len) - t0.min(t1).max(0.0) > tol
+}
+
 /// How far (mm) an edge's end may lie from a corner of its panel's outline or holes and still be
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
@@ -507,6 +524,16 @@ fn notches_across(outline: &Loop2, origins: RegionOrigins, n: Vec2, s0: f64, ba:
     }
     origins.outer = closed_tags;
     Some((Loop2 { segs: closed }, origins, notches))
+}
+
+/// The area of a sheet's flat: its pieces joined as the flat pattern joins them.
+fn sheet_flat_area(sheet: &SurfaceSheet) -> Option<f64> {
+    let dev = sheet.develop().ok()?;
+    let mut work = crate::sheet::FlatWork::new();
+    let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).ok()?;
+    let joined = crate::sheet_surface::join_pieces(&pieces.geometry, &mut work).ok()?;
+    let of = |l: &Loop2| crate::kernel::affine::loop_signed_area(l).map_or(0.0, |s| s.value.abs());
+    Some(joined.iter().map(|r| of(&r.outer) - r.holes.iter().map(of).sum::<f64>()).sum())
 }
 
 impl SurfaceSheet {
@@ -915,6 +942,20 @@ impl SurfaceSheet {
         self.edge_near(p)?.map(|(_, edge)| edge).transpose()
     }
 
+    /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
+    /// between its ends.
+    pub fn free_edge_end_at(&self, edge: &FreeEdge, p: Vec3) -> bool {
+        let Ok(dev) = self.develop() else { return false };
+        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let Some(place) = folded.places.get(edge.panel).copied().flatten() else { return false };
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        let size = self.sheet.panels.iter().map(|x| crate::sheet_surface_cuts::loop_box(&x.region.outer).size().len()).fold(1.0, f64::max);
+        let tol = size * 1e-7;
+        let a = place.point(Vec3::new(edge.a.x, edge.a.y, z));
+        let b = place.point(Vec3::new(edge.b.x, edge.b.y, z));
+        p.dist(a) <= tol || p.dist(b) <= tol
+    }
+
     /// How far off the point `p` the edge lies that a feature on an edge of the sheet reads there
     /// (see [`SurfaceSheet::free_edge_at`]): a free one, one a cut left inside a panel (see
     /// [`SurfaceSheet::take_cuts_into_panel_at`]), or a bend's, which the feature refuses. `None`
@@ -934,6 +975,30 @@ impl SurfaceSheet {
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
         let reach = t * 2.0 + 1e-3;
+        let size = self.sheet.panels.iter().map(|x| crate::sheet_surface_cuts::loop_box(&x.region.outer).size().len()).fold(1.0, f64::max);
+        let tol = size * 1e-7;
+        // The planar panels' straight outline edges, in the folded sheet: a seam where a doubled
+        // sheet's two halves meet belongs to both, and is no free edge of either.
+        let outlines: Vec<(usize, Vec3, Vec3)> = self
+            .sheet
+            .panels
+            .iter()
+            .zip(&folded.places)
+            .enumerate()
+            .flat_map(|(j, (panel, place))| {
+                let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return Vec::new() };
+                let at = |q: Vec2| place.point(Vec3::new(q.x, q.y, 0.0));
+                std::iter::once(&panel.region.outer)
+                    .chain(&panel.region.holes)
+                    .flat_map(|l| &l.segs)
+                    .filter_map(|s| match *s {
+                        Seg2::Line { a, b } => Some((j, a, b)),
+                        _ => None,
+                    })
+                    .map(|(j, a, b)| (j, at(a), at(b)))
+                    .collect()
+            })
+            .collect();
         let mut best: Option<(f64, FreeEdge)> = None;
         // The nearest bend's edge the pick lies beside the bend's zone on, and past its end.
         let (mut bent, mut past) = (f64::INFINITY, f64::INFINITY);
@@ -970,6 +1035,12 @@ impl SurfaceSheet {
                 }
                 if own && self.in_lap_band(i, a, b) {
                     continue;
+                }
+                if own {
+                    let (p0, p1) = (place.point(Vec3::new(a.x, a.y, 0.0)), place.point(Vec3::new(b.x, b.y, 0.0)));
+                    if outlines.iter().any(|&(j, c, d)| j != i && segments_share_span(p0, p1, c, d, tol)) {
+                        continue;
+                    }
                 }
                 if dist <= reach && best.as_ref().is_none_or(|(x, _)| dist < *x) {
                     best = Some((dist, FreeEdge { panel: i, a, b, far_face }));
@@ -3612,6 +3683,7 @@ impl SurfaceSheet {
             Rigid3 { x: if mirror { x * -1.0 } else { x }, y, z, shift: crate::apply_point(m, r.shift) }
         };
         let mut out = self.clone();
+        out.mirror_join = None;
         out.body = body.to_string();
         out.places = self.places.iter().map(|p| p.map(place)).collect();
         out.flat = place(self.flat);
@@ -3624,6 +3696,195 @@ impl SurfaceSheet {
             out.turn_charts_over();
         }
         Some(out)
+    }
+
+    /// The sheet of a body that a mirror joined to its own copy by `m` (see [`Self::copied`]):
+    /// this sheet with the copy's panels, joints and records beside its own, in one sheet whose
+    /// flat pattern holds both halves. A mirror across a plane square to the flat (a plane across
+    /// the sheet, as the mirror that completes half a part makes the other half) gives a copy whose
+    /// flat lies in this sheet's flat, facing its way; the copy's letters and press-in hardware
+    /// move into this sheet's flat. Every cut, recess, hole, bore and bead keeps its panel's chart,
+    /// so it comes with its panel; the copy's panels get new keys, and the records named by a panel
+    /// key follow. None for a copy whose flat lies elsewhere (a mirror across a plane along the
+    /// flat, which lays the copy over the sheet or beside it out of the flat), for a sheet that
+    /// already keeps a change its flat can't hold, and for a sheet with perforation fields (their
+    /// grids would have to run over both halves). The body is not built here: see
+    /// [`Self::build`].
+    pub fn doubled(&self, m: &crate::Mat) -> Option<(SurfaceSheet, Vec<Option<crate::sheet_surface_convert::SheetFace>>)> {
+        if self.altered_by.is_some()
+            || self.kept_as_saved.is_some()
+            || self.side_moved
+            || self.mirror_join.is_some()
+            || !self.perforations.is_empty()
+            || !self.perforation_joints.is_empty()
+        {
+            return None;
+        }
+        let mut copy = self.copied(&self.body, m)?;
+        let copy_area = sheet_flat_area(&copy);
+        // The copy's flat plane must be this sheet's, facing its way, to the tolerance the flat's
+        // places are held to (see `flat_anchors`): a copy further off would not anchor in the
+        // doubled sheet's flat, and would be laid out beside it with a gap.
+        let onto = copy.flat.then(&self.flat.inverse());
+        let reach = self.sheet.panels.iter().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
+        if onto.z.dist(Vec3::Z) > crate::sheet_surface_convert::IN_FLAT || onto.shift.z.abs() > crate::sheet_surface_convert::IN_FLAT * reach {
+            return None;
+        }
+        let flat = |p: Vec2| {
+            let q = onto.point(Vec3::new(p.x, p.y, 0.0));
+            Vec2::new(q.x, q.y)
+        };
+        let in_flat = |r: &Region2| crate::sheet_surface_convert::rigid_region(r, flat);
+        let pn = self.sheet.panels.len();
+        let jn = self.sheet.joints.len();
+        // New keys for the copy's panels: the sheet's records are keyed by a panel's name, and a
+        // name names its panel's fact.
+        let mut fresh = std::collections::HashMap::new();
+        for panel in &copy.sheet.panels {
+            let mut name = format!("{}~mirror", panel.name);
+            while self.sheet.panels.iter().any(|p| p.name == name) || fresh.values().any(|v| *v == name) {
+                name.push('m');
+            }
+            fresh.insert(panel.name.clone(), name);
+        }
+        let key = |name: &str| fresh.get(name).cloned().unwrap_or_else(|| name.to_string());
+        // What made each panel, by its key: the copy's bend's rim and the panel a fold was parted
+        // from named by their panel's new key too.
+        let rename_part = |part: &mut SheetPart, fresh: &std::collections::HashMap<String, String>| {
+            let names: Vec<&mut String> = match part {
+                SheetPart::Cap { panel, .. }
+                | SheetPart::Rim { panel, .. }
+                | SheetPart::Bend { panel, .. }
+                | SheetPart::BendEnd { panel, .. }
+                | SheetPart::Tab { panel, .. } => vec![panel],
+                SheetPart::Relief { panels } => panels.iter_mut().collect(),
+                _ => Vec::new(),
+            };
+            for name in names {
+                if let Some(new) = fresh.get(name.as_str()) {
+                    *name = new.clone();
+                }
+            }
+        };
+        // The copy's parts as its own build reports them, with its panels' new keys.
+        let mut copy_parts = std::mem::take(&mut copy.parts);
+        for face in copy_parts.iter_mut().flatten() {
+            rename_part(&mut face.part, &fresh);
+        }
+        let mut out = self.clone();
+        for panel in &mut copy.sheet.panels {
+            panel.name = key(&panel.name);
+        }
+        for joint in &mut copy.sheet.joints {
+            joint.a.panel += pn;
+            joint.b.panel += pn;
+        }
+        for corner in &mut copy.sheet.corners {
+            corner.joints = [corner.joints[0] + jn, corner.joints[1] + jn];
+        }
+        for cut in &mut copy.sheet.cuts {
+            cut.panel += pn;
+        }
+        out.sheet.panels.append(&mut copy.sheet.panels);
+        out.sheet.joints.append(&mut copy.sheet.joints);
+        out.sheet.corners.append(&mut copy.sheet.corners);
+        out.sheet.cuts.append(&mut copy.sheet.cuts);
+        out.places.append(&mut copy.places);
+        // Records kept by a panel's place among the sheet's panels.
+        for b in &mut copy.bores {
+            b.panel += pn;
+        }
+        out.bores.append(&mut copy.bores);
+        for bead in &mut copy.beads {
+            bead.panel += pn;
+        }
+        out.beads.append(&mut copy.beads);
+        for r in &mut copy.recesses {
+            r.panel += pn;
+        }
+        out.recesses.append(&mut copy.recesses);
+        for c in &mut copy.countersinks {
+            c.panel += pn;
+        }
+        out.countersinks.append(&mut copy.countersinks);
+        for l in &mut copy.loose {
+            l.panel += pn;
+        }
+        out.loose.append(&mut copy.loose);
+        // Records kept by a panel's key.
+        for h in &mut copy.holes {
+            h.panel = key(&h.panel);
+        }
+        out.holes.append(&mut copy.holes);
+        for c in &mut copy.sketch_curves {
+            c.0 = key(&c.0);
+        }
+        out.sketch_curves.append(&mut copy.sketch_curves);
+        for (name, boundary) in std::mem::take(&mut copy.converted_boundaries) {
+            out.converted_boundaries.insert(key(&name), boundary);
+        }
+        // Records kept by a joint's or a bend's place among the sheet's joints.
+        for (j, relief, size, feature) in copy.corner_reliefs {
+            out.corner_reliefs.push((j + jn, relief, size, feature));
+        }
+        for (j, shape) in copy.bend_reliefs {
+            out.bend_reliefs.push((j + jn, shape));
+        }
+        for pair in copy.junctions {
+            out.junctions.push([pair[0] + jn, pair[1] + jn]);
+        }
+        for (j, end) in copy.kept_ends {
+            out.kept_ends.push((j + jn, end));
+        }
+        for (pair, gap) in copy.junction_tears {
+            out.junction_tears.push(([pair[0] + jn, pair[1] + jn], gap));
+        }
+        use crate::sheet_surface_convert::PanelMade;
+        for (name, made) in &mut copy.recipes {
+            *name = key(name);
+            match made {
+                PanelMade::Bend { on, edge, .. } => {
+                    if let Some(part) = on {
+                        rename_part(part, &fresh);
+                    }
+                    if let Some(part) = edge {
+                        rename_part(part, &fresh);
+                    }
+                }
+                PanelMade::Fold { from, .. } => *from = key(from),
+                _ => {}
+            }
+        }
+        out.recipes.append(&mut copy.recipes);
+        // The copy's flat records, in this sheet's flat.
+        out.labels.extend(copy.labels.iter().map(in_flat));
+        for h in &mut copy.hardware {
+            h.center = flat(h.center);
+        }
+        out.hardware.append(&mut copy.hardware);
+        // The halves' panels are not jointed to each other, so `refuse_overlaps` does not hold
+        // them apart: the flat joins the sheet's pieces with a union, and material the copy lays
+        // over the sheet's own would have the shared area counted once, leaving the blank short
+        // of what the two halves need. Refused then, as a mirror the flat has no room for.
+        out.mirror_join = None;
+        if out.copy_overlaps_in_flat(self, copy_area) {
+            return None;
+        }
+        Some((out, copy_parts))
+    }
+
+    /// Whether the copy's flat lies over the sheet's own (see [`Self::doubled`]): the flat joins
+    /// the sheet's pieces with a union, and the two halves are not jointed to each other, so
+    /// material the copy lays over the sheet's own would have the shared area counted once,
+    /// leaving the blank short of what the two halves need. The doubled sheet's flat covers the
+    /// two flats together when the copy lies clear of the sheet; less than that where the two
+    /// overlap. (Panels that meet along an edge share no area, and the sheet's own overlaps are
+    /// in both flats.)
+    fn copy_overlaps_in_flat(&self, before: &SurfaceSheet, copy_area: Option<f64>) -> bool {
+        let (Some(one), Some(copy), Some(both)) = (sheet_flat_area(before), copy_area, sheet_flat_area(self)) else {
+            return false;
+        };
+        both < one + copy - 1e-6 * (one + copy).max(1.0)
     }
 
     /// Every chart and the flat turned over (u → −u), with the parts as the turned sheet's own
@@ -4144,8 +4405,26 @@ impl SurfaceSheet {
 
     /// The place of the flat panel whose material holds `p` (a point on or in the folded sheet),
     /// for [`Self::flat`]: where that panel lies, so an unfold keeps it where it is. `None` where
-    /// no flat panel the maker placed holds it.
+    /// no flat panel holds it.
     pub fn flat_at(&self, p: Vec3) -> Option<Rigid3> {
+        self.flat_panel_at(p).map(|(_, at)| at)
+    }
+
+    /// Keep the flat panel at `p` where it is: lay the flat in its plane and hold it there.
+    /// `None`, and nothing changes, where no flat panel holds the point.
+    pub(crate) fn hold_flat_at(&mut self, p: Vec3) -> Option<()> {
+        let (i, flat) = self.flat_panel_at(p)?;
+        // A flange or hem has no place of its own, and only a placed panel holds the flat.
+        self.places.resize(self.sheet.panels.len(), None);
+        self.places.get_mut(i)?.get_or_insert(flat);
+        let q = flat.inverse().point(p);
+        self.flat = flat;
+        self.held = Some(Vec2::new(q.x, q.y));
+        Some(())
+    }
+
+    /// The flat panel whose material holds `p`, and its place.
+    fn flat_panel_at(&self, p: Vec3) -> Option<(usize, Rigid3)> {
         let t = self.sheet.thickness;
         let tol = 1e-4 * (1.0 + p.len());
         let dev = self.develop().ok()?;
@@ -4154,7 +4433,7 @@ impl SurfaceSheet {
             let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return None };
             let q = place.inverse().point(p);
             let on = q.z >= -tol && q.z <= t + tol && crate::sheet_surface_cuts::region_holds(&panel.region, Vec2::new(q.x, q.y));
-            on.then(|| self.places.get(i).copied().flatten()).flatten()
+            on.then(|| (i, self.places.get(i).copied().flatten().unwrap_or(*place)))
         })
     }
 
