@@ -59,6 +59,7 @@ pub mod open_limit;
 pub mod paired_riser;
 pub mod past_opening;
 pub mod pinched_wall;
+pub mod recess_rim;
 pub mod rim_cone;
 pub mod rim_round;
 pub mod rim_run_out;

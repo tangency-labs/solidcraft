@@ -187,7 +187,8 @@ fn reach_with(
         stood = Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() };
         &stood
     };
-    let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+    let carried_sides = if expanded.is_none() { super::carried::assembly(doc, st) } else { None };
+    let asm = expanded.as_ref().map(|x| &x.assembly).or(carried_sides.as_ref()).unwrap_or(&doc.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let held_contents = doc.held_joints(st);
     // As the solve takes them: two occurrences several joints lock together are one rigid joint,
@@ -196,8 +197,10 @@ fn reach_with(
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let vals = joint_values(asm);
     let built = match layout {
-        // `asm` is the design's own assembly where nothing was expanded or collapsed.
-        Some(layout) if expanded.is_none() && collapsed.is_none() => layout.built(doc, st, &held_contents, &vals, &mut Solution::default()),
+        // `asm` is the design's own assembly where nothing was expanded, carried or collapsed.
+        Some(layout) if expanded.is_none() && carried_sides.is_none() && collapsed.is_none() => {
+            layout.built(doc, st, &held_contents, &vals, &mut Solution::default())
+        }
         _ => build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start),
     };
     let tree = &built.tree;

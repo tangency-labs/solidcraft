@@ -49214,6 +49214,43 @@ fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
     assert_eq!(volume(&b), before, "refused, yet changed");
 }
 
+/// The cone-cut bypasses (`apex_cone`, `rim_cone`) must pass `options.judge` into `blend_expect`
+/// just like every other blend route, so a caller's `FinishJudge` is invoked on the finished body.
+#[test]
+fn apex_cone_chamfer_invokes_finish_judge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::unnecessary_wraps)]
+    fn count_judge(_: Body) -> Option<bool> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Some(true)
+    }
+
+    all_fixes();
+    CALLS.store(0, Ordering::SeqCst);
+    let r = 5.0;
+    let (b, _) = ball_below(r, 0.0);
+    let rim = edge_at(&b, [r * 0.6, r * 0.8, 0.0]);
+    let options = BlendOptions {
+        judge: Some(solidcore_ops::body::FinishJudge(count_judge)),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &b,
+        Blend::Chamfer,
+        &[rim],
+        &[r],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .expect("apex cone chamfer should build");
+    assert!(
+        CALLS.load(Ordering::SeqCst) > 0,
+        "FinishJudge was never invoked by apex_cone::chamfer_to_apex"
+    );
+}
+
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
 /// its hole's axis through (0, `middle`, 0) (20: on the side face, the rim open; 0: inside the
 /// block, the rim one closed edge), its rim chamfered by `chamfer`, and the setbacks measured
