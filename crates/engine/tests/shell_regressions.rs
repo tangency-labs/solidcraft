@@ -238,6 +238,29 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// A 40 × 30 × 10 plate with a 3 mm hole, through or 6 deep, grown an
+/// outside shell of 2 with no face open: the wall fills the hole, so the shell is the 44 × 34 × 14
+/// block less the plate. The through hole's was refused; the blind hole came back with no wall in
+/// it, open to the outside, and no warning.
+#[test]
+fn an_outside_shell_thicker_than_a_holes_radius_fills_the_hole() {
+    for depth in [10.0, 6.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 10.0 - depth], "radius": 1.5, "height": depth, "operation": "cut"}));
+        let want = 44.0 * 34.0 * 14.0 - volume(&s);
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2, "direction": "outside"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{depth} deep: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{depth} deep: one body");
+        assert_eq!(st.bodies[0].body.shell_count(), 2, "{depth} deep: an outer and an inner shell");
+        assert!(st.bodies[0].body.validity().is_empty(), "{depth} deep: {:?}", st.bodies[0].body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{depth} deep: volume {got}, want {want}");
+    }
+}
+
 /// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
 /// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
 /// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
@@ -2263,8 +2286,10 @@ fn a_turned_step_shelled_outward_keeps_the_wall_beside_its_opening() {
 /// the top. Nothing of the grown body lies past the flat, but the flat runs into the round, so pushed out it
 /// takes the round along and cut 830 mm³ out of its wall at 2 mm.
 ///
-/// By hand: the top stays where it is and the round stays tangent to it, so the grown round has the
-/// radius `r - t`. What is left is the grown block less the block.
+/// By hand (#42675): the round's wall is whole up to the edge where the round meets the top, so the
+/// grown round has the radius `r + t` and ends there in a step, square to the top. What is left is that
+/// body less the block. It ran out thin toward the top before. With a wall as thick as a third of the round
+/// it doesn't: there the grown round stays the one that runs level into the top, of the radius `r - t`.
 #[test]
 fn a_shell_grown_outward_keeps_the_wall_of_a_round_beside_an_open_flat() {
     let (l, w, h, r) = (60.0, 40.0, 30.0, 12.0);
@@ -2275,7 +2300,9 @@ fn a_shell_grown_outward_keeps_the_wall_of_a_round_beside_an_open_flat() {
         run(&mut s, "solid.fillet", json!({"edges": [[l, w / 2.0, h]], "radius": r}));
         run(&mut s, "solid.shell", json!({"faces": [[10, w / 2.0, h]], "thickness": t, "direction": "outside"}));
         sound(&s);
-        let want = ((l + 2.0 * t) * (h + t) - corner(r - t)) * (w + 2.0 * t) - (l * h - corner(r)) * w;
+        let round = (h - r + t) * (r + t) + std::f64::consts::PI / 4.0 * (r + t) * (r + t);
+        let grown = if t < 4.0 { (l - r + t) * (h + t) + round } else { (l + 2.0 * t) * (h + t) - corner(r - t) };
+        let want = grown * (w + 2.0 * t) - (l * h - corner(r)) * w;
         let got = volume(&s);
         assert!((got - want).abs() < 1e-6 * want, "{t} mm: volume {got}, want {want}");
     }
@@ -2337,10 +2364,15 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 /// tangents) and a slot with two, at three sizes, open at the rounded end, and at the rounded end
 /// and the flat top at once.
 ///
-/// By hand, in the plan, with the wall `o` outside the surface: the hollow's straight sides run on to
-/// the outer arc of radius `r + o`, so the opening takes the half disc of that radius within `|y| < r`,
-/// less the hollow's own half disc. To both sides the hollow is smaller than the rounded end, so a wall
-/// would close it: refused, with the reason, and the design stays as it was.
+/// By hand, in the plan: the opened face stays where it is and only the closed ones move, as on a box with a
+/// side opened. So the side walls outside end square where the rounded end begins, the floor and the lid
+/// end with its round of radius `r`, and nothing stands over the opening (#42675): the outside is
+/// `(l + t) 2 (r + t) + π r² / 2` over `h + 2 t`, 6966.4707 mm³ of wall at 40 mm. Before, the walls, the floor and
+/// the lid ran on to an arc of radius `r + t`, 7486.5666 mm³, while the same end drawn as one sketch came out
+/// flush. A second rounded end is closed and grows to `π (r + t)² / 2`; with the top open there is no lid. To both
+/// sides the hollow is smaller than the rounded end: beyond it the floor is left, the lid where the top is
+/// closed, and the inner half of the side walls until it meets the end's arc. The pick lies beside
+/// the hollow's rounded end there: it opens all the same (#42154).
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;
@@ -2359,26 +2391,17 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                     faces.push(json!([l / 2.0, 0, h]));
                 }
                 let shell = json!({"faces": faces, "thickness": t, "direction": direction});
-                if i > 0.0 {
-                    let before = s.doc.to_json();
-                    let error = s.execute("solid.shell", &shell).unwrap_err().to_string();
-                    assert!(error.contains("a wall would close the opening"), "{size} mm {direction}: {error}");
-                    assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
-                    continue;
-                }
                 run(&mut s, "solid.shell", shell);
                 sound(&s);
-                // the plan of the body with its walls `d` outside it (inside where negative)
-                let plan = |d: f64| {
-                    let ends = if two_ends { PI } else { PI / 2.0 } * (r + d) * (r + d);
-                    let straight = if two_ends { l } else { l + d };
-                    straight * 2.0 * (r + d) + ends
-                };
-                let (big, c) = (r + o, r - i);
-                let through = c * (big * big - c * c).sqrt() + big * big * cad_geom::det::asin(c / big) - PI / 2.0 * c * c;
                 let (outer_height, hollow_height) = if top { (h + o, h - i) } else { (h + 2.0 * o, h - 2.0 * i) };
-                let want = plan(o) * outer_height - (plan(-i) + through) * hollow_height;
-                let got = volume(&s);
+                // the plan of the body with its walls `d` outside it (inside where negative), flush with the opened round
+                let plan = |d: f64| {
+                    let far = if two_ends { l * 2.0 * (r + d) + PI / 2.0 * (r + d) * (r + d) } else { (l + d) * 2.0 * (r + d) };
+                    far + PI / 2.0 * r * r
+                };
+                let along = (r * r - (r - i) * (r - i)).sqrt();
+                let run_on = r * r * cad_geom::det::asin(along / r) - (r - i) * along;
+                let (got, want) = (volume(&s), plan(o) * outer_height - (plan(-i) - run_on) * hollow_height);
                 assert!((got - want).abs() < 1e-6 * want, "{size} mm {direction}, two ends {two_ends}, top {top}: volume {got}, want {want}");
             }
         }
