@@ -1138,12 +1138,17 @@ fn the_kept_list_measures_again_beside_the_window_and_shows_no_old_number() {
     let text = painted_text(&mut h);
     assert!(text.iter().any(|s| s.contains("`Pin`") && s.contains("no longer exists")), "{text:?}");
 
-    // A number read off the display mesh is only about right.
-    let side = json!({"type": "face", "body": "Plate", "at": [60, 20, 5]});
-    let whole = json!({"type": "body", "body": "Stop"});
-    h.app.run("measurement.add", json!({"name": "To the stop", "value": "distance", "items": [side, whole]})).unwrap();
+    // A face comes nearest a whole body where their exact surfaces do: 60.3 - 60.
+    let items = json!([{"type": "face", "body": "Plate", "at": [60, 20, 5]}, {"type": "body", "body": "Stop"}]);
+    h.app.run("measurement.add", json!({"name": "To the stop", "value": "distance", "items": items})).unwrap();
     crate::kept_measurements::settle(&mut h);
-    assert_painted(&mut h, &["KEPT (4)", "To the stop", "About 0.300 mm"], &[]);
+    assert_painted(&mut h, &["KEPT (4)", "To the stop", "0.300 mm"], &["About 0.300 mm"]);
+
+    // A number read off the display mesh is only about right, as the farthest points of these two
+    // are, from the plate's corner [60, 0, 0] to the stop's [70.3, 40, 10]: √(10.3² + 40² + 10²).
+    h.app.run("measurement.add", json!({"name": "Across the stop", "value": "max_distance", "items": items})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (5)", "Across the stop", "About 42.498 mm"], &[]);
 }
 
 /// A part that shows away from where the design has it (an exploded view, a motion being previewed)
