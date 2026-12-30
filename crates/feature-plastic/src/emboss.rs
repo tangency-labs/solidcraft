@@ -14,7 +14,8 @@
 //! body, each profile's own raised or sunk solid (#12029). Touching along the wall is not meeting.
 //! A partial outside wall's wrap carries on across either of its lines onto a rectangular plane
 //! face tangent to it there, as one developable strip ([`chain`], #5358): the plane's part is
-//! laid flat, exactly.
+//! laid flat, exactly. A raised wrap carries on onto a second outside round tangent to the wall
+//! there too, wrapped about that round's own axis.
 mod chain;
 mod flat;
 mod scan;
@@ -43,11 +44,15 @@ fn fail(s: &str) -> KernelError {
 }
 /// Why a profile clear of a partial wall's endcaps is refused: it runs past a side edge of the
 /// wall (#34336). `wall` is the width round the wall between its side edges, the planes tangent
-/// to it included when `flats`; the profile's width round the wall is its box's
+/// to it included when `flats`, and the rounds when `rounds`; the profile's width round the wall is its box's
 /// ([`cad_geom::profile::Region2Geom::bounds`]), which follows its curves, not their control points.
-fn past_side_edge(region: &Region2, wall: f64, flats: bool, tol: f64) -> KernelError {
+fn past_side_edge(region: &Region2, wall: f64, flats: bool, rounds: bool, tol: f64) -> KernelError {
     let width = region.bounds().size().x;
-    let on = if flats { "the wall with the planes tangent to it" } else { "the wall" };
+    let on = match (flats, rounds) {
+        (_, true) => "the wall with the faces tangent to it",
+        (true, false) => "the wall with the planes tangent to it",
+        (false, false) => "the wall",
+    };
     let fix = if width >= wall - 2.0 * tol { "make the profile narrower" } else { "move the profile round onto the wall" };
     fail(&format!("profile runs past a side edge of the cylindrical wall: it is {width:.2} mm wide round the wall, and {on} {wall:.2} mm; {fix}"))
 }
@@ -790,7 +795,7 @@ pub fn stands_off_round(body: &Body, plane: &Plane, regions: &[Region2]) -> Resu
 /// Whether the profiles run on round the outside wall face `face` from the flat face beside it,
 /// when the sketch's plane is that flat face's own (#21420). The plane then touches the wall along
 /// the wall's edge: an end of its angles `span` is at angle 0. The flat face must be one the wrap
-/// carries on onto ([`flat::tangent_flats`]), and the profiles must lie on both sides of the edge:
+/// carries on onto ([`flat::tangent_flats`]), or a second round tangent there, and the profiles must lie on both sides of the edge:
 /// profiles on one of the two faces alone are not wrapped from here. Only raised profiles ask:
 /// sunk ones are cut straight in from the flat face, which leaves nothing hanging past the round.
 #[allow(clippy::too_many_arguments)]
@@ -828,7 +833,14 @@ fn runs_on_from_flat(
         return Ok(false);
     }
     let Some(heights) = face_axial_bounds(body, face, wall.o, wall.axis)? else { return Ok(false) };
-    Ok(flat::tangent_flats(body, surfaces, face, wall, span, heights, tol).iter().any(|f| f.x.abs() <= tol * 10.0))
+    Ok(flat::tangent_flats(body, surfaces, face, wall, span, heights, true, tol).iter().any(|f| f.x.abs() <= tol * 10.0))
+}
+
+/// Whether faces `a` and `b` of `body` share a straight edge.
+fn meet_along_a_line(body: &Body, a: usize, b: usize) -> bool {
+    let edges = |f: usize| -> Vec<u32> { body.topology().face_edge_loops(f).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect() };
+    let other = edges(b);
+    edges(a).iter().any(|e| other.contains(e) && body.edge_exact(*e as usize).is_some_and(|e| matches!(e.curve, Curve::Line { .. })))
 }
 
 /// Whether a body contains an analytic cylindrical wall, outside or a bore. This bounded
@@ -971,6 +983,8 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 return Err(fail(&format!("sketch must be tangent to one cylindrical wall, outside or inside, clear of its seam{why}")));
             }
             [one] => *one,
+            // Two rounds that meet along the line the sketch touches: the wrap is the same from either.
+            [first, second] if from_flat.contains(&first.0) && meet_along_a_line(body, first.0, second.0) => *first,
             [first, ..] if from_flat.contains(&first.0) => {
                 return Err(fail(
                     "the profiles run off the flat face onto a round on each side of it, which is not supported yet; emboss each side on its own",
@@ -1024,7 +1038,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 segs.iter().all(|s| clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
             });
         let flats = if whole.is_none() && outside && outline.is_none() && !on_wall_alone {
-            flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
+            flat::tangent_flats(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), depth > 0.0, tol)
         } else {
             Vec::new()
         };
@@ -1186,7 +1200,13 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             let clear_of_endcaps =
                                 unoriented.iter().flat_map(|g| g.loops()).flat_map(|l| &l.segs).all(|t| clear_within(*t, ylo, yhi, tol, &mut 256));
                             if clear_of_endcaps {
-                                return Err(past_side_edge(region, strip_hi - strip_lo, !flats.is_empty(), tol));
+                                return Err(past_side_edge(
+                                    region,
+                                    strip_hi - strip_lo,
+                                    !flats.is_empty(),
+                                    flats.iter().any(|f| f.round.is_some()),
+                                    tol,
+                                ));
                             }
                         }
                         if outline.is_some() {
@@ -1205,7 +1225,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             ));
                         }
                         if whole.is_none() && !full_turn {
-                            return Err(past_side_edge(region, strip_hi - strip_lo, !flats.is_empty(), tol));
+                            return Err(past_side_edge(region, strip_hi - strip_lo, !flats.is_empty(), flats.iter().any(|f| f.round.is_some()), tol));
                         }
                         return Err(fail(if region.bounds().size().x >= std::f64::consts::TAU * r - close_tol {
                             FULL_TURN_AT_END
@@ -1294,13 +1314,6 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         }
         let mut asm = Assembly::from_record(&rec)?;
         let selected = asm.faces.get_mut(fi).and_then(Option::take).ok_or_else(|| fail("face"))?;
-        // The footprint's arcs lie on the wall face and are labelled on its frame, so their NURBS
-        // forms run on the face's own quarter grid and their pcurves there are exact.
-        let label = form::frame_of(&selected.surface);
-        // Curved and slanted edges, and their pcurves, are fitted within a quarter of the body's
-        // tolerance each.
-        let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
-        let wall_form = wall_form.zip(selected.nurbs.as_deref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1308,7 +1321,8 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             .flat_map(|l| &l.segs)
             .map(seg_box)
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
-        // Past the seams the footprint lies on the planes: the wall's own part is centred.
+        let past = (x_lo, x_hi);
+        // Past the seams the footprint lies on the faces beside it: the wall's own part is centred.
         let (x_lo, x_hi) = if reached.is_empty() { (x_lo, x_hi) } else { (x_lo.max(alo * r), x_hi.min(ahi * r)) };
         // A sunk profile running past the face's box (#32011) is cut against the wall's bare
         // cylinder: the face's own form covers only that box, so its footprint takes only lines
@@ -1325,33 +1339,26 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         {
             return Err(fail("a sunk profile running past the cylindrical face's edge takes only lines along the axis or round the wall"));
         }
-        let wall_form = if past_face { None } else { wall_form.map(|w| w.centred(0.5 * (x_lo + x_hi), r)) };
-        let cap_form = OnForm {
-            delta: 0.0,
-            sigma: 1.0,
-            u0: 0.0,
-            k: 1.0,
-            phi: QUARTER,
-            span: std::f64::consts::TAU,
-            v0: 0.0,
-            vk: axis.dot(radial.cross(tangent)),
-            swapped: false,
-        };
-        let wall = Wrap {
-            o,
-            axis,
-            radial,
-            tangent,
-            r,
-            label,
-            tol,
-            fit: asm.tolerance * 0.25,
-            wall_form,
-            cap_form,
-            spans: std::cell::Cell::new(MAX_TOTAL_SPANS),
-        };
+        let axes = flat::Axes { o, axis, radial, tangent, r };
+        let wall = Wrap::on(&selected, &axes, (!past_face).then_some(0.5 * (x_lo + x_hi)), tol, asm.tolerance * 0.25);
         if !reached.is_empty() {
-            let rebuilt = chain::Chain::new(&wall, reached, rr, depth).build(&mut asm, &selected, fi, &numbered, body, touch)?;
+            let faces = reached
+                .into_iter()
+                .map(|f| {
+                    let wrap = match (&f.round, asm.faces.get(f.face).and_then(Option::as_ref)) {
+                        (Some(axes), Some(face)) => {
+                            // The middle of the footprint's part on that round, from the seam.
+                            let (near, far) = if f.side > 0.0 { (0.0, f.width) } else { (-f.width, 0.0) };
+                            let middle = 0.5 * ((past.0 - f.x).max(near) + (past.1 - f.x).min(far));
+                            Some(Wrap::on(face, axes, Some(middle), tol, asm.tolerance * 0.25))
+                        }
+                        (Some(_), None) => return Err(fail("tangent round face")),
+                        (None, _) => None,
+                    };
+                    Ok((f, wrap))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let rebuilt = chain::Chain::new(&wall, faces, rr, depth).build(&mut asm, &selected, fi, &numbered, body, touch)?;
             let mut history: Vec<_> = (0..rec.faces.len())
                 .filter(|i| !rebuilt.removed.contains(i))
                 .map(|i| solidcraft_kernel::api::history::from_face(0, i, Change::Kept))
@@ -2576,13 +2583,13 @@ impl OnForm {
 
     /// The same with the angle at the profile's first coordinate `x` (a wall of radius `r`)
     /// within half a turn of the middle of the form's arcs, so a form on the face's own arcs,
-    /// short of a turn, takes the profile's angles on its own range (a quarter grid takes them
-    /// a turn round as they are).
+    /// short of a turn, takes the profile's angles on its own range (a whole turn's quarter grid
+    /// takes them a turn round as they are; one short of a turn, as a round's, does not).
     fn centred(self, x: f64, r: f64) -> OnForm {
-        if self.on_grid() {
+        let tau = std::f64::consts::TAU;
+        if self.on_grid() && self.span >= tau * (1.0 - 1e-9) {
             return self;
         }
-        let tau = std::f64::consts::TAU;
         let turns = ((0.5 * self.span - (self.delta + self.sigma * x / r)) / tau).round();
         OnForm { delta: self.delta + turns * tau, ..self }
     }
@@ -2722,6 +2729,44 @@ fn bernstein_roots(c: &[f64], lo: f64, hi: f64, budget: &mut usize, out: &mut Ve
 }
 
 impl Wrap {
+    /// The wrap round the cylindrical face `face` about `axes`. `middle` is the first coordinate of the
+    /// footprint's middle, which a form on the face's own arcs takes the angles about; `None` where
+    /// the face's form is not used.
+    fn on(face: &AFace, axes: &flat::Axes, middle: Option<f64>, tol: f64, fit: f64) -> Wrap {
+        let flat::Axes { o, axis, radial, tangent, r } = *axes;
+        // The footprint's arcs lie on the wall face and are labelled on its frame, so their NURBS
+        // forms run on the face's own quarter grid and their pcurves there are exact.
+        let label = form::frame_of(&face.surface);
+        // Curved and slanted edges, and their pcurves, are fitted within `fit` each: a quarter of
+        // the body's tolerance.
+        let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
+        let wall_form = wall_form.zip(face.nurbs.as_deref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
+        let cap_form = OnForm {
+            delta: 0.0,
+            sigma: 1.0,
+            u0: 0.0,
+            k: 1.0,
+            phi: QUARTER,
+            span: std::f64::consts::TAU,
+            v0: 0.0,
+            vk: axis.dot(radial.cross(tangent)),
+            swapped: false,
+        };
+        Wrap {
+            o,
+            axis,
+            radial,
+            tangent,
+            r,
+            label,
+            tol,
+            fit,
+            wall_form: wall_form.zip(middle).map(|(w, x)| w.centred(x, r)),
+            cap_form,
+            spans: std::cell::Cell::new(MAX_TOTAL_SPANS),
+        }
+    }
+
     /// The point at wrapped profile coordinates `p` (arc length at the wall, height) at `radius`.
     fn at(&self, p: Vec2, radius: f64) -> Vec3 {
         let t = p.x / self.r;
@@ -3791,6 +3836,73 @@ mod tests {
         }
     }
 
+    /// A block whose side is two tangent rounds: radius 10 about the origin from (-10, 0) by (0, -10)
+    /// to (10, 0), then radius 20 about (-10, 0) on to (-10, 20), closed by the line x = -10; 10 tall.
+    fn two_rounds() -> Body {
+        let pi = std::f64::consts::PI;
+        let outline = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 10., start: pi, sweep: pi },
+                Seg2::Arc { center: Vec2::new(-10., 0.), radius: 20., start: 0., sweep: pi / 2. },
+                Seg2::Line { a: Vec2::new(-10., 20.), b: Vec2::new(-10., 0.) },
+            ],
+        };
+        solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0., 10.).unwrap().remove(0)
+    }
+
+    /// A raised profile across the line where two rounds meet follows both, each about its own axis:
+    /// from a sketch that touches one of them inside, and from one that touches both on that line.
+    #[test]
+    fn a_raised_wrap_carries_on_onto_a_second_round() {
+        let body = two_rounds();
+        let before = volume(&body);
+        let c = 5. * std::f64::consts::PI;
+        // What a profile's area on each round adds, 0.5 high: a slice of a ring.
+        let added = |on_small: f64, on_big: f64| on_small * (10.5 * 10.5 - 100.) / 20. + on_big * (20.5 * 20.5 - 400.) / 40.;
+        let rect = |x0: f64, x1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, -2.), Vec2::new(x1, -2.), Vec2::new(x1, 2.), Vec2::new(x0, 2.)]),
+            holes: vec![],
+        };
+        let ring = |x: f64| Region2 { outer: Loop2::circle(Vec2::new(x, 0.), 3.), holes: vec![Loop2::circle(Vec2::new(x, 0.), 1.5).reversed()] };
+        let half = std::f64::consts::PI * (9. - 2.25) / 2.;
+        // Touching the small round at (0, -10), the line they share 5π along; touching the big one
+        // at 45° from it, 5π back the other way; and touching both on that line, seen both ways up.
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let on_small = Plane::new(Vec3::new(0., -10., 5.), Vec3::X, Vec3::Z).unwrap();
+        let on_big = Plane::new(Vec3::new(20. * h - 10., 20. * h, 5.), Vec3::new(-h, h, 0.), Vec3::Z).unwrap();
+        let on_line = Plane::new(Vec3::new(10., 0., 5.), Vec3::Y, Vec3::Z).unwrap();
+        let turned = Plane::new(Vec3::new(10., 0., 5.), -Vec3::Y, -Vec3::Z).unwrap();
+        let cases = [
+            ("small", on_small, rect(12., 19.), 4. * (c - 12.), 4. * (19. - c)),
+            ("small ring", on_small, ring(c), half, half),
+            ("big", on_big, rect(-c - 3., -c + 5.), 12., 20.),
+            ("big ring", on_big, ring(-c), half, half),
+            ("line", on_line, rect(-4., 3.), 16., 12.),
+            ("line ring", on_line, ring(0.), half, half),
+            ("line turned", turned, rect(-4., 3.), 12., 16.),
+        ];
+        for (name, sketch, region, on_small, on_big) in cases {
+            // A circle's own seam lies off the line, not on it.
+            let regions = [region];
+            let (face, at) =
+                infer_cylinder_emboss(&body, &sketch, &regions, 0.5).unwrap_or_else(|e| panic!("{name}: {e}")).expect("a round is found");
+            assert!(matches!(face_surf(&body, face), Some(Surf::Cylinder { .. })), "{name}");
+            assert!(infer_unpicked_cylinder_emboss(&body, &sketch, &regions, 0.5).unwrap().is_some(), "{name}");
+            // From a pick on either round where the sketch touches both.
+            let picks = if name.starts_with("line") { vec![at, Vec3::new(0., -10., 5.), Vec3::new(20. * h - 10., 20. * h, 5.)] } else { vec![at] };
+            for at in picks {
+                let result = emboss_cylinder_at(&body, at, &sketch, &regions, 0.5).unwrap_or_else(|e| panic!("{name} at {at:?}: {e}"));
+                assert_eq!(result.shell_count(), 1, "{name}");
+                assert!(result.validity().is_empty(), "{name}");
+                let (change, want) = (volume(&result) - before, added(on_small, on_big));
+                assert!((change - want).abs() < 1e-4, "{name} at {at:?}: {change} vs {want}");
+            }
+        }
+        // Past the big round's far edge, 10π on from the line, nothing carries it on.
+        let e = emboss_cylinder(&body, &on_small, &[rect(12., 3. * c + 1.)], 0.5).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("runs past a side edge") && e.contains("faces tangent to it"), "{e}");
+    }
+
     #[test]
     fn curves_and_holes_wrap_across_the_seam_onto_the_plane() {
         let body = round_ended(15.);
@@ -3893,10 +4005,10 @@ mod tests {
             holes: vec![],
         };
         let tol = 1e-6;
-        let e = past_side_edge(&region, 9., false, tol).to_string();
+        let e = past_side_edge(&region, 9., false, false, tol).to_string();
         assert!(e.contains("it is 9.00 mm wide round the wall, and the wall 9.00 mm; make the profile narrower"), "{e}");
         // A tenth of a micron wider than the profile and its clearances: it fits once moved.
-        let e = past_side_edge(&region, 9. + 2. * tol + 1e-4, false, tol).to_string();
+        let e = past_side_edge(&region, 9. + 2. * tol + 1e-4, false, false, tol).to_string();
         assert!(e.contains("move the profile round onto the wall"), "{e}");
     }
 
