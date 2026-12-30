@@ -199,7 +199,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
@@ -1282,6 +1282,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 
     let v = &mut s.visibility;
+    v.swapped = !v.swapped;
     v.hidden_folders = sketch_folders;
     v.before_isolate = None;
     v.hidden_occurrences = hidden_occurrences;
@@ -1630,6 +1631,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             // its row's eye (#24180 W18), and nothing is isolated.
             s.visibility.hidden_folders.clear();
             s.visibility.hidden_weld_symbols.clear();
+            s.visibility.swapped = false;
             s.visibility.before_isolate = None;
         } else {
             let groups: Vec<String> = s
@@ -10952,6 +10954,63 @@ mod tests {
         shown
     }
 
+    #[test]
+    fn swap_visibility_clearing_only_the_cue_does_not_dirty_the_file() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        run(&mut s, "browser.visibility", json!({"folder":"all","visible":false}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.swapped);
+        s.mark_saved();
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "edit.redo", json!({}));
+        assert!(!s.visibility.swapped && !s.is_dirty());
+        run(&mut s, "browser.visibility", json!({"items":["A"],"visible":false}));
+        assert!(s.is_dirty());
+    }
+
+    #[test]
+    fn swap_visibility_cue_follows_the_body_view_on_computed_undo() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        let mut worker = s.scratch();
+        run(&mut worker, "body.rename", json!({"body":"A","name":"Peg"}));
+        run(&mut worker, "solid.move", json!({"bodies":["Peg"],"translate":[0,0,5]}));
+        run(&mut s, "browser.swap_visibility", json!({}));
+        s.accept_computed(worker).unwrap();
+        assert!(s.visibility.swapped && !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.swapped, !s.body_visible("Peg"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped && !s.body_visible("A"));
+    }
+
+    #[test]
+    fn swap_visibility_marks_the_view_until_swap_back_or_show_all() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        assert!(!s.visibility.swapped);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(s.visibility.swapped);
+        let saved = serde_json::to_value(&s.visibility).unwrap();
+        assert!(!serde_json::from_value::<solidcraft_doc::Visibility>(saved).unwrap().swapped);
+        run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert!(!s.visibility.swapped);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(!s.visibility.swapped);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.visibility.swapped);
+        run(&mut s, "edit.redo", json!({}));
+        assert!(!s.visibility.swapped);
+    }
+
     /// Swap Shown and Hidden: what shows is hidden and what is hidden shows, bodies, sketches and
     /// origin items alike, in one undo step; swapped again it is the view it was, exactly.
     #[test]
@@ -11173,7 +11232,9 @@ mod tests {
         let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
         assert_eq!(shown(&kept, rect), [false, true]);
         let mut opened = reopen(&s);
-        assert_eq!(opened.visibility, swapped);
+        // The border's mark is not saved with the design; everything else is.
+        assert!(swapped.swapped && !opened.visibility.swapped);
+        assert_eq!(opened.visibility, solidcraft_doc::Visibility { swapped: false, ..swapped.clone() });
         assert_eq!(shown(&opened, rect), [false, true]);
         run(&mut opened, "browser.swap_visibility", json!({}));
         assert_eq!(shown(&opened, rect), [true, false]);
