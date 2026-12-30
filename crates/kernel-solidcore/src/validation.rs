@@ -1024,15 +1024,20 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Opt
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
 /// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
-/// check could not run: all refuse (`Ok(false)`); a cancelled local check is passed up as one.
+/// check could not run: all refuse (`Ok(false)`); a cancelled check is passed up as one.
 pub(crate) fn carried_curve_faults_of_stitch(
     sewn: &Record,
     h: Option<&crate::history::History>,
     operands: &[&Record],
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
-    let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
+    let mut checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> = Vec::new();
+    for r in operands {
+        match operand_check(Judged::Record(r), detail) {
+            Err(cancelled @ solidcraft_smlib::Error::Cancelled(_)) => return Err(cancelled),
+            check => checks.push(check),
+        }
+    }
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
@@ -1074,6 +1079,12 @@ pub(crate) fn carried_curve_faults_of_stitch(
 /// every input operand passed SMLib's check (the operation itself succeeded).
 pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
     err.failed_words().is_some_and(|msg| msg.contains("SMLib's check refuses the result:"))
+}
+
+/// Whether `err` is a refusal by SMLib's check that found a near-kink in a curve (a radius of
+/// curvature near nothing) in the result, whatever else it found.
+pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
+    err.failed_words().is_some_and(|msg| INHERITED_CURVE_CUSP_TESTS.iter().any(|test| msg.contains(test)))
 }
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to

@@ -778,7 +778,8 @@ keeps the setting in its rule, so templates made from it read their bends the sa
 A design with several sheet bodies exports one file for each with `"per_body": true`: the files
 are `<path>-<body>.dxf` (characters a file name cannot hold become `_`; two bodies that would
 share a name get `_2`, `_3`…), and the reply lists them in `files`. Without a `path` it lists
-their DXF texts instead.
+their DXF texts instead. In the app, **Export DXF** has a **Body** list for such a design: one of the
+bodies, or **All bodies, one file each**, which asks for a folder and never replaces a file there.
 
 Base-flange profiles keep their interior holes. Through cuts that cross a sheet edge become
 notches in the flat outline; overlapping and repeated cuts remove their combined area once.
