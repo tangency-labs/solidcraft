@@ -56,13 +56,135 @@ pub fn trim(body: &Body, tool: &SplitTool, keep: Vec3) -> Result<Body> {
 /// inside the material or outside it, while `Regions` picks regions as for a sheet. `body` holds no
 /// material either way: a surface that closes on itself comes emptied ([`crate::as_surface`]).
 pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
-    sheet_trim(body, sheet, keep)?.ok_or_else(|| {
-        KernelError::Invalid(if sheet.is_surface() {
-            "the cutting surface does not part this surface: it misses it, only touches it, or ends inside it".into()
-        } else {
-            "the cutting solid does not part this surface: the surface lies wholly inside or outside it, or only touches it".into()
-        })
+    sheet_trim(body, sheet, keep)?.ok_or_else(|| does_not_part(sheet))
+}
+
+/// The refusal of a whole-body trim whose tool separates no region.
+fn does_not_part(sheet: &Body) -> KernelError {
+    KernelError::Invalid(if sheet.is_surface() {
+        "the cutting surface does not part this surface: it misses it, only touches it, or ends inside it".into()
+    } else {
+        "the cutting solid does not part this surface: the surface lies wholly inside or outside it, or only touches it".into()
     })
+}
+
+/// The operations [`trim_sheet_keep_with`] is made of: the router's, so that the kernel holding the
+/// bodies makes each.
+pub struct SheetTrimOps<'a> {
+    /// A solid's boundary as a surface body ([`crate::as_surface`]).
+    pub as_surface: &'a dyn Fn(&Body) -> Result<Body>,
+    /// A surface body split into its regions ([`split_sheet_where_it_cuts`]).
+    pub split: &'a dyn Fn(&Body, &Body) -> Result<Option<Vec<Body>>>,
+    /// Regions sewn where they meet, at the kernel's working tolerance ([`crate::stitch`]).
+    pub stitch: &'a dyn Fn(&[&Body]) -> Result<Body>,
+}
+
+/// [`trim_sheet_keep`] of bodies another kernel holds, made of `ops`: `body` split into its regions
+/// by the sheet, or by the solid's boundary, the regions `keep` says kept, and several of them sewn
+/// where the cut parted them. Picks are told apart as solidcore's trim tells them: the region
+/// nearest a point, refused where two are as near within the bodies' tolerance; beside a solid, a
+/// region's side at a point inside each of its faces. The result's history is over `[body]`.
+pub fn trim_sheet_keep_with(body: &Body, sheet: &Body, keep: TrimKeep, ops: &SheetTrimOps<'_>) -> Result<Body> {
+    body.refuse_mesh("trim")?;
+    sheet.refuse_mesh("a trim tool")?;
+    check_trim(body, sheet, &keep)?;
+    let boundary;
+    let cutter = if sheet.is_surface() {
+        sheet
+    } else {
+        boundary = (ops.as_surface)(sheet)?;
+        &boundary
+    };
+    let regions = (ops.split)(body, cutter)?.ok_or_else(|| does_not_part(sheet))?;
+    let kept = match keep {
+        TrimKeep::Side(p) if !sheet.is_surface() => regions_beside(&regions, sheet, p)?,
+        _ => regions_picked(&regions, sheet, keep.points())?,
+    };
+    let kept: Vec<&Body> = regions.iter().zip(&kept).filter_map(|(region, kept)| kept.then_some(region)).collect();
+    let mut out = match kept[..] {
+        [] => return Err(KernelError::Failed("trim: no region of the surface was picked".into())),
+        [one] => Body::clone(one),
+        _ => {
+            let counts = crate::record::counts(&[body]);
+            let sewn = (ops.stitch)(&kept)?;
+            let parts = kept.iter().map(|b| b.history()).collect::<Option<Vec<_>>>();
+            let history = sewn.history().cloned().zip(parts).and_then(|(h, parts)| crate::boolean_record::composed(h.over(&parts)));
+            let sewn = sewn.with_checked_history(history, &counts);
+            // Every region of a surface that closes on itself closes again: still no material.
+            if sewn.is_surface() {
+                sewn
+            } else {
+                let emptied = (ops.as_surface)(&sewn)?;
+                let history = crate::boolean_record::through(&emptied, 0, sewn.history());
+                emptied.with_checked_history(history, &counts)
+            }
+        }
+    };
+    out.regularization_protected = true;
+    Ok(out)
+}
+
+/// For each of `regions`, whether a point of `at` picks it: the region nearest the point, refused
+/// where the next is as near within the bodies' tolerance (the point is on the cut), or a distance
+/// isn't a finite number.
+fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<bool>> {
+    let tolerance = regions.iter().map(Body::tolerance).fold(sheet.tolerance(), f64::max);
+    let mut kept = vec![false; regions.len()];
+    for p in at {
+        let mut nearest: Option<(f64, &mut bool)> = None;
+        let mut next = f64::INFINITY;
+        for (region, kept) in regions.iter().zip(&mut kept) {
+            let (distance, _) = region
+                .nearest_face(*p)
+                .filter(|(distance, _)| distance.is_finite())
+                .ok_or_else(|| KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into()))?;
+            match &nearest {
+                Some((least, _)) if *least <= distance => next = next.min(distance),
+                _ => {
+                    if let Some((least, _)) = nearest.replace((distance, kept)) {
+                        next = next.min(least);
+                    }
+                }
+            }
+        }
+        let Some((least, kept)) = nearest else { continue };
+        if next - least <= tolerance {
+            return Err(pick_on_the_cut());
+        }
+        *kept = true;
+    }
+    Ok(kept)
+}
+
+/// For each of `regions`, whether it lies on the side of `solid` that `side` is on, told by a point
+/// inside each of its faces; a face on the solid's boundary tells nothing. Refused where that leaves
+/// a region's side open or its faces disagree, and where every region is on one side.
+fn regions_beside(regions: &[Body], solid: &Body, side: Vec3) -> Result<Vec<bool>> {
+    use solidcore_ops::trim::{REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
+    let within = |p: Vec3| {
+        solid.classify_point(p).map(|class| match class {
+            crate::PointClass::Inside => Some(true),
+            crate::PointClass::Outside => Some(false),
+            crate::PointClass::OnBoundary => None,
+        })
+    };
+    let want = within(side)?.ok_or_else(|| solid_words(SOLID_PICK_ON_THE_BOUNDARY))?;
+    let mut kept = Vec::with_capacity(regions.len());
+    for region in regions {
+        let mut told = None;
+        for face in 0..region.face_count() {
+            let Some(inside) = within(region.point_inside_face(face)?)? else { continue };
+            if told.is_some_and(|was| was != inside) {
+                return Err(solid_words(REGION_ON_BOTH_SIDES));
+            }
+            told = Some(inside);
+        }
+        kept.push(told.ok_or_else(|| solid_words(SHEET_ON_THE_SOLID_BOUNDARY))? == want);
+    }
+    if kept.iter().all(|k| *k) || !kept.contains(&true) {
+        return Err(does_not_part(solid));
+    }
+    Ok(kept)
 }
 
 /// [`trim_sheet_keep`]'s trim, `None` where the sheet separates no region of `body` (it misses
@@ -73,13 +195,7 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
 fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>> {
     body.require_brep("trim")?;
     sheet.require_brep("a trim tool")?;
-    check_keep(&keep)?;
-    if std::ptr::eq(body, sheet) {
-        return Err(KernelError::Invalid("a surface cannot trim itself".into()));
-    }
-    if !body.is_surface() {
-        return Err(KernelError::Invalid("a trim by a whole body takes a surface body to trim".into()));
-    }
+    check_trim(body, sheet, &keep)?;
     let by_solid = !sheet.is_surface();
     crate::guard("trim sheet", || {
         let (target, order) = crate::splitface::tagged("trim sheet", body)?;
@@ -109,14 +225,35 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
     })
 }
 
+/// What a whole-body trim takes: something to keep, two bodies, and a surface body to trim.
+fn check_trim(body: &Body, sheet: &Body, keep: &TrimKeep<'_>) -> Result<()> {
+    check_keep(keep)?;
+    if std::ptr::eq(body, sheet) {
+        return Err(KernelError::Invalid("a surface cannot trim itself".into()));
+    }
+    if !body.is_surface() {
+        return Err(KernelError::Invalid("a trim by a whole body takes a surface body to trim".into()));
+    }
+    Ok(())
+}
+
 /// The error `e` of [`solidcore_ops::trim::trim_sheet_by_solid`], its own refusals in words that
 /// say what to do and any other as the kernel's.
 fn solid_refusal(e: solidcraft_smlib::Error) -> KernelError {
     use solidcore_ops::trim::{REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
-    let solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) = &e else {
-        return crate::smlib_error("trim by a solid", e);
-    };
-    let why: &'static str = why;
+    match &e {
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why))
+            if [REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY].contains(why) =>
+        {
+            solid_words(why)
+        }
+        _ => crate::smlib_error("trim by a solid", e),
+    }
+}
+
+/// The refusal `why` of a trim by a solid, in words that say what to do.
+fn solid_words(why: &'static str) -> KernelError {
+    use solidcore_ops::trim::{SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
     KernelError::Invalid(match why {
         SOLID_PICK_ON_THE_BOUNDARY => {
             format!("{why}: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest")
@@ -125,8 +262,7 @@ fn solid_refusal(e: solidcraft_smlib::Error) -> KernelError {
             format!("{why}, so its side can't be told: pick the parts to keep with a list of points instead")
         }
         // One uncut piece: a list of points could only keep or drop it whole.
-        REGION_ON_BOTH_SIDES => format!("{why}: the solid did not cut it where it crosses the solid's boundary"),
-        _ => return crate::smlib_error("trim by a solid", e),
+        _ => format!("{why}: the solid did not cut it where it crosses the solid's boundary"),
     })
 }
 

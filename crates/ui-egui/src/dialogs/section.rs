@@ -35,6 +35,11 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// Follow reference, or the pivot's Pick choice, asked for the next pick itself.
+    pub(crate) fn waits_for_pick(&self) -> bool {
+        self.reattach || self.target != 0
+    }
+
     pub(super) fn coordinates(&self, s: &Session) -> Result<Option<Vec2>, String> {
         let Some([x, y]) = &self.xy else { return Ok(None) };
         let read = |v: &str| crate::length_input::eval(&s.doc, v, ValueKind::Length).map_err(|e| e.to_string());
@@ -189,6 +194,30 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
             tr!("section.refs_points").into()
         }),
     }
+}
+
+/// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
+pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
+}
+
+/// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
+/// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
+/// (#44065); every other dialog offers them all along.
+pub(crate) fn offers_picks(d: &Dialog) -> bool {
+    let Kind::Section { placement, .. } = &d.kind else { return true };
+    placement.waits_for_pick() || !d.picks_idle
+}
+
+/// Whether the pivot's Pick choice waits for a point.
+pub(crate) fn picks_pivot(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
+}
+
+/// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
+/// picks, and until there is a plane. Otherwise the plane would change with nothing to show it first.
+pub(crate) fn takes_picks(s: &Session, d: &Dialog) -> bool {
+    offers_picks(d) || awaits_plane(s, d)
 }
 
 pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
@@ -364,7 +393,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() {
+    if d.list_hover.is_some() || !offers_picks(d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)

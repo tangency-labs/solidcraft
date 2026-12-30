@@ -1387,6 +1387,63 @@ mod weld_tests {
         assert!(beads.iter().all(solidcraft_doc::ModelBody::mesh_bounds_made));
         check(beads);
     }
+    /// A kernel that makes nothing and counts how often it is asked for a prism.
+    #[derive(Debug, Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl solidcraft_kernel::api::HeldKernel for Counting {
+        fn backend(&self) -> solidcraft_kernel::api::BackendId {
+            solidcraft_kernel::api::BackendId("counting")
+        }
+
+        fn extrude_material(
+            &self,
+            _: &solidcraft_kernel::api::Plane,
+            _: &[solidcraft_kernel::api::Region2],
+            _: f64,
+            _: f64,
+        ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel::api::HeldBody>, solidcraft_kernel::api::BackendError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Welds built side by side ask the design's own kernel, each of them: the threads they are
+    /// built on, also the one behind the window, take it with them. The welds are alike, so four
+    /// ask four times as often as one; a thread on the program's kernel would leave its welds out.
+    #[test]
+    fn welds_built_side_by_side_are_built_on_the_designs_own_kernel() {
+        use solidcraft_doc::kernel_stamp::RunsOn;
+        use solidcraft_kernel::held_kernel::WorkKernel;
+        let asked = |welds: u32, soon: bool| {
+            let mut s = Session::default();
+            for n in 0..welds {
+                let weld = crate::tests::tee_weld(&mut s, n, json!({"face":"flat","size":{"a":3}}));
+                s.execute("weld.create", &weld).unwrap();
+            }
+            let kernel = std::sync::Arc::new(Counting::default());
+            std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(WorkKernel::only(kernel.clone()));
+            *s.weld_beads.lock().unwrap() = Default::default();
+            let world = s.world_state().unwrap();
+            if soon {
+                let _ = s.with_weld_beads_soon(world);
+                for _ in 0..12_000 {
+                    if !s.weld_beads_building() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(!s.weld_beads_building());
+            } else {
+                let _ = s.with_weld_beads(world);
+            }
+            kernel.0.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let one = asked(1, false);
+        assert!(one > 0, "a straight fillet is a prism");
+        assert_eq!([asked(4, false), asked(1, true), asked(4, true)], [4 * one, one, 4 * one]);
+    }
+
     #[test]
     fn a_carried_bead_is_drawn_from_the_mesh_it_had_w206() {
         let mut s = Session::default();
@@ -6619,7 +6676,7 @@ fn measure_part_offsets_follow_a_preview_with_both_moves_and_poses() {
     s.drag_preview = Some(DragPreview { design: s.doc.clone(), moves: [(outer, shift)].into() });
     s.pending_poses = Some(vec![solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform }]);
     let face = |x: i32| json!({"type":"face","body":"Plate","point":[x,0,0]});
-    let r = crate::cmd::measure_sel::measure_items(&s, &json!([face(10), face(14)])).unwrap();
+    let r = crate::cmd::measure_selections(&s, &json!([face(10), face(14)])).unwrap();
     let read = |v: &Value| serde_json::from_value::<Vec3>(v.clone()).unwrap();
     assert!(read(&r["delta"]).dist(Vec3::X * 4.) < 1e-9);
     assert!(read(&r["part_offsets"]["delta"]).dist(Vec3::Z * 4.) < 1e-9);

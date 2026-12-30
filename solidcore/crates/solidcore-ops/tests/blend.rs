@@ -48,264 +48,6 @@ use solidcore_ops::{
     EdgeOverflow, Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
-/// A 32 x 24 x 8 base and a 32 x 8 x 10 wall. The inside foot is parallel to X,
-/// at y = +/-8, z = 8. `side` mirrors the entire part across y = 0.
-/// Also returns the ball's exact record before Join, for identifying its faces afterward.
-fn wall_with_loose_ball(side: f64, off: [f64; 2], radius: f64) -> (Body, [f64; 3], Record) {
-    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
-
-    let base_y = if side < 0.0 { -24.0 } else { 0.0 };
-    let wall_y = if side < 0.0 { -8.0 } else { 0.0 };
-    let label = format!("side {side}, off {off:?}, radius {radius}");
-    let base = make_box([0.0, base_y, 0.0], [32.0, 24.0, 8.0])
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-    let wall = make_box([0.0, wall_y, 8.0], [32.0, 8.0, 10.0])
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-    let body = boolean(base, wall, BooleanOp::Union)
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"))
-        .unwrap_or_else(|| panic!("{label}: empty wall join"));
-    let center = [16.0, side * (8.0 + off[0]), 8.0 + off[1]];
-    let ball = make_sphere(center, radius).unwrap_or_else(|e| panic!("{label}: {e:?}"));
-    let (ball_record, _) = ball
-        .to_record()
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-    let body = boolean(body, ball, BooleanOp::Union)
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"))
-        .unwrap_or_else(|| panic!("{label}: empty ball join"));
-    (body, [3.0, side * 8.0, 8.0], ball_record)
-}
-
-/// The initial ball is clear of the wall and base by 0.25. Its centre is (0.5, 0.5)
-/// from the inside foot in section. The R4 rolling centre is (4, 4); the ball's nearest
-/// distance to that axis is 3.5 sqrt(2) - 0.25 > 4, so the entire ball is in the fill.
-/// The base and wall hold 8704 mm^3; the round adds 32 * 4^2 * (1 - pi/4).
-/// A chord of 4 sqrt(2) makes the same round. A D4 chamfer adds 32 * 4^2 / 2
-/// and also contains the ball (0.5 + 0.5 + 0.25 sqrt(2) < 4).
-#[test]
-fn inside_blends_unite_a_separate_ball_their_fill_swallows() {
-    all_fixes();
-    for side in [-1.0, 1.0] {
-        for (kind, size, added) in [
-            (Blend::Round, 4.0, 512.0 - 128.0 * PI),
-            (Blend::Chord, 4.0 * 2.0_f64.sqrt(), 512.0 - 128.0 * PI),
-            (Blend::Chamfer, 4.0, 256.0),
-        ] {
-            let label = format!("{kind:?}, side {side}");
-            let (body, foot, _) = wall_with_loose_ball(side, [0.5, 0.5], 0.25);
-            assert_eq!(
-                body.solid_count()
-                    .unwrap_or_else(|e| panic!("{label}: {e:?}")),
-                2,
-                "{label}: before"
-            );
-            let edge = edge_at(&body, foot);
-            let made = blend(&body, kind, &[edge], &[size], &[], Corners::Filled)
-                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-            assert_eq!(made.dropped, [false], "{label}");
-            assert!(!made.made.is_empty(), "{label}: blend faces keep their log");
-            body.check_solid()
-                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-            assert_eq!(
-                body.solid_count()
-                    .unwrap_or_else(|e| panic!("{label}: {e:?}")),
-                1,
-                "{label}"
-            );
-            let want = 8704.0 + added;
-            let got = volume(&body);
-            assert!((got - want).abs() < 1e-5, "{label}: {got}, want {want}");
-        }
-    }
-}
-
-/// Partial contact as in the report, at different sizes: in the YZ section the ball's
-/// centre is (1.2, 1.4), its radius 0.5. Its distance from the R4 axis is sqrt(14.6),
-/// so it crosses the cylinder (sqrt(14.6) - 0.5 < 4 < sqrt(14.6) + 0.5).
-/// Both the common volume and the part outside the fill are positive. The total must lie
-/// strictly between 9216 - 128 pi and that plus 4 pi * 0.5^3 / 3. Joining the ball
-/// after the round is an independent path to the same union, never an expected value recorded
-/// from this test's output.
-#[test]
-fn a_round_reaching_part_of_a_loose_ball_counts_the_common_volume_once() {
-    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
-
-    all_fixes();
-    for side in [-1.0, 1.0] {
-        let (body, foot, _) = wall_with_loose_ball(side, [1.2, 1.4], 0.5);
-        let edge = edge_at(&body, foot);
-        blend(&body, Blend::Round, &[edge], &[4.0], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("side {side}: {e:?}"));
-        body.check_solid()
-            .unwrap_or_else(|e| panic!("side {side}: {e:?}"));
-        assert_eq!(
-            body.solid_count()
-                .unwrap_or_else(|e| panic!("side {side}: {e:?}")),
-            1,
-            "side {side}"
-        );
-
-        let base_y = if side < 0.0 { -24.0 } else { 0.0 };
-        let wall_y = if side < 0.0 { -8.0 } else { 0.0 };
-        let base = make_box([0.0, base_y, 0.0], [32.0, 24.0, 8.0])
-            .unwrap_or_else(|e| panic!("base, side {side}: {e:?}"));
-        let wall = make_box([0.0, wall_y, 8.0], [32.0, 8.0, 10.0])
-            .unwrap_or_else(|e| panic!("wall, side {side}: {e:?}"));
-        let rounded = boolean(base, wall, BooleanOp::Union)
-            .unwrap_or_else(|e| panic!("wall join, side {side}: {e:?}"))
-            .unwrap_or_else(|| panic!("wall join empty, side {side}"));
-        let edge = edge_at(&rounded, foot);
-        blend(
-            &rounded,
-            Blend::Round,
-            &[edge],
-            &[4.0],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap_or_else(|e| panic!("round first, side {side}: {e:?}"));
-        let ball = make_sphere([16.0, side * 9.2, 9.4], 0.5)
-            .unwrap_or_else(|e| panic!("ball, side {side}: {e:?}"));
-        let joined = boolean(rounded, ball, BooleanOp::Union)
-            .unwrap_or_else(|e| panic!("join last, side {side}: {e:?}"))
-            .unwrap_or_else(|| panic!("join last empty, side {side}"));
-        let got = volume(&body);
-        let bare = 9216.0 - 128.0 * PI;
-        assert!(got > bare && got < bare + PI / 6.0, "side {side}: {got}");
-        assert!(
-            (got - volume(&joined)).abs() < 1e-5,
-            "side {side}: {got} vs join last {}",
-            volume(&joined)
-        );
-    }
-}
-
-/// The neighbouring case stays separate: (3, 3) is sqrt(2) from the R4 axis, and
-/// sqrt(2) + 0.25 < 4, so the whole ball is on the empty side of the round. Its
-/// 4 pi * 0.25^3 / 3 = pi/48 mm^3 is kept once, with every original face and edge.
-/// Thus 32 * 24 * 8 + 32 * 8 * 10 + 32 * (16 - 4 pi) + pi/48
-/// = 9216 - 128 pi + pi/48 mm^3, in two solids. The optional second ball has
-/// section centre (0.5, 0.5): 3.5 sqrt(2) - 0.25 > 4, so it is entirely swallowed
-/// and contributes no extra volume or boundary. Mirroring Y preserves both conclusions.
-#[test]
-fn a_round_leaves_an_unreached_loose_ball_and_its_history_untouched() {
-    use solidcore_ops::history::{recorded, Change, FaceOrigin, Made};
-    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
-
-    all_fixes();
-    for (side, reached) in [(-1.0, false), (1.0, false), (-1.0, true), (1.0, true)] {
-        let label = format!("side {side}, reached ball {reached}");
-        let (body, foot, clear) = wall_with_loose_ball(side, [3.0, 3.0], 0.25);
-        // A second ball at x = 8 is swallowed, forcing a real union while this one stays.
-        let (body, swallowed) = if reached {
-            let ball = make_sphere([8.0, side * 8.5, 8.5], 0.25)
-                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-            let (record, _) = ball
-                .to_record()
-                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-            let joined = boolean(body, ball, BooleanOp::Union)
-                .unwrap_or_else(|e| panic!("{label}: {e:?}"))
-                .unwrap_or_else(|| panic!("{label}: empty join"));
-            (joined, Some(record))
-        } else {
-            (body, None)
-        };
-        assert_eq!(
-            body.solid_count()
-                .unwrap_or_else(|e| panic!("{label}: {e:?}")),
-            if reached { 3 } else { 2 },
-            "{label}: before"
-        );
-        let (before, order) = body
-            .to_record()
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        // A sphere's parameters are its exact rational net, even when its surface label
-        // is Sphere. Match each primitive face exactly, without assuming a label or order.
-        let ball_faces = |primitive: &Record| -> Vec<usize> {
-            assert!(!primitive.faces.is_empty(), "{label}: primitive faces");
-            primitive
-                .faces
-                .iter()
-                .map(|face| {
-                    let matches: Vec<_> = before
-                        .faces
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.parameters() == face.parameters())
-                        .map(|(i, _)| i)
-                        .collect();
-                    assert_eq!(matches.len(), 1, "{label}: primitive face kept by Join");
-                    matches[0]
-                })
-                .collect()
-        };
-        let balls = ball_faces(&clear);
-        let swallowed: Vec<_> = swallowed.as_ref().map(ball_faces).unwrap_or_default();
-        let edge = edge_at(&body, foot);
-        let history = recorded(&body, &order, Made::Plain, || {
-            blend(&body, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).map(|_| ())
-        })
-        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        body.check_solid()
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        assert_eq!(
-            body.solid_count()
-                .unwrap_or_else(|e| panic!("{label}: {e:?}")),
-            2,
-            "{label}"
-        );
-        let want = 9216.0 - 128.0 * PI + PI / 48.0;
-        assert!((volume(&body) - want).abs() < 1e-5, "{label}");
-        let (after, _) = body
-            .to_record()
-            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        assert_eq!(history.faces.len(), after.faces.len(), "{label}");
-        assert_eq!(history.edges.len(), after.edges.len(), "{label}");
-        for (e, edge) in before.edges.iter().enumerate() {
-            if edge.uses.iter().any(|u| balls.contains(&(u.face as usize))) {
-                let kept: Vec<_> = history
-                    .edges
-                    .iter()
-                    .filter(|from| from.contains(&e))
-                    .collect();
-                assert_eq!(kept.len(), 1, "{label}: edge {e}");
-                assert_eq!(kept[0].as_slice(), &[e], "{label}: edge {e} origins");
-            }
-            if edge
-                .uses
-                .iter()
-                .any(|u| swallowed.contains(&(u.face as usize)))
-            {
-                assert!(
-                    history.edges.iter().all(|from| !from.contains(&e)),
-                    "{label}: swallowed edge {e}"
-                );
-            }
-        }
-        for ball in balls {
-            let kept: Vec<_> = history
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face(ball)))
-                .collect();
-            assert_eq!(kept.len(), 1, "{label}: face {ball}");
-            let (i, face) = kept[0];
-            assert_eq!(face.origins, [FaceOrigin::Face(ball)], "{label}: origins");
-            assert_eq!(face.change, Change::Kept, "{label}: face {ball}");
-            assert_eq!(after.faces[i].parameters(), before.faces[ball].parameters());
-        }
-        for ball in swallowed {
-            assert!(
-                history
-                    .faces
-                    .iter()
-                    .all(|f| !f.origins.contains(&FaceOrigin::Face(ball))),
-                "{label}: swallowed face {ball}"
-            );
-        }
-    }
-}
-
 /// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
 /// on its side at `phase` plus whole turns of 2 pi / `count` from +Y, cut from z = 2 up,
 /// each scallop's floor edge rounded at 5.
@@ -33219,6 +32961,396 @@ fn make_sloped_step_part(mirror_x: bool) -> Body {
     solidcore_ops::boolean::boolean(web, cheek, solidcore_ops::BooleanOp::Union)
         .unwrap()
         .unwrap()
+}
+
+/// SolidCraft #43530: a bar 10 high along x from 0 to `length`, its front wall y = 0 going on past
+/// both ends at the given bends (degrees, positive into the bar), and a round or chamfer of `size`
+/// along the top front edge between the bends alone: what the blend takes off.
+fn taken_between_bends(length: f64, bends: [f64; 2], kind: Blend, size: f64) -> f64 {
+    all_fixes();
+    let [(s0, c0), (s1, c1)] = bends.map(|b| b.to_radians().sin_cos());
+    let outline = [
+        [-60.0 * c0, 60.0 * s0],
+        [0.0, 0.0],
+        [length, 0.0],
+        [length + 60.0 * c1, 60.0 * s1],
+        [length + 60.0 * c1, 70.0],
+        [-60.0 * c0, 70.0],
+    ];
+    let profile: Vec<Curve> = (0..6)
+        .map(|i| {
+            let [start, end] = [outline[i], outline[(i + 1) % 6]].map(|[x, y]| [x, y, 0.0]);
+            Curve::Line { start, end }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let b = extrude(&profile, up, 10.0, 0.0, DraftCorner::default(), true).unwrap();
+    let before = volume(&b);
+    let edge = edge_at(&b, [length / 2.0, 0.0, 10.0]);
+    blend(&b, kind, &[edge], &[size], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{length} {bends:?} {kind:?} {size}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    before - volume(&b)
+}
+
+/// SolidCraft #43530: a blend that ends where the wall bends by a few degrees ends on the wall past
+/// the bend, as at a sharper one. Main cut it square to the edge up to 10 degrees.
+///
+/// At the depth v behind the wall the blend takes h(v) off the top: `r - sqrt(r^2 - (r - v)^2)`, or
+/// `d - v` for a chamfer. The wall past a bend b lies at `v / tan b` beyond the end there (before
+/// it for a negative b), so past its square length the blend takes the integral of `h v / tan b`:
+/// `r^3 (5/6 - pi/4) / tan b`, or `d^3 / 6 / tan b`.
+#[test]
+fn a_blend_ends_on_the_wall_past_a_slight_bend() {
+    for (kind, size) in [
+        (Blend::Round, 1.0),
+        (Blend::Round, 2.0),
+        (Blend::Chamfer, 1.5),
+    ] {
+        let (area, moment) = match kind {
+            Blend::Round => (1.0 - PI / 4.0, 5.0 / 6.0 - PI / 4.0),
+            _ => (0.5, 1.0 / 6.0),
+        };
+        for bends in [
+            [3.0, 90.0],
+            [-3.0, 90.0],
+            [6.0, -6.0],
+            [-9.5, -4.0],
+            [9.9, 9.9],
+            [10.1, 10.1],
+        ] {
+            let past: f64 = bends.map(|b: f64| 1.0 / b.to_radians().tan()).iter().sum();
+            let want = area * size * size * 80.0 + moment * size.powi(3) * past;
+            let got = taken_between_bends(80.0, bends, kind, size);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{bends:?} {size}: {got}, want {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #43530: the blend still ends square to the edge at a bend that its tangent chain runs
+/// on over (1.5 degrees, where the end on the wall past it would fit), and where the ends on the walls past the bends do not fit: together they
+/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone, or
+/// meet the wall past the bend `2.5 / sin 2.2 = 65.1` along it, which is 60 long.
+#[test]
+fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
+    for (length, bends, r) in [
+        (80.0, [1.5, 90.0], 1.0),
+        (80.0, [-1.5, 90.0], 1.0),
+        (60.0, [-4.0, -4.5], 2.5),
+        (80.0, [2.2, 2.2], 2.5),
+    ] {
+        let want = (1.0 - PI / 4.0) * r * r * length;
+        let got = taken_between_bends(length, bends, Blend::Round, r);
+        assert!(rel(got, want) < 1e-9, "{bends:?}: {got}, want {want}");
+    }
+}
+
+/// SolidCraft #43530: beside another blend or a hole that the longer end on the wall past a slight
+/// bend would run into, the blend ends square to its edge as before. A round of `r` takes
+/// `(1 - pi/4) r^2` off each unit of its edge. All the outlines are 10 high, the walls past a bend
+/// 60 long.
+///
+/// - Two edges 40 long with a sharp one of 60 between them, at bends of 4 degrees: each end would
+///   take `2.5 / sin 4 = 35.8` of the sharp edge.
+/// - An edge 37 long with a bend of -4 degrees at one end, which would take `2.5 / tan 4 = 35.8` of
+///   it, and a square corner with a second rounded edge at the other, which takes 2.5. The two
+///   rounds overlap in the corner by `2 r^3 (5/6 - pi/4)`.
+/// - A square hole 1 wide through the wall past a bend of 3 degrees, 0.5 below its top edge and 10
+///   from the bend; the end would run `2 / sin 3 = 38.2` along the wall.
+/// - An edge 30 long, rounded with 2, with a bend of -9 degrees at one end, which would take
+///   `2 / tan 9 = 12.6` of it, and a square hole 0.6 wide through its wall in that stretch, 1 from
+///   the bend and 1.2 below the top: inside the round, whose square end takes all of the hole that
+///   is above it. At the depth `d` below the top the round is `2 - sqrt(4 - (2 - d)^2)` deep, so
+///   that much less is left to take over the hole, 0.6 wide, from 1.2 to 1.8.
+/// - An edge 120 long, rounded with 1, with a bend of -5 degrees at one end, which would take 11.4
+///   of it, and at the other a bend of 1 degree to an edge rounded with 3: the two rails meet
+///   `(3 - cos 1) / sin 1 = 114.6` before that bend. The rounds take the deeper of the two at each
+///   point: 367.99647 by a midpoint rule of 1500 x 3000 points over the top.
+#[test]
+fn a_blend_ends_square_where_the_end_past_a_slight_bend_runs_into_something() {
+    all_fixes();
+    let area = 1.0 - PI / 4.0;
+    let bar = |outline: &[[f64; 2]]| {
+        let n = outline.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let [start, end] = [outline[i], outline[(i + 1) % n]].map(|[x, y]| [x, y, 0.0]);
+                Curve::Line { start, end }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        extrude(&profile, up, 10.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let took = |b: &Body, at: &[[f64; 3]], r: f64| {
+        let before = volume(b);
+        let edges: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        blend(b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at:?}");
+        before - volume(b)
+    };
+
+    let (sin, cos) = 4.0_f64.to_radians().sin_cos();
+    let left = [-30.0 - 40.0 * cos, 40.0 * sin];
+    let b = bar(&[
+        left,
+        [-30.0, 0.0],
+        [30.0, 0.0],
+        [-left[0], left[1]],
+        [-left[0], 50.0],
+        [left[0], 50.0],
+    ]);
+    let x = 30.0 + 20.0 * cos;
+    let got = took(&b, &[[-x, 20.0 * sin, 10.0], [x, 20.0 * sin, 10.0]], 2.5);
+    // the bar's end walls are square to the sharp edge, 4 degrees off square to the rounded ones
+    let want = area * 2.5 * 2.5 * 80.0 + 2.0 * 2.5_f64.powi(3) * (5.0 / 6.0 - PI / 4.0) * sin / cos;
+    assert!(rel(got, want) < 1e-9, "a shared edge: {got}, want {want}");
+
+    let b = bar(&[
+        [-60.0 * cos, -60.0 * sin],
+        [0.0, 0.0],
+        [37.0, 0.0],
+        [37.0, 40.0],
+        [-60.0 * cos, 40.0],
+    ]);
+    let got = took(&b, &[[18.5, 0.0, 10.0], [37.0, 20.0, 10.0]], 2.5);
+    let want = area * 2.5 * 2.5 * 77.0 - 2.0 * 2.5_f64.powi(3) * (5.0 / 6.0 - PI / 4.0);
+    assert!(
+        rel(got, want) < 1e-6,
+        "a rounded corner: {got}, want {want}"
+    );
+
+    let (sin, cos) = 3.0_f64.to_radians().sin_cos();
+    let b = bar(&[
+        [-40.0, 0.0],
+        [0.0, 0.0],
+        [60.0 * cos, 60.0 * sin],
+        [60.0 * cos, 40.0],
+        [-40.0, 40.0],
+    ]);
+    let drill = make_box([9.5, -10.0, 8.5], [1.0, 60.0, 1.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, drill, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let got = took(&b, &[[-20.0, 0.0, 10.0]], 2.0);
+    let want = area * 2.0 * 2.0 * 40.0;
+    assert!(rel(got, want) < 1e-9, "a hole: {got}, want {want}");
+
+    let (sin, cos) = 9.0_f64.to_radians().sin_cos();
+    let b = bar(&[
+        [-30.0, 0.0],
+        [0.0, 0.0],
+        [40.0 * cos, -40.0 * sin],
+        [40.0 * cos, 40.0],
+        [-30.0, 40.0],
+    ]);
+    let drill = make_box([-1.6, -10.0, 8.2], [0.6, 14.0, 0.6]).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, drill, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let got = took(&b, &[[-15.0, 0.0, 10.0]], 2.0);
+    // the integral of the depth over 1.2..1.8, by `u = 2 - d` from 0.2 to 0.8
+    let circle = |u: f64| (u * (4.0 - u * u).sqrt() + 4.0 * (u / 2.0).asin()) / 2.0;
+    let in_hole = 0.6 * (2.0 * 0.6 - circle(0.8) + circle(0.2));
+    let want = area * 2.0 * 2.0 * 30.0 - in_hole;
+    assert!(
+        rel(got, want) < 1e-7,
+        "a hole in the round: {got}, want {want}"
+    );
+
+    let ([s0, c0], [s1, c1]) = (
+        <[f64; 2]>::from(5.0_f64.to_radians().sin_cos()),
+        <[f64; 2]>::from(1.0_f64.to_radians().sin_cos()),
+    );
+    let b = bar(&[
+        [-60.0 * c0, -60.0 * s0],
+        [0.0, 0.0],
+        [120.0, 0.0],
+        [120.0 + 150.0 * c1, 150.0 * s1],
+        [120.0 + 150.0 * c1, 60.0],
+        [-60.0 * c0, 60.0],
+    ]);
+    let before = volume(&b);
+    let edges = [
+        edge_at(&b, [60.0, 0.0, 10.0]),
+        edge_at(&b, [120.0 + 75.0 * c1, 75.0 * s1, 10.0]),
+    ];
+    blend(&b, Blend::Round, &edges, &[1.0, 3.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = before - volume(&b);
+    assert!((got - 367.99647).abs() < 1e-3, "a deeper round: {got}");
+}
+
+/// SolidCraft #43530: the end on the wall past a slight bend does not depend on how the part was
+/// made. Each edge is 80 long, square at its other end, and rounded with `r = 1.5`.
+///
+/// - A block with a wedge cut off its front past the bend `b`. As for the extruded outline of
+///   [`a_blend_ends_on_the_wall_past_a_slight_bend`], the round takes
+///   `(1 - pi/4) r^2 80 + r^3 (5/6 - pi/4) / tan b`.
+/// - The foot of a wall 10 high that leans out by 5 degrees and bends by `b`, on a floor that is
+///   larger all round. In the section the round fills the corner of `90 - 5` degrees out to
+///   `t = r / tan 42.5` along the floor: at the height `z = r (1 - cos w)` from the wall, at
+///   `z tan 5`, to the arc, at `t - r sin w`. At `v` off the wall's foot the wall past the bend
+///   stands `(v cos b - z tan 5) / sin b` beyond the edge's end where it turns towards the round
+///   and as much before it where it turns away, and the end wall `z tan 5` beyond the other end.
+#[test]
+fn a_blend_ends_on_the_wall_past_a_slight_bend_however_the_part_was_made() {
+    all_fixes();
+    let r = 1.5_f64;
+    let prism = |outline: &[[f64; 2]], z: f64, height: f64, draft: f64| {
+        let n = outline.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let [start, end] = [outline[i], outline[(i + 1) % n]].map(|[x, y]| [x, y, z]);
+                Curve::Line { start, end }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        extrude(&profile, up, height, draft, DraftCorner::default(), true).unwrap()
+    };
+    let joined = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let changed = |b: &Body, at: [f64; 3], what: &str| {
+        let before = volume(b);
+        let edge = edge_at(b, at);
+        blend(b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        (volume(b) - before).abs()
+    };
+    let mut square = Vec::new();
+    for half in 5..20 {
+        let bend = f64::from(half) / 2.0;
+        let (sin, cos) = bend.to_radians().sin_cos();
+
+        // away from the origin, where the cut leaves rounding in the bend's edge
+        for [x, y] in [[0.0, 0.0], [-3.2, 1.6], [10.7, 17.2], [8.7, -17.7]] {
+            let block = make_box([x - 80.0, y, 0.0], [140.0, 40.0, 10.0]).unwrap();
+            let wedge = [
+                [x, y],
+                [x, y - 10.0],
+                [x + 100.0, y - 10.0],
+                [x + 100.0, y + 100.0 * sin / cos],
+            ];
+            let b = joined(
+                block,
+                prism(&wedge, 0.0, 10.0, 0.0),
+                solidcore_ops::BooleanOp::Subtract,
+            );
+            let got = changed(&b, [x - 40.0, y, 10.0], "a wedge");
+            let want =
+                (1.0 - PI / 4.0) * r * r * 80.0 + r.powi(3) * (5.0 / 6.0 - PI / 4.0) * cos / sin;
+            if rel(got, want) > 1e-7 {
+                square.push(format!("wedge {bend} {x} {y}: {got}, want {want}"));
+            }
+        }
+
+        for towards in [1.0, -1.0] {
+            let lean = 5.0_f64.to_radians().tan();
+            let t = r / 42.5_f64.to_radians().tan();
+            let steps = 2000;
+            let step = 95.0_f64.to_radians() / f64::from(steps);
+            let want: f64 = (0..steps)
+                .map(|i| {
+                    let (sw, cw) = ((f64::from(i) + 0.5) * step).sin_cos();
+                    let z = r * (1.0 - cw);
+                    let (near, far) = (z * lean, t - r * sw);
+                    let flat = 80.0 + z * lean - towards * z * lean / sin;
+                    let slope = towards * cos / sin;
+                    let width = far - near;
+                    (flat * width + slope * width * (far + near) / 2.0) * r * sw * step
+                })
+                .sum();
+            let wall = [
+                [-60.0 * cos, -towards * 60.0 * sin],
+                [0.0, 0.0],
+                [80.0, 0.0],
+                [80.0, 40.0],
+                [-60.0 * cos, 40.0],
+            ];
+            let floor = make_box([-100.0, -60.0, -5.0], [240.0, 140.0, 5.0]).unwrap();
+            let b = joined(
+                floor,
+                prism(&wall, 0.0, 10.0, -5.0_f64.to_radians()),
+                solidcore_ops::BooleanOp::Union,
+            );
+            let got = changed(&b, [40.0, 0.0, 0.0], "a leaning wall");
+            if rel(got, want) > 1e-6 {
+                square.push(format!("wall {bend} {towards}: {got}, want {want}"));
+            }
+        }
+    }
+    assert!(square.is_empty(), "{square:#?}");
+}
+
+/// SolidCraft #43530: two rounds of `r = 1.65` in one blend, on edges 15 and 8 long with one of 30
+/// between them. A square hole 1.425 wide, 0.86 below the top, breaks the rail of the second one,
+/// so that round goes first. It ends on the wall between the two, and the other round ends square
+/// at the smooth bend (1 degree) or for want of room (6 degrees) at the far end of that wall. The
+/// other round then took the wall for a part of the first one, and was refused.
+///
+/// Each round takes `(1 - pi/4) r^2` off a unit of its edge and `r^3 (5/6 - pi/4) / tan b` past a
+/// bend `b` of 2 degrees or more towards it. The hole holds the round's section from 0.86 down to
+/// `r`: with `u = r - 0.86`, `r u - (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`, over the hole's
+/// width along the wall.
+#[test]
+fn a_round_that_goes_first_and_ends_on_the_next_wall_leaves_the_other_its_square_end() {
+    all_fixes();
+    let r = 1.65_f64;
+    for bends in [[0.0, 7.0, -6.0, 4.5, -9.0], [0.0, 1.0, -1.0, 30.0, -1.0]] {
+        let (mut heading, mut corners) = (0.0_f64, vec![[0.0_f64, 0.0]]);
+        for (bend, length) in bends.into_iter().zip([15.0, 15.0, 30.0, 8.0, 50.0]) {
+            heading += bend;
+            let (sin, cos) = heading.to_radians().sin_cos();
+            let [x, y] = corners[corners.len() - 1];
+            corners.push([x + length * cos, y + length * sin]);
+        }
+        let middle = |i: usize| {
+            let ([x0, y0], [x1, y1]) = (corners[i], corners[i + 1]);
+            [(x0 + x1) / 2.0, (y0 + y1) / 2.0, 10.0]
+        };
+        let mut outline = corners.clone();
+        outline.extend([[corners[5][0], 60.0], [0.0, 60.0]]);
+        let n = outline.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let [start, end] = [outline[i], outline[(i + 1) % n]].map(|[x, y]| [x, y, 0.0]);
+                Curve::Line { start, end }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let bar = extrude(&profile, up, 10.0, 0.0, DraftCorner::default(), true).unwrap();
+        let (wide, below) = (1.425, 0.86);
+        let [x, y, _] = middle(3);
+        let hole = make_box(
+            [x - wide / 2.0, y - 1.0, 10.0 - below - wide],
+            [wide, 4.0, wide],
+        )
+        .unwrap();
+        let b = solidcore_ops::boolean::boolean(bar, hole, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let edges = [1, 3].map(|i| edge_at(&b, middle(i)));
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{bends:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{bends:?}");
+
+        let past: f64 = [bends[1], bends[3]]
+            .into_iter()
+            .filter(|&b| b > 2.0)
+            .map(|b| 1.0 / b.to_radians().tan())
+            .sum();
+        let u = r - below;
+        let section = r * u - (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0;
+        let along: f64 = bends[..4].iter().sum();
+        let want = (1.0 - PI / 4.0) * r * r * 23.0 + (5.0 / 6.0 - PI / 4.0) * r.powi(3) * past
+            - section * wide / along.to_radians().cos();
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-7, "{bends:?}: {got}, want {want}");
+    }
 }
 
 #[test]

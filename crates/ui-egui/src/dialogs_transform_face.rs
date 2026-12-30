@@ -202,7 +202,10 @@ impl DragStart {
                 if !values.into_iter().all(valid_length) {
                     return;
                 }
-                for (((field, original), value), delta) in translate.iter_mut().zip(fields).zip(values).zip([delta.x, delta.y, delta.z]) {
+                let deltas = [delta.x, delta.y, delta.z];
+                // Only an arrow moves along one axis alone.
+                let arrow = deltas.iter().filter(|d| **d != 0.0).count() == 1;
+                for ((((field, original), value), delta), from) in translate.iter_mut().zip(fields).zip(values).zip(deltas).zip([mm.x, mm.y, mm.z]) {
                     if delta == 0.0 {
                         if field != original {
                             field.clone_from(original);
@@ -210,12 +213,13 @@ impl DragStart {
                     } else if crate::tool_modifiers::manipulator_free() {
                         *field = crate::length_input::model(&app.session.doc, value);
                     } else {
-                        let candidate = crate::canvas::format_len_triad_drag(
-                            &app.session.doc,
-                            value,
-                            crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
-                            app.preferences.length_decimals,
-                        );
+                        let step = crate::canvas::snap_step(app.cam.half_height(), grid_ctx);
+                        let decimals = app.preferences.length_decimals;
+                        let candidate = if arrow {
+                            crate::canvas::format_len_arrow_drag(&app.session.doc, from, value, step, decimals)
+                        } else {
+                            crate::canvas::format_len_triad_drag(&app.session.doc, value, step, decimals)
+                        };
                         *field = if app.session.doc.eval(&candidate, ValueKind::Length).ok().is_some_and(valid_length) {
                             candidate
                         } else {

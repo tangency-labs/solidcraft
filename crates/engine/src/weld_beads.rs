@@ -1035,7 +1035,7 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
         };
         solidcraft_kernel::for_each_on_threads(&turns, solidcraft_doc::weld_follow::weld_workers(), work);
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
 }
 
 impl Session {
@@ -1118,7 +1118,7 @@ impl Session {
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
         let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
-        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let beads = Ok(named("", &settings, beads));
             let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
             if let Ok(mut held) = done.0.lock()
@@ -1126,7 +1126,7 @@ impl Session {
             {
                 held.measured = Some((done.1.clone(), reach));
             }
-        });
+        }));
     }
 
     /// Whether the previewed beads are still being measured ([`Session::keep_weld_preview`]):
@@ -1419,12 +1419,14 @@ impl Session {
         // they are, and what is stale when it ends is built after it
         let waits = soon && held.building;
         if !stale.is_empty() && !waits {
-            if soon && start_building(&self.weld_beads, &world, &model, &stale) {
+            // on the design's kernel, there too
+            let runs_on = &self.doc.runs_on;
+            if soon && runs_on.run(|| start_building(&self.weld_beads, &world, &model, &stale)) {
                 held.building = true;
             } else {
                 rebuilt = true;
                 let build = |weld: &Stale| build_named(&weld.settings, &world, &weld.name);
-                let built = solidcraft_kernel::map_on_threads(&stale, solidcraft_doc::weld_follow::weld_workers(), build);
+                let built = runs_on.run(|| solidcraft_kernel::map_on_threads(&stale, solidcraft_doc::weld_follow::weld_workers(), build));
                 for (weld, beads) in stale.into_iter().zip(built) {
                     let beads = beads.unwrap_or_else(|| (Err("its build broke off".into()), Arc::from([])));
                     let touches = touched(&weld.settings, &model, &beads.0);
