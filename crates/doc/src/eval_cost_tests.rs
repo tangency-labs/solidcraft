@@ -18464,7 +18464,7 @@ fn a_solid_left_without_its_face_history_is_said_on_the_feature() {
         before.bodies.extend(was.cloned());
         before.bodies.push(ModelBody { name: "Other".into(), ..large.clone() });
         after.bodies.push(now);
-        super::note_history_lost(&before, &after, &mut warning);
+        super::note_solids_made(&doc, &before, &after, doc.feature(small).unwrap(), &mut warning);
         warning
     };
     let lost = |body: &kernel::Body| ModelBody::new("Part".into(), body.clone(), 9);

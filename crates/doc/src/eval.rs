@@ -15677,9 +15677,7 @@ impl Model {
                     }
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     settle_saved_sheet(&mut next, f);
-                    note_join_apart(doc, &state, &next, f, &mut warning);
-                    note_cut_cavity(doc, &state, &next, f, &mut warning);
-                    note_history_lost(&state, &next, &mut warning);
+                    note_solids_made(doc, &state, &next, f, &mut warning);
                 }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
                 // `absorb_sheet_cuts`); a cached result already holds them.
@@ -18403,6 +18401,15 @@ impl Model {
             }
         }
     }
+}
+
+/// What feature `f`, just built, says of the bodies it leaves: a join that lies apart, a cavity a cut
+/// closed, a solid without its faces' history. The timeline and the components built ahead of it
+/// ([`parallel`]) both ask here, so a feature says the same on either way.
+fn note_solids_made(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    note_join_apart(doc, before, after, f, warning);
+    note_cut_cavity(doc, before, after, f, warning);
+    note_history_lost(before, after, warning);
 }
 
 /// A Cut whose tool never reaches the outside of a body leaves a closed cavity in it: valid, but
