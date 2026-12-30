@@ -592,7 +592,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // that its steps take pushes it out.
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    if let Some(id) = checkpoint.filter(|_| q.discard) {
+    if let Some(id) = checkpoint.filter(|_| q.discard || q.dry_run) {
         app.session.dry_checkpoint(id);
     }
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
@@ -3360,7 +3360,7 @@ pub(crate) fn batch_on(
     // Held, as the window's (`batch_steps`).
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    if let Some(id) = checkpoint.filter(|_| q.discard) {
+    if let Some(id) = checkpoint.filter(|_| q.discard || q.dry_run) {
         session.dry_checkpoint(id);
     }
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
@@ -4255,7 +4255,9 @@ pub(crate) mod tests {
         let step = |command: &str, params: Value| json!({"command": command, "params": params});
         let mut wrong = Vec::new();
         for saved in [false, true] {
-            for (how, stands) in [("a failing step", false), ("a dry run", false), ("recovered second", false), ("stands", true)] {
+            for (how, stands) in
+                [("a failing step", false), ("a dry run", false), ("a dry run read first", false), ("recovered second", false), ("stands", true)]
+            {
                 let recovery = dir.join(format!("{saved}-{how}"));
                 let mut lost = solidcraft_engine_app::session();
                 lost.execute("solid.box", &boxed).unwrap();
@@ -4269,6 +4271,7 @@ pub(crate) mod tests {
                 let params = match how {
                     "a failing step" => json!({"commands": [recover, bad]}),
                     "a dry run" => json!({"commands": [recover], "discard": true}),
+                    "a dry run read first" => json!({"commands": [recover], "dry_run": true}),
                     "recovered second" => json!({"commands": [step("doc.info", json!({})), recover, bad]}),
                     _ => json!({"commands": [recover, step("solid.box", boxed.clone())]}),
                 };
@@ -4281,7 +4284,7 @@ pub(crate) mod tests {
                 let reply = h.call_queued("engine.batch", params).0;
                 let features = h.app.session.doc.features.len();
                 // A dry run's client puts the design back itself: the recovered one is still shown here.
-                let back = if how == "a dry run" { 1 } else { usize::from(saved) };
+                let back = if how.starts_with("a dry run") { 1 } else { usize::from(saved) };
                 if (entries().len(), features) != if stands { (0, 2) } else { (1, back) } {
                     wrong.push(format!("saved {saved}, {how}: {} copies, {features} features, {reply}", entries().len()));
                 }
