@@ -6,8 +6,8 @@
 //! built again with the steps after it, as part of opening the design: no undo step. A Midsurface whose
 //! sheets face as they were saved is left as it is, and one with saved sides is never changed here.
 
-use solidcraft_doc::midsurface::SheetSide;
-use solidcraft_doc::{Document, FeatureKind, Model, SavedModel, midsurface_sides_as_saved};
+use cad_values::Vec3;
+use solidcraft_doc::{Document, FeatureKind, Model, ModelBody, ModelState, SavedModel, midsurface_sides_turned, midsurface_turned_over};
 
 use super::open_saved_model::difference;
 use crate::Session;
@@ -21,10 +21,13 @@ fn unsaid(kind: &FeatureKind) -> bool {
     matches!(kind, FeatureKind::SurfaceMidsurface { sheet_sides, .. } if sheet_sides.is_empty())
 }
 
-/// The Midsurfaces of `doc` whose sheets face another way in its rebuild `model` than `saved` shows,
-/// with the sides to save and how many they are. As the feature left its sheets, where the file kept
-/// that state, else as the design ends.
-fn turned(doc: &Document, model: &Model, saved: &SavedModel) -> Vec<(u64, Vec<SheetSide>, usize)> {
+/// A Midsurface and its bodies whose sheets are turned over, with a point inside each.
+type Turned<'a> = (u64, Vec<(&'a ModelBody, Vec<Vec3>)>);
+
+/// The Midsurfaces of `doc` whose sheets face another way in its rebuild `model`, `end` its last state, than
+/// `saved` shows. As the feature left its sheets, where the file kept that state, else as the design ends:
+/// one the file shows in neither is not told. None where the work was stopped.
+fn turned<'a>(doc: &Document, model: &'a Model, end: &'a ModelState, saved: &SavedModel) -> Vec<Turned<'a>> {
     let features: Vec<u64> = doc.features.iter().filter(|f| unsaid(&f.kind)).map(|f| f.id).collect();
     if features.is_empty() || saved.is_unchecked() {
         return Vec::new();
@@ -35,27 +38,31 @@ fn turned(doc: &Document, model: &Model, saved: &SavedModel) -> Vec<(u64, Vec<Sh
         let at = steps?.iter().position(|step| step.get("id").and_then(serde_json::Value::as_u64) == Some(id))?;
         states.get(at)?.as_deref()
     };
-    let end = model.state();
-    let of = |id: u64| {
+    let over = |id: u64| {
         let compared = match (kept(id), model.result(id)) {
             (Some(was), Some(result)) => (was, &*result.state),
-            _ => (&*last, &*end),
+            _ => (&*last, end),
         };
-        let (sides, pairs) = midsurface_sides_as_saved(doc, model, id, compared, |was, now| difference(was, Some(now)).is_none()).ok()??;
-        Some((id, sides, pairs))
+        midsurface_turned_over(model, id, compared, |was, now| difference(was, Some(now)).is_none()).map(|over| (id, over))
     };
-    features.into_iter().filter_map(of).collect()
+    let all: Result<Vec<Turned<'a>>, _> = features.into_iter().map(over).collect();
+    all.unwrap_or_default().into_iter().filter(|(_, over)| !over.is_empty()).collect()
 }
 
-/// Whether [`keep_sheet_sides`] has something to do.
+/// Whether [`keep_sheet_sides`] has something to do. It builds nothing.
 pub(super) fn face_another_way(doc: &Document, model: &Model, saved: &SavedModel) -> bool {
-    !turned(doc, model, saved).is_empty()
+    !turned(doc, model, &model.state(), saved).is_empty()
 }
 
 /// Save the sides `saved` shows in each Midsurface of the design `s`, just rebuilt, whose sheets came
 /// out facing another way, and build it again. Returns what to say, a line for each.
 pub(super) fn keep_sheet_sides(s: &mut Session, saved: &SavedModel) -> Vec<String> {
-    let turned = turned(&s.doc, &s.model, saved);
+    let end = s.model.state();
+    let sides = |(id, over)| {
+        let (sides, pairs) = midsurface_sides_turned(&s.doc, &s.model, id, over).ok()?;
+        (pairs > 0).then_some((id, sides, pairs))
+    };
+    let turned: Vec<_> = turned(&s.doc, &s.model, &end, saved).into_iter().filter_map(sides).collect();
     if turned.is_empty() {
         return Vec::new();
     }

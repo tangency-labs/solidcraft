@@ -352,26 +352,22 @@ pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature,
     crate::midsurface::sides_of_same_walls(&solid.body, &had, &sides, &pairs(&f))
 }
 
-/// The sides the Midsurface `feature` of `doc`, saved without any, has to save for its sheets to face as `was`
-/// shows them, a state another build saved, and how many of its pairs that turns. `now` is the same state of
-/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with. `None`
-/// where every sheet compared faces as it was saved.
+/// The bodies the Midsurface `feature` made in `now` whose sheets face another way than `was` shows them, a
+/// state another build saved, each with a point inside every sheet turned over. `now` is the same state of
+/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with.
 ///
 /// # Errors
-/// As the feature's evaluation.
-pub fn midsurface_sides_as_saved(
-    doc: &Document,
+/// Stopped work.
+pub fn midsurface_turned_over<'a>(
     model: &crate::Model,
     feature: u64,
-    (was, now): (&ModelState, &ModelState),
+    (was, now): (&ModelState, &'a ModelState),
     same: impl Fn(&ModelBody, &ModelBody) -> bool,
-) -> Result<Option<(Vec<crate::midsurface::SheetSide>, usize)>> {
-    let Some(f) = doc.feature(feature) else { return Ok(None) };
-    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok(None) };
+) -> Result<Vec<(&'a ModelBody, Vec<Vec3>)>> {
+    let mut over = Vec::new();
     if model.result(feature).is_none_or(|r| r.error.is_some() || r.skipped) {
-        return Ok(None);
+        return Ok(over);
     }
-    let mut over: Vec<(&ModelBody, Vec<Vec3>)> = Vec::new();
     for body in now.bodies.iter().filter(|b| b.feature == feature && b.body.is_surface()) {
         let Some(saved) = was.body(&body.name).filter(|b| b.feature == feature) else { continue };
         let points = crate::midsurface::turned_over(&saved.body, &body.body)?;
@@ -379,9 +375,23 @@ pub fn midsurface_sides_as_saved(
             over.push((body, points));
         }
     }
-    if over.is_empty() {
-        return Ok(None);
-    }
+    Ok(over)
+}
+
+/// The sides the Midsurface `feature` of `doc`, saved without any, has to save for its sheets to face the other
+/// way at the points `over` ([`midsurface_turned_over`]), and how many of its pairs that turns. It builds the
+/// sheets once more to tell which pair each is of.
+///
+/// # Errors
+/// As the feature's evaluation.
+pub fn midsurface_sides_turned(
+    doc: &Document,
+    model: &crate::Model,
+    feature: u64,
+    over: Vec<(&ModelBody, Vec<Vec3>)>,
+) -> Result<(Vec<crate::midsurface::SheetSide>, usize)> {
+    let Some(f) = doc.feature(feature) else { return Ok((Vec::new(), 0)) };
+    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok((Vec::new(), 0)) };
     let before = model.state_before(feature);
     let vals = midsurface_vals(doc, &before, f);
     let (solid, f) = midsurface_solid(doc, &vals, &before, f)?;
@@ -394,8 +404,7 @@ pub fn midsurface_sides_as_saved(
     };
     let over: Vec<Vec3> = over.into_iter().flat_map(in_solid).collect();
     let analysis = crate::midsurface::analyze_with(&solid.body, &opts, *bridge_root_fillets)?;
-    let (sides, pairs) = crate::midsurface::sides_turned_at(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &over)?;
-    Ok((pairs > 0).then_some((sides, pairs)))
+    crate::midsurface::sides_turned_at(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &over)
 }
 
 pub(super) fn eval(

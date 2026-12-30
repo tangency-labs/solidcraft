@@ -7430,6 +7430,8 @@ pub fn sides_turned_at(
             pairs.extend(faces.get(face).and_then(SheetFace::of).map(|(pair, _)| pair));
         }
     }
+    // A pair whose pieces face apart has no side to turn.
+    pairs.retain(|pair| sides.get(*pair).is_some_and(|side| side.is_said()));
     for (_, side) in sides.iter_mut().enumerate().filter(|(pair, _)| pairs.contains(pair)) {
         *side = side.other();
     }

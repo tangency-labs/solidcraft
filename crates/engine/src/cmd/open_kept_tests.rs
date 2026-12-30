@@ -4267,6 +4267,16 @@ fn an_older_midsurface_opens_facing_as_it_was_saved() {
         assert!((level(&reopened, "Off") - (2.0 - here)).abs() < 1e-6, "built again: {}", level(&reopened, "Off"));
     }
     crate::wait_for_kept_designs();
+
+    // The command line's `--in` goes on with the rebuild.
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap();
+    let saved = file.0.stale.or_else(|| file.1.and_then(|unread| unread.read())).unwrap();
+    let mut read = Session::opened(file.0.doc, None);
+    assert!((level(&read, "Off") - here).abs() < 1e-6, "as this build makes it");
+    let said = read.leave_out_doubled(&saved);
+    assert!(said.len() == 1 && said[0].contains("a sheet facing the other way"), "{said:?}");
+    assert!((level(&read, "Off") - (2.0 - here)).abs() < 1e-6 && read.undo.is_empty());
+    assert_eq!(read.rebuilt_differently(&saved), Vec::<String>::new());
 }
 
 /// The same design edited before its rebuild beside the window ends: the offset made 4 lies 4 from the
