@@ -8423,7 +8423,7 @@ fn a_ball_that_barely_leaves_a_ring_adds_nothing_to_cuts_made_ahead() {
     ];
     let tools: Vec<&Body> = balls.iter().collect();
     let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut);
-    let (made, _) = validating(Validation::EachFeature, || cut_in_turn(&ring, &tools, &cut));
+    let (made, _) = validating(Validation::EachFeature, || cut_in_turn(&ring, &tools, true, &cut));
     let Ok(made) = made else { return };
     let mut before = measure(&ring).unwrap().volume;
     for (i, left) in made.iter().enumerate() {
