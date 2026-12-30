@@ -350,7 +350,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             each_side: bool = false => margins.is_some(),
             // -X, +X, -Y, +Y, -Z, +Z, as the command takes them (#17043).
             sides: [String; 6] = std::array::from_fn(|_| "2 mm".into()) => std::array::from_fn(|i| shown_expr(margins.as_ref().map_or(margin, |m| &m[i]), ValueKind::Length)),
-        } => if *each_side { json!({"margin": margin, "margins": sides}) } else { json!({"margin": margin}) };
+            // The one margin is off the screen with Each side, so nothing typed there may stop OK.
+        } => if *each_side { json!({"margin": sides[0], "margins": sides}) } else { json!({"margin": margin}) };
         Pipe("solid.pipe", "PIPE", [("Path", CURVES | EDGES, true)],
             FeatureKind::Pipe { diameter, wall, operation, .. }) {
             diameter: String = "5 mm".into() => shown_expr(diameter, ValueKind::Length),

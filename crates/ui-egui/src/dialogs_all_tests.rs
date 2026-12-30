@@ -3718,6 +3718,37 @@ fn bounding_solid_takes_a_margin_for_each_side() {
     assert!(again.iter().zip(&bases).all(|(a, b)| (a.0 - b.0).len() < 1e-6), "{again:?}");
 }
 
+/// The arrows stand on the part where it is shown (#17043): for a box edited while another
+/// component is active, and for a picked feature. What was typed as the one margin before the
+/// switch to Each side can't stop the box.
+#[test]
+fn bounding_solid_arrows_stand_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    let block = h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let made = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margins": [1, 1, 1, 1, 1, 1]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part", "translate": [100, 0, 0]})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    let on_part = |h: &Harness| {
+        let bases = crate::bounding_sides::arrow_bases(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let middles = [[100, 15, 10], [140, 15, 10], [120, 0, 10], [120, 30, 10], [120, 15, 0], [120, 15, 20]];
+        for ((base, _), [x, y, z]) in bases.iter().zip(middles) {
+            assert!((*base - Vec3::new(x.into(), y.into(), z.into())).len() < 1e-6, "{bases:?}");
+        }
+    };
+    on_part(&h);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Feature { id: block["feature"].as_u64().unwrap() }];
+    on_part(&h);
+
+    let mut d = h.app.dialog.clone().unwrap();
+    let Kind::Stock { margin, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *margin = "nothing_by_this_name".into();
+    let (command, params) = apply_commands(&h.app, &d).unwrap().remove(0);
+    h.app.run(&command, params).unwrap();
+}
+
 #[test]
 fn face_editor_refills_named_faces_after_sketch_resize() {
     for (command, params) in

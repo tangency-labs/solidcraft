@@ -180,7 +180,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             )];
             if separate {
                 let rows = crate::bounding_sides::SIDES.iter().zip(sides);
-                fields.extend(rows.map(|((id, label, _), side)| Field::expr(id, label, side, "").with_quantity(Quantity::Length)));
+                fields.extend(rows.map(|((id, label, ..), side)| Field::expr(id, label, side, "").with_quantity(Quantity::Length)));
             } else {
                 fields.push(Field::expr("margin", "Margin", margin, ""));
             }
