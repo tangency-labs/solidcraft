@@ -75,7 +75,7 @@
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
@@ -671,6 +671,7 @@ fn measure(
     // two), as far down as it did just after the hole. It starts twice the rim's radius up, above a
     // start face curved round the hole (a hole in a cylinder). One such place is enough, since the
     // depth is from that face: a later hole or step may take it away on another side of the rim.
+    // Where the kernel can't place a point in the wall, any direction across the hole does.
     let rim = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
@@ -682,6 +683,7 @@ fn measure(
     };
     let mut beside = made
         .outward
+        .or_else(|| Plane::from_normal(at, dir).map(|across| across.x))
         .into_iter()
         .filter_map(|u| affine::frame_axes(dir.into(), u.into()).ok())
         .flat_map(|[across, out]| [out, across].map(Vec3::from).into_iter().flat_map(|u| [u, -u]))
