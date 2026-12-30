@@ -110,11 +110,13 @@ fn a_tilted_hole_is_partly_undercut() {
 #[test]
 fn a_round_cavity_is_stuck_beside_its_mouth() {
     let r = check(&mut round_cavity(), json!({}));
-    // Where the ball turns over, its flat pieces lie up to 0.05 beside it, so what overhangs by no more
-    // than that can come out free: 1 up and 1 down from its middle, as √(2 × 10 × 0.05) = 1, which is
-    // 2π × 10 × 2 = 125.66. Far less is lost in fact, and all of it is under the 0.2 that "free" is told to.
+    // The ball turns over within a row of pieces H high, which begins h on one side of its middle. Its
+    // flat piece meets the middle h (H - h) / 2R inside the ball, so of the next row that much less
+    // h² / 2R finds nothing across from it. That row leans (2h + H) / 2R, so it loses a height of
+    // h (H - 2h) / (2h + H): at most 0.0858 H, at h = 0.207 H. A row turns by 10° at most, which is
+    // 1.745 high here: 0.0858 × 1.745 × 2π × 10 = 9.41.
     let stuck = r["areas_mm2"]["undercut"].as_f64().unwrap_or_default();
-    assert!((753.98 - 125.66..=753.98 + 7.54).contains(&stuck), "{r}");
+    assert!((753.98 - 9.41..=753.98 + 1.0).contains(&stuck), "{r}");
     assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(false)), "{r}");
     let entry = &r["undercuts"][0];
     assert_eq!((entry["approximate"].clone(), entry["blocked_by"].clone()), (json!(true), json!([entry["face"]])), "{r}");

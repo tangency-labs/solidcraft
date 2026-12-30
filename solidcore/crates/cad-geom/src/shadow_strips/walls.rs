@@ -30,7 +30,8 @@ const BOX_OFF: f64 = 2.0;
 const PIECE_LEAN: f64 = 1e-4;
 
 /// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
-/// is square to it, or a cylinder whose axis runs along it. A piece does within [`PIECE_LEAN`].
+/// is square to it, or a cylinder whose axis runs along it. A piece does within [`PIECE_LEAN`], and
+/// where it [leans back](leans_back).
 pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
     let Some(up) = up.normalized() else {
         return false;
@@ -42,10 +43,25 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
         Shape::Cylinder { axis, .. } => axis
             .normalized()
             .is_some_and(|a| a.cross(up).len() <= angle),
-        Shape::Piece { normal, .. } => normal
+        Shape::Piece { normal, faces } => normal
             .normalized()
-            .is_some_and(|n| n.dot(up).abs() <= PIECE_LEAN),
+            .is_some_and(|n| n.dot(up).abs() <= PIECE_LEAN || n.dot(*faces) <= 0.0),
         Shape::Box => false,
+    }
+}
+
+/// Whether this is a piece that leans, more than a wall may, against the side its face is on. There
+/// the face turns over and the piece cuts across the turn, so in the picture it lies a little
+/// beside what covers it. It is looked at as a wall, but only from the side its face is on.
+pub(super) fn leans_back(shape: &Shape, up: Vec3) -> bool {
+    match shape {
+        Shape::Piece { normal, faces } => {
+            normal.dot(*faces) < 0.0
+                && normal
+                    .normalized()
+                    .is_some_and(|n| n.dot(up).abs() > PIECE_LEAN)
+        }
+        Shape::Plane { .. } | Shape::Cylinder { .. } | Shape::Box => false,
     }
 }
 
@@ -436,6 +452,13 @@ impl Wall {
                     seen: [see(along), see(out)],
                 };
                 let lean = normal.normalized()?.dot(up).abs() * (high - low);
+                // The outline of a flat face may lie its error off, but the corners of a piece are
+                // on the curved face, so a lean of as much is no further off than that.
+                let lean = if matches!(patch.shape, Shape::Piece { .. }) {
+                    lean - patch.error
+                } else {
+                    lean
+                };
                 (course, edges, from, to, lean)
             }
             Shape::Cylinder {

@@ -796,6 +796,24 @@ mod tests {
         near(area(&read(ring(20.0, 5.0)).unwrap()), 3947.842, 39.47);
     }
 
+    /// Where a ball turns over, its pieces lie up to the chord beside it. That must neither cover
+    /// any of it from outside nor open a hollow, however the pieces lie to the direction.
+    #[test]
+    fn a_ball_turns_over_without_a_gap_or_a_shadow() {
+        for radius in [0.5, 10.0, 40.0] {
+            let whole = 4.0 * PI * radius * radius;
+            for up in [v(0.0, 0.0, 1.0), v(1.0, 2.0, 3.0), v(0.7, 0.1, -0.2)] {
+                // The pieces hold a little less than the ball, and all of them is free.
+                let [above, below, covered] = shaded(ball(radius, 1.0), up);
+                near(above + below, whole, 0.01 * whole);
+                near(above, below, 1e-9 * whole);
+                near(covered, 0.0, 0.0);
+                let [.., covered] = shaded(ball(radius, -1.0), up);
+                near(covered, whole, 0.01 * whole);
+            }
+        }
+    }
+
     /// Where the outline runs to a tip, a line that only just meets it may come back whole, from
     /// one end of the range to the other. The narrow column beside it would fill the hollow of
     /// that arc with triangles.

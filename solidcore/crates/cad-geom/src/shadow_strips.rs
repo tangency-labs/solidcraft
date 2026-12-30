@@ -32,7 +32,7 @@ use self::grid::{Grid, Rect};
 pub use self::pieces::{Corner, Reading, Trimmed, patches, triangles};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
-use self::walls::{footprint, is_wall, stuck};
+use self::walls::{footprint, is_wall, leans_back, stuck};
 use crate::vec_geom::{EPS, Vec3Geom as _, line_point_distance};
 
 /// The steps between two questions whether to stop.
@@ -537,47 +537,60 @@ impl Cover<'_> {
                 .map(|b| &b.seen)
                 .collect()
         };
-        let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
-        if !readable(&found) {
-            return Ok(false);
-        }
         sum.rough(wall.error, &near);
-        let free = sum.add(found);
         // The plane of a piece may run along the view where the face itself doesn't: then the
-        // face's own normals say which side it is on. All that is known so far is that it is free
-        // one way or the other, so only what is free on that side counts there.
+        // face's own normals say which side it is on.
         let side = match wall.shape {
             Shape::Piece { faces, .. } => faces.dot(self.view.up),
             _ => 0.0,
         };
-        if side > EPS {
-            let ahead = self.free_ahead(wall, 1.0, &over(-1.0), &rect, poll)?;
-            let [there, rest] = split(free, ahead);
-            sum.up += there;
-            sum.edge_on += rest;
-        } else if side < -EPS {
-            let ahead = self.free_ahead(wall, -1.0, &over(1.0), &rect, poll)?;
-            let [there, rest] = split(free, ahead);
-            sum.down += there;
-            sum.edge_on += rest;
-        } else {
-            sum.edge_on += free;
+        if leans_back(&wall.shape, self.view.up) {
+            let found = self.one_way(wall, side, &over(-side.signum()), &rect, poll)?;
+            let Some(found) = found else { return Ok(false) };
+            let free = sum.add(found);
+            *(if side > 0.0 {
+                &mut sum.up
+            } else {
+                &mut sum.down
+            }) += free;
+            return Ok(true);
         }
+        let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
+        if !readable(&found) {
+            return Ok(false);
+        }
+        let free = sum.add(found);
+        if side.abs() <= EPS {
+            sum.edge_on += free;
+            return Ok(true);
+        }
+        // All that is known so far is that it is free one way or the other, so only what is free
+        // on the side its face is on counts there.
+        let found = self.one_way(wall, side, &over(-side.signum()), &rect, poll)?;
+        let ahead = found.map_or(0.0, |f| (f.total - f.blocked - f.unsure).max(0.0));
+        let [there, rest] = split(free, ahead);
+        *(if side > 0.0 {
+            &mut sum.up
+        } else {
+            &mut sum.down
+        }) += there;
+        sum.edge_on += rest;
         Ok(true)
     }
 
-    /// The area of a wall that nothing of `ahead` covers on the way to `side`, whatever lies the
-    /// other way. `rect` holds the place in the picture that it is looked up from.
-    fn free_ahead(
+    /// What `ahead` covers of a wall on the way to `side`, whatever lies the other way. `rect`
+    /// holds the place in the picture that it is looked up from. `None` when it can't be used.
+    fn one_way(
         &self,
         wall: &Patch,
         side: f64,
         ahead: &[&Seen],
         rect: &Rect,
         poll: &mut Poll<'_>,
-    ) -> Result<f64, Halt> {
+    ) -> Result<Option<Covered>, Halt> {
         // With all of it covered from behind, what is stuck is what is covered ahead.
         let View { up, x, y } = self.view;
+        let side = side.signum();
         let heights = wall.rings.iter().flatten().map(|p| p.dot(up) * side);
         let height = (heights.fold(f64::INFINITY, f64::min) - 1.0) * side;
         let [low, high] = *rect;
@@ -589,6 +602,7 @@ impl Cover<'_> {
             at(low[0] - 1.0, high[1] + 1.0),
         ];
         let behind = Patch {
+            face: usize::MAX,
             shape: Shape::Plane {
                 normal: up * side,
                 on: at(low[0], low[1]),
@@ -597,7 +611,7 @@ impl Cover<'_> {
             ..wall.clone()
         };
         let Ok(Some(behind)) = Seen::new(&behind, &self.view, side) else {
-            return Ok(0.0);
+            return Ok(None);
         };
         let behind = [&behind];
         let (above, below) = if side > 0.0 {
@@ -605,12 +619,10 @@ impl Cover<'_> {
         } else {
             (behind.as_slice(), ahead)
         };
-        let found = stuck(wall, &self.view, above, below, &self.tol, poll)?;
-        Ok(if readable(&found) {
-            (found.total - found.blocked - found.unsure).max(0.0)
-        } else {
-            0.0
-        })
+        let mut found = stuck(wall, &self.view, above, below, &self.tol, poll)?;
+        // It is no face of the scene.
+        found.by.remove(&usize::MAX);
+        Ok(readable(&found).then_some(found))
     }
 
     /// Adds the regions of a patch to `sum`; `false` when one can't be used.
@@ -2214,6 +2226,29 @@ mod tests {
             let [a, b, ..] = sides(18.0, 0.0);
             areas(&got, 0, [a, b, 0.0, 12.0, 0.0], 1e-9);
         }
+    }
+
+    /// Where a curved face turns over, a piece may lean back from the side its face is on. What
+    /// covers it there covers it, whatever is free the other way.
+    #[test]
+    fn a_piece_that_leans_back_is_judged_from_the_side_its_face_is_on() {
+        // 10 long and 3 high, leaning out by 0.01 upwards, so its own plane faces down.
+        let corners = [
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(10.01, 10.0, 3.0),
+            v(10.01, 0.0, 3.0),
+        ];
+        let leaning = piece(flat(v(3.0, 0.0, -0.01), &corners), z());
+        let lid = |to: f64| exact(1, rect(5.0, 5.0, 20.0, -1.0, to, false));
+        let on = |lid: Part| run(&[Part::Pieces(vec![leaning.clone()]), lid], z());
+        let got = on(lid(4.0));
+        areas(&got, 0, [18.0, 0.0, 0.0, 12.0, 0.0], 1e-9);
+        assert_eq!(measured(&got, 0).blocked_by, [1]);
+        areas(&on(lid(11.0)), 0, [0.0, 0.0, 0.0, 30.0, 0.0], 1e-9);
+        // What is only under it is behind its face.
+        let floor = exact(1, rect(-1.0, 5.0, 20.0, -1.0, 11.0, true));
+        areas(&on(floor), 0, [30.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
     }
 
     /// Where a curved face turns over, a piece may stand on edge while its face still looks up.
