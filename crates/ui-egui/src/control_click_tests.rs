@@ -8,7 +8,7 @@ fn button(x: f32, button: PointerButton, pressed: bool, modifiers: Modifiers) ->
 }
 
 fn on() -> ControlClick {
-    ControlClick { enabled: true, press: None }
+    ControlClick { enabled: true, ..Default::default() }
 }
 
 #[test]
@@ -68,6 +68,21 @@ fn other_clicks_and_other_platforms_are_left_alone() {
     }
     let control_click = vec![button(100.0, PointerButton::Primary, true, CTRL), button(100.0, PointerButton::Primary, false, CTRL)];
     let mut got = control_click.clone();
-    assert!(ControlClick { enabled: false, press: None }.remap(&mut got).is_empty());
+    assert!(ControlClick::default().remap(&mut got).is_empty());
     assert_eq!(got, control_click);
+}
+
+/// On a step arrow with Control chosen for fine steps, Control and a click is that step (#37117):
+/// it comes through as pressed, and beside the arrow it is a secondary click as before.
+#[test]
+fn a_control_click_on_a_fine_step_arrow_stays_a_primary_click() {
+    let keeps = vec![egui::Rect::from_min_max(pos2(90.0, 90.0), pos2(110.0, 110.0))];
+    let click = |x: f32| vec![button(x, PointerButton::Primary, true, CTRL), button(x, PointerButton::Primary, false, CTRL)];
+    let mut c = ControlClick { keeps, ..on() };
+    let mut on_it = click(100.0);
+    assert!(c.remap(&mut on_it).is_empty());
+    assert_eq!(on_it, click(100.0));
+    let mut beside = click(120.0);
+    assert!(c.remap(&mut beside).is_empty());
+    assert!(beside.iter().all(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, .. })), "{beside:?}");
 }
