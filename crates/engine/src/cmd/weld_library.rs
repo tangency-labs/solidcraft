@@ -112,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EXPORT)
         .output(output_schema_for::<WeldLibraryExported>)
-        .params(concat!("path?: the .json file to write (left out: the text comes back as text) → procedures, fillers, path?, text?")),
+        .params("path?: the .json file to write (left out: the text comes back as text) → procedures, fillers, path?, text?"),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
