@@ -495,7 +495,7 @@ impl FeatureKind {
         });
         // The axis a revolve or coil turns about can be a line of another sketch. The feature is not
         // built from that sketch (`input_sketches`), so the walk does not list it.
-        if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
+        if let Some(axis) = self.turning_axis_mut() {
             axis.remap_owner(ids);
         }
     }

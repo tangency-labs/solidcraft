@@ -2036,3 +2036,47 @@ fn bench_cold_open_update_links_unchanged_assembly() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// #41598: the copies a pattern or mirror of two bodies' features made have the materials of their own
+/// bodies in a design that links one whose model keeps only its last state, as in one opened in full.
+#[test]
+fn thinned_cache_final_only_keeps_the_materials_of_copied_features() {
+    let copiers = [
+        ("solid.pattern.rectangular", json!({"features": ["Bar", "Rod"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 50})),
+        ("solid.mirror", json!({"features": ["Bar", "Rod"], "plane": {"origin": [0, 40, 0], "normal": [0, 1, 0]}})),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (k, (command, params)) in copiers.into_iter().enumerate() {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar body"}));
+        run(
+            &mut source,
+            "solid.box",
+            json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body", "name": "Rod", "body_name": "Rod body"}),
+        );
+        run(&mut source, "material.assign", json!({"bodies": ["Rod body"], "material": "Steel"}));
+        run(&mut source, command, params);
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+        let validation = solidcraft_kernel::Validation::default();
+        let (fast_part, _) = Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some("copies.sc"), validation);
+        assert!(fast_part.model.has_unkept(), "{command}: only the last state is there");
+        assert_eq!(fast_part.model.last_recomputed, 0, "{command}");
+        assert!(fast_part.design_token_is_current(), "{command}");
+        assert_eq!(fast_part.doc.copied_bodies, source.doc.copied_bodies, "{command}");
+        assert!(!fast_part.document_differs(), "{command}");
+
+        let path = dir.path().join(format!("copies{k}.sc"));
+        std::fs::write(&path, &thinned_bytes).unwrap();
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": &path, "name": "Part"}));
+        let bodies = run(&mut host, "inspect.measure", json!({}))["bodies"].clone();
+        let bodies = bodies.as_array().unwrap();
+        assert_eq!(bodies.len(), source.model.state().bodies.len(), "{command}");
+        for b in bodies {
+            let small = b["volume_mm3"].as_f64().unwrap() < 126.0;
+            assert_eq!(b["material"] == json!("Steel"), small, "{command}: {b}");
+        }
+    }
+}

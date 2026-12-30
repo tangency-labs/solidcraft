@@ -1351,6 +1351,25 @@ impl Mapper<'_> {
         })
     }
 
+    /// Scale's `bodies`: a part placed more than once is one body, so its other placements stand
+    /// for the body listed already. A name given again stays, for the command to refuse. One name
+    /// can be given without a list.
+    fn scaled_bodies(&mut self, v: &Value) -> Option<Value> {
+        let Some(names) = v.as_array() else { return self.body(v) };
+        let mut out: Vec<Value> = Vec::with_capacity(names.len());
+        let mut given: Vec<&Value> = Vec::with_capacity(names.len());
+        for name in names {
+            let own = self.body(name).unwrap_or_else(|| name.clone());
+            if given.contains(&name) || !out.contains(&own) {
+                out.push(own);
+            } else {
+                self.changed = true;
+            }
+            given.push(name);
+        }
+        Some(Value::Array(out))
+    }
+
     fn body(&mut self, v: &Value) -> Option<Value> {
         match v {
             Value::String(n) => self.own_name(n).map(|own| {
@@ -2289,7 +2308,10 @@ fn map_local_with_input(
         }
         let points = match (&feature.kind, cmd) {
             (solidcraft_doc::FeatureKind::Revolve { to, .. }, "solid.revolve") => [("to", *to), ("from", None), ("to2", None)],
-            (solidcraft_doc::FeatureKind::Extrude { extent, .. }, "solid.extrude") => [("to", extent.to), ("from", extent.from), ("to2", extent.to2)],
+            (solidcraft_doc::FeatureKind::Extrude { extent, .. }, "solid.extrude")
+            | (solidcraft_doc::FeatureKind::SurfaceExtrude { extent, .. }, "surface.extrude") => {
+                [("to", extent.to), ("from", extent.from), ("to2", extent.to2)]
+            }
             _ => [("to", None), ("from", None), ("to2", None)],
         };
         for (key, point) in points {
@@ -2585,6 +2607,13 @@ fn map_local_with_input(
             Some(copies) => Some(copies.to_vec()),
             None => match crate::params::name_entries(obj.get("bodies")) {
                 bodies if !bodies.is_empty() => {
+                    // Looked for here (#41338), while two placements of one body still have their
+                    // two names: they can stand in the same place, so their frames may be equal.
+                    let mut seen = std::collections::BTreeSet::new();
+                    if let Some(twice) = bodies.iter().filter_map(Value::as_str).find(|name| !seen.insert(*name)) {
+                        refuse(format!("body `{twice}` was listed more than once"));
+                        return None;
+                    }
                     let inverse = mat_inverse(&m.f.active)?;
                     Some(
                         bodies
@@ -2763,6 +2792,7 @@ fn map_local_with_input(
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
+                Body if id == "solid.scale" => m.scaled_bodies(v),
                 Body => m.body(v),
                 TargetPoints => {
                     // A Boundary Fill has no target: its cells go with its first tool (or first
