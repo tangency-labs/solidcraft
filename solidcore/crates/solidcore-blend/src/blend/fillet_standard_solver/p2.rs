@@ -4131,9 +4131,7 @@ impl CircularCrossSectionFsg {
         use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
         use crate::blend::fillet_section::definition_box::definition_enclosable;
         use crate::blend::fillet_section::interval::Ivl;
-        use crate::blend::fillet_section::section::{
-            rolled_on, ArcSection, GnLawRound, GnSectionFsg,
-        };
+        use crate::blend::fillet_section::section::{ArcSection, GnLawRound, GnSectionFsg};
         use crate::blend::fillet_section::shared_profile::SharedProfile;
         use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         use crate::surface::surface::SurfaceKind;
@@ -4162,11 +4160,14 @@ impl CircularCrossSectionFsg {
         if !arcs.is_exact_circle() {
             return Ok(None);
         }
-        let rolled = [rolled_on(o1), rolled_on(o2)];
+        let rolled = [
+            rolled_on_or_extended_blend(o1, uv[0], approx_tol_3d)?,
+            rolled_on_or_extended_blend(o2, uv[1], approx_tol_3d)?,
+        ];
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
         // (a face that is itself a blend by its definition takes a ball of one radius, on a
-        // round of one radius between NURBS faces: the definition its certificate encloses;
-        // c5b6bb7, WR-714)
+        // round of one radius or a chamfer's chord between NURBS faces: the definition its
+        // certificate encloses; c5b6bb7, WR-714)
         let constant_ball = solver_type == FilletSolverType::ConstRadius;
         for b in bases {
             let nurbs = match b.kind() {
@@ -4524,6 +4525,52 @@ impl CircularCrossSectionFsg {
             other => other,
         }
     }
+}
+
+/// Whether any station parameter of `uv` (its ends or interior knots) falls outside `domain`.
+fn uv_runs_outside_domain(uv: &BSplineCurve, domain: &Extent2d) -> Result<bool> {
+    let ivl = uv.natural_interval();
+    for t in [ivl.min(), ivl.max()] {
+        let p = uv.evaluate_point(t)?;
+        if !domain.contains_point(Point2::new(p.x, p.y), 0.0) {
+            return Ok(true);
+        }
+    }
+    let knots = uv.canonical()?.knots;
+    for &t in &knots {
+        if t <= ivl.min() || t >= ivl.max() {
+            continue;
+        }
+        let p = uv.evaluate_point(t)?;
+        if !domain.contains_point(Point2::new(p.x, p.y), 0.0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The surface `offset` rolled on for a round's definition: `rolled_on`, except that when the
+/// base is a `ProceduralBlend` whose net is certified within `approx_tol_3d` and the traced
+/// `uv` curve runs past the blend's natural UV domain (where `ProceduralBlend` clamps
+/// evaluation and the offset rolled on its tangent-extended B-spline `m_pExtendedSurface`),
+/// rolls on that extended surface. In-domain stations keep the exact nested `ProceduralBlend`.
+fn rolled_on_or_extended_blend<'a>(
+    offset: &'a crate::surface::offset_surface::OffsetSurface,
+    uv: &BSplineCurve,
+    approx_tol_3d: f64,
+) -> Result<std::borrow::Cow<'a, Surface>> {
+    use crate::blend::fillet_section::section::rolled_on;
+    use crate::surface::surface::SurfaceKind;
+    let base = rolled_on(offset);
+    if let SurfaceKind::ProceduralBlend(pb) = base.kind() {
+        if pb.def.bound <= approx_tol_3d && uv_runs_outside_domain(uv, &pb.net.natural_uv_domain())?
+        {
+            if let Some(ext) = offset.with_extended_base_surface(|e| Some(e?.clone())) {
+                return Ok(std::borrow::Cow::Owned(ext));
+            }
+        }
+    }
+    Ok(base)
 }
 
 impl super::p1::LinearCrossSectionFsg {

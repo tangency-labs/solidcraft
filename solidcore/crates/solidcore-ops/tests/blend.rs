@@ -26456,9 +26456,7 @@ fn chamfered_drafted_tray(draft: f64) -> (Body, Vec<usize>) {
 /// only a 0.088 degree twist at the top edge that crosses 0 degrees at the r = 1 rail: every
 /// joint closes cleanly on a single shared section edge (26 faces, 56 edges, 32 vertices).
 /// The rounds between the planes are exact cylinders; those round the corners are exact tori
-/// without the draft and B-spline skins with it (the stationwise chamfer's curved corner faces
-/// now carry their own procedural-blend definition, `order = 0`, which `definition_enclosable`
-/// does not enclose for a second-order round definition).
+/// without the draft and carry their round's definition with it.
 ///
 /// Without the draft the volume removed is exact: the straight runs (two of 80, two of 50)
 /// each take the round's section, r^2 (tan(a/2) - a/2) with the faces' normals a = 45
@@ -26501,9 +26499,8 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             assert_eq!(made.made.len(), 8, "{case}");
             // each round on a straight run, between two planes, is its exact cylinder (a
             // cone's kind); one round an R10 corner without the draft is its exact torus (a
-            // surface of revolution), with it a B-spline skin between the upright cone and the
-            // stationwise chamfer's curved procedural-blend face (whose order-0 stationwise
-            // definition `definition_enclosable` does not enclose for a nested round definition)
+            // surface of revolution), with it a round between the chamfer's curved piece and
+            // the upright cone, which carries its definition
             let (_, brep) = kernel_copy(&body);
             let faces = brep.face_list();
             let round_faces: Vec<_> = made.made.iter().map(|&f| faces[f]).collect();
@@ -26528,7 +26525,7 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             let corners = if draft == 0.0 {
                 "surface-of-revolution"
             } else {
-                "b-spline"
+                "definition"
             };
             let mut want = vec!["cone"; 4];
             want.extend([corners; 4]);
@@ -54901,15 +54898,19 @@ fn issue_43959_drafted_box_four_corner_closed_and_asymmetric_chamfers() {
             .evaluate_point(&k0, brep0.edge(corner_eid).unwrap().interval.evaluate(0.5))
             .unwrap();
 
-        for (label, d1, second, want_bottom) in [
-            ("equal(2)", 2.0, ChamferSecond::Distance(2.0), 2.0),
-            ("unequal(2,1)", 2.0, ChamferSecond::Distance(1.0), 2.0),
-            ("unequal(1,2)", 1.0, ChamferSecond::Distance(2.0), 1.0),
+        for (label, d1, second) in [
+            ("equal(2)", 2.0, ChamferSecond::Distance(2.0)),
+            ("unequal(2,1)", 2.0, ChamferSecond::Distance(1.0)),
+            ("unequal(1,2)", 1.0, ChamferSecond::Distance(2.0)),
             (
                 "angle(2,45deg)",
                 2.0,
                 ChamferSecond::Angle(45.0_f64.to_radians()),
+            ),
+            (
+                "angle(2,30deg)",
                 2.0,
+                ChamferSecond::Angle(30.0_f64.to_radians()),
             ),
         ] {
             let b = base.copy().unwrap();
@@ -54924,19 +54925,72 @@ fn issue_43959_drafted_box_four_corner_closed_and_asymmetric_chamfers() {
             let bottom_edges: Vec<usize> = (0..samples.len())
                 .filter(|&i| samples[i].iter().all(|p| p[2].abs() < 1e-6))
                 .collect();
-            let width_mid = bottom_edges
+            let (d1_actual, p_bottom) = bottom_edges
                 .iter()
                 .map(|&i| {
-                    edge_closest_point(&k1, &brep1, brep1.edge_list()[i], mid0)
+                    let c = edge_closest_point(&k1, &brep1, brep1.edge_list()[i], mid0)
                         .unwrap()
-                        .closest
-                        .distance
+                        .closest;
+                    (c.distance, c.point)
                 })
-                .fold(f64::INFINITY, f64::min);
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap();
             assert!(
-                (width_mid - want_bottom).abs() < 1e-4,
-                "taper {ui_taper_deg} {label}: corner midpoint width {width_mid:.6} != {want_bottom}"
+                (d1_actual - d1).abs() < 1e-4,
+                "taper {ui_taper_deg} {label}: corner midpoint bottom setback {d1_actual:.6} != {d1}"
             );
+
+            // Second chamfer rail on the upright corner cone (z > 0).
+            let wall_edges: Vec<usize> = (0..samples.len())
+                .filter(|&i| {
+                    samples[i].iter().all(|p| p[2] > 1e-4)
+                        && edge::faces(&brep1, brep1.edge_list()[i], None)
+                            .unwrap()
+                            .iter()
+                            .any(|&f| {
+                                surface_kind_name(brep1.face(f).unwrap().surface.as_ref().unwrap())
+                                    == "cone"
+                            })
+                })
+                .collect();
+            let (d2_actual, p_wall) = wall_edges
+                .iter()
+                .map(|&i| {
+                    let c = edge_closest_point(&k1, &brep1, brep1.edge_list()[i], mid0)
+                        .unwrap()
+                        .closest;
+                    (c.distance, c.point)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap();
+
+            match second {
+                ChamferSecond::Distance(d2) => {
+                    assert!(
+                        (d2_actual - d2).abs() < 1e-4,
+                        "taper {ui_taper_deg} {label}: corner midpoint wall setback {d2_actual:.6} != {d2}"
+                    );
+                }
+                ChamferSecond::Angle(angle) => {
+                    let u_bot = (mid0 - p_bottom).unitize().unwrap();
+                    let u_ch = (p_wall - p_bottom).unitize().unwrap();
+                    let angle_actual = u_bot.dot(u_ch).clamp(-1.0, 1.0).acos();
+                    assert!(
+                        (angle_actual - angle).abs() < 1e-4,
+                        "taper {ui_taper_deg} {label}: corner midpoint chamfer angle {:.6} deg != {:.6} deg",
+                        angle_actual.to_degrees(),
+                        angle.to_degrees()
+                    );
+                    let u_bot_in = (p_bottom - mid0).unitize().unwrap();
+                    let u_wall = (p_wall - mid0).unitize().unwrap();
+                    let wedge = u_bot_in.dot(u_wall).clamp(-1.0, 1.0).acos();
+                    let d2_expected = d1 * det::sin(angle) / det::sin(wedge + angle);
+                    assert!(
+                        (d2_actual - d2_expected).abs() < 1e-4,
+                        "taper {ui_taper_deg} {label}: corner midpoint wall setback {d2_actual:.6} != expected {d2_expected:.6}"
+                    );
+                }
+            }
         }
     }
 }

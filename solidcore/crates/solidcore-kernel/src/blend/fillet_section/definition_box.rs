@@ -66,6 +66,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::NOW;
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use std::sync::Arc;
@@ -163,29 +164,20 @@ pub struct GnDefs<'a> {
 }
 
 /// `sm_DefinitionEnclosable`: a definition the certificate encloses, the ball's circle of
-/// one radius between two NURBS faces (its partials of total order up to `SM_GN_MAXS`: the
-/// order its feet's series hold in s).
+/// one radius (order 1) or a chamfer's chord (order 0, constant offsets or stationwise
+/// setbacks/angle) between two NURBS faces (its partials of total order up to `SM_GN_MAXS`:
+/// the order its feet's series hold in s).
 #[must_use]
 pub fn definition_enclosable(surface: &Surface) -> bool {
-    enclosable_of_order(surface, |order| order == 1)
+    enclosable_of_order(surface, |order| order <= 1)
 }
 
-/// [`definition_enclosable`], or a chamfer's: the chord between the two rails (order 0, #2486)
-/// between NURBS faces, which [`gn_chord_or_arc_face_of`] encloses. Only the gap check of an
-/// offset's loops takes it (#20432); the certificate, the section and the queries keep
-/// [`definition_enclosable`]. Not a chamfer held to one setback in the local wedge at every
-/// station: its offsets follow the faces' normals, while the enclosure takes the definition's
-/// fixed offsets.
+/// [`definition_enclosable`]: the ball's circle (order 1) or a chamfer's chord (order 0,
+/// fixed-offset or stationwise) between NURBS faces, which [`gn_chord_or_arc_face_of`]
+/// encloses with `ends_cut = true` for the gap check of an offset's loops (#20432).
 #[must_use]
 pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
-    enclosable_of_order(surface, |order| order <= 1) && !follows_the_local_wedge(surface)
-}
-
-/// A chamfer whose setback holds in the local wedge at every station
-/// (`ChamferDefinition::station_size`): the offsets of its definition change along it.
-fn follows_the_local_wedge(surface: &Surface) -> bool {
-    matches!(surface.kind(), SurfaceKind::ProceduralBlend(d)
-        if d.chamfer().is_some_and(|c| c.station_size().is_some()))
+    definition_enclosable(surface)
 }
 
 /// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
@@ -288,14 +280,14 @@ pub fn section_enclosable(surface: &Surface) -> bool {
 /// # Errors
 ///
 /// `SM_ERR_INVALID_INPUT` for a definition that is not enclosed ("a blend by its definition
-/// that is not enclosed (only the ball's circle of one radius between NURBS faces is)");
-/// those of the supports' and the leader's NURBS data.
+/// that is not enclosed (only the ball's circle of one radius or a chamfer's chord between
+/// NURBS faces is)"); those of the supports' and the leader's NURBS data.
 pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
     match surface.kind() {
         SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => def_face(k, d),
         _ => Err(SolidError::invalid_input(
             OP,
-            "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
+            "a blend by its definition that is not enclosed (only the ball's circle of one radius or a chamfer's chord between NURBS faces is)",
         )),
     }
 }
@@ -315,7 +307,7 @@ pub fn gn_chord_or_arc_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<G
         }
         _ => Err(SolidError::invalid_input(
             OP,
-            "a blend by its definition that is not enclosed (only the ball's circle or the chord between its rails, of one radius between NURBS faces, is)",
+            "a blend by its definition that is not enclosed (only the ball's circle of one radius or a chamfer's chord between NURBS faces is)",
         )),
     }
 }
@@ -380,7 +372,16 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             def.side(0).unwrap_or(f64::NAN),
             def.side(1).unwrap_or(f64::NAN),
         ],
-        closes: def.definition().shared.map(GnLaw::SharedProfile),
+        closes: def
+            .definition()
+            .shared
+            .map(GnLaw::SharedProfile)
+            .or_else(|| {
+                def.chamfer()
+                    .copied()
+                    .and_then(ChamferDefinition::station_size)
+                    .map(GnLaw::from)
+            }),
         a,
         b,
         swapped,

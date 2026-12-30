@@ -23,8 +23,8 @@
 //!   on the definition ([`crate::blend::fillet_section::definition_box`]), whether or not
 //!   a net scope makes the evaluator answer from the net, so a value taken from the net is
 //!   measured against S and its bound covers the net's distance from S too. A definition
-//!   that module does not enclose (only the ball's circle of one radius between NURBS
-//!   faces is) is refused. The faces the definition rolls on are enclosed piece by piece
+//!   that module does not enclose (only the ball's circle of one radius and a chamfer's
+//!   chord between NURBS faces are) is refused. The faces the definition rolls on are enclosed piece by piece
 //!   over the feet's boxes (`nurbs_partials_over_box`: cut at the knot lines a box crosses,
 //!   each part on its own piece, the hull), so no station invariant is assumed: a foot may
 //!   cross a face's knot line (at a station, or on a refitted net) and the enclosure is
@@ -338,7 +338,7 @@ fn definition_jet(
         if e.is_unported_or_cancelled() {
             e
         } else {
-            unsupported("a blend's definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)")
+            unsupported("a blend's definition that is not enclosed (only the ball's circle of one radius or a chamfer's chord between NURBS faces is)")
         }
     })?;
     let bs = as_b_spline(k, s)?

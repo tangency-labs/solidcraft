@@ -717,30 +717,52 @@ impl FilletBrep {
         }
     }
 
-    /// Whether `curve` leaves `surface` by more than `tol` along its UV trim `uv`, tested at
-    /// uniform samples along their shared span. Used to catch a near-tangent `srf_srf_intersection`
-    /// fit whose B-spline bulges off its surfaces (#43959) before replacing it with
-    /// [`Self::line_on_both_fillets`].
-    fn traced_curve_off_surface(
+    /// Whether the two fillet surfaces meet nearly tangentially (normals within `sin_tol`)
+    /// at both end points `[start_pnt, end_pnt]`. In that geometric regime the surface/surface
+    /// marching direction `n1 x n2` is singular along the whole seam, so the edge is built
+    /// directly via [`Self::line_on_both_fillets`] (and proved on both surfaces by
+    /// [`crate::blend::blend_corner::proved_trim::lifted_trim`]) rather than traced by the
+    /// transversal surface/surface intersector.
+    fn fillets_nearly_tangent_at_ends(
         k: &Kernel,
-        curve: &Curve,
-        uv: &Curve,
-        surface: &Surface,
-        tol: f64,
+        ends: [Point3; 2],
+        surfaces: [&Surface; 2],
+        approx_tol: f64,
+        sin_tol: f64,
     ) -> Result<bool> {
-        let span = curve.natural_interval();
-        let uv_span = uv.natural_interval();
-        for i in 0..=8u32 {
-            let frac = f64::from(i) / 8.0;
-            let p3 = curve.evaluate_point(k, span.evaluate(frac))?;
-            let q2 = uv.evaluate_point(k, uv_span.evaluate(frac))?;
-            let s3 = surface.evaluate_point(k, crate::math::Point2::new(q2.x, q2.y))?;
-            let off = p3.distance(s3);
-            if off.is_nan() || off > tol {
-                return Ok(true);
+        use crate::nurbs::knots::Side;
+        use crate::surface::surface::p5::DropPointOptions;
+        let opts = DropPointOptions::default();
+        let domains = [
+            surfaces[0].natural_uv_domain_with_nurb(k)?,
+            surfaces[1].natural_uv_domain_with_nurb(k)?,
+        ];
+        for pnt in ends {
+            let mut normals = [Vec3::ZERO; 2];
+            for ((slot, surf), domain) in normals.iter_mut().zip(surfaces).zip(&domains) {
+                let dropped = match surf.drop_point::<NoObject>(k, pnt, domain, &opts) {
+                    Ok(d) => d,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                if !dropped.success || !dropped.gap.is_finite() || dropped.gap > approx_tol {
+                    return Ok(false);
+                }
+                let n = match surf.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left) {
+                    Ok(n) => n,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                let Ok(unit) = n.unitize() else {
+                    return Ok(false);
+                };
+                *slot = unit;
+            }
+            if normals[0].cross(normals[1]).length() > sin_tol {
+                return Ok(false);
             }
         }
-        Ok(false)
+        Ok(true)
     }
 
     /// Not upstream (solidcraft#37076): the edge between two fillets that meet at a slight
@@ -758,7 +780,7 @@ impl FilletBrep {
     /// curve.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
-    pub(super) fn line_on_both_fillets(
+    fn line_on_both_fillets(
         &self,
         k: &Kernel,
         [start, end]: [VertexId; 2],
@@ -985,58 +1007,59 @@ impl FilletBrep {
             // &sDir is both the start and the end direction: the two-point intersection
             // unitises it in place before it reads the end direction
             let end_dir = dir.unitize_or_z();
-            let xsect = srf_srf_intersection(
+            let tan_tol = smos_min(
+                fil_solver1.tangency_tolerance,
+                fil_solver2.tangency_tolerance,
+            )
+            .min(crate::geom::tol::ANG_TOL_RAD);
+            let sin_tol = crate::math::det::sin(tan_tol);
+            let near_tangent = Self::fillets_nearly_tangent_at_ends(
                 k,
-                Some(start_pnt),
-                Some(end_pnt),
-                Some(&mut dir),
-                Some(end_dir),
-                fillet_surface1,
-                fillet_surface2,
+                [start_pnt, end_pnt],
+                [fillet_surface1, fillet_surface2],
                 approx_tol,
-                ang_tol,
-                SrfSrfOptions {
-                    skip_two_pnts_intersection: false,
-                    ref_point: None,
-                    closed_by_start_direction: false,
-                    heading_side_only: false,
-                },
-            );
-            let xsect = match xsect {
-                Err(err)
-                    if matches!(
-                        err.blend_failure(),
-                        Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
-                    ) =>
-                {
-                    let surfaces = [fillet_surface1, fillet_surface2];
-                    self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
-                        .ok_or(err)
-                }
-                Ok(traced) => {
-                    let off = match (&traced.curve_3d, &traced.uv_curve1, &traced.uv_curve2) {
-                        (Some(c), Some(u1), Some(u2)) => {
-                            Self::traced_curve_off_surface(k, c, u1, fillet_surface1, approx_tol)?
-                                || Self::traced_curve_off_surface(
-                                    k,
-                                    c,
-                                    u2,
-                                    fillet_surface2,
-                                    approx_tol,
-                                )?
-                        }
-                        _ => false,
-                    };
-                    if off {
+                sin_tol,
+            )?;
+            let xsect = if near_tangent {
+                let surfaces = [fillet_surface1, fillet_surface2];
+                self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
+                    .ok_or_else(|| {
+                        SolidError::blend(
+                            OP_FIF,
+                            BlendFailure::SrfSrfNoCurveThroughEnds { candidates: 0 },
+                        )
+                    })
+            } else {
+                let traced = srf_srf_intersection(
+                    k,
+                    Some(start_pnt),
+                    Some(end_pnt),
+                    Some(&mut dir),
+                    Some(end_dir),
+                    fillet_surface1,
+                    fillet_surface2,
+                    approx_tol,
+                    ang_tol,
+                    SrfSrfOptions {
+                        skip_two_pnts_intersection: false,
+                        ref_point: None,
+                        closed_by_start_direction: false,
+                        heading_side_only: false,
+                    },
+                );
+                match traced {
+                    Err(err)
+                        if matches!(
+                            err.blend_failure(),
+                            Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                        ) =>
+                    {
                         let surfaces = [fillet_surface1, fillet_surface2];
-                        Ok(self
-                            .line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
-                            .unwrap_or(traced))
-                    } else {
-                        Ok(traced)
+                        self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
+                            .ok_or(err)
                     }
+                    traced => traced,
                 }
-                traced => traced,
             };
             let (curve_3d, uv_curve1, uv_curve2) = match xsect {
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),

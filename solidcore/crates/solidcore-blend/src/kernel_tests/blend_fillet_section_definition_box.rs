@@ -456,16 +456,15 @@ fn check_feet_models_on_a_definition() {
     );
 }
 
-/// tangency-labs/solidcraft#20432: a chamfer's definition is the chord between its two rails
-/// (order 0). `wr698`'s pipe root chamfered 2 (a linear section) gives one, on the pipe and the
-/// plate. The ball's-arc constructor still refuses it, so the certificate and the queries keep
-/// their results; the chord-or-arc constructor encloses it: over a box about a point of the face,
-/// its position and first partials hold the definition's own (`evaluate_definition`, at the
-/// box's corners and middle, mapped to the face's `(u, v)`). Before, no constructor took an order
-/// 0 definition, so the offset's gap check had no enclosure of a chamfer at all.
+/// tangency-labs/solidcraft#20432, #43959: a chamfer's definition is the chord between its two
+/// rails (order 0). `wr698`'s pipe root chamfered 2 (a linear section) gives one, on the pipe
+/// and the plate. Both `gn_def_face_of` (for normal queries and certification) and
+/// `gn_chord_or_arc_face_of` (with `ends_cut = true` for the offset gap check) enclose it: over a
+/// box about a point of the face, its position and first partials hold the definition's own
+/// (`evaluate_definition`, at the box's corners and middle, mapped to the face's `(u, v)`).
 #[test]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
+fn a_chamfers_chord_is_enclosed_by_both_constructors() {
     let (k, b) = wr698_chamfered();
     let def = b
         .faces()
@@ -478,12 +477,12 @@ fn a_chamfers_chord_is_enclosed_by_its_own_constructor_only() {
         .expect("the chamfer, a chord on the pipe and the plate")
         .clone();
     assert!(
-        !definition_enclosable(&def),
-        "the arc's check takes only the arc"
+        definition_enclosable(&def),
+        "order-0 chamfer chords are enclosed"
     );
     assert!(
-        gn_def_face_of(&k, &def).is_err(),
-        "the arc's constructor refuses the chord"
+        gn_def_face_of(&k, &def).is_ok(),
+        "gn_def_face_of accepts order-0 chamfer chords"
     );
     assert!(definition_enclosable_chord_or_arc(&def));
     let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = def.kind() else {
@@ -716,14 +715,16 @@ fn a_curve_on_a_chamfers_offset_to_the_end_of_its_net_is_bounded_from_its_defini
     );
 }
 
-/// tangency-labs/solidcraft#31252 review: a chamfer held to one setback in the local wedge at
-/// every station has offsets that follow the faces' normals, so the chord's enclosure, built on
-/// the definition's fixed offsets, does not hold it. `wr698`'s chamfer is enclosed as a chord;
-/// the same chamfer held to its setback at every station is refused by the gate and by the
-/// constructor, so the offset's gap check keeps its old path for it.
+/// A chamfer held to one setback in the local wedge at every station (`StationSize`) has
+/// offsets that follow the faces' normals. `def_face` passes `StationSize` through `closes`
+/// (`GnLaw`), so both `gn_def_face_of` and `gn_chord_or_arc_face_of` enclose it and
+/// `query::normal::surface_normal` certifies its unit normal directly on the definition.
 #[test]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-fn a_chamfer_held_to_its_setback_at_every_station_is_not_enclosed_as_a_chord() {
+fn a_chamfer_held_to_its_setback_at_every_station_is_enclosed_and_certifies_normals() {
+    use crate::math::Point2;
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    use crate::query::normal::surface_normal;
     let (k, b) = wr698_chamfered();
     let def = b
         .faces()
@@ -733,7 +734,7 @@ fn a_chamfer_held_to_its_setback_at_every_station_is_not_enclosed_as_a_chord() {
         .expect("the chamfer")
         .clone();
     assert!(
-        definition_enclosable_chord_or_arc(&def),
+        definition_enclosable(&def) && definition_enclosable_chord_or_arc(&def),
         "its fixed offsets are enclosed"
     );
     let mut held = def.clone();
@@ -743,10 +744,64 @@ fn a_chamfer_held_to_its_setback_at_every_station_is_not_enclosed_as_a_chord() {
     let sizes = pb.def.chamfer.expect("a chamfer keeps its sizes");
     pb.def.chamfer = Some(sizes.at_every_station().unwrap());
     assert!(
-        !definition_enclosable_chord_or_arc(&held),
-        "a setback held at every station is not a chord of fixed offsets"
+        definition_enclosable(&held) && definition_enclosable_chord_or_arc(&held),
+        "a stationwise setback chamfer is enclosed by both constructors"
     );
-    assert!(gn_chord_or_arc_face_of(&k, &held).is_err());
+    let net = Nurbs::of(&as_b_spline(&k, &held).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    for (fu, fv) in [(0.37, 0.41), (0.62, 0.15), (0.5, 0.85)] {
+        let (um, vm) = (u0 + fu * (u1 - u0), v0 + fv * (v1 - v0));
+        let (hu, hv) = (1.0e-3 * (u1 - u0), 1.0e-3 * (v1 - v0));
+        let ku = span(&net.u, net.p, net.nu, um);
+        let kv = span(&net.v, net.q, net.nv, vm);
+        let mut d = gn_def_face_of(&k, &held).unwrap();
+        let over = definition_partials_naive(
+            &k,
+            &mut d,
+            &net,
+            ku,
+            kv,
+            um - hu,
+            um + hu,
+            vm - hv,
+            vm + hv,
+            1,
+        )
+        .unwrap();
+        for (pu, pv) in [(um - hu, vm - hv), (um, vm), (um + hu, vm + hv)] {
+            let at = Point2::new(pu, pv);
+            let eval = held
+                .evaluate(&k, at, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            for (a, b) in [(0, 0), (1, 0), (0, 1)] {
+                let got = eval[a][b];
+                let box_v = over.at(a, b);
+                let slack = 1.0e-7 * (1.0 + got.length());
+                assert!(
+                    got.x >= box_v.x.lo - slack && got.x <= box_v.x.hi + slack,
+                    "x ({a},{b}) at ({pu},{pv}): {got:?} outside {:?}",
+                    box_v.x
+                );
+                assert!(
+                    got.y >= box_v.y.lo - slack && got.y <= box_v.y.hi + slack,
+                    "y ({a},{b}) at ({pu},{pv}): {got:?} outside {:?}",
+                    box_v.y
+                );
+                assert!(
+                    got.z >= box_v.z.lo - slack && got.z <= box_v.z.hi + slack,
+                    "z ({a},{b}) at ({pu},{pv}): {got:?} outside {:?}",
+                    box_v.z
+                );
+            }
+        }
+        let certified = surface_normal(&k, &held, Point2::new(um, vm)).unwrap();
+        assert!(
+            certified.bound < 1.0e-6,
+            "certified normal bound too wide: {}",
+            certified.bound
+        );
+    }
 }
 
 /// The rows of a round's arc enclose its definition. Over boxes of `wr698`'s `circle_root`
