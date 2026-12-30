@@ -2381,8 +2381,8 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// taken for its target the same way, by its distance). A net built with "Certify geometry" off
 /// can be farther than `tol` from its own definition, by up to [`UNCERTIFIED_CEILING`] times its
 /// sampled bound. One off `target` by no more than that is on it where its definition is `target`
-/// itself over the box, at no distance: where the surface it was offset from has there the very
-/// knots and control points of `S` ([`same_part`]), so the same points and normals. A surface
+/// itself over the box: where the surface it was offset from is there `S`, cut or run on
+/// ([`same_part`]). A surface
 /// that is no such net, whose domain does not meet `S`'s in
 /// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
 /// one of the net's, as a net certified on `S` has them) is not on `target`.
@@ -2486,8 +2486,12 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     Ok(distance.to_bits() == d.to_bits() && same_part(own, base, shared)?)
 }
 
-/// Whether the parts of `a` and `b` over `rect` ([`part_from_joints`]) are one net: the same degrees,
-/// knots, control points and weights, compared as they are.
+/// Whether the parts of `a` and `b` over `rect`, cut exactly there ([`extract_patch_unsnapped`]), are
+/// one net: the same degrees, knots, control points and weights, compared bit for bit with no
+/// tolerance. The nets are then one surface over `rect` but for the rounding of the two cuts
+/// ([`cut_rounding`], some 1e-14 of the net's size), which a net that is itself a cut of the other
+/// has in its own points already. No joint is moved to a side: a net with one beside the side that
+/// the other has not is another net.
 ///
 /// # Errors
 ///
@@ -2503,7 +2507,10 @@ fn same_part(a: &Nurb, b: &Nurb, rect: Rectangle) -> Result<bool> {
     if !over(a) || !over(b) {
         return Ok(false);
     }
-    let ((a, _), (b, _)) = (part_from_joints(a, rect)?, part_from_joints(b, rect)?);
+    let (a, b) = (
+        extract_patch_unsnapped(a, rect)?,
+        extract_patch_unsnapped(b, rect)?,
+    );
     let points = |net: &Nurb| -> Vec<[f64; 4]> {
         let points = net.cpts();
         points
@@ -9344,7 +9351,8 @@ mod tests {
     /// A sheet built with "Certify geometry" off, 3e-6 off the target at a tolerance of 1e-6 and a
     /// sampled bound of 9e-7, is on it where it was offset from the target's own base run on, and is
     /// not where that base is itself 3e-6 away, nor where it is within the tolerance but bent, its
-    /// normals others, nor 1e-4 off the target, nor where its bound is a proved one.
+    /// normals others, nor where it differs in a strip of 1e-9 beside the target's side alone, nor
+    /// 1e-4 off the target, nor where its bound is a proved one.
     #[test]
     fn a_sampled_sheet_off_its_target_is_on_it_by_its_base_alone() {
         use crate::nurbs::b_spline_surface::p1::BSplineSurface;
@@ -9381,6 +9389,11 @@ mod tests {
         bent.cpt_mut(1, 1).unwrap().y += 5e-7;
         let bent = sampled_sheet_surface(net(3e-6), surface(&bent), d, bound).unwrap();
         assert!(!on(&bent));
+        // (bent past a joint 1e-9 inside the side)
+        let mut strip = over(&[-1.0, 0.0, 1e-9, 1.0, 2.0], 0.0);
+        strip.cpt_mut(1, 1).unwrap().y += 5e-7;
+        let strip = sampled_sheet_surface(net(3e-6), surface(&strip), d, bound).unwrap();
+        assert!(!on(&strip));
         assert!(!on(&sampled(1e-4, 0.0)));
         assert!(!on(
             &certified_sheet_surface(net(3e-6), own(0.0), d, bound).unwrap()
