@@ -56,6 +56,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
             "touching",
             "width",
@@ -163,6 +164,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
         ],
     );
@@ -181,6 +183,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "target_features",
             "targets",
         ],
     );
@@ -199,6 +202,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
         ],
     );
@@ -220,6 +224,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
             "top_diameter",
             "top_radius",
@@ -251,7 +256,10 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<BoundingSolidParams>(),
         &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
+    assert_keys(
+        input_schema_for::<ScaleParams>(),
+        &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants", "size"],
+    );
     assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
@@ -716,6 +724,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "curves",
         "exact_regions",
         "name",
+        "omit_construction",
         "participants",
         "path",
         "path_body",

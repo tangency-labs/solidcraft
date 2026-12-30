@@ -1,0 +1,1 @@
+offset: an inside corner's round whose foot runs down onto two flats is refused where an opening in a wall keeps it from ending on both, where it was built short (#43921)

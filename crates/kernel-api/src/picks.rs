@@ -73,6 +73,23 @@ pub struct EdgeCircle {
     pub angle: f64,
 }
 
+/// The flat support reached from a hole wall, directly or across widening internal cones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatHoleSupport {
+    /// The flat face's index.
+    pub face: usize,
+    /// A point on its circular rim.
+    pub point: Vec3,
+    /// The rim's centre.
+    pub centre: Vec3,
+    /// The direction out of the material.
+    pub outward: Vec3,
+    /// The rim's radius.
+    pub radius: f64,
+    /// Whether the walk crossed any cone.
+    pub widened: bool,
+}
+
 /// How an edge runs beside a point ([`FacePicks::edge_beside`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeBeside {
@@ -86,6 +103,9 @@ pub struct EdgeBeside {
     pub past: f64,
     /// How far the point is from the farther end of the edge; `None` for a closed edge.
     pub to_end: Option<f64>,
+    /// The outward normals of the edge's two faces where it is nearest the point. `None` for an edge
+    /// of one face, or where a face has no normal.
+    pub normals: Option<[Vec3; 2]>,
 }
 
 /// An edge to blend, by the edge it is a copy of (`blend_edges_along`).
@@ -119,6 +139,10 @@ pub struct PieceSides {
     /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
     /// on the other, `None` where it can't be told.
     pub sides: Vec<Vec<Option<bool>>>,
+    /// The edges that lie along the tool between a face asked about and one that was not, in
+    /// ascending order: there the tool ran along an edge the body already had (a cylinder's seam)
+    /// and cut nothing.
+    pub along: Vec<usize>,
 }
 
 /// The face and edge picks of one kernel ([`crate::OpKind::Query`]).
@@ -129,6 +153,9 @@ pub trait FacePicks: Backend {
     fn edge_circle(&self, body: &Self::Form, edge: usize) -> Option<EdgeCircle>;
     /// The cylinder at face `face` bounded by circular rims square to its axis.
     fn cylinder_between_rims(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
+    /// From wall `face`'s whole rim nearest `near`, walk out over widening internal cones to
+    /// a flat face square to their axis. With no cone return the wall's own rim on that face.
+    fn flat_hole_support(&self, body: &Self::Form, face: usize, near: Vec3) -> Option<FlatHoleSupport>;
     /// The cylindrical face nearest `p`, when `p` lies on one.
     fn cylinder_face_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
     /// Face `face` as a cylinder in its surface frame, with its boundary extent and side.

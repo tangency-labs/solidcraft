@@ -134,6 +134,23 @@ fn delete_face_takes_the_faces_of_the_hole_by_name() {
     assert_eq!(s.doc.features.last().map(|f| f.face_names.clone()), Some(walls));
 }
 
+/// A saved point-only pick predates face-name capture. Rebuilding it still finds the same cap.
+#[test]
+fn a_saved_delete_face_point_rebuilds_on_the_exact_cap() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 9, "body_name": "Part"}));
+    run(&mut s, "face.delete", json!({"body": "Part", "faces": [[1, 0, 9]], "heal": false}));
+    let mut saved = (*s.doc).clone();
+    saved.features.last_mut().unwrap().face_names.clear();
+    let doc = solidcraft_doc::Document::from_json(&saved.to_json()).unwrap();
+    let mut reopened = crate::session_new(doc);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let all = faces(&mut reopened, "Part");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|f| !f["point"].is_null()), "{all:?}");
+    assert!(all.iter().all(|f| f["centroid"][2].as_f64().unwrap() < 9.0), "the top cap stays deleted: {all:?}");
+}
+
 #[test]
 fn convert_to_sheet_metal_takes_the_plates_face_by_name() {
     // A 100 x 60 x 2.5 plate with a hole in the middle: the centroid of its large face is in the
@@ -597,6 +614,40 @@ fn a_different_line_in_its_place_asks_to_reselect_and_a_point_pick_repairs_it() 
     assert_eq!(shell_error(&reopened, shell), None);
 }
 
+/// An extrude's To or From face point sent again with `timeline.edit` after the part changed size,
+/// so that it lies on no face, keeps the face it was saved on: the face at y = 80 of a 100 x 80
+/// box, picked at (50, 80, 10), with the box then 70 x 130 or 130 x 70. The name was dropped and
+/// the extrude changed with no message.
+#[test]
+fn an_extrudes_saved_face_point_on_no_face_any_more_keeps_its_face() {
+    for extent in [json!({"to": [50, 80, 10]}), json!({"from": [50, 80, 10], "distance": 5})] {
+        for (width, depth) in [("70", "130"), ("130", "70")] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+            run(&mut s, "parameters.add", json!({"name": "D", "expression": "80"}));
+            run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 2], "p1": [20, 12]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = extent.clone();
+            params["sketch"] = json!("S");
+            params["operation"] = json!("new");
+            let id = run(&mut s, "solid.extrude", params)["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| f.face_names.clone()).unwrap();
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let centre = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][1]["center_of_mass"].clone();
+            let (before, was, at) = (names(&s), volume(&mut s), centre(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["extent"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": sent}}));
+            assert_eq!(names(&s), before, "{extent} {width} x {depth}");
+            assert!((volume(&mut s) - was).abs() < 1e-6, "{extent} {width} x {depth}: {} {was}", volume(&mut s));
+            assert_eq!(centre(&mut s), at, "{extent} {width} x {depth}");
+        }
+    }
+}
+
 /// #16661: an edit that sends only `extent.distance` of an extrude that ends at a face sends no
 /// face point, so its stored face names stay; sending the `extent.to` point stores them fresh.
 #[test]
@@ -623,6 +674,87 @@ fn an_extrude_to_a_face_keeps_its_names_when_only_the_distance_is_edited() {
     }
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent.to": [0, 0, 20]}}));
     assert_eq!(names(&s), real);
+    assert_eq!(shell_error(&s, id), None);
+}
+
+/// A Fillet's or Chamfer's saved edge points sent again by `timeline.edit` after an earlier change
+/// mean the edges it is on, as they do for its window (#31498). On a 100 × 80 × 20 box, a round on
+/// the far top edge picked at (70, 80, 20): with the box then 70 wide and 100 deep, that point lies
+/// on the right edge, and 130 wide and 70 deep, on no edge. The round stays on the far edge. It
+/// moved to the right edge, or the edit was refused ("no longer exists as it was picked").
+#[test]
+fn a_blends_saved_edge_points_sent_again_keep_it_on_its_edges() {
+    let part = |width: &str, depth: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": depth}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let pick = json!([70, 80, 20]);
+    for (cmd, size_key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for (width, depth) in [("70", "100"), ("130", "70")] {
+            let mut s = part("100", "80");
+            let id = run(&mut s, cmd, json!({"edges": [pick], size_key: 3}))["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let saved = |s: &Session| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.edge_refs.clone())).unwrap();
+            let (before, was) = (saved(&s), volume(&mut s));
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
+            assert_eq!(saved(&s), before, "{cmd} {width} x {depth}");
+            assert_eq!(volume(&mut s), was, "{cmd} {width} x {depth}");
+            // With a new size, as a script re-sends the definition it read: the same as the far edge made so.
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick], size_key: 5}}));
+            assert_eq!(saved(&s), before, "{cmd} {width} x {depth}");
+            let far = [35.0, depth.parse::<f64>().unwrap(), 20.0];
+            let mut fresh = part(width, depth);
+            run(&mut fresh, cmd, json!({"edges": [far], size_key: 5}));
+            let (got, want) = (volume(&mut s), volume(&mut fresh));
+            assert!((got - want).abs() < 1e-6 * want, "{cmd} {width} x {depth}: {got} vs {want}");
+            // With a second edge picked where it is now: the first is still the far edge.
+            let near = [35.0, 0.0, 20.0];
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick, near]}}));
+            let mut fresh = part(width, depth);
+            run(&mut fresh, cmd, json!({"edges": [far, near], size_key: 5}));
+            let (got, want) = (volume(&mut s), volume(&mut fresh));
+            assert!((got - want).abs() < 1e-6 * want, "{cmd} {width} x {depth}, two edges: {got} vs {want}");
+        }
+        // A point the edit moved is its own pick: the right edge.
+        let mut s = part("100", "80");
+        let id = run(&mut s, cmd, json!({"edges": [pick], size_key: 3}))["feature"].as_u64().unwrap();
+        let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [[100, 40, 20]]}}));
+        assert_ne!(s.doc.feature(id).map(|f| f.edge_names.clone()), names, "{cmd}");
+    }
+}
+
+/// An older build named every edge of a blend over two bodies on the first one. The build does not
+/// trust such a name (its reference box does not hold the pick), and sending the saved point again
+/// still names the edge it lies on.
+#[test]
+fn a_blends_name_of_another_bodys_edge_is_made_anew_when_its_point_is_sent_again() {
+    let mut s = crate::session();
+    for x in [0, 100] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 10}));
+    }
+    let (other, pick) = ([10, 0, 10], json!([110, 0, 10]));
+    let meta = |s: &Session, id: u64| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.edge_refs.clone())).unwrap();
+    let id = run(&mut s, "solid.fillet", json!({"edges": [other], "radius": 2}))["feature"].as_u64().unwrap();
+    let wrong = meta(&s, id);
+    run(&mut s, "edit.undo", json!({}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 2}))["feature"].as_u64().unwrap();
+    let real = meta(&s, id);
+    assert_ne!(real, wrong);
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        (f.edge_names, f.edge_refs) = wrong;
+        // Those builds saved no body for the blend either.
+        if let solidcraft_doc::FeatureKind::Fillet { body, .. } = &mut f.kind {
+            *body = None;
+        }
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
+    assert_eq!(meta(&s, id), real);
     assert_eq!(shell_error(&s, id), None);
 }
 
@@ -1317,6 +1449,116 @@ fn a_faces_centroid_is_of_its_exact_area() {
     check(&mut s, 0.0);
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
     check(&mut s, 200.0);
+}
+
+/// Replacing a straight side by a bent pair removes its swept face and the filleted
+/// top edge. The refusal must identify the named source and tell us how to repair it.
+#[test]
+fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Extrude3"}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "name": "Fillet1"}))["feature"].as_u64().unwrap();
+    assert_eq!(shell_error(&s, id), None);
+    run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 6], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = shell_error(&s, id).expect("the original straight edge is gone");
+    let lost = solidcraft_doc::reselect_lost(&error).expect("the message says what is gone");
+    assert!(error.contains("Fillet1") && error.contains("reselect"), "{error}");
+    assert!(lost.contains("side face of \"Extrude3\""), "{error}");
+    for feature in &s.doc.features {
+        assert!(!lost.contains(&format!("F{}:", feature.id)), "{error}");
+    }
+}
+
+/// Regression for #42312: on a sheet-metal part with tear-relief edge flanges, fillet A is
+/// absorbed onto the sheet and geometric naming falls back for the tear-slit walls, which lie
+/// back-to-back with opposite-facing bend end faces. Breaking near-ties by face normal keeps
+/// untouched faces from failing to match and being misnamed after fillet A, so fillet B keeps its
+/// tab corner edge when length parameter L changes.
+#[test]
+fn sheet_metal_fillet_keeps_untouched_tear_relief_face_names_across_length_changes() {
+    let build = |setback: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "L", "expression": "1000 mm"}));
+        run(&mut s, "sheet.manage_rules", json!({"active": true, "bend_radius": "1 mm", "k_factor": 0.3, "name": "R1", "thickness": "2 mm"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "S1", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 65], [0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"curves": ["l1", "l2"], "distance": "L/2", "name": "Base", "orientation": "side2", "sketch": "S1", "type": "contour", "symmetric": true}),
+        );
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "T1", "plane": {"origin": [100, 2, "L/2"], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [70, 0], [70, 90], [0, 90]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"name": "TabT1", "sketch": "T1"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "T2", "plane": {"origin": [100, 2, "-L/2+90 mm"], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [70, 0], [70, 90], [0, 90]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"name": "TabT2", "sketch": "T2"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "angle": "90 deg",
+                "bend_relief_shape": "tear",
+                "edges": [[86, 2, 500], [86, 2, -500]],
+                "end_setback": setback,
+                "start_setback": setback,
+                "height": "60 mm",
+                "height_from": "inner",
+                "name": "Ends",
+                "position": "inside",
+                "type": "edge"
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[1, 65, 500]], "name": "A", "radius": "5 mm"}));
+        s
+    };
+    for setback in ["0.1 mm", "0.5 mm", "1 mm"] {
+        let mut s = build(setback);
+        let mut names_at_1000: Option<Vec<String>> = None;
+        for length in ["1000 mm", "1050 mm", "1100 mm", "950 mm"] {
+            run(&mut s, "parameters.change", json!({"name": "L", "expression": length}));
+            let mut names: Vec<String> = faces(&mut s, "Body1").into_iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect();
+            names.sort();
+            let blends: Vec<&String> = names.iter().filter(|n| n.contains(":blend(")).collect();
+            assert_eq!(blends.len(), 1, "setback={setback} L={length}: unexpected blend faces: {blends:?}");
+            if setback == "0.1 mm" {
+                match &names_at_1000 {
+                    None => names_at_1000 = Some(names),
+                    Some(expected) if length == "1050 mm" => assert_eq!(&names, expected, "L=1050 mm changed face names after fillet A"),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let mut s = build("0.1 mm");
+    let b = run(&mut s, "solid.fillet", json!({"edges": [[170, 1, 410]], "name": "B", "radius": "20 mm"}))["feature"].as_u64().unwrap();
+    // Stay above ~983 mm here: below that length Ends's own geometric tolerance (size * 1e-4)
+    // drops below the 0.1 mm tear setback, so Ends itself drops the `#1` piece even without A.
+    for length in ["1050 mm", "1010 mm", "1100 mm", "1200 mm", "990 mm"] {
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": length}));
+        assert_eq!(shell_error(&s, b), None, "L={length}: fillet B lost its edge");
+    }
 }
 
 /// A point on the exact surface of a thin conical wall names that wall's face, not the wall on

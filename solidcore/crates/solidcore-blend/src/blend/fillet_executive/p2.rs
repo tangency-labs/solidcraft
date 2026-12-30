@@ -591,7 +591,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             global_merge: false,
             trimming: true,
             classification: true,
-            keep_in_fills: false,
+            keep_in_fills: super::session::features_kept_in_fills(),
             run_on_past_gaps: false,
         };
         // the fork's (WR-631): no cliff overflow, no open ends yet
@@ -602,6 +602,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // the fork's (WR-634): no overflow edges yet, no mitred edges (9ba2b12)
         self.overflow_edges.clear();
         self.mitred_edges.clear();
+        self.tangent_join_edges.clear();
         self.overflow_end_pairs.clear();
         // Not the fork's (WR-665, e418750, clears them here): the fan split points are
         // kept. An earlier preparation's split is still in the body, and this one finds
