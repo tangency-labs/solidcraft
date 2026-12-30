@@ -3164,6 +3164,7 @@ impl SolveApp {
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
+                crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -4275,6 +4276,7 @@ impl SolveApp {
                 | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
+                | crate::snap_cycle::HOLD
                 | "tab.view.open"
                 | "tab.view.preview_selection"
                 | "tab.view.reopen"
@@ -6873,6 +6875,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         self.control_click.keeps = value_step::control_click_steps(ctx);
@@ -7068,6 +7071,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);

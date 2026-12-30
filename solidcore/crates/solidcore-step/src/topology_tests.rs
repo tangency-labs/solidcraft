@@ -8653,6 +8653,70 @@ fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     }
 }
 
+/// A tube of radius 100 and length 1000 whose side is its bottom circle swept a hair beside its
+/// axis, in a file that states 1e-7 mm and has its seam's ends farther off the swept wall. In the
+/// first the seam starts 2.1e-12 rad beside a quarter line (#8721: the wall's NURBS form began
+/// with a knot span that short, and the kernel's trims of the wall failed); the second has its
+/// coordinates rounded to six decimals (the seam's trim ended farther off it than its tolerance).
+/// Both walls were left out and the tube came in open.
+#[test]
+fn a_swept_wall_takes_a_seam_that_lies_a_hair_off_it() {
+    struct Refuses;
+    impl Trims for Refuses {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    let (r, length) = (100.0, 1000.0);
+    for (what, tilt, [low, high], out) in [("beside a quarter line", 2e-12, [-2.1e-10, 2.6e-7], 0.0), ("six decimals", 1e-9, [0.0, 1.4e-6], 5e-7)] {
+        let mut w = W::default();
+        let centres = [[0.0; 3], [out, tilt * length, length]];
+        let ends = [[r, low, 0.0], [r + out, high, length]];
+        let v = ends.map(|p| w.vertex(p));
+        let [bottom, top] = [0, 1].map(|i| {
+            let k = w.circle(centres[i], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+            (k, w.add(format!("EDGE_CURVE('',#{0},#{0},#{k},.T.)", v[i])))
+        });
+        let seam = w.line_edge((v[0], ends[0]), (v[1], ends[1]), true, 1.0);
+        let d = w.dir([0.0, tilt, 1.0]);
+        let along = w.add(format!("VECTOR('',#{d},1.)"));
+        let surface = w.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{},#{along})", bottom.0));
+        let wall = side(&mut w, &Cyl { circles: [bottom.1, top.1], seam, surface }, true);
+        let cap = |w: &mut W, edge: u64, at: V, up: bool| {
+            let use_ = w.oe(edge, up);
+            let bound = w.bound(&[use_], true, true);
+            let plane = w.plane(at, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.face(&[bound], plane, up)
+        };
+        let caps = [cap(&mut w, bottom.1, centres[0], false), cap(&mut w, top.1, centres[1], true)];
+        let shell = closed_shell(&mut w, &[caps[0], wall, caps[1]]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        // Every trim of the wall has a closed form: the kernel, which refuses here, is not asked.
+        let s = one_solid_with(&w.file(&[solid]), &Refuses);
+        assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2], "{what}");
+        let knots = s.brep.faces.iter().find_map(|f| match &f.surface {
+            BSurface::RationalSpline { u_knots, .. } => Some(u_knots),
+            _ => None,
+        });
+        let knots = knots.unwrap_or_else(|| panic!("{what}: the wall is no spline"));
+        assert!(knots.windows(2).all(|k| k[1] == k[0] || k[1] - k[0] > 0.9), "{what}: {knots:?}");
+        // The seam's tolerance covers its distance from the wall with the margin of any edge off its
+        // surface, and grows no further.
+        let gap = det::hypot(out, high - tilt * length);
+        let held = s.brep.edges.iter().filter(|e| matches!(e.curve, BCurve::Line { .. })).map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!((gap..11.0 * gap).contains(&held), "{what}: {held} for {gap}");
+
+        let mut k = solidcore::Kernel::default();
+        let mut body = solidcore_convert::brep::to_kernel_body(&mut k, &s.brep, true).unwrap();
+        let exact = PI * r * r * length;
+        let volume = solidcore::mass::integrator::properties::brep_mass_properties_default(&k, &mut body, 1e-6, 1.0, solidcore::math::Point3::ZERO)
+            .unwrap()
+            .properties
+            .volume;
+        assert!((volume - exact).abs() < 1e-8 * exact, "{what}: {volume} against {exact}");
+    }
+}
+
 /// The block 40 × 30 × 20 with its four vertical edges rounded by quarter ellipses (0.2 along x,
 /// 0.12 along y), its corner walls `SURFACE_OF_LINEAR_EXTRUSION`s of the ellipses, written with
 /// its least corner at `o`, uncertainty 1e-6 mm; read as one solid.
@@ -11190,6 +11254,15 @@ const TURNED: [[f64; 3]; 3] =
 /// pcurve of each side made by `pcurve` from the side's knots and its points turned back; the
 /// second value counts the pcurves made.
 fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync) -> (Result<crate::assembly::Solid, String>, usize) {
+    trims_patch_as(rotation, pcurve, |a| a)
+}
+
+/// [`trims_patch`], its assembly set up by `set`.
+fn trims_patch_as(
+    rotation: [[f64; 3]; 3],
+    pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync,
+    set: impl for<'t> Fn(crate::assembly::Assembly<'t>) -> crate::assembly::Assembly<'t>,
+) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let turn = move |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[i][j] * p[j]).sum()) };
@@ -11217,7 +11290,7 @@ fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> 
         }
     }
     let trims = Made(AtomicUsize::new(0), pcurve, back);
-    let mut a = Assembly::new(1e-5, Some(&trims));
+    let mut a = set(Assembly::new(1e-5, Some(&trims)));
     let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
     let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(turn(p)).unwrap()).collect();
     let mut edges = Vec::new();
@@ -11333,6 +11406,38 @@ fn pcurve_gap_between_samples_is_covered(rotation: [[f64; 3]; 3]) {
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
+}
+
+/// #40448: [`Assembly::edge_gaps_at_samples`](crate::assembly::Assembly::edge_gaps_at_samples)
+/// measures the gap and proves nothing. The patch of [`shifted_trims_patch`] with its pcurves 1e-4
+/// along u: dS/du = (10, 0, v), so a side's largest gap is 1e-3 sqrt(1 + v^2 / 100) at its highest
+/// v, one of its ends and so a sample. An edge gets three times that
+/// ([`SURFACE_GAP_MARGIN`](crate::pcurve::SURFACE_GAP_MARGIN)), where the proof gives it twice, and
+/// the record check passes. A gap within what the edge holds raises nothing.
+#[test]
+fn an_assembly_that_asks_for_no_proof_covers_its_edges_gaps_at_the_samples() {
+    let patch = |shift: f64, sampled: bool| {
+        let pcurve = move |knots: &[f64], points: &[[f64; 3]]| Curve2::Spline {
+            knots: knots.to_vec(),
+            points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect(),
+        };
+        let (s, made) = trims_patch_as(TURNED, pcurve, |a| if sampled { a.edge_gaps_at_samples() } else { a });
+        assert_eq!(made, 5, "the kernel makes every pcurve");
+        s.unwrap()
+    };
+    let (proved, sampled) = (patch(1e-4, false), patch(1e-4, true));
+    // Each side's highest v, in the order the edges are added.
+    for (k, v) in [0.0, 0.0, 1.0, 1.0, 1.0f64].into_iter().enumerate() {
+        let gap = 1e-3 * (1.0 + v * v / 100.0).sqrt();
+        let [p, s] = [&proved, &sampled].map(|solid| solid.brep.edges[k].tolerance);
+        assert!((p - 2.0 * gap).abs() < 0.02 * gap, "edge {k}: twice the proved gap {gap}: {p}");
+        assert!((s - 3.0 * gap).abs() < 1e-6 * gap, "edge {k}: three times the measured gap {gap}: {s}");
+    }
+    let (body, _) = solidcore_ops::body::Body::from_record(&sampled.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let within = patch(1e-7, true);
+    assert!(within.brep.edges.iter().all(|e| e.tolerance == 1e-5), "a gap of 1e-6 mm is within the file's 1e-5 mm");
 }
 
 /// A cubic rational spline with 101 control points 10 mm apart along a 1000 mm line, weights

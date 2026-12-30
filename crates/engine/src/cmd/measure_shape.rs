@@ -171,10 +171,11 @@ pub(crate) struct Centre {
 /// Centre-to-centre (axis to axis, axis to plane, line or point) between two items, when one
 /// of them is round. `None` for pairs without a round item and where an axis meets the other
 /// item at an angle that gives no single distance (a cylinder crossing a plane).
-pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+/// Only a picked datum axis runs past the ends of its representative line segment.
+pub(crate) fn centre_for_picks(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     match (a, b) {
-        (Shape::Round { .. }, _) => from_round(a, b),
-        (_, Shape::Round { .. }) => from_round(b, a).map(|c| Centre {
+        (Shape::Round { .. }, _) => from_round(a, b, line_is_axis),
+        (_, Shape::Round { .. }) => from_round(b, a, line_is_axis).map(|c| Centre {
             distance: c.distance,
             from: c.to,
             to: c.from,
@@ -185,7 +186,7 @@ pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
     }
 }
 
-fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
+fn from_round(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     let Shape::Round { center: ca, axis: na, radius: ra, planar: pa, lo: loa, hi: hia, .. } = *a else { return None };
     let full_a = a.full();
     let round_a = Round { center: ca, axis: na.vec(), radius: ra, lo: loa, hi: hia };
@@ -237,7 +238,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 };
                 Centre { distance: ca.dist(to), from: ca, to, min, max }
             } else {
-                let (p, q) = line_line(ca, na, la, dir);
+                let (p, q) = if line_is_axis { line_line(ca, na, la, dir) } else { cad_geom::axis_geom::closest_axis_segment(ca, na, la, lb)? };
                 let d = p.dist(q);
                 // The edge ends: only a point of it counts.
                 let on_edge = q.dist_to_segment(la, lb) <= 1e-9;
@@ -392,6 +393,10 @@ mod tests {
     use cad_geom::det::DetMath;
     use cad_values::Vec2;
 
+    fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+        centre_for_picks(a, b, false)
+    }
+
     fn circle(c: Vec3, r: f64) -> Shape {
         Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }
     }
@@ -470,10 +475,12 @@ mod tests {
         assert!((c.distance - 15.0).abs() < 1e-12);
         assert!((c.min.unwrap().distance() - 12.5).abs() < 1e-12);
         assert!(c.from.dist(Vec3::new(10.0, 15.0, 10.0)) < 1e-12 && c.to.dist(Vec3::new(10.0, 0.0, 10.0)) < 1e-12);
-        // An edge that ends before the point nearest the axis is left to its own points.
+        // An edge that ends 0.1 before the point nearest the axis is measured from its end.
         let short = Shape::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(9.9, 0.0, 10.0) };
         let c = centre(&cyl, &short).unwrap();
-        assert!((c.distance - 15.0).abs() < 1e-12 && c.min.is_none());
+        let want = 15_f64.det_hypot(0.1);
+        assert!((c.distance - want).abs() < 1e-12 && (c.min.unwrap().distance() - (want - 2.5)).abs() < 1e-12);
+        assert!(c.to.dist(Vec3::new(9.9, 0.0, 10.0)) < 1e-12);
     }
 
     #[test]
