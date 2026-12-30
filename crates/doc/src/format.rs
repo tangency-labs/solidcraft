@@ -751,7 +751,7 @@ fn note_ribs_drafted_across(d: &mut Document, text: &str) {
     use solidcraft_geom::Vec3Geom as _;
     use solidcraft_values::Vec3;
     // A lean of a millionth of a radian moves a side a metre long by a thousandth of a millimetre.
-    let same = 1e-6;
+    let same = crate::kernel::dimension_snap::PARALLEL;
     let normal_of = |sketch: u64| match &d.feature(sketch)?.kind {
         crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name }, .. } => match name.as_str() {
             "XY" => Some(Vec3::Z),

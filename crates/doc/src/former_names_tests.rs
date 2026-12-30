@@ -259,6 +259,13 @@ fn a_rib_drafted_from_a_pull_across_its_sides_is_told_of() {
         (json!({"normal": true}), "XY", true),
         (json!({"normal": true, "web": true}), "XY", true),
         (json!({"normal": true, "pull": [0, 0, -2]}), "XY", false),
+        // Just inside a millionth of a radian and just outside it, from the normal, the plane and the growth.
+        (json!({"normal": true, "pull": [0, 9e-7, 1]}), "XY", false),
+        (json!({"normal": true, "pull": [0, 1.1e-6, 1]}), "XY", true),
+        (json!({"pull": [0, 1, 9e-7]}), "XY", false),
+        (json!({"pull": [0, 1, 1.1e-6]}), "XY", true),
+        (json!({"growth": growth, "pull": [0, 1.8e-6, 2]}), "XY", false),
+        (json!({"growth": growth, "pull": [0, 2.2e-6, 2]}), "XY", true),
         (json!({}), "XY", true),
         (json!({"pull": [1, 2, 0]}), "XY", false),
         (json!({}), "YZ", false),
