@@ -48,6 +48,50 @@ pub fn upper_left_cell(border: Aabb2, width: f64, height: f64) -> Option<Aabb2> 
     })
 }
 
+/// The length from `start` to `end` left after `clearance` at each end, never below zero.
+#[must_use]
+pub fn cleared_length(start: f64, end: f64, clearance: f64) -> f64 {
+    (end - start - 2.0 * clearance).max(0.0)
+}
+
+/// The local box of a frame field: `along_mm` along the baseline and `across_mm` across it,
+/// starting at the origin, with `clearance` taken from both ends of each side.
+#[must_use]
+pub fn field_box(along_mm: f64, across_mm: f64, clearance: f64) -> Aabb2 {
+    Aabb2 {
+        min: Vec2::ZERO,
+        max: Vec2::new(
+            cleared_length(0.0, along_mm, clearance),
+            cleared_length(0.0, across_mm, clearance),
+        ),
+    }
+}
+
+/// The height of a block of `lines` one-row texts: the first is `cap_mm` high, each next one
+/// `pitch_mm` below the one before.
+#[must_use]
+pub fn text_block_height(cap_mm: f64, pitch_mm: f64, lines: usize) -> f64 {
+    cap_mm + pitch_mm * lines.saturating_sub(1) as f64
+}
+
+/// The cap height corresponding to `measured_pitch` when `reference_cap` has `reference_pitch`:
+/// a fitted text's pitch scales back to the cap height that produced it.
+#[must_use]
+pub fn pitch_scaled_cap(reference_cap: f64, measured_pitch: f64, reference_pitch: f64) -> f64 {
+    if reference_pitch > 0.0 {
+        reference_cap * measured_pitch / reference_pitch
+    } else {
+        reference_cap
+    }
+}
+
+/// The baseline anchor of a local text block `local` at `at`, placed about the centre of a frame
+/// field whose untouched box starts at `origin` and whose frame is turned `angle` radians.
+#[must_use]
+pub fn turned_block_anchor(origin: Vec2, angle: f64, local: Aabb2, at: Vec2) -> Vec2 {
+    crate::label_place::turned_point_about(origin, angle, local.center(), at)
+}
+
 /// Columns left of `border`: `caption_width` for the captions and `value_width` for the values,
 /// with `top_heights` stacked downward from the border's top and `bottom_heights` stacked upward
 /// from its bottom.
@@ -208,6 +252,30 @@ mod tests {
         );
         assert_eq!(upper_left_cell(border(), 396.0, 14.0), None);
         assert_eq!(upper_left_cell(border(), 70.0, 288.0), None);
+    }
+
+    #[test]
+    fn cleared_frame_boxes_and_text_blocks_measure_their_limits() {
+        assert_eq!(cleared_length(5.0, 30.0, 0.4), 24.2);
+        assert_eq!(cleared_length(0.0, 0.5, 0.4), 0.0);
+        assert_eq!(
+            field_box(25.0, 5.0, 0.4),
+            Aabb2 {
+                min: Vec2::ZERO,
+                max: Vec2::new(24.2, 4.2),
+            }
+        );
+        assert!((text_block_height(2.5, 4.0, 3) - 10.5).abs() < 1e-12);
+        assert_eq!(text_block_height(2.5, 4.0, 0), 2.5);
+        assert_eq!(pitch_scaled_cap(2.5, 4.0, 4.0), 2.5);
+        assert_eq!(pitch_scaled_cap(2.5, 3.2, 4.0), 2.0);
+        assert_eq!(pitch_scaled_cap(2.5, 3.2, 0.0), 2.5);
+        let local = Aabb2 {
+            min: Vec2::ZERO,
+            max: Vec2::new(24.2, 4.2),
+        };
+        let anchor = turned_block_anchor(Vec2::new(10.0, 20.0), 0.0, local, Vec2::new(2.0, 1.0));
+        assert!((anchor.x + 0.1).abs() < 1e-12 && (anchor.y - 18.9).abs() < 1e-12);
     }
 
     #[test]

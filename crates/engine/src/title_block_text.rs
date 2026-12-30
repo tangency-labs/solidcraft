@@ -927,14 +927,13 @@ fn broken_to_fit(
 /// sheet millimetres and the field's angle.
 fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(PaperLines, Vec2), SketchError> {
     let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
-    let along_room = (field.along_mm - 2.0 * PADDING_MM).max(0.0);
-    let across_room = (field.across_mm - 2.0 * PADDING_MM).max(0.0);
-    let local = Aabb2 { min: Vec2::ZERO, max: Vec2::new(along_room, across_room) };
+    let local = cad_geom::drawing_frame::field_box(field.along_mm, field.across_mm, PADDING_MM);
+    let (along_room, across_room) = (local.max.x, local.max.y);
     let mut notes = Vec::new();
     let (mut lines, mut at) = fitted(local, fonts, text, field.cap_mm, true, true, HAlign::Centre, &style, &mut notes)?;
     let own = fonts.lines("", field.cap_mm, None, &style)?;
-    let cap = if own.pitch > 0.0 { field.cap_mm * lines.pitch / own.pitch } else { field.cap_mm };
-    let height = cap + lines.pitch * lines.lines.len().saturating_sub(1) as f64;
+    let cap = cad_geom::drawing_frame::pitch_scaled_cap(field.cap_mm, lines.pitch, own.pitch);
+    let height = cad_geom::drawing_frame::text_block_height(cap, lines.pitch, lines.lines.len());
     if widest(&lines) > along_room + EPS || height > across_room + EPS {
         // Even the smallest lettering does not fit every row: one bounded, clipped row stays in
         // the field rather than crossing its neighbouring cell.
@@ -946,8 +945,7 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
     }
     // Local x runs along the baseline and local y across it, about the field's centre on the
     // sheet; solidcore places that offset in the field's turned frame.
-    let reference = Vec2::new(along_room / 2.0, across_room / 2.0);
-    let anchor = cad_geom::label_place::turned_point_about(field.rect.center(), field.angle, reference, at);
+    let anchor = cad_geom::drawing_frame::turned_block_anchor(field.rect.center(), field.angle, local, at);
     Ok((lines, anchor))
 }
 
@@ -995,7 +993,14 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText], la
             Some(id) => crate::paper_words::word(language, id).to_string(),
             None => label.text.clone(),
         };
-        let cap = frame_caption_cap(fonts, &caption, label.cap_mm, label.room_mm, &style).unwrap_or(label.cap_mm);
+        let cap = match frame_caption_cap(fonts, &caption, label.cap_mm, label.room_mm, &style) {
+            Ok(cap) => cap,
+            Err(SketchError::FontPending) => {
+                out.pending = true;
+                continue;
+            }
+            Err(_) => continue,
+        };
         // The anchor is on the first baseline: solidcore moves from the capitals' centre backwards
         // along the text's own up direction, so a turned label is centred across its column too.
         let at = cad_geom::label_place::label_baseline(label.at, label.angle, cap);

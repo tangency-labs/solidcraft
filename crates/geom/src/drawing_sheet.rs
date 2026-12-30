@@ -794,7 +794,7 @@ impl SheetLayout {
             out.push(FrameLabel {
                 text: text.to_string(),
                 message: gost_label_message(text),
-                room_mm: Some((cell.size().y - 2.0 * CLEAR_MM).max(0.0)),
+                room_mm: Some(cad_geom::drawing_frame::cleared_length(cell.min.y, cell.max.y, CLEAR_MM)),
                 at: cell.center(),
                 cap_mm: GOST_COLUMN_CAP_MM,
                 align: LabelAlign::Centre,
