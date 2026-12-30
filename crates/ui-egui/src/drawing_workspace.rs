@@ -4070,6 +4070,33 @@ mod tests {
         assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
     }
 
+    /// The Blank Sheet form stays bound to the template whose border and block it displays, even
+    /// if the preferred template changes while the form is open.
+    #[test]
+    fn blank_sheet_uses_the_template_it_displayed_when_the_preference_changes() {
+        use solidcraft_engine::doc::drawing::{gost, template};
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.part_drawing_template = "gost-a4-part".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        h.app.preferences.part_drawing_template = "iso-a3-part".into();
+        h.frames(2);
+        h.step(&serde_json::json!({"widget":"Create Drawing"})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let sheet = &drawing.sheets[0];
+        assert_eq!(sheet.sheet.size, SheetSize::Standard(PaperSize::A4));
+        assert_eq!(sheet.sheet.orientation, Orientation::Portrait);
+        assert_eq!(sheet.border, Some(gost::border()));
+        assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
+    }
+
     /// A preferred ISO template keeps the existing Blank Sheet paper default: an ordinary part
     /// still starts at A3 landscape, while its ISO frame and built-in block are retained.
     #[test]

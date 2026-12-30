@@ -79,12 +79,37 @@ pub fn border() -> DrawingBorderProfile {
 
 /// Whether `block` is one of GOST 2.104's built-in forms.
 pub fn is_gost_block(block: Option<&TitleBlock>) -> bool {
-    block.is_some_and(is_form_1) || block == Some(&form_2a())
+    block.is_some_and(|block| same_form(block, &form_1(false)) || same_form(block, &form_1(true)) || same_form(block, &form_2a()))
 }
 
 /// Whether `block` is GOST 2.104's Form 1, a part's or an assembly's.
 pub fn is_form_1(block: &TitleBlock) -> bool {
-    *block == form_1(false) || *block == form_1(true)
+    same_form(block, &form_1(false)) || same_form(block, &form_1(true))
+}
+
+/// A built-in form with cell contents, positions, labels and kinds unchanged: a logo or other
+/// cell image is the sheet's own picture, not a customization of the GOST form's structure.
+fn same_form(block: &TitleBlock, built: &TitleBlock) -> bool {
+    block.size_mm == built.size_mm
+        && block.outline_line_mm == built.outline_line_mm
+        && block.cell_line_mm == built.cell_line_mm
+        && block.cells.len() == built.cells.len()
+        && block.cells.iter().zip(&built.cells).all(|(cell, known)| {
+            cell.name == known.name
+                && cell.rect_mm == known.rect_mm
+                && cell.label == known.label
+                && match (&cell.kind, &known.kind) {
+                    (CellKind::Text(text), CellKind::Text(known)) => {
+                        text.content == known.content
+                            && text.cap_mm == known.cap_mm
+                            && text.align == known.align
+                            && text.fit == known.fit
+                            && text.mass_unit == known.mass_unit
+                            && text.date_format == known.date_format
+                    }
+                    (kind, known) => kind == known,
+                }
+        })
 }
 
 /// The title block a sheet added after `after` takes when no block is given: GOST 2.104's Form 2a
@@ -216,4 +241,41 @@ pub fn form_2a() -> TitleBlock {
     let sheet = vec![field(Source::Sheet, "number")];
     cells.push(cell("sheet".into(), [-10.0, 0.0, 0.0, 8.0], 3.5, HAlign::Centre, Fit::default(), sheet));
     TitleBlock { size_mm: Vec2::new(185.0, 15.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_logo(mut block: TitleBlock) -> TitleBlock {
+        let cell = block.cells.iter_mut().find(|cell| cell.name == "identification_number").unwrap();
+        let CellKind::Text(text) = &mut cell.kind else { panic!("a text cell") };
+        text.image = Some(7);
+        block
+    }
+
+    #[test]
+    fn a_logo_does_not_hide_which_gost_form_a_block_is() {
+        let form1 = with_logo(form_1(false));
+        assert!(is_form_1(&form1));
+        assert!(is_gost_block(Some(&form1)));
+        let template = crate::drawing::template::built_in("gost-a3-part").unwrap().unwrap();
+        let mut sheet = (*template.sheets[0]).clone();
+        sheet.title_block = Some(form1);
+        assert_eq!(following_block(&sheet), Some(form_2a()), "a later sheet still follows a logo-bearing Form 1");
+        assert!(is_gost_block(Some(&with_logo(form_2a()))));
+
+        // A structural customization is still not mistaken for a built-in form.
+        let mut moved = form_1(false);
+        moved.cells[0].rect_mm[0] += 1.0;
+        assert!(!is_gost_block(Some(&moved)));
+        let mut renamed = form_1(false);
+        renamed.cells[0].name.push_str("_custom");
+        assert!(!is_gost_block(Some(&renamed)));
+        let mut changed = form_1(false);
+        let cell = changed.cells.iter_mut().find(|cell| cell.name == "identification_number").unwrap();
+        let CellKind::Text(text) = &mut cell.kind else { panic!("a text cell") };
+        text.cap_mm += 0.1;
+        assert!(!is_form_1(&changed));
+    }
 }

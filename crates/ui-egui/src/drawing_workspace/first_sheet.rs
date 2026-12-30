@@ -30,6 +30,10 @@ pub(super) struct BlankSheet {
     border_edited: bool,
     /// The user chose a title block before the preferred template finished loading.
     title_block_edited: bool,
+    /// The template request the form displays: the preferred template at open, its language and
+    /// the app's projection and font defaults for it. Creation stays bound to this request even if
+    /// the preference changes while the form is open.
+    template_request: Value,
     /// A template file on its own thread; its result is applied only while this same form is open.
     #[cfg(not(target_arch = "wasm32"))]
     template_load: Option<crate::starting::Worker<Option<Drawing>>>,
@@ -48,6 +52,7 @@ impl BlankSheet {
             paper_edited: false,
             border_edited: false,
             title_block_edited: false,
+            template_request: Value::Null,
             #[cfg(not(target_arch = "wasm32"))]
             template_load: None,
         }
@@ -55,6 +60,11 @@ impl BlankSheet {
 
     fn new(app: &SolveApp, ctx: &egui::Context) -> Self {
         let mut form = Self::defaults(template::is_assembly(&app.session.doc));
+        let mut request = crate::prefs::new_drawing_params_for(&app.session.doc, &app.preferences, json!({}));
+        if request.get("template").and_then(Value::as_str).is_some_and(|name| template::BUILT_INS.contains(&name)) {
+            request["language"] = json!(solidcraft_ui_text::effective_language(&app.preferences.language));
+        }
+        form.template_request = request;
         let name = crate::prefs::new_drawing_template(&app.session.doc, &app.preferences);
         if let Some(made) = template::built_in(name) {
             form.apply_template(made.ok());
@@ -79,6 +89,19 @@ impl BlankSheet {
         let _ = ctx;
         form.apply_template(load_template_named(name));
         form
+    }
+
+    /// Whether the preferred template file is still being read on its worker. Sheet controls stay
+    /// editable meanwhile, but creation waits so fallback sheet settings never override the file.
+    fn template_loading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.template_load.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Apply a loaded preferred template without replacing choices the user already made in its
@@ -294,7 +317,7 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(2.5)
         .fields()
         .actions(tr!("cmd.drawing_create"), tr!("ui.cancel"), None)
-        .show(ctx, can_create(app) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
+        .show(ctx, can_create(app) && !form.template_loading() && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
             let paper_before = form.paper.selected();
             panels::sheet_columns(ui, &mut form.paper, |fields, paper| {
                 let border = form.border.is_some() || form.template_border.is_some_and(|border| border.is_some());
@@ -357,10 +380,12 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if action == ui_kit::Action::Ok
         && can_create(app)
+        && !form.template_loading()
         && panels::valid_sheet_name(&form.name)
         && let Some(paper) = form.paper.selected()
     {
-        let mut params = json!({"first_sheet_paper": paper});
+        let mut params = if form.template_request.is_object() { form.template_request.clone() } else { json!({}) };
+        params["first_sheet_paper"] = json!(paper);
         // Untouched preferred-template settings are omitted, so the engine keeps the template's
         // complete border profile and title block, including custom or missing ones.
         if let Some(border) = form.border {
@@ -463,5 +488,30 @@ mod tests {
         unreadable.apply_template(None);
         assert_eq!(unreadable.paper.selected(), before);
         assert_eq!((unreadable.border, unreadable.title_block), (Some(0), Some(0)), "an unreadable file leaves defaults");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn creation_waits_for_the_template_worker_and_resumes_when_it_finishes() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = crate::starting::Worker::spawn("first-sheet-test-template", egui::Context::default(), move || {
+            let _ = wait.recv();
+            None
+        })
+        .unwrap();
+        let mut form = BlankSheet::defaults(false);
+        form.template_load = Some(worker);
+        assert!(form.template_loading());
+        form.poll_template();
+        assert!(form.template_loading(), "a running worker keeps creation waiting");
+        release.send(()).unwrap();
+        for _ in 0..200 {
+            form.poll_template();
+            if !form.template_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!form.template_loading(), "a finished or failed load releases the gate");
     }
 }

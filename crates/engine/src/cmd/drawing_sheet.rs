@@ -290,7 +290,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         lost.extend(drop_unsupported_frame_fields(&mut sheet));
-        d.sheets.insert(after + 1, Arc::new(sheet));
+        let copied = p.get("title_block_overrides").is_none();
+        let at = after + 1;
+        d.sheets.insert(at, Arc::new(sheet));
+        if copied {
+            // The following sheet's values keep precedence; missing ones come from any other
+            // compatible sheet of the same component.
+            fill_gost_overrides(d, at);
+        }
         Ok(lost)
     })?;
     answer(s, cmd, Some(id), Vec::new(), lost)
