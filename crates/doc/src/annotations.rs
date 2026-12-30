@@ -307,8 +307,15 @@ pub struct ModelDatum {
 /// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
 /// none when the name finds no face or several.
 pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
-    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
-        [face] => Some(*face),
+    annotated_face_match(b, name).map(|(face, _)| face)
+}
+
+/// The single face found for an annotation and whether its name follows exact history.
+/// A lone survivor of a split can match the stem of a different, removed piece.
+pub fn annotated_face_match(b: &crate::ModelBody, name: &str) -> Option<(usize, bool)> {
+    let (faces, exact) = crate::drawing::dimension::faces_named(b, name);
+    match faces.as_slice() {
+        [face] => Some((*face, exact)),
         _ => None,
     }
 }

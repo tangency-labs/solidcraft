@@ -610,8 +610,14 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
     }
     if let Some(r) = params.corner_radius {
-        if !(r.is_finite() && r > 0.0) {
-            return Err(bad(cmd, "`corner_radius` must be a radius above 0 mm"));
+        if !(r.is_finite() && r > 0.0 && r <= solidcraft_doc::format::MAX_REAL) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`corner_radius` must be a radius above 0 mm and at most {:e} (what a design file holds), not {r:e}",
+                    solidcraft_doc::format::MAX_REAL
+                ),
+            ));
         }
         if route.lengths.is_some() {
             return Err(bad(

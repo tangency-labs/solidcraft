@@ -126,15 +126,23 @@ impl Placed {
     /// Where its leader ends on screen, with its box at `rect` in view tile `tile`: a datum's on a
     /// size dimension on the dimension line, when the tile draws the dimension.
     fn screen_end(&self, proj: &Proj, tile: Rect, rect: Rect) -> Option<ScreenEnd> {
-        match (&self.dimension, self.kind) {
-            (Some((plane, constraint)), Kind::Datum) => on_dimension_line(tile, *plane, constraint, rect.center()),
-            _ => self.end.and_then(|e| proj.to_screen(e)).map(ScreenEnd::from),
-        }
+        let dimension = self.dimension.as_ref().map(|(plane, constraint)| (*plane, constraint.as_str()));
+        end_on_screen(self.kind, dimension, self.end, proj, tile, rect)
     }
 
     /// Whether its leader ends on a face the view doesn't see as a line.
     fn on_seen_face(&self, proj: &Proj) -> bool {
         self.on_face && !seen_edge_on(proj, self.end, self.normal)
+    }
+}
+
+/// Where the leader of a `kind` box at `rect` in view tile `tile` ends on screen, with `end` on the
+/// model: a datum's on size dimension `dimension` (its annotation plane and its id) on the dimension
+/// line, when the tile draws it. The GD&T tool's preview asks the same as a placed one.
+pub(crate) fn end_on_screen(kind: Kind, dimension: Option<(u64, &str)>, end: Option<Vec3>, proj: &Proj, tile: Rect, rect: Rect) -> Option<ScreenEnd> {
+    match (dimension, kind) {
+        (Some((plane, constraint)), Kind::Datum) => on_dimension_line(tile, plane, constraint, rect.center()),
+        _ => end.and_then(|e| proj.to_screen(e)).map(ScreenEnd::from),
     }
 }
 
@@ -250,12 +258,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             // projected circle (a hole's axis), or the dimension's first point, where the model
             // has it now.
             let end = match controls {
-                ModelControls::Dimension { constraint } => sketch
-                    .constraints
-                    .iter()
-                    .find(|c| c.id == *constraint)
-                    .and_then(|c| sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i)))
-                    .map(to_world),
+                ModelControls::Dimension { constraint } => sized_point(sketch, constraint).map(to_world),
                 _ => leader_end(plane, controls, found.map(|f| f.at)),
             };
             let dimension = match controls {
@@ -299,6 +302,24 @@ fn scene_body(doc: &Document, state: &ModelState, face: &ModelFace) -> Option<St
         return Some(face.body.clone());
     }
     Some(doc.world_body_name(state, &face.body, doc.model_body_component(body), &face.path))
+}
+
+/// The point of the feature size dimension `constraint` of `sketch` sizes: a circle's centre, or the
+/// dimension's first point.
+fn sized_point(sketch: &solidcraft_engine::sketch::Sketch, constraint: &str) -> Option<Vec2> {
+    let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
+    sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i))
+}
+
+/// Where a leader to size dimension `constraint` on annotation plane `plane` ends: at the feature it
+/// sizes ([`sized_point`]), where the model has it now.
+pub(crate) fn dimension_end(app: &SolveApp, plane: u64, constraint: &str) -> Option<Vec3> {
+    let saved = app.session.doc.annotations.plane(plane)?;
+    let worked = worked(app);
+    let view = worked.planes.iter().find(|p| p.id == plane)?;
+    let frame = view.plane?;
+    let sketch = view.now.as_ref().map_or(&saved.sketch, |n| &n.sketch);
+    sized_point(sketch, constraint).map(|p| frame.to_world(p))
 }
 
 /// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in

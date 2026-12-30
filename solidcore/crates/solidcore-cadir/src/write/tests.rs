@@ -135,7 +135,7 @@ fn ends_of(b: &Brep, u: &solidcore_record::brep::OrientedEdge) -> [P; 2] {
 /// Whether the natural normal of `face`'s NURBS form agrees with its named surface's, as the STEP
 /// writer measures it; `None` for a face without a form, or one it has no measure for.
 fn form_keeps(face: &solidcore_record::brep::Face) -> Option<bool> {
-    let n = face.nurbs.as_ref()?;
+    let n = face.nurbs.as_deref()?;
     form_map(&face.surface, n, face.domain, Map::IDENTITY).map(|m| m.keeps_normal())
 }
 
@@ -393,7 +393,7 @@ fn differences(written: &Brep, read: &Brep, tol: f64) -> Vec<String> {
 /// circle or ellipse; `None` for another edge.
 fn arc_middle(e: &solidcore_record::brep::Edge) -> Option<P> {
     let t = 0.5 * (e.interval[0] + e.interval[1]);
-    if let Some(form) = &e.nurbs {
+    if let Some(form) = e.nurbs.as_deref() {
         return point_on(form, t);
     }
     let (frame, [rx, ry]) = match &e.curve {
@@ -484,6 +484,22 @@ fn remap(c: &mut Curve2, f: impl Fn([f64; 2]) -> [f64; 2], t: impl Fn(f64) -> f6
     }
 }
 
+/// The deviation bound that `face`'s definition states for its net, as a blend's and a screw
+/// sweep's do: CADIR has no form for the definition, so its bound is the face's tolerance there.
+fn stated_bound(face: &solidcore_record::brep::Face) -> Option<f64> {
+    use solidcore_record::brep::Surface as S;
+    use solidcore_record::brep::blend::BlendDefinition;
+    match &face.surface {
+        S::Blend { definition } => match definition.as_ref() {
+            BlendDefinition::Procedural(d) => Some(d.bound),
+            BlendDefinition::Offset(o) => Some(o.bound),
+            BlendDefinition::ExactRound(_) | BlendDefinition::BlendOffset(_) => None,
+        },
+        S::Sweep { definition } => Some(definition.bound),
+        _ => None,
+    }
+}
+
 /// `record` as CADIR holds it, by CADIR's conventions (cadmpeg-ir's carriers), where they differ
 /// from the record's:
 /// - a line is `origin + t direction`, the direction a unit vector: a record line on no NURBS
@@ -498,13 +514,15 @@ fn remap(c: &mut Curve2, f: impl Fn([f64; 2]) -> [f64; 2], t: impl Fn(f64) -> f6
 /// - a cone of no angle is the cylinder of its radius (the reader reads it so);
 /// - a face or edge named by a carrier CADIR has no form for, or one whose side its NURBS form
 ///   cannot be measured against, or a face the STEP writer keeps on its form (`as_form`), is its
-///   NURBS form.
+///   NURBS form;
+/// - a body has the largest tolerance of its faces, and a face written as a net whose definition
+///   states a larger bound has that bound ([`stated_bound`]).
 fn as_cadir_holds_it(record: &Brep) -> Brep {
     use solidcore_record::brep::Surface as S;
     let mut out = record.clone();
     let mut edge_maps: Vec<Option<(f64, f64)>> = vec![None; out.edges.len()];
     for (e, edge) in out.edges.iter_mut().enumerate() {
-        if let Some(form) = &edge.nurbs {
+        if let Some(form) = edge.nurbs.as_deref() {
             if matches!(
                 edge.curve,
                 BCurve::Polyline { .. } | BCurve::SurfaceIntersection { .. }
@@ -571,7 +589,7 @@ fn as_cadir_holds_it(record: &Brep) -> Brep {
                 S::Plane { .. } | S::PlaneThrough { .. } | S::PlacedRevolution { .. }
             );
         if formed && (as_form(face, tolerance) || unmeasured) {
-            face.surface = face.nurbs.take().unwrap();
+            face.surface = face.nurbs.take().unwrap().into_inner();
             continue;
         }
         // CADIR's (u, v) as `m (u, v) + offset`.
@@ -641,6 +659,11 @@ fn as_cadir_holds_it(record: &Brep) -> Brep {
             }
         }
     }
+    out.tolerance = record
+        .faces
+        .iter()
+        .filter_map(stated_bound)
+        .fold(tolerance, f64::max);
     out
 }
 
@@ -1319,14 +1342,17 @@ fn arc_edge(radius: f64, sweep: f64) -> (solidcore_record::brep::Edge, P, P) {
             },
             radius,
         },
-        nurbs: Some(BCurve::RationalSpline {
-            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            homogeneous: vec![
-                [p[0], p[1], p[2], 1.0],
-                [mid[0] * w, mid[1] * w, mid[2] * w, w],
-                [q[0], q[1], q[2], 1.0],
-            ],
-        }),
+        nurbs: Some(
+            BCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [p[0], p[1], p[2], 1.0],
+                    [mid[0] * w, mid[1] * w, mid[2] * w, w],
+                    [q[0], q[1], q[2], 1.0],
+                ],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,
@@ -1402,7 +1428,7 @@ fn a_closed_circle_edge_winding_twice_is_written_as_its_form() {
                 },
                 radius: 1.0,
             },
-            nurbs: Some(BCurve::RationalSpline { knots, homogeneous }),
+            nurbs: Some(BCurve::RationalSpline { knots, homogeneous }.into()),
             interval: [0.0, quarters as f64],
             vertices: [0, 0],
             tolerance: 1e-6,
@@ -1498,10 +1524,13 @@ fn a_line_named_against_its_edge_is_written_turned() {
     let (p, q) = ([0.0, -20.0, 0.0], [10.0, -20.0, 0.0]);
     let line_edge = |start: P, end: P| solidcore_record::brep::Edge {
         curve: BCurve::Line { start, end },
-        nurbs: Some(BCurve::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
-            points: vec![p, q],
-        }),
+        nurbs: Some(
+            BCurve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![p, q],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,
@@ -1556,10 +1585,13 @@ fn a_circle_edge_on_an_unevenly_parameterized_form_keeps_its_arc() {
                 },
                 radius: r,
             },
-            nurbs: Some(BCurve::RationalSpline {
-                knots: vec![0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0, 1.0],
-                homogeneous,
-            }),
+            nurbs: Some(
+                BCurve::RationalSpline {
+                    knots: vec![0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0, 1.0],
+                    homogeneous,
+                }
+                .into(),
+            ),
             interval: [0.0, 1.0],
             vertices: [0, 1],
             tolerance: 1e-6,
@@ -1655,12 +1687,15 @@ fn a_circle_edge_whose_form_turns_between_its_samples_keeps_its_arc() {
                 },
                 radius: r,
             },
-            nurbs: Some(BCurve::RationalSpline {
-                knots: vec![
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                ],
-                homogeneous: form(sign),
-            }),
+            nurbs: Some(
+                BCurve::RationalSpline {
+                    knots: vec![
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    ],
+                    homogeneous: form(sign),
+                }
+                .into(),
+            ),
             interval: [0.0, 1.0],
             vertices: [0, 1],
             tolerance: 1e-6,
@@ -1672,7 +1707,7 @@ fn a_circle_edge_whose_form_turns_between_its_samples_keeps_its_arc() {
 
     // Clockwise: at t = 1/1001 it is at -165°, outside the 30° arc its ends make.
     let (cw, p, q) = edge(-1.0);
-    let x = point_on(cw.nurbs.as_ref().unwrap(), 1.0 / 1001.0).unwrap();
+    let x = point_on(cw.nurbs.as_deref().unwrap(), 1.0 / 1001.0).unwrap();
     assert!((angle(x) + 165f64.to_radians()).abs() < 1e-9, "{x:?}");
     assert!((angle(q) - PI / 6.0).abs() < 1e-12, "{q:?}");
     assert_eq!(named_interval(&cw, p, q), None);
@@ -1704,7 +1739,7 @@ fn a_circle_edge_whose_forms_rounding_cannot_be_bounded_is_written_as_its_form()
         if let BCurve::Circle { frame, .. } = &mut edge.curve {
             frame.origin[0] += by;
         }
-        if let Some(BCurve::RationalSpline { homogeneous, .. }) = &mut edge.nurbs {
+        if let Some(BCurve::RationalSpline { homogeneous, .. }) = edge.nurbs.as_deref_mut() {
             homogeneous.iter_mut().for_each(|h| h[0] += h[3] * by);
         }
         (edge, [p[0] + by, p[1], p[2]], [q[0] + by, q[1], q[2]])
@@ -1732,7 +1767,7 @@ fn a_pcurve_is_bound_to_a_range_inside_its_own_knots() {
         for l in &mut face.loops {
             let RLoop::Edges { edges } = l else { continue };
             for u in edges {
-                let Curve2::Spline { knots, points } = &mut u.pcurve else {
+                let Curve2::Spline { knots, points } = &mut *u.pcurve else {
                     continue;
                 };
                 let degree = knots.len() - points.len() - 1;
@@ -2213,8 +2248,6 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
 /// a variable round of a box's edge, whose ordinary faces carry the body tolerance.
 #[test]
 fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
-    use solidcore_record::brep::Surface as S;
-    use solidcore_record::brep::blend::BlendDefinition;
     solidcore_ops::session::set_thread_fixes(
         solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
     )
@@ -2240,16 +2273,8 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         }
     }
     let r = record(Ok(rounded.unwrap()));
-    let bound = |f: &solidcore_record::brep::Face| match &f.surface {
-        S::Blend { definition } => match definition.as_ref() {
-            BlendDefinition::Procedural(d) => Some(d.bound),
-            BlendDefinition::Offset(o) => Some(o.bound),
-            BlendDefinition::ExactRound(_) | BlendDefinition::BlendOffset(_) => None,
-        },
-        _ => None,
-    };
     assert!(
-        r.faces.iter().filter_map(bound).any(|b| b > 0.0),
+        r.faces.iter().filter_map(stated_bound).any(|b| b > 0.0),
         "a procedural round with a bound"
     );
     let (ir, w) = document(&r);
@@ -2259,7 +2284,7 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
         let written = ir.geometry.faces.iter().find(|f| f.id == *id).unwrap();
         assert_eq!(
             written.tolerance.map(|t| t.get()),
-            Some(r.tolerance.max(bound(face).unwrap_or(0.0))),
+            Some(r.tolerance.max(stated_bound(face).unwrap_or(0.0))),
             "face {k}"
         );
     }
@@ -2408,14 +2433,17 @@ fn arc_from(radius: f64, start: f64, sweep: f64) -> (solidcore_record::brep::Edg
             },
             radius,
         },
-        nurbs: Some(BCurve::RationalSpline {
-            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            homogeneous: vec![
-                [p[0], p[1], p[2], 1.0],
-                [mid[0] * w, mid[1] * w, mid[2] * w, w],
-                [q[0], q[1], q[2], 1.0],
-            ],
-        }),
+        nurbs: Some(
+            BCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [p[0], p[1], p[2], 1.0],
+                    [mid[0] * w, mid[1] * w, mid[2] * w, w],
+                    [q[0], q[1], q[2], 1.0],
+                ],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,

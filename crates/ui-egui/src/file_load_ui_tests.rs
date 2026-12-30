@@ -2850,7 +2850,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     let file = format!("{sentence}sc");
     let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
-    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert_eq!(said(&app), format!("Verknüpftes Design nicht gefunden: {file}"));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
@@ -3858,5 +3858,38 @@ fn reload_while_open_meshing_is_active_keeps_remember_and_tab_switch_does_not_le
     crate::documents::open_tab(&mut app, other).unwrap();
     finish(&mut app);
     assert!(!crate::home::remembering(&app.home), "a tab switch drops the other design's picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file named from the folder SolidCraft was started in (`solidcraft part.sc`) is kept by its
+/// whole path: the recent list, the designs reopened at the next start and recovery are read
+/// from whatever folder that start has.
+#[test]
+#[cfg(unix)]
+fn a_design_opened_by_a_relative_path_is_kept_by_its_whole_path() {
+    let dir = scratch("relative-open");
+    let cwd = std::env::current_dir().unwrap();
+    let up: std::path::PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    for (name, read_only) in [("typed.solidcraft", false), ("typed-read-only.solidcraft", true)] {
+        let file = dir.join(name);
+        s.execute("file.save_as", &json!({"path": file})).unwrap();
+        let typed = up.join(file.strip_prefix("/").unwrap()).to_string_lossy().into_owned();
+
+        let mut w = Win::new();
+        if read_only {
+            w.app.open_chosen_file_read_only(&typed);
+        } else {
+            w.app.open_chosen_file(&typed);
+        }
+        frames_until(&mut w, "the design opens", |app| app.file_load.idle() && app.session.path.is_some());
+
+        let kept = w.app.session.path.clone().unwrap();
+        assert!(std::path::Path::new(&kept).is_absolute(), "the tab's file: {kept}");
+        assert_eq!(w.app.session.read_only, read_only);
+        assert_eq!(w.app.home.recent.first(), Some(&kept), "Open Recent");
+        assert!(crate::documents::same_path(&kept, &file.to_string_lossy()), "{kept}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
