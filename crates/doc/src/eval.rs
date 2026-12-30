@@ -5550,7 +5550,7 @@ pub struct FeatureResult {
 
 impl FeatureResult {
     /// It is the feature's own result, evaluated on the current inputs without failing.
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.error.is_none() && !(self.skipped || self.stale || self.unkept)
     }
 
@@ -40553,6 +40553,7 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
+pub use surface::BoundarySide;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub use surface::boundary_notice;

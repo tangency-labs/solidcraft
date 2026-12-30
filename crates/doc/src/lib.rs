@@ -293,6 +293,7 @@ pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation
 pub use components::Components;
 pub use document::*;
 pub use eval::BodyStep;
+pub use eval::BoundarySide;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
