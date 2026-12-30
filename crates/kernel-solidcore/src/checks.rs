@@ -198,6 +198,32 @@ pub fn remove_faces(faces: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// An offset along face `face` of a body with `count` faces, from `from` by `distance` within
+/// `tolerance`, to the other side with `flip`: refused unless its inputs are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn offset_on_face(count: usize, face: usize, from: crate::OffsetFrom<'_>, distance: f64, tolerance: f64, flip: bool) -> Result<()> {
+    if flip && matches!(from, crate::OffsetFrom::Edge(_)) {
+        return Err(KernelError::Invalid(
+            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
+        ));
+    }
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(KernelError::Invalid("offset curve: the distance must be a positive number".into()));
+    }
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(KernelError::Invalid("offset curve: the tolerance must be a positive number".into()));
+    }
+    if face >= count {
+        return Err(KernelError::Invalid(format!("the body has no face {face}")));
+    }
+    if matches!(from, crate::OffsetFrom::Curves([])) {
+        return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
+    }
+    Ok(())
+}
+
 /// The faces `faces` of a body with `count` faces, to be faired, each once in the order given:
 /// refused unless some are picked and the body has them.
 ///
