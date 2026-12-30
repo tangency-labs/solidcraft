@@ -1,7 +1,7 @@
 //! Curve queries as data: where a curve is nearest a point or a ray ([`CurvePoint`],
 //! [`CurveRayPoint`]), where two curves cross ([`Crossing`]), where a curve meets another, a plane
-//! or a face ([`Meets`]) and which of those places was chosen ([`KeptMeet`]), where a curve lies in
-//! a plane ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
+//! or a face ([`Meets`]) and which of those places was chosen ([`KeptMeet`]), where a point is
+//! straight over a face ([`Feet`]), where a curve lies in a plane ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
 //! [`CubicPiece`]) and what a fit spline's bounds certify ([`FitSplineBounds`]). Plain data: the
 //! queries themselves are the kernel's, through solidcore-ops' `curve` and `curve_fit`.
 use serde::{Deserialize, Serialize};
@@ -84,12 +84,27 @@ pub struct Meets {
     pub once: bool,
 }
 
+/// Where a point is straight over a face: the places it projects to square to the face and nearest
+/// to it, seen from around each.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Feet {
+    /// The places, the nearest first. A place is no crossing: [`Meet::along`] is zero.
+    pub meets: Meets,
+    /// How many of them, from the first, are equally near.
+    pub tied: usize,
+    /// Whether the edge of the face is nearer than all of them: the point is beside the face.
+    pub beside: bool,
+    /// Whether the face bends round the point, as a cylinder does round its axis, so that no place
+    /// stands out as the nearest.
+    pub around: bool,
+}
+
 /// One chosen place of a [`Meets`], as it is saved to be found again after the curves change.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeptMeet {
     /// Where it was when it was chosen.
     pub at: Vec3,
-    /// [`Meet::along`] there.
+    /// [`Meet::along`] there; zero for a place a point projects to ([`Feet`]).
     pub along: Vec3,
     /// [`Meet::across`] there.
     pub across: Vec3,

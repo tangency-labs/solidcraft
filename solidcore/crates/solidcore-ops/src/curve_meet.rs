@@ -1,7 +1,7 @@
 //! Where a curve made of pieces crosses or touches another one, a plane or a trimmed face of a
 //! body ([`curves_meet`], [`curve_meets_plane`], [`Body::curve_meets_face`]): the kernel's exact
-//! intersections and the directions there ([`solidcore::query::curve_meets`]). Ops checks the
-//! records and converts.
+//! intersections and the directions there ([`solidcore::query::curve_meets`]); and where a point is
+//! straight over a face ([`Body::face_feet`]). Ops checks the records and converts.
 
 use solidcore::curve::from_parameters::from_parameters;
 use solidcore::geom::vector3d::Vec3 as KVec3;
@@ -9,7 +9,7 @@ use solidcore::kernel::Kernel;
 use solidcore::query::curve_meets::{self as kernel, Piece};
 use solidcore::{Point3, SolidError};
 use solidcore_record::brep::{check_curve, Budget, Curve};
-use solidcore_record::curve_query::{Meet, Meets};
+use solidcore_record::curve_query::{Feet, Meet, Meets};
 use solidcore_record::{Plane, Vec3};
 
 use crate::body::Body;
@@ -135,6 +135,40 @@ impl Body {
         with_body("curve_meets_face", self, |k, b| {
             let found = made(k, &pieces).and_then(|p| kernel::curve_meets_face(k, &p, b, f));
             answer(found, true)
+        })?
+    }
+
+    /// Where point `p` is straight over record face `face`
+    /// ([`solidcore::query::face_feet::face_feet`]), the nearest place first. The normals point out
+    /// of the body.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a face past the body's or a point that is not finite; the kernel's
+    /// status otherwise.
+    pub fn face_feet(&self, order: &Order, face: usize, p: [f64; 3]) -> Result<Feet> {
+        let f = order::face(order, face)?;
+        if !coord_ok(&p) {
+            return Err(Error::Argument);
+        }
+        let vec = |v: KVec3| Vec3::new(v.x, v.y, v.z);
+        with_body("face_feet", self, |k, b| {
+            let feet = solidcore::query::face_feet::face_feet(k, b, f, Point3::from(p))?;
+            let points = feet.places.iter().map(|foot| Meet {
+                at: vec(foot.at),
+                along: Vec3::ZERO,
+                across: vec(foot.normal),
+                touch: true,
+            });
+            Ok(Ok(Feet {
+                meets: Meets {
+                    points: points.collect(),
+                    on_surface: true,
+                    ..Meets::default()
+                },
+                tied: feet.tied,
+                beside: feet.beside,
+                around: feet.around,
+            }))
         })?
     }
 }

@@ -18,6 +18,7 @@ use crate::intersect::api_intersectors::{
     curve_contacts, curve_face_contacts, curve_plane_contacts,
 };
 use crate::kernel::Kernel;
+use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::query::api_queries::face_parameters_at_point;
@@ -210,8 +211,6 @@ pub fn curve_meets_face(k: &Kernel, pieces: &[Piece], b: &mut Brep, f: FaceId) -
         closed: closes(k, &pieces, tolerance)?,
         ..Meets::default()
     };
-    // the surface's normal points out of the body where the upward use is the outer one
-    let inward = outer_faceuse(b, f)? != upward_faceuse(b, f)?;
     for piece in &pieces {
         // the face solve takes the whole curve: give it the part alone
         let mut curve = piece.curve.copy(k)?;
@@ -226,17 +225,29 @@ pub fn curve_meets_face(k: &Kernel, pieces: &[Piece], b: &mut Brep, f: FaceId) -
                 continue;
             }
             let normal = match face_parameters_at_point(k, b, f, at, tolerance)? {
-                Some(uv) => evaluate_surface_normal(k, surface(b, f)?, uv)
-                    .ok()
-                    .and_then(|n| n.unitize().ok()),
+                Some(uv) => outward(k, b, f, uv)?,
                 None => None,
             };
-            let across = normal.map_or(Vec3::ZERO, |n| if inward { -n } else { n });
+            let across = normal.unwrap_or(Vec3::ZERO);
             let along = tangent(k, piece, from)?;
             meets.add(Meet { at, along, across }, tolerance);
         }
     }
     Ok(meets.done(tolerance))
+}
+
+/// The unit normal of face `f` at `uv`, out of its body; `None` where it has none.
+///
+/// # Errors
+///
+/// Those of the face's uses and surface.
+pub(super) fn outward(k: &Kernel, b: &Brep, f: FaceId, uv: Point2) -> Result<Option<Vec3>> {
+    // the surface's normal points out of the body where the upward use is the outer one
+    let inward = outer_faceuse(b, f)? != upward_faceuse(b, f)?;
+    let normal = evaluate_surface_normal(k, surface(b, f)?, uv)
+        .and_then(Vec3::unitize)
+        .ok();
+    Ok(normal.map(|n| if inward { -n } else { n }))
 }
 
 fn endless() -> SolidError {

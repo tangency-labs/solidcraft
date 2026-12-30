@@ -161,6 +161,9 @@ pub fn follow(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
     if meets.once && meets.points.len() == 1 {
         return Some(0);
     }
+    if kept.along == Vec3::ZERO {
+        return follow_foot(meets, kept);
+    }
     let alike = alike(meets, kept);
     if alike.len() < kept.of {
         return None;
@@ -175,6 +178,27 @@ pub fn follow(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
             .map_or(f64::INFINITY, |m| m.at.dist(kept.at))
     };
     alike.into_iter().min_by(|&a, &b| far(a).total_cmp(&far(b)))
+}
+
+/// [`follow`] for a place a point projects to, which nothing goes through: the one where the face
+/// lies most as it did there, by its normal. That says it wherever the point and the face are moved
+/// to together, and as the point moves past the middle between two places. Of two that lie the same
+/// way it is the one nearer to where `kept` was.
+fn follow_foot(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
+    if meets.points.len() < kept.of {
+        return None;
+    }
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, m) in meets.points.iter().enumerate() {
+        let (lies, far) = (m.across.dot(kept.across), m.at.dist(kept.at));
+        let better = best.is_none_or(|(_, by, nearest)| {
+            lies > by + NO_SIDE || (lies >= by - NO_SIDE && far < nearest)
+        });
+        if better {
+            best = Some((i, lies, far));
+        }
+    }
+    best.map(|(i, ..)| i)
 }
 
 /// A line over an interval of its parameter (0 at the first of `ends`, 1 at the second) turned
@@ -377,6 +401,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The places (±x, z) of the trough z = x² / 40 a point over it projects to, moved by `by`: the
+    /// normal there is along (∓x / 20, 1).
+    #[test]
+    fn a_place_a_point_projects_to_is_told_by_the_way_the_face_lies() {
+        let foot = |x: f64, by: f64| {
+            let long = (1.0 + x * x / 400.0).sqrt();
+            Meet {
+                at: Vec3::new(x + by, 0.0, x * x / 40.0),
+                along: Vec3::ZERO,
+                across: Vec3::new(-x / 20.0 / long, 0.0, 1.0 / long),
+                touch: true,
+            }
+        };
+        let meets = |points: Vec<Meet>| Meets {
+            points,
+            on_surface: true,
+            ..Meets::default()
+        };
+        let kept = keep(&meets(vec![foot(-10.0, 0.0), foot(10.0, 0.0)]), 1).unwrap();
+        assert_eq!((kept.place, kept.of), (1, 2));
+        // the other one is nearer now and comes first
+        let moved = meets(vec![foot(-10.8, 0.0), foot(9.0, 0.0)]);
+        assert_eq!(follow(&moved, &kept), Some(1));
+        let swapped = meets(vec![foot(10.8, 0.0), foot(-9.0, 0.0)]);
+        assert_eq!(follow(&swapped, &kept), Some(0));
+        // moved by 100 with the face, the other one (90) is nearer to where it was (10)
+        let far = meets(vec![foot(-10.0, 100.0), foot(10.0, 100.0)]);
+        assert_eq!(follow(&far, &kept), Some(1));
+        assert_eq!(follow(&meets(vec![foot(10.0, 0.0)]), &kept), None);
     }
 
     #[test]
