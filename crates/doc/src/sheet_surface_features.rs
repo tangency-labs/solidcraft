@@ -4454,6 +4454,19 @@ impl SurfaceSheet {
         // The flat of what was there before, other than the panels whose outlines took the cuts in.
         let mut there: Vec<Region2> = (0..n0).filter(|i| !panels.contains(i)).filter_map(|i| placed(&old, i).and_then(|r| moved(i, r))).collect();
         there.extend(old.zones.iter().filter_map(|z| moved(before.sheet.joints.get(z.joint)?.a.panel, z.region.clone())));
+        // A cross-joint cut removes material from every old panel and bend it reaches.
+        let old_cuts: Vec<Region2> = before
+            .sheet
+            .cuts
+            .iter()
+            .filter_map(|c| {
+                let at = old.placements.get(c.panel).copied().flatten()?;
+                moved(c.panel, at.region(&c.region))
+            })
+            .collect();
+        if !old_cuts.is_empty() && !there.is_empty() {
+            there = solidcraft_kernel::planar_regions_boolean(&there, &old_cuts, BoolOp::Cut, 1e-9)?;
+        }
         let mut cuts = Vec::with_capacity(self.sheet.cuts.len());
         for c in &self.sheet.cuts {
             let Some(at) = dev.placements.get(c.panel).copied().flatten() else {
