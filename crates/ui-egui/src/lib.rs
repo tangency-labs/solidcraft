@@ -1256,6 +1256,8 @@ pub struct SolveApp {
     edit_anchor_hint: Option<(u64, cad_values::Vec3)>,
     /// The open feature window's check of what its material does (#6901).
     pub op_check: op_auto::OpCheck,
+    /// The open window's Cut, evaluated beside it to say when it leaves a closed cavity (#35111).
+    pub cut_check: op_auto::OpCheck,
     /// A command recomputing the history (the marker moved, undo) computing off the window
     /// thread, and those asked for meanwhile ([`deferred`]).
     pub deferred: Option<deferred::Deferred>,
@@ -1848,6 +1850,7 @@ impl SolveApp {
             pending_feature_edit: None,
             edit_anchor_hint: None,
             op_check: op_auto::OpCheck::default(),
+            cut_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
@@ -3537,6 +3540,11 @@ impl SolveApp {
                     self.set_status(tr!(language, "sketch.lost_with_pattern_copies", count = &count), false);
                     self.status_undo = true;
                 }
+                if id == "sketch.extend" && v.get("offset_released").and_then(Value::as_array).is_some_and(|curves| !curves.is_empty()) {
+                    // Extending an offset's copy released the offset (#39342): say so, with Undo.
+                    self.set_status(tr!(language, "sketch.extend_offset_released"), false);
+                    self.status_undo = true;
+                }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }
@@ -4808,7 +4816,7 @@ impl SolveApp {
                 return;
             }
             if id == "sketch.project"
-                && let Some(refs) = tools::projection_preselection(&self.session.selection)
+                && let Some(refs) = tools::projection_preselection(&self.session.doc, &self.session.selection)
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
@@ -6786,6 +6794,7 @@ impl SolveApp {
         prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
+        self.control_click.keeps = value_step::control_click_steps(ctx);
         pattern_skip::update(self, ctx);
         params_dialog::install_expressions(ctx);
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
@@ -7334,6 +7343,7 @@ impl SolveApp {
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
         value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
+        value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
