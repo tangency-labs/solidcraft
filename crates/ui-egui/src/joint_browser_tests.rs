@@ -2645,6 +2645,50 @@ fn a_weld_column_in_the_configurations_panel_has_boxes_and_can_be_removed() {
     assert!(configs.rows.iter().all(|row| row.cells.len() == 1), "its cells went with it");
 }
 
+/// The menus that add a column offer the design's welds, as the first column and beside others: by
+/// name and number with the parts each is on. One pointed at lights up with its parts, one picked
+/// gets a suppression column and is no longer offered (#44731).
+#[test]
+fn the_add_column_menu_offers_welds_and_lights_the_one_pointed_at() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    h.app.session.doc_mut().welds[1].label = Some("Foot".into());
+    h.app.start("config.table");
+    h.frames(4);
+    let (first, second) = ("Suppress Weld: W1 (Base, P0)", "Suppress Weld: Foot (W2, Base, P1)");
+    let open = |h: &mut Harness| {
+        h.step(&json!({"click": {"handle": "dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        // the filter narrows the long list to the welds
+        h.step(&json!({"text": "Suppress Weld"})).unwrap();
+        h.frames(2);
+    };
+
+    open(&mut h);
+    assert!(h.widget(second).is_some(), "a weld with a name of its own says its number too");
+    let row = crate::scenario::rect_of(&format!("menu:{first}")).unwrap().center();
+    h.step(&json!({"move": [row.x, row.y]})).unwrap();
+    h.frames(3);
+    let lit = h.app.viewport.hover_bodies.clone();
+    let beads = h.app.session.weld_bead_names(&ids[..1]);
+    assert!(!beads.is_empty() && beads.iter().all(|bead| lit.contains(bead)), "{lit:?}");
+    assert!(lit.contains(&"Base".to_owned()) && lit.contains(&"P0".to_owned()) && !lit.contains(&"P1".to_owned()), "{lit:?}");
+    h.step(&json!({"click": [row.x, row.y]})).unwrap();
+    h.frames(4);
+    let column = |id: u64| solidcraft_engine::doc::config::Column::SuppressWeld(id);
+    assert_eq!(h.app.session.doc.configs.columns, [column(ids[0])], "the first column started the table");
+    assert!(!h.app.viewport.hover_bodies.contains(&beads[0]), "the light went with the menu");
+
+    open(&mut h);
+    assert!(h.widget(first).is_none(), "W1 has its column");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(4);
+    let doc = &h.app.session.doc;
+    assert_eq!(doc.configs.columns, [column(ids[0]), column(ids[1])]);
+    assert!(doc.welds.iter().all(|w| !w.suppressed), "adding a column changes no weld");
+}
+
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
 #[test]
 fn moving_a_weld_symbol_finds_no_joint_again() {

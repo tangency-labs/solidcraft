@@ -98,6 +98,10 @@ pub(crate) struct Frame {
     owners: BTreeMap<ContentOwner, OwnerState>,
     active: Option<(ContentOwner, ContentRequest)>,
     last_bodies: Vec<String>,
+    /// The bodies an open menu lights ([`offer_bodies`]): asked for since the last frame's
+    /// finalization, and those that finalization lit.
+    offered_bodies: Vec<String>,
+    lit_offer: Vec<String>,
     last_plane: Option<String>,
     /// The feature and joint a row lit last frame, cleared only while the viewport still shows
     /// them: the timeline sets `hover_feature` earlier in the frame.
@@ -513,6 +517,15 @@ pub(crate) fn take_late_menu(app: &mut SolveApp, before: &[ContentOwner]) -> Opt
         .find_map(|(_, state)| state.actions.as_mut().filter(|actions| actions.session == Some(session))?.take_menu())
 }
 
+/// Light `bodies` in the model while a menu's entry for them is under the pointer. Asked for again
+/// each frame, empty for none.
+pub(crate) fn offer_bodies(app: &mut SolveApp, ctx: &egui::Context, bodies: Vec<String>) {
+    if app.tree.content.lit_offer != bodies {
+        ctx.request_repaint();
+    }
+    app.tree.content.offered_bodies = bodies;
+}
+
 /// Finalize content tree hover state, pointer ownership, and drag interactions across panels
 /// for the current frame, requesting a repaint if visible hover highlights changed.
 pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
@@ -555,6 +568,14 @@ pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
             && (state.output.pointer_owned || actions.hovered || actions.hover_plane.is_some() || actions.hover_origin.is_some()))
         .then_some(*owner)
     });
+    // Taken, so a menu that is gone lights nothing any more.
+    app.tree.content.lit_offer = std::mem::take(&mut app.tree.content.offered_bodies);
+    for body in &app.tree.content.lit_offer {
+        if !app.viewport.hover_bodies.contains(body) {
+            app.viewport.hover_bodies.push(body.clone());
+            app.tree.content.last_bodies.push(body.clone());
+        }
+    }
     let mut effect = None;
     for (owner, state) in &mut app.tree.content.owners {
         if !state.presented {
