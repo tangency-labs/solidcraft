@@ -30,6 +30,7 @@ mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
 mod pick_list;
+pub(crate) mod point_on_face;
 pub(crate) mod section;
 #[path = "dialogs_split_trim.rs"]
 pub(crate) mod split_trim;

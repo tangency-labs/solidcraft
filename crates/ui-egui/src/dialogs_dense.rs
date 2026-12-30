@@ -2227,8 +2227,7 @@ fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> boo
     let shown = found.chosen.map_or(0, |place| first + place);
     let mut picked = shown;
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let label = if on_face { tr!("ui.construct_place") } else { tr!("ui.construct_crossing") };
-    let enter = render(host, [Field::choice("construct_crossing", label, &mut picked, &labels)]);
+    let enter = render(host, [super::point_on_face::place_field(on_face, &mut picked, &labels)]);
     if picked != shown {
         match (picked + 1).checked_sub(first).filter(|place| *place > 0) {
             Some(place) => {
@@ -2242,7 +2241,7 @@ fn crossing_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> boo
     enter
 }
 
-/// The Direction row of Point On Face, where its point is one of a sketch (#36619): to the nearest
+/// The Project row of Point Projected To Face, where its point is one of a sketch (#36619): to the nearest
 /// place, or along the sketch's normal.
 fn project_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if !super::offers_sketch_normal(app, d) {
@@ -2250,8 +2249,8 @@ fn project_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool
     }
     let Kind::Construct { along_normal: Some(along), .. } = &mut d.kind else { return false };
     let mut picked = usize::from(*along);
-    let ways = [tr!("ui.construct_place.nearest"), tr!("ui.construct_place.sketch_normal")];
-    let enter = render(host, [Field::choice("construct_project", tr!("ui.construct_place.direction"), &mut picked, &ways)]);
+    let ways = super::point_on_face::ways();
+    let enter = render(host, [super::point_on_face::project_field(&mut picked, &ways)]);
     *along = picked == 1;
     enter
 }

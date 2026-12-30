@@ -235,7 +235,7 @@ fn low_spots(k: &Kernel, b: &Brep, f: FaceId, p: Point3) -> Result<Vec<Point3>> 
     let domain = uv_domain(b, f)?;
     let us = side(k, &s, &domain, SurfParamType::U)?;
     let vs = side(k, &s, &domain, SurfParamType::V)?;
-    let mut rows = Vec::with_capacity(us.len());
+    let mut rows = Vec::new();
     for &u in &us {
         k.check_cancelled(OP)?;
         let row = vs
@@ -291,7 +291,7 @@ fn side(k: &Kernel, s: &Surface, domain: &Extent2d, param: SurfParamType) -> Res
             ends.push(t);
         }
     }
-    let cells = CELLS.min(MOST / ends.len()).max(1);
+    let cells = CELLS.min(MOST.checked_div(ends.len()).unwrap_or(1)).max(1);
     let mut out = vec![min];
     for w in ends.windows(2) {
         if let [a, b] = w {
