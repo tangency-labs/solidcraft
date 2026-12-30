@@ -3085,8 +3085,9 @@ impl SolveApp {
                     }
                 }
                 // What a paste left out (a body transfer) or left attached outside the copy: the
-                // features are pasted, so nothing else would say it.
-                "timeline.paste" => {
+                // features are pasted, so nothing else would say it. A body whose history could not
+                // go into its new component with it: the component is made, and says so too (#37135).
+                "timeline.paste" | "component.from_bodies" => {
                     for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(n.to_string(), false);
                     }
