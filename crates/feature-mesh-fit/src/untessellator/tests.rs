@@ -365,6 +365,79 @@ fn a_box_with_a_needle_step_converts() {
     assert!((volume - 1000.0).abs() < 200.0 * h, "volume {volume}");
 }
 
+/// A 20 mm square plate with a round boss of radius 4 and height `step` on it, `n` facets round.
+fn plate_with_a_low_boss(step: f64, n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let (half, top) = (10.0, 3.175);
+    let mut positions = Vec::new();
+    for z in [0.0, top] {
+        positions.extend([[-half, -half, z], [half, -half, z], [half, half, z], [-half, half, z]]);
+    }
+    for z in [top, top + step] {
+        for i in 0..n {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            positions.push([4.0 * a.det_cos(), 4.0 * a.det_sin(), z]);
+        }
+    }
+    positions.push([0.0, 0.0, top + step]);
+    let (low, high, tip) = (8, 8 + n, 8 + 2 * n);
+    let mut triangles = vec![[0, 2, 1], [0, 3, 2]];
+    for k in 0..4 {
+        let j = (k + 1) % 4;
+        triangles.extend([[k, j, 4 + j], [k, 4 + j, 4 + k]]);
+        // the plate's corner k is nearest the quarter of the rim about it
+        let quarter = n / 4;
+        let first = (k * quarter + n / 2) % n;
+        for i in 0..quarter {
+            let a = (first + i) % n;
+            triangles.push([4 + k, low + (a + 1) % n, low + a]);
+        }
+        triangles.push([4 + k, 4 + j, low + (first + quarter) % n]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        triangles.extend([[low + i, low + j, high + j], [low + i, high + j, high + i], [tip, high + i, high + j]]);
+    }
+    (positions, triangles)
+}
+
+/// #28876: one plane holds the plate's top and the end of a boss lower than the tolerance, which left the boss's wall
+/// with no height and its two rims in one place. Each flat face is on its own plane, and the boss keeps its height.
+#[test]
+fn a_boss_lower_than_the_tolerance_keeps_its_height() {
+    for step in [0.01, 0.025, 0.04, 0.06] {
+        let (positions, triangles) = plate_with_a_low_boss(step, 64);
+        let b = reconstruct(&positions, &triangles, 0.05).unwrap().brep;
+        assert_eq!((b.surface_faces(), b.facet_faces(), b.demoted), (8, 0, 0), "step {step}");
+        let mut heights: Vec<f64> = b
+            .faces
+            .iter()
+            .filter_map(|f| match f.surface {
+                FaceSurface::Plane { frame } if frame.axis[2] > 0.5 => Some(frame.origin[2]),
+                _ => None,
+            })
+            .collect();
+        heights.sort_by(f64::total_cmp);
+        assert!((heights[0] - 3.175).abs() < 1e-9 && (heights[1] - 3.175 - step).abs() < 1e-9, "step {step}: {heights:?}");
+        // the rims are where their planes are
+        let on = |z: f64| b.vertices.iter().filter(|v| (v[2] - z).abs() < 1e-9).count();
+        assert_eq!((on(0.0), on(3.175), on(3.175 + step)), (4, 5, 1), "step {step}: {:?}", b.vertices);
+        // a solid said to meet within more than half the step is read with its two rims in one place
+        let (least, most) = if step < 0.05 { (0.2 * step, 0.3 * step) } else { (0.049, 0.051) };
+        assert!((least..most).contains(&b.tolerance), "step {step}: {}", b.tolerance);
+    }
+}
+
+/// #28876: the same with a square boss, whose four walls are all pressed flat at once: each wall stays one flat face.
+#[test]
+fn a_square_boss_lower_than_the_tolerance_keeps_its_walls() {
+    // 0.2 mm is above the tolerance: what the lower ones have to come out as.
+    for step in [0.2, 0.04, 0.025] {
+        let (positions, triangles) = plate_with_a_low_boss(step, 4);
+        let b = reconstruct(&positions, &triangles, 0.05).unwrap().brep;
+        assert_eq!((b.surface_faces(), b.facet_faces(), b.demoted), (11, 0, 0), "step {step}");
+    }
+}
+
 /// A shaft of radius 14.98, a ball's zone, and a round of 3.039 mm up to a thinner shaft. Ball and round meet in two
 /// circles. The mesh has the edge between them on the one of radius 12.1277, `sqrt(15.014895² - (14.093365 - 5.240927)²)`,
 /// and it came out on the other, of radius 9.1687: the solid had the right surfaces and 1.3 % too little volume.
