@@ -574,6 +574,57 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
     );
 }
 
+/// solidcraft#44782: asked point after point, a body works each face's box out once and answers as
+/// a copy asked for the first time does, to the bit, also after it is moved: a 26 x 14 x 5 box,
+/// its six faces boxed once for the six points, and once more after it is lifted by 3.
+#[test]
+fn a_body_keeps_its_faces_boxes_between_questions_until_it_moves() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [26.0, 14.0, 5.0]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let points = [
+        [13.0, 7.0, 5.0],
+        [13.0, 7.0, 5.4],
+        [0.0, 0.0, 0.0],
+        [26.0, 3.0, 5.0],
+        [13.0, 7.0, 2.5],
+        [40.0, 7.0, 2.5],
+    ];
+    let ask = |lift: f64| {
+        for p in points {
+            let p = [p[0], p[1], p[2] + lift];
+            for reach in [1.0, 8.0, 100.0] {
+                let (first, own) = b.copy_with_order(&order).unwrap();
+                assert_eq!(
+                    b.face_distances_within(&order, &[p], reach).unwrap(),
+                    first.face_distances_within(&own, &[p], reach).unwrap(),
+                    "{p:?} within {reach}"
+                );
+            }
+        }
+    };
+    ask(0.0);
+    assert_eq!(b.face_boxes_made(), 6);
+    b.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 3.0, 1.0],
+    ])
+    .unwrap();
+    ask(3.0);
+    assert_eq!(b.face_boxes_made(), 12);
+    let top = |d: f64| {
+        let at = [[13.0, 7.0, d]];
+        let rows = b.face_distances_within(&order, &at, 1.0).unwrap();
+        rows.into_iter()
+            .flatten()
+            .flatten()
+            .fold(f64::INFINITY, f64::min)
+    };
+    assert!((top(8.25) - 0.25).abs() < 1e-9, "the top is at 8 now");
+}
+
 /// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps from 7.5°: a point at radius
 /// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
 /// end within its disc |z| or |z - 4|, and one past both the root of the two squares. Each knows

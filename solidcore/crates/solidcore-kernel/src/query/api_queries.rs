@@ -86,6 +86,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
+use crate::query::face_boxes::FaceBoxes;
 use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
@@ -2136,14 +2137,35 @@ pub fn faces_closest_distances_within(
     points: &[Point3],
     reach: f64,
 ) -> Result<Vec<Vec<Option<f64>>>> {
+    faces_closest_distances_kept(k, brep, id, faces, points, reach, &mut FaceBoxes::new())
+}
+
+/// [`faces_closest_distances_within`] for a caller that asks more than once about one B-rep: the
+/// faces' boxes come from `boxes` where it holds them for the B-rep as it is now, and those worked
+/// out here stay in it for the next call ([`FaceBoxes`]). The answers, and the errors, are those
+/// of the call without it.
+///
+/// # Errors
+///
+/// Those of [`faces_closest_distances_within`].
+pub fn faces_closest_distances_kept(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    reach: f64,
+    boxes: &mut FaceBoxes,
+) -> Result<Vec<Vec<Option<f64>>>> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
     // The points each face can reach, and that face's shape, while the B-rep is still readable:
     // the solver's objects below hold it for the rest of the pass.
+    boxes.stand_on(k, brep);
     let mut work = Vec::new();
     for (fi, face) in faces.iter().enumerate() {
-        let box3 = face_bounding_box(&*k, brep, *face, false)?;
+        let box3 = boxes.of_face(k, brep, *face)?;
         let near: Vec<usize> = points
             .iter()
             .enumerate()
@@ -2183,6 +2205,9 @@ pub fn faces_closest_distances_within(
         }
         out.push(row);
     }
+    // all that was written to the B-rep here is the solves' lazy edits
+    drop(objects);
+    boxes.after_solves(k, brep);
     Ok(out)
 }
 

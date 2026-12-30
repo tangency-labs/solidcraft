@@ -3008,6 +3008,52 @@ impl Body {
         None
     }
 
+    /// [`Body::nearest_face`] for each of `points`, in order: the same face and distance as asked
+    /// one by one, with a kernel pass for up to `NEAR_POINTS_PER_PASS` of them where that takes
+    /// a pass or more for each. Where the kernel refuses a pass, each of its points is asked alone,
+    /// so one point's refusal is no other's answer.
+    pub fn nearest_faces(&self, points: &[Vec3]) -> Vec<Option<(f64, usize)>> {
+        let mut out = vec![None; points.len()];
+        let mut open: Vec<usize> = (0..points.len()).collect();
+        let reaches = nearest_reaches(self.size());
+        let last = reaches.len().saturating_sub(1);
+        for (k, reach) in reaches.into_iter().enumerate() {
+            if open.is_empty() {
+                break;
+            }
+            let at: Vec<Vec3> = open.iter().filter_map(|&i| points.get(i).copied()).collect();
+            let Ok(found) = self.face_distances_near_each(&at, reach, nearest) else {
+                for i in open {
+                    if let (Some(slot), Some(p)) = (out.get_mut(i), points.get(i)) {
+                        *slot = self.nearest_face(*p);
+                    }
+                }
+                break;
+            };
+            let mut left = Vec::new();
+            for (&i, near) in open.iter().zip(found) {
+                // As in `nearest_face`: past the reach a face the kernel could not rule out may
+                // answer, not the nearest, until the full reach takes whatever is answered.
+                if k == last || near.is_some_and(|(d, _)| d <= reach) {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = near;
+                    }
+                } else {
+                    left.push(i);
+                }
+            }
+            open = left;
+        }
+        out
+    }
+
+    /// How many boxes of its faces the kernel has worked out to answer which face is near a point,
+    /// on the form of the body kept now: what a test counts that work by.
+    #[doc(hidden)]
+    pub fn face_boxes_made(&self) -> u64 {
+        self.ops_body().map_or(0, |form| form.0.face_boxes_made())
+    }
+
     /// [`Body::nearest_face`]'s distance for each of `points`, in one kernel pass a reach that
     /// prepares each face once for all of them (a call per point was most of a pipe groove's
     /// read). As there, a growing reach: a point answered within it is done, the others are

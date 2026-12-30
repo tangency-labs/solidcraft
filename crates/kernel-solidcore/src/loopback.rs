@@ -2231,6 +2231,11 @@ mod tests {
         let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
         assert!(on > 20 && within > on && within < pts.len(), "{on} on a face, {within} within reach");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+        // The nearest face however far, all points together and each alone (#44782).
+        let nearest: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.nearest_face(*p)).collect();
+        assert!(nearest.iter().all(Option::is_some));
+        assert_eq!(held.nearest_faces(&pts), nearest);
+        assert_eq!(drilled.nearest_faces(&pts), nearest);
     }
 
     /// Rays fired at a held body meet it where its kernel says ([`HeldBody::fire_rays`]), the same

@@ -1699,11 +1699,20 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     let mut points: Vec<cad_values::Vec3> = Vec::new();
     // Each body's pick reach, worked out once for the call when a point names no body.
     let mut reach: Option<Vec<Option<solidcraft_geom::Aabb3>>> = None;
+    let mut under = FacesUnder::default();
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
         let body = str_(p, "body");
         let named = std::cell::OnceCell::new();
+        for v in list.iter().filter(|v| !v.is_string()) {
+            if let Some(pt) = crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3)) {
+                match v.get("body").and_then(Value::as_str).or(body) {
+                    Some(n) => under.expect_on(st.body(n), pt),
+                    None => under.anywhere.push(pt),
+                }
+            }
+        }
         for v in list {
             if let Some(name) = v.as_str() {
                 crate::cmd::face_ref_form(v).map_err(|why| bad(cmd, why))?;
@@ -1727,12 +1736,12 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             let nth = points.iter().filter(|q| **q == pt).count();
             points.push(pt);
             let body = match v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body")) {
-                Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
+                Some(n) => st.body(n).filter(|b| under.has(b, pt)).map(|b| b.name.clone()),
                 // A pick on the placed model names the body under it: read in that body's frame,
                 // the point can also lie on a body in another frame (#419).
                 None => super::features::picked_bodies_nth(s, pt, nth)
-                    .and_then(|under| under.into_iter().find(|n| st.body(n).is_some_and(|b| face_at(b, pt))))
-                    .or_else(|| body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt)),
+                    .and_then(|names| names.into_iter().find(|n| st.body(n).is_some_and(|b| under.has(b, pt))))
+                    .or_else(|| body_at_by(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt, |b| under.has(b, pt))),
             };
             // A clear at the point a look is stored at takes that look away, face or no face: a
             // rebuild can leave the point on none, and its look could not be removed (#29206).
@@ -1757,12 +1766,15 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     // under the pick (#35622).
     let mut st_names: Vec<(String, cad_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
     for (b, pt) in &faces {
-        let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
+        let face = st.body(b).and_then(|mb| under.index(mb, *pt).map(|i| (mb, i)));
         st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
     }
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
     // earlier one on the same face.
+    // (each body's face colors are worked out once for the call: every one of them finds the face
+    // of every look the body has, #44782)
+    let mut colors: std::collections::HashMap<&str, Vec<(usize, solidcraft_doc::appearance::Look)>> = std::collections::HashMap::new();
     let shown: Vec<bool> = st_names
         .iter()
         .map(|(body, pt, name)| {
@@ -1770,8 +1782,9 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 let entry = s.doc.appearances.faces.iter().any(|f| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name);
                 entry
                     && st.body(body).is_some_and(|mb| {
-                        solidcraft_doc::appearance::face_index_at(mb, *pt)
-                            .is_some_and(|i| s.doc.face_colors(mb).iter().any(|(face, seen)| *face == i && seen == l))
+                        under.index(mb, *pt).is_some_and(|i| {
+                            colors.entry(body.as_str()).or_insert_with(|| s.doc.face_colors(mb)).iter().any(|(face, seen)| *face == i && seen == l)
+                        })
                     })
             })
         })
@@ -1824,18 +1837,22 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if look.is_none() && !faces.is_empty() {
         let st = s.model.state();
         let doc = s.doc_mut();
+        let mut under = FacesUnder::default();
+        for (body, pt) in faces.iter().map(|(b, pt)| (b, *pt)).chain(doc.appearances.faces.iter().map(|f| (&f.body, f.point))) {
+            under.expect_on(st.body(body), pt);
+        }
         let picked: Vec<(String, Option<usize>, Option<String>)> = faces
             .iter()
             .map(|(b, pt)| {
                 (
                     b.clone(),
-                    st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt)),
+                    st.body(b).and_then(|mb| under.index(mb, *pt)),
                     st_names.iter().find(|(name, p, _)| name == b && p.dist(*pt) < 1e-12).and_then(|(_, _, name)| name.clone()),
                 )
             })
             .collect();
         doc.appearances.faces.retain(|f| {
-            let idx = st.body(&f.body).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, f.point));
+            let idx = st.body(&f.body).and_then(|mb| under.index(mb, f.point));
             !picked.iter().any(|(b, i, name)| {
                 *b == f.body
                     && (f
@@ -1980,11 +1997,58 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
 #[cfg(test)]
 thread_local!(static FACE_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
-/// Whether `b` has a face at `p`, as a pick takes it.
-fn face_at(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> bool {
-    #[cfg(test)]
-    FACE_TESTS.with(|n| n.set(n.get() + 1));
-    solidcraft_doc::appearance::face_index_at(b, p).is_some()
+/// The faces under one call's points ([`solidcraft_doc::appearance::face_index_at`]), each asked
+/// once. The first question about a body asks the kernel for every point the call may ask of it
+/// together, since a question of its own for each reads the whole body each time (#44782). Only
+/// while the bodies stay as they are.
+#[derive(Default)]
+struct FacesUnder {
+    /// The points to come that name a body, by the body's name.
+    on: std::collections::HashMap<String, Vec<Vec3>>,
+    /// The points to come that name none: each may be asked of any body it is near.
+    anywhere: Vec<Vec3>,
+    /// The answers, by body name and the point's bits.
+    found: std::collections::HashMap<String, std::collections::HashMap<[u64; 3], Option<usize>>>,
+}
+
+impl FacesUnder {
+    /// Notes that the call will ask about `p` on `body`, the one it names, if there is one.
+    fn expect_on(&mut self, body: Option<&solidcraft_doc::ModelBody>, p: Vec3) {
+        if let Some(b) = body {
+            self.on.entry(b.name.clone()).or_default().push(p);
+        }
+    }
+
+    /// The face of `b` at `p`, as a pick takes it.
+    fn index(&mut self, b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<usize> {
+        let bits = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        if let Some(found) = self.found.get_mut(&b.name) {
+            return *found.entry(bits(p)).or_insert_with(|| solidcraft_doc::appearance::face_index_at(b, p));
+        }
+        let mut points = vec![p];
+        points.extend(self.on.remove(&b.name).unwrap_or_default());
+        // (a mesh is asked point by point anyway, and a body whose box is not known only for `p`)
+        if !b.body.is_mesh()
+            && !self.anywhere.is_empty()
+            && let Some(Some(near)) = pick_reach(std::slice::from_ref(b)).first()
+        {
+            points.extend(self.anywhere.iter().copied().filter(|q| near.contains(*q)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        // (one the kernel would refuse is asked only if the call comes to it)
+        points.retain(|q| q.is_finite() && seen.insert(bits(*q)));
+        let faces = solidcraft_doc::appearance::face_indices_at(b, &points);
+        let found = self.found.entry(b.name.clone()).or_default();
+        found.extend(points.into_iter().map(bits).zip(faces));
+        *found.entry(bits(p)).or_insert_with(|| solidcraft_doc::appearance::face_index_at(b, p))
+    }
+
+    /// Whether `b` has a face at `p`, as a pick takes it.
+    fn has(&mut self, b: &solidcraft_doc::ModelBody, p: Vec3) -> bool {
+        #[cfg(test)]
+        FACE_TESTS.with(|n| n.set(n.get() + 1));
+        self.index(b, p).is_some()
+    }
 }
 
 /// Each body's exact box grown by twice its pick tolerance; `None` when the box is not known. The
@@ -2002,13 +2066,19 @@ fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geo
 }
 
 /// The body with a face at `p` nearest to it, the first of them on a tie. Only a body whose
-/// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested.
-fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
+/// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested; `has_face` tells
+/// whether one has a face at `p`.
+fn body_at_by(
+    bodies: &[solidcraft_doc::ModelBody],
+    reach: &[Option<solidcraft_geom::Aabb3>],
+    p: Vec3,
+    mut has_face: impl FnMut(&solidcraft_doc::ModelBody) -> bool,
+) -> Option<String> {
     let near = |i: usize| !p.is_finite() || reach.get(i).copied().flatten().is_none_or(|bb| bb.contains(p));
     bodies
         .iter()
         .enumerate()
-        .filter(|&(i, b)| near(i) && face_at(b, p))
+        .filter(|&(i, b)| near(i) && has_face(b))
         .map(|(_, b)| b)
         .min_by(|a, b| dist_to(a, p).total_cmp(&dist_to(b, p)))
         .map(|b| b.name.clone())
@@ -2493,6 +2563,10 @@ mod appearance_pick_tests {
             .map(|b| b.name.clone())
     }
 
+    fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: Vec3) -> Option<String> {
+        body_at_by(bodies, reach, p, |b| FacesUnder::default().has(b, p))
+    }
+
     fn face_tests() -> u64 {
         FACE_TESTS.with(std::cell::Cell::get)
     }
@@ -2559,6 +2633,100 @@ mod appearance_pick_tests {
         let tested = face_tests() - before;
         let every = (points.len() * st.bodies.len()) as u64;
         assert!(tested * 3 < every, "{tested} face tests against {every} for every body");
+    }
+
+    /// A plate `cols` x `rows` holes of radius 1.2, 5 apart, 4 thick; and a point on each wall.
+    fn drilled(cols: u32, rows: u32) -> (Session, Vec<[f64; 3]>) {
+        let mut s = Session::default();
+        let size = |n: u32| 5.0 * f64::from(n);
+        run(&mut s, "solid.box", json!({"length": size(cols), "width": size(rows), "height": 4, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1.2, "height": 8, "base": [2.5, 2.5, -2], "body_name": "Drill"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Drill"], "dir1": [1, 0, 0], "count1": cols, "spacing1": 5, "dir2": [0, 1, 0], "count2": rows, "spacing2": 5}),
+        );
+        let st = s.model.state();
+        let drills: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).filter(|n| n != "Plate").collect();
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": drills, "operation": "cut"}));
+        let walls = (0..rows).flat_map(|j| (0..cols).map(move |i| [size(i) + 3.7, size(j) + 2.5, 1.5])).collect();
+        (s, walls)
+    }
+
+    fn plate_colors(s: &Session) -> Vec<(usize, String)> {
+        let st = s.model.state();
+        let mut shown: Vec<_> = s.doc.face_colors(st.body("Plate").unwrap()).into_iter().map(|(f, l)| (f, l.hex())).collect();
+        shown.sort_unstable();
+        shown
+    }
+
+    /// #44782: coloring every hole wall of a plate in one call works each face's box out a few
+    /// times at most, however many walls are picked, and not once a pick: with 6 and with 24
+    /// walls. The faces colored are those one call per wall colors, whether the picks name the
+    /// plate or not, and clearing them in one call clears them all.
+    #[test]
+    fn coloring_many_walls_in_one_call_boxes_each_face_once() {
+        for (cols, rows) in [(3, 2), (6, 4)] {
+            let (mut one, walls) = drilled(cols, rows);
+            let (mut each, _) = drilled(cols, rows);
+            let st = one.model.state();
+            let plate = &st.body("Plate").unwrap().body;
+            assert_eq!(plate.face_count(), walls.len() + 6);
+            plate.release_kernel_form();
+            let before = plate.face_boxes_made();
+            run(&mut one, "appearance.assign", json!({"faces": walls, "color": "#3070c0"}));
+            let (after, every) = (plate.face_boxes_made(), plate.face_count() as u64);
+            assert!(after >= every, "the picks were asked of this body: {after} boxes");
+            assert!(after <= before + 3 * every, "{before}, then {after} boxes of {every} faces for {} picks", walls.len());
+            for wall in &walls {
+                run(&mut each, "appearance.assign", json!({"faces": [wall], "body": "Plate", "color": "#3070c0"}));
+            }
+            let colored = plate_colors(&one);
+            assert_eq!(colored.len(), walls.len());
+            assert_eq!(colored, plate_colors(&each));
+            // the same call again finds every wall shown so already, and changes nothing
+            let kept = one.doc.appearances.faces.clone();
+            assert_eq!(kept.len(), walls.len());
+            run(&mut one, "appearance.assign", json!({"faces": walls, "color": "#3070c0"}));
+            assert_eq!(one.doc.appearances.faces, kept);
+            run(&mut one, "appearance.assign", json!({"faces": walls, "body": "Plate"}));
+            assert!(plate_colors(&one).is_empty());
+        }
+    }
+
+    /// Faces asked together are those asked alone: on walls, the top, an edge and a corner, near
+    /// and off the plate, twice the same point, and one that is not finite.
+    #[test]
+    fn faces_under_many_points_are_those_under_each() {
+        let (s, walls) = drilled(3, 2);
+        let st = s.model.state();
+        let plate = st.body("Plate").unwrap();
+        let mut points: Vec<Vec3> = walls.iter().map(|w| Vec3::from(*w)).collect();
+        for at in [
+            [5.0, 5.0, 4.0],
+            [3.7, 2.5, 4.0],
+            [0.0, 0.0, 0.0],
+            [15.0, 6.0, 4.0],
+            [5.0, 5.0, 4.3],
+            [2.5, 2.5, 2.0],
+            [5.0, 5.0, 60.0],
+            [5.0, 5.0, 4.0],
+            [f64::NAN, 1.0, 1.0],
+        ] {
+            points.push(at.into());
+        }
+        let alone: Vec<_> = points.iter().map(|p| solidcraft_doc::appearance::face_index_at(plate, *p)).collect();
+        assert_eq!(solidcraft_doc::appearance::face_indices_at(plate, &points), alone);
+        let mut under = FacesUnder::default();
+        for (i, p) in points.iter().enumerate() {
+            if i.is_multiple_of(2) {
+                under.expect_on(Some(plate), *p);
+            } else {
+                under.anywhere.push(*p);
+            }
+        }
+        let asked: Vec<_> = points.iter().map(|p| under.index(plate, *p)).collect();
+        assert_eq!(asked, alone);
     }
 }
 

@@ -2445,7 +2445,9 @@ impl Body {
     /// distances within `reach` therefore reads what [`Body::face_distances`] gives face by face,
     /// including each point's nearest face whenever that distance is within `reach`.
     ///
-    /// The whole pass is one kernel call, where [`Body::face_distances`] is one call per face.
+    /// The whole pass is one kernel call, where [`Body::face_distances`] is one call per face. The
+    /// body keeps its faces' boxes for the next pass, so asking point after point works each out
+    /// once, not once a point (solidcraft#44782).
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a `reach`
@@ -2463,8 +2465,11 @@ impl Body {
             .iter()
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
-        with_body("face_distances_within", self, |k, b| {
-            q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        let id = BrepId::from_index(0);
+        self.with_face_boxes(|boxes| {
+            with_body("face_distances_within", self, |k, b| {
+                q::faces_closest_distances_kept(k, b, id, &faces, &points, reach, boxes)
+            })
         })
     }
 

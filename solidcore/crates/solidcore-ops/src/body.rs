@@ -18,6 +18,7 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::KeptFaceCaches;
+use solidcore::query::face_boxes::FaceBoxes;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -50,8 +51,13 @@ use crate::{Error, Result};
 /// Beside the B-rep it may hold the proof that the B-rep is valid and faces out ([`Outward`]),
 /// made on that very B-rep and dropped by any mutable access to it ([`BodyGuard`]): a proof
 /// cannot outlive a change of the body it proves (#14830).
+///
+/// Under a lock of their own, held only to take them out and to put them back, are its faces'
+/// boxes for the closest-point passes ([`FaceBoxes`], `with_face_boxes`). They need not be
+/// dropped with the proof: each pass checks them against the B-rep's own write stamps, so no
+/// change of the B-rep, nor another put in its place, keeps one.
 #[derive(Debug)]
-pub struct Body(Mutex<Held>);
+pub struct Body(Mutex<Held>, Mutex<FaceBoxes>);
 
 /// What a [`Body`]'s lock holds: the B-rep, and its proof while nothing has changed it, or the
 /// template a kernel constructor built it from while nothing has changed it (#14830: proved
@@ -646,6 +652,32 @@ impl Body {
 }
 
 impl Body {
+    /// A body that holds `held`, with no face boxes kept yet.
+    fn of(held: Held) -> Body {
+        Body(Mutex::new(held), Mutex::default())
+    }
+
+    /// `f` with the boxes this body keeps of its faces, for a pass that asks for them
+    /// ([`solidcore::query::api_queries::faces_closest_distances_kept`]). No lock is held while it
+    /// runs: a pass on another thread, or one from inside this one, starts with none kept, and
+    /// the last to end leaves its own.
+    pub(crate) fn with_face_boxes<T>(&self, f: impl FnOnce(&mut FaceBoxes) -> T) -> T {
+        let kept = || self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut boxes = std::mem::take(&mut *kept());
+        let answer = f(&mut boxes);
+        *kept() = boxes;
+        answer
+    }
+
+    /// How many boxes of its faces the body's closest-point passes
+    /// ([`Body::face_distances_within`]) have worked out: what a test counts their work by. No
+    /// result reads it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn face_boxes_made(&self) -> u64 {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).made()
+    }
+
     /// A body the kernel made.
     #[must_use]
     pub fn new(b: Brep) -> Body {
@@ -655,14 +687,14 @@ impl Body {
     /// A body with the proof [`finish_proved`] made on it, if any.
     #[must_use]
     pub fn held(brep: Brep, outward: Option<Outward>) -> Body {
-        Body(Mutex::new(Held {
+        Body::of(Held {
             brep,
             outward,
             primitive: None,
             trusted_record: false,
             rays: None,
             edits: 0,
-        }))
+        })
     }
 
     /// A body a kernel constructor has just built from `t`, unproved: an operation that first
@@ -670,14 +702,14 @@ impl Body {
     /// is never proved.
     #[must_use]
     pub(crate) fn primitive(brep: Brep, t: Template) -> Body {
-        Body(Mutex::new(Held {
+        Body::of(Held {
             brep,
             outward: None,
             primitive: Some(t),
             trusted_record: false,
             rays: None,
             edits: 0,
-        }))
+        })
     }
 
     /// The kernel's body, locked. A body an earlier panic left unfinished is still handed out;
@@ -832,14 +864,14 @@ impl Body {
                 )))
             })?
             .ok_or(Error::Exception)?;
-        let copy = Body(Mutex::new(Held {
+        let copy = Body::of(Held {
             brep,
             outward,
             primitive,
             trusted_record,
             rays: None,
             edits: 0,
-        }));
+        });
         Ok((copy, edits))
     }
 

@@ -1429,6 +1429,10 @@ mod tests {
             assert!(on > 20 && within > on && within < pts.len(), "answers_to {answers_to}: {on} on a face, {within} within reach");
             let made = held.held_record_reads().is_some_and(|(made, _)| made);
             assert_eq!(made, answers_to.is_finite(), "answers_to {answers_to}: {:?}", record_reads().sites);
+            // The nearest face however far, all points together and each alone (#44782).
+            let nearest: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.nearest_face(*p)).collect();
+            assert_eq!(held.nearest_faces(&pts), nearest, "answers_to {answers_to}");
+            assert!(nearest.iter().all(Option::is_some), "answers_to {answers_to}");
         }
     }
 
