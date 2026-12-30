@@ -166,7 +166,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
             link_folders(app, ui);
-            saved_model_compression_row(app, ui, labels);
+            saved_model_rows(app, ui, labels);
             ui.horizontal(|ui| {
                 let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
                 let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
@@ -361,14 +361,29 @@ fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// "Saved model compression": how hard a save compresses the saved model (#19988). An
-/// organization's `SavedModelCompression` policy sets it; a pick in the locked row changes nothing.
-fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
+/// Where saves keep the model and how hard they compress it. An organization's
+/// `SavedModelCompression` policy can lock compression.
+fn saved_model_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     let t = Tokens::get();
     let locked = app.policy.locks("saved_model_compression");
     // The label and its help icon are wider than the page's label column: this row's is wider,
     // so the label is not cut short.
     ui_kit::settings_form(ui, labels + t.space_24 * 2.0, |ui| {
+        if preferred_model_location(app).is_some() {
+            ui_kit::settings_row_help(ui, tr!(app, "prefs.saved_model_location"), tr!(app, "prefs.saved_model_location_tip"), |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 8.0 + t.space_8, |ui| {
+                    let mut selected = usize::from(app.preferences.saved_model_local);
+                    let options = [tr!(app, "prefs.saved_model_location.file"), tr!(app, "prefs.saved_model_location.local")];
+                    let response = ui_kit::dropdown(ui, "pref_saved_model_location", &mut selected, &options);
+                    crate::scenario::publish_target("prefs:saved_model_local", response.rect);
+                    app.preferences.saved_model_local = selected == 1;
+                });
+            });
+            ui_kit::settings_row_help(ui, tr!(app, "prefs.design_cache_mib"), tr!(app, "prefs.design_cache_mib_tip"), |ui| {
+                let response = ui_kit::settings_whole_number(ui, &mut app.preferences.design_cache_mib, DESIGN_CACHE_MIB);
+                crate::scenario::publish_target("prefs:design_cache_mib", response.rect);
+            });
+        }
         ui_kit::settings_row_help(ui, tr!(app, "prefs.saved_model_compression"), tr!(app, "prefs.saved_model_compression_tip"), |ui| {
             crate::policy::row(ui, locked, |ui| {
                 ui_kit::settings_control_width(ui, t.space_24 * 8.0 + t.space_8, |ui| {

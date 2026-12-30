@@ -231,7 +231,9 @@ pub(crate) fn split_all(app: &mut SolveApp) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        let _ = app.run("file.save_as", json!({"path": path}));
+        let mut params = json!({"path": path});
+        crate::save_job::apply_model_location(&mut params, &app.session, crate::prefs::preferred_model_location(app));
+        let _ = app.run("file.save_as", params);
     });
 }
 

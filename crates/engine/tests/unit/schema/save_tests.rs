@@ -10,8 +10,20 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let keys =
-        ["also_export", "cache", "cache_level", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
+    let keys = [
+        "also_export",
+        "cache",
+        "cache_level",
+        "cache_location",
+        "compression",
+        "format",
+        "linked_bodies",
+        "overwrite",
+        "path",
+        "preview",
+        "sign",
+        "signing_key",
+    ];
     assert_keys(input_schema_for::<SaveParams>(), &keys);
     assert_keys(input_schema_for::<SaveAsParams>(), &keys);
 }
@@ -93,6 +105,9 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"format": "json", "compression": "compact"}), true),
             (json!({"format": "xml"}), false),
             (json!({"compression": "max"}), false),
+            (json!({"cache_location": "local"}), true),
+            (json!({"cache_location": "file"}), true),
+            (json!({"cache_location": "other"}), false),
             (json!({"cache_level": 1}), true),
             (json!({"cache_level": 9}), true),
             (json!({"cache_level": 0}), false),

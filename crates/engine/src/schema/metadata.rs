@@ -26,13 +26,15 @@ pub struct MetadataResult {
 #[schemars(deny_unknown_fields)]
 pub struct MetadataSetParams {
     /// The property to set: one of SolidCraft's keys (the ones `document.metadata`'s
-    /// `properties` lists), which take text, or another tool's reverse-DNS key such as
+    /// `properties` lists), a save option (`cache_location`, `cache_level`, `also_export`),
+    /// or another tool's reverse-DNS key such as
     /// `com.example.tool`, which takes an object. `bom_type` is a component's property and is
     /// refused here. Needs `value`; not with `values`.
     #[serde(default)]
     pub key: Option<String>,
-    /// The value for `key`: text for SolidCraft's keys, an object for another tool's. `""` or
-    /// null removes the key. Required with `key`.
+    /// Use file or local for `cache_location`, 1 to 9 for `cache_level`, a list of formats
+    /// for `also_export`, text for text properties or an object for another tool's key.
+    /// Null removes the key. Required with `key`.
     #[serde(default)]
     #[schemars(with = "Value")]
     pub value: Option<Value>,

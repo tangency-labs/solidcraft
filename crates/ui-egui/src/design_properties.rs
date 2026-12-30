@@ -21,7 +21,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
+use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, CACHE_LEVEL, CACHE_LOCATION, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
@@ -44,6 +44,9 @@ pub struct DesignProperties {
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
+    /// Where this design keeps its model. `None` follows Preferences.
+    opened_location: Option<&'static str>,
+    location: Option<&'static str>,
     /// The design's own saved-model level when the window opened; `None` when it has none and
     /// saves as Preferences says.
     pub opened_level: Option<u8>,
@@ -56,9 +59,8 @@ pub struct DesignProperties {
     pub also: [bool; 3],
     /// The last refusal from `document.metadata.set` or `component.metadata.set`.
     pub error: Option<String>,
-    /// What the fields, the level and the formats were when OK was refused: `error` stays only
-    /// while they still are.
-    refused: Option<(Vec<String>, Option<u8>, [bool; 3])>,
+    /// A refusal applies only while the edits are unchanged.
+    refused: Option<(Vec<String>, Option<&'static str>, Option<u8>, [bool; 3])>,
 }
 
 /// Whose properties the window edits: the design's, or one component's part properties.
@@ -72,6 +74,7 @@ impl DesignProperties {
     pub fn new(app: &SolveApp) -> Self {
         let m = &app.session.doc.metadata;
         let opened: Vec<String> = keys(Owner::Design).map(|k| m.text(k.name).unwrap_or_default().to_string()).collect();
+        let opened_location = m.cache_location();
         let opened_level = m.cache_level();
         let saved = m.also_export();
         let opened_also = ALSO_EXPORT_FORMATS.map(|f| saved.contains(&f));
@@ -79,6 +82,8 @@ impl DesignProperties {
             target: Target::Design,
             fields: opened.clone(),
             opened,
+            opened_location,
+            location: opened_location,
             opened_level,
             level: opened_level,
             opened_also,
@@ -95,7 +100,7 @@ impl DesignProperties {
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some((self.fields.clone(), self.level, self.also));
+        self.refused = Some((self.fields.clone(), self.location, self.level, self.also));
         self.error = Some(error);
     }
 
@@ -114,6 +119,9 @@ impl DesignProperties {
             .filter(|(_, (was, now))| was != now)
             .map(|(k, (_, now))| (k.name.to_string(), Value::String(now.clone())))
             .collect();
+        if self.location != self.opened_location {
+            values.insert(CACHE_LOCATION.to_string(), self.location.map_or(Value::Null, Value::from));
+        }
         if self.level != self.opened_level {
             values.insert(CACHE_LEVEL.to_string(), self.level.map_or(Value::Null, Value::from));
         }
@@ -141,6 +149,8 @@ pub fn open_component(app: &mut SolveApp, id: u64) {
         target: Target::Component { id, name },
         fields: opened.clone(),
         opened,
+        opened_location: None,
+        location: None,
         opened_level: None,
         level: None,
         opened_also: [false; 3],
@@ -176,6 +186,21 @@ fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
 fn preview(v: &Value) -> String {
     let text = serde_json::to_string(v).unwrap_or_default();
     if text.chars().count() <= PREVIEW_CHARS { text } else { format!("{}…", text.chars().take(PREVIEW_CHARS).collect::<String>()) }
+}
+
+/// The default displays the current preference, but choosing it removes the override.
+fn location_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
+    let file = tr!(app, "prefs.saved_model_location.file");
+    let local = tr!(app, "prefs.saved_model_location.local");
+    let follows = if app.preferences.saved_model_local { local } else { file };
+    let default = tr!("ui.design_properties.compression_default", choice = follows);
+    let locations = [None, Some("file"), Some("local")];
+    let mut selected = locations.iter().position(|location| *location == d.location).unwrap_or(0);
+    ui_kit::row(ui, tr!(app, "prefs.saved_model_location"), |ui| {
+        ui_kit::dropdown(ui, "sc_design_properties_location", &mut selected, &[&default, file, local])
+    })
+    .backing_on_hover_text(tr!(app, "ui.design_properties.location_tip"));
+    d.location = locations.get(selected).copied().flatten();
 }
 
 /// The "Saved model compression" row (#19988): the design's own level by the names Preferences
@@ -232,7 +257,10 @@ fn also_save_rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|(fields, level, also)| *fields != d.fields || *level != d.level || *also != d.also) {
+    if d.refused
+        .as_ref()
+        .is_some_and(|(fields, location, level, also)| *fields != d.fields || *location != d.location || *level != d.level || *also != d.also)
+    {
         d.error = None;
         d.refused = None;
     }
@@ -294,6 +322,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+            if crate::prefs::preferred_model_location(app).is_some() {
+                location_row(app, ui, &mut d);
+            }
             compression_row(app, ui, &mut d);
             also_save_rows(app, ui, &mut d);
             let others: Vec<(&String, &Value)> = metadata.others().collect();
@@ -1671,6 +1702,26 @@ mod tests {
         let m = &h.app.session.doc.metadata;
         assert_eq!((m.text("material"), m.text("finish")), (Some("5052-H32, 0.090 in"), Some("Powder coat, RAL 9005, matt")));
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
+    #[test]
+    fn the_window_sets_and_clears_the_designs_saved_model_location() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        for (from, to, result) in [
+            ("Default (On this computer)", "In design file", Some("file")),
+            ("In design file", "On this computer", Some("local")),
+            ("On this computer", "Default (On this computer)", None),
+        ] {
+            crate::design_properties::open(&mut h.app);
+            h.frames(2);
+            h.step(&json!({"widget": from})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": to})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert_eq!(h.app.session.doc.metadata.cache_location(), result);
+        }
     }
 
     /// #19988: the design's own saved-model level is a row of the window. It reads "Default (…)"

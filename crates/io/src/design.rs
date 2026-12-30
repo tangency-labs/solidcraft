@@ -1526,6 +1526,15 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| (model, standing))
     }
 
+    /// The same key material as [`DesignFile::content`] for the container just saved.
+    /// Signed designs always rebuild. Their signatures do not cover the evaluated model.
+    pub fn saved_content(&mut self, doc: &Document) -> Option<String> {
+        if self.has_provenance() || self.has_model_cache() {
+            return None;
+        }
+        Some(content_digest(&self.content_digest().ok()?, doc))
+    }
+
     /// What this container's design is read from, as a digest: `document.json` and every other
     /// part by name and content, but the caches (`cache/`) and the blobs, which the parts name by
     /// the SHA-256 of their bytes and which reading checks against it. An imported file is not

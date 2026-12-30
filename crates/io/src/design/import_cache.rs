@@ -107,6 +107,17 @@ impl ImportCache {
         Self { directory, budget: IMPORT_CACHE_BYTES, keep_other_builds: false }
     }
 
+    /// Size of this store only. Larger stores can hold proportionally more designs too.
+    #[must_use]
+    pub fn with_budget_mib(mut self, mib: u32) -> Self {
+        self.budget = u64::from(mib.clamp(1, 65_536)) << 20;
+        self
+    }
+
+    fn entry_limit(&self) -> usize {
+        (MAX_ENTRIES as u64 * self.budget / IMPORT_CACHE_BYTES).max(MAX_ENTRIES as u64) as usize
+    }
+
     /// Keep entries written by other builds (only evicting them under the size/count budget):
     /// for cross-build stores such as `opened-designs`, whose keys exclude the build identity
     /// ([`Self::design_key`]) and whose entries are still read across updates ([`Self::read_design`]).
@@ -142,9 +153,9 @@ impl ImportCache {
 
     /// The key of the model this build evaluated for the design read from `content`
     /// ([`crate::DesignFile::content`]: what its file holds and the format this build read it as)
-    /// opened from `file`: what an open that had to rebuild the design keeps, so the next
-    /// open of the same design in this build takes it instead of rebuilding again. The file's path
-    /// is part of it (a design may read files beside it, a font), as are the cache's format and
+    /// opened from `file`. A design may read files beside it (a font), so the caller passes
+    /// an empty path only for a model shared across folders for a self-contained design.
+    /// The key includes the cache's format and
     /// the kernel by name ([`native_cache::kept_identity`]): never the build's version, commit or
     /// source, so a later build takes it as it takes a design's own saved model.
     pub fn design_key(content: &str, file: &str) -> String {
@@ -348,9 +359,9 @@ impl ImportCache {
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
             return Err(invalid("import cache entry is not a regular file"));
         }
-        self.prune(bytes.len() as u64, MAX_ENTRIES - 1)?;
+        self.prune(bytes.len() as u64, self.entry_limit() - 1)?;
         crate::write_atomic(&path, &bytes, false).map_err(invalid)?;
-        self.prune(0, MAX_ENTRIES)
+        self.prune(0, self.entry_limit())
     }
 
     /// [`Self::write`], once `finish` has completed the model (SMLib's check of an import's parts,
@@ -366,6 +377,7 @@ impl ImportCache {
     ) {
         let Some(path) = self.path(&key) else { return };
         let cache = self.clone();
+        let level = ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get());
         let done = std::sync::Arc::new(Done::default());
         let finished = Finished(done.clone());
         let write = move || {
@@ -376,7 +388,7 @@ impl ImportCache {
                 return;
             }
             warm_model_measures(&model.bodies);
-            if let Err(e) = cache.write(&key, &doc, &model, &reply) {
+            if let Err(e) = with_saved_model_level(level, || cache.write(&key, &doc, &model, &reply)) {
                 log::info!("import was not cached: {e}");
             }
         };
@@ -656,6 +668,16 @@ mod tests {
 
     fn step_with_timestamp(ts: &str) -> Vec<u8> {
         [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[test]
+    fn the_design_cache_budget_does_not_change_the_import_store() {
+        let imports = ImportCache::new(PathBuf::from("imports"));
+        let designs = imports.within("opened-designs").with_budget_mib(2048);
+        assert_eq!(designs.budget, 2048 << 20);
+        assert_eq!(designs.entry_limit(), 2000);
+        assert_eq!(imports.budget, IMPORT_CACHE_BYTES);
+        assert_eq!(imports.entry_limit(), MAX_ENTRIES);
     }
 
     #[test]

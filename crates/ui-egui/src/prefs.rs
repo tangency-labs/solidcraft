@@ -1168,6 +1168,16 @@ pub const DEFAULT_STEP_MB: u64 = solidcraft_engine::io::limits::FileLimits::DEFA
 /// The default largest design file, in MB (`solidcraft_io::MAX_DESIGN_BYTES`).
 pub const DEFAULT_DESIGN_MB: u64 = solidcraft_engine::io::limits::FileLimits::DEFAULT.design / solidcraft_engine::io::limits::MB;
 
+const DESIGN_CACHE_MIB: std::ops::RangeInclusive<u32> = 1..=65_536;
+
+/// A host saves its own files and has no desktop store for evaluated models.
+pub(crate) fn preferred_model_location(app: &SolveApp) -> Option<&'static str> {
+    if cfg!(target_arch = "wasm32") || app.services.persist_design.is_some() {
+        return None;
+    }
+    Some(if app.preferences.saved_model_local { "local" } else { "file" })
+}
+
 /// The file size limits the preferences ask for (Preferences › General › File size limits),
 /// brought into range.
 pub fn file_limits(p: &Prefs) -> solidcraft_engine::io::limits::FileLimits {
@@ -1177,6 +1187,8 @@ pub fn file_limits(p: &Prefs) -> solidcraft_engine::io::limits::FileLimits {
 /// Every read from now on uses the preferred file size limits (unless `--max-file-size` gave
 /// this run its own). The browser keeps its defaults.
 pub fn apply_file_limits(p: &Prefs) {
+    #[cfg(not(target_arch = "wasm32"))]
+    solidcraft_engine::set_design_cache_mib(p.design_cache_mib);
     if solidcraft_engine::io::limits::ADJUSTABLE
         && let Err(e) = solidcraft_engine::io::limits::set_preferred(file_limits(p))
     {
@@ -5023,6 +5035,9 @@ fn limit_disabled_plugins(mut p: Prefs) -> Prefs {
     let mb = solidcraft_engine::io::limits::MB;
     (p.max_step_file_mb, p.max_design_file_mb) =
         if solidcraft_engine::io::limits::ADJUSTABLE { (limits.step / mb, limits.design / mb) } else { (DEFAULT_STEP_MB, DEFAULT_DESIGN_MB) };
+    if !accepted::design_cache_mib(&p) {
+        p.design_cache_mib = Prefs::default().design_cache_mib;
+    }
     // A hand-edited largest sketch out of range reads as the default (#10874).
     if !accepted::max_sketch_points(&p) {
         p.max_sketch_points = Prefs::default().max_sketch_points;
@@ -5510,6 +5525,9 @@ fn prepare_preferences(
                 return Err("`background_shader_pictures` cannot choose a picture while file access is confined".into());
             }
         }
+    }
+    if !accepted::design_cache_mib(&new) {
+        return Err("`design_cache_mib` must be 1…65536".into());
     }
     if new.max_step_file_mb != app.preferences.max_step_file_mb || new.max_design_file_mb != app.preferences.max_design_file_mb {
         let mb = solidcraft_engine::io::limits::MB;
@@ -8569,6 +8587,34 @@ mod tests {
         h.app.prefs_window.shell.filter = "Mass decimals".into();
         h.frames(5);
         assert_eq!((h.app.preferences.mass_unit.as_str(), h.app.preferences.mass_decimals), ("lb", 8), "the page keeps 8 decimals");
+    }
+
+    #[test]
+    fn saved_model_location_and_local_cache_size_follow_general_preferences() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", json!({"language": "en", "open": "General"}));
+        assert!(h.app.preferences.saved_model_local);
+        assert_eq!(h.app.preferences.design_cache_mib, 512);
+        h.app.prefs_window.shell.filter = "Saved model location".into();
+        h.frames(5);
+        super::reveal_preference(&mut h, "prefs:saved_model_local");
+        h.step(&json!({"click":{"handle":"prefs:saved_model_local"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"widget": "In design file"})).unwrap();
+        assert!(!h.app.preferences.saved_model_local);
+        let out = h.call("ui.prefs", json!({"design_cache_mib": 4096}));
+        assert_eq!(out["result"]["design_cache_mib"], 4096);
+        assert_eq!(out["result"]["saved_model_local"], false);
+        for bad in [0, 65537] {
+            assert_eq!(h.call("ui.prefs", json!({"design_cache_mib": bad}))["ok"], false);
+            assert_eq!(h.app.preferences.design_cache_mib, 4096);
+            assert_eq!(super::lenient(&json!({"design_cache_mib": bad})).design_cache_mib, 512);
+        }
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert!(h.app.preferences.saved_model_local);
+        assert_eq!(h.app.preferences.design_cache_mib, 512);
+        h.call("ui.prefs", json!({"button": "cancel"}));
     }
 
     /// #19988: "Saved model compression" is a row of General, Files, Balanced by default; the

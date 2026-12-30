@@ -145,6 +145,10 @@ pub const CACHE_LEVEL: &str = "cache_level";
 /// The levels [`CACHE_LEVEL`] takes: Deflate's, from fastest to smallest.
 pub const CACHE_LEVELS: std::ops::RangeInclusive<u8> = 1..=9;
 
+/// Where to keep this design's evaluated model (#42643). Without this property, a save
+/// follows the caller's default. The desktop, CLI and MCP tool keep the model locally.
+pub const CACHE_LOCATION: &str = "cache_location";
+
 /// The files every save of this design also writes beside it (Also save as STL, 3MF or STEP):
 /// a list of the formats in [`ALSO_EXPORT_FORMATS`], each once, in that order. Without it (or
 /// with an empty list) a save writes only the design, as before. A save that names its own
@@ -157,7 +161,7 @@ pub const ALSO_EXPORT_FORMATS: [&str; 3] = ["stl", "3mf", "step"];
 
 /// The properties only a design holds, none of them a row of [`KEYS`]:
 /// `component.metadata.set` refuses them.
-pub const DESIGN_ONLY: [&str; 2] = [CACHE_LEVEL, ALSO_EXPORT];
+pub const DESIGN_ONLY: [&str; 3] = [CACHE_LEVEL, CACHE_LOCATION, ALSO_EXPORT];
 
 /// Longest key, in bytes.
 pub const MAX_KEY_BYTES: usize = 128;
@@ -260,6 +264,14 @@ fn cache_level(value: Value) -> Result<Option<Value>> {
     match value.as_u64().and_then(|level| u8::try_from(level).ok()).filter(|level| CACHE_LEVELS.contains(level)) {
         Some(level) => Ok(Some(Value::from(level))),
         None => Err(invalid(format!("`{CACHE_LEVEL}` is a whole number from {} to {}", CACHE_LEVELS.start(), CACHE_LEVELS.end()))),
+    }
+}
+
+fn cache_location(value: &Value) -> Option<&'static str> {
+    match value.as_str()? {
+        "file" => Some("file"),
+        "local" => Some("local"),
+        _ => None,
     }
 }
 
@@ -372,6 +384,11 @@ impl Metadata {
         self.0.get(CACHE_LEVEL)?.as_u64().and_then(|level| u8::try_from(level).ok()).filter(|level| CACHE_LEVELS.contains(level))
     }
 
+    /// The design's choice of `file` or `local`. Keep an unknown value but use the default.
+    pub fn cache_location(&self) -> Option<&'static str> {
+        cache_location(self.0.get(CACHE_LOCATION)?)
+    }
+
     /// The formats every save of the design also writes beside it ([`ALSO_EXPORT`]), in
     /// [`ALSO_EXPORT_FORMATS`]' order: none when the key is missing or holds something else, and
     /// a word this build doesn't know is skipped (kept as it is).
@@ -436,6 +453,13 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
     }
     if owner == Owner::Design && key == CACHE_LEVEL {
         return cache_level(value);
+    }
+    if owner == Owner::Design && key == CACHE_LOCATION {
+        return match value {
+            Value::Null => Ok(None),
+            _ if cache_location(&value).is_some() => Ok(Some(value)),
+            _ => Err(invalid(format!("`{CACHE_LOCATION}` must be file or local"))),
+        };
     }
     if owner == Owner::Design && key == ALSO_EXPORT {
         return also_export(value);
@@ -736,6 +760,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_design_can_choose_where_to_keep_its_model() {
+        let mut m = Metadata::default();
+        assert_eq!(m.cache_location(), None);
+        for location in ["file", "local"] {
+            assert!(m.set(Design, CACHE_LOCATION, json!(location)).unwrap());
+            assert_eq!(m.cache_location(), Some(location));
+            assert!(!m.set(Design, CACHE_LOCATION, json!(location)).unwrap());
+            assert!(Metadata::default().set(Component, CACHE_LOCATION, json!(location)).is_err());
+        }
+        for bad in [json!(""), json!("cloud"), json!(false), json!(1), json!(["local"])] {
+            assert!(m.set(Design, CACHE_LOCATION, bad.clone()).is_err());
+            assert_eq!(m.cache_location(), Some("local"));
+            let other: Metadata = serde_json::from_value(json!({"cache_location": bad})).unwrap();
+            assert_eq!((other.cache_location(), other.get(CACHE_LOCATION)), (None, Some(&bad)));
+        }
+        assert!(m.set(Design, CACHE_LOCATION, Value::Null).unwrap());
+        assert!(m.is_empty());
+    }
+
+    #[test]
     fn the_limits_refuse_growth_but_let_an_oversized_file_shrink() {
         let mut m = Metadata::default();
         for i in 0..MAX_KEYS {
@@ -776,8 +820,8 @@ mod tests {
         let rows = "project, part_number, revision, author, organization, description, material, finish, license";
         assert_eq!(
             key_list(Design),
-            format!("{rows}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
-            "a design also takes its saved model level and its also-export formats"
+            format!("{rows}, {CACHE_LEVEL}, {CACHE_LOCATION}, {ALSO_EXPORT}"),
+            "a design also takes its saved model level, location and also-export formats"
         );
         assert_eq!(
             key_list(Component),
@@ -809,9 +853,9 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: SolidCraft's are project, part_number, revision, author, organization, \
-             description, material, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
+             description, material, finish, license, cache_level, cache_location, also_export; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`",
-            "the design's wording, with its saved model level and also-export formats"
+            "the design's wording, with its saved model level, location and also-export formats"
         );
         assert_eq!(
             refusal(Component, "colour"),

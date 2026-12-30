@@ -39,6 +39,10 @@ fn format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["container", "json"]})
 }
 
+fn cache_location_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "enum": ["file", "local", "auto"]})
+}
+
 fn cache_level_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "integer", "minimum": 1, "maximum": 9})
 }
@@ -78,8 +82,13 @@ pub struct SaveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "cache_level_schema")]
     pub cache_level: Option<Value>,
-    /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
-    /// true. Plain json has no room for it.
+    /// Where to keep the evaluated model for this save: in the file or in the local store.
+    /// Auto follows the design’s choice, then local. Omission follows the design, then file
+    /// for existing scripts. Only applies to containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_location_schema")]
+    pub cache_location: Option<String>,
+    /// Override the location. True embeds the model, false skips both copies.
     #[serde(default)]
     pub cache: Option<bool>,
     /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in
@@ -147,8 +156,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "cache_level_schema")]
     pub cache_level: Option<Value>,
-    /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
-    /// true. Plain json has no room for it.
+    /// Where to keep the evaluated model for this save: in the file or in the local store.
+    /// Auto follows the design’s choice, then local. Omission follows the design, then file
+    /// for existing scripts. Only applies to containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_location_schema")]
+    pub cache_location: Option<String>,
+    /// Override the location. True embeds the model, false skips both copies.
     #[serde(default)]
     pub cache: Option<bool>,
     /// Keep the bodies of linked designs (Insert Design) and linked STEP files (Insert STEP) in

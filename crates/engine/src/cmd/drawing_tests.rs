@@ -1586,6 +1586,7 @@ fn a_drawings_properties_follow_the_design_properties_rules() {
     let before = open_one(&s);
     for (id, p, says) in [
         ("drawing.properties.set", json!({"key": "bom_type", "value": "purchased"}), "component.metadata.set"),
+        ("drawing.properties.set", json!({"key": "cache_location", "value": "local"}), "document.metadata.set"),
         ("drawing.properties.set", json!({"key": "author"}), "`value` is required"),
         ("drawing.properties.set", json!({"values": {"author": 7}}), "author"),
         ("drawing.properties.remove", json!({"keys": [1]}), "list of keys"),

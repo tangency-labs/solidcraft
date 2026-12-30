@@ -204,12 +204,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
-    // The window's saves keep the bodies' display meshes, so a file browser can show the model
-    // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
-    // The window's saves compress the saved model at the design's own level, else as Preferences
-    // says, or as the organization's policy set that preference (#19988). An explicit
-    // `cache_level` wins. Nothing is shown.
-    window_defaults(&mut params, &app.session, app.preferences.saved_model_compression.level());
+    WindowDefaults::new(app).apply(&mut params, &app.session);
     if app.services.persist_design.is_some() {
         return match start_host(app, command, params, None, None) {
             Ok(()) => true,
@@ -479,19 +474,47 @@ fn report_off_screen(app: &mut SolveApp, command: &str, r: &Result<Value, String
     show_warning(app, r);
 }
 
-/// What a window save of `design` adds where the caller said nothing: the preview meshes, and the
-/// saved model compressed at the design's own level, else at `preferred`.
-fn window_defaults(params: &mut Value, design: &Session, preferred: u8) {
-    let level = solidcraft_engine::io::saved_model_level(None, design.doc.metadata.cache_level(), Some(preferred));
-    if let Some(given) = params.as_object_mut() {
-        given.entry("preview").or_insert(Value::Bool(true));
-        given.entry("cache_level").or_insert(Value::from(level));
+/// A save's explicit choice wins, then the design's, then Preferences. Supply only the
+/// preference the engine cannot know, and report whether to omit the automatic preview.
+pub(crate) fn apply_model_location(params: &mut Value, design: &Session, preferred: Option<&str>) -> bool {
+    let Some(given) = params.as_object_mut() else { return false };
+    if given.get("cache").and_then(Value::as_bool).is_some() {
+        return false;
+    }
+    if let Some(location) = given.get("cache_location").and_then(Value::as_str).or_else(|| design.doc.metadata.cache_location()) {
+        return location == "local";
+    }
+    let Some(location) = preferred else { return false };
+    given.insert("cache_location".into(), Value::from(location));
+    location == "local"
+}
+
+/// What Save and Save All add where the caller said nothing.
+struct WindowDefaults {
+    level: u8,
+    location: Option<&'static str>,
+}
+
+impl WindowDefaults {
+    fn new(app: &SolveApp) -> Self {
+        Self { level: app.preferences.saved_model_compression.level(), location: crate::prefs::preferred_model_location(app) }
+    }
+
+    fn apply(&self, params: &mut Value, design: &Session) {
+        let local = apply_model_location(params, design, self.location);
+        if let Some(given) = params.as_object_mut() {
+            // File browsers use the display meshes for a 3D preview (#19328). Leave them
+            // out too when keeping the model locally, unless requested explicitly.
+            given.entry("preview").or_insert(Value::Bool(!local));
+            let level = solidcraft_engine::io::saved_model_level(None, design.doc.metadata.cache_level(), Some(self.level));
+            given.entry("cache_level").or_insert(Value::from(level));
+        }
     }
 }
 
 /// Run the same host save as [`start`], applying window preview and compression defaults.
 pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut params: Value) -> Result<(), String> {
-    window_defaults(&mut params, &app.session, app.preferences.saved_model_compression.level());
+    WindowDefaults::new(app).apply(&mut params, &app.session);
     start_host(app, command, params, None, None)
 }
 
@@ -924,7 +947,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
         let original_name = target.copy.doc.name.clone();
         let original_revision = target.copy.revision;
         let mut params = params.clone();
-        window_defaults(&mut params, &target.copy, app.preferences.saved_model_compression.level());
+        WindowDefaults::new(app).apply(&mut params, &target.copy);
         match target.copy.prepare_host_save("file.save", &params) {
             Ok((value, bytes)) => {
                 let Some(path) = target.copy.path.clone() else {
@@ -994,8 +1017,8 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     let unlanded = land_behind(app);
     let mut params = crate::toolbar::provenance_params(app);
     crate::also_export::not_in_the_save(&mut params);
-    // Each design takes its own level (#39412), so the defaults are added per target.
-    let preferred = app.preferences.saved_model_compression.level();
+    // Each design takes its own level and location, so apply the defaults per target.
+    let defaults = WindowDefaults::new(app);
     let (targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
@@ -1030,7 +1053,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
                     continue;
                 }
                 let mut each = given.clone();
-                window_defaults(&mut each, &target.copy, preferred);
+                defaults.apply(&mut each, &target.copy);
                 let r = solidcraft_engine::doc::progress::watch(watching.clone(), || target.copy.execute("file.save", &each));
                 let cancelled = matches!(&r, Err(solidcraft_engine::EngineError::Cancelled(_)));
                 outcomes.push(SaveAllOutcome {
@@ -1063,7 +1086,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let mut errors = Vec::new();
         for mut target in targets {
             let mut each = params.clone();
-            window_defaults(&mut each, &target.copy, preferred);
+            defaults.apply(&mut each, &target.copy);
             match target.copy.execute("file.save", &each) {
                 Ok(_) => {
                     if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, target.uid, &target.document_id) {
@@ -1105,6 +1128,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let pending_paths: Vec<String> =
         app.host_saves.iter().flat_map(|s| [s.copy.path.clone(), s.original_path.clone()].into_iter().flatten()).collect();
     let keep_print_faces = app.preferences.keep_print_faces;
+    let location = crate::prefs::preferred_model_location(app);
     let params = crate::toolbar::provenance_params(app);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let label = crate::agent_label::name_in(language, "file.save");
@@ -1146,7 +1170,9 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                 }
                 session.keep_print_faces = keep_print_faces;
                 let previous_path = session.path.clone();
-                match session.execute("file.save", &params) {
+                let mut each = params.clone();
+                apply_model_location(&mut each, session, location);
+                match session.execute("file.save", &each) {
                     Ok(v) => {
                         session.echo(echo.clone());
                         if is_active {
@@ -1519,6 +1545,8 @@ mod tests {
         for (params, expected) in [(json!({"path": with_preview}), true), (json!({"path": without_preview, "preview": false}), false)] {
             assert!(super::start(&mut h.app, "file.save_as", params));
             let (_, bytes, done) = writes.borrow_mut().pop().unwrap();
+            let reader = solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert!(reader.has_model_cache(), "a browser host keeps the model in the file");
             let entry = b"cache/preview.bin";
             assert_eq!(bytes.windows(entry.len()).any(|name| name == entry), expected);
             done.send(Ok(())).unwrap();
@@ -1610,11 +1638,12 @@ mod tests {
         assert!(h.app.dialog.as_ref().unwrap().error.as_ref().unwrap().contains("file operation"));
     }
 
-    /// #19328: the window's saves keep the bodies' display meshes for file browsers (Quick
+    /// #19328: a save with an embedded model keeps the bodies' display meshes for file browsers (Quick
     /// Look's 3D view), deflated; a save that asks for no preview still leaves them out.
     #[test]
     fn saves_keep_display_meshes_for_file_browsers() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.saved_model_local = false;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.frames(2);
@@ -1633,12 +1662,49 @@ mod tests {
         assert!(!saved(&mut h, "Plain.sc", json!({"preview": false})));
     }
 
+    #[test]
+    fn window_saves_keep_local_models_and_automatic_previews_out_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let path = h.dir.join("Plate.sc");
+        let contents = || {
+            let parts = entries(&path);
+            assert!(parts.contains_key("document.json"));
+            (parts.contains_key("cache/bodies.bin"), parts.contains_key("cache/preview.bin"))
+        };
+        assert!(h.app.preferences.saved_model_local);
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        super::tick(&mut h.app, true);
+        assert_eq!(contents(), (false, false), "desktop saves omit the model and preview by default");
+        assert!(super::start(&mut h.app, "file.save", json!({"preview": true})));
+        super::tick(&mut h.app, true);
+        assert_eq!(contents(), (false, true), "an explicit preview wins");
+        h.app.preferences.saved_model_local = false;
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        super::tick(&mut h.app, true);
+        assert_eq!(contents(), (true, true), "the file preference restores the embedded model and preview");
+
+        for (preference, location, embedded) in [(true, "file", true), (false, "local", false)] {
+            h.app.preferences.saved_model_local = preference;
+            h.app.run("document.metadata.set", json!({"key": "cache_location", "value": location})).unwrap();
+            assert!(super::start_all(&mut h.app));
+            super::tick(&mut h.app, true);
+            assert_eq!(contents(), (embedded, embedded), "Save All follows the design's {location} choice");
+        }
+        assert!(super::start(&mut h.app, "file.save", json!({"cache": true})));
+        super::tick(&mut h.app, true);
+        assert_eq!(contents(), (true, true), "an explicit save can include the model for sharing");
+    }
+
     /// #19988: the window's saves compress the saved model as "Saved model compression" says, a
     /// `cache_level` given to the save wins over it, and no save says anything about compression.
     #[test]
     fn window_saves_compress_the_saved_model_as_the_preference_says() {
         use crate::prefs::SavedModelCompression as Compression;
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.saved_model_local = false;
         h.app.home.open = false;
         for i in 0..12 {
             h.app.run("solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"})).unwrap();
@@ -1678,6 +1744,7 @@ mod tests {
     fn save_all_compresses_the_saved_model_as_the_preference_says() {
         use crate::prefs::SavedModelCompression as Compression;
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.saved_model_local = false;
         h.app.home.open = false;
         for i in 0..12 {
             h.app.run("solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"})).unwrap();
@@ -2368,6 +2435,7 @@ mod tests {
     fn save_all_says_each_designs_save_warnings_by_name() {
         for window in [true, false] {
             let mut h = crate::scenario::Harness::new();
+            h.app.preferences.saved_model_local = false;
             h.app.home.open = false;
             h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
             h.app.run("file.save_as", json!({"path": h.dir.join("block.sc").to_string_lossy()})).unwrap();
@@ -2489,6 +2557,7 @@ mod tests {
     #[test]
     fn a_save_with_a_sketch_open_says_the_design_was_saved() {
         let mut h = crate::scenario::Harness::new();
+        h.app.preferences.saved_model_local = false;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();

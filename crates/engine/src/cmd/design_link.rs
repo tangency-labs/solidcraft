@@ -218,6 +218,20 @@ pub(super) fn rebase(link: &str, from: Option<&str>, to: &str) -> String {
     stored(Some(to), &resolve(from, link))
 }
 
+/// Only a design independent of its folder can take a model saved at a different path.
+/// Keep this in step with [`located`]. A sketch text can name a font through an expression.
+pub(super) fn folder_independent(doc: &Document) -> bool {
+    use solidcraft_doc::frame::MemberProfile;
+    doc.newer_file.is_none()
+        && doc.links.is_empty()
+        && !doc.drawings.iter().any(|d| d.sources.iter().any(|s| s.path.is_some()))
+        && !doc.features.iter().any(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.links.iter().any(|l| matches!(&l.source, LinkSource::Text { .. })),
+            FeatureKind::FrameMember { profile: MemberProfile::Custom { origin: Some(origin), .. }, .. } => origin.file_path.is_some(),
+            _ => false,
+        })
+}
+
 /// Every link path of `doc`, a design saved at `from`, made whole ([`map_paths`]).
 pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     let whole = mapped(doc, &|path: &str| {

@@ -466,6 +466,66 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
 }
 
 #[test]
+fn run_keeps_the_model_locally_by_default_and_can_override_the_design_for_one_save() {
+    let dir = Scratch::new();
+    let local = dir.0.join("local.sc");
+    let shared = dir.0.join("shared.sc");
+    let imports = dir.0.join("imports");
+    let has_model = |path: &Path| {
+        let archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let manifest = archive.index_for_name("cache/model.json").is_some();
+        assert_eq!(manifest, archive.index_for_name("cache/bodies.bin").is_some());
+        manifest
+    };
+    let mut save = cli();
+    save.env_remove("SOLIDCRAFT_NO_MODEL_CACHE").env("SOLIDCRAFT_IMPORT_CACHE_DIR", &imports);
+    json_output(save.arg("run").arg(dir.script()).arg("--save").arg(&local).output().unwrap());
+    assert!(!has_model(&local));
+    assert!(std::fs::read_dir(imports.join("opened-designs")).unwrap().any(|entry| has_model(&entry.unwrap().path())));
+    // An empty store has to rebuild from the saved timeline alone.
+    let mut reopen = cli();
+    reopen.env("SOLIDCRAFT_IMPORT_CACHE_DIR", dir.0.join("empty"));
+    let report = json_output(reopen.args(["run", "--embed-cache", "--in"]).arg(&local).arg("--save").arg(&shared).output().unwrap());
+    assert!((volume(&report) - 24.0).abs() < 1e-6);
+    assert!(has_model(&shared));
+
+    let portable = dir.0.join("portable.sc");
+    json_output(
+        cli()
+            .args(["exec", "--in"])
+            .arg(&local)
+            .arg("--save")
+            .arg(&portable)
+            .args(["document.metadata.set", r#"{"key":"cache_location","value":"file"}"#])
+            .output()
+            .unwrap(),
+    );
+    assert!(has_model(&portable));
+    let once = dir.0.join("once.sc");
+    json_output(cli().args(["run", "--no-cache"]).arg(&portable).arg("--save").arg(&once).output().unwrap());
+    assert!(!has_model(&once));
+    let again = dir.0.join("again.sc");
+    json_output(cli().arg("run").arg(&once).arg("--save").arg(&again).output().unwrap());
+    assert!(has_model(&again));
+}
+
+#[test]
+fn run_refuses_unused_or_conflicting_cache_options_before_running_the_script() {
+    let dir = Scratch::new();
+    let (script, output) = dir.saving_script();
+    for (options, why) in [
+        (&["--no-cache"][..], "--no-cache needs --save"),
+        (&["--embed-cache"][..], "--embed-cache needs --save"),
+        (&["--no-cache", "--embed-cache", "--save", "part.sc"][..], "choose only one"),
+    ] {
+        let refused = cli().current_dir(&dir.0).arg("run").arg(&script).args(options).output().unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(why));
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn cli_loads_both_design_encodings_by_contents() {
     let dir = Scratch::new();
     for extension in ["sc", "solidcraft", "json"] {

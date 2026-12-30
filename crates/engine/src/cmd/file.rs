@@ -189,7 +189,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
             "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
-            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
+            "cache_location?: file | local | auto (where to keep the evaluated model. auto follows the design, then local. Omitted: follow the design, then file for compatibility); ",
+            "cache?: bool (overrides cache_location: true embeds the model, false saves without either copy); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
@@ -209,7 +210,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: container|json (default: json for .json, otherwise container); ",
             "compression?: fast|compact (default: fast); ",
             "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
-            "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
+            "cache_location?: file | local | auto (where to keep the evaluated model. auto follows the design, then local. Omitted: follow the design, then file for compatibility); ",
+            "cache?: bool (overrides cache_location: true embeds the model, false saves without either copy); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
@@ -493,6 +495,11 @@ pub fn use_import_cache_dir(dir: std::path::PathBuf) {
 }
 
 pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
+    cache_under(crate::recovery::data_dir)
+}
+
+/// Both stores honour the same explicit directory, including the test harness's.
+fn cache_under(root: fn() -> Option<std::path::PathBuf>) -> Option<solidcraft_io::ImportCache> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
@@ -505,8 +512,7 @@ pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
     if cfg!(test) {
         return Some(solidcraft_io::ImportCache::new(std::env::temp_dir().join(format!("solidcraft-test-imports-{}", std::process::id()))));
     }
-    // The stable per-user data folder is adopted across app-id updates with the other data.
-    crate::recovery::data_dir().map(|dir| solidcraft_io::ImportCache::new(dir.join("imports")))
+    root().map(|dir| solidcraft_io::ImportCache::new(dir.join("imports")))
 }
 
 /// Keep the STEP imports of the designs this process opens, once converted and checked, in its
@@ -531,8 +537,8 @@ pub fn use_step_import_store() {
 
 fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
     let mut removed = 0;
-    // The models kept for designs opened here go with the imports ([`OpenedEvaluation`]).
-    for cache in import_cache().into_iter().flat_map(|cache| [cache.within(OPENED_DESIGNS), cache]) {
+    // Clear the previous location as well. With a directory override both paths coincide.
+    for cache in design_store().into_iter().chain(import_cache().into_iter().flat_map(|cache| [cache.within(OPENED_DESIGNS), cache])) {
         removed += cache.clear().map_err(|e| EngineError::Other(e.to_string()))?;
     }
     Ok(json!({"removed": removed}))
@@ -3146,12 +3152,41 @@ fn restore_linked_inputs(
 /// opened here ([`OpenedEvaluation`]), so they never push the imports out, nor these them.
 const OPENED_DESIGNS: &str = "opened-designs";
 
+static DESIGN_CACHE_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(512);
+
+/// The desktop's size preference applies to saved and rebuilt designs, independently of STEP imports.
+pub fn set_design_cache_mib(mib: u32) {
+    DESIGN_CACHE_MIB.store(mib, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Disposable models go in the platform's per-user cache, outside the project and
+/// separate from settings and recovery files. No files need to move on upgrade.
+fn design_store() -> Option<solidcraft_io::ImportCache> {
+    let cache = cache_under(crate::recovery::cache_dir)?.within(OPENED_DESIGNS);
+    Some(cache.keep_other_builds().with_budget_mib(DESIGN_CACHE_MIB.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+fn design_cache() -> Option<solidcraft_io::ImportCache> {
+    if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() { None } else { design_store() }
+}
+
+fn path_key(content: &str, path: &str) -> String {
+    let file = super::design_link::absolute(std::path::Path::new(path));
+    solidcraft_io::ImportCache::design_key(content, &file.to_string_lossy())
+}
+
+/// An empty path is distinct from every absolute path. Never share a decision made by
+/// comparing or rebuilding a stale model (`compared:`, `rebuild:`) across files.
+fn portable_key(content: &str, doc: &Document) -> Option<String> {
+    (!content.contains(':') && super::design_link::folder_independent(doc)).then(|| solidcraft_io::ImportCache::design_key(content, ""))
+}
+
 /// The model this build evaluated for a design whose file keeps none it can take (another
 /// version saved it, or saved it without one): kept in the local import cache ([`import_cache`],
 /// disposable application data) the first time an open rebuilds the design, so every later open
 /// of the same design in this build takes it instead of rebuilding again. The design file is
-/// never written and the design is not changed: a save writes the model cache into the file as
-/// it always has. `SOLIDCRAFT_NO_MODEL_CACHE` keeps and takes none.
+/// never written on open. A local save seeds the same store. `SOLIDCRAFT_NO_MODEL_CACHE` keeps
+/// and takes no local model.
 pub(super) struct OpenedEvaluation {
     cache: solidcraft_io::ImportCache,
     key: String,
@@ -3180,10 +3215,17 @@ impl OpenedEvaluation {
         if has_model {
             return None;
         }
-        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS).keep_other_builds();
-        let file = super::design_link::absolute(std::path::Path::new(path));
-        let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
-        let (model, current) = match cache.read_design_with_model(&key) {
+        let cache = design_cache()?;
+        let content = content?;
+        let shared = portable_key(content, doc);
+        // A local save also works across clones. Keep ordinary rebuilds at their original
+        // path unless the design itself asks to keep its model on this computer.
+        let (key, fallback) = match shared {
+            Some(key) if doc.metadata.cache_location() == Some("local") => (key, None),
+            other => (path_key(content, path), other),
+        };
+        let found = cache.read_design_with_model(&key).or_else(|| cache.read_design_with_model(fallback.as_deref()?));
+        let (model, current) = match found {
             Some((model, _, _)) if super::kept_body::holds_both(doc, &model) => (None, false),
             Some((model, true, checked)) => {
                 // The file still has the old picks. Resolve them on the kept states and take
@@ -3274,11 +3316,11 @@ impl KeepOpened {
     }
 }
 
-/// Wait for the models kept for designs this process opened to be written ([`OpenedEvaluation`]):
+/// Wait for the models kept for designs this process opened or saved to be written:
 /// a command-line run that ends at once still leaves them for the next one.
 pub fn wait_for_kept_designs() {
-    if let Some(cache) = import_cache() {
-        cache.within(OPENED_DESIGNS).wait_for_writes();
+    if let Some(cache) = design_store() {
+        cache.wait_for_writes();
     }
 }
 
@@ -3869,6 +3911,44 @@ fn missing_save_folder(path: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveCache {
+    File,
+    Local,
+    Omit,
+}
+
+fn save_cache(s: &Session, p: &Value) -> Result<SaveCache> {
+    let location = match p.get("cache_location") {
+        None | Some(Value::Null) => s.doc.metadata.cache_location(),
+        Some(value) => match value.as_str() {
+            Some("auto") => s.doc.metadata.cache_location().or(Some("local")),
+            Some(location @ ("file" | "local")) => Some(location),
+            _ => return Err(bad("file.save", "`cache_location` must be file, local or auto")),
+        },
+    };
+    Ok(match bool_(p, "cache") {
+        Some(false) => SaveCache::Omit,
+        Some(true) => SaveCache::File,
+        None if location == Some("local") => SaveCache::Local,
+        None => SaveCache::File,
+    })
+}
+
+/// Use the exact container that reached disk and the document as filed (including rebased
+/// links). A failed cache write can only cost a rebuild, never the save itself.
+fn keep_saved_model(s: &Session, path: &str, reader: &mut DesignContainerReader<Cursor<&[u8]>>) {
+    let Some(cache) = design_cache() else { return };
+    let design = s.design_saved(Some(path));
+    if design.linked_bodies_left_out && !design.links.is_empty() {
+        return;
+    }
+    let Some(content) = reader.saved_content(&design) else { return };
+    let Some((saved, pending)) = saved_geometry_now(s, &design) else { return };
+    let key = portable_key(&content, &design).unwrap_or_else(|| path_key(&content, path));
+    cache.write_after(key, design.into_owned(), saved, json!({}), move |saved| pending.settle(saved));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write(
     s: &mut Session,
@@ -3878,7 +3958,7 @@ fn write(
     compression: &str,
     cache_level: Option<u8>,
     preview: bool,
-    cache: bool,
+    cache: SaveCache,
     linked_bodies: Option<bool>,
     overwrite: bool,
     sign: bool,
@@ -3930,7 +4010,7 @@ fn write_design(
     compression: &str,
     cache_level: Option<u8>,
     preview: bool,
-    cache: bool,
+    cache: SaveCache,
     linked_bodies: Option<bool>,
     overwrite: bool,
     sign: bool,
@@ -4022,7 +4102,7 @@ fn write_file(
     format: &str,
     compression: &str,
     preview: bool,
-    cache: bool,
+    cache: SaveCache,
     sign: bool,
     signing_key: Option<&str>,
     expected: Option<solidcraft_io::design_lock::FileStamp>,
@@ -4238,7 +4318,7 @@ fn write_bytes(
     format: &str,
     compression: solidcraft_io::DesignCompression,
     preview: bool,
-    cache: bool,
+    cache: SaveCache,
     sign: bool,
     signing_key: Option<&str>,
     expected: Option<solidcraft_io::design_lock::FileStamp>,
@@ -4262,7 +4342,8 @@ fn write_bytes(
     // A rebuild still pending (a live link edit holds it): the model shown is another build's,
     // which a save never keeps as this build's. The design is saved without it, and opening it
     // evaluates the design.
-    let cache = cache && !s.rechecking();
+    let target = if s.rechecking() { SaveCache::Omit } else { cache };
+    let cache = target == SaveCache::File;
     // Before the bytes are made: a check that ends meanwhile leaves this save without the cache.
     let skip_reason = cache.then(|| s.model.cache_skip_reason(&s.design_saved(Some(path)))).flatten();
     let chain = s.provenance_chain.clone().unwrap_or_default();
@@ -4350,6 +4431,14 @@ fn write_bytes(
         }
     };
     super::component_link::forget_file_digests(measure_written(to_write).as_deref());
+    // Inspect the directory once, before changing the paths used by design_saved.
+    let mut reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
+    if target == SaveCache::Local
+        && !host_save
+        && let Some(reader) = &mut reader
+    {
+        keep_saved_model(s, path, reader);
+    }
     // The new file holds the drawings from now on.
     let mut drawings_moved_in = Vec::new();
     if to_another_file {
@@ -4360,8 +4449,6 @@ fn write_bytes(
     s.disk = disk;
     s.read_only = false;
     s.read_only_on_disk = false;
-    // Inspect the directory once. A save over the opening limit keeps its history for the next save.
-    let reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
     let limit_warning = save_limit_warning(bytes.len(), reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit));
     let cache_not_saved = missing_save_cache(s, cache, skip_reason, reader.as_ref());
     if let Some(note) = partial_save_cache_note(s, cache, reader.as_ref()) {
@@ -5469,7 +5556,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        save_cache(s, p)?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
@@ -5522,7 +5609,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         str_(p, "compression").unwrap_or("fast"),
         cache_level(p)?,
         bool_(p, "preview").unwrap_or(false),
-        bool_(p, "cache").unwrap_or(true),
+        save_cache(s, p)?,
         bool_(p, "linked_bodies"),
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
@@ -5568,7 +5655,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
     // the history. No links are left, so every imported body is in the file.
-    let saved = write(&mut package, cmd, &path, format, compression, None, false, false, Some(true), false, false, None)?;
+    let saved = write(&mut package, cmd, &path, format, compression, None, false, SaveCache::Omit, Some(true), false, false, None)?;
     let mut warnings = unlinked.warnings;
     warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     serde_json::to_value(PackageResult {
@@ -12371,6 +12458,76 @@ Shape { geometry Box { size 2 2 2 } }",
         // Nor does a save put such a model together: its file has none, as before.
         assert!(saved_geometry_within(&s, &s.doc, text).is_some());
         assert!(saved_geometry_within(&s, &s.doc, text - 1).is_none());
+    }
+
+    #[test]
+    fn a_local_save_opens_without_a_rebuild_even_in_another_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local-model.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 11, "width": 23, "height": 37})).unwrap();
+        let reply = s.execute("file.save_as", &json!({"path": path, "cache_location": "local"})).unwrap();
+        assert!(reply["cache_not_saved"].is_null(), "{reply}");
+        let bytes = std::fs::read(&path).unwrap();
+        let reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+        assert!(!reader.has_model_cache());
+        assert_eq!(reader.read_document().unwrap().metadata.cache_location(), None, "one save only");
+        let copy = tempfile::tempdir().unwrap();
+        let other = copy.path().join("local-model.sc");
+        std::fs::copy(&path, &other).unwrap();
+        for name in [&path, &other] {
+            let mut opened = Session::default();
+            opened.execute("doc.open", &json!({"path": name})).unwrap();
+            assert_eq!(opened.model.recomputed, 0, "the very first open takes the model saved locally");
+            assert_eq!(volumes(&opened), volumes(&s));
+            assert!(!opened.is_dirty());
+        }
+        let mut cold = Session::default();
+        cold.execute("doc.open", &json!({"path": other, "reuse_import": false})).unwrap();
+        assert!(cold.model.recomputed > 0);
+        assert_eq!(volumes(&cold), volumes(&s));
+        assert_eq!(std::fs::read(&other).unwrap(), bytes);
+        s.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5, "corner": [50, 0, 0]})).unwrap();
+        s.execute("file.save", &json!({"cache": false})).unwrap();
+        let mut changed = Session::default();
+        changed.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(changed.model.recomputed > 0, "an edit cannot use the earlier model");
+        assert_eq!(volumes(&changed), volumes(&s));
+    }
+
+    #[test]
+    fn a_local_save_respects_the_design_and_explicit_cache_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("location.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 11, "width": 23, "height": 37})).unwrap();
+        let embedded = || DesignContainerReader::new(std::fs::File::open(&path).unwrap()).unwrap().has_model_cache();
+        assert!(s.execute("file.save", &json!({"path": path, "cache_location": "elsewhere"})).is_err());
+        assert!(!path.exists());
+        s.execute("document.metadata.set", &json!({"key":"cache_location", "value":"local"})).unwrap();
+        s.execute("file.save", &json!({"path":path, "cache": true})).unwrap();
+        assert!(embedded());
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!embedded());
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        opened.execute("document.metadata.set", &json!({"key":"cache_location", "value":"file"})).unwrap();
+        opened.execute("file.save_all", &json!({})).unwrap();
+        assert!(embedded());
+        opened.execute("file.save", &json!({"cache": false})).unwrap();
+        assert!(!embedded());
+    }
+
+    #[test]
+    fn a_local_save_never_shares_a_linked_design_or_an_older_model_comparison() {
+        let mut doc = Document::default();
+        assert!(portable_key("digest", &doc).is_some());
+        for key in ["compared:version:digest", "rebuild:digest"] {
+            assert!(portable_key(key, &doc).is_none());
+        }
+        doc.links.insert(7, solidcraft_doc::DesignLink { path: "../parts/plate.sc".into(), feature: 3, ..Default::default() });
+        assert!(portable_key("digest", &doc).is_none());
     }
 
     /// A design whose file keeps no model this build takes (saved without one, or another build

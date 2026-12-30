@@ -1463,7 +1463,9 @@ fn save_cache_false_omits_model_cache_and_schema_lists_cache() {
     let no_cache = dir.path().join("no_cache.sc");
     let batch_no_cache = dir.path().join("batch_no_cache.sc");
 
-    tool(&mut s, "save", json!({"path": with_cache.to_string_lossy()}));
+    let local = dir.path().join("local.sc");
+    tool(&mut s, "save", json!({"path": local.to_string_lossy()}));
+    tool(&mut s, "save", json!({"path": with_cache.to_string_lossy(), "cache": true}));
     tool(&mut s, "save", json!({"path": no_cache.to_string_lossy(), "cache": false}));
     tool(&mut s, "batch", json!({"commands": [{"command": "save", "params": {"path": batch_no_cache.to_string_lossy(), "cache": false}}]}));
 
@@ -1471,7 +1473,8 @@ fn save_cache_false_omits_model_cache_and_schema_lists_cache() {
         let bytes = std::fs::read(p).unwrap();
         solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache()
     };
-    assert!(has_cache(&with_cache), "default save writes model cache");
+    assert!(!has_cache(&local), "the default save keeps the model out of the file");
+    assert!(has_cache(&with_cache), "an explicit cache request embeds the model");
     assert!(!has_cache(&no_cache), "save with cache: false omits model cache");
     assert!(!has_cache(&batch_no_cache), "batch save with cache: false omits model cache");
 

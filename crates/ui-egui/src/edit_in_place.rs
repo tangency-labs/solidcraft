@@ -1016,7 +1016,9 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
             app.edit_in_place.finish_after_save = Some(part);
             return Ok(true);
         }
-        if let Err(e) = app.session.execute("file.save", &json!({})) {
+        let mut params = json!({});
+        crate::save_job::apply_model_location(&mut params, &app.session, crate::prefs::preferred_model_location(app));
+        if let Err(e) = app.session.execute("file.save", &params) {
             if let Some(r) = activated
                 && Arc::ptr_eq(&app.session.doc, &r.doc)
                 && app.session.undo.len() == r.undo_len
