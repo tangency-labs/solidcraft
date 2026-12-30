@@ -2642,6 +2642,12 @@ pub fn crossing_runs_closed(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     crossing::closed_round(s, parts)
 }
 
+/// The setting a fillet round two crossing bars is built without, in words ([`crossing`]): for what
+/// asks for a weld to refuse it, never for what opens a saved one.
+pub fn crossing_left_out(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    crossing::left_out(s, parts)
+}
+
 /// [`build_with`] once a weld on both sides apart is split: the weld on `parts` as they are. The
 /// joints [`curved::chosen`] gives the curved bead builder go to it first (chosen up front from the
 /// picks); where it refuses one, the builders before it build it as they did, so a weld they built

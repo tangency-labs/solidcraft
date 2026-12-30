@@ -396,6 +396,9 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     if let Some(why) = other_side_dropped(settings) {
         return Err(bad(cmd, why));
     }
+    if let Some(why) = crate::weld_beads::weld_left_out(settings, &state) {
+        return Err(bad(cmd, why));
+    }
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took
     // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
