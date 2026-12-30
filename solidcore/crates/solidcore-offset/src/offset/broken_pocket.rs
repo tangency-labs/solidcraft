@@ -1,0 +1,431 @@
+//! An inward shell of a solid with a round pocket that breaks out through its outside, as a notch
+//! cut down through the rim of a dome.
+//!
+//! The pocket is one cylinder, closed by no floor (a notch all the way through), one or two, each
+//! square to its axis, and its rim runs over two faces of the outside or more. The wall grows it
+//! while the faces beside it move in, so the pocket can break through where it did not: the
+//! offset of the notch's side then meets the offset of the dome all the way down and past the
+//! floor. The hollow has other edges there than the body, the floor's offset is cut where the
+//! floor is a whole disc, and the seam of the side's offset lies off the hollow. The offset gives
+//! each face the loops its own face has, and the shell is refused.
+//!
+//! [`shell_growing_pockets`] fills each such pocket, the faces beside it run on over it, makes the
+//! hollow of what is left, and cuts the pockets, grown by the wall, out of that hollow.
+//!
+//! **Why the hollow is right.** The body is the filled body `A` less a pocket `P`. The offset is
+//! mitred, as this kernel's is. Along each edge of the pocket's rim the body is what lies behind
+//! both faces, so its hollow is what lies behind both offsets: the hollow of `A` less `P` grown.
+//! Between the side and a floor `P` is what lies before both, so it grows to the cylinder a wall
+//! wider with its floor a wall deeper. Where a floor does not end it, the pocket is cut as the
+//! cylinder run on past the body; that `A` less it is the body, no more and no less, is measured.
+//! A point of the grown cylinder is no farther than the wall from the cylinder, or lies in the
+//! mitred corner round a floor. Where such a point is inside the body but not beside the pocket,
+//! the way to the cylinder leaves the body within the wall, so the point is in no hollow.
+//!
+//! **Where it declines** (`None`: the refusal stands). A pocket has another face, meets its rim
+//! smoothly or has a part in the opening; it does not fill; a step does not build; the hollow is
+//! no solid; or the wall is thinner than asked somewhere ([`wall_kept`]).
+//!
+//! Upstream: none (solidcraft#22792). Deviations: none. No recursion; the searches are bounded by
+//! the body's faces.
+
+use std::collections::BTreeSet;
+
+use super::boss_over_edge::any_square_to;
+use super::offset_executive::cancel::privately;
+use super::offset_executive::clip::{edge_hull, projection};
+use super::offset_executive::consumed::plane;
+use super::offset_executive::p2::{shell_brep_simple, ShellOptions};
+use super::offset_executive::past_opening::as_it_came;
+use super::offset_executive::patch_solid::inherit;
+use super::thin_features::{oriented_cylinder, remove_cap_rims, MAX_FEATURES, TANGENT_DEG};
+use super::wall_room::wall_kept;
+use crate::blend::feature_executive::{defeature_and_rebuild, RebuildBrepType};
+use crate::boolean::api_brep::boolean_difference;
+use crate::error::{EntityRef, Result};
+use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::kernel::Kernel;
+use crate::mass::integrator::properties::brep_volume_default;
+use crate::math::{Point3, Vec3};
+use crate::primitive::api_primitives::create_cylinder_on;
+use crate::query::api_queries::brep_bounding_box;
+use crate::topology::brep::p1 as bp1;
+use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p5::remove_topological_edges_and_vertices;
+use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
+use crate::topology::face::p2::outer_faceuse;
+use crate::topology::topology_traverser::face_edges;
+use crate::topology::{edge, Brep, EdgeId, FaceId};
+
+/// The relative accuracy the volumes are measured to.
+const ACCURACY: f64 = 1e-9;
+
+/// A round pocket that breaks out (module docs).
+struct Pocket {
+    /// Its side's faces and its floors, in id order.
+    faces: Vec<FaceId>,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    /// The heights of its floors along the axis from `origin`, where it has them: the lower, which
+    /// faces along the axis, and the upper.
+    floors: [Option<f64>; 2],
+}
+
+impl Pocket {
+    /// Its cylinder grown by `wall`, from floor to floor, and to the height in `ends` where no
+    /// floor ends it.
+    fn cylinder(&self, k: &mut Kernel, wall: f64, ends: (f64, f64)) -> Result<Brep> {
+        let [lower, upper] = self.floors;
+        let from = lower.map_or(ends.0, |h| h - wall);
+        let to = upper.map_or(ends.1, |h| h + wall);
+        let x = self.axis.cross(any_square_to(self.axis)).unitize()?;
+        let base = self.origin + self.axis * from;
+        let frame = Axis2Placement::from_stored(base, x, self.axis.cross(x));
+        create_cylinder_on(k, &frame, self.radius + wall, to - from)
+    }
+}
+
+/// Gives the faces of `tool`, the pocket `p` of `b` grown, the attributes of the pocket's own,
+/// and names them as offsets of those.
+fn name_after(k: &Kernel, b: &Brep, p: &Pocket, tool: &mut Brep) -> Result<()> {
+    for f in bp1::faces(tool, None)? {
+        let flat = plane(tool, f)?;
+        for &own in &p.faces {
+            let same = match (flat, plane(b, own)?) {
+                // a floor faces into the pocket, the tool's end away from it
+                (Some(end), Some(floor)) => end.normal.dot(floor.normal) < 0.0,
+                (None, None) => oriented_cylinder(k, b, own)?.is_some(),
+                _ => false,
+            };
+            if same {
+                let made = EntityRef::Face(f);
+                inherit(b, EntityRef::Face(own), tool, made)?;
+                let role = Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy);
+                tool.add_attribute(made, role)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pocket face `side` of `b` belongs to; `None` where that is no round pocket that breaks out.
+/// `probe` is a measurement copy of `b`, and `size` how far `b` reaches.
+fn pocket(
+    k: &Kernel,
+    b: &Brep,
+    probe: &mut Brep,
+    side: FaceId,
+    size: f64,
+) -> Result<Option<Pocket>> {
+    let hole =
+        |f| -> Result<Option<(Point3, Vec3, f64)>> {
+            Ok(oriented_cylinder(k, b, f)?
+                .and_then(|(o, a, r, inside)| (!inside).then_some((o, a, r))))
+        };
+    let Some((origin, axis, radius)) = hole(side)? else {
+        return Ok(None);
+    };
+    let near = b.tolerance();
+    let leans = |d: Vec3| d.cross(axis).length() * size > slack(near);
+    let mut found = Pocket {
+        faces: Vec::new(),
+        origin,
+        axis,
+        radius,
+        floors: [None; 2],
+    };
+    let mut faces = BTreeSet::from([side]);
+    let mut todo = vec![side];
+    let mut rim: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut beside: BTreeSet<FaceId> = BTreeSet::new();
+    while let Some(f) = todo.pop() {
+        k.check_cancelled("offset::broken_pocket")?;
+        if let Some((o, a, r)) = hole(f)? {
+            let apart = (o - origin).cross(axis).length();
+            if leans(a) || apart > near || (r - radius).abs() > near {
+                return Ok(None);
+            }
+        } else {
+            let Some(p) = plane(b, f)? else {
+                return Ok(None);
+            };
+            if leans(p.normal) {
+                return Ok(None);
+            }
+            let end = usize::from(p.normal.dot(axis) < 0.0);
+            let height = axis.dot(p.origin - origin);
+            let Some(floor) = found.floors.get_mut(end) else {
+                return Ok(None);
+            };
+            if floor.is_some_and(|h| (h - height).abs() > near) {
+                return Ok(None);
+            }
+            *floor = Some(height);
+        }
+        let own = outer_faceuse(probe, f)?;
+        for e in face_edges(b, f)? {
+            let sides = edge::faces(b, e, None)?;
+            // (a seam has the one face)
+            let (Some(&one), Some(&two)) = (sides.first(), sides.get(1)) else {
+                continue;
+            };
+            if one == two {
+                continue;
+            }
+            let mut used = None;
+            for u in edge::edgeuses(probe, e, None, None)? {
+                if own.is_some() && eu1::faceuse(probe, u)? == own {
+                    used = Some(u);
+                }
+            }
+            let Some(used) = used else {
+                return Ok(None);
+            };
+            let other = if one == f { two } else { one };
+            // the faces past a smooth edge are the pocket's own, or it has another face
+            if !eu2::is_tangent_sector(k, probe, used, TANGENT_DEG, false, true)?
+                && eu2::is_convex_radial_sector(k, probe, used, 5, false, TANGENT_DEG)?
+            {
+                rim.insert(e);
+                beside.insert(other);
+            } else if faces.insert(other) {
+                todo.push(other);
+            }
+        }
+    }
+    // a hole through one face has no corner in its rim: its offset is a hole still
+    let mut corner = false;
+    'rim: for &e in &rim {
+        k.check_cancelled("offset::broken_pocket")?;
+        let ends = edge::start_end_vertices(b, e)?;
+        for &g in rim.iter().filter(|&&g| g != e) {
+            let others = edge::start_end_vertices(b, g)?;
+            let meet = [ends.0, ends.1]
+                .iter()
+                .any(|v| v.is_some() && (*v == others.0 || *v == others.1));
+            if meet {
+                let past = |e| -> Result<Vec<FaceId>> {
+                    let mut on = edge::faces(b, e, None)?;
+                    on.retain(|f| !faces.contains(f));
+                    Ok(on)
+                };
+                if past(e)? != past(g)? {
+                    corner = true;
+                    break 'rim;
+                }
+            }
+        }
+    }
+    if !corner || faces.iter().any(|f| beside.contains(f)) {
+        return Ok(None);
+    }
+    found.faces = faces.into_iter().collect();
+    Ok(Some(found))
+}
+
+/// The pockets of `b`, which reaches `size` far, that break out and have no part in the opening
+/// `open`.
+fn pockets(k: &Kernel, b: &Brep, open: &[FaceId], size: f64) -> Result<Vec<Pocket>> {
+    let mut probe: Option<Brep> = None;
+    let mut found: Vec<Pocket> = Vec::new();
+    for f in b.faces().ids() {
+        if found.iter().any(|p| p.faces.contains(&f)) || oriented_cylinder(k, b, f)?.is_none() {
+            continue;
+        }
+        let probe = match &mut probe {
+            Some(probe) => probe,
+            none => none.insert(b.clone_standing_for_self()?),
+        };
+        if let Some(p) = pocket(k, b, probe, f, size)? {
+            if !p.faces.iter().any(|f| open.contains(f)) {
+                found.push(p);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Takes the rims out of `filled` that the pocket `p` of `b` left between the faces beside it
+/// and what they were run on by, so that each is one face again.
+fn run_on(k: &mut Kernel, b: &Brep, filled: &mut Brep, p: &Pocket) -> Result<()> {
+    remove_cap_rims(k, b, filled, &p.faces)?;
+    if filled.faces().ids().all(|f| b.face(f).is_ok()) {
+        return Ok(());
+    }
+    // that takes none out where one would leave a wider tolerance; here one may, and what is
+    // built is measured
+    let mut gone = BTreeSet::new();
+    for &f in &p.faces {
+        gone.extend(face_edges(b, f)?);
+    }
+    let mut ends = BTreeSet::new();
+    for &e in &gone {
+        let (from, to) = edge::start_end_vertices(b, e)?;
+        ends.extend(from.into_iter().chain(to));
+    }
+    let edges: Vec<_> = b.edges().ids().filter(|e| !gone.contains(e)).collect();
+    let vertices: Vec<_> = b.vertices().ids().filter(|v| !ends.contains(v)).collect();
+    remove_topological_edges_and_vertices(k, filled, Some(&edges), Some(&vertices))?;
+    filled.refresh_cached_topology();
+    Ok(())
+}
+
+/// How far a pocket's surfaces may lie from where they are read, in a body of the tolerance
+/// `near`: a small part of it. A direction leans by the rounding of where the body stands, and
+/// takes a surface that much times the body's reach off.
+fn slack(near: f64) -> f64 {
+    near * 1e-3
+}
+
+/// The faces `open` of `b`, which reaches `size` far, in `filled`; `None` where one is not found.
+/// A flat one may have become one with what it was run on by, under that piece's id; not with a
+/// face of `b` that is not open.
+fn openings(b: &Brep, filled: &Brep, open: &[FaceId], size: f64) -> Result<Option<Vec<FaceId>>> {
+    let slack = slack(b.tolerance());
+    let mut kept = Vec::new();
+    for &f in open {
+        if filled.face(f).is_ok() {
+            kept.push(f);
+            continue;
+        }
+        let Some(on) = plane(b, f)? else {
+            return Ok(None);
+        };
+        let level = |of: &Brep, g: FaceId| -> Result<bool> {
+            Ok(plane(of, g)?.is_some_and(|p| {
+                p.normal.dot(on.normal) > 0.0
+                    && p.normal.cross(on.normal).length() * size <= slack
+                    && on.normal.dot(p.origin - on.origin).abs() <= slack
+            }))
+        };
+        for g in b.faces().ids() {
+            if filled.face(g).is_err() && !open.contains(&g) && level(b, g)? {
+                return Ok(None);
+            }
+        }
+        let mut new = Vec::new();
+        for g in filled.faces().ids().filter(|&g| b.face(g).is_err()) {
+            if level(filled, g)? {
+                new.push(g);
+            }
+        }
+        let &[f] = new.as_slice() else {
+            return Ok(None);
+        };
+        kept.push(f);
+    }
+    Ok(Some(kept))
+}
+
+/// Whether `a` and `b` hold the same volume, to what the measure answers for.
+fn same_volume(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    let volume = |b: &Brep| brep_volume_default(k, &mut b.clone_standing_for_self()?, ACCURACY);
+    let (a, b) = (volume(a)?, volume(b)?);
+    Ok((a - b).abs() <= 2.0 * ACCURACY * a.abs().max(b.abs()))
+}
+
+/// How far the edges of `b` and `size` more reach along the axis of `p` from its origin.
+fn reach(k: &Kernel, b: &Brep, p: &Pocket, size: f64) -> Result<Option<(f64, f64)>> {
+    let mut ends = (f64::INFINITY, f64::NEG_INFINITY);
+    for f in b.faces().ids() {
+        for e in face_edges(b, f)? {
+            if !edge_hull(k, b, e, &mut |q| {
+                let (lower, upper) = projection(q, p.origin, p.axis);
+                ends = (ends.0.min(lower), ends.1.max(upper));
+                true
+            })? {
+                return Ok(None);
+            }
+        }
+    }
+    let ends = (ends.0 - size, ends.1 + size);
+    Ok((ends.0.is_finite() && ends.1.is_finite()).then_some(ends))
+}
+
+/// The inward shell of `b` (`options`, `open` left open) with each round pocket that breaks out
+/// grown on its own (module docs), for a shell the offset refused; `None` where `b` has no such
+/// pocket or a step declines.
+///
+/// # Errors
+///
+/// A cancellation of any call made. A step that fails any other way declines: this only adds to a
+/// shell that was refused without it.
+pub(super) fn shell_growing_pockets(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Option<Brep>> {
+    match as_it_came(k, |k| growing(k, b, options, open)) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        ok => ok,
+    }
+}
+
+/// [`shell_growing_pockets`], any failure of a step its own.
+fn growing(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Option<Brep>> {
+    let wall = -options.offset.distance;
+    let sharp = options.offset.extend_convex_edges && options.create_offset_solid;
+    if !(wall.is_finite() && wall > 0.0 && sharp && is_manifold_solid(b)?) {
+        return Ok(None);
+    }
+    let bounds = brep_bounding_box(k, b, false)?;
+    let size = (bounds.max() - bounds.min()).length() + wall;
+    let found = pockets(k, b, open, size)?;
+    if found.is_empty() || found.len() > MAX_FEATURES {
+        return Ok(None);
+    }
+    let mut filled = b.clone_standing_for_self_keeping_definitions()?;
+    for p in &found {
+        let taken = defeature_and_rebuild(
+            k,
+            &mut filled,
+            &p.faces,
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        )?;
+        if taken.is_none() {
+            return Ok(None);
+        }
+        filled.refresh_cached_topology();
+        run_on(k, b, &mut filled, p)?;
+    }
+    let Some(kept) = openings(b, &filled, open, size)? else {
+        return Ok(None);
+    };
+    if !is_manifold_solid(&filled)? {
+        return Ok(None);
+    }
+    let mut again = filled.clone_standing_for_self_keeping_definitions()?;
+    // (the shell of the filled body has its own second tries, which the offset alone has not)
+    let shell = shell_brep_simple(k, &filled, options, &kept)?;
+    let mut hollow = privately(k, |k| boolean_difference(k, filled, shell))?;
+    hollow.refresh_cached_topology();
+    for p in &found {
+        k.check_cancelled("offset::broken_pocket")?;
+        let Some(ends) = reach(k, b, p, size)? else {
+            return Ok(None);
+        };
+        let tool = p.cylinder(k, 0.0, ends)?;
+        again = privately(k, |k| boolean_difference(k, again, tool))?;
+        let mut tool = p.cylinder(k, wall, ends)?;
+        name_after(k, b, p, &mut tool)?;
+        hollow = privately(k, |k| boolean_difference(k, hollow, tool))?;
+    }
+    if !same_volume(k, &again, b)? {
+        return Ok(None);
+    }
+    let whole = b.clone_standing_for_self_keeping_definitions()?;
+    let mut made = boolean_difference(k, whole, hollow)?;
+    made.refresh_cached_topology();
+    Ok((is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?).then_some(made))
+}
