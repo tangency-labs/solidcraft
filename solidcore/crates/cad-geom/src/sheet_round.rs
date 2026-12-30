@@ -14,6 +14,29 @@ pub fn runs_along(start: Vec3, end: Vec3, axis: Vec3, sine: f64) -> Option<bool>
     Some((end - start).normalized()?.cross(axis).len() <= sine)
 }
 
+/// Whether the edge from `start` over `middle` to `end` is straight there and runs along the unit
+/// direction `axis`, either way: the sine of the angle between `axis` and each half is at most
+/// `sine`. `None` when a half has no length.
+#[must_use]
+pub fn straight_along(start: Vec3, middle: Vec3, end: Vec3, axis: Vec3, sine: f64) -> Option<bool> {
+    Some(runs_along(start, middle, axis, sine)? && runs_along(middle, end, axis, sine)?)
+}
+
+/// The unit direction of the line that planes of the normals `a` and `b` fold along. `None` when
+/// they are parallel.
+#[must_use]
+pub fn fold_of(a: Vec3, b: Vec3) -> Option<Vec3> {
+    a.cross(b).normalized()
+}
+
+/// Whether two panels, each a point of it and its outward unit normal, face each other across the
+/// corner between them, as the insides of a bend do: each point lies in front of the other panel
+/// by more than `tol`.
+#[must_use]
+pub fn face_each_other(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
+    (a.0 - b.0).dot(b.1) > tol && (b.0 - a.0).dot(a.1) > tol
+}
+
 /// The unit direction halfway between the unit directions `a` and `b`. `None` when they are
 /// opposite.
 #[must_use]
@@ -73,6 +96,32 @@ mod tests {
         assert_eq!(along(Vec3::new(0.0, 0.0, -5.0)), Some(true));
         assert_eq!(along(Vec3::new(0.0, 0.1, 5.0)), Some(false));
         assert_eq!(along(Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn an_edge_that_bows_off_its_chord_is_not_straight_along_it() {
+        let along = |middle: Vec3| {
+            straight_along(Vec3::ZERO, middle, Vec3::new(0.0, 0.0, 6.0), Vec3::Z, 1e-6)
+        };
+        assert_eq!(along(Vec3::new(0.0, 0.0, 3.0)), Some(true));
+        assert_eq!(along(Vec3::new(0.0, 0.01, 3.0)), Some(false));
+        assert_eq!(along(Vec3::ZERO), None);
+    }
+
+    #[test]
+    fn the_insides_of_a_bend_face_each_other_and_its_outsides_do_not() {
+        assert_eq!(fold_of(Vec3::X, Vec3::Y), Some(Vec3::Z));
+        assert_eq!(fold_of(Vec3::X, -Vec3::X), None);
+        // The floor y = 0 and the wall x = 0, seen from the quarter between them and from behind.
+        let (floor, wall) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0));
+        assert!(face_each_other((floor, Vec3::Y), (wall, Vec3::X), 1e-6));
+        assert!(!face_each_other((floor, -Vec3::Y), (wall, -Vec3::X), 1e-6));
+        // Two panels of one plane.
+        assert!(!face_each_other(
+            (floor, Vec3::Y),
+            (Vec3::ZERO, Vec3::Y),
+            1e-6
+        ));
     }
 
     #[test]

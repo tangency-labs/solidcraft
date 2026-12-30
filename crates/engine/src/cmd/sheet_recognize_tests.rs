@@ -1753,6 +1753,90 @@ fn material_in_a_bends_inside_corner_refuses_without_changing_the_solid() {
     }
 }
 
+/// The L of [`l_with_inside_corner`], its inside drawn by `inside` from (2, 40) to (60, 2).
+fn l_with_inside(inside: impl FnOnce(&mut Session)) -> Session {
+    let mut s = Session::default();
+    rule(&mut s, "Two", 2.0, 0.5, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 2], [60, 0], [4, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [4, 4], "start": [0, 4], "end": [4, 0]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 4], [0, 40], [2, 40]]}));
+    inside(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 50, "body_name": "Angle"}));
+    s
+}
+
+/// A square bar of 4 in the inside corner: each of its two faces has one panel beside it, not two.
+/// Both are named, and skipping both gives the plain bend.
+#[test]
+fn a_square_bar_in_a_bends_inside_corner_refuses_and_names_both_its_faces() {
+    let mut s = l_with_inside(|s| {
+        run(s, "sketch.line", json!({"points": [[2, 40], [2, 6], [6, 6], [6, 2], [60, 2]]}));
+    });
+    let before = volume(&mut s);
+    // 4 by 4 by 50, less the 2 by 2 without a quarter disc that the plain bend has there already.
+    assert!((before - PLAIN_L - (16.0 - (4.0 - PI)) * 50.0).abs() < 1e-6, "{before}");
+    let error = s.execute("sheet.recognize", &json!({"body": "Angle", "rule": "Two"})).unwrap_err().to_string();
+    assert!(error.contains("not accounted for by a panel, bend, roll or sheet edge"), "{error}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+    let names: std::collections::BTreeSet<&str> = error
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|n| s.model.state().bodies.iter().any(|b| solidcraft_doc::naming::face_names(b).iter().any(|f| f == n)))
+        .collect();
+    assert_eq!(names.len(), 2, "{error}");
+    let skip: Vec<&str> = names.into_iter().collect();
+    run(&mut s, "sheet.recognize", json!({"body": "Angle", "rule": "Two", "skip": skip}));
+    assert!((volume(&mut s) - PLAIN_L).abs() < 1e-3, "{}", volume(&mut s));
+}
+
+/// The inside round of a modelled bend is one however many faces it is in: R 8, split at its
+/// middle along the bend.
+#[test]
+fn a_bends_inside_round_in_two_faces_still_recognizes() {
+    let r8 = 10.0 - 8.0 * FRAC_1_SQRT_2;
+    let mut s = l_with_inside_corner(10.0, Some([r8, r8]));
+    run(&mut s, "solid.split_face", json!({"faces": [[r8, r8, 25]], "body": "Angle", "plane": {"origin": [10, 10, 0], "normal": [1, -1, 0]}}));
+    let faces = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["kernel"]["faces"].as_u64();
+    assert_eq!(faces, Some(11), "the round is in two faces");
+    run(&mut s, "sheet.recognize", json!({"body": "Angle", "rule": "Two"}));
+    assert!((volume(&mut s) - PLAIN_L).abs() < 1e-3, "{}", volume(&mut s));
+}
+
+/// A flat fill across a shallow bend meets both panels at half the bend's angle, about 5 and 6
+/// degrees here. That is no round that runs on into them: it is refused at both.
+#[test]
+fn a_flat_fill_across_a_shallow_bend_is_refused() {
+    for turn in [10.0_f64, 12.0] {
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        // The sheet turns up by `turn` at the origin, 2 thick, its legs 60 long outside.
+        let inner = 2.0 * (1.0 - cos) / sin;
+        let on = |k: f64, up: f64| [-k * cos + up * sin, k * sin + up * cos];
+        for filled in [true, false] {
+            let mut s = Session::default();
+            rule(&mut s, "Two", 2.0, 0.5, 2.0, 0.5);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "V"}));
+            let mut points = vec![[0.0, 0.0], [60.0, 0.0], [60.0, 2.0]];
+            points.extend(if filled { vec![[inner + 10.0, 2.0], on(inner + 10.0, 2.0)] } else { vec![[inner, 2.0]] });
+            points.extend([on(60.0, 2.0), on(60.0, 0.0), [0.0, 0.0]]);
+            run(&mut s, "sketch.line", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "V", "distance": 50, "body_name": "Angle"}));
+            let before = volume(&mut s);
+            let made = s.execute("sheet.recognize", &json!({"body": "Angle", "rule": "Two"}));
+            if filled {
+                let error = made.unwrap_err().to_string();
+                assert!(error.contains("not accounted for by a panel, bend, roll or sheet edge"), "{turn}: {error}");
+                assert!((volume(&mut s) - before).abs() < 1e-9, "{turn}");
+            } else {
+                assert!(made.is_ok(), "{turn}: {:?}", made.err());
+            }
+        }
+    }
+}
+
 /// A bend modelled with another radius inside than the sheet's is a bend all the same, and so is
 /// a sharp inside corner: R 8 inside for R 4 outside, and none.
 #[test]
@@ -1796,6 +1880,14 @@ fn a_saved_recognition_with_a_filled_corner_rebuilds_with_a_warning() {
     assert!(warning.contains("Material is missing from the recognised sheet at face `"), "{warning}");
     run(&mut old, "timeline.edit", json!({"feature": id, "set": {}}));
     assert!(!old.doc.feature(id).unwrap().require_sheet_corners);
+    // So does sending its own definition back, as its window does on OK with nothing changed.
+    let own = json!({"feature": id, "command": "sheet.recognize", "params": {"body": "Angle", "rule": "Two"}});
+    run(&mut old, "timeline.redefine", own);
+    let kept = old.doc.feature(id).unwrap();
+    assert!(kept.require_sheet_faces && !kept.require_sheet_corners);
+    assert!((volume(&mut old) - PLAIN_L).abs() < 1e-3, "{}", volume(&mut old));
+    let warning = old.model.results.iter().filter_map(|r| r.warning.as_deref()).collect::<Vec<_>>().join(" ");
+    assert!(warning.contains("Material is missing from the recognised sheet at face `"), "{warning}");
     run(&mut old, "sheet.manage_rules", json!({"name": "Other", "thickness": "2 mm", "bend_radius": "1 mm"}));
     let error = old.execute("timeline.edit", &json!({"feature": id, "set": {"rule": "Other"}})).unwrap_err().to_string();
     assert!(error.contains("not accounted for"), "{error}");

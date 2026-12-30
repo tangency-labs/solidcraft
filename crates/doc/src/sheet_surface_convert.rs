@@ -2303,50 +2303,89 @@ fn read_surfaces(
             }
         }
         // Material that fills a bend's inside corner (a rod or a weld along it, a chamfer across
-        // it) shows only on the sheet's inside: read from the bend's outside, it was dropped
-        // without a word (#16938). Its face `g` lies between two panels whose other sides one bend
-        // joins, along both of their edges there, and is no wall of the sheet itself. A round of
-        // any radius that runs on smoothly into both is the inside of a modelled bend.
-        let fills_corner = |g: usize| -> bool {
-            if omitted.contains(&g) || opened.contains(&g) || thick(g) {
-                return false;
-            }
-            // The panels beside `g`: each with its edge's middle and direction, its own outward
-            // normal, and whether `g` runs on from it as a bend does.
-            let beside: Vec<(usize, Vec3, Vec3, Vec3, bool)> = edges_of(g)
-                .iter()
-                .filter(|(_, f)| *f != g && !omitted.contains(f) && thick(*f))
-                .filter_map(|&(e, f)| {
-                    let Ok(sf @ Shape::Plane { out, .. }) = shape(f) else { return None };
-                    let [t0, t1] = q.edge_interval(e)?;
-                    let (from, middle, to) = (q.edge_at(e, t0)?.0, middle_of(e)?, q.edge_at(e, t1)?.0);
-                    let along = (to - from).normalized()?;
-                    let straight = (middle - from).cross(along).len() <= tol * 10.0;
-                    let runs_on = shape(g).is_ok_and(|sg| tangent(e, &sf, &sg) || turn(e, &sf, &sg).is_some_and(|a| a <= NEARLY));
-                    straight.then_some((f, middle, along, out, runs_on))
-                })
-                .collect();
-            let one_bend = |x: usize, y: usize| {
-                touches(x, y)
-                    || edges_of(x).iter().any(|&(e, r)| {
-                        let (Ok(sx), Ok(sr @ (Shape::Cylinder { .. } | Shape::Cone { .. }))) = (shape(x), shape(r)) else { return false };
-                        tangent(e, &sx, &sr) && edges_of(y).iter().any(|&(e, s)| s == r && shape(y).is_ok_and(|sy| tangent(e, &sy, &sr)))
-                    })
+        // it, a bar of any section in it) shows only on the sheet's inside: read from the bend's
+        // outside, it was dropped without a word (#16938). Its faces are a chain, joined along the
+        // fold, from one inside panel to the other: neither has the bend's outside beside it, as
+        // the sheet's ends and edges do, nor is part of an opening. A chain of rounds alone, of any
+        // radius, that runs on smoothly into both panels is the inside of a modelled bend.
+        let mut filling = BTreeSet::new();
+        if missing.is_empty() {
+            let plane_out = |f: usize| match shape(f) {
+                Ok(Shape::Plane { out, .. }) => Some(out),
+                _ => None,
             };
-            beside.iter().enumerate().any(|(i, &(x, px, ax, nx, smooth_x))| {
-                beside.iter().skip(i + 1).any(|&(y, py, ay, ny, smooth_y)| {
-                    // The fold's own direction, both edges along it; and the panels face each
-                    // other across the corner.
-                    let folded = nx.cross(ny).normalized().is_some_and(|fold| fold.cross(ax).len() <= SMOOTH && fold.cross(ay).len() <= SMOOTH);
-                    folded
-                        && !(smooth_x && smooth_y)
-                        && (px - py).dot(ny) > tol
-                        && (py - px).dot(nx) > tol
-                        && behind(x).zip(behind(y)).is_some_and(|((_, bx, _), (_, by, _))| bx != by && one_bend(bx, by))
+            let round = |f: usize| matches!(shape(f), Ok(Shape::Cylinder { .. } | Shape::Cone { .. }));
+            // The panels one bend, sharp or a round of one or more faces, joins to panel `f`.
+            let bent_to = |f: usize| -> BTreeSet<usize> {
+                let mut rounds = BTreeSet::new();
+                let mut queue = VecDeque::from([f]);
+                let mut found = BTreeSet::new();
+                while let Some(x) = queue.pop_front() {
+                    for &(e, y) in edges_of(x) {
+                        let sharp = x == f && plane_out(y).is_some();
+                        if y == f || !(sharp || shape(x).is_ok_and(|sx| shape(y).is_ok_and(|sy| tangent(e, &sx, &sy)))) {
+                            continue;
+                        }
+                        if plane_out(y).is_some() {
+                            found.insert(y);
+                        } else if round(y) && rounds.insert(y) {
+                            queue.push_back(y);
+                        }
+                    }
+                }
+                found
+            };
+            let mut before: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for f in (0..count).filter(|f| !omitted.contains(f) && thick(*f) && plane_out(*f).is_some()) {
+                if let Some((_, back, _)) = behind(f) {
+                    before.entry(back).or_default().push(f);
+                }
+            }
+            // The middle of edge `e` where it runs straight along `fold`.
+            let along = |e: usize, fold: Vec3| -> Option<Vec3> {
+                let [t0, t1] = q.edge_interval(e)?;
+                let middle = middle_of(e)?;
+                cad_geom::sheet_round::straight_along(q.edge_at(e, t0)?.0, middle, q.edge_at(e, t1)?.0, fold, SMOOTH)?.then_some(middle)
+            };
+            let runs_on = |e: usize, x: usize, y: usize| {
+                shape(x).is_ok_and(|sx| {
+                    shape(y).is_ok_and(|sy| tangent(e, &sx, &sy) || (round(x) || round(y)) && turn(e, &sx, &sy).is_some_and(|a| a <= NEARLY))
                 })
-            })
-        };
-        let filling: BTreeSet<usize> = if missing.is_empty() { (0..count).filter(|g| fills_corner(*g)).collect() } else { BTreeSet::new() };
+            };
+            for (&bx, inside) in &before {
+                for by in bent_to(bx).into_iter().filter(|by| *by > bx) {
+                    for (&x, &y) in inside.iter().flat_map(|x| before.get(&by).into_iter().flatten().map(move |y| (x, y))) {
+                        let Some((nx, ny)) = plane_out(x).zip(plane_out(y)) else { continue };
+                        let Some(fold) = cad_geom::sheet_round::fold_of(nx, ny) else { continue };
+                        let fills = |g: usize| !omitted.contains(&g) && !opened.contains(&g) && !thick(g) && !touches(g, bx) && !touches(g, by);
+                        let mut met: BTreeSet<usize> = BTreeSet::new();
+                        for &(first, g) in edges_of(x) {
+                            let Some(from) = along(first, fold).filter(|_| fills(g) && !met.contains(&g)) else { continue };
+                            let (mut chain, mut queue) = (BTreeSet::from([g]), VecDeque::from([g]));
+                            let (mut modelled, mut reached) = (true, false);
+                            while let Some(h) = queue.pop_front() {
+                                modelled &= round(h);
+                                for &(e, k) in edges_of(h) {
+                                    let Some(m) = (k != h).then(|| along(e, fold)).flatten() else { continue };
+                                    if k == y {
+                                        reached |= cad_geom::sheet_round::face_each_other((from, nx), (m, ny), tol);
+                                    } else if k != x && !fills(k) {
+                                        continue;
+                                    } else if k != x && chain.insert(k) {
+                                        queue.push_back(k);
+                                    }
+                                    modelled &= runs_on(e, h, k);
+                                }
+                            }
+                            if reached && !modelled {
+                                filling.extend(chain.iter().copied());
+                            }
+                            met.extend(chain);
+                        }
+                    }
+                }
+            }
+        }
         let (missing, required) = if missing.is_empty() { (filling, require.corners) } else { (missing, require.faces) };
         // Name the doubly curved fold first, rather than a returning panel beyond it.
         let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
