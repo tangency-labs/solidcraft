@@ -3371,10 +3371,16 @@ mod tests {
 
         let mut document = crate::Document::new("Wavy");
         document.add_feature(form_feature(&definition, crate::Operation::NewBody), None).unwrap();
-        let mut model = crate::Model::new();
-        let ((), made) = fits_refusing(&[1], || model.evaluate(&crate::Document::from_json(&document.to_json()).unwrap()));
-        assert_eq!((model.results[0].error.as_ref(), made), (None, 2));
-        assert!(model.state().bodies[0].body.same_content(&body));
+        for (refused, least) in [(&[][..], 1), (&[1], 2)] {
+            let mut model = crate::Model::new();
+            let ((), made) = fits_refusing(refused, || model.evaluate(&crate::Document::from_json(&document.to_json()).unwrap()));
+            assert_eq!(model.results[0].error, None, "{refused:?}");
+            assert!((least..=2).contains(&made), "{refused:?}: {made} fits");
+            let state = model.state();
+            let saved = &state.bodies[0].body;
+            assert!(crate::kernel::check_kept(saved).is_ok(), "{refused:?}");
+            assert!(refused.is_empty() || saved.same_content(&body));
+        }
     }
 
     /// A box joined with another, and the sheet joined with that other one, which is part of the
