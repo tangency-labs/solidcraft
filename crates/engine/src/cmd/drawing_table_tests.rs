@@ -128,11 +128,9 @@ fn a_table_draws_where_its_record_says() {
     assert!(near(bounds.unwrap().min, drawing.min), "{bounds:?} {drawing:?}");
     let d = s.drawing("test").unwrap().clone();
     let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
-    // A sheet's tables paint in id order, and ids don't follow the order the tables were added.
+    // A sheet's tables paint from its top down, whatever ids they have.
     let kinds: Vec<_> = built.objects.iter().filter(|o| o.object == list || o.object == revisions).map(|o| (o.object, o.kind)).collect();
-    let mut by_id = vec![(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)];
-    by_id.sort_by_key(|(id, _)| *id);
-    assert_eq!(kinds, by_id);
+    assert_eq!(kinds, [(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)]);
 
     let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
     let scene = s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();

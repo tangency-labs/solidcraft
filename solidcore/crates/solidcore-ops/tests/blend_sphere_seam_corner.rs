@@ -1,6 +1,6 @@
 //! What a sphere's own parameterisation must not change in a blend beside it: its seam at a
-//! corner (T-7759), where a section circle of it starts (#36541, at its test), and beside a rim
-//! that it does not meet (#22901, at its test).
+//! corner (T-7759), where a section circle of it starts (#36541, at its test), beside a rim that
+//! it does not meet (#22901, at its tests), and where its poles lie (#41978, at its tests).
 //!
 //! T-7759: a box set into a sphere, turned about the sphere's axis so that one of its bottom
 //! corners lies on the sphere's seam (the meridian its seam edge runs on), all twelve of the
@@ -28,7 +28,8 @@ use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::{
-    blend, make_box, make_cylinder, make_sphere, Blend, Body, BooleanOp, CheckLevel, Corners,
+    blend, chamfer_sides_facing, make_box, make_cylinder, make_sphere, Blend, Body, BooleanOp,
+    ChamferSecond, CheckLevel, Corners,
 };
 
 /// The angle in degrees about +Z of the middle of `b`'s seam edge (both its sides on one face).
@@ -382,42 +383,181 @@ fn a_blend_on_a_rim_beside_the_balls_seam_is_the_one_on_a_rim_away_from_it() {
     }
 }
 
-/// The most cancellation polls a refused round takes in
-/// [`a_round_over_the_balls_pole_is_refused_without_turning_the_ball`]: 19,112 and 12,420 there,
-/// and 89,279 and 41,680 with the ball turned as well.
-const MOST_POLLS: u64 = 30_000;
+/// The most cancellation polls a round over the ball's pole takes in
+/// [`a_round_over_the_balls_pole_is_the_one_away_from_it`]: 65,322 and 73,831 there, and about
+/// 70,000 and 29,000 more with the ball turned about Z as well.
+const MOST_POLLS: u64 = 90_000;
 
 /// #22901: a bore's rim nearer to the ball's pole than the round's size. The round lies over the
-/// pole, where the ball's seam ends however the ball is turned, so the turn is not tried: its pass
-/// took up to minutes to be refused like the pass before it.
+/// pole, where the ball's seam ends however the ball is turned about Z, so that turn is not tried:
+/// its pass took up to minutes to be refused like the pass before it. The round builds on the ball
+/// placed with its poles elsewhere (#41978), and takes what it takes on the same part made about Y,
+/// with the pole and the seam out of reach.
 #[test]
-fn a_round_over_the_balls_pole_is_refused_without_turning_the_ball() {
+fn a_round_over_the_balls_pole_is_the_one_away_from_it() {
     all_fixes();
     for (ball, bore, off, turn, r) in [
-        (94.45, 30.698, 31.17, 252.17_f64, 0.9209),
+        (94.45_f64, 30.698, 31.17, 252.17_f64, 0.9209),
         (32.384, 13.182, 13.402, 155.92, 1.0546),
     ] {
-        let (s, c) = turn.to_radians().sin_cos();
-        let cylinder = make_cylinder([off * c, off * s, -3.0 * ball], bore, 6.0 * ball).unwrap();
-        let part = boolean(
-            make_sphere([0.0; 3], ball).unwrap(),
-            cylinder,
-            BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
         // the rim's point nearest the ball's axis
         let near = off - bore;
-        let at = [near * c, near * s, (ball * ball - near * near).sqrt()];
-        let edge = common::nearest_edge(&part, at);
-        let whole = volume(&part);
-        let counted = CancelToken::after_polls(u64::MAX);
-        let made = cancel::within(&counted, || {
-            blend(&part, Blend::Round, &[edge], &[r], &[], Corners::Filled)
-        });
-        assert!(made.is_err(), "ball {ball}: {made:?}");
-        let polls = counted.polls().unwrap();
-        assert!(polls < MOST_POLLS, "ball {ball}: {polls} polls");
-        assert!(rel(volume(&part), whole) < 1e-12, "ball {ball}");
+        let height = (ball * ball - near * near).sqrt();
+        let rounded = |turn: f64, about_y: bool| {
+            let (s, c) = turn.to_radians().sin_cos();
+            let cylinder =
+                make_cylinder([off * c, off * s, -3.0 * ball], bore, 6.0 * ball).unwrap();
+            let mut at = [near * c, near * s, height];
+            if about_y {
+                let turned =
+                    rotation([0.0; 3], [1.0, 0.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap();
+                cylinder.transform(&turned).unwrap();
+                at = [at[0], -at[2], at[1]];
+            }
+            let whole = make_sphere([0.0; 3], ball).unwrap();
+            let part = boolean(whole, cylinder, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let before = volume(&part);
+            let edge = common::nearest_edge(&part, at);
+            let counted = CancelToken::after_polls(u64::MAX);
+            cancel::within(&counted, || {
+                blend(&part, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            })
+            .unwrap_or_else(|e| panic!("ball {ball}, about Y {about_y}: {e:?}"));
+            part.check_solid().unwrap();
+            if !about_y {
+                let polls = counted.polls().unwrap();
+                assert!(polls < MOST_POLLS, "ball {ball}: {polls} polls");
+            }
+            before - volume(&part)
+        };
+        let (over, away) = (rounded(turn, false), rounded(180.0, true));
+        assert!(
+            (over / away - 1.0).abs() < 1e-5,
+            "ball {ball}: {over} over the pole, {away} away from it"
+        );
     }
+}
+
+/// The ball of radius `r_ball` about the origin, cut by a cylinder of radius `r` about the axis
+/// through its centre leaning `lean` degrees from +Z towards `toward` degrees about it: from
+/// `from` along that axis to well past the ball.
+fn ball_cut_along(r_ball: f64, r: f64, from: f64, lean: f64, toward: f64) -> Body {
+    let tool = make_cylinder([0.0, 0.0, from], r, 4.0 * r_ball).unwrap();
+    for (axis, by) in [([0.0, 1.0, 0.0], lean), ([0.0, 0.0, 1.0], toward)] {
+        tool.transform(&rotation([0.0; 3], axis, by.to_radians()).unwrap())
+            .unwrap();
+    }
+    let ball = make_sphere([0.0; 3], r_ball).unwrap();
+    boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The edges of `b` between two faces whose middles lie `height` along the axis of
+/// [`ball_cut_along`]: the cut's rim there, in the pieces the seams leave it in.
+fn rim_at(b: &Body, height: f64, lean: f64, toward: f64) -> Vec<usize> {
+    let (lean, toward) = (lean.to_radians(), toward.to_radians());
+    let axis = [
+        lean.sin() * toward.cos(),
+        lean.sin() * toward.sin(),
+        lean.cos(),
+    ];
+    let (k, brep) = kernel_copy(b);
+    let rim: Vec<usize> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| {
+            let on = brep.edge(e).unwrap().interval;
+            let curve = edge::curve(&brep, e).unwrap().unwrap();
+            let mid = curve
+                .evaluate_point(&k, 0.5 * (on.min() + on.max()))
+                .unwrap();
+            let along = mid.x * axis[0] + mid.y * axis[1] + mid.z * axis[2];
+            edge::faces(&brep, e, None).unwrap().len() == 2 && (along - height).abs() < 1e-6
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!rim.is_empty(), "a rim at {height}");
+    rim
+}
+
+/// What a chamfer takes off the rim, of radius `r`, where a form of revolution about an axis
+/// through the centre of a ball of radius `r_ball` cuts it. In the half plane of the distance
+/// from the axis and the height along it, the rim is `E = (r, sqrt(r_ball^2 - r^2))`, the foot on
+/// the ball `Q` is the chord `on_ball` from `E`, turned `2 asin(on_ball / (2 r_ball))` about the
+/// centre away from the axis, and the foot on the form is `foot`. The section between the arc from
+/// `E` to `Q`, the line from `Q` to `foot` and the form's straight side back to `E`, turned
+/// about the axis: `|closed integral of pi x^2 dh|`, for the arc `pi r_ball^3 (sin t - sin^3 t / 3)`
+/// between its angles, for a line `pi (h1 - h0) (x0^2 + x0 x1 + x1^2) / 3`.
+fn chamfer_takes(r_ball: f64, r: f64, on_ball: f64, foot: [f64; 2]) -> f64 {
+    let rim = [r, (r_ball * r_ball - r * r).sqrt()];
+    let from = rim[1].atan2(rim[0]);
+    let to = from - 2.0 * (on_ball / (2.0 * r_ball)).asin();
+    let on = [r_ball * to.cos(), r_ball * to.sin()];
+    let arc = |t: f64| r_ball.powi(3) * (t.sin() - t.sin().powi(3) / 3.0);
+    let line =
+        |a: [f64; 2], b: [f64; 2]| (b[1] - a[1]) * (a[0] * a[0] + a[0] * b[0] + b[0] * b[0]) / 3.0;
+    std::f64::consts::PI * (arc(to) - arc(from) + line(on, foot) + line(foot, rim)).abs()
+}
+
+/// #41978: a ball of radius 10 with a bore of radius 6 through its centre, the bore leaning 45
+/// degrees. The ball's pole lies on its face 8.13 degrees, 1.418 mm, from the bore's rim, and a
+/// blend that reaches past it was refused: a chamfer of 1.4 mm built and one of 2 mm did not,
+/// though the ball is the same whichever way the bore runs. Chamfers of one distance and of two
+/// take what [`chamfer_takes`] gives, and a round takes what it takes with the bore along Z.
+#[test]
+fn a_leaning_bore_s_rim_is_blended_past_the_ball_s_pole() {
+    all_fixes();
+    let bored = |lean: f64| ball_cut_along(10.0, 6.0, -20.0, lean, 0.0);
+    let before = volume(&bored(45.0));
+    for (on_ball, down) in [(1.4, 1.4), (2.0, 2.0), (6.0, 6.0), (3.0, 2.0)] {
+        let b = bored(45.0);
+        let rim = rim_at(&b, 8.0, 45.0, 0.0);
+        if on_ball == down {
+            blend(&b, Blend::Chamfer, &rim, &[on_ball], &[], Corners::Filled).unwrap();
+        } else {
+            let second = ChamferSecond::Distance(down);
+            chamfer_sides_facing(&b, &rim, on_ball, second, [1.0, 0.0, 1.0]).unwrap();
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let want = chamfer_takes(10.0, 6.0, on_ball, [6.0, 8.0 - down]);
+        let took = before - volume(&b);
+        assert!(
+            (took - want).abs() < 1e-6 * want,
+            "{on_ball} by {down}: {took}, not {want}"
+        );
+    }
+    let round = |lean: f64| {
+        let b = bored(lean);
+        let rim = rim_at(&b, 8.0, lean, 0.0);
+        blend(&b, Blend::Round, &rim, &[1.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        before - volume(&b)
+    };
+    let (leaning, upright) = (round(45.0), round(0.0));
+    assert!(
+        (leaning - upright).abs() < 1e-5 * upright,
+        "round 1: {leaning}, not {upright}"
+    );
+}
+
+/// #41978 where both of the ball's poles lie on its face and its seam runs from one to the other
+/// without meeting the rim: a ball of radius 20 cut flat square to a line leaning 35 degrees, away
+/// from the seam, the flat 6 in radius. The ball is placed with its axis along that line for the
+/// blend, and its old poles are no longer points of it. Left on the face, they made the chamfered
+/// body fail its check.
+#[test]
+fn a_leaning_flat_s_rim_is_chamfered_with_both_of_the_ball_s_poles_beside_it() {
+    all_fixes();
+    let height = (400.0_f64 - 36.0).sqrt();
+    let cut = || ball_cut_along(20.0, 15.0, height, 35.0, 170.0);
+    let before = volume(&cut());
+    let b = cut();
+    let rim = rim_at(&b, height, 35.0, 170.0);
+    blend(&b, Blend::Chamfer, &rim, &[4.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = chamfer_takes(20.0, 6.0, 4.0, [2.0, height]);
+    let took = before - volume(&b);
+    assert!((took - want).abs() < 1e-6 * want, "{took}, not {want}");
 }

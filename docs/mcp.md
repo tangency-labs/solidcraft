@@ -557,12 +557,14 @@ client or the person showed since. When that tab has been closed, such a call is
 so; it does not act on another design. Naming `document` targets that tab, as before.
 `new_design` without `new_tab`, `file.revert_saved` and `doc.recover` replace the design in that
 tab, which must be in front (`document.activate`); the reply gives the new `document_id`, and that
-design is then the client's own.
+design is then the client's own. When that design has unsaved changes, `new_design` and
+`doc.recover` leave it open and open theirs in a tab beside it: `kept_open` in the reply names the
+design left open, and the new one is the client's own.
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
 `switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, such a call that failed or is
 still running), its calls act on the tab shown, as before. Only a call that would drop that tab's
-unsaved changes (a new design in its place, a revert, a recovery, a close with `discard`) is not run
+unsaved changes (a revert, a close with `discard`) is not run
 while several designs are open, until it names the design. An app older than this CLI does not
 refuse such a call, and does not give the new design's id after `new_design` without `new_tab`:
 name `document` in every call to it. `screenshot` and `compare_picture` without
@@ -641,7 +643,7 @@ these hints). `list_commands`, `describe_command`, `find_commands`, `inspect_des
 `skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send`, `assistant_stop` and `assistant_reset`
 change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
 change the design undoably, and so does `check_parameters` (it changes the design and puts it back:
-not read-only, not destructive). `new_design` replaces it (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.
+not read-only, not destructive). `new_design` replaces it when it is saved or empty, or without the desktop app (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.
 `preferences` and `agent_cursor` change app settings (not read-only, not destructive). `execute`, `call_command`, `batch`, `open`, `save`, `export`,
 `screenshot` (whose `path` writes a file) and `compare_picture` (which reads the reference picture) can read,
 write, overwrite or delete files: they are
@@ -684,7 +686,8 @@ Who starts what:
 - **Help > Connect AI assistants…** and `solidcraft-cli mcp setup` write the `solidcraft-cli`
   launcher's full path into each assistant's settings, since an assistant starts it later, without
   the window (from the AppImage, the `~/.local/bin` wrapper, as the AppImage's own folder goes away
-  when it closes).
+  when it closes; from the Flatpak, `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`,
+  as `/app` exists only inside its sandbox).
 - **The Python client** (`uvx solidcraft`) takes `SOLIDCRAFT_CLI`, then its own download, then a
   `solidcraft-cli` on `PATH` or the installed app's launcher of the same minor version or newer,
   and downloads the CLI only without one (see [Python API](python-api.md)).
@@ -701,8 +704,9 @@ solidcraft-cli mcp setup --client opencode --live
 ```
 
 (`mcp install` is the same.) It adds a `solidcraft` server, using the full path of the
-`solidcraft-cli` that runs it, so nothing has to be on `PATH`. A client counts as installed when its
-configuration folder exists, and no client program is started. Supported:
+`solidcraft-cli` that runs it, so nothing has to be on `PATH`. In the Flatpak it writes the
+`flatpak run` command above instead, so the client must find `flatpak` on its `PATH`. A client counts
+as installed when its configuration folder exists, and no client program is started. Supported:
 
 | `--client` | Configuration file |
 | --- | --- |
@@ -924,7 +928,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `crash_reports` | `id?`, `limit?` | The crash reports on this computer, newest first; with `id`, the whole report (backtrace, command, recent commands, `design_path`/`replay_path`). See [crash-reports.md](crash-reports.md). |
 | `skill_reference` | `skill`, `file?` (default `reference.md`, or `SKILL.md` if absent) | Read a bundled skill document. Skills: `solidcraft-modeling`, `solidcraft-sheetmetal`, `solidcraft-mechanisms`, `solidcraft-editing`, `solidcraft-checking`, `solidcraft-reporting`. |
 | `running` | - | What the app is running or has queued, for every client (`control.running`, see [control-protocol.md](control-protocol.md#limits)): each request's connection and id, method, command id or a batch's step count, `running_s` and `queued`, never its parameters. Answers at once while the app is busy, also while another call from this client, such as a long `batch`, is still waiting for its reply: bridged, it is then asked on a connection of its own (its `self` marks no request) and its reply comes before that call's. Ask it when a call timed out before sending a change again. Headless, there is no app to ask: while a call from this client is still being handled it answers at once from what the server has read, each of this client's requests not yet answered with its `id`, `method` (and `tool` for a `tools/call`), `running_s` (since the server read it), `queued` and `self: true`; otherwise `{"running": []}`. |
-| `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
+| `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). Without `new_tab` a design with unsaved changes stays open too, and `kept_open` names it. This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
 | `cancel` | `connection?`, `id?` | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). With `connection` (and `id`) from `running`, cancel that request of another client of the same app instead. Headless: an error, as nothing is ever left running. Not a `batch` step. |
 | `open` | `path`, `new_tab?`, `up?`, `names?`, `geometry?`, and for a KiCad board `thickness?`, `stackup?`, `components?`, `copper?`, `solder_mask?`, `silkscreen?`, `holes?`, `color?`, `representation?`, `component_bodies?`, `screenshot?` (default false, true in [Conjure mode](#conjure-mode)) | Open a `.sc` design (or a `.solidcraft` one from an earlier release), a STEP file (`.step`/`.stp`) as a new design holding its bodies (an Import base feature), a 3MF/STL file as mesh bodies, or a KiCad board (`.kicad_pcb`, or the project's `.kicad_pro`) with its copper, silkscreen and component models; the KiCad options are `doc.open`'s own, the same as `execute` with `doc.open` takes, and the reply's `warnings` name each component model that could not be read, and why. With `new_tab: true` in the desktop app the file opens in a tab of its own and the design that was open stays open. Unlike `new_design`, its reply does not name the design: `execute` `document.revision` gives the id of the design that is active, `document.list` shows which design is active (a person busy in a dialog or tool at the window gets the new tab behind the active one), and `execute` `document.activate {document_id}` shows it before you edit (and makes it this client's own tab, see [several clients](#desktop-app-management)). |
 | `save` | `path?`, `format?` (container, json), `cache?` (default true), `overwrite?` (default false), `also_export?` (stl, 3mf, step) | Save the design (to its current file without `path`). `cache` keeps the evaluated model in the file so the design opens without rebuilding (default true; plain JSON has no room for it; `cache: false` omits it from a container). For `cache_level`, `compression`, `linked_bodies` and `preview`, use `execute` `file.save`. A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. `also_export` also exports the design beside its file with the same name (`part.sc`: `part.stl`, `part.3mf`, `part.step`), replacing files already there; the reply's `also_exported` lists each and any error, which does not fail the save. Left out, the save follows the design's own choice (Design Properties, or `document.metadata.set` with `also_export`). |
@@ -1189,6 +1193,10 @@ Connected to the desktop app, rollback applies within one design tab. With rollb
 the server refuses `open` (`doc.open`), `file.import`, `document.activate`, `view.next_tab`,
 `view.previous_tab`, and `file.new` (or `new_design`) with `new_tab: true` before any steps run.
 Run those commands separately, or use `rollback: false` to keep completed steps.
+A batch may start with a new design while the one in front has unsaved changes: all its steps run in
+a tab of its own, which closes again when the batch is taken back. This needs the app to run the
+whole batch: with `delta`, with a dry run that has `expect` or `report`, and in a batch too large for
+one request, the new design is not run. Send `new_design` on its own first, then the other steps.
 If the desktop batch endpoint is unavailable or the request is too large to send in one call,
 the MCP server must recognize every command before it runs a rollback batch step by step.
 Use an MCP server that recognizes the command, run it separately, or use `rollback: false`.
