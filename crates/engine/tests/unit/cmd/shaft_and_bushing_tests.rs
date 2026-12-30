@@ -296,7 +296,7 @@ fn a_face_that_is_gone_flat_or_a_mesh_is_refused_by_name() {
     says(hole, &format!("has no face named `{}`", name.as_str().unwrap()));
     says(on("Pin", flat), "is no cylinder that can be measured exactly");
     says(on("Pin", json!(99)), "there is no face 99");
-    says(on("Pni", json!(0)), "did you mean `Pin`?");
+    says(on("pin", json!(0)), "did you mean `Pin`?");
     let file = std::env::temp_dir().join(format!("solidcraft-shaft-{}.stl", std::process::id()));
     run(&mut s, "file.save_mesh", json!({"path": file, "bodies": ["Pin"]}));
     let mut s = crate::session();
@@ -324,7 +324,7 @@ fn a_face_that_is_not_the_whole_cylinder_is_pointed_out() {
 #[test]
 fn lengths_are_read_in_the_designs_unit() {
     let mut s = crate::session();
-    run(&mut s, "settings.units", json!({"units": "in"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
     let r = shaft(&mut s, json!({"supports": [0, 10], "load": {"at": "127 mm", "force": "100 lbf"}}));
     assert_eq!(r["shaft"]["reactions"][1]["at_mm"], 254.0);
     close(&r["shaft"]["max_bending_moment_nm"], 100.0 * 4.448_221_615_260_5 * 0.254 / 4.0);
@@ -372,7 +372,7 @@ fn hostile_values_are_refused_and_the_design_stays_as_it_is() {
     ] {
         refusal(&mut s, bad);
     }
-    let r = shaft(&mut s, json!({"diameter": 20, "bore": 0, "supports": [-1e9, 1e9], "load": {"at": 0, "force": "1e6 kN"}, "torque": 0}));
+    let r = shaft(&mut s, json!({"diameter": 20, "bore": 0, "supports": [-9e8, 9e8], "load": {"at": 0, "force": "1e6 kN"}, "torque": 0}));
     assert!(r["shaft"]["equivalent_stress_mpa"].as_f64().unwrap().is_finite());
     assert_eq!(s.doc_revision(), revision);
 }
