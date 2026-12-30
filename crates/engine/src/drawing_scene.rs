@@ -6244,8 +6244,14 @@ struct ViewDone {
 }
 
 impl ViewJob {
-    /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
+    /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread,
+    /// on the design's kernel.
     fn run(self) -> ViewDone {
+        let runs_on = self.copy.doc.runs_on.clone();
+        runs_on.run(|| self.work_out())
+    }
+
+    fn work_out(self) -> ViewDone {
         let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, prepared, mut section_prepared, neighbours } = self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
