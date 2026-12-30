@@ -1347,8 +1347,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// `bodies` (all this kernel's) sewn along edges that coincide within `tol` (the kernel's
-    /// working tolerance when not positive): one body, a solid when the faces close up, held by
-    /// this kernel, with its history over `bodies`. `None`: the router runs solidcore's.
+    /// working tolerance when not positive), an edge split where another body's vertex lies on it:
+    /// one body, a solid when the faces close up, held by this kernel, with its history over
+    /// `bodies`. `None`: the router runs solidcore's.
     fn stitch(&self, _bodies: &[&dyn HeldBody], _tol: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

@@ -3,8 +3,10 @@
 //! never went through [`crate::which`], so a feature built with them saved a result tag naming no
 //! family, and a release that changed what they make never reached a design saved before it. Each
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
-//! Nothing asks a kernel for these yet, so work that runs on another kernel
-//! ([`crate::held_kernel::WorkKernel`]) is refused them, but for a body solidcore holds.
+//! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
+//! step by step ([`by_its_kernel`], and the cuts at a plane). Nothing asks a kernel for the others
+//! yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
+//! but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
 //! leaves them.
 
@@ -15,6 +17,21 @@ use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
 
 use crate::which;
+
+/// Whether an operation made of routed ones (`op` names it) runs through the router on `bodies`,
+/// so that the kernel holding them makes each step: where another kernel holds one of them. Else
+/// solidcore's own runs, unchanged.
+///
+/// # Errors
+/// [`crate::KernelError::Refused`] in work on one kernel, where `bodies` are of two kernels.
+fn by_its_kernel(bodies: &[&Body], op: OpKind) -> Result<bool> {
+    if bodies.iter().any(|b| b.held_body().is_some()) {
+        crate::held_kernel::one_kernel(bodies, op.name())?;
+        return Ok(true);
+    }
+    crate::held_kernel::only_solidcore(bodies, op.name())?;
+    Ok(false)
+}
 
 /// [`solidcraft_kernel_solidcore::loft_along_centerline`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
@@ -161,10 +178,13 @@ pub fn loft_sheet_square_ends(
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[target, made], OpKind::Loft.name())?;
+    if by_its_kernel(&[target, made], OpKind::Loft)? {
+        return solidcraft_kernel_solidcore::boundary_join_with(target, made, crate::stitch);
+    }
     solidcraft_kernel_solidcore::boundary_join(target, made)
 }
 
@@ -288,10 +308,14 @@ pub fn stop_at_bodies(walls: &Body, bodies: &[&Body], starts: &[Vec3], along: Ve
 }
 
 /// [`solidcraft_kernel_solidcore::trim_sheet_keep`], marking the Split operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
     let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[body, sheet], OpKind::Split.name())?;
+    if by_its_kernel(&[body, sheet], OpKind::Split)? {
+        let ops = SheetTrimOps { as_surface: &crate::as_surface, split: &split_sheet_where_it_cuts, stitch: &|regions| crate::stitch(regions, 0.0) };
+        return solidcraft_kernel_solidcore::trim_sheet_keep_with(body, sheet, keep, &ops);
+    }
     solidcraft_kernel_solidcore::trim_sheet_keep(body, sheet, keep)
 }
 
@@ -326,10 +350,13 @@ pub fn wall_to_next(
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
     let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[tool, target], OpKind::Split.name())?;
+    if by_its_kernel(&[tool, target], OpKind::Split)? {
+        return solidcraft_kernel_solidcore::face_split_extended_with(tool, target, face, plane, start, far, crate::split_body);
+    }
     solidcraft_kernel_solidcore::face_split_extended(tool, target, face, plane, start, far)
 }
 
@@ -374,10 +401,13 @@ pub fn untrim(
 }
 
 /// [`solidcraft_kernel_solidcore::stitch_split`], marking the Split operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn stitch_split(bodies: &[&Body], tolerance: f64) -> Result<Body> {
     let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(bodies, OpKind::Split.name())?;
+    if by_its_kernel(bodies, OpKind::Split)? {
+        return solidcraft_kernel_solidcore::stitch_split_with(bodies, tolerance, crate::stitch);
+    }
     solidcraft_kernel_solidcore::stitch_split(bodies, tolerance)
 }
 
@@ -443,10 +473,14 @@ pub fn behind_planes(body: &Body, planes: &[Plane]) -> Result<(Option<Body>, Opt
 }
 
 /// [`solidcraft_kernel_solidcore::intersect_prism`], marking the Boolean operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn intersect_prism(body: &Body, plane: &Plane, region: &Region2, start: f64, end: f64) -> Result<Option<Body>> {
     let _ = which(OpKind::Boolean);
-    crate::held_kernel::only_solidcore(&[body], OpKind::Boolean.name())?;
+    if by_its_kernel(&[body], OpKind::Boolean)? {
+        let prism = || crate::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false);
+        return solidcraft_kernel_solidcore::intersect_prism_with(body, prism, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
+    }
     solidcraft_kernel_solidcore::intersect_prism(body, plane, region, start, end)
 }
 
@@ -474,11 +508,23 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 /// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
 /// used: the faces picked by index moved along their normals and stitched
 /// ([`crate::surfaces::offset_faces`]), so a feature built on it (Frame Trim's cope to a surface
-/// body, a weld's face copy, Midsurface's sheets) is rebuilt by an `offset-` pending file. Only
-/// the mark is added: solidcore's runs, as it did when this name was its re-export.
+/// body, a weld's face copy, Midsurface's sheets) is rebuilt by an `offset-` pending file. For a
+/// body another kernel holds, that kernel is asked for it, as [`crate::surfaces::offset_faces`] asks.
 pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let _ = which(OpKind::OffsetFaces);
-    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
+    if by_its_kernel(&[body], OpKind::OffsetFaces)? {
+        let picked = solidcraft_kernel_solidcore::offset_surface_picks(body, faces, distance, tolerance)?;
+        let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
+            k.offset_surface(h, &solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &picked)?, distance, tolerance)
+        };
+        let adopt = |made| solidcraft_kernel_solidcore::adopt::made_from(made, body);
+        if let Some(made) = crate::modelling::held_as(body, OpKind::OffsetFaces, ask, adopt) {
+            return made;
+        }
+        return crate::held_kernel::reran(OpKind::OffsetFaces.name(), || {
+            solidcraft_kernel_solidcore::offset_surface(body, faces, distance, tolerance)
+        });
+    }
     solidcraft_kernel_solidcore::offset_surface(body, faces, distance, tolerance)
 }
 
@@ -516,11 +562,16 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
 }
 
 /// [`solidcraft_kernel_solidcore::replace_matched_face`], marking the Split operation's family
-/// used: it removes the face and stitches the skin in, as [`stitch_split`] does.
+/// used: it removes the face and stitches the skin in, as [`stitch_split`] does. For bodies another
+/// kernel holds, that kernel makes both steps ([`by_its_kernel`]); a skin that lies on walls of
+/// `base` is left to the caller's boolean then (`None`).
 #[allow(clippy::too_many_arguments)]
 pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, tolerance: f64) -> Result<Option<Body>> {
     let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[base, skin], OpKind::Split.name())?;
+    if by_its_kernel(&[base, skin], OpKind::Split)? {
+        let remove = |base: &Body| crate::remove_faces(base, &[face]);
+        return solidcraft_kernel_solidcore::replace_matched_face_with(base, face, skin, cut, tolerance, remove, stitch_split);
+    }
     solidcraft_kernel_solidcore::replace_matched_face(base, face, skin, cut, tolerance)
 }
 
@@ -557,10 +608,14 @@ pub fn match_surface(
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
+/// For bodies another kernel holds, that kernel makes each step ([`by_its_kernel`]).
 #[allow(clippy::too_many_arguments)]
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
     let _ = which(OpKind::Thicken);
-    crate::held_kernel::only_solidcore(&[body], OpKind::Thicken.name())?;
+    if by_its_kernel(&[body], OpKind::Thicken)? {
+        let thicken = |b: &Body, t: f64| crate::thicken(b, t, false);
+        return solidcraft_kernel_solidcore::thicken_opposite_sides_with(body, thickness, thicken, |a, b| crate::boolean(a, b, BoolOp::Union));
+    }
     solidcraft_kernel_solidcore::thicken_opposite_sides(body, thickness)
 }
 
@@ -610,6 +665,8 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
 mod tests {
     use super::*;
     use crate::result_versions::{Family, take_used};
+    use cad_geom::plane_geom::PlaneGeom;
+    use cad_geom::vec_geom::Vec3Geom;
 
     /// Each facade marks its family, as a routed operation does: a join of bodies apart is a
     /// boolean, a mesh read into a body an exchange.
@@ -646,5 +703,162 @@ mod tests {
             assert_eq!((b.face_count(), b.shell_count()), (6, 6));
             assert_eq!((b.face_count(), b.shell_count()), (direct.face_count(), direct.shell_count()));
         }
+    }
+
+    /// The flat sheet from `a` to `b` at height `z`.
+    fn flat(a: [f64; 2], b: [f64; 2], z: f64) -> Body {
+        let at = |x: f64, y: f64| solidcraft_kernel_api::record::Vec2::new(x, y);
+        let outer = Loop2::polygon(&[at(a[0], a[1]), at(b[0], a[1]), at(b[0], b[1]), at(a[0], b[1])]);
+        patch_region(&Plane::XY.offset(z), &Region2 { outer, holes: vec![] }).expect("a flat sheet")
+    }
+
+    /// The flat face of `b` facing along `n`.
+    fn facing(b: &Body, n: Vec3) -> usize {
+        (0..b.face_count()).find(|f| b.planar_face(*f).is_some_and(|p| p.normal().dot(n) > 0.99)).expect("a face that way")
+    }
+
+    /// The operations made of routed ones, on bodies `of` gives, each with its name, the volume (a
+    /// solid) or area (a sheet) it has by hand, its faces and what was made.
+    fn made_of_routed(of: impl Fn(Body) -> Body) -> Vec<(&'static str, f64, usize, Body)> {
+        use std::f64::consts::PI;
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        // Made by solidcore, also inside another kernel's work, then handed over by `of`.
+        let given = |make: &dyn Fn() -> Body| of(crate::held_kernel::WorkKernel::solidcore().run(make));
+        let boxed = |a: Vec3, b: Vec3| given(&|| crate::box_solid(a, b).expect("a box"));
+        let without = |b: &Body, n: Vec3| crate::remove_faces(b, &[facing(b, n)]).expect("a face taken off");
+        let (up, down) = (v(0.0, 0.0, 1.0), v(0.0, 0.0, -1.0));
+        let block = boxed(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0));
+        let mut out = Vec::new();
+
+        // A round section of radius 2, 10 long, inside the block.
+        let disc = Region2 { outer: Loop2::circle(solidcraft_kernel_api::record::Vec2::new(5.0, 9.0), 2.0), holes: vec![] };
+        out.push(("intersect_prism", 40.0 * PI, 3, intersect_prism(&block, &Plane::XY, &disc, 5.0, 15.0).expect("met").expect("something")));
+        // 1 to each side of a 10 x 20 sheet.
+        let sheet = given(&|| flat([0.0, 0.0], [10.0, 20.0], 0.0));
+        let wall = thicken_opposite_sides(&sheet, 2.0).expect("thickened").0;
+        out.push(("thicken_opposite_sides", 400.0, wall.face_count(), wall));
+        // Two sheets of 100 and 50 with one edge between them.
+        let (left, right) = (given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0)), given(&|| flat([10.0, 0.0], [15.0, 10.0], 0.0)));
+        out.push(("boundary_join", 150.0, 2, boundary_join(&left, &right).expect("joined")));
+        // A 2 mm cube without its top, closed by four quarters: the rim's edges split at their corners.
+        let open = without(&boxed(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)), up);
+        let lid = given(&|| {
+            let quarters = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(|[x, y]| flat([x, y], [x + 1.0, y + 1.0], 2.0));
+            crate::stitch(&quarters.each_ref(), 1e-6).expect("the lid")
+        });
+        out.push(("stitch_split", 8.0, 9, stitch_split(&[&open, &lid], 1e-6).expect("closed")));
+        // A cube's top face replaced by the five other faces of a box of half its height on it.
+        let cube = boxed(v(0.0, 0.0, -2.0), v(2.0, 2.0, 0.0));
+        let hood = without(&boxed(v(0.0, 0.0, 0.0), v(2.0, 2.0, 1.0)), down);
+        out.push((
+            "replace_matched_face",
+            12.0,
+            10,
+            replace_matched_face(&cube, facing(&cube, up), &hood, false, 1e-6).expect("asked").expect("fits"),
+        ));
+        // A 10 mm square cut by a sheet of two faces along y = 3 to x = 5 and up to y = 5 at x = 10.
+        let square = given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0));
+        let at = |x: f64, y: f64| solidcraft_kernel_api::record::Vec2::new(x, y);
+        let bent = vec![Seg2::Line { a: at(-5.0, 3.0), b: at(5.0, 3.0) }, Seg2::Line { a: at(5.0, 3.0), b: at(15.0, 7.0) }];
+        let knife = given(&|| crate::extrude_sheet(&Plane::XY, &[bent.clone()], -5.0, 5.0).expect("the cutter"));
+        let (low, high) = (v(2.0, 1.0, 0.0), v(2.0, 9.0, 0.0));
+        let trimmed = |by: &Body, keep: TrimKeep<'_>| trim_sheet_keep(&square, by, keep).expect("trimmed");
+        out.push(("trim_sheet_keep, below", 35.0, 1, trimmed(&knife, TrimKeep::Side(low))));
+        out.push(("trim_sheet_keep, above", 65.0, 1, trimmed(&knife, TrimKeep::Regions(&[high]))));
+        out.push(("trim_sheet_keep, both", 100.0, 2, trimmed(&knife, TrimKeep::Regions(&[low, high]))));
+        // The same square cut by a block over x < 4.
+        let tool = boxed(v(-1.0, -1.0, -1.0), v(4.0, 11.0, 1.0));
+        out.push(("trim_sheet_keep, in the block", 40.0, 1, trimmed(&tool, TrimKeep::Side(v(1.0, 1.0, 0.5)))));
+        out.push(("trim_sheet_keep, outside the block", 60.0, 1, trimmed(&tool, TrimKeep::Side(v(8.0, 1.0, 5.0)))));
+        // The six faces of a 2 mm cube, a surface closed on itself, cut at half height, both halves
+        // kept: still a surface, its four sides in two.
+        let shell = crate::as_surface(&boxed(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0))).expect("its faces");
+        let across = given(&|| flat([-1.0, -1.0], [3.0, 3.0], 1.0));
+        let halves = TrimKeep::Regions(&[Vec3::ZERO, v(2.0, 2.0, 2.0)]);
+        out.push(("trim_sheet_keep, a closed surface", 24.0, 10, trim_sheet_keep(&shell, &across, halves).expect("trimmed")));
+        // A 4 x 4 prism half over the edge of a 10 mm cube ends at the cube's top, carried on.
+        let target = boxed(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0));
+        let prism = boxed(v(8.0, 2.0, 0.0), v(12.0, 6.0, 20.0));
+        let mut parts = face_split_extended(&prism, &target, facing(&target, up), &Plane::XY, 0.0, 20.0).expect("cut").expect("ends there");
+        assert_eq!(parts.len(), 1);
+        out.push(("face_split_extended", 160.0, 6, parts.pop().expect("one part")));
+        out.push(("offset_surface", 200.0, 1, offset_surface(&block, &[facing(&block, up)], 5.0, 0.01).expect("offset")));
+        out
+    }
+
+    /// `made` against the volume or area and the faces it has by hand.
+    fn measures(made: &[(&'static str, f64, usize, Body)]) {
+        for (what, want, faces, body) in made {
+            let mass = crate::measure::measure_mass(body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let got = if body.is_surface() { mass.area } else { mass.volume };
+            assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, by hand {want}");
+            assert_eq!(body.face_count(), *faces, "{what}");
+        }
+    }
+
+    /// On solidcore's bodies the operations made of routed ones give the shapes worked out by hand.
+    #[test]
+    fn operations_made_of_routed_ones_give_solidcores_shapes() {
+        let made = made_of_routed(|b| b);
+        measures(&made);
+        assert!(made.iter().all(|(.., b)| b.held_body().is_none()), "solidcore's own");
+    }
+
+    /// In work on another kernel the same operations run on that kernel, step by step: it holds
+    /// every result, of the same measure, and no operation falls back or is refused. Their faces
+    /// and edges come from the same ones as solidcore's.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn operations_made_of_routed_ones_run_on_the_kernel_that_holds_the_bodies() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let want = made_of_routed(|b| b);
+        let work = WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
+        let got = work.run(|| made_of_routed(hold));
+        measures(&got);
+        for ((what, .., got), (.., want)) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the bodies holds it");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            let origins = |b: &Body| b.history().map(|h| h.faces.iter().map(|f| f.origins.clone()).collect::<std::collections::BTreeSet<_>>());
+            assert_eq!(origins(got), origins(want), "{what}: from the same faces");
+        }
+    }
+
+    /// What the operations made of routed ones refuse or leave alone, `of` handing the bodies over:
+    /// the words of each.
+    fn refused_of_routed(of: impl Fn(Body) -> Body) -> Vec<String> {
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let given = |make: &dyn Fn() -> Body| of(crate::held_kernel::WorkKernel::solidcore().run(make));
+        let boxed = |a: Vec3, b: Vec3| given(&|| crate::box_solid(a, b).expect("a box"));
+        let square = given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0));
+        let above = given(&|| flat([0.0, 0.0], [10.0, 10.0], 1.0));
+        let tool = boxed(v(-1.0, -1.0, -1.0), v(4.0, 11.0, 1.0));
+        let around = boxed(v(-1.0, -1.0, -1.0), v(11.0, 11.0, 1.0));
+        let inside = TrimKeep::Side(v(1.0, 1.0, 0.0));
+        let trims = [
+            trim_sheet_keep(&square, &above, inside),
+            trim_sheet_keep(&square, &around, inside),
+            trim_sheet_keep(&square, &tool, TrimKeep::Side(v(4.0, 5.0, 0.0))),
+            trim_sheet_keep(&square, &tool, TrimKeep::Regions(&[v(4.0, 5.0, 0.0)])),
+            trim_sheet_keep(&square, &tool, TrimKeep::Regions(&[])),
+            trim_sheet_keep(&tool, &square, inside),
+            boundary_join(&square, &above),
+            stitch_split(&[&square], f64::NAN),
+            offset_surface(&square, &[7], 1.0, 0.01),
+            offset_surface(&square, &[], 1.0, 0.01),
+        ];
+        trims.into_iter().map(|r| r.err().map_or_else(|| "made".to_owned(), |e| e.to_string())).collect()
+    }
+
+    /// The operations made of routed ones refuse the same on another kernel's bodies as on
+    /// solidcore's, in the same words.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn operations_made_of_routed_ones_refuse_the_same_on_another_kernel() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let want = refused_of_routed(|b| b);
+        assert!(want.iter().all(|w| w != "made"), "{want:?}");
+        let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
+        assert_eq!(work.run(|| refused_of_routed(hold)), want);
     }
 }

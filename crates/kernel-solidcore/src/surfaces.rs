@@ -3086,12 +3086,25 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
+    thicken_opposite_sides_with(body, thickness, |b, t| crate::thicken(b, t, false), |a, b| crate::boolean(a, b, crate::BoolOp::Union))
+}
+
+/// [`thicken_opposite_sides`], each half wall made by `thicken` (to one side, by a signed
+/// thickness) and the two joined by `union` (the router's, for a sheet another kernel holds: that
+/// kernel makes them). A kernel whose histories don't tell the offset faces is refused here, as
+/// solidcore is.
+pub fn thicken_opposite_sides_with(
+    body: &Body,
+    thickness: f64,
+    thicken: impl Fn(&Body, f64) -> Result<Body>,
+    union: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Body, History)> {
     use crate::history::BodyHistory as _;
 
     let half = thickness.abs() / 2.0;
-    let front = crate::thicken(body, half, false)?;
-    let back = crate::thicken(body, -half, false)?;
-    let joined = crate::boolean(&front, &back, crate::BoolOp::Union)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
+    let front = thicken(body, half)?;
+    let back = thicken(body, -half)?;
+    let joined = union(&front, &back)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
     if joined.is_surface() || joined.shell_count() != 1 || joined.material_region_count() != 1 {
         return Err(failed("symmetric Thicken did not join the two half walls into one solid"));
     }

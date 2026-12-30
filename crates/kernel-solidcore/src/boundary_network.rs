@@ -977,7 +977,13 @@ fn unproved(label: &str, why: &str) -> KernelError {
 /// when it closes the gap. Refused when they share no edge.
 pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     target.require_brep("join")?;
-    let joined = crate::surfaces::stitch(&[target, made], CROSS_TOLERANCE)?;
+    boundary_join_with(target, made, crate::surfaces::stitch)
+}
+
+/// [`boundary_join`], the two sewn by `stitch` within the tolerance it is given (the router's, for
+/// bodies another kernel holds: that kernel sews them).
+pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
     if joined.edge_count() == target.edge_count() + made.edge_count() {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }

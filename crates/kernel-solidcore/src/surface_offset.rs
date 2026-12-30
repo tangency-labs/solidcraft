@@ -28,6 +28,18 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
     crate::surfaces::offset_faces_as_stitched(body, &picked, distance, tolerance)
 }
 
+/// The faces [`offset_surface`] offsets, each once in the order given, with its arguments checked:
+/// for a body another kernel holds, whose record is not read.
+///
+/// # Errors
+/// A mesh body, a distance or tolerance out of range, no face, or a face `body` doesn't have.
+pub fn offset_surface_picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
+    if body.is_mesh() {
+        body.require_brep("offset")?;
+    }
+    picks(body, faces, distance, tolerance)
+}
+
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
 /// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them). In both, faces whose
@@ -101,6 +113,11 @@ pub fn offsets_that_cross(body: &Body, moved: &Body) -> Result<Option<OffsetsCro
 /// checked: [`offset_surface`]'s arguments.
 fn picked(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     body.require_brep("offset")?;
+    picks(body, faces, distance, tolerance)
+}
+
+/// [`picked`] of a body known to have exact faces.
+fn picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     if !(distance.is_finite() && distance.abs() < 1e6) {
         return Err(KernelError::Invalid("the offset distance must be finite".into()));
     }
