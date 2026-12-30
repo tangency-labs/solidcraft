@@ -975,6 +975,11 @@ pub enum ShellRules {
     /// [`Self::Usual`] refused, and only one that left such a hair
     /// ([`shells_leaving_a_closing_hair`]).
     ClosingHairs,
+    /// With the tangent edges whose offset copies part mated as edges whose faces meet at an angle
+    /// ([`Kernel::with_parted_tangent_edges_mated`], solidcraft#34749). Nearly tangent offsets cross at
+    /// a shallow angle, so it is for a shell [`Self::Usual`] refused for edges the stitch left too
+    /// wide, or for offset walls that do not close into a solid.
+    PartedTangentEdges,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -1050,7 +1055,13 @@ pub fn shell_with_walls(
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
-                shell_brep_full_with_walls(k, b, thickness, &open)
+                if rules == ShellRules::PartedTangentEdges {
+                    k.with_parted_tangent_edges_mated(|k| {
+                        shell_brep_full_with_walls(k, b, thickness, &open)
+                    })
+                } else {
+                    shell_brep_full_with_walls(k, b, thickness, &open)
+                }
             });
             left = hair_left;
             made
@@ -2148,7 +2159,8 @@ pub fn thicken_lifting_exactly(body: &Body, thickness: f64, symmetric: bool) -> 
 /// # Errors
 /// Those of [`thicken`] and [`thicken_by_joints`]; [`Error::Unsupported`] by
 /// [`ShellRules::TouchingWalls`] for a sheet they thicken as the usual rules do
-/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`], which are a shell's.
+/// ([`Body::faces_touch_at_edge_end`]), and by [`ShellRules::ClosingHairs`] and
+/// [`ShellRules::PartedTangentEdges`], which are a shell's.
 pub fn thicken_with(
     body: &Body,
     thickness: f64,
@@ -2186,6 +2198,9 @@ fn thicken_sheet(
         ))),
         ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
             "the rules for closing hairs, on a sheet: they are a shell's",
+        ))),
+        ShellRules::PartedTangentEdges => Ok(Err(Error::Unsupported(
+            "the rules for parted tangent edges, on a sheet: they are a shell's",
         ))),
     })?;
     if in_halves.get() {

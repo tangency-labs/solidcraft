@@ -650,7 +650,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
     // and #82), or whose offset walls do not close into a solid (copies parted too far for the
     // stitch to join), is tried once more with the offset mating the tangent edges whose copies
-    // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
+    // part ([`ShellRules::PartedTangentEdges`]); a wall that builds or is
     // refused for anything else stands as upstream's construction makes it. A body with no
     // such edge offsets the same way twice, only where the first wall was refused.
     //
@@ -746,7 +746,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
         let without_touching_rules = match usual {
             Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
-                match retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual))) {
+                match retried(first, &|| settled(t, ShellRules::PartedTangentEdges)) {
                     // the answer, before any other rules are tried (#39522 review)
                     Err(end) if ends_the_search(&end.0) => return Err(end),
                     stands => stands,

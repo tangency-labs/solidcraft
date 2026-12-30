@@ -4541,9 +4541,8 @@ pub struct Kernel {
     /// Not upstream (#34749): an offset mates a tangent edge whose two offset copies part by
     /// more than half the B-rep's tolerance (faces tangent only within the tangency tolerance)
     /// as an edge whose faces meet at an angle, instead of extending and trimming the copies
-    /// apart for the stitch to bridge. `false` by default: upstream's construction. A caller
-    /// sets it per call, for a second try of a result whose edges the stitch left wider than
-    /// the B-rep allows; the kernel never changes it.
+    /// apart for the stitch to bridge. `false` by default: upstream's construction. Set for
+    /// one operation by [`Self::with_parted_tangent_edges_mated`].
     pub mate_parted_tangent_edges: bool,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
     /// stitch, heal, integration, fillet, and boolean loops (`None` by default).
@@ -5330,6 +5329,15 @@ impl Kernel {
         let out = f(self);
         self.caches.closing_hairs = held;
         (out, left.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with [`Self::mate_parted_tangent_edges`] on, then restores the previous mode: for a
+    /// second try of a shell whose edges the stitch left wider than the B-rep allows, or did not close.
+    pub fn with_parted_tangent_edges_mated<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = std::mem::replace(&mut self.mate_parted_tangent_edges, true);
+        let out = f(self);
+        self.mate_parted_tangent_edges = held;
+        out
     }
 
     /// Whether a hair of an offset that closes to a point is to be carried on

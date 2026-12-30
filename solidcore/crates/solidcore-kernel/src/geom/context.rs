@@ -1129,6 +1129,7 @@ impl Context {
         let Some(lent) = lent.filter(|_| k.context.identities.lent) else {
             return action(k);
         };
+        lent.settle_ended();
         let scope = ReturnedLease { kernel: k, lent };
         scope.kernel.context.install_lease(scope.lent.take_lease());
         action(scope.kernel)
@@ -1751,6 +1752,7 @@ impl Context {
     /// let a nested edit through, notifying nobody.
     pub fn take_notify_lease(&mut self) -> Result<NotifyLease> {
         self.check_not_lent()?;
+        self.settle_ended();
         Ok(self.take_lease())
     }
 
@@ -1782,6 +1784,11 @@ impl Context {
 
     /// [`Context::take_notify_lease`] without the lent check: a crate lending helper
     /// taking its stand-in's callbacks back.
+    ///
+    /// A lease leaves the calls of observers replaced here behind, so whoever takes one while no panic
+    /// unwinds settles the edits that are over first ([`Self::settle_ended`]): else the observers here
+    /// were told those edits' calls with the lease, and a replaced one its own only after them (#35649
+    /// review). Pinned by `calls_of_an_ended_edit_are_told_in_order_before_the_callbacks_leave`.
     pub(crate) fn take_lease(&mut self) -> NotifyLease {
         let here = Arc::downgrade(&self.identities.observers);
         let (late, others) = std::mem::take(&mut self.late_notifications)
@@ -1862,6 +1869,7 @@ impl Context {
     /// moves.
     pub fn lend_notify(&mut self) -> Result<NotifyLease> {
         self.check_not_lent()?;
+        self.settle_ended();
         let lease = self.take_lease();
         self.identities.lent = true;
         Ok(lease)
@@ -3612,6 +3620,97 @@ mod tests {
             ];
             assert_eq!(*log.lock().unwrap(), want, "{of_user}");
             assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
+        }
+    }
+
+    /// #35649 review: an edit is kept while a panic unwinds, one of its two observers is replaced, and
+    /// the callbacks leave next: lent to an edit, or taken with a lease. Each event is told to the user's
+    /// observer before the system's, and before anything newer. The lease took the calls of the observer
+    /// that stayed along, so it was told both events first, and the replaced one after it.
+    #[test]
+    fn calls_of_an_ended_edit_are_told_in_order_before_the_callbacks_leave() {
+        type Log = Arc<Mutex<Vec<(&'static str, u64)>>>;
+        #[derive(Debug)]
+        struct Told(&'static str, Log);
+        impl NotifyCallback for Told {
+            fn execute(
+                &mut self,
+                _operation: object::NotifyOperation,
+                caller: object::ObjectRef,
+                _first: Option<object::ObjectRef>,
+                _second: Option<object::ObjectRef>,
+                _third: Option<object::ObjectRef>,
+            ) -> Result<()> {
+                self.1.lock().unwrap().push((self.0, caller.key.0));
+                Ok(())
+            }
+        }
+        struct Replaces<'a>(&'a mut Context, Option<CandidateScope>, bool, BoxedCallback);
+        impl Drop for Replaces<'_> {
+            fn drop(&mut self) {
+                self.0.close_candidate(self.1.take().unwrap(), true);
+                if self.2 {
+                    self.0.set_user_notify_callback(self.3.take());
+                } else {
+                    self.0.set_sys_notify_callback(self.3.take());
+                }
+            }
+        }
+        // the observers in `context` with an edit kept in an unwinding, and one of them replaced after it
+        let kept_unwinding = |context: &mut Context, log: &Log, of_user: bool| {
+            let told = |name| -> BoxedCallback { Some(Box::new(Told(name, log.clone()))) };
+            context.set_user_notify_callback(told("user"));
+            context.set_sys_notify_callback(told("system"));
+            let trial = context.open_candidate();
+            relay_event(context, 1);
+            relay_event(context, 2);
+            let new = told("new");
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _replaces = Replaces(context, Some(trial), of_user, new);
+                panic!("an edit panics");
+            }));
+            assert!(run.is_err());
+            assert!(log.lock().unwrap().is_empty(), "told in the unwinding");
+        };
+        for of_user in [true, false] {
+            for way in ["lent", "taken", "returned"] {
+                let log: Log = Arc::default();
+                let mut k = Kernel::default();
+                match way {
+                    "lent" => {
+                        kept_unwinding(&mut k.context, &log, of_user);
+                        Context::with_notification_context(&mut k, |_, c| relay_event(c, 3))
+                            .unwrap();
+                    }
+                    "taken" => {
+                        kept_unwinding(&mut k.context, &log, of_user);
+                        let lease = k.context.take_notify_lease().unwrap();
+                        k.context.restore_notify_lease(lease).unwrap();
+                        relay_event(&mut k.context, 3);
+                    }
+                    _ => Context::with_notification_context(&mut k, |k, lent| {
+                        kept_unwinding(lent, &log, of_user);
+                        Context::with_lease_returned(k, Some(lent), |k| {
+                            relay_event(&mut k.context, 3);
+                        });
+                    })
+                    .unwrap(),
+                }
+                let last = if of_user {
+                    ["new", "system"]
+                } else {
+                    ["user", "new"]
+                };
+                let want = [
+                    ("user", 1),
+                    ("system", 1),
+                    ("user", 2),
+                    ("system", 2),
+                    (last[0], 3),
+                    (last[1], 3),
+                ];
+                assert_eq!(*log.lock().unwrap(), want, "{way}, the user's: {of_user}");
+            }
         }
     }
 

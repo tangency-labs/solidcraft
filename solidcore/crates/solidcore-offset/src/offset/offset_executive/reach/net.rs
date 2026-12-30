@@ -5411,6 +5411,44 @@ mod tests {
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
     }
 
+    /// (#35649 review) A strip along x whose last span is 1e-10 of its range wide and runs from x = 10
+    /// to the side at x = 20: every foot on it is at the side by its parameter. Only a point of the side
+    /// itself has a boundary row under it; for one 5 or 10 short of it the row's normals are not the
+    /// edge's. By the parameter alone the row was taken for all three.
+    #[test]
+    fn a_foot_far_from_a_side_in_space_is_on_no_boundary_row() {
+        let k = Kernel::default();
+        let row = |x: f64| {
+            vec![
+                CPoint::new(x, 0.0, 0.0, NOW),
+                CPoint::new(x, 10.0, 0.0, NOW),
+            ]
+        };
+        let patch = Patch::new(
+            vec![row(0.0), row(5.0), row(10.0), row(20.0)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0 - 1e-10, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let n = Net {
+            tolerance: 1e-5,
+            ..net(
+                &k,
+                &Surface::from(BSplineSurface::from_gw_nurb(&patch.unwrap())),
+            )
+        };
+        for (x, on_the_row) in [(20.0, true), (15.0, false), (10.0, false)] {
+            let p = Vec3::new(x, 5.0, 0.0);
+            let [u, v] = n.foot(p, None).unwrap().unwrap();
+            assert!((u - 1.0).abs() <= 1e-9, "{x}: the foot is at u = {u}");
+            let (at, _, _) = n.at(u, v).unwrap().unwrap();
+            assert!((at - p).length() <= 1e-5, "{x}: the foot is at {at:?}");
+            let jet = row_jet_over_piece(&n, p, 1.0).unwrap();
+            assert_eq!(jet.is_some(), on_the_row, "{x}");
+        }
+    }
+
     /// A net is its surface at its sides: the strip ends on its last row (z = 1 at the end
     /// of its domain), while the rows before it, which a net clamped `p + 1` times would end
     /// on, are at z = 0. Where the net is taken at all, what it encloses at the side holds

@@ -301,20 +301,6 @@ pub fn chamfers_held_stationwise() -> u64 {
     solidcore::blend::fillet_executive::session::open_chains_held_stationwise()
 }
 
-/// Runs `f` with this thread's offsets mating the tangent edges whose offset copies part
-/// (solidcore's `Kernel::mate_parted_tangent_edges`, #34749), restoring the thread's own
-/// setting afterwards, also when `f` panics. Off outside it: upstream's construction.
-pub fn mating_parted_tangent_edges<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MATE_PARTED.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(MATE_PARTED.with(|c| c.replace(on)));
-    f()
-}
-
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
 /// giving the setting before, for the caller to put back.
 pub fn set_thread_certify(on: bool) -> bool {
@@ -1794,8 +1780,6 @@ thread_local! {
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
-    /// Whether this thread's offsets mate parted tangent edges ([`mating_parted_tangent_edges`]).
-    static MATE_PARTED: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -2303,7 +2287,8 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
-    k.mate_parted_tangent_edges = MATE_PARTED.with(Cell::get);
+    // (an operation that asks for it sets it on this kernel itself; one that panicked left it on)
+    k.mate_parted_tangent_edges = false;
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
