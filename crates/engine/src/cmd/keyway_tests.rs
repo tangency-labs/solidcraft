@@ -332,11 +332,7 @@ fn shaft_and_hub_in_one_feature_share_size_angle_and_back_clearance() {
     let mut s = Session::default();
     shaft(&mut s, 45.0, 80.0);
     hub(&mut s, 90.0, 45.0, 15.0, 50.0);
-    let r = run(
-        &mut s,
-        CMD,
-        json!({"shaft_face": [22.5, 0, 5], "shaft_start": [10, 0, 0], "bore_face": [22.5, 0, 40], "length": 50, "offset": 15}),
-    );
+    let r = run(&mut s, CMD, json!({"shaft_face": [22.5, 0, 5], "shaft_start": [10, 0, 0], "bore_face": [22.5, 0, 40], "length": 50, "offset": 15}));
     assert_eq!(r["size"], "14x9", "{r}");
     let want_shaft = shaft_volume_after_cut(45.0, 80.0, 14.0, 5.5, 50.0, 2);
     let want_hub = hub_volume_after_cut(90.0, 45.0, 50.0, 14.0, 3.8);
@@ -390,11 +386,7 @@ fn slot_faces_keep_lasting_names_and_a_keyed_bore_stays_one_hole_in_hole_stacks(
     let mut s = Session::default();
     shaft(&mut s, 20.0, 40.0);
     hub(&mut s, 40.0, 20.0, 8.0, 25.0);
-    let r = run(
-        &mut s,
-        CMD,
-        json!({"shaft_face": [10, 0, 5], "shaft_start": [5, 0, 0], "bore_face": [10, 0, 20], "length": 25, "offset": 8}),
-    );
+    let r = run(&mut s, CMD, json!({"shaft_face": [10, 0, 5], "shaft_start": [5, 0, 0], "bore_face": [10, 0, 20], "length": 25, "offset": 8}));
     let f = feature_of(&r);
 
     let shaft_faces = faces(&mut s, "Shaft");
@@ -453,11 +445,8 @@ fn shaft_along_x_shoulder_refusal_nonstandard_length_warning_and_custom_dimensio
     shaft(&mut s, 5.0, 20.0);
     let words = refused(&mut s, json!({"shaft_face": [2.5, 0, 5], "length": 10}));
     assert!(words.contains("`width`") && words.contains("`shaft_depth`"), "{words}");
-    let r = run(
-        &mut s,
-        CMD,
-        json!({"shaft_face": [2.5, 0, 5], "shaft_start": [1, 0, 0], "width": 1.5, "shaft_depth": 0.8, "length": 10, "offset": 4}),
-    );
+    let r =
+        run(&mut s, CMD, json!({"shaft_face": [2.5, 0, 5], "shaft_start": [1, 0, 0], "width": 1.5, "shaft_depth": 0.8, "length": 10, "offset": 4}));
     assert!(r["size"].is_null() && r["key_height"].is_null() && r["hub_depth"].is_null(), "{r}");
     assert_close("custom Ø5 volume", volume(&mut s, "Shaft"), shaft_volume_after_cut(5.0, 20.0, 1.5, 0.8, 10.0, 2));
     assert!(notes(&s).is_empty(), "{:?}", notes(&s));

@@ -253,10 +253,7 @@ pub fn plan(n: &KeyNumbers) -> Result<KeyPlan, KeyRefusal> {
     // The size: the one given by name; none when every needed slot dimension is given without a size; else the
     // one the diameter takes (the shaft's where both are picked).
     let diameter = face.diameter;
-    let all_given = n.size.is_none()
-        && width.is_some()
-        && (n.shaft.is_none() || shaft_depth.is_some())
-        && (n.bore.is_none() || hub_depth.is_some());
+    let all_given = n.size.is_none() && width.is_some() && (n.shaft.is_none() || shaft_depth.is_some()) && (n.bore.is_none() || hub_depth.is_some());
     let size = match &n.size {
         Some(name) => Some(key_sizes::by_name(name).ok_or_else(|| unknown_size(name))?),
         None if all_given => None,
