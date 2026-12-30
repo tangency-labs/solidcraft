@@ -189,30 +189,54 @@ pub(crate) fn past_a_neighbour(body: &Body, faces: &[usize], along: f64) -> Resu
     Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
 }
 
-/// `body` without the flat walls beside its flat face `face` that the face takes in whole when it
-/// moves by `along`, where the kernel refused the move (#41723): a wall between the face and where it
-/// goes is gone after the move, and what the kernel makes of its leftovers can be no solid. The
+/// What [`without_walls_taken_in`] makes.
+pub(crate) struct Healed {
+    /// The body without the walls the move leaves nothing of.
+    pub(crate) body: Body,
+    /// The moved faces that end at another wall now, numbered as before.
+    pub(crate) takers: Vec<usize>,
+    /// The faces to move that are left in `body`, numbered as there: `None` where all are.
+    pub(crate) left: Option<Vec<usize>>,
+}
+
+/// `body` without the flat walls beside its flat faces `faces` that one of them takes in whole when
+/// they move by `along`, where the kernel refused the move (#41723): a wall between a face and where
+/// it goes is gone after the move, and what the kernel makes of its leftovers can be no solid. The
 /// faces round such a wall are carried on to meet without it, and new corners are allowed on the
-/// face's own plane only, so that nothing changes outside the space the face sweeps. `None` where
-/// there is no such wall or it cannot be taken out so.
+/// plane of a face that took one in only, so that nothing changes outside the space the faces sweep.
+/// Of many faces moved at once, only those at the end of the picked row have such a wall beside them
+/// (#16234); there the last face of the row can itself be the one that goes ([`closing`]). `None`
+/// where there is no such wall or it cannot be taken out so.
 ///
 /// # Errors
 /// A stop.
-pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Result<Option<Body>> {
-    let Some(plane) = body.planar_face(face) else { return Ok(None) };
-    let (way, tol) = (plane.normal() * along.signum(), body.tolerance());
+pub(crate) fn without_walls_taken_in(body: &Body, faces: &[usize], along: f64) -> Result<Option<Healed>> {
+    let tol = body.tolerance();
     let record = body.record();
     let edges: Vec<Vec<usize>> = record.edges.iter().map(faces_of).collect();
-    let height = |p: Vec3| plane.height(p) * along.signum();
-    let mut taken = BTreeSet::new();
-    for &wall in edges.iter().filter(|f| f.contains(&face)).flatten().filter(|&&f| f != face).collect::<BTreeSet<_>>() {
-        if body.planar_face(wall).is_none() {
-            continue;
+    let moving: BTreeSet<usize> = faces.iter().copied().collect();
+    let beside: BTreeSet<(usize, usize)> = edges
+        .iter()
+        .flat_map(|sides| sides.iter().flat_map(|&face| sides.iter().map(move |&wall| (face, wall))))
+        .filter(|(face, wall)| moving.contains(face) && !moving.contains(wall))
+        .collect();
+    let mut edges_of = vec![Vec::new(); body.face_count()];
+    for (e, sides) in edges.iter().enumerate() {
+        for &f in sides.iter().collect::<BTreeSet<_>>() {
+            if let Some(own) = edges_of.get_mut(f) {
+                own.push(e);
+            }
         }
+    }
+    let (mut taken, mut takers) = (BTreeSet::new(), Vec::new());
+    for (face, wall) in beside {
+        let (Some(plane), Some(_)) = (body.planar_face(face), body.planar_face(wall)) else { continue };
+        let way = plane.normal() * along.signum();
+        let height = |p: Vec3| plane.height(p) * along.signum();
         // (every edge of it: a wall may be cut by a round face, whose edge is highest at neither end)
         let mut highest = 0.0f64;
         let mut inside = true;
-        for (e, _) in edges.iter().enumerate().filter(|(_, sides)| sides.contains(&wall)) {
+        for &e in edges_of.get(wall).into_iter().flatten() {
             let Some(points) = body.edge_curve(e).and_then(|c| c.extremes(way)) else {
                 inside = false;
                 break;
@@ -221,13 +245,29 @@ pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Re
                 inside &= h >= -tol && h <= along.abs() + tol;
                 highest = highest.max(h);
             }
+            if !inside {
+                break;
+            }
         }
         // (one that lies level with the face is no wall)
         if inside && highest > tol {
             taken.insert(wall);
+            takers.push((face, plane));
         }
     }
-    if taken.is_empty() {
+    let mut gone = BTreeSet::new();
+    for &wall in &moving {
+        let own = edges_of.get(wall).map(Vec::as_slice).unwrap_or_default();
+        if let Some(next) = closing(body, &edges, own, wall, &moving, along).filter(|n| !taken.contains(&n[0]))
+            && let Some(plane) = body.planar_face(next[1])
+        {
+            gone.insert(wall);
+            takers.push((next[1], plane));
+        }
+    }
+    takers.retain(|(face, _)| !gone.contains(face));
+    taken.extend(&gone);
+    if taken.is_empty() || takers.is_empty() {
         return Ok(None);
     }
     let taken: Vec<usize> = taken.into_iter().collect();
@@ -235,26 +275,72 @@ pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Re
     let bits = |p: [f64; 3]| p.map(f64::to_bits);
     let before: BTreeSet<[u64; 3]> = record.vertices.iter().map(|v| bits(v.point)).collect();
     let kept = |p: [f64; 3]| {
-        height(Vec3::from(p)).abs() <= tol
+        takers.iter().any(|(_, plane)| plane.height(Vec3::from(p)).abs() <= tol)
             || before.contains(&bits(p))
             || record.vertices.iter().any(|v| (Vec3::from(v.point) - Vec3::from(p)).length() <= tol)
     };
     let same = healed.shell_count() == body.shell_count() && healed.record().vertices.iter().all(|v| kept(v.point));
-    Ok(same.then_some(healed))
+    let mut faces: Vec<usize> = takers.into_iter().map(|(face, _)| face).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    let left = (!gone.is_empty()).then(|| {
+        let still: Vec<usize> = moving.difference(&gone).copied().collect();
+        pieces_of_each(&healed, &still).into_iter().flatten().collect::<BTreeSet<_>>().into_iter().collect()
+    });
+    Ok(same.then_some(Healed { body: healed, takers: faces, left }))
 }
 
-/// Whether each new corner of the flat face `face` lies on the faces it may lie on (#42523). `healed`
-/// is the body [`without_walls_taken_in`] left, `face` its number in the body before that, and
-/// `moved` is `healed` with it moved by `along`. Where more than three faces meet, the kernel can
-/// carry one on past the crease where it ended (#42393), and a corner then stands off the body the
-/// move means. Asked the way back too, from `moved` to the old corners in `healed`: that tells of the
-/// faces the move makes longer. Nor may there be a face that comes from none of `healed` and lies on
-/// the plane of none: the kernel can close the step between two faces that part with a sliver.
-/// `false` where the bodies do not tell.
+/// Whether the flat wall `wall` of `body`, the last of the row `moving`, closes to nothing as the row
+/// moves by `along`: the wall that stays beside it and the next one of the row, which are given back
+/// in this order, then meet without reaching it. Asked for a wall with four edges, `own`, that turns
+/// the same way to both. `edges` has the faces at each edge.
+fn closing(body: &Body, edges: &[Vec<usize>], own: &[usize], wall: usize, moving: &BTreeSet<usize>, along: f64) -> Option<[usize; 2]> {
+    if own.len() != 4 {
+        return None;
+    }
+    let record = body.record();
+    let ends = |e: usize| record.edges.get(e).map(|e| e.vertices);
+    let beside: Vec<(usize, usize)> = own.iter().filter_map(|&e| Some((e, edges.get(e)?.iter().copied().find(|&f| f != wall)?))).collect();
+    let (_, next) = beside.iter().copied().find(|(_, f)| moving.contains(f))?;
+    let (edge, stays) = beside.iter().copied().find(|(e, f)| {
+        let shares = |v: u32| beside.iter().any(|&(o, g)| g == next && ends(o).is_some_and(|o| o.contains(&v)));
+        !moving.contains(f) && ends(*e).is_some_and(|e| !e.into_iter().any(shares))
+    })?;
+    let (plane, next_plane, _) = (body.planar_face(wall)?, body.planar_face(next)?, body.planar_face(stays)?);
+    let mut turns = BTreeSet::new();
+    for at in ends(edge)? {
+        // The edge the staying wall goes on along from this corner of the two, and its other end.
+        let (_, cap) = beside.iter().copied().find(|&(e, _)| e != edge && ends(e).is_some_and(|e| e.contains(&at)))?;
+        body.planar_face(cap)?;
+        let on = |e: &usize| edges.get(*e).is_some_and(|f| f.contains(&stays) && f.contains(&cap)) && ends(*e).is_some_and(|e| e.contains(&at));
+        let far = ends((0..edges.len()).find(on)?)?.into_iter().find(|&v| v != at)?;
+        let point = |v: u32| record.vertices.get(v as usize).map(|v| Vec3::from(v.point));
+        let (at, far) = (point(at)?, point(far)?);
+        // Along that line, 0 at the corner and 1 at the far end, the moved next wall crosses at `t`.
+        let (from, to) = (next_plane.height(at), next_plane.height(far));
+        let t = (along - from) / (to - from);
+        let (side, corner) = (plane.height(far), plane.height(far) * t);
+        let out = side < 0.0;
+        if !t.is_finite() || t >= 1.0 || out != (from < 0.0) || (corner <= along) != out {
+            return None;
+        }
+        turns.insert(out);
+    }
+    (turns.len() == 1).then_some([stays, next])
+}
+
+/// Whether each new corner of the flat face `face` lies on the faces it may lie on (#42523).
+/// `healed` is the body [`without_walls_taken_in`] left, `face` its number in the body before that,
+/// and `moved` is `healed` with it and the others of `moving` (numbered as it is) moved by `along`.
+/// Where more than three faces meet, the kernel can carry one on past the crease where it ended
+/// (#42393), and a corner then stands off the body the move means. Asked the way back too, from
+/// `moved` to the old corners in `healed`: that tells of the faces the move makes longer. Nor may
+/// there be a face that comes from none of `healed` and lies on the plane of none: the kernel can
+/// close the step between two faces that part with a sliver. `false` where the bodies do not tell.
 ///
 /// # Errors
 /// A stop.
-pub(crate) fn corners_stay_on_faces(healed: &Body, face: usize, along: f64, moved: &Body) -> Result<bool> {
+pub(crate) fn corners_stay_on_faces(healed: &Body, face: usize, moving: &[usize], along: f64, moved: &Body) -> Result<bool> {
     let (own, Some(history)) = (pieces(healed, face), moved.history()) else { return Ok(false) };
     let now: Vec<usize> = own.iter().flat_map(|&f| pieces(moved, f)).collect();
     let tol = healed.tolerance().max(moved.tolerance());
@@ -274,14 +360,31 @@ pub(crate) fn corners_stay_on_faces(healed: &Body, face: usize, along: f64, move
         return Ok(false);
     }
     let was = |g: usize| was.get(g).cloned().unwrap_or_default();
-    Ok(corners_on(healed, &own, along, moved, &now, was)? && corners_on(moved, &now, -along, healed, &own, |f| pieces(moved, f))?)
+    let (with_it, gone_with_it): (BTreeSet<usize>, BTreeSet<usize>) = match moving {
+        [_] => (own.iter().copied().collect(), now.iter().copied().collect()),
+        _ => {
+            let with_it: BTreeSet<usize> = pieces_of_each(healed, moving).into_iter().flatten().collect();
+            let there = pieces_of_each(moved, &with_it.iter().copied().collect::<Vec<_>>());
+            (with_it, there.into_iter().flatten().collect())
+        }
+    };
+    Ok(corners_on(healed, (&own, &with_it), along, moved, &now, was)?
+        && corners_on(moved, (&now, &gone_with_it), -along, healed, &own, |f| pieces(moved, f))?)
 }
 
 /// Whether each corner of the flat face in `to`, its pieces `now` there, lies on the flat faces of
-/// `from` it touches, where the face is `own` in `from` and moves by `along` to `to`. Only a face
-/// beside it that ends at it, on the side it comes from, is carried on to meet it: every other one
-/// at a corner is there as it was. `was` gives the faces of `from` that a face of `to` is made of.
-fn corners_on(from: &Body, own: &[usize], along: f64, to: &Body, now: &[usize], was: impl Fn(usize) -> Vec<usize>) -> Result<bool> {
+/// `from` it touches, where the face is `own` in `from` and moves by `along` to `to`, and with it
+/// the faces `moving`, which are not asked. Only a face beside it that ends at it, on the side it
+/// comes from, is carried on to meet it: every other one at a corner is there as it was. `was`
+/// gives the faces of `from` that a face of `to` is made of.
+fn corners_on(
+    from: &Body,
+    (own, moving): (&[usize], &BTreeSet<usize>),
+    along: f64,
+    to: &Body,
+    now: &[usize],
+    was: impl Fn(usize) -> Vec<usize>,
+) -> Result<bool> {
     let Some(plane) = own.first().and_then(|&f| from.planar_face(f)).filter(|_| !now.is_empty()) else { return Ok(false) };
     let way = plane.normal() * along.signum();
     let tol = 10.0 * from.tolerance().max(to.tolerance());
@@ -291,9 +394,10 @@ fn corners_on(from: &Body, own: &[usize], along: f64, to: &Body, now: &[usize], 
     };
     // The faces carried on: those that do not reach the way it goes from the middle of an edge
     // they share with it.
-    let mut carried_on: BTreeSet<usize> = own.iter().copied().collect();
+    let mut carried_on = moving.clone();
+    carried_on.extend(own);
     for (e, sides) in from.record().edges.iter().map(faces_of).enumerate().filter(|(_, sides)| sides.iter().any(|f| own.contains(f))) {
-        for f in sides.into_iter().filter(|f| !own.contains(f)) {
+        for f in sides.into_iter().filter(|f| !own.contains(f) && !moving.contains(f)) {
             let Some(up) = from.planar_face(f).and_then(|p| cad_geom::lean_geom::shadow_dir(way, p.normal())) else { continue };
             let Some(Some(middle)) = unless_stopped(crate::curvature_comb::edge_middle(from, e))? else { return Ok(false) };
             let Some(off) = distance(f, middle + up * step)? else { return Ok(false) };
@@ -688,6 +792,20 @@ fn pieces(moved: &Body, face: usize) -> Vec<usize> {
     let Some(history) = moved.history() else { return Vec::new() };
     let is_face = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face: f } if *f == face);
     history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(is_face)).map(|(i, _)| i).collect()
+}
+
+/// [`pieces`] of each of `faces`, in their order.
+fn pieces_of_each(moved: &Body, faces: &[usize]) -> Vec<Vec<usize>> {
+    let mut of = vec![BTreeSet::new(); faces.len()];
+    let place: BTreeMap<usize, usize> = faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    for (now, record) in moved.history().into_iter().flat_map(|h| h.faces.iter().enumerate()) {
+        for was in faces_from(&record.origins) {
+            if let Some(own) = place.get(&was).and_then(|&i| of.get_mut(i)) {
+                own.insert(now);
+            }
+        }
+    }
+    of.into_iter().map(|own| own.into_iter().collect()).collect()
 }
 
 /// The box from `face` to where it moved, and to where `by` carries it, from the faces' boxes in the

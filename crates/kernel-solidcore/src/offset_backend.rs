@@ -24,6 +24,7 @@ use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
 use crate::native::{body_from_smlib_ordered, smlib_operand_ordered};
+use crate::swept_face::Healed;
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
@@ -859,6 +860,16 @@ fn went_past(e: &SmError) -> bool {
     matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
 }
 
+/// Whether `holds` for each of `faces`, asked until one does not.
+fn all_ok(faces: &[usize], holds: impl Fn(usize) -> Result<bool>) -> Result<bool> {
+    for &face in faces {
+        if !holds(face)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -935,10 +946,12 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             };
             if moved.is_none()
                 && past
-                && let &[face] = picked.input.as_slice()
-                && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
-                && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
-                && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
+                && let Some(Healed { body: healed, takers, left }) = crate::swept_face::without_walls_taken_in(b, &picked.input, distance)?
+                && let Some(Some((moved, _))) = crate::swept_face::unless_stopped(match left {
+                    Some(left) => offset_faces_numbered(&healed, &left, distance),
+                    None => offset_faces(&healed, at, distance).map(Some),
+                })?
+                && all_ok(&takers, |face| crate::swept_face::corners_stay_on_faces(&healed, face, &picked.input, distance, &moved))?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
@@ -1001,9 +1014,9 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
             if past.is_none()
                 && went_past(&e)
                 && let Some(along) = along
-                && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
+                && let Some(Healed { body: healed, .. }) = crate::swept_face::without_walls_taken_in(b, &[chosen], along)?
                 && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
-                && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
+                && crate::swept_face::corners_stay_on_faces(&healed, chosen, &[chosen], along, &moved)?
             {
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));

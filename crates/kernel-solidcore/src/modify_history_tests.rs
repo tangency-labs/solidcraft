@@ -1214,6 +1214,76 @@ fn a_flat_face_moves_past_the_parallel_one_along_its_whole_edge() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #16234: walls picked together, one row of them, move out past what is at the row's ends.
+///
+/// First three walls (y = 0, a slope down to y = -4, and y = -4), with a wall at each end
+/// that comes 0.2 forward and was not picked: the row takes both in whole and reaches the sides
+/// x = 0 and x = 30. Below y = 0 it bounds 58 mm2, and 32 mm2 more for each mm it moves.
+///
+/// Then two walls that turn up from y = 0, the first of them 1 mm long: it closes to nothing after
+/// 0.22 mm, and the second one, 4x - 3y = 43.4 + 5d, goes on to y = 0.
+///
+/// Each as the lower side of a block, as the upper side of a window, and moved inwards on the part
+/// that lies on the other side of the row.
+#[test]
+fn a_row_of_walls_moves_past_what_is_at_its_ends() {
+    let taken_in: (&[[f64; 2]], &[[f64; 2]], [f64; 3], fn(f64) -> f64) = (
+        &[[0.0, -0.2], [6.0, 0.0], [14.0, 0.0], [17.0, -4.0], [24.0, -4.0], [30.0, -4.2]],
+        &[[10.0, 0.0], [15.5, -2.0], [20.0, -4.0]],
+        [0.25, 0.5, 2.0],
+        |d| 30.0 * 30.0 + 58.0 + 32.0 * d,
+    );
+    let closing: (&[[f64; 2]], &[[f64; 2]], [f64; 3], fn(f64) -> f64) =
+        (&[[0.0, 0.0], [10.0, 0.0], [11.0, 0.2], [14.0, 4.2]], &[[10.5, 0.1], [12.5, 2.2]], [0.25, 1.0, 2.0], |d| {
+            14.0 * 30.0 - (3.15 - 1.25 * d) * (4.2 - 5.0 * d / 3.0) / 2.0
+        });
+    let mut wrong = Vec::new();
+    for (row, picks, moves, above) in [taken_in, closing] {
+        let right = row[row.len() - 1][0];
+        // (two walls are gone from the first outline's eight, one from the second's six)
+        let sides = if picks.len() == 3 { 6 } else { 5 };
+        let at: Vec<Vec3> = picks.iter().map(|p| Vec3::new(p[0], p[1], 1.0)).collect();
+        for start in 0..row.len() + 2 {
+            for (name, far, way) in [("block", 30.0, 1.0), ("window", -10.0, 1.0), ("inwards", -10.0, -1.0)] {
+                let mut points = row.to_vec();
+                points.extend([[right, far], [0.0, far]]);
+                points.rotate_left(start);
+                let points: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+                let outline = Loop2::polygon(&points);
+                let region = if name == "window" {
+                    Region2 { outer: square(-5.0, -15.0, 35.0, 35.0), holes: vec![outline] }
+                } else {
+                    Region2 { outer: outline, holes: vec![] }
+                };
+                let b = extrude(&Plane::XY, &[region], 0.0, 2.0).unwrap().remove(0);
+                for d in moves {
+                    let below = right * 40.0 - above(d);
+                    let (area, faces) = match name {
+                        "block" => (above(d), sides + 2),
+                        "window" => (2000.0 - below, sides + 6),
+                        _ => (below, sides + 2),
+                    };
+                    match crate::offset_faces(&b, &at, way * d) {
+                        Err(e) => wrong.push(format!("{name} {right} from {start} by {d}: {e}")),
+                        Ok(r) => {
+                            let got = volume(&r);
+                            if (got - 2.0 * area).abs() > 1e-9 * got || r.face_count() != faces {
+                                wrong.push(format!(
+                                    "{name} {right} from {start} by {d}: {got}, {} faces, not {}, {faces}",
+                                    r.face_count(),
+                                    2.0 * area
+                                ));
+                            }
+                            r.history().unwrap().check(&r, &[&b]).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// #41723: a part 40 long and 30 deep under a V-shaped top, its front y = 0 up to x = 20 and coming
 /// 4 forward from there on. The first front wall goes out past the whole of the second: the part is
 /// then 30 + d deep under the V's 1400 mm2, whether its bottom is drawn as one line or as two. In
