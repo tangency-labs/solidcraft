@@ -23,11 +23,13 @@ that passes on both builds with a volume, area, number of bodies or centre of ma
 a millionth. That last list is also where a feature in the wrong place shows, if the case gives no place.
 Some older cases expect a refusal, or a smaller radius, where a round or chamfer on outside edges runs
 over its neighbours. That builds now, so these are graded by the volume worked out for the whole round
-(OVERFLOW). Two of them, "reduce-fit", used to accept a smaller radius: a build that still reduces is wrong
-here. A round in an inside corner that runs past its faces is still to be refused. Where two rules are as
+(OVERFLOW). Two more ask to reduce the radius until it fits: there the smaller round and the whole one are both
+accepted (ALSO_RIGHT). Where only the new build makes the whole round, that is changed behaviour, not a gain. A round in an inside corner that runs past its faces is still to be refused. Where two rules are as
 good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
-(ALSO_RIGHT). Where SolidCraft has chosen one of the two, the other is listed apart, as differing from the
-chosen behaviour (CHOSEN). Three cases mean a setting that they don't name, and get it by name on both builds (STATED).
+(ALSO_RIGHT). Where we have chosen one of the two, the other is listed apart, as differing from the rule
+we chose (CHOSEN). Three cases mean a setting that they don't name, and get it by name on both builds (STATED);
+they also run as they are, and the report shows where that gives another result. Slower is counted beside whatever
+else is found about a part.
 The mesh counted here is the proved one (Body::mesh): GLB export uses it with "Certify geometry" on. The window
 and a plain export may draw another. So a body without a proved mesh is listed under "another check fails".
 
@@ -62,9 +64,7 @@ SHAPE = {"volume_mm3", "area_mm2", "bbox.min", "bbox.max", "center_of_mass", "bo
 _R10 = 24000 - 23152.10911956762  # two R10 rounds on a 15 mm wide end, 20 high: the area under either, by Simpson
 OVERFLOW = {
     "4782-fillet-two-end-verticals-past-a-full-round": 24000 - _R10,
-    "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit": 24000 - _R10,
     "477-fillet-cube-corner-rounds-as-wide-as-faces-refused": 4 / 3 * math.pi * 20**3 / 8,  # an eighth of a ball
-    "477-fillet-cube-corner-rounds-as-wide-as-faces-reduce-fit": 4 / 3 * math.pi * 20**3 / 8,
     # The hole's block less a cone round the hole, cut off at the block's bottom, by Simpson.
     "1390-chamfer-hole-rim-touching-bottom": 8000 - 500 * math.pi - 139.69549530758127,
 }
@@ -84,6 +84,9 @@ def _tip(d):
 # The volume by another rule that is as good, next to the case's own: a chamfer's distance measured along the curved face, a
 # turn of d/R, where the case has it straight; what lies on a pin left standing on it; nothing cut below a pocket's floor.
 ALSO_RIGHT = {
+    # Asked to reduce the radius until it fits: the whole round, which fits now.
+    "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit": 24000 - _R10,
+    "477-fillet-cube-corner-rounds-as-wide-as-faces-reduce-fit": 4 / 3 * math.pi * 20**3 / 8,
     # The pipe R10 dips 4 into the plate: the edge is at (8, -6) from its axis. 60 long.
     "cov-fillet-section-chamfer-pipe-on-plate-2": 24000 + 60 * (100 * math.pi - (100 * math.acos(0.6) - 48) + _along(2, 10, math.atan2(-6, 8))),
     "851-chamfer-knife-edge-tip-5": _tip(5),
@@ -94,8 +97,8 @@ ALSO_RIGHT = {
     # The pocket is 5 deep, the chamfer 5.5: the groove 0.5 deep round the floor's 100 mm of edge stays.
     "every-chamfer-pocket-rim-5-5-past-the-floor": 21000 - 50 * 5.5**2 - 4 / 3 * 5.5**3 + 50 * 0.5**2 + 4 / 3 * 0.5**3,
 }
-# Of these, the ones where SolidCraft has chosen the case's own volume: a chamfer deeper than a pocket cuts on as a groove.
-# And the refusals it has chosen: a round in an inside corner that is too big for its faces.
+# Of these, the ones where we have chosen the case's own volume: a chamfer deeper than a pocket cuts on as a groove.
+# And the refusals we have chosen: a round in an inside corner that is too big for its faces.
 CHOSEN = {"every-chamfer-pocket-rim-5-5-past-the-floor", "every-l-bracket-inside-bend-r36-refused"}
 # Cases whose volume needs a setting that they leave to the default, which the builds may choose differently: said to both.
 STATED = {
@@ -103,13 +106,19 @@ STATED = {
     "1080-fillet-sloped-basin-1-mm-rim-r4": {"overflow": "roll_past"},
     "012-variable-into-rounded-corner": {"tangent_chain": False},
 }
+# Of the cases that ask to reduce: what the whole round is, there, is no better answer than the reduced one.
+REDUCES = {n for n in ALSO_RIGHT if n.endswith("-reduce-fit")}
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
 OPENS_DIFFERENTLY = "saved design comes out differently"
-NOT_CHOSEN = "differs from SolidCraft's chosen behaviour"
+CHANGED = "changed behaviour"
+NOT_CHOSEN = "differs from the rule we chose"
 OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "measures differ"
 REWORDED, FELL_BACK, LOST, CRASHES = "refused for another reason", "fell back", "refused, another check failed before", "crashes, not right before"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
                                  "mirror sweep loft pattern.rectangular pattern.circular pattern.path remove").split()}
+
+
+SHAPED = (RIGHT, WRONG, OTHER, UNDECIDED, BUILT)
 
 
 def cases_in(folders):
@@ -230,12 +239,15 @@ def graded(r, name):
                 off = abs(c["got"] - ALSO_RIGHT[name]) if c.get("check") == "volume_mm3" else math.inf
                 if off <= SAME_VOLUME * ALSO_RIGHT[name] and isinstance(c.get("want"), float) and off < abs(c["got"] - c["want"]):
                     checks[i], along = {**c, "ok": True}, True
+        if along and name in REDUCES:
+            # The whole round may leave nothing of its faces: then there is no seam to be smooth.
+            checks = [c for c in checks if not (c.get("check") == "continuity_order" and str(c.get("got")).endswith("no null seams"))]
         own = {**r, "checks": checks}
     v, why = verdict(own)
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "not_chosen": name in CHOSEN and (along or v == BUILT),
+    return {"verdict": v, "why": why, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "reduces": name in REDUCES, "not_chosen": name in CHOSEN and (along or v == BUILT),
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
@@ -310,7 +322,7 @@ def design_bodies(cli, path, timeout, home, env, extra):
     results = said if isinstance(said, list) else said.get("results") or []
     why = str(said.get("error") or "") if isinstance(said, dict) else ""
     bodies = results[-1].get("bodies") if len(results) == 2 + len(extra) and isinstance(results[-1], dict) else None
-    keep = ("name", "volume_mm3", "area_mm2", "closed", "bbox")
+    keep = ("name", "volume_mm3", "area_mm2", "closed", "bbox", "center_of_mass")
     return results[0] if results else None, None if bodies is None else [{k: b.get(k) for k in keep} for b in bodies], why or (lines[-1][:300] if lines else "")
 
 
@@ -322,25 +334,39 @@ def other_shape(old, new):
     if [x for x in a if x["volume_mm3"] is None] or [x for x in b if x["volume_mm3"] is None]:
         if sum(x["volume_mm3"] is None for x in a) != sum(x["volume_mm3"] is None for x in b):
             return "a body can be measured on one build only"
-    if sorted(str(x["closed"]) for x in a) != sorted(str(x["closed"]) for x in b):
-        return "a body is closed on one build only"
-    for what, unit in (("volume_mm3", "mm3"), ("area_mm2", "mm2")):
-        # Body by body, the smallest first: two changes must not cancel out.
-        for u, v in zip(sorted(x[what] or 0 for x in a), sorted(x[what] or 0 for x in b)):
-            if abs(u - v) > SAME_VOLUME * max(abs(u), abs(v), 1e-9):
-                return f"{'volume' if unit == 'mm3' else 'same volume, area'} {u:.9g}, now {v:.9g} {unit}"
     corners = [[tuple((x.get("bbox") or {}).get(k) or ()) for k in ("min", "max")] for x in (*a, *b)]
     size = max((abs(c) for box in corners for corner in box for c in corner), default=0)
-    def apart(u, v):
-        return max((abs(p - q) for m, n in zip(u, v) for p, q in zip(m, n)), default=0)
+    near = max(1e-3, 1e-5 * size)
 
-    left = corners[len(a):]
-    for u in corners[: len(a)]:
-        # The nearest one: sorting would pair other bodies as soon as a 0 reads -1e-15.
-        v = min(left, key=lambda v: apart(u, v))
-        left.remove(v)
-        if apart(u, v) > max(1e-3, 1e-5 * size):
-            return f"in another place or of another size: {short(list(u[0]))} to {short(list(u[1]))}, now {short(list(v[0]))} to {short(list(v[1]))}"
+    def apart(u, v):
+        """How far the boxes of the bodies `u` and `v` are apart, nothing within what counts as the same place."""
+        far = max((abs(p - q) for m, n in zip(corners[u], corners[v]) for p, q in zip(m, n)), default=0)
+        return far if far > near else 0
+
+    def unlike(u, v):
+        return sum(abs((u[k] or 0) - (v[k] or 0)) for k in ("volume_mm3", "area_mm2"))
+
+    # Each body with the one in its place, the most alike of those that share a box. The bodies in their place go first.
+    left, pairs = list(range(len(b))), []
+    for i in sorted(range(len(a)), key=lambda i: min(apart(i, len(a) + j) for j in range(len(b)))):
+        j = min(left, key=lambda j: (apart(i, len(a) + j), unlike(a[i], b[j])))
+        left.remove(j)
+        pairs.append((i, j))
+    for i, j in pairs:
+        u, v = a[i], b[j]
+        if str(u["closed"]) != str(v["closed"]):
+            return "a body is closed on one build only"
+        for what, unit in (("volume_mm3", "mm3"), ("area_mm2", "mm2")):
+            p, q = u[what] or 0, v[what] or 0
+            if abs(p - q) > SAME_VOLUME * max(abs(p), abs(q), 1e-9):
+                return f"{'volume' if unit == 'mm3' else 'same volume, area'} {p:.9g}, now {q:.9g} {unit}"
+    for i, j in pairs:
+        if apart(i, len(a) + j):
+            (m, n), (p, q) = corners[i], corners[len(a) + j]
+            return f"in another place or of another size: {short(list(m))} to {short(list(n))}, now {short(list(p))} to {short(list(q))}"
+        m, n = a[i].get("center_of_mass"), b[j].get("center_of_mass")
+        if m and n and math.dist(m, n) > near:
+            return f"same box and volume, centre of mass moved by {math.dist(m, n):.3g} mm"
     return ""
 
 
@@ -357,11 +383,22 @@ def design(path, clis, timeout):
 
 def design_finding(old, new):
     if old["verdict"] == new["verdict"] == REFUSED:
-        return "refused" if (new.get("errors") or 0) > (old.get("errors") or 0) else "refused on both"
+        if (new.get("errors") or 0) > (old.get("errors") or 0):
+            return "refused"
+        # The same steps may fail on both and leave other bodies.
+        differs = other_shape(old, new) if old.get("bodies") is not None and new.get("bodies") is not None else ""
+        if differs:
+            new["why"] = f"a step fails on both, and {differs}"
+        return OPENS_DIFFERENTLY if differs else "refused on both"
     if old["verdict"] == new["verdict"] == RIGHT:
         new["why"] = other_shape(old, new)
         return OPENS_DIFFERENTLY if new["why"] else "slower" if slower(old, new) else "as good"
     return finding(old, new)
+
+
+def is_slower(row):
+    """Whether the part takes the new build too long, whatever else is found about it. Both must have made a shape."""
+    return row["old"]["verdict"] in SHAPED and row["new"]["verdict"] in SHAPED and slower(row["old"], row["new"])
 
 
 def slower(old, new):
@@ -380,7 +417,9 @@ def mesh_opened(old, new):
 def moved(old, new):
     """How the measures of a part differ between the builds, or an empty text. Zero is a measure like any other."""
     if old.get("other_rule") != new.get("other_rule"):
-        return ""  # Two rules, both accepted.
+        # Two rules, both accepted, each with its own volume, area and centre: these parts are listed by name.
+        a, b = old.get("body_count"), new.get("body_count")
+        return f"bodies {a}, now {b}" if a != b else ""
     size = math.sqrt(max(old.get("area_mm2") or 0, new.get("area_mm2") or 0))
     for k, what, noise in (("body_count", "bodies", 0), ("volume_mm3", "volume", 1e-12 * size**3), ("area_mm2", "area", 1e-12 * size**2)):
         a, b = old.get(k), new.get(k)
@@ -411,6 +450,8 @@ def finding_by_shape(old, new):
     if now == RIGHT and (new.get("mesh") or {}).get("unmeshed") and not (old.get("mesh") or {}).get("unmeshed"):
         new["why"] = "no proved mesh"
         return OTHER
+    if now == RIGHT and was in (RIGHT, WRONG, OTHER) and new.get("reduces") and bool(old.get("other_rule")) != bool(new.get("other_rule")):
+        return moved(old, new) and DIFFERS or CHANGED
     if new.get("not_chosen") and not old.get("not_chosen"):
         return NOT_CHOSEN
     if now == REWORDED:
@@ -446,22 +487,30 @@ def one(case, clis, timeout):
     if case.name in OVERFLOW:
         with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
             r = one_as_given(by_volume(case, OVERFLOW[case.name], folder), clis, timeout)
-        return {**r, "path": str(case), "outdated": True}
+        return outdated({**r, "path": str(case), "outdated": True})
     if case.name in STATED:
         with tempfile.TemporaryDirectory(prefix="kernel-compare-case-") as folder:
-            return {**one_as_given(stated(case, STATED[case.name], folder), clis, timeout), "path": str(case)}
+            r = one_as_given(stated(case, STATED[case.name], folder), clis, timeout)
+        # As the case has it, the setting left out: only shown, not graded.
+        plain = [run(c, case, timeout) for c in clis]
+        return {**r, "path": str(case), "left_out": {"setting": STATED[case.name], "volumes": [p.get("volume_mm3") for p in plain]}}
     return one_as_given(case, clis, timeout)
+
+
+def outdated(row):
+    """A case that asked for a refusal, which the old build gives: that the new one builds is a change, not a gain."""
+    return {**row, "finding": CHANGED} if row.get("outdated") and row["finding"] == "better" and row["old"]["verdict"] == REFUSED else row
 
 
 def one_as_given(case, clis, timeout):
     # The two builds in turn, so that a busy moment of the machine meets both.
     old, new = (run(c, case, timeout) for c in clis)
     # Any part that could be the slower one: the old build's first run may itself have been held up.
-    if old["verdict"] == new["verdict"] == RIGHT and new["seconds"] >= SLOWER_S:
+    if old["verdict"] in SHAPED and new["verdict"] in SHAPED and new["seconds"] >= SLOWER_S:
         for _ in range(RERUNS):
             for r, c in zip((old, new), clis):
                 again = run(c, case, timeout)
-                if again["verdict"] == RIGHT:
+                if again["verdict"] == r["verdict"]:
                     r["seconds"] = min(r["seconds"], again["seconds"])
     want = json.loads((case / "expected.json").read_text(encoding="utf-8"))
     return {"case": f"{case.parent.name}/{case.name}", "group": case.parent.name, "common": common(case), "mesh_opened": mesh_opened(old, new), "finding": finding(old, new), "old": old, "new": new,
@@ -478,23 +527,25 @@ def regrade(row):
     name = row["case"].rsplit("/", 1)[-1]
     # A part that is run several times keeps its fastest time.
     old, new = ({**graded(side["raw"], name), "seconds": side["seconds"]} if side.get("raw") else side for side in (row["old"], row["new"]))
-    return {**row, "old": old, "new": new, "mesh_opened": mesh_opened(old, new), "finding": finding(old, new)}
+    return outdated({**row, "old": old, "new": new, "mesh_opened": mesh_opened(old, new), "finding": finding(old, new)})
 
 
 def report(rows, names):
     old, new = names
-    n, worse = collections.Counter(r["finding"] for r in rows), [r for r in rows if r["finding"] in WORSE]
+    n, worse = collections.Counter(r["finding"] for r in rows), [r for r in rows if r["finding"] in WORSE or is_slower(r)]
     ran = len(rows) - n["not run"]
     out = [f"# {new} beside {old}: {ran:,} parts", ""]
-    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {n['slower']} slower.")
+    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {sum(map(is_slower, rows))} slower. A part can be in more than one of these.")
+    beside = [r for r in worse if is_slower(r) and r["finding"] != "slower"]
     out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
              OPENS_DIFFERENTLY: f"saved design whose rebuilt bodies differ on {new}",
              "refused": f"right on {old}, refused on {new}", "slower": f"right on both, {new} more than twice as slow",
+             CHANGED: f"changed behaviour: {old} refuses or reduces as the case asks, {new} builds the whole round",
              LOST: f"refused on {new}, built on {old} but for another check", CRASHES: f"crashes on {new}, not right on {old} either",
              FELL_BACK: f"{new} handed work back to the old kernel", REWORDED: f"a refusal was expected, but {new} refuses at another step or doesn't support it",
-             NOT_CHOSEN: f"{new} doesn't follow SolidCraft's chosen behaviour",
-             OTHER: f"built on {new}, but a check fails that isn't about the shape", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
+             NOT_CHOSEN: f"{new} doesn't follow the rule we chose",
+             OTHER: f"built on {new}, but a check fails that isn't about the shape: smoothness, a reading, the proved mesh", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
              BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "passes the same checks on both, but volume, area, bodies or centre differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
     usual = collections.Counter(r["finding"] for r in rows if r["common"])
@@ -515,10 +566,24 @@ def report(rows, names):
         size = collections.Counter(r["group"] for r in rows)
         for r in worse:
             groups[r["group"]][r["finding"]] += 1
+            groups[r["group"]]["slow"] += is_slower(r)
         out += ["", "## By kind of part", "", "| Kind | Parts | Wrong or different | Refused | Slower |", "|---|---|---|---|---|"]
-        out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slower']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
+        out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slow']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
+    if beside:
+        out += ["", "## Slower, and listed under another finding too", ""]
+        out += [f"- `{r['case']}` ({r['finding']}): {r['old']['seconds']:.2f} s, now {r['new']['seconds']:.2f} s" for r in beside]
+    rules = [r for r in rows if bool(r["old"].get("other_rule")) != bool(r["new"].get("other_rule"))]
+    if rules:
+        out += ["", "## Two rules, both accepted, and the builds follow different ones", ""]
+        out += [f"- `{r['case']}` ({r['finding']}): volume {r['old']['volume_mm3']:.9g} on {old}, {r['new']['volume_mm3']:.9g} on {new}" for r in rules]
+    left = [r for r in rows if r.get("left_out")]
+    if left:
+        out += ["", "## Another result when a setting is left out", "", "Graded with the setting named on both builds. With the case as it is:", ""]
+        for r in left:
+            setting = ", ".join(f"{k}: {v}" for k, v in r["left_out"]["setting"].items())
+            out.append(f"- `{r['case']}` (without `{setting}`): volume " + ", ".join(f"{v:.9g} on {n}" if v is not None else f"none on {n}" for v, n in zip(r["left_out"]["volumes"], names)))
     for k, title in (("wrong shape", "Wrong without a message"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
-                     ("slower", "Slower"), (NOT_CHOSEN, "Differs from SolidCraft's chosen behaviour"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
+                     ("slower", "Slower"), (NOT_CHOSEN, "Differs from the rule we chose"), (CHANGED, "Changed behaviour"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
             out += ["", f"## {title}", ""]
@@ -528,6 +593,8 @@ def report(rows, names):
                 what = f"{a['seconds']:.2f} s, now {b['seconds']:.2f} s"
             elif k == NOT_CHOSEN:
                 what = "built, chosen: refused" if b["verdict"] == BUILT else f"volume {short(b['volume_mm3'])}, chosen: {short(r['worked_out_mm3'])}"
+            elif k == CHANGED:
+                what = f"{old}: {'refused' if a['volume_mm3'] is None else 'volume ' + short(a['volume_mm3'])}, {new}: volume {short(b['volume_mm3'])}"
             elif k == DIFFERS:
                 what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:

@@ -227,6 +227,56 @@ class Grading(unittest.TestCase):
         self.assertIn("closed", differs([body(1000.0)], [body(1000.0, closed=False)]))
         self.assertIn("measured", differs([body(1000.0)], [body(None)]))
 
+        # Two bodies that change places, each in the other's box, are two other bodies.
+        there = [{**body(100.0), "bbox": {"min": [50, 0, 0], "max": [60, 10, 10]}}, body(900.0)]
+        swapped = [{**body(900.0), "bbox": {"min": [50, 0, 0], "max": [60, 10, 10]}}, body(100.0)]
+        self.assertIn("volume", differs(there, swapped))
+        self.assertEqual(differs(there, there[::-1]), "")
+        off = [{**body(1000.0), "center_of_mass": [x, 5, 5]} for x in (5, 6)]
+        self.assertIn("centre of mass", differs(off[:1], off[1:]))
+
+    def test_the_bodies_of_a_design_that_fails_on_both_are_compared(self):
+        def opened(volume, errors=1):
+            return {"verdict": compare.REFUSED, "errors": errors, "seconds": 1.0, "bodies": [{"volume_mm3": volume, "area_mm2": 1.0, "closed": True, "bbox": None}]}
+
+        self.assertEqual(compare.design_finding(opened(5.0), opened(5.0)), "refused on both")
+        new = opened(6.0)
+        self.assertEqual(compare.design_finding(opened(5.0), new), compare.OPENS_DIFFERENTLY)
+        self.assertIn("a step fails on both", new["why"])
+        self.assertEqual(compare.design_finding(opened(5.0), opened(6.0, 2)), "refused")
+
+    def test_slower_is_counted_beside_any_other_finding(self):
+        def row(verdict, seconds, what):
+            old = {"verdict": compare.RIGHT, "seconds": 0.5, "volume_mm3": 1.0}
+            return {"case": f"g/{what}", "group": "g", "common": True, "mesh_opened": False, "old": old, "new": {**old, "verdict": verdict, "seconds": seconds, "why": "", "moved": "x"},
+                    "finding": what, "worked_out_mm3": 1.0, "path": "c"}
+
+        rows = [row(compare.UNDECIDED, 3.0, compare.UNDECIDED), row(compare.RIGHT, 3.0, compare.DIFFERS), row(compare.RIGHT, 3.0, "slower"), row(compare.REFUSED, 3.0, "refused"), row(compare.RIGHT, 0.5, "as good")]
+        self.assertEqual([compare.is_slower(r) for r in rows], [True, True, True, False, False])
+        text, worse = compare.report(rows, ("a", "b"))
+        self.assertIn("**4 of 5 are worse on b:**", text)
+        self.assertIn(" 3 slower.", text)
+        self.assertIn("## Slower, and listed under another finding too", text)
+        self.assertTrue(worse)
+
+    def test_a_whole_round_where_the_case_reduces_is_changed_behaviour(self):
+        name, whole = "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit", 24000 - compare._R10
+
+        def answer(volume, bodies=1):
+            check = {"check": "volume_mm3", "got": volume, "want": 23517.14586764426, "ok": abs(volume - 23517.14586764426) < 0.02}
+            return compare.graded({"status": "fail", "checks": [check], "measured": {"volume_mm3": volume, "body_count": bodies}, "seconds": 0.1}, name)
+
+        self.assertEqual(compare.finding(answer(23517.14586764426), answer(whole)), compare.CHANGED)
+        self.assertEqual(compare.finding(answer(whole), answer(whole)), "as good")
+        self.assertEqual(compare.finding(answer(23517.14586764426), answer(whole, 2)), compare.DIFFERS)
+        ball = "477-fillet-cube-corner-rounds-as-wide-as-faces-reduce-fit"
+        checks = [{"check": "volume_mm3", "got": compare.ALSO_RIGHT[ball], "want": 4191.9315140872695, "ok": True}, {"check": "continuity_order", "got": "Body1: no null seams", "want": ">= g1", "ok": False}]
+        self.assertEqual(compare.graded({"status": "fail", "checks": checks, "measured": {}}, ball)["verdict"], compare.RIGHT)
+        self.assertEqual(compare.graded({"status": "fail", "checks": checks[1:], "measured": {}}, ball)["verdict"], compare.OTHER)
+        gone = {"finding": "better", "outdated": True, "old": {"verdict": compare.REFUSED}}
+        self.assertEqual(compare.outdated(gone)["finding"], compare.CHANGED)
+        self.assertEqual(compare.outdated({**gone, "old": {"verdict": compare.WRONG}})["finding"], "better")
+
     def test_the_rebuilt_bodies_of_a_saved_design_are_asked_for(self):
         fake = """#!/usr/bin/env python3
 import json, sys
