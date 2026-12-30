@@ -1950,10 +1950,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// The one-face `sheet` raised to a dome over its loop: `crown` (-0.9 to 3) times the loop's
     /// diagonal high, along the plane's normal whose largest component is positive. It keeps the
-    /// plane along the loop to the highest of `orders`, at least the tangent plane, and it keeps the
-    /// sheet's edges and the side it faces. The router doesn't ask for a crown of 0, which is the
-    /// sheet itself. Held by this kernel, with its history over `[sheet]`: the face is new, each edge
-    /// comes from the sheet's. `None`: the router runs solidcore's.
+    /// plane along the loop to the highest of `orders`, at least the tangent plane (a kernel that
+    /// can't keep that order refuses, and doesn't lower it), and it keeps the sheet's edges and the
+    /// side it faces. The router doesn't ask for a crown of 0, which is the sheet itself. Held by
+    /// this kernel, with its history over `[sheet]`: the face is new, each edge comes from the
+    /// sheet's. `None`: the router runs solidcore's.
     fn crown_loop_sheet(
         &self,
         _sheet: &dyn HeldBody,
@@ -1964,8 +1965,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// One face joining two `boundaries`, each with `samples` stations and the order it repeats of
-    /// the surface beside it (G0 to G3). `crown` (-0.9 to 3) shapes only the middle. Held by this
-    /// kernel, without a history. `None`: the router runs solidcore's.
+    /// the surface beside it (G0 to G3). `crown` (-0.9 to 3) shapes only the middle. The face meets
+    /// the boundaries at the stations; on a curved boundary it can miss them in between, so it isn't
+    /// promised to close with a neighbour. Held by this kernel, without a history. `None`: the router
+    /// runs solidcore's.
     fn boundary_patch(
         &self,
         _boundaries: &[crate::op_values::Boundary],
@@ -1979,9 +1982,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// what is worth telling of it. Each pick of a body's edges takes the whole edge the user sees,
     /// also where a seam cuts it into pieces. Where the whole edges close on themselves (a full rim
     /// picked for part of it) or do not form a chain, only the pieces picked are taken. A curve's
-    /// `label` is its name for messages, and the notes name it by that. Held by this kernel, with
-    /// its history over no operands: the face and its edges are new. `None`: the router runs
-    /// solidcore's.
+    /// `label` is its name for messages, and the notes name it by that. No notes doesn't mean that
+    /// there is nothing to tell: a kernel may not look for it. Held by this kernel, with its history
+    /// over no operands: the face and its edges are new. `None`: the router runs solidcore's.
     #[allow(clippy::type_complexity)]
     fn boundary_surface(
         &self,
@@ -1992,11 +1995,11 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The closed solid with the faces `faces`, which may touch itself. Where four faces meet along a
-    /// straight edge, each two of them around one wedge of material get an edge of their own. Where
-    /// faces meet at a point in groups that share no edge, each group gets a vertex of its own. A
-    /// face whose loops meet at a vertex has them as one loop through it. Held by this kernel,
-    /// without a history: [`HeldSewn::from`] says what its faces were made from. `None`: the router
-    /// runs solidcore's.
+    /// straight edge, each two of them around one wedge of material get an edge of their own, or all
+    /// four use one edge: who counts an edge's faces has to expect four. Where faces meet at a point
+    /// in groups that share no edge, each group gets a vertex of its own. A face whose loops meet at
+    /// a vertex has them as one loop through it. Held by this kernel, without a history:
+    /// [`HeldSewn::from`] says what its faces were made from. `None`: the router runs solidcore's.
     fn sew_touching(&self, _faces: &[crate::op_values::FaceSpec]) -> Option<Result<HeldSewn, BackendError>> {
         None
     }
