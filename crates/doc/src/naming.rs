@@ -1176,7 +1176,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
             let names = match b.names.origin.as_ref() {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
                     let centres = PieceCentres::of(b);
-                    let (now, before) = names_from_geometry(b, o, face_count(b), &face_names);
+                    let (now, before) = geometric_names_from(b, o, face_count(b), &face_names);
                     let (adjacent, centres) = (mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres));
                     crate::history_names::unverified_after(now, before, &adjacent, centres)
                 }),
@@ -1201,17 +1201,13 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names)
+    geometric_names_from(b, o, nf, &face_names).0
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says.
-pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
-    names_from_geometry(b, o, nf, named).0
-}
-
-/// [`geometric_names_from`], and the blend faces that builds before #44699 named otherwise, with
-/// that name. Those builds measured to the saved picks of the edges, wherever the edges were now.
-pub(crate) fn names_from_geometry(
+/// [`geometric_names`] with the input bodies' faces named as `named` says, and the blend faces
+/// that builds before #44699 named otherwise, with that name. Those builds measured to the saved
+/// picks of the edges, wherever the edges were now.
+pub(crate) fn geometric_names_from(
     b: &ModelBody,
     o: &NamingOrigin,
     nf: usize,

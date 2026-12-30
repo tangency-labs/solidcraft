@@ -208,7 +208,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         if past_limit(o) {
             return None;
         }
-        let (geometric, before) = crate::naming::names_from_geometry(b, o, named.len(), &crate::naming::face_names);
+        let (geometric, before) = crate::naming::geometric_names_from(b, o, named.len(), &crate::naming::face_names);
         renamed.extend(before.into_iter().filter(|(fi, _)| named.get(*fi).is_some_and(Option::is_none)));
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
         // the face of the body before it that it lies on or beside. Where exact history already
@@ -236,7 +236,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     // Every face's name as builds before gave it, where they named some of these from geometry.
     let then = (!unnamed_before.is_empty()).then(|| {
         // Geometry lent them the names the faces before had then, not those they have now.
-        let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
+        let (geometric, _) = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
         for &fi in unnamed_before {
             let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };

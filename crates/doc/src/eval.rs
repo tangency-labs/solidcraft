@@ -21369,13 +21369,17 @@ fn resolve_saved_picks(
 /// saved `edges`), for naming the rounds (#44699). `None` when every edge is still at its pick: the
 /// picks tell the rounds apart then. Once one has moved, every edge is given by its middle: a pick
 /// can lie near an edge's end, farther from its own round than another edge's middle.
-fn moved_blend_edges(body: &Body, feature: u64, edges: &[crate::Position], here: &[(usize, Vec3)]) -> Option<crate::naming::BlendPicks> {
+fn moved_blend_edges(body: &Body, feature: u64, edges: &[crate::Position], here: &[(usize, Vec3)]) -> Result<Option<crate::naming::BlendPicks>> {
     if here.iter().all(|(i, q)| edges.get(*i).is_some_and(|p| p.0 == *q)) {
-        return None;
+        return Ok(None);
     }
     let points: Vec<Vec3> = here.iter().map(|(_, q)| *q).collect();
-    let middles = kernel::blend_edge_middles(body, &points).ok().filter(|m| m.len() == here.len())?;
-    Some(crate::naming::BlendPicks { feature, middles: here.iter().map(|(i, _)| *i).zip(middles).collect() })
+    let middles = match kernel::blend_edge_middles(body, &points) {
+        Ok(middles) if middles.len() == here.len() => middles,
+        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::naming::BlendPicks { feature, middles: here.iter().map(|(i, _)| *i).zip(middles).collect() }))
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -43233,7 +43237,7 @@ fn eval_feature_kind(
                 if let Some(slot) = st.bodies.get_mut(ti) {
                     let (name, feat) = (slot.name.clone(), slot.feature);
                     let here: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
-                    let moved = moved_blend_edges(&slot.body, f.id, edges, &here);
+                    let moved = moved_blend_edges(&slot.body, f.id, edges, &here)?;
                     *slot = ModelBody::traced_new(name, nb, feat);
                     slot.names = std::mem::take(&mut slot.names).blended_at(moved.map(Arc::new));
                 }
