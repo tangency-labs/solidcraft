@@ -574,6 +574,7 @@ impl Session {
         let visibility = &mut self.visibility;
         visibility.hidden_bodies.retain(|n| !gone.contains(n));
         visibility.locked_bodies.retain(|n| !gone.contains(n));
+        self.bodies_hidden_together.retain(|n| !gone.contains(n));
         if let Some(before) = visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
@@ -725,6 +726,7 @@ impl Session {
             .chain(self.visibility.opacity.bodies().keys())
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
+            .chain(&self.bodies_hidden_together)
             .chain(self.control_nets.iter().map(|k| &k.body))
             .map(String::as_str)
             .collect();
@@ -754,6 +756,9 @@ impl Session {
             shown.retain_mut(remap);
             before.shown_bodies = shown.into_iter().collect();
         }
+        let mut together: Vec<String> = std::mem::take(&mut self.bodies_hidden_together).into_iter().collect();
+        together.retain_mut(remap);
+        self.bodies_hidden_together = together.into_iter().collect();
         for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
             let mut opacity = (**set).clone();
             opacity.rename_bodies(&names, &destinations);
@@ -1954,10 +1959,15 @@ impl Session {
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
+        let shown = self.model.state();
         let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut plane = plane;
         loop {
             match plane {
+                PlaneRef::Attached { base, attachment } => {
+                    kept.extend(attachment.supporting_bodies(&shown));
+                    plane = base;
+                }
                 PlaneRef::Offset { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
@@ -1975,7 +1985,6 @@ impl Session {
         for link in &made.links {
             kept.extend(link.source.bodies());
         }
-        let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
         // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
         // not keep its tools.

@@ -851,7 +851,7 @@ fn shareable(s: &Session, c: u64) -> bool {
 
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
-fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+pub(in crate::cmd) fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
     // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
     // search along the state for every body made each call cost the square of the bodies.
     fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
@@ -979,9 +979,11 @@ fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
 fn construction_under(plane: &PlaneRef) -> Option<u64> {
     match plane {
         PlaneRef::Construction { feature, .. } => Some(**feature),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            construction_under(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => construction_under(base),
         _ => None,
     }
 }
@@ -1309,6 +1311,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.body_visual_styles.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.body_masses.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
@@ -1947,7 +1950,8 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         && i != at
     {
         let f = d.features.remove(i);
-        d.features.insert(at.min(d.features.len()), f);
+        let end = d.features.len();
+        d.features.insert(at.min(end), f);
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
@@ -3720,6 +3724,39 @@ mod tests {
         run(&mut again, "doc.open", json!({"path": dir.join("asm.sc")}));
         run(&mut again, "drawing.open", json!({"drawing": "Drawing"}));
         assert_eq!(lost(&mut again), 0, "opened again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #43002: the drawing's own Undo, after Break Link and then a rename of the body, takes back
+    /// a step from before both and keeps the balloon on its edge: Break Link noted the body by the
+    /// name it had then.
+    #[test]
+    fn drawing_undo_after_break_link_and_a_rename_keeps_the_balloon_on_its_edge() {
+        let dir = folder("break-drawing-rename");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let occ = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let edge = |at: [f64; 3]| json!({"point": at, "path": [occ]});
+        run(&mut s, "drawing.balloon.add", json!({"view": "Top", "edge": edge([20.0, 20.0, 5.0]), "at": [30, 20]}));
+        run(&mut s, "drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": edge([20.0, 0.0, 5.0])}}}));
+        run(&mut s, "drawing.close", json!({}));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["warnings"], json!([]), "{out}");
+        run(&mut s, "body.rename", json!({"body": "Plate", "name": "Panel"}));
+        run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+        run(&mut s, "edit.undo", json!({}));
+        let d = &s.doc.drawings[0];
+        assert!(d.dimensions.is_empty(), "the drawing's Undo takes the dimension back");
+        let made_by = s.model.state().body("Panel").unwrap().feature;
+        assert_eq!(d.balloons[0].edge.origin_feature, made_by);
+        let lost = check_kinds(&mut s).into_iter().filter(|k| k == "lost").count();
+        assert_eq!(lost, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

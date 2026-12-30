@@ -137,7 +137,7 @@ impl Rng {
 }
 
 fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
-    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     Joint {
         id,
         name: format!("J{id}"),
@@ -183,7 +183,7 @@ fn component(id: u64, parent: u64) -> Component {
 fn session(components: Vec<Component>, occurrences: Vec<Occurrence>, joints: Vec<Joint>) -> Session {
     let mut s = Session::default();
     let doc = s.doc_mut();
-    doc.components = components;
+    doc.components = components.into();
     doc.occurrences = occurrences;
     doc.assembly.joints = joints;
     s

@@ -2818,19 +2818,23 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
     let steps = increments(app, d);
     let angle_text = if steps == Increments::Automatic { deg } else { step_degrees };
+    let along_direction = along_picked(&d.kind, &d.inputs).then(|| picked_direction(app, d));
+    // The distance an arrow drag adds to; the picked direction's one distance is the first.
+    let arrow_from = match g.handle {
+        crate::gizmo::Handle::Axis(_) if along_direction.is_some() => Some(v0[0]),
+        crate::gizmo::Handle::Axis(axis) => v0.get(axis).copied(),
+        _ => None,
+    };
     let fmt_drag = |mm: f64| {
         if steps != Increments::Automatic || crate::tool_modifiers::manipulator_free() {
-            crate::length_input::model(&app.session.doc, mm)
-        } else {
-            crate::canvas::format_len_triad_drag(
-                &app.session.doc,
-                mm,
-                crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
-                app.preferences.length_decimals,
-            )
+            return crate::length_input::model(&app.session.doc, mm);
+        }
+        let step = crate::canvas::snap_step(app.cam.half_height(), grid_ctx);
+        match arrow_from {
+            Some(from) => crate::canvas::format_len_arrow_drag(&app.session.doc, from, mm, step, app.preferences.length_decimals),
+            None => crate::canvas::format_len_triad_drag(&app.session.doc, mm, step, app.preferences.length_decimals),
         }
     };
-    let along_direction = along_picked(&d.kind, &d.inputs).then(|| picked_direction(app, d));
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::Free) if along_direction.is_some() => {

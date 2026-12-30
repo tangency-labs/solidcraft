@@ -5974,3 +5974,23 @@ fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
         assert_eq!(x == typed, !changes, "{x}");
     }
 }
+
+/// An arrow drag adds its steps to a typed distance and keeps the digits of that distance, though
+/// Length decimals shows fewer (#44496).
+#[test]
+fn an_arrow_drag_keeps_the_digits_of_a_typed_distance() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.cam.distance = 200.0;
+    app.preferences.length_decimals = 0;
+    crate::tool_modifiers::set_manipulator_free(false);
+    let mut d = move_dialog(FREE);
+    let Kind::Move { x, .. } = &mut d.kind else { panic!("not a move") };
+    *x = "1.2345 mm".into();
+    let arrow =
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Axis(0), change: Change::Translate(Vec3::new(4.0, 0.0, 0.0)), started: true, done: true };
+    drag(&app, &mut d, arrow, solidcraft_engine::view::GridDrawContext::default());
+    let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
+    assert_eq!(x, "5.2345 mm");
+}
