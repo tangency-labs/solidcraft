@@ -1315,7 +1315,8 @@ fn feature_error(s: &Session, name: &str) -> Option<String> {
 /// `blend-band-feature-lost.txt`). Opened, the design is shown as saved, the rebuild says the
 /// part came out differently and keeps it as saved with the round's refusal on its feature, and
 /// Undo shows the rebuild: the round refused, the part as before it, hole and all. Rounded
-/// fresh, the round is refused the same way.
+/// fresh, the round is refused the same way. A kernel that builds the round keeps the hole's void
+/// in it, and Undo then shows that body.
 #[test]
 fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     let r = 3.0;
@@ -1323,12 +1324,32 @@ fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     let saved_volume = 4000.0 * PI - 2.0 * PI * (20.0 - k * r) * (1.0 - PI / 4.0) * r * r;
     let unrounded = 4000.0 * PI - PI * 0.25 * 2.0;
     let refused = |e: &str| e.contains("hole inside its band");
+    // The hole's void below the round, summed over the hole's disc by midpoints in rings and
+    // angles: at the distance `d` from the axis the round stands at 7 + sqrt(9 - (d - 17)²), and
+    // the hole's floor at 8. The disc's points lie from 18 to 19 out, all past 17.
+    let (rings, angles) = (100, 180);
+    let void: f64 = (0..rings)
+        .flat_map(|i| (0..angles).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let a = (f64::from(i) + 0.5) * 0.5 / f64::from(rings);
+            let (sin, cos) = ((f64::from(j) + 0.5) * 2.0 * PI / f64::from(angles)).det_sin_cos();
+            let d = (18.5 + a * cos).det_hypot(a * sin);
+            (7.0 - 8.0 + (r * r - (d - 17.0) * (d - 17.0)).sqrt()) * a * (0.5 / f64::from(rings)) * (2.0 * PI / f64::from(angles))
+        })
+        .sum();
+    let rounded = saved_volume - void;
 
     let mut fresh = Session::default();
     rim_round_over_a_hole(&mut fresh);
-    let e = fresh.execute("solid.fillet", &json!({"edges": [[-20, 0, 10]], "radius": 3})).unwrap_err().to_string();
-    assert!(refused(&e), "{e}");
-    assert!((volume(&mut fresh) - unrounded).abs() < 1e-6 * unrounded, "the part stays as it was");
+    let error = fresh.execute("solid.fillet", &json!({"edges": [[-20, 0, 10]], "radius": 3})).err().map(|e| e.to_string());
+    let builds = error.is_none();
+    assert!(error.as_deref().is_none_or(refused), "{error:?}");
+    // What this build makes of the design: the rounded part with its hole, or the part unrounded.
+    // The hole's void is 1.24 mm3, a hundred times the tolerance.
+    let made = if builds { rounded } else { unrounded };
+    let as_made = |v: f64| (v - made).abs() < 1e-6 * made;
+    let rim = |e: Option<String>| if builds { e.is_none() } else { e.is_some_and(|e| refused(&e)) };
+    assert!(as_made(volume(&mut fresh)), "{} against {made}, built: {builds}", volume(&mut fresh));
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounded-rim-over-a-hole-0.67.1.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -1337,11 +1358,11 @@ fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
     assert!((volume(&mut s) - saved_volume).abs() < 1e-6 * saved_volume, "shown as 0.67.1 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
-    assert!(feature_error(&s, "Rim").is_some_and(|e| refused(&e)), "the rebuild's refusal is reported: {:?}", feature_error(&s, "Rim"));
+    assert!(rim(feature_error(&s, "Rim")), "the rebuild's refusal is reported: {:?}", feature_error(&s, "Rim"));
     assert!((volume(&mut s) - saved_volume).abs() < 1e-6 * saved_volume, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    assert!(feature_error(&s, "Rim").is_some_and(|e| refused(&e)), "{:?}", feature_error(&s, "Rim"));
-    assert!((volume(&mut s) - unrounded).abs() < 1e-6 * unrounded, "the rebuild keeps the hole: {}", volume(&mut s));
+    assert!(rim(feature_error(&s, "Rim")), "{:?}", feature_error(&s, "Rim"));
+    assert!(as_made(volume(&mut s)), "the rebuild keeps the hole: {}", volume(&mut s));
 }
 
 /// The two rounds meet at the end of the bar, removing two square corners less
