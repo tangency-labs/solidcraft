@@ -243,9 +243,29 @@ impl Harness {
     pub fn new(nodes: Vec<HarnessNode>, segments: Vec<HarnessSegment>, netlist: HarnessNetlist) -> Result<Harness, HarnessError> {
         let ports = port_nodes(&nodes);
         let assignment = assign_wires_to_segments(&netlist, &ports, &segment_edges(&segments), None);
-        let harness = Harness { nodes, segments, netlist, assignment };
-        harness.check()?;
-        Ok(harness)
+        Harness { nodes, segments, netlist, assignment }.checked()
+    }
+
+    /// The harness, its wires on the ways `assignment` found them through all of a design. A wire
+    /// whose way runs through a segment that is not among `segments` has none here.
+    ///
+    /// # Errors
+    ///
+    /// What [`Harness::check`] refuses.
+    pub fn assigned(
+        nodes: Vec<HarnessNode>,
+        segments: Vec<HarnessSegment>,
+        netlist: HarnessNetlist,
+        assignment: WireAssignment,
+    ) -> Result<Harness, HarnessError> {
+        let here: BTreeSet<String> = segments.iter().map(|s| s.id.clone()).collect();
+        let assignment = assignment.within(&here);
+        Harness { nodes, segments, netlist, assignment }.checked()
+    }
+
+    fn checked(self) -> Result<Harness, HarnessError> {
+        self.check()?;
+        Ok(self)
     }
 
     /// Whether it holds together.

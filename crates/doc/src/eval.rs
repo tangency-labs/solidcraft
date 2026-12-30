@@ -12053,13 +12053,18 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
                 if !doc.route_netlist.is_empty() {
                     serde_json::to_string(&doc.route_netlist).unwrap_or_default().hash(&mut h);
-                    // Branch children and sibling ports affect wire-to-segment assignment.
+                    // Which wires run here is worked out over every route, by how far each way is
+                    // where its anchors, ports and clips are placed now.
                     for other in &doc.cable_routes {
                         if other.id != r.id {
                             serde_json::to_string(other).unwrap_or_default().hash(&mut h);
                         }
+                        let held = doc.route_effective_anchors(other);
+                        serde_json::to_string(&held).unwrap_or_default().hash(&mut h);
+                        reads.paths.extend(held.into_iter().flatten().map(|a| a.occurrence).filter(|path| !path.is_empty()));
                     }
                     serde_json::to_string(&doc.ports).unwrap_or_default().hash(&mut h);
+                    serde_json::to_string(&doc.route_clips).unwrap_or_default().hash(&mut h);
                 } else if !r.wires.is_empty() || r.sheath.is_some() {
                     for a in anchors {
                         if let Some(crate::ports::AnchorOn::Port(pid)) = a.on
@@ -12087,6 +12092,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         match doc.route_clip(*clip) {
             Some(c) => {
                 serde_json::to_string(c).unwrap_or_default().hash(&mut h);
+                // The linked sources its part is made from: broken off, the clip is on another part.
+                serde_json::to_string(&doc.route_sources(&c.occurrence)).unwrap_or_default().hash(&mut h);
                 reads.paths.extend((!c.occurrence.is_empty()).then(|| c.occurrence.clone()));
             }
             None => "gone".hash(&mut h),
@@ -40002,8 +40009,8 @@ mod more;
 #[path = "eval_route_clip.rs"]
 mod route_clip;
 pub use cable_body::{
-    EvaluatedRoutePath, cable_centreline_now, cable_part_frame_salt, document_branch_tangents, evaluate_route_subspan, installation_now, part_frame,
-    route_branch_tangents, solved_shape, swept_cable_body,
+    EvaluatedRoutePath, SplitPlaces, cable_centreline_now, cable_part_frame_salt, document_branch_tangents, evaluate_route, installation_now,
+    laid_route_span, part_frame, route_body_corner, route_branch_tangents, route_split_places, solved_shape, swept_cable_body,
 };
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;

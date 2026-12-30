@@ -8,12 +8,14 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use cad_geom::Aabb3;
 use serde_json::{Value, json};
 use solidcraft_doc::ports::AnchorOn;
 use solidcraft_doc::routes::{
     AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteCurve, RouteLay, RouteSection, RouteSheath,
     RouteSource, RouteWire, SheathKind,
 };
+use solidcraft_feature_route::Sharp;
 use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, unique_reference, vec3};
@@ -798,16 +800,7 @@ impl Session {
             let line = if self.doc.route_uses_spline(route, &effective) {
                 let placed: Vec<(Vec3, Option<Vec3>)> =
                     effective.iter().zip(&points).map(|(a, &p)| (p, a.direction.and_then(|d| shown_direction(self, &a.occurrence, d)))).collect();
-                match solidcraft_doc::evaluate_route_subspan(
-                    &self.doc,
-                    route,
-                    &effective,
-                    0..=effective.len().saturating_sub(1),
-                    &placed,
-                    &branch_tangents,
-                    &mat_of,
-                    None,
-                ) {
+                match solidcraft_doc::evaluate_route(&self.doc, route, &effective, &placed, &branch_tangents, &mat_of, None, Sharp::Kept) {
                     Ok(eval) => cad_geom::harness_route::sample_path_spans(&eval.spans, STEPS),
                     Err(_) => points,
                 }
@@ -929,18 +922,8 @@ fn shown_prefix_length(s: &Session, route: &CableRoute, up_to: usize) -> Option<
         let branch_tangents = solidcraft_doc::route_branch_tangents(&s.doc, route, &mat_of);
         let placed: Vec<(Vec3, Option<Vec3>)> =
             effective.iter().zip(&points).map(|(a, &p)| (p, a.direction.and_then(|d| shown_direction(s, &a.occurrence, d)))).collect();
-        let eval = solidcraft_doc::evaluate_route_subspan(
-            &s.doc,
-            route,
-            &effective,
-            0..=effective.len().saturating_sub(1),
-            &placed,
-            &branch_tangents,
-            &mat_of,
-            None,
-        )
-        .ok()?;
-        return eval.anchor_stations.as_ref()?.get(up_to).copied();
+        let eval = solidcraft_doc::evaluate_route(&s.doc, route, &effective, &placed, &branch_tangents, &mat_of, None, Sharp::Kept).ok()?;
+        return eval.anchor_stations.get(up_to).copied();
     }
     let bends = Bends::saved(&effective, None, &route.name, "route.list").ok()?;
     laid_prefix(route, &effective, &points, &bends.corners, up_to)
@@ -1392,8 +1375,7 @@ struct CableLine {
 /// it.
 struct Junction {
     label: String,
-    min: Vec3,
-    max: Vec3,
+    bounds: Aabb3,
     /// How far outside the box is still in it, for the straight pieces the centrelines and the
     /// bodies are read as, in mm.
     margin: f64,
@@ -1401,9 +1383,8 @@ struct Junction {
 
 impl Junction {
     fn holds(&self, min: [f64; 3], max: [f64; 3], margin: f64) -> bool {
-        let (low, high) = (<[f64; 3]>::from(self.min), <[f64; 3]>::from(self.max));
-        let margin = self.margin + margin;
-        (0..3).all(|i| min[i] >= low[i] - margin && max[i] <= high[i] + margin)
+        let room = self.bounds.inflated(self.margin + margin);
+        room.contains(min.into()) && room.contains(max.into())
     }
 }
 
@@ -1494,20 +1475,26 @@ impl<'a> CableJunctions<'a> {
             }
             let pins = port.pin_count.filter(|&n| n > 1).map_or(0.0, |n| 0.5 * f64::from(n - 1) * port.pin_pitch_mm.unwrap_or(3.0));
             let reach = (radius + pins + 4.0).clamp(5.0, 18.0);
-            let reach = Vec3::new(reach, reach, reach);
-            Some(Junction { label: format!("cable termination at port `{}`", port.name), min: centre - reach, max: centre + reach, margin: 0.0 })
+            let mut bounds = Aabb3::EMPTY;
+            bounds.add(centre);
+            Some(Junction { label: format!("cable termination at port `{}`", port.name), bounds: bounds.inflated(reach), margin: 0.0 })
         };
         let ends = if anchors.len() > 1 { anchors.last() } else { None };
         anchors.first().into_iter().chain(ends).filter_map(entry).collect()
     }
 
     /// Whether `port`, now at `centre`, is on body `host`: a body of the placed part the port was
-    /// made on, or one whose material reaches the port.
+    /// made on, or, where the port is on no part of its own, one whose material reaches it. A body
+    /// placed elsewhere is not, even where it runs into the port: that is a clash.
     fn is_host(&self, port: &solidcraft_doc::ports::Port, centre: Vec3, host: &str) -> bool {
         if !port.occurrence.is_empty() {
-            let paths = self.paths.get_or_init(|| self.s.doc.body_frames(self.st).into_iter().map(|(name, _, path, _)| (name, path)).collect());
-            if paths.get(host).is_some_and(|path| *path == port.occurrence) {
-                return true;
+            // The design's own bodies: placed ones would be placed, and named, a second time.
+            let read = || self.s.doc.body_frames(&self.s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+            match self.paths.get_or_init(read).get(host) {
+                Some(path) if *path == port.occurrence => return true,
+                Some(path) if !path.starts_with(&port.occurrence) => return false,
+                // A part inside the assembly the port is on, or one that cannot be told.
+                Some(_) | None => {}
             }
         }
         let Some(body) = self.st.body(host) else { return false };
@@ -1542,7 +1529,7 @@ impl<'a> CableJunctions<'a> {
         let bore = clip.bore_id_mm.max(eff_od.min(clip.bore_id_mm * 1.15));
         let squeeze = 0.05 + 0.025 * bore;
         let [min, max] = cad_geom::clip_shape::bore_box(centre, axis, bore, clip.width_mm, squeeze)?;
-        Some(Junction { label: format!("cable through clip `{}`", clip.name), min, max, margin: 0.0 })
+        Some(Junction { label: format!("cable through clip `{}`", clip.name), bounds: Aabb3 { min, max }, margin: 0.0 })
     }
 
     /// Where the cables of `a` and `b` join: a branch and the route it starts from, two branches
@@ -1558,7 +1545,7 @@ impl<'a> CableJunctions<'a> {
         let (wa, wb) = (half_width(ra), half_width(rb));
         let meet = |at: Vec3, label: String, margin: f64| {
             let (min, max) = solidcraft_feature_route::junction_box(self.line(a)?, self.line(b)?, wa, wb, at)?;
-            Some(Junction { label, min, max, margin })
+            Some(Junction { label, bounds: Aabb3 { min, max }, margin })
         };
         // A bundle's conductors and cuffs leave the centreline where they fan out; a plain cable
         // does not.

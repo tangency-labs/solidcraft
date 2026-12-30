@@ -2,7 +2,7 @@
 //! has never seen it: supplies, cut list, pin maps, sleeving, tests and clips. Written as
 //! Markdown to edit or HTML to print and tick off.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use cad_values::Vec3;
@@ -211,28 +211,31 @@ struct Clip<'a> {
 }
 
 /// The clips along the segments and at the nodes, each once.
-fn clips(harness: &Harness) -> Vec<Clip<'_>> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+fn clips<'a>(harness: &'a Harness) -> Vec<Clip<'a>> {
+    let mut out: Vec<Clip<'_>> = Vec::new();
+    // One that holds several bundles is for the thickest of them.
+    let mut add = |clip: Clip<'a>| match out.iter_mut().find(|c| c.tag == clip.tag) {
+        Some(known) => {
+            known.bundle_od_mm = known.bundle_od_mm.max(clip.bundle_od_mm);
+            known.is_strain_relief |= clip.is_strain_relief;
+        }
+        None => out.push(clip),
+    };
     for segment in &harness.segments {
         for clip in &segment.clips {
-            if seen.insert(clip.tag.as_str()) {
-                out.push(Clip {
-                    tag: &clip.tag,
-                    segment: &segment.id,
-                    along: format!("{:.0} mm from {}", clip.station_mm, segment.from_node),
-                    bundle_od_mm: segment.sizing.bundle_od_mm,
-                    is_strain_relief: clip.is_strain_relief,
-                });
-            }
+            add(Clip {
+                tag: &clip.tag,
+                segment: &segment.id,
+                along: format!("{:.0} mm from {}", clip.station_mm, segment.from_node),
+                bundle_od_mm: segment.sizing.bundle_od_mm,
+                is_strain_relief: clip.is_strain_relief,
+            });
         }
         for node in [&segment.from_node, &segment.to_node].into_iter().filter_map(|id| harness.node(id)) {
             let NodeKind::Clip { tag, is_strain_relief, .. } = &node.kind else { continue };
-            if seen.insert(tag.as_str()) {
-                let od = harness.segments_at(&node.id).map(|s| s.sizing.bundle_od_mm).fold(0.0, f64::max);
-                let along = format!("at {}", node.id);
-                out.push(Clip { tag, segment: &segment.id, along, bundle_od_mm: od, is_strain_relief: *is_strain_relief });
-            }
+            let od = harness.segments_at(&node.id).map(|s| s.sizing.bundle_od_mm).fold(0.0, f64::max);
+            let along = format!("at {}", node.id);
+            add(Clip { tag, segment: &segment.id, along, bundle_od_mm: od, is_strain_relief: *is_strain_relief });
         }
     }
     out
@@ -522,7 +525,7 @@ impl BuildGuide {
             },
             Step {
                 text: line(
-                    "**Adjacent-Pin Isolation Check:** on every multi-pin connector, probe adjacent cavities — confirm `OL` (no whiskers or solder bridges).",
+                    "**Adjacent-Pin Isolation Check:** on every multi-pin connector, probe adjacent cavities that no wire or splice of this harness joins (see the pairs above) — confirm `OL` (no whiskers or solder bridges).",
                     &[],
                 ),
                 checks: vec![],
@@ -892,6 +895,7 @@ mod tests {
             core_od_mm: 7.0,
             bundle_od_mm: 7.0,
             covering: None,
+            covered_length_mm: None,
         };
         build_harness_bom("H_TEST", &harness.netlist, &harness.assignment.routed, &[segment], &BTreeMap::new(), 5.0)
     }
@@ -911,6 +915,23 @@ mod tests {
         for tag in ["ul", "ol", "li", "table", "tr", "td", "strong", "code"] {
             let (open, close) = (html.matches(&format!("<{tag}>")).count(), html.matches(&format!("</{tag}>")).count());
             assert_eq!(open + html.matches(&format!("<{tag} ")).count(), close, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_clip_two_bundles_share_is_for_the_thicker() {
+        let run = |id: &str, y: f64, od: f64| {
+            let (a, b) = (port(&format!("{id}1"), v(0.0, y, 0.0), Vec3::X), port(&format!("{id}2"), v(100.0, y, 0.0), -Vec3::X));
+            let mut segment = straight(id, &a, &b, od);
+            segment.clips.push(ClipStation { tag: "C1".into(), station_mm: 50.0, max_bundle_od_mm: None, is_strain_relief: od > 5.0 });
+            ([a, b], segment)
+        };
+        for ods in [[3.0, 10.0], [10.0, 3.0]] {
+            let runs = [run("S", 0.0, ods[0]), run("T", 8.0, ods[1])];
+            let nodes = runs.iter().flat_map(|(nodes, _)| nodes.clone()).collect();
+            let harness = Harness::new(nodes, runs.into_iter().map(|(_, s)| s).collect(), netlist(&[])).unwrap();
+            let clips: Vec<_> = clips(&harness).into_iter().map(|c| (c.tag, c.bundle_od_mm, c.is_strain_relief)).collect();
+            assert_eq!(clips, [("C1", 10.0, true)]);
         }
     }
 

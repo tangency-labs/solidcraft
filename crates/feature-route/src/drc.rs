@@ -11,7 +11,7 @@ use cad_geom::harness_route::certify_bend_radius;
 use cad_geom::path::PathSpan;
 use cad_values::Vec3;
 
-use crate::bundle::{ConductorSpec, CoveringSpec, bundle_sizing};
+use crate::bundle::{BundleLay, ConductorSpec, CoveringSpec, bundle_sizing};
 use crate::harness::{ClipKind, Harness, HarnessError, HarnessNode, HarnessSegment, NodeKind};
 use crate::netlist::{ConnectorMeta, RoutedWire, UnroutedReason, lookup_terminal_awg_od, resolve_terminal_mpn_for_gauge};
 use crate::wire_table::ampacity_a;
@@ -430,8 +430,12 @@ impl<'a> Check<'a> {
                 covering = segment.covering.as_ref();
             }
         }
+        let cables: BTreeSet<&str> = wires.keys().filter_map(|id| id.rsplit_once(':')).map(|(cable, _)| cable).collect();
+        let kinds = cables.iter().filter_map(|id| self.harness.netlist.cables.get(*id)).map(|cable| cable.cable_type.as_str());
+        let hints: Vec<&str> = cables.iter().copied().chain(kinds).collect();
+        let lay = BundleLay::Auto.resolve(wires.len(), &hints, covering.is_some());
         let wires: Vec<ConductorSpec> = wires.into_values().collect();
-        let packed = if wires.is_empty() { 0.0 } else { bundle_sizing(&wires, covering, None)?.bundle_od_mm };
+        let packed = if wires.is_empty() { 0.0 } else { bundle_sizing(&wires, lay, covering, None)?.bundle_od_mm };
         Ok(widest.max(packed))
     }
 
@@ -501,15 +505,18 @@ impl<'a> Check<'a> {
     fn strain_relief(&mut self) {
         for segment in self.harness.segments.iter().filter(|s| s.is_dynamic) {
             let grips = self.grips(segment);
-            let missing = match grips.as_slice() {
-                [] => "either side",
-                [only] if *only > 0.5 * segment.length_mm => "its start",
-                [_] => "its end",
+            // One in each half, however many there are.
+            let middle = 0.5 * segment.length_mm;
+            let (missing, held) = match grips.as_slice() {
+                [] => ("either side", 0.0),
+                [first, ..] if *first > middle => ("its start", 1.0),
+                [_] => ("its end", 1.0),
+                [.., last] if *last < middle => ("its end", 1.0),
                 _ => continue,
             };
             let id = segment.id.as_str();
             let message = format!("segment `{id}` flexes but has no strain-relief clip on {missing}, so the flexing reaches its contacts");
-            self.find(DrcRule::StrainRelief, &[id], (grips.len() as f64, 2.0), None, message);
+            self.find(DrcRule::StrainRelief, &[id], (held, 2.0), None, message);
         }
     }
 
@@ -606,13 +613,24 @@ impl<'a> Check<'a> {
     }
 
     fn contact_limits(&self, refdes: &str, wire: &RoutedWire) -> Option<ContactLimits> {
-        if let Some(limits) = self.context.contacts.get(refdes) {
-            return Some(*limits);
-        }
-        let terminal = self.harness.netlist.connectors.get(refdes)?.meta.terminal_mpn.as_deref()?;
-        let mpn = resolve_terminal_mpn_for_gauge(terminal, wire.gauge, wire.conductor().od_mm());
-        let (awg_min, awg_max, od) = lookup_terminal_awg_od(&mpn)?;
-        Some(ContactLimits { awg_min, awg_max, max_insulation_od_mm: od.map(|(_, most)| most) })
+        let given = self.context.contacts.get(refdes).copied();
+        let terminal = self.harness.netlist.connectors.get(refdes).and_then(|c| c.meta.terminal_mpn.as_deref()).and_then(|terminal| {
+            let mpn = resolve_terminal_mpn_for_gauge(terminal, wire.gauge, wire.conductor().od_mm());
+            let (awg_min, awg_max, od) = lookup_terminal_awg_od(&mpn)?;
+            Some(ContactLimits { awg_min, awg_max, max_insulation_od_mm: od.map(|(_, most)| most) })
+        });
+        // What the port says and what its terminal takes both hold.
+        let (Some(a), Some(b)) = (given, terminal) else { return given.or(terminal) };
+        let (awg_min, awg_max) = (a.awg_min.max(b.awg_min), a.awg_max.min(b.awg_max));
+        let awg = wire.gauge.nearest_awg();
+        // Where no gauge suits both, the one the wire does not suit is what it is held to.
+        let gauges = match awg_min <= awg_max {
+            true => (awg_min, awg_max),
+            false if (a.awg_min..=a.awg_max).contains(&awg) => (b.awg_min, b.awg_max),
+            false => (a.awg_min, a.awg_max),
+        };
+        let max_insulation_od_mm = [a, b].into_iter().filter_map(|l| l.max_insulation_od_mm).reduce(f64::min);
+        Some(ContactLimits { awg_min: gauges.0, awg_max: gauges.1, max_insulation_od_mm })
     }
 
     fn wires(&mut self) {
@@ -693,27 +711,49 @@ impl<'a> Check<'a> {
         let harness = self.harness;
         let limit = self.context.options.min_bundle_gap_mm;
         let ends = |s: &HarnessSegment| [Some(0.0), Some(s.length_mm)].map(|at| at.and_then(|at| s.point_at(at)));
-        let tags: Vec<BTreeSet<&str>> = harness.segments.iter().map(|s| self.clip_tags(s)).collect();
+        let holds: Vec<Vec<(Hold<'_>, f64)>> = harness.segments.iter().map(|s| self.holds(s)).collect();
         let mut found = Vec::new();
-        for (i, (a, tube)) in harness.segments.iter().zip(&self.tubes).enumerate() {
-            for (j, (b, other)) in harness.segments.iter().zip(&self.tubes).enumerate().skip(i + 1) {
-                let joined = a.far_node(&b.from_node).is_some() || a.far_node(&b.to_node).is_some();
-                let clipped = tags.get(i).zip(tags.get(j)).is_some_and(|(x, y)| !x.is_disjoint(y));
-                if joined || clipped {
-                    continue;
-                }
+        for (i, ((a, tube), held)) in harness.segments.iter().zip(&self.tubes).zip(&holds).enumerate() {
+            for ((b, other), held_other) in harness.segments.iter().zip(&self.tubes).zip(&holds).skip(i + 1) {
                 // Where both lead to one place, they may touch there.
-                let (mut cut_a, mut cut_b) = ([0.0; 2], [0.0; 2]);
-                for (cut, end) in cut_a.iter_mut().zip(ends(a)) {
-                    for (cut_other, end_other) in cut_b.iter_mut().zip(ends(b)) {
-                        if end.zip(end_other).is_some_and(|(p, q)| distance(p, q) < SAME_PLACE_MM) {
-                            (*cut, *cut_other) = (SEAT_MM, SEAT_MM);
+                let (mut free_a, mut free_b) = (Vec::new(), Vec::new());
+                let seat = |length: f64, at_end: bool| if at_end { [length - SEAT_MM, length] } else { [0.0, SEAT_MM] };
+                for (end_a, p) in [false, true].into_iter().zip(ends(a)) {
+                    for (end_b, q) in [false, true].into_iter().zip(ends(b)) {
+                        if p.zip(q).is_some_and(|(p, q)| distance(p, q) < SAME_PLACE_MM) {
+                            free_a.push(seat(tube.length(), end_a));
+                            free_b.push(seat(other.length(), end_b));
                         }
                     }
                 }
-                let ([a_start, a_end], [b_start, b_end]) = (cut_a, cut_b);
-                let (Some(mine), Some(theirs)) = (tube.without_ends(a_start, a_end), other.without_ends(b_start, b_end)) else { continue };
-                if let Some(near) = mine.approach(&theirs, limit).filter(|near| near.gap < limit - 1e-6) {
+                // What holds both: they touch there until they have parted, and all the way between
+                // two such places if one is a clip, which ties them side by side.
+                let mut shared: Vec<(f64, f64, bool)> = held
+                    .iter()
+                    .flat_map(|(hold, at)| held_other.iter().filter(move |(other, _)| hold == other).map(move |(_, to)| (*at, *to, hold.is_clip())))
+                    .collect();
+                shared.sort_by(|p, q| p.0.total_cmp(&q.0));
+                let most = SEAT_MM + 4.0 * (0.5 * (a.sizing.bundle_od_mm + b.sizing.bundle_od_mm) + limit);
+                for (at, to, _) in &shared {
+                    let [back, on] = tube.held_together(*at, other, *to, limit, most);
+                    free_a.push([at - back, at + on]);
+                    let [back, on] = other.held_together(*to, tube, *at, limit, most);
+                    free_b.push([to - back, to + on]);
+                }
+                for pair in shared.windows(2) {
+                    let &[(a_from, b_from, clip), (a_to, b_to, clip_too)] = pair else { continue };
+                    if clip || clip_too {
+                        free_a.push([a_from, a_to]);
+                        free_b.push([b_from.min(b_to), b_from.max(b_to)]);
+                    }
+                }
+                let (mine, theirs) = (outside(tube, free_a), outside(other, free_b));
+                let nearest = mine
+                    .iter()
+                    .flat_map(|x| theirs.iter().filter_map(move |y| x.approach(y, limit)))
+                    .filter(|near| near.gap < limit - 1e-6)
+                    .min_by(|x, y| x.gap.total_cmp(&y.gap));
+                if let Some(near) = nearest {
                     found.push((a, b, near));
                 }
             }
@@ -729,13 +769,14 @@ impl<'a> Check<'a> {
         }
     }
 
-    fn clip_tags(&self, segment: &'a HarnessSegment) -> BTreeSet<&'a str> {
-        let at_node = |id: &str| match &self.harness.node(id)?.kind {
-            NodeKind::Clip { tag, .. } => Some(tag.as_str()),
-            _ => None,
+    /// What holds a segment, and how far along it.
+    fn holds(&self, segment: &'a HarnessSegment) -> Vec<(Hold<'a>, f64)> {
+        let at_node = |id: &'a str| match self.harness.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Clip { tag, .. }) => Hold::Clip(tag),
+            _ => Hold::Node(id),
         };
-        let ends = [&segment.from_node, &segment.to_node].into_iter().filter_map(|id| at_node(id));
-        segment.clips.iter().map(|c| c.tag.as_str()).chain(ends).collect()
+        let ends = [(at_node(&segment.from_node), 0.0), (at_node(&segment.to_node), segment.length_mm)];
+        segment.clips.iter().map(|c| (Hold::Clip(&c.tag), c.station_mm)).chain(ends).collect()
     }
 
     fn zones(&mut self) {
@@ -743,7 +784,12 @@ impl<'a> Check<'a> {
         let mut found = Vec::new();
         for (segment, tube) in self.harness.segments.iter().zip(&self.tubes) {
             let id = segment.id.as_str();
-            let free = tube.without_ends(SEAT_MM, SEAT_MM);
+            // A connector or a clip may stand in a zone, and the bundle has to get to it; a junction may not.
+            let seat = |node: &str| {
+                let seated = self.harness.node(node).is_some_and(|n| matches!(n.kind, NodeKind::Port { .. } | NodeKind::Clip { .. }));
+                if seated { SEAT_MM } else { 0.0 }
+            };
+            let free = tube.without_ends(seat(&segment.from_node), seat(&segment.to_node));
             for zone in &context.keepouts {
                 let Some(near) = free.as_ref().and_then(|t| t.box_approach(&zone.bounds)).filter(|a| a.gap < -ZONE_SLACK_MM) else { continue };
                 let why = zone.reason.as_deref().map_or(String::new(), |reason| format!(" ({reason})"));
@@ -927,6 +973,34 @@ struct Port<'a> {
     meta: Option<&'a ConnectorMeta>,
 }
 
+/// What two segments can both be held by.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold<'a> {
+    Node(&'a str),
+    Clip(&'a str),
+}
+
+impl Hold<'_> {
+    fn is_clip(self) -> bool {
+        matches!(self, Hold::Clip(_))
+    }
+}
+
+/// The pieces of a tube outside the stretches `free`, each from and to along it.
+fn outside(tube: &Tube, mut free: Vec<[f64; 2]>) -> Vec<Tube> {
+    let length = tube.length();
+    free.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut out = Vec::new();
+    let mut from = 0.0_f64;
+    for [start, end] in free.into_iter().chain([[length, length]]) {
+        if start > from + 1e-9 {
+            out.extend(tube.without_ends(from, length - start.min(length)));
+        }
+        from = from.max(end);
+    }
+    out
+}
+
 fn distance(a: Vec3, b: Vec3) -> f64 {
     PathSpan::Line { a, b }.length().unwrap_or(f64::INFINITY)
 }
@@ -1023,6 +1097,16 @@ mod tests {
         assert_eq!(with(limits(18, 22, 9.0)), []);
         assert_eq!(with(limits(22, 28, 9.0)), [DrcRule::ContactGauge]);
         assert_eq!(with(limits(18, 22, 0.5)), [DrcRule::ContactInsulation]);
+        // What a port says does not put its terminal's own limits out: this one takes 26–30 AWG.
+        let mut crimped = run(20);
+        crimped.netlist.connectors.get_mut("J_A").unwrap().meta.terminal_mpn = Some("43030-0004".into());
+        let of = |awg_min, awg_max, od| {
+            let context = DrcContext { contacts: [("J_A".to_owned(), limits(awg_min, awg_max, od))].into(), ..DrcContext::default() };
+            check(&crimped, &context).findings.into_iter().map(|f| (f.rule, f.limit)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(0, 36, 9.0), [(DrcRule::ContactGauge, 26.0), (DrcRule::ContactInsulation, 1.27)]);
+        assert_eq!(of(0, 36, 0.5), [(DrcRule::ContactGauge, 26.0), (DrcRule::ContactInsulation, 0.5)]);
+        assert_eq!(of(18, 22, 9.0).first(), Some(&(DrcRule::ContactGauge, 26.0)));
         let load = |amps| rules(&harness, &DrcContext { loads_a: [("W1:1".to_owned(), amps)].into(), ..DrcContext::default() });
         let rated = ampacity_a(crate::wire_table::WireGauge::Awg(20));
         assert_eq!(load(rated), []);
@@ -1093,6 +1177,9 @@ mod tests {
         assert!(with(&[clip("C1", 10.0, true), clip("C2", 90.0, false)]).contains("its end"));
         assert!(with(&[clip("C2", 90.0, true)]).contains("its start"));
         assert_eq!(with(&[clip("C1", 10.0, true), clip("C2", 90.0, true)]), "");
+        // Two on one side hold nothing on the other.
+        assert!(with(&[clip("C1", 10.0, true), clip("C2", 40.0, true)]).contains("its end"));
+        assert!(with(&[clip("C1", 60.0, true), clip("C2", 90.0, true)]).contains("its start"));
     }
 
     #[test]
@@ -1145,6 +1232,65 @@ mod tests {
         let report = check(&run(20), &context);
         assert_eq!(report.findings[0].rule, DrcRule::Envelope);
         assert!((report.findings[0].measured - 10.0).abs() < 2.1, "{:?}", report.findings);
+    }
+
+    #[test]
+    fn a_junction_in_a_zone_is_not_a_connector_in_one() {
+        let (a, j) = (port("A", v(0.0, 0.0, 0.0), Vec3::X), node("J", v(60.0, 0.0, 0.0), NodeKind::Branch));
+        let b = port("B", v(120.0, 0.0, 0.0), -Vec3::X);
+        let segments = vec![straight("S", &a, &j, 4.0), straight("T", &j, &b, 4.0)];
+        let harness = Harness::new(vec![a, j, b], segments, netlist(&[("W1", 20, "J_A", "J_B")])).unwrap();
+        let bounds = Aabb3 { min: v(55.0, -9.0, -9.0), max: v(65.0, 9.0, 9.0) };
+        let keepouts = vec![Keepout { name: "motor".into(), bounds, reason: None }];
+        assert_eq!(rules(&harness, &DrcContext { keepouts, ..DrcContext::default() }), [DrcRule::Keepout; 2]);
+    }
+
+    #[test]
+    fn bundles_that_share_a_place_clash_away_from_it() {
+        let clashes = |harness: &Harness| check(harness, &DrcContext::default()).of(DrcRule::BundleClash).count();
+        // Crossing 10 mm apart in one clip, they are tied there; crossing again 60 mm on, they clash.
+        let mut crossed = two_runs(("W1", 20), ("W2", 20), v(0.0, 0.0, 3.0), v(100.0, 0.0, 3.0));
+        for segment in &mut crossed.segments {
+            segment.clips = vec![clip("C1", 20.0, false)];
+        }
+        let arch = |z: f64| {
+            let corners = [v(0.0, 0.0, 30.0), v(20.0, 0.0, 4.0), v(50.0, 0.0, 30.0), v(80.0, 0.0, z), v(100.0, 0.0, 30.0)];
+            corners.windows(2).map(|w| PathSpan::Line { a: w[0], b: w[1] }).collect::<Vec<_>>()
+        };
+        let mut with = |z: f64| {
+            let spans = arch(z);
+            let lengths: Vec<f64> = spans.iter().map(|s| s.length().unwrap()).collect();
+            crossed.segments[1].length_mm = lengths.iter().sum();
+            crossed.segments[1].clips[0].station_mm = lengths[0];
+            crossed.segments[1].spans = spans;
+            clashes(&crossed)
+        };
+        assert_eq!(with(20.0), 0);
+        assert_eq!(with(2.0), 1);
+        // Tied together at two clips, they lie side by side between them.
+        let mut tied = two_runs(("W1", 20), ("W2", 20), v(0.0, 40.0, 0.0), v(100.0, 40.0, 0.0));
+        let corners = [v(0.0, 40.0, 0.0), v(20.0, 4.0, 0.0), v(80.0, 4.0, 0.0), v(100.0, 40.0, 0.0)];
+        tied.segments[1].spans = corners.windows(2).map(|w| PathSpan::Line { a: w[0], b: w[1] }).collect();
+        let slope = tied.segments[1].spans[0].length().unwrap();
+        tied.segments[1].length_mm = 60.0 + 2.0 * slope;
+        assert_eq!(clashes(&tied), 1);
+        tied.segments[0].clips = vec![clip("C1", 20.0, false), clip("C2", 80.0, false)];
+        tied.segments[1].clips = vec![clip("C1", slope, false), clip("C2", slope + 60.0, false)];
+        assert_eq!(clashes(&tied), 0);
+
+        // Two branches of one junction that come together again further on.
+        let (j, b, c) =
+            (node("J", v(0.0, 0.0, 0.0), NodeKind::Branch), port("B", v(100.0, 0.0, 0.0), -Vec3::X), port("C", v(100.0, 2.0, 0.0), -Vec3::X));
+        let bow = |y: f64| {
+            let corners = [v(0.0, 0.0, 0.0), v(50.0, y, 0.0), v(100.0, 2.0, 0.0)];
+            let mut bowed = straight("T", &j, &c, 4.0);
+            bowed.spans = corners.windows(2).map(|w| PathSpan::Line { a: w[0], b: w[1] }).collect();
+            bowed.length_mm = bowed.spans.iter().map(|s| s.length().unwrap()).sum();
+            Harness::new(vec![j.clone(), b.clone(), c.clone()], vec![straight("S", &j, &b, 4.0), bowed], netlist(&[("W1", 20, "J_B", "J_C")]))
+                .unwrap()
+        };
+        assert_eq!(clashes(&bow(60.0)), 0);
+        assert_eq!(clashes(&bow(3.0)), 1);
     }
 
     #[test]

@@ -546,10 +546,7 @@ pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) ->
     let declared = crate::cmd::interference::Declared::new(s);
     let st = s.model.state();
     let cable_junctions = super::routes::CableJunctions::new(s, &st);
-    let world = |name: &str, path: &[u64]| {
-        let component = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
-        s.doc.world_body_name(&st, name, component, path)
-    };
+    let world = |name: &str, path: &[u64]| placed_body(s, &st, name, path);
     geometry
         .set_aside(|(an, ap), (bn, bp)| {
             let (a, b) = (world(an, ap), world(bn, bp));
@@ -562,6 +559,64 @@ pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) ->
         .into_iter()
         .map(|(a, b, reason)| DeclaredPair { a, b, reason })
         .collect()
+}
+
+/// The world's name of the body `name` of a part placed through `path`, where `st` is the design's
+/// own model.
+fn placed_body(s: &Session, st: &solidcraft_doc::ModelState, name: &str, path: &[u64]) -> String {
+    let component = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
+    s.doc.world_body_name(st, name, component, path)
+}
+
+/// The places a pose's cables are meant to meet the bodies they overlap.
+struct PoseJunctions<'a> {
+    s: &'a Session,
+    world: &'a solidcraft_doc::ModelState,
+    junctions: super::routes::CableJunctions<'a>,
+    declared: crate::cmd::interference::Declared<'a>,
+}
+
+/// What an overlap of two bodies at a pose is.
+enum Met {
+    /// The two meet where they are meant to.
+    Meant(DeclaredPair),
+    /// They collide.
+    Clash,
+    /// It was not measured, so it cannot be told.
+    Untold,
+}
+
+impl<'a> PoseJunctions<'a> {
+    fn new(s: &'a Session, world: &'a solidcraft_doc::ModelState) -> Self {
+        Self { s, world, junctions: super::routes::CableJunctions::new(s, world), declared: crate::cmd::interference::Declared::new(s) }
+    }
+
+    /// What the overlap of the bodies of pair `i` is. Measuring it takes one of `booleans`, and
+    /// stops where `late` says the time is up.
+    fn met(&self, geometry: &ContactGeometry, i: usize, booleans: &mut usize, late: impl Fn() -> bool) -> Met {
+        use crate::cmd::interference::{OverlapOutcome, impossible_overlap, measure_overlap};
+        let Some(pair) = geometry.pair_names(i) else { return Met::Clash };
+        let own = self.s.model.state();
+        let [a, b] = pair.map(|(name, path)| placed_body(self.s, &own, name, path));
+        if self.declared.has_undone_decision(&a, &b) || !self.junctions.has_junction_candidate(&a, &b) {
+            return Met::Clash;
+        }
+        let (Some(ba), Some(bb)) = (self.world.body(&a), self.world.body(&b)) else { return Met::Clash };
+        if late() {
+            return Met::Untold;
+        }
+        let Some(left) = booleans.checked_sub(1) else { return Met::Untold };
+        *booleans = left;
+        let bounds = |m: &solidcraft_kernel::MassMeasure| impossible_overlap(m, &ba.body, &bb.body);
+        match measure_overlap(&ba.body, &bb.body, solidcraft_kernel::measure_mass, bounds, |v| v > 1e-6, true, late) {
+            OverlapOutcome::Measured(m) => match self.junctions.why_overlap(&a, &b, m.bbox.min.into(), m.bbox.max.into()) {
+                Some(reason) => Met::Meant(DeclaredPair { a, b, reason }),
+                None => Met::Clash,
+            },
+            OverlapOutcome::Empty => Met::Clash,
+            OverlapOutcome::Unchecked { .. } => Met::Untold,
+        }
+    }
 }
 
 pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
@@ -622,7 +677,35 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             truncated = true;
             return Ok(false);
         }
-        let (hits, complete) = match geometry.hits(t, &mut work, budget, true) {
+        // Where a cable meets what it is meant to (its connector, a clip, its trunk) is told for
+        // the two bodies, before they are grouped by the parts they are in: another body of the
+        // same part can still be in its way.
+        let world = std::cell::OnceCell::new();
+        let junctions = std::cell::OnceCell::new();
+        let (mut meant, mut untold) = (std::collections::HashSet::new(), false);
+        let late = || deadline.is_some_and(|d| web_time::Instant::now() >= d);
+        let aside = |i: usize| {
+            if !follows {
+                return false;
+            }
+            let Some(world) = world.get_or_init(|| t.world_state().ok()) else { return false };
+            match junctions.get_or_init(|| PoseJunctions::new(t, world)).met(&geometry, i, &mut booleans, late) {
+                Met::Clash => false,
+                Met::Meant(pair) => {
+                    meant.insert(i);
+                    if listed.insert((pair.a.clone(), pair.b.clone())) {
+                        listed.insert((pair.b.clone(), pair.a.clone()));
+                        intended.push(pair);
+                    }
+                    true
+                }
+                Met::Untold => {
+                    untold = true;
+                    true
+                }
+            }
+        };
+        let (hits, complete) = match geometry.hits_but(t, &mut work, budget, true, aside) {
             Ok(h) => h,
             Err(_) if work > budget => {
                 truncated = true;
@@ -631,37 +714,13 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             Err(e) => return Err(e),
         };
         checked = k + 1;
-        if !complete {
+        if !complete || untold {
             unchecked.insert(k);
         }
         if !unchecked.contains(&k) {
             last_checked = Some(k);
         }
-        let pose_world = (follows && !hits.is_empty()).then(|| t.world_state().ok()).flatten();
-        let pose_junctions = pose_world.as_ref().map(|st| super::routes::CableJunctions::new(t, st));
-        let pose_declared = pose_junctions.as_ref().map(|_| crate::cmd::interference::Declared::new(t));
         for ((a, an), (b, bn), depth) in hits {
-            if let (Some(st), Some(junctions), Some(declared)) = (&pose_world, &pose_junctions, &pose_declared)
-                && junctions.has_junction_candidate(&an, &bn)
-                && !declared.has_undone_decision(&an, &bn)
-                && let (Some(ba), Some(bb)) = (st.body(&an), st.body(&bn))
-                && let crate::cmd::interference::OverlapOutcome::Measured(m) = crate::cmd::interference::measure_overlap(
-                    &ba.body,
-                    &bb.body,
-                    solidcraft_kernel::measure_mass,
-                    |m| crate::cmd::interference::impossible_overlap(m, &ba.body, &bb.body),
-                    |v| v > 1e-6,
-                    true,
-                    || false,
-                )
-                && let Some(reason) = junctions.why_overlap(&an, &bn, m.bbox.min.into(), m.bbox.max.into())
-            {
-                if listed.insert((an.clone(), bn.clone())) {
-                    listed.insert((bn.clone(), an.clone()));
-                    intended.push(DeclaredPair { a: an, b: bn, reason });
-                }
-                continue;
-            }
             // Each pair once, ordered by member key.
             let ((a, an), (b, bn)) = if a <= b { ((a, an), (b, bn)) } else { ((b, bn), (a, an)) };
             // The first MAX_VOLUMES pairs found have their shared volume worked out.
@@ -683,7 +742,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             c.samples.push(k);
             c.depth = c.depth.max(depth);
             if c.most_volume.is_ok() {
-                c.take_volume(k, geometry.shared_volume(&t.doc, &a, &b, &mut booleans, MAX_BOOLEANS));
+                c.take_volume(k, geometry.shared_volume_but(&t.doc, (&a, &b), &mut booleans, MAX_BOOLEANS, |i| meant.contains(&i)));
             }
         }
         Ok(true)

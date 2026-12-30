@@ -817,6 +817,14 @@ impl ContactGeometry {
         self.pairs.get(i).map(|(a, b, _, _)| (*a, *b))
     }
 
+    /// The two bodies of pair `i`, each as its name in its component and the occurrence path it is
+    /// placed through.
+    pub(super) fn pair_names(&self, i: usize) -> Option<[(&str, &[u64]); 2]> {
+        let (a, b) = self.pair_bodies(i)?;
+        let named = |i: usize| self.bodies.get(i).map(|b| (b.name.as_str(), b.path.as_slice()));
+        Some([named(a)?, named(b)?])
+    }
+
     /// The size of the smaller body of pair `i`, which bounds where the two can meet (at least 1,
     /// as [`ContactGeometry::scale`]).
     pub(super) fn pair_size(&self, i: usize) -> f64 {
@@ -1263,7 +1271,22 @@ impl ContactGeometry {
     /// The pairs of set members whose bodies pass through each other in `s`, with how deep the
     /// first two bodies found go (every pair, or the first found when `all` is false). `work`
     /// adds up the cost, refused past `budget`.
+    #[cfg(test)]
     pub(super) fn hits(&self, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<ContactHits> {
+        self.hits_but(s, work, budget, all, |_| false)
+    }
+
+    /// [`ContactGeometry::hits`], leaving out each pair of bodies that overlap and that `aside`
+    /// takes by its index: the two members it is between still collide where others of their
+    /// bodies do.
+    pub(super) fn hits_but(
+        &self,
+        s: &Session,
+        work: &mut usize,
+        budget: usize,
+        all: bool,
+        mut aside: impl FnMut(usize) -> bool,
+    ) -> Result<ContactHits> {
         let mut out: Vec<(Member, Member, f64)> = Vec::new();
         // The member pairs found so far (ordered key first).
         let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
@@ -1292,7 +1315,7 @@ impl ContactGeometry {
                     }
                 }
             };
-            if hit {
+            if hit && !aside(i) {
                 undecided.remove(&key);
                 found.insert(key);
                 out.push((oa.clone(), ob.clone(), depth.lower));
@@ -1378,10 +1401,22 @@ impl ContactGeometry {
         booleans: &mut usize,
         max_booleans: usize,
     ) -> std::result::Result<f64, String> {
+        self.shared_volume_but(doc, (a, b), booleans, max_booleans, |_| false)
+    }
+
+    /// [`ContactGeometry::shared_volume`] without the pairs of bodies `aside` takes by their index.
+    pub(super) fn shared_volume_but(
+        &self,
+        doc: &Document,
+        (a, b): (&MemberKey, &MemberKey),
+        booleans: &mut usize,
+        max_booleans: usize,
+        aside: impl Fn(usize) -> bool,
+    ) -> std::result::Result<f64, String> {
         let target = member_pair(a, b);
         let mut total = 0.0;
-        for (ia, ib, ma, mb) in &self.pairs {
-            if member_pair(&ma.0, &mb.0) == target {
+        for (i, (ia, ib, ma, mb)) in self.pairs.iter().enumerate() {
+            if member_pair(&ma.0, &mb.0) == target && !aside(i) {
                 total += self.bodies_volume((*ia, *ib), doc, booleans, max_booleans)?;
             }
         }

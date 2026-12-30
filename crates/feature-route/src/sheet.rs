@@ -84,8 +84,7 @@ impl Sheet {
     /// Writes a line of text from the left end of its baseline. What no file can hold, such as a
     /// line break, becomes a space.
     pub fn text(&mut self, at: Vec2, height: f64, bold: bool, text: &str) {
-        let text = text.chars().map(|c| if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') { ' ' } else { c }).collect();
-        self.marks.push(Mark::Text { at, height, bold, text });
+        self.marks.push(Mark::Text { at, height, bold, text: printable(text) });
     }
 
     /// Writes a line of text no wider than `room`: smaller where it has to be, and cut off with
@@ -110,7 +109,7 @@ impl Sheet {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">\n<title>{}</title>\n\
              <rect width=\"{w}\" height=\"{h}\" fill=\"#fff\"/>\n\
              <g fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" font-family=\"Helvetica, Arial, sans-serif\">\n",
-            escape_markup(&self.title)
+            escape_markup(&printable(&self.title))
         );
         let place = |p: Vec2| (number(p.x), number(self.height_mm - p.y));
         for mark in &self.marks {
@@ -262,6 +261,11 @@ fn pdf_string(text: &str) -> Vec<u8> {
     out
 }
 
+/// Text with a space for each character no XML file can hold.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') { ' ' } else { c }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +283,7 @@ mod tests {
         assert!(svg.contains("width=\"420mm\" height=\"297mm\" viewBox=\"0 0 420 297\""));
         assert!(svg.contains("points=\"10,287 110,287\" stroke-width=\"0.5\" stroke-dasharray=\"3 2\""));
         assert!(svg.contains(">Ø4 (a\\b) &lt;&amp;&gt; 漢</text>") && svg.contains("<title>A &lt;b&gt;</title>"));
+        assert!(Sheet { title: "A\u{1}B".into(), ..sheet() }.to_svg().contains("<title>A B</title>"));
     }
 
     #[test]

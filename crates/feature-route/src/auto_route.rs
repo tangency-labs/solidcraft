@@ -8,7 +8,7 @@ use cad_geom::Aabb3;
 use cad_geom::harness_bundle::HarnessError;
 use cad_geom::harness_drc::direction_angle;
 pub use cad_geom::harness_route::{BoxObstacles, Hold, ObstacleField, RouteEnd, RouteFit, RouteSettings};
-use cad_geom::harness_route::{ClipPass, EasedRoute, RelaxRequest, RouteRequest, RouteRole, auto_route, clocked_exit, relax_routes};
+use cad_geom::harness_route::{ClipPass, EasedRoute, RelaxRequest, RouteRequest, RouteRole, auto_route, clocked_exit, on_along, relax_routes};
 use cad_geom::path::PathSpan;
 use cad_values::Vec3;
 
@@ -280,6 +280,8 @@ impl RelaxResult {
 
 /// A lug is not turned by less than this (degrees).
 const LEAST_TURN_DEG: f64 = 5.0;
+/// How near a clearance is found (mm): one that is less by no more is kept.
+const CLEARANCE_SLACK_MM: f64 = 0.03;
 /// Where along a turned lug's wire the way is looked at (mm).
 const LUG_REACH_MM: [f64; 2] = [10.0, 20.0];
 
@@ -314,26 +316,36 @@ pub fn relax_harness<F: ObstacleField + ?Sized>(
     let first = net.relax(options, 0, field)?;
 
     let mut turned = vec![0.0; nodes.len()];
-    let mut score = first.score(segments);
+    let mut fits: Vec<RouteFit> = first.fits();
     for (i, node) in nodes.iter().enumerate().filter(|_| options.clock_lugs) {
         let Some((exit, normal)) = node.exit.and_then(|e| Some((e, e.turns_about?))) else { continue };
+        let own: Vec<usize> = ends.iter().enumerate().filter(|(_, ends)| ends.contains(&i)).map(|(k, _)| k).collect();
+        let was = LugFit::of(&own, &fits, segments);
+        if was.keeps(options.clearance_mm) {
+            continue;
+        }
         let Some(direction) = clocked_exit(normal, &net.beyond(i, node.position)) else { continue };
         let angle = direction_angle(exit.direction, direction).map_or(0.0, f64::to_degrees);
-        let radius = segments.iter().zip(&ends).filter(|(_, ends)| ends.contains(&i)).map(|(s, _)| 0.5 * s.bundle_od_mm).fold(0.0, f64::max);
-        let [near, far] = LUG_REACH_MM.map(|d| node.position + direction * d);
+        let radius = own.iter().filter_map(|k| segments.get(*k)).map(|s| 0.5 * s.bundle_od_mm).fold(0.0, f64::max);
+        let [near, far] = LUG_REACH_MM.map(|d| on_along(node.position, direction, d));
         if angle <= LEAST_TURN_DEG || !field.segment_clear(near, far, radius + options.clearance_mm) {
             continue;
         }
         let kept = net.exits.get(i).copied().flatten();
         net.turn(i, node.position, PortExit { direction, ..exit });
-        let now = net.relax(options, 0, field)?.score(segments);
-        if now.0 > score.0 || (now.0 == score.0 && now.1 < score.1 - 1e-9) {
+        let turned_fits = net.relax(options, 0, field)?.fits();
+        // The whole of each bundle that leaves it, not only where it starts, is to stay clear.
+        let nearer = own
+            .iter()
+            .filter_map(|k| fits.get(*k).zip(turned_fits.get(*k)))
+            .any(|(was, now)| now.clearance < was.clearance - 1e-6 && now.clearance < options.clearance_mm - CLEARANCE_SLACK_MM);
+        if nearer || !LugFit::of(&own, &turned_fits, segments).better(was) {
             if let Some(kept) = kept {
                 net.turn(i, node.position, kept);
             }
             continue;
         }
-        score = now;
+        fits = turned_fits;
         if let Some(turned) = turned.get_mut(i) {
             *turned = angle;
         }
@@ -399,10 +411,44 @@ struct Net {
 struct Eased(cad_geom::harness_route::Relaxed);
 
 impl Eased {
-    /// The corners too tight, and the least part of its bend radius a segment has.
-    fn score(&self, segments: &[RelaxSegment]) -> (usize, f64) {
-        let least = self.0.routes.iter().zip(segments).map(|(r, s)| r.after.least_radius / s.bend_radius_mm).fold(1.0, f64::min);
-        (self.0.routes.iter().map(|r| r.after.tight_corners).sum(), least)
+    /// How each segment keeps its limits.
+    fn fits(&self) -> Vec<RouteFit> {
+        self.0.routes.iter().map(|r| r.after).collect()
+    }
+}
+
+/// How the segments at a lug keep their limits.
+#[derive(Clone, Copy)]
+struct LugFit {
+    /// The corners too tight.
+    tight: usize,
+    /// The least part of its bend radius one has.
+    bend: f64,
+    /// The least clearance of one (mm).
+    clearance: f64,
+}
+
+impl LugFit {
+    fn of(own: &[usize], fits: &[RouteFit], segments: &[RelaxSegment]) -> Self {
+        let mut out = Self { tight: 0, bend: 1.0, clearance: f64::INFINITY };
+        for (fit, segment) in own.iter().filter_map(|k| fits.get(*k).zip(segments.get(*k))) {
+            out.tight += fit.tight_corners;
+            out.bend = out.bend.min(fit.least_radius / segment.bend_radius_mm);
+            out.clearance = out.clearance.min(fit.clearance);
+        }
+        out
+    }
+
+    /// Whether nothing is wrong, so there is no reason to turn the lug.
+    fn keeps(self, clearance_mm: f64) -> bool {
+        self.tight == 0 && self.clearance >= clearance_mm - CLEARANCE_SLACK_MM
+    }
+
+    /// Whether it is an improvement: the corners first, then how tight they are, then the room.
+    fn better(self, than: Self) -> bool {
+        let same_bend = (self.bend - than.bend).abs() <= 1e-9;
+        self.tight < than.tight
+            || (self.tight == than.tight && (self.bend > than.bend + 1e-9 || (same_bend && self.clearance > than.clearance + CLEARANCE_SLACK_MM)))
     }
 }
 
@@ -420,7 +466,7 @@ impl Net {
         for (node, stub) in nodes.iter().zip(&mut net.stubs) {
             if let Some(exit) = node.exit.filter(|e| e.stub_mm > 0.0) {
                 *stub = Some(net.anchors.len());
-                net.anchors.push(node.position + exit.direction * exit.stub_mm);
+                net.anchors.push(on_along(node.position, exit.direction, exit.stub_mm));
                 net.holds.push(Hold::Along(exit.direction));
             }
         }
@@ -475,7 +521,7 @@ impl Net {
         }
         if let Some(stub) = self.stubs.get(node).copied().flatten() {
             if let Some(anchor) = self.anchors.get_mut(stub) {
-                *anchor = position + exit.direction * exit.stub_mm;
+                *anchor = on_along(position, exit.direction, exit.stub_mm);
             }
             if let Some(hold) = self.holds.get_mut(stub) {
                 *hold = Hold::Along(exit.direction);
@@ -534,11 +580,29 @@ mod tests {
         assert_eq!(out.tight_corners()[1], 0);
         assert!(out.segments[0].before.tight_corners > 0);
 
-        // Not into a wall, nor where that is not asked for.
+        // Not where the bundle would go through something further on.
+        let mut post = BoxObstacles { boxes: vec![Aabb3 { min: v(35.0, -1.0, -10.0), max: v(40.0, 1.0, 10.0) }] };
+        let turn_only = RelaxOptions { max_iterations: 0, ..RelaxOptions::default() };
+        assert_eq!(run(&turn_only, &mut post).nodes[0].turned_deg, 0.0);
+        let kept_out = RelaxOptions { keepouts: post.boxes, ..turn_only };
+        assert_eq!(run(&kept_out, &mut BoxObstacles::default()).nodes[0].turned_deg, 0.0);
+
+        // Nor into a wall, nor where that is not asked for.
         let mut wall = BoxObstacles { boxes: vec![Aabb3 { min: v(14.0, -20.0, -20.0), max: v(16.0, 20.0, 20.0) }] };
         assert_eq!(run(&RelaxOptions::default(), &mut wall).nodes[0].turned_deg, 0.0);
         let still = RelaxOptions { clock_lugs: false, ..RelaxOptions::default() };
         assert_eq!(run(&still, &mut BoxObstacles::default()).nodes[0].exit.unwrap().direction, Vec3::Y);
+    }
+
+    #[test]
+    fn a_lug_whose_wire_is_right_stays() {
+        let mut nodes = [port("LUG", Vec3::ZERO, Vec3::Y, Some(Vec3::Z)), port("J", v(1000.0, 0.0, 0.0), Vec3::X * -1.0, None)];
+        for node in &mut nodes {
+            node.exit.as_mut().unwrap().stub_mm = 100.0;
+        }
+        let out = relax_harness(&nodes, &[segment("LUG", "J", Vec::new())], &RelaxOptions::default(), &mut BoxObstacles::default()).unwrap();
+        assert_eq!(out.segments[0].before.tight_corners, 0);
+        assert_eq!((out.nodes[0].turned_deg, out.nodes[0].exit), (0.0, nodes[0].exit));
     }
 
     #[test]

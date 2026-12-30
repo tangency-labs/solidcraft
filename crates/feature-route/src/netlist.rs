@@ -4,9 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bundle::{ConductorSpec, CoveringKind, CoveringSpec};
-use crate::wire_table::{
-    CutWire, InsulationType, WireGauge, WireSpoolRow, copper_mass_g_per_m, jacket_od_mm, strip_length_mm, wire_mass_g_per_m, wire_spools,
-};
+use crate::wire_table::{CutWire, InsulationType, WireGauge, WireSpoolRow, copper_mass_g_per_m, strip_length_mm, wire_spools};
 
 /// Contact surface plating for Tin↔Gold parity DRC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -389,6 +387,20 @@ pub struct WireAssignment {
     pub unrouted: Vec<UnroutedWire>,
 }
 
+impl WireAssignment {
+    /// The ways that run through `segments` alone; a wire that needs another has none.
+    pub fn within(mut self, segments: &BTreeSet<String>) -> WireAssignment {
+        let here = |wire: &RoutedWire| wire.segment_ids.iter().all(|id| segments.contains(id));
+        let (routed, cut): (Vec<_>, Vec<_>) = self.routed.into_iter().partition(here);
+        self.unrouted.extend(cut.into_iter().map(|wire| UnroutedWire { connection: wire.connection, reason: UnroutedReason::NoWay }));
+        for wires in self.per_segment.values_mut() {
+            wires.retain(here);
+        }
+        self.per_segment.retain(|_, wires| !wires.is_empty());
+        WireAssignment { routed, ..self }
+    }
+}
+
 /// Finds the way of each wire, or of those of `cable_filter`'s cables, through the harness: the
 /// shortest from connector to connector. `port_nodes` has the node of each placed connector.
 pub fn assign_wires_to_segments(
@@ -563,6 +575,9 @@ pub struct BomSegmentInput {
     pub bundle_od_mm: f64,
     /// Optional covering.
     pub covering: Option<CoveringSpec>,
+    /// How much of it the covering is on (mm): less than all of it where its ends are bare or it
+    /// has windows, more where cuffs go over the covering. `None` for all of it.
+    pub covered_length_mm: Option<f64>,
 }
 
 /// Determine recommended conductor strip length (mm) for a specific connector family and gauge.
@@ -720,7 +735,12 @@ pub fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge, wire_od_mm: f
 
     let mut best: Option<(bool, u8, usize, &str)> = None;
     for (idx, mpn, raw_part) in &candidates {
-        let spec = if let Some((lo, hi)) = parse_inline_awg_range(raw_part) { Some((lo, hi, None)) } else { lookup_terminal_awg_od(mpn) };
+        let known = lookup_terminal_awg_od(mpn);
+        // The gauges written beside a part number go before the known ones; what insulation it takes stays.
+        let spec = match parse_inline_awg_range(raw_part) {
+            Some((lo, hi)) => Some((lo, hi, known.and_then(|(_, _, od)| od))),
+            None => known,
+        };
         if let Some((awg_min, awg_max, od_range)) = spec
             && awg >= awg_min
             && awg <= awg_max
@@ -838,7 +858,8 @@ pub fn build_harness_bom_with_wire_lengths(
         let raw_cut = with_slack + int_a.max(0.0) + int_b.max(0.0);
         let cut_mm = round_up_mm(raw_cut, round_increment_mm);
 
-        let wire_od = rw.od_override_mm.filter(|d| d.is_finite() && *d > 0.0).unwrap_or_else(|| jacket_od_mm(rw.gauge, rw.insulation));
+        let conductor = rw.conductor();
+        let wire_od = conductor.od_mm();
 
         let from_conn = netlist.connectors.get(&rw.connection.from_refdes);
         let to_conn = netlist.connectors.get(&rw.connection.to_refdes);
@@ -859,7 +880,7 @@ pub fn build_harness_bom_with_wire_lengths(
         let cut_m = cut_mm / 1000.0;
         let meas_m = measured_3d / 1000.0;
         total_copper_mass_g += copper_mass_g_per_m(rw.gauge) * cut_m;
-        total_harness_mass_g += wire_mass_g_per_m(rw.gauge, rw.insulation, rw.od_override_mm) * cut_m;
+        total_harness_mass_g += conductor.mass_g_per_m() * cut_m;
 
         cable_cut_lengths_m.entry(rw.connection.cable_id.clone()).and_modify(|v| *v = v.max(cut_m)).or_insert(cut_m);
         cable_measured_3d_m.entry(rw.connection.cable_id.clone()).and_modify(|v| *v = v.max(meas_m)).or_insert(meas_m);
@@ -932,7 +953,11 @@ pub fn build_harness_bom_with_wire_lengths(
     let mut coverings = Vec::new();
     for s in segments {
         if let Some(ref cov) = s.covering {
-            let cut_mm = round_up_mm(s.arc_length_mm * (1.0 + s.slack_fraction.max(0.0)), round_increment_mm);
+            let covered = s.covered_length_mm.unwrap_or(s.arc_length_mm);
+            if covered <= 0.0 {
+                continue;
+            }
+            let cut_mm = round_up_mm(covered * (1.0 + s.slack_fraction.max(0.0)), round_increment_mm);
             total_harness_mass_g += cov.kind.mass_g_per_m_per_mm_od() * s.bundle_od_mm * (cut_mm / 1000.0);
             let min_id = if matches!(cov.kind, CoveringKind::CorrugatedLoom) { 6.0 } else { 4.0 };
             coverings.push(BomCoveringRow {
@@ -1075,6 +1100,10 @@ mod tests {
         assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)", WireGauge::Awg(16), 2.05), "39-00-0078");
         assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)", WireGauge::Awg(20), 1.65), "39-00-0039");
 
+        // Both take 22 AWG, but the first takes insulation of at most 1.85 mm: gauges written beside
+        // a part number do not hide what is known of it.
+        assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0047 (22-28AWG) | 39-00-0039 (18-24AWG)", WireGauge::Awg(22), 2.0), "39-00-0039");
+
         assert_eq!(resolve_terminal_mpn_for_gauge("H0,5/14", WireGauge::Awg(20), 1.35), "H0,5/14");
         assert_eq!(resolve_terminal_mpn_for_gauge("SPH-002T-P0.5S", WireGauge::Awg(26), 0.88), "SPH-002T-P0.5S");
     }
@@ -1111,6 +1140,7 @@ mod tests {
             core_od_mm: 2.0,
             bundle_od_mm: 2.0,
             covering: None,
+            covered_length_mm: None,
         }];
         let mut port_int = BTreeMap::new();
         port_int.insert("J1".into(), 10.0);
@@ -1124,8 +1154,29 @@ mod tests {
         assert!((bom_ind.wires[0].cut_length_mm - 160.0).abs() < 1e-9); // 120 * 1.10 + 5 + 10 + 10 = 157 -> 160
         assert_eq!(bom_ind.wires[0].from_terminal_mpn, "43030-0038");
 
-        let bom_fb = build_harness_bom("H", &net, &[rw], &segs, &port_int, 5.0);
+        let bom_fb = build_harness_bom("H", &net, std::slice::from_ref(&rw), &segs, &port_int, 5.0);
         assert!((bom_fb.wires[0].measured_3d_mm - 100.0).abs() < 1e-9);
         assert!((bom_fb.wires[0].cut_length_mm - 135.0).abs() < 1e-9); // 100 * 1.10 + 5 + 10 + 10 = 135
+
+        // A shield makes a wire thicker, for its terminal, and heavier.
+        let bare = RoutedWire { gauge: WireGauge::Awg(22), od_override_mm: Some(1.25), ..rw };
+        let shielded = RoutedWire { shielded: true, ..bare.clone() };
+        net.connectors.get_mut("J1").unwrap().meta.terminal_mpn = Some("39-00-0039+0047".into());
+        let of = |rw: &RoutedWire| {
+            let bom = build_harness_bom("H", &net, std::slice::from_ref(rw), &segs, &port_int, 5.0);
+            (bom.wires[0].from_terminal_mpn.clone(), bom.total_harness_mass_g)
+        };
+        let ((thin, light), (thick, heavy)) = (of(&bare), of(&shielded));
+        assert_eq!((thin.as_str(), thick.as_str()), ("39-00-0047", "39-00-0039"));
+        let more = shielded.conductor().mass_g_per_m() - bare.conductor().mass_g_per_m();
+        assert!(more > 0.0 && (heavy - light - more * 0.135).abs() < 1e-9);
+
+        // A covering is cut as long as it is on: not where the ends are bare.
+        let covering = CoveringSpec { kind: CoveringKind::PetBraid, wall_mm: None, color: None, mpn: None };
+        let cut = |covered| {
+            let part = BomSegmentInput { covering: Some(covering.clone()), covered_length_mm: covered, slack_fraction: 0.0, ..segs[0].clone() };
+            build_harness_bom("H", &net, &[], &[part], &port_int, 5.0).coverings.iter().map(|c| c.cut_length_mm).collect::<Vec<_>>()
+        };
+        assert_eq!((cut(None), cut(Some(60.0)), cut(Some(0.0))), (vec![100.0], vec![60.0], vec![]));
     }
 }

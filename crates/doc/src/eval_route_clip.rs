@@ -3,7 +3,7 @@
 //! Its shape is solidcore's ([`cad_geom::clip_shape`]); this makes the solid of its pieces.
 
 use super::*;
-use cad_geom::clip_shape::{ClipPiece, ClipRefused, MAX_SIZE, MIN_BORE};
+use cad_geom::clip_shape::{ClipPiece, ClipRefused, MAX_SIZE, MIN_BORE, mount_side};
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
@@ -18,7 +18,9 @@ pub(super) fn tool(doc: &Document, f: &Feature, clip: u64) -> Result<Traced> {
     let m = cable_body::part_placed(doc, &clip.occurrence, clip.component, &clip.sources)
         .map_err(|why| invalid(format!("routing clip `{}` {why}", clip.name)))?;
     let turned = |d: Vec3| crate::apply_point(&m, d) - crate::apply_point(&m, Vec3::ZERO);
-    clip_solid(&clip.spec(), crate::apply_point(&m, clip.point), turned(clip.axis), clip.mount_normal.map(turned))
+    // Where no panel is given, the side it stands on is the part's own, and turns with it.
+    let mount = clip.mount_normal.or_else(|| mount_side(clip.axis, None));
+    clip_solid(&clip.spec(), crate::apply_point(&m, clip.point), turned(clip.axis), mount.map(turned))
         .map(Traced::unnamed)
         .map_err(|e| invalid(format!("routing clip `{}`: {e}", clip.name)))
 }
@@ -111,6 +113,17 @@ mod tests {
             );
             doc.route_clips[0].bore_id_mm = 10.0;
             assert!((built(&doc).0 - volume).abs() > 0.1, "{kind:?} was built again");
+            // Standing on no given panel, it still turns with its part: a quarter turn about X takes Z to Y.
+            let mut free = doc.clone();
+            free.route_clips[0].mount_normal = None;
+            free.route_clips[0].point = Vec3::ZERO;
+            let (_, [low, high]) = built(&free);
+            free.occurrences[0].transform = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [30.0, 0.0, 0.0, 1.0]];
+            let (_, [turned_low, turned_high]) = built(&free);
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            assert!(near(turned_low.y, -high.z) && near(turned_high.y, -low.z), "{kind:?} turned with its part");
+            assert!(near(turned_low.z, low.y) && near(turned_high.z, high.y), "{kind:?} turned with its part");
+
             doc.route_clips.clear();
             let mut model = crate::Model::default();
             model.evaluate(&doc);

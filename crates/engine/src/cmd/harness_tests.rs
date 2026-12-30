@@ -77,11 +77,15 @@ fn multi_conductor_bundle_auto_od_sheath_and_clash_classification() {
         .iter()
         .filter(|b| matches!(s.doc.feature(b.feature).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::CableBody { .. })))
         .collect();
-    // 3 conductors + 2 sleeve sections + 4 cuffs = 9 solids!
-    assert!(cable_bodies.len() >= 5, "expected conductors + sheath/cuffs, got {}", cable_bodies.len());
-    // Distinct IEC 60757 colours were painted onto conductors.
-    let colors: Vec<_> = cable_bodies.iter().filter_map(|b| b.body.color()).collect();
-    assert!(colors.len() >= 5, "expected painted conductor & sheath bodies");
+    // A body for each conductor in its IEC 60757 colour, and a window's two sleeves, each cuffed at
+    // both of its ends.
+    let mut painted: Vec<String> = cable_bodies.iter().filter_map(|b| b.body.paint()?.name.clone()).collect();
+    painted.sort_unstable();
+    let cuff = "Heat-Shrink Cuff";
+    assert_eq!(painted, ["Black", cuff, cuff, cuff, cuff, "Red", "Sheath", "Sheath", "Yellow"]);
+    let colour = |name: &str| cable_bodies.iter().find(|b| b.body.paint().is_some_and(|p| p.name.as_deref() == Some(name))).unwrap().body.color();
+    let colours = ["Black", "Red", "Yellow", "Sheath", cuff].map(|name| colour(name).unwrap());
+    assert!(colours.iter().enumerate().all(|(i, c)| !colours[..i].contains(c)), "{colours:?}");
 
     // Any overlap among intra-bundle bodies or inside CL_1's bore must be classified intended.
     let inter = run(&mut s, "inspect.interference", json!({}));
@@ -334,6 +338,18 @@ fn route_check_full_drc_rules_and_motion_sweep() {
     assert!(dyn_chk["drc"]["max_delta_l_pct"].is_number(), "{dyn_chk}");
     let dyn_rules: Vec<&str> = dyn_chk["drc"]["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
     assert!(dyn_rules.contains(&"strain_relief"), "flexing segment without SR clips should flag strain_relief: {dyn_rules:?}");
+
+    // A zone only the turned arm takes the cable into is found, at a pose that is in it.
+    let zone = json!({"name": "Swept", "min": [-40, 40, -40], "max": [60, 90, 60]});
+    let drc = json!({"check_clearance": false, "keepout_zones": [zone]});
+    let in_zone = |found: &serde_json::Value| found["drc"]["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "keepout").count();
+    let still = run(&mut s_dyn, "route.check", json!({"route": "FlexCable", "current_pose": true, "drc": drc}));
+    assert_eq!(in_zone(&still), 0, "{still}");
+    let swept = run(&mut s_dyn, "route.check", json!({"route": "FlexCable", "joint": "Hinge", "from": 0, "to": 90, "samples": 3, "drc": drc}));
+    assert_eq!(in_zone(&swept), 1, "one finding, from the pose where it is worst: {swept}");
+    assert_eq!(swept["drc"]["ok"], false);
+    let found = swept["drc"]["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "keepout").unwrap();
+    assert!(found["message"].as_str().unwrap().contains("at sample 2"), "{found}");
 }
 
 #[test]
@@ -413,8 +429,11 @@ connections:
     assert_eq!(sync["diffs"].as_array().unwrap().len(), 1);
     let updated_yaml = std::fs::read_to_string(&wv_path).unwrap();
     assert!(updated_yaml.contains("# Preserve this comment!"), "{updated_yaml}");
-    // 200 mm arc length * 1.05 slack + 2 * 10 mm strip allowance = 230 mm = 0.230 m.
-    assert!(updated_yaml.contains("0.230 m"), "{updated_yaml}");
+    // The wires twist under the braid and fan out to their pins, so each is a little longer than the
+    // 200 mm between them: that * 1.05 slack + 2 * 10 mm strip allowance is over 230 mm, cut at 235.
+    let wire_mm = bom["wires"][0]["measured_3d_mm"].as_f64().unwrap();
+    assert!(wire_mm > 200.0 && wire_mm < 202.0, "{wire_mm}");
+    assert!(updated_yaml.contains("0.235 m"), "{updated_yaml}");
 
     let svg_res = run(&mut s, "route.nailboard.export", json!({"path": nb_svg.to_str().unwrap()}));
     assert!(svg_res["bytes"].as_u64().unwrap() > 100);
@@ -749,7 +768,8 @@ fn hostile_harness_params_never_panic() {
         ),
     ];
     for (cmd, params) in cases {
-        assert!(s.execute(cmd, params).is_err(), "{cmd}({params}) should fail cleanly");
+        let Err(refused) = s.execute(cmd, params) else { panic!("{cmd}({params}) should be refused") };
+        assert!(!matches!(refused, crate::EngineError::Internal(..)), "{cmd}({params}) is a mistake of the caller: {refused:?}");
     }
 }
 
@@ -804,10 +824,11 @@ fn smooth_tangent_spline_unifies_body_bom_list_check_and_curve_override() {
     let bom_3d = bom["wires"][0]["measured_3d_mm"].as_f64().unwrap();
 
     // Smooth arch with vertical +Z stubs is strictly longer than the straight polyline chords,
-    // and route.list, route.check, and route.bom all report the exact same 3D spline arc length!
+    // and route.list and route.check report the exact same 3D spline arc length. The bill's is the
+    // wire's own, which leaves the middle of the bundle for its pin.
     assert!(routed_len > chord_len + 4.0, "expected smooth arch > straight chords: routed={routed_len} chord={chord_len}");
     assert!((list_len - routed_len).abs() < 1e-4, "route.list {list_len} != route.check {routed_len}");
-    assert!((bom_3d - routed_len).abs() < 1e-3, "route.bom {bom_3d} != route.check {routed_len}");
+    assert!(bom_3d > routed_len && bom_3d < 1.005 * routed_len, "route.bom {bom_3d}, route.check {routed_len}");
 
     // Explicit `curve: "straight"` switches back to straight polyline; `curve: null` restores auto.
     run(&mut s, "route.edit", json!({"route": "Arch", "curve": "straight"}));
@@ -858,7 +879,8 @@ fn a_smooth_trunk_agrees_with_its_pieces_and_follows_its_branches() {
         let checked = run(s, "route.check", json!({"route": "Trunk", "current_pose": true}))["routed_mm"][0].as_f64().unwrap();
         let wire = run(s, "route.bom", json!({}))["wires"][0]["measured_3d_mm"].as_f64().unwrap();
         assert!((listed - checked).abs() < 1e-4, "route.list {listed} != route.check {checked}");
-        assert!((wire - checked).abs() < 1e-3, "route.bom {wire} != route.check {checked}");
+        // The wire's own length: it fans out to its pins at both ends.
+        assert!(wire > checked && wire < 1.005 * checked, "route.bom {wire}, route.check {checked}");
         checked
     };
     let volume =
@@ -886,7 +908,8 @@ fn a_direction_alone_does_not_make_a_route_smooth() {
     let listed = run(&mut s, "route.list", json!({}))["routes"][0]["segment_length_mm"].as_f64().unwrap();
     assert!((listed - 90.0).abs() < 1e-9, "{listed}");
     let checked = run(&mut s, "route.check", json!({"anchors": anchors, "current_pose": true}));
-    assert!(checked["routed_mm"][0].as_f64().is_none_or(|mm| (mm - 90.0).abs() < 1e-9), "{checked}");
+    let routed = checked["routed_mm"][0].as_f64().unwrap_or_else(|| panic!("no length: {checked}"));
+    assert!((routed - 90.0).abs() < 1e-9, "{checked}");
 }
 
 /// Short, tight smooth routes off a real wire harness: phase wires that fan out onto their pins
@@ -936,4 +959,188 @@ fn tight_smooth_routes_have_sound_bodies() {
             assert!((volume / straight - 1.0).abs() < 0.1, "{route}: {volume} for {straight}");
         }
     }
+}
+
+/// Wires are cut to the length a cable is set to hold, not to the straight between its anchors, and
+/// a sheath is as long as what it covers.
+#[test]
+fn a_cable_of_set_length_is_cut_and_covered_as_it_is_laid() {
+    let mut s = session("SetLength");
+    let at = |x: f64, y: f64| json!({"occurrence": "root", "point": [x, y, 0.0]});
+    let wires = json!([{"gauge": "20 AWG", "color": "RD"}]);
+    run(&mut s, "route.create", json!({"name": "Slack", "anchors": [at(0.0, 0.0), at(100.0, 0.0)], "lengths": [130.0], "od": 2.0, "wires": wires}));
+    let measured = run(&mut s, "route.bom", json!({}))["wires"][0]["measured_3d_mm"].as_f64().unwrap();
+    assert!((measured - 130.0).abs() < 0.2, "{measured}");
+
+    let mut s = session("Covered");
+    let sheath = json!({"kind": "pet_braid", "wall_mm": 0.6, "bare_ends_mm": [20.0, 20.0]});
+    run(&mut s, "route.create", json!({"name": "Loom", "anchors": [at(0.0, 0.0), at(100.0, 0.0)], "wires": wires, "sheath": sheath}));
+    let bom = run(&mut s, "route.bom", json!({"slack_fraction": 0.0, "round_mm": 1.0}));
+    let rows = bom["coverings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{bom}");
+    assert!((rows[0]["cut_length_mm"].as_f64().unwrap() - 60.0).abs() < 1.0 + 1e-6, "{bom}");
+}
+
+/// A cable too short for its anchors has no shape: it is said to be unchecked and is in no bill,
+/// never measured as the straight lines between its anchors.
+#[test]
+fn a_refused_layout_is_not_replaced_by_straight_lines() {
+    let mut s = session("TooShort");
+    let at = |x: f64| json!({"occurrence": "root", "point": [x, 0.0, 0.0]});
+    let wires = json!([{"gauge": "20 AWG", "color": "RD"}]);
+    run(&mut s, "route.create", json!({"name": "Short", "anchors": [at(0.0), at(100.0)], "lengths": [120.0], "od": 2.0, "wires": wires}));
+    s.doc_mut().cable_routes[0].lengths = Some(vec![60.0]);
+    let refused = s.execute("route.bom", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("Short"), "{refused}");
+    let checked = run(&mut s, "route.check", json!({"route": "Short", "current_pose": true, "drc": {}}))["drc"].clone();
+    assert_eq!((&checked["ok"], &checked["unchecked"][0]["item"]), (&json!(false), &json!("Short")), "{checked}");
+}
+
+/// Two branches from one place, each with its own wires, both have all of them.
+#[test]
+fn branches_that_share_a_split_keep_their_own_wires() {
+    let mut s = session("SharedSplit");
+    let at = |x: f64, y: f64| json!({"occurrence": "root", "point": [x, y, 0.0]});
+    let wire = |color: &str| json!({"gauge": "20 AWG", "color": color});
+    run(&mut s, "route.create", json!({"name": "Trunk", "od": 6.0, "anchors": [at(0.0, 0.0), at(100.0, 0.0), at(200.0, 0.0)]}));
+    let from = json!({"route": "Trunk", "anchor": 1});
+    run(&mut s, "route.create", json!({"name": "Up", "curve": "straight", "from": from, "anchors": [at(100.0, 80.0)], "wires": [wire("RD")]}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Down", "curve": "straight", "from": from, "anchors": [at(100.0, -50.0)], "wires": [wire("BK"), wire("YE")]}),
+    );
+    let bom = run(&mut s, "route.bom", json!({}));
+    let mut lengths: Vec<_> = bom["wires"].as_array().unwrap().iter().map(|w| w["measured_3d_mm"].as_f64().unwrap().round()).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert_eq!(lengths, [50.0, 50.0, 80.0], "{bom}");
+}
+
+/// A lug eased round on its stud moves the cable on it: an installation accepted before is no
+/// longer how it lies.
+#[test]
+fn relax_that_turns_a_lug_clears_the_accepted_installation() {
+    let mut s = session("LugTurn");
+    let port = |name: &str, x: f64, exit: [f64; 3], kind: &str| json!({"name": name, "occurrence": "root", "point": [x, 0, 0], "exit_dir": exit, "kind": kind, "pad_normal": [0, 0, 1], "stub_length_mm": 12.0});
+    run(&mut s, "port.create", port("LUG", 0.0, [-1.0, 0.1, 0.0], "lug"));
+    run(&mut s, "port.create", port("J", 120.0, [-1.0, 0.0, 0.0], "socket"));
+    run(&mut s, "route.create", json!({"name": "Power", "od": 6.0, "anchors": [{"port": "LUG"}, {"port": "J"}]}));
+    let spans = vec![solidcraft_doc::routes::AcceptedSpan { length_mm: 120.0, points: vec![crate::Vec3::ZERO, crate::Vec3::X * 120.0] }];
+    let accepted =
+        solidcraft_doc::routes::AcceptedInstallation { spans, anchors: vec![crate::Vec3::ZERO, crate::Vec3::X * 120.0], directions: Vec::new() };
+    s.doc_mut().cable_routes[0].accepted = Some(accepted);
+    let relaxed = run(&mut s, "route.relax", json!({}));
+    assert_eq!(relaxed["lugs_turned"].as_array().map(Vec::len), Some(1), "{relaxed}");
+    assert!(s.doc.cable_routes[0].accepted.is_none());
+}
+
+/// Where a bundle splits, each wire of the trunk ends just where it goes on in its branch, and a
+/// split cable's parts add up to the whole.
+#[test]
+fn conductors_run_on_through_a_split() {
+    let mut s = session("SplitFan");
+    let at = |x: f64, y: f64| json!({"occurrence": "root", "point": [x, y, 0.0]});
+    for (name, point, exit, pins) in [("J1", [0, 0, 0], [1, 0, 0], 2), ("J2", [160, 0, 0], [-1, 0, 0], 1), ("J3", [150, 70, 0], [-1, 0, 0], 1)] {
+        let port = json!({"name": name, "occurrence": "root", "point": point, "exit_dir": exit, "kind": "socket", "pin_count": pins});
+        run(&mut s, "port.create", port);
+    }
+    let cable = |color: &str| json!({"gauge": "20 AWG", "wirecount": 1, "colors": [color]});
+    run(
+        &mut s,
+        "route.netlist.set",
+        json!({
+            "cables": {"A": cable("RD"), "B": cable("BK")},
+            "connections": [
+                {"from_refdes": "J1", "from_pin": 1, "cable_id": "A", "wire_index": 1, "to_refdes": "J2", "to_pin": 1},
+                {"from_refdes": "J1", "from_pin": 2, "cable_id": "B", "wire_index": 1, "to_refdes": "J3", "to_pin": 1}
+            ]
+        }),
+    );
+    run(&mut s, "route.create", json!({"name": "Trunk", "curve": "spline", "anchors": [{"port": "J1"}, at(80.0, 0.0), {"port": "J2"}]}));
+    run(&mut s, "route.create", json!({"name": "Tap", "curve": "spline", "from": {"route": "Trunk", "anchor": 1}, "anchors": [{"port": "J3"}]}));
+
+    let doc = &s.doc;
+    let mat_of = |occ: &[u64]| doc.placement_frame(occ).ok();
+    // The first and last point of each wire of each part of the harness.
+    let mut wires: Vec<(String, bool, [crate::Vec3; 2])> = Vec::new();
+    for route in &doc.cable_routes {
+        let anchors = doc.route_effective_anchors(route).unwrap();
+        let placed: Vec<_> = anchors.iter().map(|a| (a.point, a.direction)).collect();
+        let tangents = solidcraft_doc::route_branch_tangents(doc, route, &mat_of);
+        let sharp = solidcraft_feature_route::Sharp::Refused;
+        let path = solidcraft_doc::evaluate_route(doc, route, &anchors, &placed, &tangents, &mat_of, None, sharp).unwrap();
+        let places = solidcraft_doc::route_split_places(doc, route, &mat_of);
+        let spans = doc.route_span_conductors(route);
+        let mut whole = 0.0;
+        for span in &spans {
+            let (from, to) = path.stations(span.start_anchor, span.end_anchor).unwrap();
+            whole += to - from;
+            let bundle = solidcraft_doc::laid_route_span(doc, route, &anchors, &path, span, &places, &mat_of).unwrap();
+            for (spec, wire) in span.conductors.iter().zip(&bundle.wires) {
+                let ends = [wire.spans.first().unwrap().start(), wire.spans.last().unwrap().end()];
+                wires.push((spec.wire_id.clone(), route.name == "Trunk" && span.start_anchor == 0, ends));
+            }
+        }
+        assert!((whole - path.total_length_mm()).abs() < 1e-9, "{}: {whole}", route.name);
+    }
+    assert_eq!(wires.len(), 4, "{wires:?}");
+    let mut met = Vec::new();
+    for (id, _, [_, end]) in wires.iter().filter(|(_, trunk, _)| *trunk) {
+        let (.., [start, _]) = wires.iter().find(|(other, trunk, _)| other == id && !trunk).unwrap();
+        assert!(cad_geom::harness_drc::point_distance(*end, *start) < 1e-6, "{id} jumps from {end:?} to {start:?}");
+        met.push(*end);
+    }
+    assert!(cad_geom::harness_drc::point_distance(met[0], met[1]) > 1.0, "side by side: {met:?}");
+}
+
+/// A sleeve thinner than the slack usually left inside it is still a hollow one of its own wall.
+#[test]
+fn a_thin_sheath_is_as_thick_as_it_says() {
+    let mut s = session("ThinWall");
+    let at = |x: f64| json!({"occurrence": "root", "point": [x, 0.0, 0.0]});
+    let sheath = json!({"kind": "pet_braid", "wall_mm": 0.1});
+    run(&mut s, "route.create", json!({"name": "Thin", "od": 4.0, "anchors": [at(0.0), at(100.0)], "sheath": sheath}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!((listed["routes"][0]["effective_od_mm"].as_f64().unwrap() - 4.2).abs() < 1e-9, "{listed}");
+    run(&mut s, "route.body", json!({"route": "Thin"}));
+    let st = s.world_state().unwrap();
+    let sleeve = st.bodies.iter().find(|b| b.body.paint().is_some_and(|p| p.name.as_deref() == Some("Sheath"))).unwrap();
+    let volume = solidcraft_kernel::measure_mass(&sleeve.body).unwrap().volume;
+    let ring = |inner: f64| std::f64::consts::PI * (2.1 * 2.1 - inner * inner) * 100.0;
+    assert!(volume > ring(2.05) && volume < ring(2.0), "{volume}");
+}
+
+/// Moving a clip two routes meet at lays the bodies a fresh evaluation does: the wires' way
+/// through the routes is read again.
+#[test]
+fn a_moved_clip_lays_the_wires_as_a_fresh_evaluation() {
+    let mut s = session("ClipMove");
+    for (name, point, exit) in [("J1", [0, 0, 0], [1, 0, 0]), ("J2", [160, 0, 0], [-1, 0, 0])] {
+        let port = json!({"name": name, "occurrence": "root", "point": point, "exit_dir": exit, "kind": "socket", "pin_count": 1});
+        run(&mut s, "port.create", port);
+    }
+    let clip = json!({"name": "CL", "occurrence": "root", "point": [80, 0, 0], "axis": [1, 0, 0], "kind": "p_clamp", "bore_id_mm": 8.0});
+    run(&mut s, "route.clip.create", clip);
+    run(
+        &mut s,
+        "route.netlist.set",
+        json!({
+            "cables": {"W": {"gauge": "20 AWG", "wirecount": 1, "colors": ["RD"]}},
+            "connections": [{"from_refdes": "J1", "from_pin": 1, "cable_id": "W", "wire_index": 1, "to_refdes": "J2", "to_pin": 1}]
+        }),
+    );
+    run(&mut s, "route.create", json!({"name": "Left", "curve": "spline", "anchors": [{"port": "J1"}, {"clip": "CL"}]}));
+    run(&mut s, "route.create", json!({"name": "Right", "curve": "spline", "anchors": [{"clip": "CL"}, {"port": "J2"}]}));
+    run(&mut s, "route.body", json!({"route": "Left"}));
+    run(&mut s, "route.body", json!({"route": "Right"}));
+    let volume = |s: &Session| -> Vec<f64> {
+        s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().volume).collect()
+    };
+    let was = volume(&s);
+    run(&mut s, "route.clip.edit", json!({"clip": "CL", "point": [70, 25, 0]}));
+    let now = volume(&s);
+    let fresh = volume(&Session::new((*s.doc).clone()));
+    assert_eq!((was.len(), now.len()), (2, 2));
+    assert!(was.iter().zip(&now).all(|(a, b)| (a - b).abs() > 1e-3), "{was:?} to {now:?}");
+    assert!(now.iter().zip(&fresh).all(|(a, b)| (a - b).abs() < 1e-6 * b), "{now:?}, evaluated afresh {fresh:?}");
 }

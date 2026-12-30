@@ -100,7 +100,8 @@ impl Scanner {
                 self.within = false;
                 return Mark::Comma;
             }
-            ':' if ends => {
+            // A quoted key needs no space after its colon, as in JSON.
+            ':' if ends || closed.is_some() => {
                 self.within = false;
                 return Mark::Colon;
             }
@@ -155,25 +156,55 @@ fn split_key(text: &str) -> Option<(&str, &str)> {
     Some((text.get(..at)?.trim(), text.get(at + 1..)?.trim()))
 }
 
-/// Text without its quotes.
-fn unquote(raw: &str) -> String {
+/// Text without its quotes, its escapes decoded.
+fn unquote(raw: &str, line: usize) -> Result<String, WirevizError> {
     let raw = raw.trim();
     if let Some(inner) = raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
-        return inner.replace("''", "'");
+        return Ok(inner.replace("''", "'"));
     }
-    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else { return raw.to_string() };
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else { return Ok(raw.to_string()) };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
-        match (ch, if ch == '\\' { chars.next() } else { None }) {
-            (_, Some('n')) => out.push('\n'),
-            (_, Some('t')) => out.push('\t'),
-            (_, Some(escaped @ ('"' | '\\' | '/' | ' '))) => out.push(escaped),
-            (_, Some(other)) => out.extend(['\\', other]),
-            (ch, None) => out.push(ch),
+        if ch != '\\' {
+            out.push(ch);
+            continue;
         }
+        let escape = chars.next();
+        let digits = match escape {
+            Some('x') => 2,
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => 0,
+        };
+        let decoded = match escape {
+            Some('0') => Some('\0'),
+            Some('a') => Some('\u{7}'),
+            Some('b') => Some('\u{8}'),
+            Some('t' | '\t') => Some('\t'),
+            Some('n') => Some('\n'),
+            Some('v') => Some('\u{b}'),
+            Some('f') => Some('\u{c}'),
+            Some('r') => Some('\r'),
+            Some('e') => Some('\u{1b}'),
+            Some('N') => Some('\u{85}'),
+            Some('_') => Some('\u{a0}'),
+            Some('L') => Some('\u{2028}'),
+            Some('P') => Some('\u{2029}'),
+            Some('"' | '\\' | '/' | ' ') => escape,
+            _ if digits > 0 => {
+                let code: String = chars.by_ref().take(digits).collect();
+                let whole = code.len() == digits && code.bytes().all(|b| b.is_ascii_hexdigit());
+                u32::from_str_radix(&code, 16).ok().filter(|_| whole).and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        let Some(decoded) = decoded else {
+            return error(line, format!("the escape \\{} is not read", escape.map(String::from).unwrap_or_default()));
+        };
+        out.push(decoded);
     }
-    out
+    Ok(out)
 }
 
 /// A value and the line it starts on, counted from 0.
@@ -198,6 +229,8 @@ struct Entry {
     own_line: bool,
     key: String,
     node: Node,
+    /// The first line after its value, or after its key where that has no lines of its own.
+    after: usize,
 }
 
 impl Node {
@@ -257,6 +290,8 @@ struct Reader<'t> {
     at: usize,
     /// The line at `at`, where it was read.
     next: Option<Line>,
+    /// The first line after the last text taken.
+    taken: usize,
 }
 
 impl<'t> Reader<'t> {
@@ -264,7 +299,7 @@ impl<'t> Reader<'t> {
         if text.len() > MAX_WIREVIZ_BYTES {
             return error(0, format!("the file is over {} MiB", MAX_WIREVIZ_BYTES >> 20));
         }
-        let mut reader = Self { lines: text.trim_start_matches('\u{feff}').lines().collect(), at: 0, next: None };
+        let mut reader = Self { lines: text.trim_start_matches('\u{feff}').lines().collect(), at: 0, next: None, taken: 0 };
         let Some(first) = reader.peek()? else { return Ok(Node { line: 0, value: Value::Null }) };
         let root = reader.block(first.indent, 0)?;
         match reader.peek()? {
@@ -301,6 +336,7 @@ impl<'t> Reader<'t> {
 
     fn take(&mut self, line: &Line) {
         self.at = line.after;
+        self.taken = line.after;
         self.next = None;
     }
 
@@ -350,7 +386,7 @@ impl<'t> Reader<'t> {
                 break;
             }
             let Some((key, value)) = split_key(&line.text) else { return error(line.number, "a key and a colon are missing") };
-            let key = unquote(key);
+            let key = unquote(key, line.number)?;
             if !keys.insert(key.clone()) {
                 return error(line.number, format!("the key {key:?} is given twice"));
             }
@@ -362,7 +398,7 @@ impl<'t> Reader<'t> {
             } else {
                 self.inline(value, &line, indent, depth)?
             };
-            out.push(Entry { line: line.number, own_line: line.whole, key, node });
+            out.push(Entry { line: line.number, own_line: line.whole, key, node, after: self.taken });
         }
         Ok(out)
     }
@@ -414,6 +450,9 @@ impl<'t> Reader<'t> {
             }
             out.push_str(line);
             self.at += 1;
+            if !blank {
+                self.taken = self.at;
+            }
         }
         out.trim().to_string()
     }
@@ -447,7 +486,7 @@ fn flow(text: &str, line: usize, depth: usize) -> Result<Node, WirevizError> {
     }
     node(match text {
         "" | "~" | "null" => Value::Null,
-        _ => Value::Text(unquote(text)),
+        _ => Value::Text(unquote(text, line)?),
     })
 }
 
@@ -459,7 +498,7 @@ fn flow_item(item: &str, line: usize, depth: usize) -> Result<Node, WirevizError
 }
 
 fn flow_entry(key: &str, value: &str, line: usize, depth: usize) -> Result<Entry, WirevizError> {
-    Ok(Entry { line, own_line: false, key: unquote(key), node: flow(value, line, depth)? })
+    Ok(Entry { line, own_line: false, key: unquote(key, line)?, node: flow(value, line, depth)?, after: line + 1 })
 }
 
 /// The items of a flow list between its brackets.
@@ -496,6 +535,30 @@ pub fn parse_length_m(raw: &str) -> Option<f64> {
     let units = [("mm", 0.001), ("cm", 0.01), ("in", 0.0254), ("ft", 0.3048), ("m", 1.0)];
     let (number, scale) = units.into_iter().find_map(|(unit, scale)| Some((text.strip_suffix(unit)?, scale))).unwrap_or((&text, 1.0));
     number.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v * scale)
+}
+
+/// The length a cable declares (m), its number in `length_unit` where it has no unit of its own.
+fn declared_length_m(cable: &Node) -> Option<f64> {
+    let raw = cable.text_of("length")?;
+    match cable.text_of("length_unit") {
+        Some(unit) if raw.parse::<f64>().is_ok() => parse_length_m(&format!("{raw} {unit}")),
+        _ => parse_length_m(&raw),
+    }
+}
+
+/// The gauge a cable declares: a number alone is in `gauge_unit`, which is mm² where not given.
+fn declared_gauge(cable: &Node, raw: &str) -> Option<WireGauge> {
+    if raw.parse::<f64>().is_err() {
+        return WireGauge::parse(raw);
+    }
+    WireGauge::parse(&format!("{raw} {}", cable.text_of("gauge_unit").as_deref().unwrap_or("mm²")))
+}
+
+/// A length as it is written into a file: to a millimetre, or finer where it is finer.
+fn written_length(metres: f64) -> String {
+    let text = format!("{metres:.6}");
+    let short = text.trim_end_matches('0').len().max(text.len().saturating_sub(3));
+    format!("{} m", text.get(..short).unwrap_or(&text))
 }
 
 /// Reads a WireViz file.
@@ -586,6 +649,10 @@ impl Import {
             self.warn(entry.line, format!("connector {id}: the plating {raw:?} is not known"));
         }
         let listed = u32::try_from(pinlabels.len().max(pins.len())).unwrap_or(u32::MAX);
+        if listed > MAX_PINS {
+            self.warn(entry.line, format!("connector {id}: it lists {listed} pins, over {MAX_PINS}, and is left out"));
+            return;
+        }
         let meta = ConnectorMeta {
             connector_type: text("type"),
             subtype: node.text_of("subtype"),
@@ -608,12 +675,12 @@ impl Import {
         let (id, node) = (&entry.key, &entry.node);
         let text = |key: &str| node.text_of(key).unwrap_or_default();
         let raw_gauge = node.text_of("gauge");
-        let gauge = raw_gauge.as_deref().and_then(WireGauge::parse);
+        let gauge = raw_gauge.as_deref().and_then(|raw| declared_gauge(node, raw));
         if let (Some(raw), None) = (&raw_gauge, gauge) {
             self.warn(entry.line, format!("cable {id}: the gauge {raw:?} is not read"));
         }
         let raw_length = node.text_of("length");
-        let declared_length_m = raw_length.as_deref().and_then(parse_length_m);
+        let declared_length_m = declared_length_m(node);
         if let (Some(raw), None) = (&raw_length, declared_length_m) {
             self.warn(entry.line, format!("cable {id}: the length {raw:?} is not read"));
         }
@@ -622,12 +689,19 @@ impl Import {
         let insulation = InsulationType::infer_from_description(&cable_type);
         let shield = !matches!(text("shield").to_ascii_lowercase().as_str(), "" | "false" | "no" | "0");
         let colors = node.get("colors").map(Node::texts).unwrap_or_default();
-        let wirecount = self.count(node, "wirecount").unwrap_or(0).max(u32::try_from(colors.len()).unwrap_or(u32::MAX)).max(1);
-        let mut colors = colors.into_iter();
+        // A count that is given stands, however many colors are listed.
+        let given = self.count(node, "wirecount").filter(|count| *count > 0);
+        let wirecount = given.unwrap_or_else(|| u32::try_from(colors.len()).unwrap_or(u32::MAX).max(1));
+        if wirecount > MAX_PINS {
+            self.warn(entry.line, format!("cable {id}: it lists {wirecount} colors, over {MAX_PINS}, and is left out"));
+            return Ok(());
+        }
+        // Fewer colors than wires start over.
+        let mut colors = colors.iter().cycle();
         let mut wires = Vec::new();
         for index in 1..=wirecount {
             self.row(entry.line)?;
-            let color = colors.next().filter(|c| !c.is_empty()).unwrap_or_else(|| "BK".to_string());
+            let color = colors.next().filter(|c| !c.is_empty()).map_or_else(|| "BK".to_string(), String::clone);
             wires.push(LogicalWire { index, color, gauge, insulation, od_override_mm: None, shielded: shield });
         }
         let cable = LogicalCable {
@@ -800,7 +874,8 @@ pub struct WirevizSync {
     pub text: String,
     /// The lengths written, in the file's order.
     pub diffs: Vec<WirevizSyncDiff>,
-    /// The cables with a length to write that the file does not have, or has all on one line.
+    /// The cables with a length to write that the file does not have, or has written in a way that a length
+    /// cannot be put into: all on one line, or over several with comments among them.
     pub not_written: Vec<String>,
 }
 
@@ -830,20 +905,30 @@ pub fn sync_wireviz_lengths(
             (None, None) if cable.own_line && matches!(cable.node.value, Value::Null) => cable.line,
             _ => continue,
         };
+        if let Some(entry) = length {
+            // A value that runs over lines of its own goes as a whole, but no comment goes with it.
+            let Some(own) = lines.get_mut(at + 1..entry.after.max(at + 1)) else { continue };
+            if !own.is_empty() && (entry.node.text().is_none() || own.iter().any(|l| l.contains('#'))) {
+                continue;
+            }
+            own.iter_mut().for_each(String::clear);
+        }
+        let cut_text = written_length(cut);
+        let cut = parse_length_m(&cut_text).unwrap_or(cut);
         let Some(line) = lines.get_mut(at) else { continue };
         let indent = line.get(..line.len() - line.trim_start().len()).unwrap_or_default().to_string();
         if length.is_some() {
             let cleaned = Scanner::default().clean(line).len();
             let value = marks(line, Mark::Colon).first().map_or(0, |colon| colon + 1);
             let (Some(key), Some(rest)) = (line.get(..value), line.get(cleaned..)) else { continue };
-            *line = format!("{key} {cut:.3} m{rest}");
+            *line = format!("{key} {cut_text}{rest}");
         } else if entries.is_empty() {
             let open = if line.ends_with('\n') { "" } else { ending };
-            line.push_str(&format!("{open}{indent}  length: {cut:.3} m{ending}"));
+            line.push_str(&format!("{open}{indent}  length: {cut_text}{ending}"));
         } else {
-            line.insert_str(0, &format!("{indent}length: {cut:.3} m{ending}"));
+            line.insert_str(0, &format!("{indent}length: {cut_text}{ending}"));
         }
-        let old_length_m = length.and_then(|e| e.node.text()).and_then(parse_length_m);
+        let old_length_m = declared_length_m(&cable.node);
         diffs.push(WirevizSyncDiff {
             cable: cable.key.clone(),
             old_length_m,
@@ -1003,6 +1088,63 @@ connections:
         assert!(of("[A: 1, W: 1]").contains("not a connector"));
         let odd = read("cables:\n  W: {wirecount: 4000000000, gauge: fat, length: far}\n");
         assert_eq!((odd.warnings.len(), odd.netlist.cables["W"].wirecount), (3, 1));
+    }
+
+    #[test]
+    fn numbers_alone_are_in_the_files_units() {
+        let cable = |body: &str| read(&format!("cables:\n  W: {{{body}}}\n")).netlist.cables["W"].clone();
+        assert_eq!(cable("gauge: 0.25").gauge, WireGauge::Mm2(0.25));
+        assert_eq!(cable("gauge: 10").gauge, WireGauge::Mm2(10.0));
+        assert_eq!(cable("gauge: 22, gauge_unit: AWG").gauge, WireGauge::Awg(22));
+        assert_eq!(cable("gauge: 22 AWG, gauge_unit: mm2").gauge, WireGauge::Awg(22));
+        assert_eq!(cable("length: 250, length_unit: mm").declared_length_m, Some(0.25));
+        assert_eq!(cable("length: 2 m, length_unit: mm").declared_length_m, Some(2.0));
+        let text = "cables:\n  W:\n    length: 250\n    length_unit: mm\n";
+        let sync = sync_wireviz_lengths(text, &lengths([("W", 0.3)]), &BTreeMap::new()).unwrap();
+        assert!((sync.diffs[0].delta_mm - 50.0).abs() < 1e-9);
+        assert_eq!(read(&sync.text).netlist.cables["W"].declared_length_m, Some(0.3));
+    }
+
+    #[test]
+    fn colors_and_counts_fit_each_other() {
+        let colors = |body: &str| {
+            let net = read(&format!("cables:\n  W: {{{body}}}\n")).netlist;
+            net.cables["W"].wires.iter().map(|w| w.color.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(colors("wirecount: 4, colors: [RD, BK]"), ["RD", "BK", "RD", "BK"]);
+        assert_eq!(colors("wirecount: 1, colors: [RD, BK]"), ["RD"]);
+        assert_eq!(colors("colors: [RD, BK]"), ["RD", "BK"]);
+        let many = |n: usize| vec!["1"; n].join(", ");
+        let listed = |n: usize| read(&format!("connectors:\n  X: {{pins: [{0}]}}\ncables:\n  W: {{colors: [{0}]}}\n", many(n)));
+        assert_eq!(listed(1024).warnings, []);
+        let over = listed(1025);
+        assert_eq!((over.warnings.len(), over.netlist.connectors.len(), over.netlist.cables.len()), (2, 0, 0));
+    }
+
+    #[test]
+    fn compact_json_and_escapes_are_read() {
+        let net = read(r#"{"cables":{"W":{"wirecount":2,"type":"\u0041\x42 \U0001F600","notes":"a:b"}}}"#).netlist;
+        let cable = &net.cables["W"];
+        assert_eq!((cable.wirecount, cable.cable_type.as_str(), cable.notes.as_str()), (2, "AB 😀", "a:b"));
+        for bad in [r"\q", r"\u12", r"\uD800", r"\x+1"] {
+            let error = parse_wireviz_yaml(&format!("a: 1\nb: \"{bad}\"\n")).unwrap_err();
+            assert_eq!(error.line, 2, "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_length_over_several_lines_goes_as_a_whole() {
+        for value in [" |\n      0.5 m\n", " >-\n      0.5\n      m\n", "\n      0.5 m\n", " 0.5\n      m\n", " \"0.5\n      m\"\n"] {
+            let text = format!("cables:\n  W:\n    length:{value}\n    # kept\n    gauge: 22 AWG\n");
+            let sync = sync_wireviz_lengths(&text, &lengths([("W", 0.7104)]), &BTreeMap::new()).unwrap();
+            assert_eq!(sync.text, "cables:\n  W:\n    length: 0.7104 m\n\n    # kept\n    gauge: 22 AWG\n", "{value:?}");
+            assert!((sync.diffs[0].delta_mm - 210.4).abs() < 1e-6);
+            let again = sync_wireviz_lengths(&sync.text, &lengths([("W", 0.7104)]), &BTreeMap::new()).unwrap();
+            assert_eq!((again.text, again.diffs[0].delta_mm), (sync.text, 0.0));
+        }
+        let text = "cables:\n  W:\n    length:\n      0.5 m # by hand\n";
+        let sync = sync_wireviz_lengths(text, &lengths([("W", 0.7)]), &BTreeMap::new()).unwrap();
+        assert_eq!((sync.text.as_str(), sync.not_written), (text, vec!["W".to_string()]));
     }
 
     #[test]

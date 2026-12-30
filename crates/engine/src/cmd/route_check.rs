@@ -20,7 +20,7 @@ use solidcraft_feature_route::shape::{
     shape_with_wall,
 };
 use solidcraft_feature_route::{
-    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
+    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Sharp, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
 };
 use solidcraft_geom::mesh_distance::TriangleSet;
 
@@ -510,26 +510,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut solved_requested: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
     let mut solved_reached: Vec<Vec<(u64, Vec<f64>)>> = Vec::new();
     let mut supports = Vec::new();
-    let drc_route_ids: Vec<u64> = params
-        .drc
-        .as_ref()
-        .map(|drc_p| {
-            if drc_p.whole_harness.unwrap_or(true) || saved.is_none() {
-                s.doc.cable_routes.iter().map(|r| r.id).collect()
-            } else if let Some(r) = saved {
-                let mut ids = vec![r.id];
-                ids.extend(s.doc.route_ancestors(r).into_iter().map(|(pid, _)| pid));
-                ids.extend(s.doc.route_descendants(r.id));
-                ids.sort_unstable();
-                ids.dedup();
-                ids
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap_or_default();
-    let mut drc_clearance_hits = Vec::new();
-    let mut drc_unchecked = Vec::new();
+    let mut drc = params.drc.as_ref().map(|given| super::harness::PoseDrc::new(&t, saved, given, cmd)).transpose()?;
     for k in 0..n {
         // A current-pose check reads the placed parts directly. Even an empty drive
         // would solve the joints again and could move them before the measurement.
@@ -585,21 +566,12 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     .zip(&at)
                     .map(|(a, &p)| (p, a.direction.and_then(|d| mat_of(&a.occurrence).map(|m| super::routes::turned(&m, d)))))
                     .collect();
-                let eval = solidcraft_doc::evaluate_route_subspan(
-                    &t.doc,
-                    route,
-                    &saved_effective,
-                    0..=saved_effective.len().saturating_sub(1),
-                    &placed,
-                    &bt,
-                    &mat_of,
-                    None,
-                );
+                let eval = solidcraft_doc::evaluate_route(&t.doc, route, &saved_effective, &placed, &bt, &mat_of, None, Sharp::Kept);
                 spline_routed_mm.push(eval.as_ref().ok().map(solidcraft_doc::EvaluatedRoutePath::total_length_mm));
-                spline_stations.push(eval.ok().and_then(|e| e.anchor_stations));
+                spline_stations.push(eval.ok().map(|e| e.anchor_stations));
             }
             for other in &mut harness {
-                if !t.doc.route_uses_spline(other.route, &other.effective) {
+                if !other.uses_spline {
                     other.spline_stations.push(None);
                     continue;
                 }
@@ -610,18 +582,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                         .zip(pts)
                         .map(|(a, &p)| (p, a.direction.and_then(|d| mat_of(&a.occurrence).map(|m| super::routes::turned(&m, d)))))
                         .collect();
-                    solidcraft_doc::evaluate_route_subspan(
-                        &t.doc,
-                        other.route,
-                        &other.effective,
-                        0..=other.effective.len().saturating_sub(1),
-                        &placed,
-                        &bt,
-                        &mat_of,
-                        None,
-                    )
-                    .ok()
-                    .and_then(|e| e.anchor_stations)
+                    solidcraft_doc::evaluate_route(&t.doc, other.route, &other.effective, &placed, &bt, &mat_of, None, Sharp::Kept)
+                        .ok()
+                        .map(|e| e.anchor_stations)
                 });
                 other.spline_stations.push(stations);
             }
@@ -694,15 +657,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             sampled_normals.push(normals);
         }
-        if let Some(drc_p) = &params.drc
-            && drc_p.check_clearance
-        {
-            if !params.current_pose {
+        if let Some(drc) = &mut drc {
+            if drc.checks_clearance() && !params.current_pose {
                 t.evaluate_in_place();
             }
-            let hits =
-                super::harness::exact_brep_clearance_hits(&t, &drc_route_ids, drc_p.clearance_mm.unwrap_or(0.0).max(0.0), k, &mut drc_unchecked)?;
-            drc_clearance_hits.extend(hits);
+            drc.check_pose(&t, k)?;
         }
         sampled.push(at);
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
@@ -810,24 +769,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
-    let drc = params
-        .drc
-        .as_ref()
-        .map(|drc_p| {
-            let mut nom = s.scratch();
-            nom.clear_pending_moves();
-            super::harness::evaluate_route_drc(
-                &nom,
-                saved.map(|r| r.id),
-                drc_p,
-                sampled.len(),
-                max_delta_l_pct,
-                drc_clearance_hits,
-                drc_unchecked,
-                cmd,
-            )
-        })
-        .transpose()?;
+    let drc = drc.map(|drc| drc.report(max_delta_l_pct));
 
     super::typed_reply(
         cmd,
@@ -872,6 +814,8 @@ struct HarnessRoute<'a> {
     corners: Option<Vec<(usize, f64)>>,
     /// Its anchors at each pose, or `None` where one is broken.
     poses: Vec<Option<Vec<Vec3>>>,
+    /// Whether it is laid as a spline, so that a pose without stations has no length to give.
+    uses_spline: bool,
     /// Cumulative spline arc-length stations at each pose when laid as a spline.
     spline_stations: Vec<Option<Vec<f64>>>,
 }
@@ -884,7 +828,8 @@ impl<'a> HarnessRoute<'a> {
         let read = |route: &'a CableRoute| {
             let effective = s.doc.route_effective_anchors(route).unwrap_or_default();
             let corners = Bends::saved(&effective, None, &route.name, cmd).ok().map(|bends| bends.corners);
-            HarnessRoute { route, effective, corners, poses: Vec::new(), spline_stations: Vec::new() }
+            let uses_spline = s.doc.route_uses_spline(route, &effective);
+            HarnessRoute { route, effective, corners, poses: Vec::new(), uses_spline, spline_stations: Vec::new() }
         };
         ids.into_iter().filter_map(|id| s.doc.cable_route(id)).map(read).collect()
     }
@@ -892,8 +837,8 @@ impl<'a> HarnessRoute<'a> {
     /// How much of its cable runs up to its anchor `up_to` at sample `k`, in mm; `None` where it
     /// cannot be laid there, or its set lengths do not reach.
     fn prefix_mm(&self, k: usize, up_to: usize, cmd: &str) -> Option<f64> {
-        if let Some(len) = self.spline_stations.get(k).and_then(|s| s.as_ref()).and_then(|s| s.get(up_to).copied()) {
-            return Some(len);
+        if self.uses_spline && up_to > 0 {
+            return self.spline_stations.get(k)?.as_ref()?.get(up_to).copied();
         }
         let (corners, pose) = (self.corners.as_ref()?, self.poses.get(k)?.as_ref()?);
         if let Some(lengths) = &self.route.lengths {
@@ -927,6 +872,7 @@ fn branch_check_reply(
 ) -> Option<RouteBranchCheck> {
     let from = super::routes::branch_parent(s, route);
     let branches = super::routes::branch_children(s, route);
+    let uses_spline = s.doc.route_uses_spline(route, effective);
     if from.is_none() && branches.is_empty() {
         return None;
     }
@@ -940,8 +886,8 @@ fn branch_check_reply(
         if id != route.id {
             return other(id)?.prefix_mm(k, split, cmd);
         }
-        if let Some(len) = spline_stations.get(k).and_then(|s| s.as_ref()).and_then(|s| s.get(split).copied()) {
-            return Some(len);
+        if uses_spline {
+            return spline_stations.get(k)?.as_ref()?.get(split).copied();
         }
         let whole = routed_mm.get(k).copied().flatten()?;
         if split + 1 == effective.len() {

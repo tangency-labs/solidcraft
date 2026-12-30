@@ -31,9 +31,18 @@ fn occurrence_and_point_required(schema: &mut Schema) {
     require(schema, "point");
 }
 
-/// Where an anchor sits: a point on a part, or a saved port or clip.
+/// Where an anchor sits: a point on a part, or a saved port or clip, and never parts of two.
 fn anchor_place(schema: &mut Schema) {
-    schema.insert("oneOf".into(), json!([{"required": ["occurrence", "point"]}, {"required": ["port"]}, {"required": ["clip"]}]));
+    let either = |a: &str, b: &str| json!({"anyOf": [{"required": [a]}, {"required": [b]}]});
+    let (on_part, held) = (either("occurrence", "point"), either("port", "clip"));
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["occurrence", "point"], "not": held},
+            {"required": ["port"], "not": on_part},
+            {"required": ["clip"], "not": on_part},
+        ]),
+    );
 }
 
 /// `route`: an id or a name, with the handler's message for anything else, `null` included.

@@ -8,20 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::Aabb3;
-use cad_geom::path::PathSpan;
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::ports::{AnchorOn, ClipKind as DocClipKind, PortKind};
 use solidcraft_doc::routes::{
-    CableRoute, RouteAnchor, SavedConnectorMate, SavedContactPlating, SavedHarnessMetadata, SavedLogicalCable, SavedLogicalConnector,
+    CableRoute, RouteAnchor, RouteLay, SavedConnectorMate, SavedContactPlating, SavedHarnessMetadata, SavedLogicalCable, SavedLogicalConnector,
     SavedLogicalWire, SavedNetConnection, SavedNetlist,
 };
+use solidcraft_feature_route::Sharp;
 use solidcraft_feature_route::auto_route::{
     AutoRouteRequest, BoxObstacles, ClipGate, Hold, PortExit, RelaxNode, RelaxOptions, RelaxSegment, RouteEnd, RouteSettings, find_route,
     relax_harness,
 };
 use solidcraft_feature_route::build_guide::{BuildGuideContext, build_guide};
-use solidcraft_feature_route::bundle::{BundleSizing, ConductorSpec, bundle_sizing, required_bend_radius_mm};
+use solidcraft_feature_route::bundle::{BundleLay, BundleSizing, ConductorSpec, bundle_sizing, required_bend_radius_mm};
 use solidcraft_feature_route::drc::{ClipPlacement, ContactLimits, DrcContext, DrcOptions, DrcRule, Keepout, check_harness};
 use solidcraft_feature_route::harness::{ClipKind as RouteClipKind, ClipStation, Harness, HarnessNode, HarnessSegment, NodeKind};
 use solidcraft_feature_route::nailboard::{NailboardOptions, SheetOptions, SheetSize, flatten_harness, nailboard_sheet, nailboard_warnings};
@@ -44,7 +44,7 @@ use crate::schema::route_check::{RouteDrcClearanceHit, RouteDrcFinding, RouteDrc
 use crate::{Result, Session, Vec3};
 
 use super::ports::{clip_index, port_index};
-use super::route_check::{Bends, radius};
+use super::route_check::radius;
 use super::routes::{
     CableJunctions, Host, anchor_at, carried_splits, combine_effective_anchors, exact_anchor_path, one_place_each, parse_lay, parse_sheath,
     parse_wires, placeless, route_id, shown_direction, turned,
@@ -179,6 +179,9 @@ fn model_obstacles(s: &Session, ignore_bodies: &[String], ignore_clips: &BTreeSe
 /// beside it.
 pub(super) struct BuiltHarness {
     pub harness: Harness,
+    /// The length of each wire's own path, turns and fans and all, by its id; none for a wire
+    /// that cannot be laid in every bundle it runs through.
+    pub wire_lengths_mm: BTreeMap<String, f64>,
     pub bom_segments: Vec<BomSegmentInput>,
     pub clip_placements: Vec<ClipPlacement>,
     pub clip_kinds: BTreeMap<String, RouteClipKind>,
@@ -203,6 +206,8 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
     let mut contact_limits: BTreeMap<String, ContactLimits> = BTreeMap::new();
     let mut port_internal_mm: BTreeMap<String, f64> = BTreeMap::new();
     let mut unlaid: Vec<(String, String)> = Vec::new();
+    // The length of each conductor in each segment, by the segment's and the wire's ids.
+    let mut conductor_mm: BTreeMap<(String, String), f64> = BTreeMap::new();
 
     // Register all healthy saved ports as nodes and populate contact limits / connector metadata.
     for port in &doc.ports {
@@ -311,16 +316,55 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
         let multi = cuts.len() > 2;
         let span_conductors = doc.route_span_conductors(route);
         let covering = route.sheath.as_ref().map(|sh| sh.to_covering_spec());
-        let bends = Bends::saved(&effective, None, &route.name, cmd).ok();
-        let body_corner_radius = doc.features.iter().find_map(|f| match f.kind {
-            FeatureKind::CableBody { route: rid, corner_radius } if !f.suppressed && rid == route.id => corner_radius,
-            _ => None,
+        // The route's cable, laid once as its Cable feature lays it (as the anchors alone say where it
+        // has none) and cut at its splits. A route that cannot be laid is left out and says why: a
+        // line in its place would have lengths the cable does not.
+        let has_body = doc.features.iter().any(|f| !f.suppressed && matches!(f.kind, FeatureKind::CableBody { route: rid, .. } if rid == route.id));
+        let corner = if has_body {
+            solidcraft_doc::route_body_corner(doc, route, &effective, &span_conductors, doc.cable_corner_radius(route.id))
+        } else {
+            None
+        };
+        let laid = solidcraft_doc::evaluate_route(doc, route, &effective, &placed, &branch_tangents, &mat_of, corner, Sharp::Kept).and_then(|path| {
+            let mut parts = Vec::with_capacity(cuts.len());
+            for (k, pair) in cuts.windows(2).enumerate() {
+                let &[start_i, end_i] = pair else { continue };
+                let Some((from, to)) = path.stations(start_i, end_i) else { continue };
+                // Anchors at one point have no cable between them.
+                if to - from > 1e-6 {
+                    parts.push((k, start_i, end_i, from, to, path.between(start_i, end_i)?));
+                }
+            }
+            Ok((path, parts))
         });
-        let uses_spline = doc.route_uses_spline(route, &effective);
+        let (path, parts) = match laid {
+            Ok(laid) => laid,
+            Err(why) => {
+                unlaid.push((route.name.clone(), why.to_string()));
+                continue;
+            }
+        };
+        let seg_id_of = |k: usize| if multi { format!("R{}_{}", route.id, k) } else { format!("R{}", route.id) };
+        let sheath = route.sheath.as_ref().map(|sh| sh.to_sheath_spec());
+        // The length of each conductor in each of the route's parts, turns and fans and all. A
+        // bundle whose conductors cannot be laid has its centreline's.
+        let places = solidcraft_doc::route_split_places(doc, route, &mat_of);
+        for span in &span_conductors {
+            let Ok(bundle) = solidcraft_doc::laid_route_span(doc, route, &effective, &path, span, &places, &mat_of) else { continue };
+            let Some((span_from, span_to)) = path.stations(span.start_anchor, span.end_anchor) else { continue };
+            for (i, (spec, wire)) in span.conductors.iter().zip(&bundle.wires).enumerate() {
+                let wire_id = if route.wires.is_empty() { spec.wire_id.clone() } else { format!("{}:{}", route.name, i + 1) };
+                for &(k, start_i, end_i, from, to, _) in &parts {
+                    if span.start_anchor <= start_i && span.end_anchor >= end_i {
+                        let share = (to - from) / (span_to - span_from);
+                        conductor_mm.insert((seg_id_of(k), wire_id.clone()), wire.length_mm * share);
+                    }
+                }
+            }
+        }
 
-        for (k, pair) in cuts.windows(2).enumerate() {
-            let [start_i, end_i] = [pair[0], pair[1]];
-            let seg_id = if multi { format!("R{}_{}", route.id, k) } else { format!("R{}", route.id) };
+        for (k, start_i, end_i, from_mm, to_mm, spans) in parts {
+            let seg_id = seg_id_of(k);
             let from_id = doc.route_anchor_node_id(route, &effective, start_i);
             let to_id = doc.route_anchor_node_id(route, &effective, end_i);
 
@@ -343,60 +387,12 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
                 nodes.insert(nid.to_string(), HarnessNode { id: nid.to_string(), position: pts[idx], kind });
             }
 
-            // This sub-span's path: exact smooth C¹ tangent spline when `route_uses_spline`, else
-            // rounding the corners the route rounds and those its Cable feature's `corner_radius`
-            // does — matching `eval_cable_body` 1:1.
-            let (spans, spline_stations): (Vec<PathSpan>, Option<Vec<f64>>) = if uses_spline {
-                match solidcraft_doc::evaluate_route_subspan(
-                    doc,
-                    route,
-                    &effective,
-                    start_i..=end_i,
-                    &placed,
-                    &branch_tangents,
-                    &mat_of,
-                    body_corner_radius,
-                ) {
-                    Ok(eval) => (eval.spans, eval.anchor_stations),
-                    Err(_) => {
-                        let sub_pts = &pts[start_i..=end_i];
-                        let fb = sub_pts
-                            .windows(2)
-                            .filter(|w| PathSpan::Line { a: w[0], b: w[1] }.length().unwrap_or(0.0) > 1e-6)
-                            .map(|w| PathSpan::Line { a: w[0], b: w[1] })
-                            .collect();
-                        (fb, None)
-                    }
-                }
-            } else {
-                let sub_pts = &pts[start_i..=end_i];
-                let explicit_corners: Vec<(usize, f64)> = bends
-                    .as_ref()
-                    .map(|b| b.corners.iter().filter(|&&(c, _)| c > start_i && c < end_i).map(|&(c, r)| (c - start_i, r)).collect())
-                    .unwrap_or_default();
-                let sub_corners: Vec<(usize, f64)> = match body_corner_radius {
-                    Some(cr) => solidcraft_feature_route::body_corners(sub_pts, &explicit_corners, cr).map(|(c, _)| c).unwrap_or(explicit_corners),
-                    None => explicit_corners,
-                };
-                let sp = solidcraft_feature_route::laid_arcs(sub_pts, &sub_corners).unwrap_or_else(|_| {
-                    sub_pts
-                        .windows(2)
-                        .filter(|w| PathSpan::Line { a: w[0], b: w[1] }.length().unwrap_or(0.0) > 1e-6)
-                        .map(|w| PathSpan::Line { a: w[0], b: w[1] })
-                        .collect()
-                });
-                (sp, None)
-            };
-            if spans.is_empty() {
-                continue;
-            }
             // The wires a route lists itself run its whole length, past every branch split.
-            let active_conds: Vec<ConductorSpec> = span_conductors
-                .iter()
-                .find(|sp| sp.start_anchor <= start_i && sp.end_anchor >= end_i)
-                .map(|sp| sp.conductors.clone())
-                .unwrap_or_default();
-            let sizing: BundleSizing = bundle_sizing(&active_conds, covering.as_ref(), route.od).unwrap_or(BundleSizing {
+            let active = span_conductors.iter().find(|sp| sp.start_anchor <= start_i && sp.end_anchor >= end_i);
+            let active_conds: &[ConductorSpec] = active.map_or(&[], |sp| &sp.conductors);
+            let hints: Vec<&str> = active.into_iter().flat_map(|sp| &sp.cable_hints).map(String::as_str).collect();
+            let lay = route.lay.map_or(BundleLay::Auto, RouteLay::to_bundle_lay).resolve(active_conds.len(), &hints, covering.is_some());
+            let sizing: BundleSizing = bundle_sizing(active_conds, lay, covering.as_ref(), route.od).unwrap_or(BundleSizing {
                 wire_count: active_conds.len(),
                 core_od_mm: route.od.unwrap_or(4.0),
                 bundle_od_mm: route.od.unwrap_or(4.0),
@@ -409,12 +405,8 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
             seg.is_dynamic = route.is_dynamic;
 
             // Record intermediate clips along this sub-span as ClipStations + ClipPlacements.
-            let mut acc_mm = 0.0;
             for idx in start_i..=end_i {
-                if idx > start_i {
-                    acc_mm += PathSpan::Line { a: pts[idx - 1], b: pts[idx] }.length().unwrap_or(0.0);
-                }
-                let station_mm = spline_stations.as_ref().and_then(|st| st.get(idx - start_i).copied()).unwrap_or(acc_mm);
+                let station_mm = path.anchor_stations.get(idx).map_or(0.0, |at| at - from_mm);
                 if let Some(AnchorOn::Clip { id, .. }) = effective[idx].on
                     && let Some(clip) = doc.route_clip(id)
                 {
@@ -456,28 +448,32 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
             if synthesize_explicit && !route.wires.is_empty() && end_i == last {
                 let start_i = 0;
                 let from_id = doc.route_anchor_node_id(route, &effective, start_i);
-                let start_refdes = match effective[start_i].on {
-                    Some(AnchorOn::Port(pid)) => doc.port(pid).map(|p| p.name.clone()).unwrap_or_else(|| format!("{}_A", route.name)),
-                    _ => format!("{}_A", route.name),
+                // A split node takes the wires of every branch there, so it is one connector: the
+                // one the first of them made.
+                let refdes_at = |nid: &str, side: &str| match nodes.get(nid).map(|n| &n.kind) {
+                    Some(NodeKind::Port { refdes, .. }) => refdes.clone(),
+                    _ => format!("{}_{side}", route.name),
                 };
-                let end_refdes = match effective[end_i].on {
-                    Some(AnchorOn::Port(pid)) => doc.port(pid).map(|p| p.name.clone()).unwrap_or_else(|| format!("{}_B", route.name)),
-                    _ => format!("{}_B", route.name),
-                };
+                let start_refdes = refdes_at(&from_id, "A");
+                let end_refdes = refdes_at(&to_id, "B");
+                let wirecount = u32::try_from(route.wires.len()).unwrap_or(1);
                 // Ensure both endpoints are port nodes so wire assignment finds the path.
-                for (nid, refdes, at_idx) in [(&from_id, &start_refdes, start_i), (&to_id, &end_refdes, end_i)] {
+                for (nid, refdes, at_idx, other) in [(&from_id, &start_refdes, start_i, end_i), (&to_id, &end_refdes, end_i, start_i)] {
+                    let on_port = matches!(effective[at_idx].on, Some(AnchorOn::Port(_)));
                     if let Some(n) = nodes.get_mut(nid)
                         && !matches!(n.kind, NodeKind::Port { .. })
                     {
-                        let other = if at_idx == start_i { pts[end_i] } else { pts[start_i] };
-                        let dir = cad_geom::vector::unit((other - pts[at_idx]).into()).map(Vec3::from).unwrap_or(Vec3::X);
-                        n.kind = NodeKind::Port { refdes: refdes.clone(), exit: dir, stub_mm: 8.0, pad_normal: None };
+                        let exit = cad_geom::vector::direction_between(pts[at_idx].into(), pts[other].into()).map_or(Vec3::X, Vec3::from);
+                        n.kind = NodeKind::Port { refdes: refdes.clone(), exit, stub_mm: 8.0, pad_normal: None };
                     }
-                    netlist.connectors.entry(refdes.clone()).or_insert_with(|| {
+                    let made = netlist.connectors.entry(refdes.clone()).or_insert_with(|| {
                         let mut c = LogicalConnector { refdes: refdes.clone(), ..LogicalConnector::default() };
-                        c.meta.pincount = u32::try_from(route.wires.len()).unwrap_or(1);
+                        c.meta.pincount = wirecount;
                         c
                     });
+                    if !on_port {
+                        made.meta.pincount = made.meta.pincount.max(wirecount);
+                    }
                 }
                 let cable_id = route.name.clone();
                 let first_gauge = route.wires.first().and_then(|w| WireGauge::parse(&w.gauge)).unwrap_or_default();
@@ -528,14 +524,33 @@ pub(super) fn build_document_harness(s: &Session, route_ids: &[u64], shown: bool
                 core_od_mm: seg.sizing.core_od_mm,
                 bundle_od_mm: seg.sizing.bundle_od_mm,
                 covering: covering.clone(),
+                covered_length_mm: sheath.as_ref().and_then(|sh| sh.within(from_mm, to_mm, path.total_length_mm()).covered_mm(to_mm - from_mm)),
             });
             segments.push(seg);
         }
     }
 
-    let harness = Harness::new(nodes.into_values().collect(), segments, netlist).map_err(|e| bad(cmd, e.to_string()))?;
+    // Every wire runs the way the design's bodies lay it: worked out over all of its routes, not over
+    // the ones chosen here.
+    let nodes = nodes.into_values().collect();
+    let harness = match doc.route_wiring().filter(|_| !synthesize_explicit) {
+        Some(wiring) => Harness::assigned(nodes, segments, netlist, wiring.assignment),
+        None => Harness::new(nodes, segments, netlist),
+    }
+    .map_err(|e| bad(cmd, e.to_string()))?;
+    let wire_lengths_mm = harness
+        .assignment
+        .routed
+        .iter()
+        .filter_map(|wire| {
+            let id = wire.wire_id();
+            let length = wire.segment_ids.iter().map(|seg| conductor_mm.get(&(seg.clone(), id.clone())).copied()).sum::<Option<f64>>()?;
+            Some((id, length))
+        })
+        .collect();
     Ok(BuiltHarness {
         harness,
+        wire_lengths_mm,
         bom_segments,
         clip_placements: clip_placements.into_values().collect(),
         clip_kinds,
@@ -660,24 +675,26 @@ pub(super) fn exact_brep_clearance_hits(
                 _ if clearance_mm > 1e-6 => {
                     let fa: Vec<usize> = (0..cb.body.face_count()).collect();
                     let fb: Vec<usize> = (0..other.body.face_count()).collect();
-                    if let Ok(Some(dist)) = solidcraft_kernel::faces_closest(&cb.body, &fa, &other.body, &fb)
-                        && dist.distance < clearance_mm - 1e-6
+                    let Ok(Some(dist)) = solidcraft_kernel::faces_closest(&cb.body, &fa, &other.body, &fb) else {
+                        skip(&cb.name, Some(&other.name), format!("the clearance to `{}` could not be measured", other.name));
+                        continue;
+                    };
+                    if dist.distance >= clearance_mm - 1e-6
+                        || (!undone && junctions.why_near(&cb.name, &other.name, dist.from.into(), dist.to.into(), dist.distance).is_some())
                     {
-                        if !undone && junctions.why_near(&cb.name, &other.name, dist.from.into(), dist.to.into(), dist.distance).is_some() {
-                            continue;
-                        }
-                        hits.push(RouteDrcClearanceHit {
-                            sample,
-                            cable_body: cb.name.clone(),
-                            other_body: other.name.clone(),
-                            volume_mm3: None,
-                            distance_mm: Some(dist.distance),
-                            message: format!(
-                                "cable body `{}` passes {:.2} mm from `{}` (required clearance {:.2} mm)",
-                                cb.name, dist.distance, other.name, clearance_mm
-                            ),
-                        });
+                        continue;
                     }
+                    hits.push(RouteDrcClearanceHit {
+                        sample,
+                        cable_body: cb.name.clone(),
+                        other_body: other.name.clone(),
+                        volume_mm3: None,
+                        distance_mm: Some(dist.distance),
+                        message: format!(
+                            "cable body `{}` passes {:.2} mm from `{}` (required clearance {:.2} mm)",
+                            cb.name, dist.distance, other.name, clearance_mm
+                        ),
+                    });
                 }
                 _ => {}
             }
@@ -686,91 +703,159 @@ pub(super) fn exact_brep_clearance_hits(
     Ok(hits)
 }
 
-/// Evaluate full harness DRC for `route.check` across one or more poses.
-pub(super) fn evaluate_route_drc(
-    t: &Session,
-    checked_route_id: Option<u64>,
-    drc: &RouteDrcParams,
-    poses_checked: usize,
-    max_delta_l_pct: Option<f64>,
-    extra_clearance_hits: Vec<RouteDrcClearanceHit>,
-    mut unchecked: Vec<RouteDrcUnchecked>,
-    cmd: &str,
-) -> Result<RouteDrcReport> {
-    let whole = drc.whole_harness.unwrap_or(true);
-    let route_ids: Vec<u64> = if whole || checked_route_id.is_none() {
-        t.doc.cable_routes.iter().map(|r| r.id).collect()
-    } else if let Some(id) = checked_route_id {
-        let mut ids = vec![id];
-        if let Some(r) = t.doc.cable_route(id) {
-            ids.extend(t.doc.route_ancestors(r).into_iter().map(|(pid, _)| pid));
-        }
-        ids.extend(t.doc.route_descendants(id));
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    } else {
-        Vec::new()
-    };
+/// The harness DRC of `route.check`: every rule read at each pose the motion takes, and reported
+/// as it is worst.
+pub(super) struct PoseDrc<'a> {
+    drc: &'a RouteDrcParams,
+    cmd: &'a str,
+    route_ids: Vec<u64>,
+    options: DrcOptions,
+    keepouts: Vec<Keepout>,
+    envelope: Option<Aabb3>,
+    /// What each rule found of each group of items, from the pose where it is broken worst, in the
+    /// order they were first found.
+    found: Vec<Vec<RouteDrcFinding>>,
+    /// Where in `found` the findings of a rule and its items are.
+    places: BTreeMap<(String, Vec<String>), usize>,
+    clearance_hits: Vec<RouteDrcClearanceHit>,
+    unchecked: Vec<RouteDrcUnchecked>,
+    poses: usize,
+}
 
-    let built = build_document_harness(t, &route_ids, false, 0.05, cmd)?;
-    for (item, reason) in built.unlaid {
-        unchecked.push(RouteDrcUnchecked { item, other: None, reason });
-    }
-    let mut options = DrcOptions::default();
-    if let Some(gap) = drc.min_emi_gap_mm {
-        options.min_emi_gap_mm = gap;
-    }
-    if let Some(span) = drc.max_unsupported_mm {
-        options.max_unsupported_mm = span;
-    }
-    for name in &drc.skip {
-        let Some(rule) = parse_drc_rule(name) else {
-            return Err(bad(cmd, format!("unknown DRC rule `{name}` in `drc.skip`")));
+/// How far the worst of `findings` is past its limit, whichever side of it that is.
+fn past_limit(findings: &[RouteDrcFinding]) -> f64 {
+    findings.iter().map(|f| (f.measured - f.limit).abs()).fold(0.0, f64::max)
+}
+
+impl<'a> PoseDrc<'a> {
+    /// The check `drc` asks for of the harness `checked` is in, or of the whole design.
+    pub(super) fn new(s: &Session, checked: Option<&CableRoute>, drc: &'a RouteDrcParams, cmd: &'a str) -> Result<Self> {
+        let route_ids: Vec<u64> = match checked {
+            Some(route) if !drc.whole_harness.unwrap_or(true) => {
+                let mut ids = vec![route.id];
+                ids.extend(s.doc.route_ancestors(route).into_iter().map(|(id, _)| id));
+                ids.extend(s.doc.route_descendants(route.id));
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+            _ => s.doc.cable_routes.iter().map(|r| r.id).collect(),
         };
-        options.skip.insert(rule);
-    }
-    let keepouts = drc
-        .keepout_zones
-        .iter()
-        .enumerate()
-        .map(|(i, z)| {
-            let name = z.name.clone().unwrap_or_else(|| format!("keepout_{}", i + 1));
-            Ok(Keepout { name: name.clone(), bounds: parse_box(z, &name, cmd)?, reason: z.reason.clone() })
+        let mut options = DrcOptions::default();
+        if let Some(gap) = drc.min_emi_gap_mm {
+            options.min_emi_gap_mm = gap;
+        }
+        if let Some(span) = drc.max_unsupported_mm {
+            options.max_unsupported_mm = span;
+        }
+        for name in &drc.skip {
+            let Some(rule) = parse_drc_rule(name) else {
+                return Err(bad(cmd, format!("unknown DRC rule `{name}` in `drc.skip`")));
+            };
+            options.skip.insert(rule);
+        }
+        let keepouts = drc
+            .keepout_zones
+            .iter()
+            .enumerate()
+            .map(|(i, z)| {
+                let name = z.name.clone().unwrap_or_else(|| format!("keepout_{}", i + 1));
+                Ok(Keepout { name: name.clone(), bounds: parse_box(z, &name, cmd)?, reason: z.reason.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let envelope = drc.keep_inside_bounds.as_ref().map(|b| parse_box(b, "keep_inside_bounds", cmd)).transpose()?;
+        Ok(Self {
+            drc,
+            cmd,
+            route_ids,
+            options,
+            keepouts,
+            envelope,
+            found: Vec::new(),
+            places: BTreeMap::new(),
+            clearance_hits: Vec::new(),
+            unchecked: Vec::new(),
+            poses: 0,
         })
-        .collect::<Result<Vec<_>>>()?;
-    let envelope = drc.keep_inside_bounds.as_ref().map(|b| parse_box(b, "keep_inside_bounds", cmd)).transpose()?;
-    let context =
-        DrcContext { contacts: built.contact_limits, loads_a: drc.loads_a.clone(), keepouts, envelope, clips: built.clip_placements, options };
-    let report = check_harness(&built.harness, &context).map_err(|e| bad(cmd, e.to_string()))?;
+    }
 
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let findings: Vec<RouteDrcFinding> = report
-        .findings
-        .into_iter()
-        .map(|f| {
-            let rule = f.rule.as_str().to_string();
-            *counts.entry(rule.clone()).or_insert(0) += 1;
-            RouteDrcFinding {
-                rule,
+    /// Whether it reads the bodies, which then have to be built at each pose.
+    pub(super) fn checks_clearance(&self) -> bool {
+        self.drc.check_clearance
+    }
+
+    /// Check the harness as `t` places it, at sample `sample` of the motion.
+    pub(super) fn check_pose(&mut self, t: &Session, sample: usize) -> Result<()> {
+        self.poses += 1;
+        let built = build_document_harness(t, &self.route_ids, false, 0.05, self.cmd)?;
+        for (item, reason) in built.unlaid {
+            if !self.unchecked.iter().any(|u| u.item == item && u.other.is_none()) {
+                self.unchecked.push(RouteDrcUnchecked { item, other: None, reason });
+            }
+        }
+        let context = DrcContext {
+            contacts: built.contact_limits,
+            loads_a: self.drc.loads_a.clone(),
+            keepouts: self.keepouts.clone(),
+            envelope: self.envelope,
+            clips: built.clip_placements,
+            options: self.options.clone(),
+        };
+        let report = check_harness(&built.harness, &context).map_err(|e| bad(self.cmd, e.to_string()))?;
+        let mut here: Vec<Vec<RouteDrcFinding>> = Vec::new();
+        let mut at: BTreeMap<(String, Vec<String>), usize> = BTreeMap::new();
+        for f in report.findings {
+            let finding = RouteDrcFinding {
+                rule: f.rule.as_str().to_string(),
                 advisory: f.rule.is_advice(),
                 items: f.items,
                 measured: f.measured,
                 limit: f.limit,
                 at: f.at.map(<[f64; 3]>::from),
-                message: f.message,
+                message: if sample == 0 { f.message } else { format!("{} (at sample {sample})", f.message) },
+            };
+            let place = *at.entry((finding.rule.clone(), finding.items.clone())).or_insert(here.len());
+            match here.get_mut(place) {
+                Some(group) => group.push(finding),
+                None => here.push(vec![finding]),
             }
-        })
-        .collect();
-    let clearance_hits = if !extra_clearance_hits.is_empty() {
-        extra_clearance_hits
-    } else if drc.check_clearance {
-        exact_brep_clearance_hits(t, &route_ids, drc.clearance_mm.unwrap_or(0.0).max(0.0), 0, &mut unchecked)?
-    } else {
-        Vec::new()
-    };
-    let ok = findings.iter().all(|f| f.advisory) && clearance_hits.is_empty() && unchecked.is_empty();
-    Ok(RouteDrcReport { ok, findings, counts, clearance_hits, unchecked, poses_checked: poses_checked.max(1), max_delta_l_pct })
+        }
+        for group in here {
+            let Some(key) = group.first().map(|f| (f.rule.clone(), f.items.clone())) else { continue };
+            match self.places.get(&key).and_then(|&i| self.found.get_mut(i)) {
+                Some(worst) if past_limit(&group) > past_limit(worst) => *worst = group,
+                Some(_) => {}
+                None => {
+                    self.places.insert(key, self.found.len());
+                    self.found.push(group);
+                }
+            }
+        }
+        if self.drc.check_clearance {
+            let gap = self.drc.clearance_mm.unwrap_or(0.0).max(0.0);
+            self.clearance_hits.extend(exact_brep_clearance_hits(t, &self.route_ids, gap, sample, &mut self.unchecked)?);
+        }
+        Ok(())
+    }
+
+    /// What was found over the poses checked.
+    pub(super) fn report(self, max_delta_l_pct: Option<f64>) -> RouteDrcReport {
+        let findings: Vec<RouteDrcFinding> = self.found.into_iter().flatten().collect();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for f in &findings {
+            *counts.entry(f.rule.clone()).or_insert(0) += 1;
+        }
+        let ok = findings.iter().all(|f| f.advisory) && self.clearance_hits.is_empty() && self.unchecked.is_empty();
+        RouteDrcReport {
+            ok,
+            findings,
+            counts,
+            clearance_hits: self.clearance_hits,
+            unchecked: self.unchecked,
+            poses_checked: self.poses,
+            max_delta_l_pct,
+        }
+    }
 }
 
 // --- route.netlist.set / route.netlist.get -------------------------------------------------------
@@ -1175,7 +1260,11 @@ pub(super) fn auto_route_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Some(od) => od,
         None => {
             let specs: Vec<ConductorSpec> = wires.iter().map(|w| w.to_conductor_spec()).collect();
-            bundle_sizing(&specs, covering.as_ref(), saved_od).map_err(|e| bad(cmd, e.to_string()))?.bundle_od_mm
+            let hints: Vec<&str> = wires.iter().map(|w| w.id.as_str()).collect();
+            let lay = lay.map_or(BundleLay::Auto, RouteLay::to_bundle_lay);
+            bundle_sizing(&specs, lay.resolve(specs.len(), &hints, covering.is_some()), covering.as_ref(), saved_od)
+                .map_err(|e| bad(cmd, e.to_string()))?
+                .bundle_od_mm
         }
     };
     let clearance_mm = params.clearance_mm.unwrap_or(3.0);
@@ -1498,16 +1587,15 @@ pub(super) fn relax_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Lugs turned on their studs, read before anything is saved.
     let mut lugs_turned = Vec::new();
-    let mut turned_exits: Vec<(usize, Vec3)> = Vec::new();
+    let mut turned_exits: Vec<(u64, Vec3)> = Vec::new();
     for rnode in &relaxed.nodes {
         if rnode.turned_deg > 1e-3
             && let Some(&pid) = port_by_node.get(&rnode.id)
             && let Some(exit) = rnode.exit
-            && let Some(pidx) = s.doc.ports.iter().position(|p| p.id == pid)
+            && let Some(port) = s.doc.port(pid)
         {
-            let port = &s.doc.ports[pidx];
             let host = Host::shown(s, port.occurrence.clone(), cmd)?;
-            turned_exits.push((pidx, host.local_direction(exit.direction.into(), "`exit_dir`", cmd)?));
+            turned_exits.push((pid, host.local_direction(exit.direction.into(), "`exit_dir`", cmd)?));
             lugs_turned.push(RelaxedLugInfo { port: pid, name: port.name.clone(), turned_deg: rnode.turned_deg });
         }
     }
@@ -1567,8 +1655,15 @@ pub(super) fn relax_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             clearance_after_mm: rseg.after.clearance,
         });
     }
-    for (pidx, exit) in turned_exits {
-        s.doc_mut().ports[pidx].exit_dir = exit;
+    if !turned_exits.is_empty() {
+        // A turned lug moves every route on it, not only the eased ones.
+        super::ports::change(s, |doc| {
+            for (pid, exit) in turned_exits {
+                if let Some(port) = doc.ports.iter_mut().find(|p| p.id == pid) {
+                    port.exit_dir = exit;
+                }
+            }
+        });
     }
     for (mut route, carried) in eased {
         // A route eased before this one may have moved where it starts.
@@ -1622,7 +1717,7 @@ fn build_bom_for(
         &built.bom_segments,
         &built.port_internal_mm,
         round_mm,
-        &BTreeMap::new(),
+        &built.wire_lengths_mm,
     );
     Ok((built, bom))
 }

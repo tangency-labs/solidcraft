@@ -421,8 +421,8 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{
-    EvaluatedRoutePath, cable_centreline_now, document_branch_tangents, evaluate_route_subspan, installation_now, part_frame, route_branch_tangents,
-    solved_shape,
+    EvaluatedRoutePath, SplitPlaces, cable_centreline_now, document_branch_tangents, evaluate_route, installation_now, laid_route_span, part_frame,
+    route_body_corner, route_branch_tangents, route_split_places, solved_shape,
 };
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};

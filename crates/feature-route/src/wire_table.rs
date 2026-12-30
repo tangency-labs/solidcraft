@@ -8,7 +8,7 @@ use cad_geom::det::DetMath;
 /// Wire conductor gauge in either American Wire Gauge (AWG) or metric cross-section (mm²).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WireGauge {
-    /// American Wire Gauge (0..=32; smaller numbers are thicker).
+    /// American Wire Gauge (0..=36; smaller numbers are thicker).
     Awg(u8),
     /// Metric conductor cross-section in square millimetres.
     Mm2(f64),
@@ -64,7 +64,7 @@ impl WireGauge {
     /// Nearest standard AWG number for table lookup.
     pub fn nearest_awg(self) -> u8 {
         match self {
-            Self::Awg(a) => a.min(32),
+            Self::Awg(a) => a.min(36),
             Self::Mm2(area) => {
                 let mut best_awg = 22_u8;
                 let mut best_err = f64::INFINITY;
@@ -85,6 +85,14 @@ impl WireGauge {
         match self {
             Self::Awg(a) => format!("{a} AWG"),
             Self::Mm2(m) => format!("{m:.2} mm²"),
+        }
+    }
+
+    /// The gauge as text that [`WireGauge::parse`] reads back as the very same gauge.
+    pub fn exact_label(self) -> String {
+        match self {
+            Self::Awg(_) => self.display_label(),
+            Self::Mm2(m) => format!("{m} mm²"),
         }
     }
 }
@@ -351,6 +359,26 @@ pub const AWG_TABLE: &[WireRow] = &[
         ampacity_a: 0.50,
         strip_length_mm: 2.0,
     },
+    WireRow {
+        awg: 34,
+        area_mm2: 0.0201,
+        conductor_od_mm: 0.18,
+        silicone_od_mm: 0.62,
+        ptfe_od_mm: 0.46,
+        pvc_od_mm: 0.62,
+        ampacity_a: 0.30,
+        strip_length_mm: 1.8,
+    },
+    WireRow {
+        awg: 36,
+        area_mm2: 0.012_668,
+        conductor_od_mm: 0.14,
+        silicone_od_mm: 0.54,
+        ptfe_od_mm: 0.40,
+        pvc_od_mm: 0.54,
+        ampacity_a: 0.20,
+        strip_length_mm: 1.5,
+    },
 ];
 
 /// Look up an exact AWG row if present.
@@ -568,6 +596,10 @@ mod tests {
         assert_eq!(WireGauge::parse("0.75 mm2"), Some(WireGauge::Mm2(0.75)));
         assert_eq!(WireGauge::parse("1.5 mm²"), Some(WireGauge::Mm2(1.5)));
         assert_eq!(WireGauge::parse("bad"), None);
+        for mm2 in [0.004, 0.125, 0.75, 1.0 / 3.0] {
+            assert_eq!(WireGauge::parse(&WireGauge::Mm2(mm2).exact_label()), Some(WireGauge::Mm2(mm2)));
+        }
+        assert_eq!(WireGauge::parse(&WireGauge::Awg(33).exact_label()), Some(WireGauge::Awg(33)));
     }
 
     #[test]
@@ -602,6 +634,14 @@ mod tests {
         assert_eq!(WireGauge::Mm2(0.5).nearest_awg(), 20);
         let between = ampacity_a(WireGauge::Awg(13));
         assert!((between - 21.5).abs() < 1e-9);
+        // The finest gauges are their own, not the 32 AWG row's.
+        for g in 33..=36 {
+            let (this, thicker) = (WireGauge::Awg(g), WireGauge::Awg(g - 1));
+            assert_eq!(this.nearest_awg(), g);
+            assert!(ampacity_a(this) < ampacity_a(thicker), "{g}");
+            assert!(jacket_od_mm(this, InsulationType::Ptfe) < jacket_od_mm(thicker, InsulationType::Ptfe), "{g}");
+        }
+        assert_eq!(WireGauge::Mm2(0.0127).nearest_awg(), 36);
     }
 
     #[test]

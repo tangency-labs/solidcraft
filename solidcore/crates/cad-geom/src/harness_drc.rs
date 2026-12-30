@@ -218,7 +218,8 @@ pub struct SideBySide {
 }
 
 impl Tube {
-    /// The tube of `radius` along `spans`, its chords within `tolerance` of them.
+    /// The tube of `radius` along `spans`, its chords within `tolerance` of them, or as near as
+    /// the most chords a span is given come: every gap is less what they may be off.
     ///
     /// # Errors
     ///
@@ -233,6 +234,7 @@ impl Tube {
         let mut points = vec![first.start()];
         let mut along = vec![0.0];
         let mut length = 0.0;
+        let mut stray = 0.0_f64;
         let mut bounds = Aabb3::EMPTY;
         bounds.add(first.start());
         for span in spans {
@@ -244,6 +246,7 @@ impl Tube {
                 return Err(refuse("a span does not start where the last ends"));
             }
             let added = span.points_after_start(tolerance);
+            stray = stray.max(chord_stray(span, added.len(), tolerance));
             if added.is_empty()
                 || added.iter().any(|p| !p.is_finite())
                 || points.len() + added.len() > MAX_CHORDS
@@ -267,12 +270,11 @@ impl Tube {
             }
             length += own;
         }
-        let straight = spans.iter().all(|s| matches!(s, PathSpan::Line { .. }));
         Ok(Tube {
             points,
             along,
             radius,
-            stray: if straight { 0.0 } else { tolerance },
+            stray,
             bounds,
         })
     }
@@ -318,6 +320,53 @@ impl Tube {
             stray: self.stray,
             bounds,
         })
+    }
+
+    /// How far to either side of its place `at` the tube stays less than `gap` from `other`,
+    /// where the two are held together at `other`'s place `other_at`: at most `most` each way,
+    /// and no more than is there. `other` counts only near that place.
+    #[must_use]
+    pub fn held_together(
+        &self,
+        at: f64,
+        other: &Tube,
+        other_at: f64,
+        gap: f64,
+        most: f64,
+    ) -> [f64; 2] {
+        const STEPS: u32 = 64;
+        let (Some(first), Some(last)) = (self.along.first(), self.along.last()) else {
+            return [0.0; 2];
+        };
+        let limit = gap + self.radius + other.radius + self.stray + other.stray;
+        let near: Vec<(Vec3, Vec3)> = other
+            .chords()
+            .filter(|(_, _, a, b)| *b >= other_at - 2.0 * most && *a <= other_at + 2.0 * most)
+            .map(|(c, d, _, _)| (c, d))
+            .collect();
+        let clear = |s: f64| {
+            self.point_at(s)
+                .is_none_or(|p| near.iter().all(|(c, d)| p.dist_to_segment(*c, *d) >= limit))
+        };
+        [(-1.0, at - first), (1.0, last - at)].map(|(way, left)| {
+            let reach = most.min(left.max(0.0));
+            (0..=STEPS)
+                .map(|i| reach * f64::from(i) / f64::from(STEPS))
+                .find(|away| clear(at + way * away))
+                .unwrap_or(reach)
+        })
+    }
+
+    /// The centreline's place `s` along it.
+    fn point_at(&self, s: f64) -> Option<Vec3> {
+        let i = self
+            .along
+            .partition_point(|a| *a < s)
+            .clamp(1, self.along.len().max(2) - 1);
+        let (a, b) = (self.points.get(i - 1)?, self.points.get(i)?);
+        let (sa, sb) = (self.along.get(i - 1)?, self.along.get(i)?);
+        let f = if sb > sa { (s - sa) / (sb - sa) } else { 0.0 };
+        Some(a.lerp(*b, f.clamp(0.0, 1.0)))
     }
 
     /// Each chord's ends and how far along they are.
@@ -478,6 +527,27 @@ impl Tube {
     }
 }
 
+/// How far a span may be from its `chords` chords made for `tolerance`: an arc gets only so many,
+/// so a wide one is farther off than was asked.
+fn chord_stray(span: &PathSpan, chords: usize, tolerance: f64) -> f64 {
+    match span {
+        PathSpan::Line { .. } => 0.0,
+        PathSpan::Arc {
+            a, center, angle, ..
+        } => {
+            let half = 0.5 * angle.abs() / chords.max(1) as f64;
+            tolerance.max(a.dist(*center) * (1.0 - det::cos(half.min(std::f64::consts::PI))))
+        }
+        PathSpan::Curve { .. } | PathSpan::Bezier(_) => tolerance,
+    }
+}
+
+/// The distance between two points.
+#[must_use]
+pub fn point_distance(a: Vec3, b: Vec3) -> f64 {
+    a.dist(b)
+}
+
 /// How far a wire's `exit` direction tilts out of the plane its pad's `normal` stands on,
 /// radians: 0 for a lug lying flat, a quarter turn for one standing on end. `None` where either
 /// has no direction.
@@ -630,6 +700,42 @@ mod tests {
             .unwrap();
         assert!((near.along - 5.0).abs() < 1e-9, "{near:?}");
         assert!(tube.without_ends(20.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn a_wide_arc_says_how_far_its_chords_are_off() {
+        // Half a circle of 100 m gets 512 chords, each 0.47 mm off in its middle.
+        let r = 100_000.0;
+        let arc = PathSpan::Arc {
+            a: v(r, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::Z,
+            angle: PI,
+        };
+        let tube = Tube::new(&[arc], 1.0, 0.05).unwrap();
+        // A box whose real gap to the arc's own surface is 1 mm, at the middle of a chord.
+        let way = Vec3::new(det::cos(PI / 1024.0), det::sin(PI / 1024.0), 0.0);
+        let post = Tube::new(&[line(way * (r + 3.0), way * (r + 9.0))], 1.0, 0.05).unwrap();
+        let near = tube.approach(&post, 50.0).unwrap();
+        assert!(near.gap <= 1.0 && near.gap > 0.99, "{near:?}");
+        let small = PathSpan::Arc {
+            a: v(10.0, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::Z,
+            angle: PI,
+        };
+        assert_eq!(Tube::new(&[small], 1.0, 0.05).unwrap().stray, 0.05);
+    }
+
+    #[test]
+    fn tubes_held_together_part_where_they_are_clear() {
+        let one = Tube::new(&[line(Vec3::ZERO, v(100.0, 0.0, 0.0))], 1.0, 0.05).unwrap();
+        let away = Tube::new(&[line(v(50.0, 0.0, 0.0), v(50.0, 90.0, 0.0))], 1.0, 0.05).unwrap();
+        let [back, on] = one.held_together(50.0, &away, 0.0, 1.0, 32.0);
+        assert!((back - 3.0).abs() < 0.51 && (on - 3.0).abs() < 0.51);
+        // Side by side they never part, and only so much is let pass.
+        assert_eq!(one.held_together(50.0, &one, 50.0, 1.0, 32.0), [32.0; 2]);
+        assert_eq!(one.held_together(0.0, &one, 0.0, 1.0, 32.0), [0.0, 32.0]);
     }
 
     #[test]

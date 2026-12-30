@@ -172,6 +172,10 @@ fn a_route_anchor_names_one_place() {
         (json!({"occurrence": "A"}), false),
         (json!({"port": "J1", "clip": "CL_1"}), false),
         (json!({"port": "J1", "occurrence": "A", "point": [0, 0, 0]}), false),
+        (json!({"port": "J1", "occurrence": "A"}), false),
+        (json!({"port": "J1", "point": [0, 0, 0]}), false),
+        (json!({"clip": 4, "occurrence": "A"}), false),
+        (json!({"clip": 4, "point": [0, 0, 0]}), false),
         (json!({"port": null}), false),
         (json!({}), false),
     ] {

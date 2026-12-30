@@ -277,7 +277,7 @@ const HEADING: f64 = 12.0;
 const NOTES: &[&str] = &[
     "1. WORKMANSHIP: Manufacture & inspect per IPC/WHMA-A-620 Class 2. RoHS/REACH compliant.",
     "2. TOLERANCES: Overall & branch lengths +/- 5.0 mm (+10/-0 mm on dynamic fold spans).",
-    "3. TESTING: 100% continuity (<1 ohm), pin-out, and adjacent-pin / power-to-GND isolation (OL).",
+    "3. TESTING: 100% continuity (<1 ohm), pin-out, and isolation (OL) of adjacent pins on different nets and power to GND.",
     "4. PLATING: Match contact plating across all mated pairs (NO Tin-to-Gold mixing).",
     "5. LABELS: Print heat-shrink markers at both ends of every wire/bundle per From-To table.",
     "6. SLEEVING: Install PET braid & heat-shrink boots BEFORE crimping second connector end.",
@@ -306,7 +306,9 @@ pub fn nailboard_sheet(flat: &Nailboard, meta: &HarnessMetadata, bom: &HarnessBo
     let row_height = if rows > 30 { 4.6 } else { 5.6 };
     let tables = if rows == 0 { 0.0 } else { (rows + 2) as f64 * row_height + 6.0 + TABLE_GAP };
     // Labels stand up to 30 mm out of the board's own box.
-    let need_w = (board.x.max(60.0) + 2.0 * MARGIN + 60.0).max(420.0);
+    // The bar a print is checked with grows with the scale, too.
+    let bar_w = 2.0 * (MARGIN + 8.0) + 100.0 * scale;
+    let need_w = (board.x.max(60.0) + 2.0 * MARGIN + 60.0).max(bar_w).max(420.0);
     let need_h = (board.y.max(40.0) + 2.0 * MARGIN + BAND + tables + BAR + HEADING + 30.0).max(297.0);
     let holds = |(w, h): (f64, f64)| w >= need_w && h >= need_h;
     let (width, height) = match options.size.size_mm() {
@@ -661,6 +663,7 @@ mod tests {
             .segments
             .iter()
             .map(|s| BomSegmentInput {
+                covered_length_mm: None,
                 segment_id: s.id.clone(),
                 arc_length_mm: s.length_mm,
                 slack_fraction: 0.0,
@@ -704,6 +707,17 @@ mod tests {
         assert_eq!(nailboard_warnings(&flat).len(), 2);
         let sheet = nailboard_sheet(&flat, &HarnessMetadata::default(), &HarnessBom::default(), &SheetOptions::default()).unwrap();
         assert_eq!(texts(&sheet).iter().filter(|t| t.starts_with("LOOP_CLOSURE_1")).count(), 2);
+    }
+
+    #[test]
+    fn the_bar_a_print_is_checked_with_is_on_the_sheet() {
+        let (a, b) = (port("A", v(0.0, 0.0, 0.0), Vec3::X), port("B", v(45.0, 0.0, 0.0), -Vec3::X));
+        let harness = Harness::new(vec![a.clone(), b.clone()], vec![straight("S", &a, &b, 4.0)], netlist(&[])).unwrap();
+        let flat = flatten_harness(&harness, &NailboardOptions::default()).unwrap();
+        let options = SheetOptions { scale: 10.0, wire_table: false, connector_table: false, ..SheetOptions::default() };
+        let sheet = nailboard_sheet(&flat, &HarnessMetadata::default(), &HarnessBom::default(), &options).unwrap();
+        let right = sheet.marks.iter().filter_map(|m| if let Mark::Stroke { points, .. } = m { Some(points) } else { None }).flatten();
+        assert!(right.map(|p| p.x).fold(0.0, f64::max) <= sheet.width_mm && sheet.width_mm > 1000.0);
     }
 
     #[test]

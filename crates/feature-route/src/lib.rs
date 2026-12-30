@@ -486,7 +486,35 @@ pub enum LaidError {
 /// or that sit on their neighbour, join one line. A corner it turns without rounding, or arcs
 /// that do not fit, are refused ([`LaidError`]).
 pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
-    laid_path(pose, corners, false).map(|(path, _)| path)
+    laid_path(pose, corners, false, Sharp::Refused).map(|(path, _)| path)
+}
+
+/// What a route does at a corner it turns at without rounding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharp {
+    /// It cannot be laid: no swept tube turns there.
+    Refused,
+    /// Its line turns there, to be measured and drawn.
+    Kept,
+}
+
+/// The route [`laid_arcs`] lays, and how far along it (mm) each anchor of `pose` lies: one the
+/// route rounds past at the middle of its arc.
+pub fn laid_stations(pose: &[Vec3], corners: &[(usize, f64)], sharp: Sharp) -> Result<(Vec<shape::PathSpan>, Vec<f64>), LaidError> {
+    let (path, _) = laid_path(pose, corners, false, sharp)?;
+    let (split, places) = laid_path(pose, corners, true, sharp)?;
+    let mut starts = vec![0.0];
+    let mut at = 0.0;
+    for span in &split {
+        at += span.length().ok_or(LaidError::Invalid)?;
+        starts.push(at);
+    }
+    let start = |i: usize| starts.get(i).copied().ok_or(LaidError::Invalid);
+    let stations = places.into_iter().map(|place| match place {
+        AnchorPlace::Joint(i) => start(i),
+        AnchorPlace::Arc(i) => Ok(0.5 * (start(i)? + start(i + 1)?)),
+    });
+    Ok((path, stations.collect::<Result<_, _>>()?))
 }
 
 /// Where an anchor lies on a path [`laid_path`] split at its anchors.
@@ -501,7 +529,7 @@ enum AnchorPlace {
 /// [`laid_arcs`], with `split` a joint at every anchor the route passes straight through, and
 /// where each anchor lies on the path (exact only with `split`; an anchor on its neighbour shares
 /// its joint).
-fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Vec<shape::PathSpan>, Vec<AnchorPlace>), LaidError> {
+fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool, sharp: Sharp) -> Result<(Vec<shape::PathSpan>, Vec<AnchorPlace>), LaidError> {
     if pose.len() < 2 || pose.iter().any(|p| !p.is_finite()) || (!corners.is_empty() && valid_corners(pose.len(), corners).is_none()) {
         return Err(LaidError::Invalid);
     }
@@ -536,10 +564,11 @@ fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Ve
         }
         // Not rounded: the route must pass straight on (or the anchor sit on a neighbour).
         let turn = angle_between((pose[i] - pose[i - 1]).into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
-        if turn.is_some_and(|t| t > 1e-9) {
+        let turns = turn.is_some_and(|t| t > 1e-9);
+        if turns && sharp == Sharp::Refused {
             return Err(LaidError::Sharp { corner: i });
         }
-        if split {
+        if split || turns {
             line_to(&mut out, from, pose[i]);
             from = pose[i];
         }
@@ -575,7 +604,7 @@ pub fn laid_ribbon(pose: &[Vec3], corners: &[(usize, f64)], normals: &[Option<Ve
     if normals.len() != pose.len() {
         return Err(RibbonLaidError::Laid(LaidError::Invalid));
     }
-    let (path, places) = laid_path(pose, corners, true).map_err(RibbonLaidError::Laid)?;
+    let (path, places) = laid_path(pose, corners, true, Sharp::Refused).map_err(RibbonLaidError::Laid)?;
     let mut holds = Vec::new();
     let mut anchors = Vec::new();
     for (i, (place, normal)) in places.iter().zip(normals).enumerate() {
@@ -1070,6 +1099,21 @@ mod tests {
         let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
         assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
         assert!(matches!(laid_arcs(&[Vec3::ZERO], &[]), Err(LaidError::Invalid)));
+    }
+
+    /// Each anchor's station: one the route rounds past is at the middle of its arc, and the last at
+    /// the end. A corner not rounded is refused for a tube and kept for a line to measure.
+    #[test]
+    fn the_stations_of_a_laid_route_are_its_anchors() {
+        use super::{LaidError, Sharp, laid_stations};
+        let pose = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 0.0)];
+        let (_, at) = laid_stations(&pose, &[(1, 10.0)], Sharp::Refused).unwrap();
+        let whole = 180.0 + 5.0 * PI;
+        assert_eq!(at.len(), 3);
+        assert!(at[0] == 0.0 && (at[1] - 0.5 * whole).abs() < 1e-9 && (at[2] - whole).abs() < 1e-9, "{at:?}");
+        assert!(matches!(laid_stations(&pose, &[], Sharp::Refused), Err(LaidError::Sharp { corner: 1 })));
+        let (path, at) = laid_stations(&pose, &[], Sharp::Kept).unwrap();
+        assert_eq!((path.len(), at), (2, vec![0.0, 100.0, 200.0]));
     }
 
     /// A body's corner radius rounds every corner the route leaves sharp, at the radius where it

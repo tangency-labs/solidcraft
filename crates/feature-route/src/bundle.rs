@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 
 use cad_geom::harness_bundle::{
-    BundleRequest, FanOut, HarnessError, Lay, SheathLayout, SheathSpan, Spine, conductor_centerlines, pack_circle_offsets, packed_bundle_od,
-    pin_offsets, pin_row, sheath_spans,
+    BundleRequest, FanOut, HarnessError, Lay, SheathLayout, SheathSpan, Spine, conductor_centerlines, laid_bundle_radius, pack_circle_offsets,
+    pin_offsets, pin_row, sheath_spans, sheathed_length,
 };
 use cad_geom::harness_route::BendCertificate;
 use cad_geom::path::PathSpan;
@@ -14,7 +14,7 @@ use cad_values::{Vec2, Vec3};
 use crate::netlist::{ConnectorMeta, round_up_mm};
 use crate::wire_table::{InsulationType, WireGauge, copper_mass_g_per_m, jacket_od_mm, min_bend_radius_mm, strip_length_mm, wire_mass_g_per_m};
 
-/// The gap left between conductors that are laid out (mm); a bundle's size is taken without it.
+/// The gap left between conductors (mm), where they are laid out and in what a bundle's size is.
 pub const CONDUCTOR_GAP_MM: f64 = 0.08;
 /// The outer diameter of a bundle nothing says the size of (mm).
 pub const DEFAULT_CORE_OD_MM: f64 = 4.0;
@@ -123,6 +123,31 @@ pub struct SheathSpec {
     pub cuff_mm: f64,
 }
 
+impl SheathSpec {
+    /// This sheath on the part from `from` to `to` of a bundle `length` long, measured from that
+    /// part's start: its windows where they were, and bare only as far as each end of the whole
+    /// bundle reaches into it.
+    pub fn within(&self, from: f64, to: f64, length: f64) -> SheathSpec {
+        let [head, tail] = self.bare_ends_mm;
+        SheathSpec {
+            bare_ends_mm: [(head - from).max(0.0), (tail - (length - to)).max(0.0)],
+            windows_mm: self.windows_mm.iter().map(|[a, b]| [a - from, b - from]).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// How much of a bundle `length` long it covers (mm), its bare ends and windows left out;
+    /// `None` where it cannot lie on one.
+    pub fn covered_mm(&self, length: f64) -> Option<f64> {
+        sheathed_length(length, &self.layout()).ok()
+    }
+
+    /// Where it lies along its bundle. A sleeve under a millimetre is left out.
+    pub fn layout(&self) -> SheathLayout<'_> {
+        SheathLayout { bare_ends: self.bare_ends_mm, windows: &self.windows_mm, cuff: self.cuff_mm, least: 1.0 }
+    }
+}
+
 // --- conductors ----------------------------------------------------------------------------------
 
 /// One conductor of a bundle.
@@ -175,7 +200,8 @@ pub struct BundleSizing {
     pub total_mass_g_per_m: f64,
 }
 
-/// The size and mass of a bundle. One without conductors is `fallback_od_mm` thick, or
+/// The size and mass of a bundle whose conductors run as `lay` ([`BundleLay::resolve`]): as thick
+/// as [`lay_bundle`] lays it. One without conductors is `fallback_od_mm` thick, or
 /// [`DEFAULT_CORE_OD_MM`] without that.
 ///
 /// # Errors
@@ -183,13 +209,14 @@ pub struct BundleSizing {
 /// More conductors than can be packed.
 pub fn bundle_sizing(
     conductors: &[ConductorSpec],
+    lay: Lay,
     covering: Option<&CoveringSpec>,
     fallback_od_mm: Option<f64>,
 ) -> Result<BundleSizing, HarnessError> {
     let core_od_mm = if conductors.is_empty() {
         fallback_od_mm.filter(|d| d.is_finite() && *d > 0.1).unwrap_or(DEFAULT_CORE_OD_MM)
     } else {
-        packed_bundle_od(&radii(conductors), 0.0)?
+        2.0 * laid_bundle_radius(&radii(conductors), CONDUCTOR_GAP_MM, lay)?
     };
     let bundle_od_mm = core_od_mm + 2.0 * covering.map_or(0.0, CoveringSpec::effective_wall_mm);
     let covering_mass = covering.map_or(0.0, |c| c.kind.mass_g_per_m_per_mm_od() * bundle_od_mm);
@@ -420,6 +447,25 @@ impl PinFan {
     }
 }
 
+/// What holds the conductors at one end of a bundle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BundleEnd {
+    /// A connector's pins.
+    Pins(PinFan),
+    /// Each conductor's place from the centreline's end, in the conductors' order: where they run
+    /// on into another bundle ([`cad_geom::harness_bundle::split_places`]).
+    Places(Vec<Vec3>),
+}
+
+impl BundleEnd {
+    fn fan_out(&self) -> Result<FanOut, HarnessError> {
+        match self {
+            BundleEnd::Pins(fan) => fan.fan_out(),
+            BundleEnd::Places(places) => Ok(FanOut { pins: places.clone(), stub: 0.0, length: None }),
+        }
+    }
+}
+
 // --- laying --------------------------------------------------------------------------------------
 
 /// A bundle to lay along its centreline.
@@ -433,10 +479,10 @@ pub struct BundleSpec<'a> {
     pub lay: BundleLay,
     /// Cable ids and types [`BundleLay::Auto`] reads.
     pub hints: &'a [&'a str],
-    /// The pins at its start.
-    pub start: Option<&'a PinFan>,
-    /// The pins at its end.
-    pub end: Option<&'a PinFan>,
+    /// What holds them at its start.
+    pub start: Option<&'a BundleEnd>,
+    /// What holds them at its end.
+    pub end: Option<&'a BundleEnd>,
     /// What covers it.
     pub sheath: Option<&'a SheathSpec>,
     /// Whether it flexes in use.
@@ -505,7 +551,7 @@ pub struct LaidBundle {
 pub fn lay_bundle(spec: &BundleSpec<'_>) -> Result<LaidBundle, HarnessError> {
     let spine = Spine::new(spec.spine)?;
     let required: Vec<f64> = spec.conductors.iter().map(|c| c.min_bend_radius_mm(spec.dynamic)).collect();
-    let ends = [spec.start, spec.end].map(|end| end.map(PinFan::fan_out).transpose());
+    let ends = [spec.start, spec.end].map(|end| end.map(BundleEnd::fan_out).transpose());
     let [start, end] = ends;
     let (start, end) = (start?, end?);
     let laid = conductor_centerlines(
@@ -522,7 +568,7 @@ pub fn lay_bundle(spec: &BundleSpec<'_>) -> Result<LaidBundle, HarnessError> {
     let core_od_mm = 2.0 * laid.enclosing_radius;
     let sheath = match spec.sheath {
         None => Vec::new(),
-        Some(s) => sheath_spans(&spine, &SheathLayout { bare_ends: s.bare_ends_mm, windows: &s.windows_mm, cuff: s.cuff_mm, least: 1.0 })?,
+        Some(s) => sheath_spans(&spine, &s.layout())?,
     };
     Ok(LaidBundle {
         wires: spec
@@ -603,27 +649,48 @@ mod tests {
 
     #[test]
     fn a_bundle_is_as_thick_as_the_circle_round_its_wires() {
-        let core = |n| bundle_sizing(&wires(n, 2.0), None, None).unwrap().core_od_mm;
+        let core = |n| bundle_sizing(&wires(n, 2.0), Lay::Parallel, None, None).unwrap().core_od_mm;
+        // A wire and half the gap round it.
+        let r = 1.0 + 0.5 * CONDUCTOR_GAP_MM;
         assert!((core(1) - 2.0).abs() < 1e-9);
-        assert!((core(2) - 4.0).abs() < 1e-6);
-        assert!((core(3) - 2.0 * (1.0 + 2.0 / 3.0_f64.sqrt())).abs() < 1e-3);
-        assert!((core(4) - 2.0 * (1.0 + 2.0_f64.sqrt())).abs() < 1e-3);
-        assert!((core(7) - 6.0).abs() < 0.05);
+        assert!((core(2) - 2.0 * (1.0 + r)).abs() < 1e-6);
+        assert!((core(3) - 2.0 * (1.0 + r * 2.0 / 3.0_f64.sqrt())).abs() < 1e-3);
+        assert!((core(4) - 2.0 * (1.0 + r * 2.0_f64.sqrt())).abs() < 1e-3);
+        assert!((core(7) - 2.0 * (1.0 + 2.0 * r)).abs() < 0.05);
         // One thick wire and a thin one: side by side, not an average.
-        let mixed = bundle_sizing(&[wire(1, 6.0), wire(2, 1.0)], None, None).unwrap();
-        assert!((mixed.core_od_mm - 7.0).abs() < 1e-6);
+        let mixed = bundle_sizing(&[wire(1, 6.0), wire(2, 1.0)], Lay::Parallel, None, None).unwrap();
+        assert!((mixed.core_od_mm - 7.0 - CONDUCTOR_GAP_MM).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bundle_is_as_thick_as_it_is_laid() {
+        let spine = [PathSpan::Line { a: Vec3::ZERO, b: Vec3::X * 300.0 }];
+        for lay in [BundleLay::Parallel, BundleLay::Twisted { pitch_mm: None }, BundleLay::Braided { pitch_mm: None }] {
+            for count in 1..=6 {
+                let conductors = wires(count, 2.0);
+                let (hints, dynamic) = (&[] as &[&str], false);
+                let laid =
+                    lay_bundle(&BundleSpec { spine: &spine, conductors: &conductors, lay, hints, start: None, end: None, sheath: None, dynamic })
+                        .unwrap();
+                let sized = bundle_sizing(&conductors, lay.resolve(count as usize, hints, false), None, None).unwrap();
+                assert_eq!(sized.bundle_od_mm, laid.bundle_od_mm, "{count} {lay:?}");
+            }
+        }
+        // A braid of three goes round a ring, not in the least circle that holds them.
+        let braid = bundle_sizing(&wires(3, 2.0), Lay::Braided { pitch: 54.0 }, None, None).unwrap();
+        assert!((braid.core_od_mm - 6.804).abs() < 1e-3, "{}", braid.core_od_mm);
     }
 
     #[test]
     fn a_covering_adds_its_wall_on_both_sides() {
         let braid = CoveringSpec { wall_mm: Some(0.8), ..CoveringSpec::default() };
-        let covered = bundle_sizing(&wires(2, 2.0), Some(&braid), None).unwrap();
-        assert!((covered.bundle_od_mm - 5.6).abs() < 1e-6);
-        let bare = bundle_sizing(&wires(2, 2.0), None, None).unwrap();
-        assert!((covered.total_mass_g_per_m - bare.total_mass_g_per_m - 1.4 * 5.6).abs() < 1e-6);
+        let covered = bundle_sizing(&wires(2, 2.0), Lay::Parallel, Some(&braid), None).unwrap();
+        assert!((covered.bundle_od_mm - 5.6 - CONDUCTOR_GAP_MM).abs() < 1e-6);
+        let bare = bundle_sizing(&wires(2, 2.0), Lay::Parallel, None, None).unwrap();
+        assert!((covered.total_mass_g_per_m - bare.total_mass_g_per_m - 1.4 * covered.bundle_od_mm).abs() < 1e-6);
         let odd = CoveringSpec { wall_mm: Some(f64::NAN), ..CoveringSpec::default() };
-        assert_eq!(bundle_sizing(&[], Some(&odd), None).unwrap().bundle_od_mm, DEFAULT_CORE_OD_MM + 1.2);
-        assert_eq!(bundle_sizing(&[], None, Some(7.0)).unwrap().core_od_mm, 7.0);
+        assert_eq!(bundle_sizing(&[], Lay::Parallel, Some(&odd), None).unwrap().bundle_od_mm, DEFAULT_CORE_OD_MM + 1.2);
+        assert_eq!(bundle_sizing(&[], Lay::Parallel, None, Some(7.0)).unwrap().core_od_mm, 7.0);
     }
 
     #[test]
@@ -666,7 +733,7 @@ mod tests {
         let layout = PinLayout::TwoRows { pitch_mm: 3.0, first_up: true };
         let fan =
             |exit: Vec3| PinFan { exit, row: None, pad_normal: None, layout, pincount: 4, pins: vec![1, 2, 3, 4], stub_mm: 5.0, length_mm: None };
-        let (start, end) = (fan(Vec3::X), fan(Vec3::X * -1.0));
+        let (start, end) = (BundleEnd::Pins(fan(Vec3::X)), BundleEnd::Pins(fan(Vec3::X * -1.0)));
         let sheath = SheathSpec { bare_ends_mm: [30.0, 30.0], windows_mm: vec![[90.0, 110.0]], cuff_mm: 8.0, ..SheathSpec::default() };
         let spec = BundleSpec {
             spine: &spine,
@@ -687,7 +754,14 @@ mod tests {
         }
         let rows = conductor_cut_rows(&conductors, &laid, 0.05, [10.0, 10.0], 5.0);
         assert!(rows.iter().all(|r| r.cut_length_mm == 230.0 || r.cut_length_mm == 235.0), "{rows:?}");
-        let short = PinFan { pins: vec![1], ..start.clone() };
+        let short = BundleEnd::Pins(PinFan { pins: vec![1], ..fan(Vec3::X) });
         assert!(lay_bundle(&BundleSpec { start: Some(&short), ..spec }).is_err());
+        // Where the bundle runs on into another, each wire ends at its own place.
+        let places = cad_geom::harness_bundle::split_places(Vec3::X, &[0.75; 4], CONDUCTOR_GAP_MM).unwrap();
+        let split = BundleEnd::Places(places.clone());
+        let laid = lay_bundle(&BundleSpec { end: Some(&split), ..spec }).unwrap();
+        for (w, place) in laid.wires.iter().zip(places) {
+            assert!(cad_geom::harness_drc::point_distance(w.spans.last().unwrap().end(), Vec3::X * 200.0 + place) < 1e-6);
+        }
     }
 }

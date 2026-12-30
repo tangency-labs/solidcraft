@@ -604,6 +604,12 @@ impl<F: ObstacleField + ?Sized> World<'_, F> {
 
 // --- easing routes -------------------------------------------------------------------------------
 
+/// The place `by` on from `from` along `way`.
+#[must_use]
+pub fn on_along(from: Vec3, way: Vec3, by: f64) -> Vec3 {
+    from + way * by
+}
+
 /// How an anchor may move while routes are eased.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hold {
@@ -917,8 +923,9 @@ impl<F: ObstacleField + ?Sized> Net<'_, F> {
         own * length / parts
     }
 
-    /// The trouble in every route's stretch near an anchor, the anchor at `place` or left out.
-    fn near(&mut self, anchor: usize, place: Option<Vec3>) -> Trouble {
+    /// The trouble in every route's stretch near an anchor, the anchor at `place` or left out: all
+    /// of it, and how much is wrong with each route that passes there.
+    fn near(&mut self, anchor: usize, place: Option<Vec3>) -> (Trouble, Vec<f64>) {
         // A corner's radius hangs on the turns at both ends of its legs.
         const AROUND: usize = 3;
         let routes = std::mem::take(&mut self.routes);
@@ -926,7 +933,9 @@ impl<F: ObstacleField + ?Sized> Net<'_, F> {
             wrong: 0.0,
             cost: 0.0,
         };
+        let mut each = Vec::new();
         for (path, limits) in &routes {
+            let before = all.wrong;
             for (i, _) in path.iter().enumerate().filter(|(_, a)| **a == anchor) {
                 let from = i.saturating_sub(AROUND);
                 let run = path.get(from..path.len().min(i + AROUND + 1));
@@ -935,9 +944,10 @@ impl<F: ObstacleField + ?Sized> Net<'_, F> {
                 all.wrong += here.wrong;
                 all.cost += here.cost;
             }
+            each.push(all.wrong - before);
         }
         self.routes = routes;
-        all
+        (all, each)
     }
 
     /// The anchors a route has one on each side of, for each time a route passes `anchor`.
@@ -987,13 +997,20 @@ impl<F: ObstacleField + ?Sized> Net<'_, F> {
         if uses == 0 || hold == Hold::Fixed {
             return false;
         }
-        let now = self.near(i, Some(at));
+        let (now, each_now) = self.near(i, Some(at));
+        // What helps one route is not to put another over a limit it keeps.
+        let spoils = |each: &[f64]| {
+            each_now
+                .iter()
+                .zip(each)
+                .any(|(was, is)| *was <= 1e-6 && *is > 1e-6)
+        };
         if !self.tidy && now.wrong <= 1e-6 {
             return false;
         }
         let beside = self.neighbours(i);
         if hold == Hold::Free && uses == 1 && beside.len() == 1 {
-            let without = self.near(i, None);
+            let (without, _) = self.near(i, None);
             let helps_or_clear = without.wrong <= 1e-6 || without.wrong < now.wrong - 1e-6;
             let fair = self.may_cost || without.cost <= now.cost;
             if helps_or_clear && fair && without.better(now, true) {
@@ -1027,7 +1044,10 @@ impl<F: ObstacleField + ?Sized> Net<'_, F> {
             if back || from.len() > self.max_shift {
                 continue;
             }
-            let there = self.near(i, Some(place));
+            let (there, each) = self.near(i, Some(place));
+            if spoils(&each) {
+                continue;
+            }
             if there.better(best.map_or(now, |(t, _)| t), self.tidy) {
                 best = Some((there, place));
             }
@@ -1505,7 +1525,9 @@ fn check_request(request: &RouteRequest<'_>) -> Result<(), HarnessError> {
 fn same_straight(was: RouteRole, is: RouteRole, request: &RouteRequest<'_>) -> bool {
     let guided = |clip: usize| request.clips.get(clip).is_some_and(|c| c.axis.is_some());
     match (was, is) {
-        (RouteRole::Start, RouteRole::Straight) | (RouteRole::Straight, RouteRole::End) => true,
+        // A port with no exit has no straight of its own: the one beside it is a clip's.
+        (RouteRole::Start, RouteRole::Straight) => request.start.exit.is_some(),
+        (RouteRole::Straight, RouteRole::End) => request.end.exit.is_some(),
         (RouteRole::Straight, RouteRole::Clip(c)) | (RouteRole::Clip(c), RouteRole::Straight) => {
             guided(c)
         }
@@ -2786,6 +2808,82 @@ mod tests {
         bad[5].room = cuboid(v(-1e8, 0.0, 0.0), v(1e12, 1.0, 1.0));
         for request in &bad {
             assert!(auto_route(request, &mut world).is_err());
+        }
+    }
+
+    #[test]
+    fn easing_one_route_does_not_spoil_another() {
+        let anchors = [
+            v(-100.0, 0.0, 0.0),
+            Vec3::ZERO,
+            v(100.0, 0.0, 0.0),
+            v(-50.0, 50.0, 0.0),
+            v(50.0, 50.0, 0.0),
+        ];
+        let holds = [
+            Hold::Fixed,
+            Hold::Free,
+            Hold::Fixed,
+            Hold::Fixed,
+            Hold::Fixed,
+        ];
+        // The bent one would have the anchor they share on its chord, where the stiff one is
+        // bent tighter than it may be.
+        let route = |anchors: [usize; 3], bend_radius| EasedRoute {
+            anchors: anchors.to_vec(),
+            radius: 1.0,
+            bend_radius,
+        };
+        let eased = relax_routes(
+            &RelaxRequest {
+                anchors: &anchors,
+                holds: &holds,
+                routes: &[route([0, 1, 2], 1000.0), route([3, 1, 4], 400.0)],
+                clearance: 1.0,
+                keepouts: &[],
+                room: None,
+                exempt: &[],
+                max_shift: 60.0,
+                rounds: 40,
+            },
+            &mut BoxObstacles::default(),
+        )
+        .unwrap();
+        let [stiff, bent] = &eased.routes[..] else {
+            panic!()
+        };
+        assert_eq!(
+            (stiff.before.tight_corners, stiff.after.tight_corners),
+            (0, 0)
+        );
+        assert!(bent.after.least_radius > bent.before.least_radius + 1.0);
+    }
+
+    #[test]
+    fn a_port_with_no_exit_is_searched_from_to_a_clips_straight() {
+        let settings = RouteSettings::default();
+        let room = cuboid(v(-140.0, -100.0, -100.0), v(140.0, 100.0, 100.0));
+        let post = cuboid(v(-60.0, -10.0, -10.0), v(-40.0, 10.0, 10.0));
+        let clips = [ClipPass {
+            point: Vec3::ZERO,
+            axis: Some(Vec3::X),
+            reach: 8.0,
+        }];
+        let end = |x: f64| RouteEnd {
+            point: v(x, 0.0, 0.0),
+            exit: None,
+            stub: 0.0,
+        };
+        for way in [1.0, -1.0] {
+            let request = RouteRequest {
+                start: end(-100.0 * way),
+                end: end(100.0 * way),
+                clips: &clips,
+                ..request(&settings, room)
+            };
+            let mut world = BoxObstacles { boxes: vec![post] };
+            let found = auto_route(&request, &mut world).unwrap();
+            check_clear(&found, &[post], 8.0);
         }
     }
 

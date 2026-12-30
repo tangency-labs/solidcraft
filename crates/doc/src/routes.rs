@@ -4,16 +4,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::harness_drc::point_distance;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_route::bundle::{BundleLay, ConductorSpec, CoveringKind, CoveringSpec, SheathSpec, bundle_sizing};
 use solidcraft_feature_route::netlist::{
     ConnectorMate, ConnectorMeta, ContactPlating, HarnessMetadata, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
-    SegmentEdge, assign_wires_to_segments,
+    SegmentEdge, WireAssignment, assign_wires_to_segments,
 };
 use solidcraft_feature_route::wire_table::{InsulationType, WireGauge};
 use solidcraft_feature_route::wireviz::MAX_PINS;
-use solidcraft_geom::Vec3Geom as _;
 
 use crate::Document;
 use crate::ports::AnchorOn;
@@ -669,7 +669,7 @@ impl SavedNetlist {
                     k.clone(),
                     SavedLogicalCable {
                         id: c.id.clone(),
-                        gauge: c.gauge.display_label(),
+                        gauge: c.gauge.exact_label(),
                         insulation: Some(ins_word(c.insulation)),
                         declared_length_m: c.declared_length_m,
                         wirecount: c.wirecount,
@@ -679,7 +679,7 @@ impl SavedNetlist {
                             .map(|w| SavedLogicalWire {
                                 index: w.index,
                                 color: w.color.clone(),
-                                gauge: w.gauge.display_label(),
+                                gauge: w.gauge.exact_label(),
                                 insulation: Some(ins_word(w.insulation)),
                                 od_override_mm: w.od_override_mm,
                                 shielded: w.shielded,
@@ -717,6 +717,18 @@ impl SavedNetlist {
             .collect();
         SavedNetlist { metadata, connectors, cables, connections, mates }
     }
+}
+
+/// Which way each wire of the saved netlist runs through all of the design's routes
+/// ([`Document::route_wiring`]).
+#[derive(Clone, Debug)]
+pub struct RouteWiring {
+    pub netlist: HarnessNetlist,
+    pub assignment: WireAssignment,
+    /// The segments the routes are made of, as ways for wires.
+    pub edges: Vec<SegmentEdge>,
+    /// The route of each segment, and the anchors it runs between.
+    pub segments: BTreeMap<String, (u64, usize, usize)>,
 }
 
 /// Active conductors assigned to one sub-span `(start_anchor..=end_anchor)` of a [`CableRoute`].
@@ -796,8 +808,9 @@ pub fn moved_split(old: &[RouteAnchor], new: &[RouteAnchor], inherited: (bool, b
     if split == 0 && inherited == (true, true) {
         return Some(0);
     }
-    let same =
-        |a: &RouteAnchor, b: &RouteAnchor| a.occurrence == b.occurrence && a.component == b.component && (a.point - b.point).length() <= SAME_ANCHOR;
+    let same = |a: &RouteAnchor, b: &RouteAnchor| {
+        a.occurrence == b.occurrence && a.component == b.component && point_distance(a.point, b.point) <= SAME_ANCHOR
+    };
     let start = old.get(split)?;
     let places = |anchors: &[RouteAnchor]| -> Vec<usize> { (0..anchors.len()).filter(|&i| anchors.get(i).is_some_and(|a| same(a, start))).collect() };
     let (before, after) = (places(old), places(new));
@@ -1141,6 +1154,19 @@ impl Document {
         (port_nodes, edges, seg_map)
     }
 
+    /// The way of each wire of [`Document::route_netlist`] through every healthy saved route: what
+    /// the cables' bodies, the bill of materials, the checks and the exports all go by. `None`
+    /// without a netlist.
+    pub fn route_wiring(&self) -> Option<RouteWiring> {
+        if self.route_netlist.is_empty() {
+            return None;
+        }
+        let netlist = self.route_netlist.to_feature_netlist();
+        let (port_nodes, edges, segments) = self.route_graph_edges();
+        let assignment = assign_wires_to_segments(&netlist, &port_nodes, &edges, None);
+        Some(RouteWiring { netlist, assignment, edges, segments })
+    }
+
     /// Resolve the active conductors passing through each sub-span of `route`: explicit
     /// [`CableRoute::wires`] when present, otherwise shortest-path wire assignment from
     /// [`Document::route_netlist`].
@@ -1165,12 +1191,7 @@ impl Document {
                 cable_hints,
             }];
         }
-        if self.route_netlist.is_empty() {
-            return Vec::new();
-        }
-        let netlist = self.route_netlist.to_feature_netlist();
-        let (port_nodes, edges, seg_map) = self.route_graph_edges();
-        let assignment = assign_wires_to_segments(&netlist, &port_nodes, &edges, None);
+        let Some(RouteWiring { netlist, assignment, segments, .. }) = self.route_wiring() else { return Vec::new() };
         let port_name_at = |idx: usize| -> Option<&str> {
             match effective.get(idx)?.on? {
                 AnchorOn::Port(pid) => self.port(pid).map(|p| p.name.as_str()),
@@ -1178,7 +1199,7 @@ impl Document {
             }
         };
         let mut out = Vec::new();
-        for (seg_id, (rid, start, end)) in seg_map {
+        for (seg_id, (rid, start, end)) in segments {
             if rid != route.id {
                 continue;
             }
@@ -1239,7 +1260,9 @@ impl Document {
         if !spans.is_empty() {
             let mut max_od = 0.0_f64;
             for span in &spans {
-                if let Ok(sizing) = bundle_sizing(&span.conductors, covering.as_ref(), route.od) {
+                let hints: Vec<&str> = span.cable_hints.iter().map(String::as_str).collect();
+                let lay = route.lay.map_or(BundleLay::Auto, RouteLay::to_bundle_lay).resolve(span.conductors.len(), &hints, covering.is_some());
+                if let Ok(sizing) = bundle_sizing(&span.conductors, lay, covering.as_ref(), route.od) {
                     max_od = max_od.max(sizing.bundle_od_mm);
                 }
             }
@@ -1250,9 +1273,18 @@ impl Document {
         route.od.filter(|d| d.is_finite() && *d > 0.0).map(|od| od + 2.0 * covering.as_ref().map_or(0.0, CoveringSpec::effective_wall_mm))
     }
 
+    /// The corner radius a Cable feature of this design asks for along route `route`.
+    pub fn cable_corner_radius(&self, route: u64) -> Option<f64> {
+        self.features.iter().filter(|f| !f.suppressed).find_map(|f| match f.kind {
+            crate::FeatureKind::CableBody { route: id, corner_radius } if id == route => corner_radius,
+            _ => None,
+        })
+    }
+
     /// Whether `route` lays its centreline as a smooth C¹ tangent-clamped cubic spline rather than
     /// straight segments with circular-arc corner fillets. Set lengths and a ribbon section have
-    /// shapes of their own, whatever its `curve`.
+    /// shapes of their own, whatever its `curve`; where the route names no `curve`, a Cable feature
+    /// that gives it a corner radius asks for corners to round.
     pub fn route_uses_spline(&self, route: &CableRoute, anchors: &[RouteAnchor]) -> bool {
         if route.lengths.is_some() || route.section.is_some() {
             return false;
@@ -1261,7 +1293,7 @@ impl Document {
             Some(RouteCurve::Spline) => true,
             Some(RouteCurve::Straight) => false,
             None => {
-                if anchors.iter().any(|a| a.round) {
+                if anchors.iter().any(|a| a.round) || self.cable_corner_radius(route.id).is_some() {
                     return false;
                 }
                 // A `direction` alone does not: routes had them, unread without lengths, before
@@ -1281,10 +1313,14 @@ impl Document {
     /// these, so such an edit changes the model.
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
         // Which wires run through a cable is worked out from the netlist over all the routes and
-        // ports; without one, the wires a route lists itself leave the ports its anchors sit on.
+        // ports, joined where they pass one clip; without one, the wires a route lists itself leave
+        // the ports its anchors sit on.
         let wired = !(self.route_netlist.is_empty() && other.route_netlist.is_empty());
-        let wiring_changed =
-            wired && (self.route_netlist != other.route_netlist || self.cable_routes != other.cable_routes || self.ports != other.ports);
+        let wiring_changed = wired
+            && (self.route_netlist != other.route_netlist
+                || self.cable_routes != other.cable_routes
+                || self.ports != other.ports
+                || self.route_clips != other.route_clips);
         let ports = |d: &Document, id: u64| -> Vec<Option<crate::ports::Port>> {
             let Some(r) = d.cable_route(id).filter(|r| !r.wires.is_empty() || r.sheath.is_some()) else { return Vec::new() };
             let anchors = d.route_effective_anchors(r).unwrap_or_default();
@@ -1456,6 +1492,16 @@ mod tests {
         }
         assert!(doc.cable_body_reads_changed_route(&moved));
         assert!(!doc.differs_only_in_routes(&moved));
+        // Two routes may meet at a clip: moving it can send a wire another way.
+        let mut clipped = doc.clone();
+        let saved = serde_json::json!({
+            "id": 9, "name": "CL_9", "occurrence": [], "component": 0, "point": Vec3::ZERO, "axis": Vec3::X,
+            "kind": "p_clamp", "bore_id_mm": 6.0, "width_mm": 10.0,
+        });
+        clipped.route_clips.push(serde_json::from_value(saved).unwrap());
+        let mut shifted = clipped.clone();
+        shifted.route_clips[0].point.x += 5.0;
+        assert!(clipped.cable_body_reads_changed_route(&shifted));
         // A count no file may ask memory for is cut to the most a cable can have.
         assert_eq!(doc.route_netlist.to_feature_netlist().cables["W1"].wires.len(), MAX_PINS as usize);
     }
@@ -1502,6 +1548,15 @@ mod tests {
         assert!(!spline(&CableRoute { lengths: Some(vec![60.0, 60.0]), ..held.clone() }));
         held.anchors[1].round = true;
         assert!(!spline(&held), "it rounds its corners itself");
+
+        // A Cable feature's own corner radius asks for corners; a route that says is smooth.
+        held.anchors[1].round = false;
+        let mut doc = doc.clone();
+        doc.add_feature(crate::FeatureKind::CableBody { route: 1, corner_radius: Some(12.0) }, None).unwrap();
+        assert!(!doc.route_uses_spline(&held, &held.anchors));
+        assert!(doc.route_uses_spline(&CableRoute { curve: Some(RouteCurve::Spline), ..held.clone() }, &held.anchors));
+        doc.features.last_mut().unwrap().suppressed = true;
+        assert!(doc.route_uses_spline(&held, &held.anchors));
     }
 
     /// A branch stays with the place it starts from through each kind of parent edit, moves with

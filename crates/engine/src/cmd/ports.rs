@@ -2,13 +2,13 @@
 //! (#32651), and what a route's anchor on one names. Each is kept as its part sees it, as a
 //! route's anchors are, so it follows the part and says why when it can no longer be read.
 
+use cad_geom::harness_drc::point_distance;
 use serde_json::{Value, json};
 use solidcraft_doc::joints::{JointOrigin, Snap, origin_anchor};
 use solidcraft_doc::port_library::{CONNECTORS, connector};
 use solidcraft_doc::ports::{AnchorOn, ClipKind, Port, RouteClip};
 use solidcraft_doc::routes::{RouteAnchor, RouteBranch, RouteSource};
 use solidcraft_doc::{Document, FeatureKind};
-use solidcraft_geom::Vec3Geom as _;
 
 use crate::params::{bad, vec3};
 use crate::schema::ports::{
@@ -167,7 +167,7 @@ fn free_or_given<'a>(p: &Value, others: impl Iterator<Item = &'a str>, what: &st
 /// roundoff of a direction read in the world and turned back into the part's own frame. An anchor
 /// that only reads its clip's axis the other way has not moved.
 fn stands_still(was: &RouteAnchor, now: &RouteAnchor) -> bool {
-    let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-9;
+    let near = |a: Vec3, b: Vec3| point_distance(a, b) < 1e-9;
     let same_way = match (was.direction, now.direction) {
         (Some(a), Some(b)) => near(a, b),
         (a, b) => a == b,
@@ -177,7 +177,7 @@ fn stands_still(was: &RouteAnchor, now: &RouteAnchor) -> bool {
 
 /// `edit` the design's ports or clips, and clear the accepted installation of each route whose
 /// anchors that moves: it answered them as they were.
-fn change(s: &mut Session, edit: impl FnOnce(&mut Document)) {
+pub(super) fn change(s: &mut Session, edit: impl FnOnce(&mut Document)) {
     let accepted = |doc: &Document| -> Vec<_> {
         doc.cable_routes.iter().filter(|r| r.accepted.is_some()).map(|r| (r.id, doc.route_effective_anchors(r))).collect()
     };

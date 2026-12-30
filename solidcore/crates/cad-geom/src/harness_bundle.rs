@@ -527,25 +527,7 @@ impl Spine {
     ///
     /// Distances that are not finite or out of order, or a span that does not evaluate.
     pub fn part(&self, from: f64, to: f64) -> Result<Vec<PathSpan>, HarnessError> {
-        let refuse = |reason: &str| HarnessError::new("part of a spine", reason);
-        if !(from.is_finite() && to.is_finite() && from < to) {
-            return Err(refuse("its ends are not in order along the spine"));
-        }
-        let mut out = Vec::new();
-        for (start, length, span) in &self.spans {
-            let (a, b) = ((from - start) / length, (to - start) / length);
-            if b <= 1e-9 || a >= 1.0 - 1e-9 {
-                continue;
-            }
-            let piece = if a <= 1e-9 && b >= 1.0 - 1e-9 {
-                *span
-            } else {
-                sub_span(span, a.max(0.0), b.min(1.0))
-                    .ok_or_else(|| refuse("a span could not be cut"))?
-            };
-            out.push(piece);
-        }
-        Ok(out)
+        part_of(&self.spans, from, to)
     }
 
     /// Its greatest curvature: the reciprocal of its certified least bend radius.
@@ -557,6 +539,53 @@ impl Spine {
         let bend = certify_bend_radius(&self.spans())?;
         Ok(1.0 / bend.certified_radius)
     }
+}
+
+/// The part of `path` from `from` to `to` along it (kept within its ends), cut exactly. Unlike a
+/// [`Spine`], the path may turn sharply between two spans.
+///
+/// # Errors
+///
+/// A span with no length, or as [`Spine::part`].
+pub fn path_part(path: &[PathSpan], from: f64, to: f64) -> Result<Vec<PathSpan>, HarnessError> {
+    let mut length = 0.0;
+    let mut spans = Vec::with_capacity(path.len());
+    for span in path {
+        let own = span
+            .length()
+            .filter(|l| *l > 0.0)
+            .ok_or_else(|| HarnessError::new("part of a path", "a span has no length"))?;
+        spans.push((length, own, *span));
+        length += own;
+    }
+    part_of(&spans, from, to)
+}
+
+/// The part between two distances along `spans`, each with where it starts and its length.
+fn part_of(
+    spans: &[(f64, f64, PathSpan)],
+    from: f64,
+    to: f64,
+) -> Result<Vec<PathSpan>, HarnessError> {
+    let refuse = |reason: &str| HarnessError::new("part of a spine", reason);
+    if !(from.is_finite() && to.is_finite() && from < to) {
+        return Err(refuse("its ends are not in order along the spine"));
+    }
+    let mut out = Vec::new();
+    for (start, length, span) in spans {
+        let (a, b) = ((from - start) / length, (to - start) / length);
+        if b <= 1e-9 || a >= 1.0 - 1e-9 {
+            continue;
+        }
+        let piece = if a <= 1e-9 && b >= 1.0 - 1e-9 {
+            *span
+        } else {
+            sub_span(span, a.max(0.0), b.min(1.0))
+                .ok_or_else(|| refuse("a span could not be cut"))?
+        };
+        out.push(piece);
+    }
+    Ok(out)
 }
 
 /// A unit direction square to the unit `t`: from +Z, or +X where the spine runs close to it.
@@ -659,6 +688,16 @@ pub struct FanOut {
     pub length: Option<f64>,
 }
 
+/// The radius of a circle about the spine that holds conductors laid as `lay`, `gap` apart: what
+/// [`LaidBundle::enclosing_radius`] says, without laying them.
+///
+/// # Errors
+///
+/// What [`pack_circle_offsets`] refuses, or a braid no ring holds.
+pub fn laid_bundle_radius(radii: &[f64], gap: f64, lay: Lay) -> Result<f64, HarnessError> {
+    Section::new(radii, gap, lay).map(|(_, radius)| radius)
+}
+
 /// What [`conductor_centerlines`] lays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleRequest<'a> {
@@ -726,6 +765,22 @@ pub fn pin_offsets(exit: Vec3, row: Vec3, cells: &[Vec2]) -> Result<Vec<Vec3>, H
         .ok_or_else(|| refuse("the row runs along the exit"))?;
     let column = exit.cross(row);
     Ok(cells.iter().map(|c| row * c.x + column * c.y).collect())
+}
+
+/// Where a bundle's conductors pass the place it splits at, for [`FanOut::pins`] of every bundle
+/// that ends there: conductors of `radii` packed `gap` apart across `tangent`, each measured from
+/// the split. The same `tangent`, `radii` and `gap` always give the same places, so a conductor
+/// ends in one bundle where it goes on in the next.
+///
+/// # Errors
+///
+/// A tangent with no direction, or what [`pack_circle_offsets`] refuses.
+pub fn split_places(tangent: Vec3, radii: &[f64], gap: f64) -> Result<Vec<Vec3>, HarnessError> {
+    let along = tangent
+        .normalized()
+        .ok_or_else(|| HarnessError::new("split", "the bundle has no direction there"))?;
+    let packed = pack_circle_offsets(radii, gap)?;
+    pin_offsets(along, square_to(along), &packed.offsets)
 }
 
 /// The way a connector's rows run where nothing says: level, for one that conductors leave
@@ -1234,18 +1289,6 @@ pub fn conductor_centerlines(
         _ => 0,
     };
     let pitch = (turns > 0).then(|| travel / f64::from(turns));
-    let layout = Layout {
-        section: &section,
-        turn,
-        rate: pitch.map_or(0.0, |p| TAU / p),
-        fade,
-        from,
-        to,
-        length,
-        start: start.as_ref().map(|e| (e, fan_start)),
-        end: end.as_ref().map(|e| (e, fan_end)),
-    };
-
     let longest = 8.0_f64.max(length / 1024.0);
     let lay = pitch.map_or(longest, |p| longest.min(p / (12.0 * weave)));
     let fan_steps = [fan_start, fan_end].map(|fan| {
@@ -1275,6 +1318,21 @@ pub fn conductor_centerlines(
             (length - end.as_ref().map_or(0.0, |e| e.stub), zone(fan_end)),
             (length, lay),
         ])?
+    };
+    // How the frame turns along the spine depends a little on the steps, so the pins are read again
+    // in the frames the conductors are laid in: those end on the pins.
+    let start = read_end(request.start, stations.first())?;
+    let end = read_end(request.end, stations.last())?;
+    let layout = Layout {
+        section: &section,
+        turn,
+        rate: pitch.map_or(0.0, |p| TAU / p),
+        fade,
+        from,
+        to,
+        length,
+        start: start.as_ref().map(|e| (e, fan_start)),
+        end: end.as_ref().map(|e| (e, fan_end)),
     };
     let mut conductors = Vec::with_capacity(count);
     let mut chains = Vec::with_capacity(count);
@@ -1485,19 +1543,18 @@ pub struct SheathLayout<'a> {
     pub least: f64,
 }
 
-/// The sleeves of a sheath along `spine`, in order, each followed by its cuffs. A sleeve too
-/// short for two whole cuffs has two of half its length.
+/// Where the sleeves of a sheath run, from and to along a bundle `length` long, in order.
 ///
 /// # Errors
 ///
 /// Lengths that are negative or not finite, or a window whose ends are not in order.
-pub fn sheath_spans(
-    spine: &Spine,
+pub fn sheath_sleeves(
+    length: f64,
     layout: &SheathLayout<'_>,
-) -> Result<Vec<SheathSpan>, HarnessError> {
+) -> Result<Vec<(f64, f64)>, HarnessError> {
     let refuse = |reason: &str| HarnessError::new("sheath", reason);
     let [head, tail] = layout.bare_ends;
-    if [head, tail, layout.cuff, layout.least]
+    if [length, head, tail, layout.cuff, layout.least]
         .iter()
         .any(|l| !(l.is_finite() && *l >= 0.0))
     {
@@ -1512,7 +1569,7 @@ pub fn sheath_spans(
     }
     let mut windows = layout.windows.to_vec();
     windows.sort_by(|[a, _], [b, _]| a.total_cmp(b));
-    let last = spine.length() - tail;
+    let last = length - tail;
     let mut sleeves = Vec::new();
     let mut at = head;
     for [a, b] in windows {
@@ -1524,6 +1581,32 @@ pub fn sheath_spans(
     if last > at {
         sleeves.push((at, last));
     }
+    sleeves.retain(|(from, to)| to - from >= layout.least.max(1e-6));
+    Ok(sleeves)
+}
+
+/// How much of a bundle `length` long a sheath covers: its [`sheath_sleeves`] together.
+///
+/// # Errors
+///
+/// As [`sheath_sleeves`].
+pub fn sheathed_length(length: f64, layout: &SheathLayout<'_>) -> Result<f64, HarnessError> {
+    Ok(sheath_sleeves(length, layout)?
+        .iter()
+        .map(|(from, to)| to - from)
+        .sum())
+}
+
+/// The sleeves of a sheath along `spine`, in order, each followed by its cuffs. A sleeve too
+/// short for two whole cuffs has two of half its length.
+///
+/// # Errors
+///
+/// Lengths that are negative or not finite, or a window whose ends are not in order.
+pub fn sheath_spans(
+    spine: &Spine,
+    layout: &SheathLayout<'_>,
+) -> Result<Vec<SheathSpan>, HarnessError> {
     let mut out = Vec::new();
     let mut cover = |part, from, to| -> Result<(), HarnessError> {
         out.push(SheathSpan {
@@ -1534,10 +1617,7 @@ pub fn sheath_spans(
         });
         Ok(())
     };
-    for (from, to) in sleeves {
-        if to - from < layout.least.max(1e-6) {
-            continue;
-        }
+    for (from, to) in sheath_sleeves(spine.length(), layout)? {
         cover(SheathPart::Sleeve, from, to)?;
         let cuff = layout.cuff.min(0.5 * (to - from));
         if cuff > 1e-6 {
@@ -1552,6 +1632,30 @@ pub fn sheath_spans(
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    #[test]
+    fn a_path_with_a_corner_is_cut_and_a_split_keeps_its_places() {
+        let corner = [
+            PathSpan::Line {
+                a: Vec3::ZERO,
+                b: Vec3::X * 10.0,
+            },
+            PathSpan::Line {
+                a: Vec3::X * 10.0,
+                b: Vec3::X * 10.0 + Vec3::Y * 10.0,
+            },
+        ];
+        let part = path_part(&corner, 5.0, 15.0).unwrap();
+        assert_eq!(part.len(), 2);
+        assert!(part[0].start().dist(Vec3::X * 5.0) < 1e-12);
+        assert!(part[1].end().dist(Vec3::X * 10.0 + Vec3::Y * 5.0) < 1e-12);
+        assert!(path_part(&corner, 15.0, 5.0).is_err());
+
+        let places = split_places(Vec3::X * 3.0, &[1.0, 1.0], 0.2).unwrap();
+        assert!((places[0].dist(places[1]) - 2.2).abs() < 1e-9);
+        assert!(places.iter().all(|p| p.x.abs() < 1e-12));
+        assert!(split_places(Vec3::ZERO, &[1.0], 0.0).is_err());
+    }
 
     fn straight(length: f64) -> Spine {
         Spine::new(&[PathSpan::Line {
@@ -1591,6 +1695,56 @@ mod tests {
             }
         }
         packed
+    }
+
+    #[test]
+    fn conductors_end_on_their_pins_however_the_spine_turns() {
+        let v = |x, y, z| Vec3::new(x, y, z);
+        let curve = SpaceBezier::cubic([
+            Vec3::ZERO,
+            v(100.0, 0.0, 0.0),
+            v(0.0, 100.0, 0.0),
+            v(100.0, 100.0, 100.0),
+        ])
+        .unwrap();
+        let spine = Spine::new(&[PathSpan::Bezier(curve)]).unwrap();
+        let last = *spine.stations(1.0).unwrap().last().unwrap();
+        let fan = FanOut {
+            pins: vec![last.across(Vec2::new(5.0, 0.0))],
+            stub: 0.0,
+            length: Some(100.0),
+        };
+        let laid = conductor_centerlines(
+            &spine,
+            &BundleRequest {
+                end: Some(&fan),
+                ..request(&[0.5], Lay::Parallel)
+            },
+        )
+        .unwrap();
+        let end = laid.conductors[0].spans.last().unwrap().end();
+        let pin = v(100.0, 100.0, 100.0) + fan.pins[0];
+        assert!(end.dist(pin) < 1e-6, "{}", end.dist(pin));
+    }
+
+    #[test]
+    fn a_bundles_radius_is_known_before_it_is_laid() {
+        for lay in [
+            Lay::Parallel,
+            Lay::Twisted { pitch: 60.0 },
+            Lay::Braided { pitch: 60.0 },
+        ] {
+            for count in 1..7 {
+                let radii = vec![1.0; count];
+                let request = BundleRequest {
+                    gap: 0.08,
+                    ..request(&radii, lay)
+                };
+                let laid = conductor_centerlines(&straight(400.0), &request).unwrap();
+                let radius = laid_bundle_radius(&radii, 0.08, lay).unwrap();
+                assert_eq!(radius, laid.enclosing_radius);
+            }
+        }
     }
 
     #[test]
@@ -1914,6 +2068,7 @@ mod tests {
             .collect();
         assert_eq!(sleeves, [(10.0, 40.0), (60.0, 92.0)]);
         assert_eq!(covers.len(), 6);
+        assert!((sheathed_length(spine.length(), &layout).unwrap() - 62.0).abs() < 1e-9);
         for c in &covers {
             assert!((c.spans[0].start().x - c.from).abs() < 1e-9);
             assert!((c.spans.last().unwrap().end().x - c.to).abs() < 1e-9);

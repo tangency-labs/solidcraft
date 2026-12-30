@@ -282,6 +282,14 @@ fn directions(axis: Vec3, mount: Option<Vec3>) -> Option<[Vec3; 3]> {
     Some([vec(crate::vector::cross(up, along)), vec(up), vec(along)])
 }
 
+/// The way out of the panel a clip stands on, square to its `axis`: `mount` turned square, or
+/// without one the side [`ClipSpec::shape`] takes for itself. That is chosen by the axes `axis`
+/// is given in, so a clip on a part that is turned asks in the part's own.
+#[must_use]
+pub fn mount_side(axis: Vec3, mount: Option<Vec3>) -> Option<Vec3> {
+    directions(axis, mount).map(|[_, up, _]| up)
+}
+
 impl ClipSpec {
     /// This clip's pieces round a bore centred at `centre` along `axis`, the panel under it
     /// facing `mount`.

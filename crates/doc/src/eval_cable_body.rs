@@ -3,7 +3,7 @@
 //! the cable as the least-bending curve of those lengths through its anchors
 //! ([`solidcraft_feature_route::shape`]), swept along tangent circular arcs fitted to it; a route
 //! without lays it along its anchors, straight between them and round at the corners it rounds
-//! ([`solidcraft_feature_route::laid_arcs`]); a Cable feature with a corner radius also rounds
+//! ([`solidcraft_feature_route::laid_stations`]); a Cable feature with a corner radius also rounds
 //! the corners the route leaves sharp, for its body only
 //! ([`solidcraft_feature_route::body_corners`]).
 //!
@@ -20,17 +20,19 @@
 use super::*;
 use crate::ports::{AnchorOn, Port};
 use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteLay, RouteSection, RouteSheath, RouteSpanConductors};
-use cad_geom::harness_bundle::{SheathLayout, SheathPart, Spine, sheath_spans};
+use cad_geom::harness_bundle::{SheathPart, Spine, path_part, sheath_spans, split_places};
 use cad_geom::harness_route::{
     BranchIncident, SplineAnchor, align_branch_tangent, branch_incident, branch_tangent, port_spline_anchor, sample_path_spans,
     tangent_spline_path_with_stations,
 };
 use cad_geom::ribbon::{Lay, Station};
-use solidcraft_feature_route::bundle::{BundleLay, BundleSpec, PinFan, PinLayout, lay_bundle, required_bend_radius_mm};
+use solidcraft_feature_route::bundle::{
+    BundleEnd, BundleLay, BundleSpec, CONDUCTOR_GAP_MM, LaidBundle, PinFan, PinLayout, lay_bundle, required_bend_radius_mm,
+};
 use solidcraft_feature_route::netlist::ConnectorMeta;
 use solidcraft_feature_route::shape::{Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::wire_table::color_info;
-use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, body_corners, laid_arcs};
+use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Sharp, Unrounded, body_corners, laid_stations};
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
@@ -58,14 +60,15 @@ pub(super) fn tools(doc: &Document, f: &Feature, route_id: u64, corner_radius: O
     Ok(vec![single_tube_tool(doc, route, corner_radius, warning)?])
 }
 
-/// Evaluated centerline path of a route (or sub-span of a branched route), shared across
-/// `CableBody`, `route.list`, `route.check`, `route.bom`, `route.wireviz.sync`,
-/// `route.nailboard.export`, `route.guide.export`, and `CableJunctions`.
+/// Evaluated centerline path of a route, shared across `CableBody`, `route.list`, `route.check`,
+/// `route.bom`, `route.wireviz.sync`, `route.nailboard.export`, `route.guide.export`, and
+/// `CableJunctions`.
 #[derive(Clone, Debug)]
 pub struct EvaluatedRoutePath {
     pub spans: Vec<kernel::PathSeg>,
-    /// Cumulative arc length at each anchor in the evaluated slice when laid as a spline.
-    pub anchor_stations: Option<Vec<f64>>,
+    /// How far along the path each anchor lies (mm): one whose corner is rounded, at the middle of
+    /// its arc.
+    pub anchor_stations: Vec<f64>,
     /// Corners rounded smaller than `corner_radius` when laid as straight+arcs.
     pub smaller_corners: Vec<(usize, f64)>,
 }
@@ -73,10 +76,26 @@ pub struct EvaluatedRoutePath {
 impl EvaluatedRoutePath {
     /// Total 3D arc length of `spans` (mm).
     pub fn total_length_mm(&self) -> f64 {
-        self.anchor_stations
-            .as_ref()
-            .and_then(|s| s.last().copied())
-            .unwrap_or_else(|| self.spans.iter().filter_map(cad_geom::path::PathSpan::length).sum())
+        self.anchor_stations.last().copied().unwrap_or(0.0)
+    }
+
+    /// How far along the path (mm) anchors `start` and `end` lie.
+    pub fn stations(&self, start: usize, end: usize) -> Option<(f64, f64)> {
+        Some((*self.anchor_stations.get(start)?, *self.anchor_stations.get(end)?))
+    }
+
+    /// The part of the path between anchors `start` and `end`. The whole path is laid once and cut,
+    /// so the parts a split route is made of meet and add up to the length the whole has.
+    ///
+    /// # Errors
+    ///
+    /// Anchors the path does not have, or with no cable between them.
+    pub fn between(&self, start: usize, end: usize) -> Result<Vec<kernel::PathSeg>> {
+        if start == 0 && end + 1 == self.anchor_stations.len() {
+            return Ok(self.spans.clone());
+        }
+        let (from, to) = self.stations(start, end).ok_or_else(|| invalid(format!("the cable has no anchors {} to {}", start + 1, end + 1)))?;
+        path_part(&self.spans, from, to).map_err(|e| invalid(format!("the cable between anchors {} and {}: {e}", start + 1, end + 1)))
     }
 }
 
@@ -219,57 +238,163 @@ fn route_bend_radius(doc: &Document, route: &CableRoute) -> f64 {
     required_bend_radius_mm(od, covering.as_ref(), factor, None)
 }
 
-/// Evaluate a route (or sub-span `range` of `effective`) without fixed lengths, choosing smooth C¹
-/// tangent-spline routing whenever [`Document::route_uses_spline`] is true and straight+arc
-/// rounding otherwise.
-///
-/// A spline is always laid through the whole route and a sub-span cut out of it, so the pieces a
-/// split route is made of meet without a corner and add up to the length the whole route has.
+/// Lay the whole of `route` through its `effective` anchors where they are `placed`: the solved
+/// shape of a route that holds its cable's lengths, a smooth C¹ tangent spline where
+/// [`Document::route_uses_spline`], and straight lines with rounded corners otherwise, with
+/// `corner_radius` at the corners the route leaves sharp. `sharp` says whether a corner left
+/// unrounded still is refused.
 ///
 /// # Errors
 ///
-/// A `range` or `placed` that does not match `effective`, a spline with no length, or corners the
-/// route cannot round.
+/// `placed` that does not match `effective`, lengths the cable cannot take, a spline with no
+/// length, or corners the route cannot round.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_route_subspan(
+pub fn evaluate_route(
     doc: &Document,
     route: &CableRoute,
     effective: &[RouteAnchor],
-    range: std::ops::RangeInclusive<usize>,
     placed: &[(Vec3, Option<Vec3>)],
     branch_tangents: &BranchTangents,
     mat_of: &dyn Fn(&[u64]) -> Option<Mat>,
     corner_radius: Option<f64>,
+    sharp: Sharp,
 ) -> Result<EvaluatedRoutePath> {
-    let (start_i, end_i) = (*range.start(), *range.end());
-    let no_span = || invalid(format!("cable route `{}` has no anchors {start_i} to {end_i}", route.name));
-    if placed.len() != effective.len() {
-        return Err(no_span());
+    if placed.len() != effective.len() || effective.len() < 2 {
+        return Err(invalid(format!("cable route `{}` needs two anchors, each where its part is placed", route.name)));
     }
-    let sub_anchors = effective.get(start_i..=end_i).ok_or_else(no_span)?;
-    let sub_placed = placed.get(start_i..=end_i).ok_or_else(no_span)?;
-    let whole = start_i == 0 && end_i + 1 == effective.len();
+    if let Some(lengths) = &route.lengths {
+        let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
+        let frame = effective.first().zip(placed.first()).and_then(|(a, p)| part_frame(&mat_of(&a.occurrence)?, p.0));
+        let shape = solved_shape(route, effective, placed, lengths, accepted.as_ref(), frame)?;
+        return shape_path(route, &shape);
+    }
     if doc.route_uses_spline(route, effective) {
-        let refused = |e: cad_geom::harness_bundle::HarnessError| invalid(format!("cable route `{}`: {e}", route.name));
         let anchors = build_spline_anchors(doc, route, effective, placed, branch_tangents, mat_of);
-        let path = tangent_spline_path_with_stations(&anchors, route_bend_radius(doc, route)).map_err(refused)?;
-        let (spans, stations) = if whole {
-            (path.spans, path.anchor_stations)
-        } else {
-            let stations = path.anchor_stations.get(start_i..=end_i).ok_or_else(no_span)?;
-            let (Some(&from), Some(&to)) = (stations.first(), stations.last()) else { return Err(no_span()) };
-            let spans = Spine::new(&path.spans).and_then(|spine| spine.part(from, to)).map_err(refused)?;
-            (spans, stations.iter().map(|s| s - from).collect())
-        };
-        return Ok(EvaluatedRoutePath { spans, anchor_stations: Some(stations), smaller_corners: Vec::new() });
+        let path = tangent_spline_path_with_stations(&anchors, route_bend_radius(doc, route))
+            .map_err(|e| invalid(format!("cable route `{}`: {e}", route.name)))?;
+        return Ok(EvaluatedRoutePath { spans: path.spans, anchor_stations: path.anchor_stations, smaller_corners: Vec::new() });
     }
-    let (spans, smaller_corners) = if whole {
-        laid(route, sub_anchors, sub_placed, corner_radius)?
-    } else {
-        let sub_route = CableRoute { anchors: sub_anchors.to_vec(), from: None, lengths: None, ..route.clone() };
-        laid(&sub_route, sub_anchors, sub_placed, corner_radius)?
+    let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
+    let (corners, smaller_corners) = corners(route, effective, &pose, corner_radius)?;
+    let (spans, anchor_stations) = laid_stations(&pose, &corners, sharp).map_err(|e| laid_error(&route.name, e))?;
+    Ok(EvaluatedRoutePath { spans, anchor_stations, smaller_corners })
+}
+
+/// A solved cable as the tangent arcs it is swept along, with its anchors between its spans.
+fn shape_path(route: &CableRoute, shape: &Shape) -> Result<EvaluatedRoutePath> {
+    let spans = shape
+        .arcs(SWEEP_ARC_TURN)
+        .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))?;
+    // The arcs run a little off the length they were fitted to.
+    let swept: f64 = spans.iter().filter_map(cad_geom::path::PathSpan::length).sum();
+    let solved: f64 = shape.spans.iter().map(|s| s.length_mm).sum();
+    let mut anchor_stations = vec![0.0];
+    let mut at = 0.0;
+    for span in &shape.spans {
+        at += span.length_mm;
+        anchor_stations.push(at * swept / solved.max(f64::MIN_POSITIVE));
+    }
+    Ok(EvaluatedRoutePath { spans, anchor_stations, smaller_corners: Vec::new() })
+}
+
+/// The corner radius the body of `route` rounds the corners at that the route leaves sharp: the
+/// Cable feature's `corner_radius`, or the usual one of a route split into bundles, whose
+/// conductors cannot turn at a point.
+pub fn route_body_corner(
+    doc: &Document,
+    route: &CableRoute,
+    anchors: &[RouteAnchor],
+    conductors: &[RouteSpanConductors],
+    corner_radius: Option<f64>,
+) -> Option<f64> {
+    let split = conductors.iter().any(|span| span.start_anchor > 0 || span.end_anchor + 1 < anchors.len());
+    corner_radius.or_else(|| split.then(|| (3.0 * doc.effective_route_od(route).unwrap_or(4.0)).max(6.0)))
+}
+
+/// Where each wire passes each place bundles meet, from that place: by the place's node id
+/// ([`Document::route_anchor_node_id`]) and the wire's id.
+pub type SplitPlaces = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec3>>;
+
+/// Where the netlist's wires pass the places `route` meets other bundles at, or is split itself.
+/// Every bundle there takes the places from here, so a wire ends in one where it goes on in the
+/// next. A place between bundles with no direction of its own is left out.
+pub fn route_split_places(doc: &Document, route: &CableRoute, mat_of: &dyn Fn(&[u64]) -> Option<Mat>) -> SplitPlaces {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut out = SplitPlaces::new();
+    let Some(wiring) = doc.route_wiring() else { return out };
+    // The wires that pass each node, with their radii, and how many bundles end there.
+    let mut nodes: BTreeMap<&str, (usize, BTreeMap<String, f64>)> = BTreeMap::new();
+    let mut own: BTreeSet<&str> = BTreeSet::new();
+    for edge in &wiring.edges {
+        let Some(on) = wiring.segments.get(&edge.segment_id).and_then(|&(id, ..)| doc.cable_route(id)) else { continue };
+        let Some(wires) = wiring.assignment.per_segment.get(&edge.segment_id).filter(|w| !w.is_empty() && on.wires.is_empty()) else { continue };
+        for node in edge.nodes.iter().map(String::as_str).filter(|n| !n.starts_with("port:")) {
+            let (ends, radii) = nodes.entry(node).or_default();
+            *ends += 1;
+            radii.extend(wires.iter().map(|w| (w.wire_id(), 0.5 * w.conductor().od_mm())));
+            if on.id == route.id {
+                own.insert(node);
+            }
+        }
+    }
+    let tangents = route_branch_tangents(doc, route, mat_of);
+    for (node, (ends, radii)) in nodes {
+        if ends < 2 || !own.contains(node) {
+            continue;
+        }
+        let clip = node.strip_prefix("clip:").and_then(|id| doc.route_clip(id.parse().ok()?));
+        let along = tangents.get(node).copied().or_else(|| clip.and_then(|c| turned_by(mat_of, &c.occurrence, c.axis)));
+        let sizes: Vec<f64> = radii.values().copied().collect();
+        if let Some(places) = along.and_then(|t| split_places(t, &sizes, CONDUCTOR_GAP_MM).ok()) {
+            out.insert(node.to_string(), radii.into_keys().zip(places).collect());
+        }
+    }
+    out
+}
+
+/// The conductors and sheath of `span` laid along its part of `path`, the whole of `route` as
+/// [`evaluate_route`] lays it: from the pins of the connectors at its ends, and at each place it
+/// meets other bundles as `places` ([`route_split_places`]) puts its wires there.
+///
+/// # Errors
+///
+/// A part the conductors cannot follow or fan out along.
+pub fn laid_route_span(
+    doc: &Document,
+    route: &CableRoute,
+    anchors: &[RouteAnchor],
+    path: &EvaluatedRoutePath,
+    span: &RouteSpanConductors,
+    places: &SplitPlaces,
+    mat_of: &dyn Fn(&[u64]) -> Option<Mat>,
+) -> Result<LaidBundle> {
+    let segs = path.between(span.start_anchor, span.end_anchor)?;
+    let (from, to) = path.stations(span.start_anchor, span.end_anchor).unwrap_or((0.0, path.total_length_mm()));
+    let sheath = route.sheath.as_ref().map(|s| s.to_sheath_spec().within(from, to, path.total_length_mm()));
+    let max_stub = 0.35 * (to - from);
+    let end = |index: usize, pins: &[Option<u32>]| -> Option<BundleEnd> {
+        if let Some(fan) = anchors.get(index).and_then(|a| port_pin_fan(doc, a, pins, max_stub, mat_of)) {
+            return Some(BundleEnd::Pins(fan));
+        }
+        if !route.wires.is_empty() {
+            return None;
+        }
+        let here = places.get(&doc.route_anchor_node_id(route, anchors, index))?;
+        span.conductors.iter().map(|c| here.get(&c.wire_id).copied()).collect::<Option<Vec<_>>>().map(BundleEnd::Places)
     };
-    Ok(EvaluatedRoutePath { spans, anchor_stations: None, smaller_corners })
+    let (start, end) = (end(span.start_anchor, &span.from_pins), end(span.end_anchor, &span.to_pins));
+    let hints: Vec<&str> = span.cable_hints.iter().map(String::as_str).collect();
+    lay_bundle(&BundleSpec {
+        spine: &segs,
+        conductors: &span.conductors,
+        lay: route.lay.map_or(BundleLay::Auto, RouteLay::to_bundle_lay),
+        hints: &hints,
+        start: start.as_ref(),
+        end: end.as_ref(),
+        sheath: sheath.as_ref(),
+        dynamic: route.is_dynamic,
+    })
+    .map_err(|e| invalid(format!("cable route `{}` bundle: {e}", route.name)))
 }
 
 fn single_tube_tool(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Traced> {
@@ -293,7 +418,6 @@ fn single_tube_tool(doc: &Document, route: &CableRoute, corner_radius: Option<f6
     // Where the user accepted an installation, the body follows it: a fold with two mirror
     // shapes lays the side the user installed, wherever the design was moved from. That seed
     // is in the world, so such a cable is never one moved from before.
-    let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
     let key =
         frame.filter(|_| route.accepted.is_none()).map(|frame| CableKey::of(route, &anchors, radius, corner_radius, &placed, spline.as_ref(), frame));
     let kept = key.as_ref().and_then(|key| CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| k.matches(key)));
@@ -307,22 +431,8 @@ fn single_tube_tool(doc: &Document, route: &CableRoute, corner_radius: Option<f6
             (moved(&body, then, key.frame)?, seg_count)
         }
         _ => {
-            let (segs, smaller): (Vec<kernel::PathSeg>, Vec<(usize, f64)>) = match &route.lengths {
-                Some(lengths) => (solved(route, &anchors, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
-                None => {
-                    let eval = evaluate_route_subspan(
-                        doc,
-                        route,
-                        &anchors,
-                        0..=anchors.len().saturating_sub(1),
-                        &placed,
-                        &branch_tangents,
-                        &mat_of,
-                        corner_radius,
-                    )?;
-                    (eval.spans, eval.smaller_corners)
-                }
-            };
+            let path = evaluate_route(doc, route, &anchors, &placed, &branch_tangents, &mat_of, corner_radius, Sharp::Refused)?;
+            let (segs, smaller) = (path.spans, path.smaller_corners);
             if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
                 *warning = Some(said);
             }
@@ -440,20 +550,19 @@ fn swept_annular_body_checked(r_in: f64, r_out: f64, segs: &[kernel::PathSeg], r
     let first = segs.first().ok_or_else(|| invalid("the sheath has no length"))?;
     let (t, _) = first.tangents().ok_or_else(|| invalid("the sheath spine has no direction"))?;
     let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("the sheath section plane"))?;
-    let hole = (r_in > 0.05 && r_in < r_out - 0.05).then_some(r_in);
+    let hole = (r_in > 0.05 && r_in < r_out).then_some(r_in);
     sweep_bundle_round(&plane, hole, r_out, segs, rigor)
 }
 
 /// Build a [`PinFan`] for an anchor sitting on a saved connector [`Port`], transforming the port's
 /// `exit_dir`, `pin_row_dir`, and `pad_normal` into world space.
-fn port_pin_fan(doc: &Document, anchor: &RouteAnchor, pins: &[Option<u32>], max_stub: f64) -> Option<PinFan> {
+fn port_pin_fan(doc: &Document, anchor: &RouteAnchor, pins: &[Option<u32>], max_stub: f64, mat_of: &dyn Fn(&[u64]) -> Option<Mat>) -> Option<PinFan> {
     let AnchorOn::Port(pid) = anchor.on? else { return None };
     let port: &Port = doc.port(pid)?;
-    let m = part_placed(doc, &port.occurrence, port.component, &port.sources).ok()?;
-    let turn = |d: Vec3| crate::apply_point(&m, d) - crate::apply_point(&m, Vec3::ZERO);
-    let exit = turn(port.exit_dir);
-    let row = port.pin_row_dir.map(turn);
-    let pad_normal = port.pad_normal.map(turn);
+    let turn = |d: Vec3| turned_by(mat_of, &port.occurrence, d);
+    let exit = turn(port.exit_dir)?;
+    let row = port.pin_row_dir.and_then(turn);
+    let pad_normal = port.pad_normal.and_then(turn);
     let resolved_pins: Vec<u32> = pins.iter().enumerate().map(|(i, p)| p.unwrap_or((i + 1) as u32)).collect();
     let pincount = port.pin_count.unwrap_or_else(|| u32::try_from(resolved_pins.len().max(1)).unwrap_or(1));
     let layout = if let Some(pitch) = port.pin_pitch_mm.filter(|p| p.is_finite() && *p > 0.0) {
@@ -477,6 +586,9 @@ fn port_pin_fan(doc: &Document, anchor: &RouteAnchor, pins: &[Option<u32>], max_
     Some(PinFan { exit, row, pad_normal, layout, pincount, pins: resolved_pins, stub_mm, length_mm: None })
 }
 
+/// The thinnest wall a sheath's body is given (mm): one of no thickness is no body.
+const LEAST_WALL_MM: f64 = 0.01;
+
 /// Sweep the outer sheath sleeves and heat-shrink end cuffs for a laid spine.
 fn sweep_sheath_tools(
     sheath: &RouteSheath,
@@ -484,7 +596,9 @@ fn sweep_sheath_tools(
     spans: &[cad_geom::harness_bundle::SheathSpan],
     rigor: kernel::rigor::Rigor,
 ) -> Result<Vec<Traced>> {
-    let wall = sheath.to_covering_spec().effective_wall_mm().max(0.2);
+    let wall = sheath.to_covering_spec().effective_wall_mm().max(LEAST_WALL_MM);
+    // Clear of the cable inside, by less where the wall is thin.
+    let r_in = 0.5 * core_od_mm + (0.25 * wall).min(0.05);
     let sleeve_rgb = sheath.color.as_deref().and_then(color_info).map_or([46, 48, 54], |c| c.rgb);
     let cuff_rgb = [24, 25, 29];
     let mut out = Vec::with_capacity(spans.len());
@@ -493,8 +607,8 @@ fn sweep_sheath_tools(
             continue;
         }
         let (r_in, r_out, rgb, label) = match span.part {
-            SheathPart::Sleeve => (0.5 * core_od_mm + 0.05, 0.5 * core_od_mm + wall, sleeve_rgb, "Sheath"),
-            SheathPart::Cuff => (0.5 * core_od_mm + 0.05, 0.5 * core_od_mm + wall + 0.25, cuff_rgb, "Heat-Shrink Cuff"),
+            SheathPart::Sleeve => (r_in, 0.5 * core_od_mm + wall, sleeve_rgb, "Sheath"),
+            SheathPart::Cuff => (r_in, 0.5 * core_od_mm + wall + 0.25, cuff_rgb, "Heat-Shrink Cuff"),
         };
         let (body, seg_count) = swept_annular_body_checked(r_in, r_out, &span.spans, rigor)?;
         let painted = paint_body(body, rgb, Some(label));
@@ -515,14 +629,16 @@ fn bundle_tools(
 ) -> Result<Vec<Traced>> {
     let anchors = effective_anchors(doc, route)?;
     let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let frame = first_part_frame(doc, &anchors, &placed);
-    let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
-    let lay_mode = route.lay.map_or(BundleLay::Auto, RouteLay::to_bundle_lay);
-    let sheath_spec = route.sheath.as_ref().map(RouteSheath::to_sheath_spec);
     let rigor = kernel::rigor::for_design(doc.certify_geometry);
     let uses_spline = doc.route_uses_spline(route, &anchors);
     let mat_of = |occ: &[u64]| doc.placement_frame(occ).ok();
     let branch_tangents = if uses_spline { route_branch_tangents(doc, route, &mat_of) } else { BranchTangents::new() };
+
+    let body_corner = route_body_corner(doc, route, &anchors, span_conductors, corner_radius);
+    let path = evaluate_route(doc, route, &anchors, &placed, &branch_tangents, &mat_of, body_corner, Sharp::Refused)?;
+    if let Some(said) = smaller_corners_warning(route, corner_radius, &path.smaller_corners) {
+        *warning = Some(said);
+    }
 
     // Single-tube route with an outer sheath (no explicit conductors or netlist wires).
     if span_conductors.is_empty() {
@@ -531,92 +647,28 @@ fn bundle_tools(
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| d / 2.0)
             .ok_or_else(|| invalid(format!("cable route `{}` needs conductors or an outside diameter (`od`) for its body", route.name)))?;
-        let (segs, smaller) = match &route.lengths {
-            Some(lengths) => (solved(route, &anchors, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
-            None => {
-                let eval = evaluate_route_subspan(
-                    doc,
-                    route,
-                    &anchors,
-                    0..=anchors.len().saturating_sub(1),
-                    &placed,
-                    &branch_tangents,
-                    &mat_of,
-                    corner_radius,
-                )?;
-                (eval.spans, eval.smaller_corners)
-            }
-        };
-        if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
-            *warning = Some(said);
-        }
+        let segs = path.spans;
         let (core_body, core_segs) = if uses_spline {
             swept_wire_body_checked(radius, &segs, rigor)?
         } else {
             (swept_cable_body(radius, &segs)?, Loop2::circle(Vec2::ZERO, radius).segs.len())
         };
         let mut out = vec![crate::lineage::pipe_tool(core_body, core_segs)];
-        if let (Some(sheath), Some(spec)) = (&route.sheath, &sheath_spec) {
+        if let Some(sheath) = &route.sheath {
+            let spec = sheath.to_sheath_spec();
             let spine = Spine::new(&segs).map_err(|e| invalid(format!("cable route `{}`: {e}", route.name)))?;
-            let spans =
-                sheath_spans(&spine, &SheathLayout { bare_ends: spec.bare_ends_mm, windows: &spec.windows_mm, cuff: spec.cuff_mm, least: 1.0 })
-                    .map_err(|e| invalid(format!("cable route `{}` sheath: {e}", route.name)))?;
+            let spans = sheath_spans(&spine, &spec.layout()).map_err(|e| invalid(format!("cable route `{}` sheath: {e}", route.name)))?;
             out.extend(sweep_sheath_tools(sheath, 2.0 * radius, &spans, rigor)?);
         }
         return Ok(out);
     }
 
-    // Multi-conductor bundle: lay either the full route (when unsplit) or each branch sub-span
-    // independently so stepped trunk/branch OD and conductor counts are exact.
-    let single_span = matches!(span_conductors, [only] if only.start_anchor == 0 && only.end_anchor + 1 == anchors.len());
+    // Multi-conductor bundle: each branch sub-span is laid on its own along its part of the route,
+    // so stepped trunk/branch OD and conductor counts are exact.
+    let places = route_split_places(doc, route, &mat_of);
     let mut out = Vec::new();
     for span in span_conductors {
-        let (segs, smaller) = if single_span {
-            match &route.lengths {
-                Some(lengths) => (solved(route, &anchors, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
-                None => {
-                    let eval = evaluate_route_subspan(
-                        doc,
-                        route,
-                        &anchors,
-                        0..=anchors.len().saturating_sub(1),
-                        &placed,
-                        &branch_tangents,
-                        &mat_of,
-                        corner_radius,
-                    )?;
-                    (eval.spans, eval.smaller_corners)
-                }
-            }
-        } else {
-            let sub_corner = corner_radius.or_else(|| {
-                let od = doc.effective_route_od(route).unwrap_or(4.0);
-                Some((3.0 * od).max(6.0))
-            });
-            let eval =
-                evaluate_route_subspan(doc, route, &anchors, span.start_anchor..=span.end_anchor, &placed, &branch_tangents, &mat_of, sub_corner)?;
-            (eval.spans, eval.smaller_corners)
-        };
-        if single_span && let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
-            *warning = Some(said);
-        }
-        let spine_len: f64 = segs.iter().filter_map(cad_geom::path::PathSpan::length).sum();
-        let max_stub = (0.35 * spine_len).max(0.0);
-        let start_fan = anchors.get(span.start_anchor).and_then(|a| port_pin_fan(doc, a, &span.from_pins, max_stub));
-        let end_fan = anchors.get(span.end_anchor).and_then(|a| port_pin_fan(doc, a, &span.to_pins, max_stub));
-        let hints: Vec<&str> = span.cable_hints.iter().map(String::as_str).collect();
-        let laid_bundle = lay_bundle(&BundleSpec {
-            spine: &segs,
-            conductors: &span.conductors,
-            lay: lay_mode,
-            hints: &hints,
-            start: start_fan.as_ref(),
-            end: end_fan.as_ref(),
-            sheath: sheath_spec.as_ref(),
-            dynamic: route.is_dynamic,
-        })
-        .map_err(|e| invalid(format!("cable route `{}` bundle: {e}", route.name)))?;
-
+        let laid_bundle = laid_route_span(doc, route, &anchors, &path, span, &places, &mat_of)?;
         for (spec, wire) in span.conductors.iter().zip(&laid_bundle.wires) {
             let r = 0.5 * wire.od_mm;
             let (body, seg_count) = swept_wire_body_checked(r, &wire.spans, rigor)?;
@@ -683,7 +735,7 @@ pub(super) fn solved_in_part_frame(doc: &Document, f: &Feature) -> bool {
 /// The body of a flat cable along `route`: its rectangle swept along the route as laid along its
 /// anchors, its face turned as [`solidcraft_feature_route::laid_ribbon`] lays it. With
 /// `corner_radius` it also rounds the corners the route leaves sharp, as a round cable's body
-/// does ([`laid`]); the ribbon lies flat around each of those unless an anchor there holds its face.
+/// does ([`evaluate_route`]); the ribbon lies flat around each of those unless an anchor there holds its face.
 fn ribbon_tool(
     doc: &Document,
     route: &CableRoute,
@@ -845,21 +897,6 @@ fn effective_anchors(doc: &Document, route: &CableRoute) -> Result<Vec<RouteAnch
     })
 }
 
-/// The least-bending cable of `lengths` through the placed anchors, as tangent arcs through its
-/// solved centreline: each anchor and evenly spaced points of each span between.
-fn solved(
-    route: &CableRoute,
-    anchors: &[RouteAnchor],
-    placed: &[(Vec3, Option<Vec3>)],
-    lengths: &[f64],
-    seed: Option<&Shape>,
-    frame: Option<Rigid3>,
-) -> Result<Vec<kernel::PathSeg>> {
-    solved_shape(route, anchors, placed, lengths, seed, frame)?
-        .arcs(SWEEP_ARC_TURN)
-        .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
-}
-
 /// The route's cable solved where `placed` puts its anchors: what the Cable feature sweeps,
 /// what `route.accept` saves, and what a route check walks pose by pose. Seeded with the
 /// installation the user accepted where the route holds one, so the solve follows the cable
@@ -925,8 +962,7 @@ pub fn cable_centreline_now(doc: &Document, route: &CableRoute, corner_radius: O
     if doc.route_uses_spline(route, &anchors) {
         let mat_of = |occ: &[u64]| doc.placement_frame(occ).ok();
         let branch_tangents = route_branch_tangents(doc, route, &mat_of);
-        let eval =
-            evaluate_route_subspan(doc, route, &anchors, 0..=anchors.len().saturating_sub(1), &placed, &branch_tangents, &mat_of, corner_radius)?;
+        let eval = evaluate_route(doc, route, &anchors, &placed, &branch_tangents, &mat_of, corner_radius, Sharp::Refused)?;
         return Ok(sample_path_spans(&eval.spans, steps.clamp(4, 64)));
     }
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
@@ -1069,22 +1105,6 @@ fn moved(body: &kernel::Body, then: Rigid3, now: Rigid3) -> Result<kernel::Body>
     Ok(kernel::transform_matrix(body, rigid_mat(&then.inverse().then(&now)))?)
 }
 
-/// The cable along its placed anchors: straight between them, round at each corner it rounds,
-/// and with `corner_radius` round at each other corner it turns at, as large as fits up to that
-/// radius (with the corners rounded smaller, each anchor and radius). A corner it turns without
-/// rounding, or rounds more widely than its spans hold, is the feature's error, naming the
-/// anchor: a tube swept through either would not keep the route.
-fn laid(
-    route: &CableRoute,
-    anchors: &[RouteAnchor],
-    placed: &[(Vec3, Option<Vec3>)],
-    corner_radius: Option<f64>,
-) -> Result<(Vec<kernel::PathSeg>, Vec<(usize, f64)>)> {
-    let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let (corners, smaller) = corners(route, anchors, &pose, corner_radius)?;
-    Ok((laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))?, smaller))
-}
-
 /// The corners a cable's body rounds along `pose`, each its anchor and radius: the route's own
 /// rounded corners, and with `corner_radius` every other corner it turns at, as large as fits up
 /// to that radius, and those rounded smaller ([`body_corners`]; [`smaller_corners_warning`]).
@@ -1187,7 +1207,13 @@ mod tests {
         let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
         let placed = |f: Rigid3| local.iter().map(|&(p, d)| (f.point(p), d.map(|d| f.vector(d)))).collect::<Vec<_>>();
         let lengths = [30.0, 20.0];
-        let body = |f: Rigid3| swept_cable_body(1.5, &solved(&route, &route.anchors, &placed(f), &lengths, None, Some(f)).unwrap()).unwrap();
+        let body = |f: Rigid3| {
+            swept_cable_body(
+                1.5,
+                &shape_path(&route, &solved_shape(&route, &route.anchors, &placed(f), &lengths, None, Some(f)).unwrap()).unwrap().spans,
+            )
+            .unwrap()
+        };
         let key = |f: Rigid3, at: &[(Vec3, Option<Vec3>)]| CableKey::of(&route, &route.anchors, 1.5, None, at, None, f);
         assert!(key(home, &placed(home)).matches(&key(turn, &placed(turn))));
         let mut nudged = placed(turn);
