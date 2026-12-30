@@ -278,7 +278,7 @@ fn box_with_a_pcurve_off_its_edge(bulge: f64) -> (solidcore_record::brep::Brep, 
     let edge = used.edge as usize;
     assert!(matches!(record.edges[edge].curve, Curve::Line { .. }));
     let [t0, t1] = record.edges[edge].interval;
-    let Curve2::Spline { knots, points } = &used.pcurve else {
+    let Curve2::Spline { knots, points } = &*used.pcurve else {
         panic!("a box's pcurve is a spline: {:?}", used.pcurve)
     };
     assert_eq!(
@@ -292,7 +292,8 @@ fn box_with_a_pcurve_off_its_edge(bulge: f64) -> (solidcore_record::brep::Brep, 
     used.pcurve = Curve2::Spline {
         knots: vec![t0, t0, t0, t0, t1, t1, t1, t1],
         points: vec![a, [moved[0] + bulge / 3.0, moved[1]], at(2.0 / 3.0), b],
-    };
+    }
+    .into();
     let tolerance = record.edges[edge].tolerance;
     (record, edge, tolerance)
 }
@@ -398,6 +399,57 @@ fn the_vertices_of_an_edge_raised_to_state_its_gap_hold_its_tolerance() {
     }
 }
 
+/// Two sheets that share a vertex and no edge meet there alone (#42380); a box, one sheet and two
+/// sheets clear of one another have no such place. The sheets are a box's bottom and top, with a
+/// corner of the one then put on a corner of the other.
+#[test]
+fn parts_that_share_a_vertex_and_no_edge_meet_there() {
+    use crate::record_check::parts_meeting_at_a_vertex;
+
+    all_fixes();
+    let (record, _) = make_box([0.0; 3], [20.0, 20.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let corners = |f: usize| -> Vec<u32> {
+        let uses = |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face as usize == f);
+        record
+            .edges
+            .iter()
+            .filter(uses)
+            .flat_map(|e| e.vertices)
+            .collect()
+    };
+    let level = |z: f64| {
+        let flat = |f: &usize| {
+            let mut at = corners(*f)
+                .into_iter()
+                .map(|v| record.vertices[v as usize].point[2]);
+            at.all(|h| (h - z).abs() < 1e-9)
+        };
+        (0..record.faces.len()).find(flat).unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    assert_eq!(parts_meeting_at_a_vertex(&record), None);
+    assert_eq!(parts_meeting_at_a_vertex(&only(&[top])), None);
+    let mut two = only(&[bottom, top]);
+    assert_eq!(parts_meeting_at_a_vertex(&two), None);
+    let (from, to) = (corners(bottom)[0], corners(top)[0]);
+    for v in two.edges.iter_mut().flat_map(|e| &mut e.vertices) {
+        if *v == from {
+            *v = to;
+        }
+    }
+    assert_eq!(parts_meeting_at_a_vertex(&two), Some(to));
+}
+
 /// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
 /// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
 /// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
@@ -435,7 +487,7 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
         }
         r
     };
-    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, lo, hi);
+    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, &[], lo, hi);
 
     let (sheet, rim) = (only(&[top]), edges_of(top));
     assert_eq!(rim.len(), 4);
@@ -465,6 +517,90 @@ fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
         doubled(&sheet, from_ref(&past)),
         Err(Error::Argument)
     ));
+
+    // A rational biquadratic on the same square. Only the middle weight is two.
+    // Lifting its control point leaves all four sides flat but lifts the centre
+    // by 2/5 of the move. Neither the sheet nor its fill may hide such a bow.
+    let net = |lift: f64| {
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let mut homogeneous: Vec<Vec<_>> = [0.0, 10.0, 20.0]
+            .into_iter()
+            .map(|x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0, 1.0]).to_vec())
+            .collect();
+        homogeneous[1][1] = [20.0, 20.0, 2.0 * (10.0 + lift), 2.0];
+        let mut face = record.faces[top].clone();
+        face.surface = solidcore_record::brep::Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        face.nurbs = None;
+        face.domain = [[0.0, 1.0]; 2];
+        face
+    };
+    let mut flat = sheet.clone();
+    flat.faces[top] = net(0.0);
+    let mut bent = flat.clone();
+    bent.faces[top] = net(0.01);
+    let mut fill = sheet.clone();
+    fill.faces = vec![record.faces[top].clone()];
+    let check = |r: &Record, patches: &[Vec<usize>], fills: &[&Record]| {
+        sheet_doubled_by(r, patches, fills, lo, hi).unwrap()
+    };
+    let full = from_ref(&rims[1]);
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    assert_eq!(check(&flat, &halves[..1], &[&fill]), None);
+    assert_eq!(check(&flat, full, &[]), None);
+    assert_eq!(check(&bent, full, &[&fill]), None);
+    fill.faces = vec![record.faces[bottom].clone()];
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    fill.faces = vec![net(0.0)];
+    assert_eq!(check(&flat, full, &[&fill]), Some(vec![top]));
+    let planar = fill.clone();
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), Some(vec![top]));
+    fill.faces.push(net(0.01));
+    assert_eq!(check(&flat, full, &[&fill]), None);
+    assert_eq!(check(&flat, &halves, &[&planar, &fill]), None);
+}
+
+/// A flat net is a plane also where its derivatives give no normal at the middle of its range
+/// (#39294): along u the quadratic x = 20 u (1 - u) turns back there, and the cubic
+/// x = 10 + 10 (2 u - 1)^3 comes to a stop on its way. With one control point off the plane the
+/// surface leaves it, and the sheet is not flat.
+#[test]
+fn a_flat_net_with_no_normal_in_its_middle_is_a_doubled_sheet() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let side = |y: f64| Curve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, y, 10.0], [20.0, y, 10.0]],
+    };
+    let fill = crate::surface::ruled(&side(0.0), &side(20.0), false).unwrap();
+    assert_eq!(fill.faces.len(), 1);
+    let rim: Vec<usize> = (0..fill.edges.len()).collect();
+    for columns in [&[0.0, 10.0, 0.0][..], &[0.0, 20.0, 0.0, 20.0]] {
+        let doubled = |lift: f64| {
+            let mut points: Vec<Vec<_>> = columns
+                .iter()
+                .map(|&x| [0.0, 10.0, 20.0].map(|y| [x, y, 10.0]).to_vec())
+                .collect();
+            points[1][1][2] += lift;
+            let mut sheet = fill.clone();
+            sheet.faces[0].surface = Surface::Spline {
+                u_knots: [vec![0.0; columns.len()], vec![1.0; columns.len()]].concat(),
+                v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points,
+            };
+            sheet.faces[0].nurbs = None;
+            sheet.faces[0].domain = [[0.0, 1.0]; 2];
+            let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+            sheet_doubled_by(&sheet, std::slice::from_ref(&rim), &[&fill], lo, hi).unwrap()
+        };
+        assert_eq!(doubled(0.0), Some(vec![0]), "{columns:?}");
+        assert_eq!(doubled(0.01), None, "{columns:?}");
+    }
 }
 
 #[test]
@@ -1650,7 +1786,8 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
                     intervals[i][1],
                 ],
                 points: pc[i].to_vec(),
-            },
+            }
+            .into(),
         })
         .collect();
     let source = Record {
@@ -1705,11 +1842,11 @@ fn periodic_seam_completion_splits_real_boundaries_and_keeps_their_shell() {
     // The inserted curve-on-surface must be stored as its exact iso B-spline,
     // retaining its own edge parameter rather than the surface's [0, h].
     assert!(matches!(
-        seam.nurbs.as_ref().unwrap_or(&seam.curve),
+        seam.nurbs.as_deref().unwrap_or(&seam.curve),
         Curve::Spline { .. } | Curve::RationalSpline { .. }
     ));
     if let Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. } =
-        seam.nurbs.as_ref().unwrap_or(&seam.curve)
+        seam.nurbs.as_deref().unwrap_or(&seam.curve)
     {
         // This clamped ruling's form must retain the seam parameter, not height.
         assert_eq!(knots.first(), Some(&seam.interval[0]));
@@ -1837,7 +1974,7 @@ fn periodic_seam_completion_replaces_a_seam_that_overshoots_the_cut() {
         .map(|(u, pcurve)| OrientedEdge {
             edge: u.0 as u32,
             forward: u.1,
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -2017,7 +2154,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         .map(|(i, pcurve)| OrientedEdge {
             edge: i as u32,
             forward: directions[i],
-            pcurve,
+            pcurve: pcurve.into(),
         })
         .collect();
     let source = Record {
@@ -2077,7 +2214,7 @@ fn fitted_pcurve_sheet_completes(reversed: bool) {
         for l in &face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                let points: Vec<[f64; 2]> = match &u.pcurve {
+                let points: Vec<[f64; 2]> = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.clone(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous
                         .iter()
@@ -2212,7 +2349,8 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
             pcurve: Curve2::Spline {
                 knots: vec![t0, t0, t1, t1],
                 points: vec![[q as f64 + 0.5, v], [q as f64 + 1.5, v]],
-            },
+            }
+            .into(),
         }
     };
     // The bottom rim runs along u, the top rim against it, the wall on the left of both.
@@ -2287,7 +2425,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
         panic!("the wall's first loop is an edge loop");
     };
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     let (first, last) = (knots[0], knots[knots.len() - 1]);
     for t in knots.iter_mut().filter(|t| **t == last) {
         *t = 0.5 * (first + last);
@@ -2308,7 +2446,7 @@ fn periodic_seam_completion_keeps_every_trim_over_its_edge_interval() {
     };
     let edge_interval = completed.edges[edges[0].edge as usize].interval;
     let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-        &mut edges[0].pcurve;
+        &mut *edges[0].pcurve;
     for t in knots.iter_mut().filter(|t| **t == edge_interval[0]) {
         *t += 5.5e-17;
     }
@@ -2450,7 +2588,7 @@ fn periodic_seams_complete_on_a_voided_solid() {
         for l in &mut face.loops {
             let Loop::Edges { edges } = l else { continue };
             for u in edges {
-                match &mut u.pcurve {
+                match &mut *u.pcurve {
                     Curve2::Spline { points, .. } => {
                         for p in points {
                             p[0] += period;

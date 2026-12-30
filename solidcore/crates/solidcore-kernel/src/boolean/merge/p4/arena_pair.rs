@@ -50,6 +50,7 @@ use crate::query::face::p2::{
     curve_on_classify, curve_on_classify_mut, point_classify, point_classify_by_index,
     CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep, FaceClassifyIndex, PointClassifyOptions,
 };
+use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
 use crate::topology::brep::p1 as bp1;
@@ -58,6 +59,7 @@ use crate::topology::brep_cache::{arena_identity, BrepCache, CacheObject, CacheS
 use crate::topology::edge as ed;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::face::p3::{FaceIntersectCaches, FaceIntersectOptions, IntersectObject};
@@ -203,6 +205,9 @@ pub(super) struct ArenaPair<'a> {
     /// use of a B-rep other than a face intersection or a classification query
     /// ([`ClassGeometryMut::topology_entity_for_query`]) empties them.
     face_caches: [FaceIntersectCaches; 2],
+    /// The loops [`ProtoBrep::face_trim_uv_domain`] has boxed, per B-rep: a split leaves every
+    /// other loop of the face as it is.
+    kept_loops: [KeptLoops; 2],
     /// Retained traversal mark tables for `brep_delete_face`, reused across face deletions
     /// so repeated `DeleteFace` calls do not reallocate and zero-fill mark arrays each time.
     delete_marks: [crate::topology::topology_traverser::Marks; 2],
@@ -312,6 +317,7 @@ impl ArenaPair<'_> {
             cache_kernels,
             caches: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             face_caches: [FaceIntersectCaches::new(), FaceIntersectCaches::new()],
+            kept_loops: [KeptLoops::default(), KeptLoops::default()],
             delete_marks: [
                 crate::topology::topology_traverser::Marks::default(),
                 crate::topology::topology_traverser::Marks::default(),
@@ -345,6 +351,51 @@ impl ArenaPair<'_> {
     fn brep_r(&self, h: H) -> crate::Result<&Brep> {
         self.brep(h)
             .ok_or_else(|| invalid("handle names an absent B-rep"))
+    }
+
+    /// Whether face `f` and `other`, a face of the other operand, pass through each other at
+    /// `point`, on both within `tolerance`: their normals there are more than the angle of
+    /// coincident tangents apart ([`COINCIDENT_TANGENT_SINE`]). `false` where they touch, and
+    /// where `other` is no face or either has no normal at the point.
+    fn faces_cross_at(
+        &mut self,
+        k: &Kernel,
+        f: H,
+        other: Option<H>,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<bool> {
+        let Some(other) = other.filter(|o| o.kind == K_FACE) else {
+            return Ok(false);
+        };
+        let mut normals = Vec::new();
+        for h in [f, other] {
+            let b = self.brep_m(h)?;
+            let Some(u) = b.face(fid(h))?.faceuse else {
+                return Ok(false);
+            };
+            match crate::query::api_queries::face_normal_at_point(k, b, fid(h), point, tolerance, u)
+            {
+                Ok(Some(n)) => normals.push(n.value),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => return Ok(false),
+            }
+        }
+        let &[n, m] = normals.as_slice() else {
+            return Ok(false);
+        };
+        Ok(n.cross(m).length() > COINCIDENT_TANGENT_SINE)
+    }
+
+    /// Whether the B-rep of `h` has no edge with a face on one side only: it is no open sheet.
+    fn has_no_open_edge(&self, h: H) -> crate::Result<bool> {
+        let b = self.brep_r(h)?;
+        for &e in b.edge_list() {
+            if ed::is_lamina(b, e)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn brep_m(&mut self, h: H) -> crate::Result<&mut Brep> {
@@ -885,7 +936,13 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         if face.kind != K_FACE {
             return Err(invalid("not a face handle"));
         }
-        let b = self.brep_m(face)?;
+        let slot = usize::try_from(face.b).unwrap_or(usize::MAX);
+        self.clear_face_caches(slot);
+        let b = self
+            .breps
+            .get_mut(slot)
+            .and_then(Option::as_deref_mut)
+            .ok_or_else(|| invalid("handle names an absent B-rep"))?;
         let f = fid(face);
         b.face(f).map_err(|_| invalid("unknown face handle"))?;
         let mut output = crate::topology::face::p1::UvDomainFromTrim {
@@ -893,7 +950,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             max_uv_loop_gap: 0.0,
             second_max_uv_loop_gap: 0.0,
         };
-        let result = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves_into(
+        let result = crate::topology::face::p1::uv_domain_from_uv_trim_curves_keeping(
             k,
             b,
             f,
@@ -901,6 +958,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             false,
             false,
             &mut output,
+            self.kept_loops.get_mut(slot),
         );
         if let Err(error) = result {
             if error.is_unported_or_cancelled() {
@@ -959,6 +1017,27 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             }
         }
         Ok(output.point_class())
+    }
+    fn prepared_split_points(
+        &self,
+        k: &Kernel,
+        faces: [H; 2],
+        uvs: &[Point2],
+        tolerance: f64,
+        indices: [Option<&FaceClassifyIndex>; 2],
+    ) -> crate::Result<Option<Vec<i32>>> {
+        let [first, second] = faces;
+        if first.b != second.b || first.kind != K_FACE || second.kind != K_FACE {
+            return Ok(None);
+        }
+        crate::query::face::p2::points_on_faces_beside(
+            k,
+            self.brep_r(first)?,
+            [fid(first), fid(second)],
+            uvs,
+            tolerance,
+            indices,
+        )
     }
     fn set_face_uv_domain(&mut self, face: H, domain: Extent2d) -> Option<()> {
         fp2::set_uv_domain(self.brep_mut(face)?, fid(face), &domain).ok()
@@ -1124,6 +1203,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         topo: H,
         found: Option<H>,
+        other: Option<H>,
         other_class: PointClassType,
         point: Point3,
         tolerance: f64,
@@ -1160,17 +1240,36 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                     _ => Vec::new(),
                 };
                 let mut slit_sibling = false;
+                let mut scratch = None;
                 'slit: for &tf in &topo_faces {
                     for &ff in &found_faces {
-                        if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
-                            k, b, tf, ff,
+                        if crate::boolean::merge::coincident_edges::faces_are_slit_sides(
+                            k,
+                            b,
+                            tf,
+                            ff,
+                            &mut scratch,
                         )? {
                             slit_sibling = true;
                             break 'slit;
                         }
                     }
                 }
-                if !slit_sibling {
+                // (tangency-labs/solidcraft#40935) nor where a face passes through an edge or
+                // vertex of others of its own shell with no edge of its own there: the solid
+                // touches itself (a hole's flat floor on the wall of a bore), and a curve in
+                // that face has its split point in the face. Only where the other operand's face
+                // crosses it there: a second floor that touches the bore along the same line
+                // parts nothing, and its vertex would be left in the bore's face.
+                // Not in an open sheet, as a body with a face taken out and those beside it run on
+                // to meet (Delete Face): their edges cross other faces that are cut away after.
+                let touches_itself = !slit_sibling
+                    && topo.kind == K_FACE
+                    && found.kind != K_FACE
+                    && other_class == PointClassType::Face
+                    && self.has_no_open_edge(topo)?
+                    && self.faces_cross_at(k, topo, other, point, tolerance)?;
+                if !slit_sibling && !touches_itself {
                     return Ok(None);
                 }
             }
@@ -2825,5 +2924,49 @@ mod tests {
         // a failure that is not the bound passes through unchanged
         let other = invalid("not the bound");
         assert_eq!(growth_past_bound(other.clone()), other);
+    }
+
+    /// tangency-labs/solidcraft#35333: working out a face's trim domain leaves its loops
+    /// known to the pair, so the domain after the next split evaluates only what that split
+    /// wrote.
+    #[test]
+    fn a_face_domain_leaves_its_loops_known() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(1.0, 2.0, 3.0),
+            0.5,
+            1.0,
+        )
+        .unwrap();
+        let faces: Vec<FaceId> = b.faces().ids().collect();
+        assert_eq!(faces.len(), 3);
+        Context::with_notification_context(&mut k, |k, context| {
+            let (mut curves, mut extra) = (Vec::new(), Vec::new());
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = AttributeStore::new();
+            let mut pair = ArenaPair::new(
+                &mut b,
+                None,
+                &mut curves,
+                &mut extra,
+                &mut records,
+                &mut attributes,
+                [Kernel::default(), Kernel::default()],
+                context,
+                None,
+                NotificationKeys::Namespace(4),
+            );
+            for f in faces {
+                let first = pair.face_trim_uv_domain(k, encode(EntityRef::Face(f), false));
+                let b = pair.breps[0].as_deref().unwrap();
+                for lu in crate::topology::face::p4::upward_loopuses(b, f, false, None).unwrap() {
+                    assert!(pair.kept_loops[0].boxes(b, lu).is_some(), "{f:?}");
+                }
+                let again = pair.face_trim_uv_domain(k, encode(EntityRef::Face(f), false));
+                assert_eq!(first.unwrap(), again.unwrap());
+            }
+        })
+        .unwrap();
     }
 }

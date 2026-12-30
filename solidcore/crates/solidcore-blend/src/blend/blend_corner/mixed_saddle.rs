@@ -13,10 +13,11 @@
 //!    replaces the sharp vertex on `A` with the circular arc edge of radius `R`, tangent to both
 //!    edges of the pair; building the remaining edges together with that arc edge in pass 2
 //!    produces the exact ring torus of major radius `R - r` and minor radius `r` when `R > r`,
-//!    or the exact rational biquadratic [`crate::blend::blend_corner::tight_corner`] patch when
-//!    `R < r` (across acute, right, and obtuse wedge angles alike). Equal-radius triples
-//!    (`R == r`) stay on the single-pass `Ball` sphere, and triples of three distinct radii
-//!    stay on `Setback`. With `R > r`, `odd` need not be square to `A` (the upright edge
+//!    or the exact [`crate::blend::blend_corner::tight_corner`] patch when
+//!    `R < r` (across acute, right, and obtuse wedge angles alike). An equal-radius triple
+//!    stays on the single-pass `Ball` unless it closes the other end of one convex upright
+//!    between complete rims (`opposite_balls`) or overflows a short edge. Three distinct
+//!    radii stay on `Setback`. With `R > r`, `odd` need not be square to `A` (the upright edge
 //!    between two drafted walls of a pocket, tangency-labs/solidcraft#30937): its cylinder
 //!    meets `A` in an arc of an ellipse tangent to both edges of the pair, and pass 2 rolls
 //!    `r` round that foot, the round a ball of `r` makes on `A` and on `odd`'s round, in
@@ -64,8 +65,7 @@ pub enum MixedSaddlePlan {
     Passes(MixedSaddlePasses),
 }
 
-/// One qualifying mixed valence-3 corner (`pair` shares `shared_face` at radius `pair_radius`,
-/// meeting `odd_pick` of the opposite convexity).
+/// One valence-3 corner where pass 2 rounds the arc left by `odd_pick` on `shared_face`.
 #[derive(Debug, Clone, Copy)]
 struct SaddleCorner {
     vertex: VertexId,
@@ -78,6 +78,8 @@ struct SaddleCorner {
     /// Equal-radius convex corner whose rolling ball reaches or dips past the far cliff
     /// end of `odd_pick`, so pass 2 intentionally consumes pass 1's cylinder whole.
     overflows_odd: bool,
+    /// The larger upright of an all-convex corner, square to the pair's plane.
+    convex_torus: bool,
 }
 
 /// One corner of [`leaning_rim_plan`]: the edges of `pair_picks` share `shared_face` at one
@@ -244,7 +246,7 @@ fn clamp_unit(x: f64) -> f64 {
 /// normals agree, so a smaller ball rolling along the intersection closes up there.
 /// This builds the corner without needing a setback beyond the rail crossing, which
 /// a neighbouring mitre can cut off. The tight corner between planes uses its
-/// biquadratic patch instead: its flanks must be cylinders.
+/// own patch instead: its flanks must be cylinders.
 ///
 /// The single pass builds these selections with a setback corner wherever the
 /// setback has room, so the caller asks this plan only after the single pass and
@@ -489,68 +491,21 @@ fn picked_corner(
     }))
 }
 
-/// Plan two passes for a constant-radius round selection containing qualifying mixed-convexity
-/// valence-3 corners between planes (kinds 1 and 2 above).
-///
-/// # Errors
-/// Cancellation, allocation or topology/geometry query errors on `b`.
-pub fn mixed_saddle_plan(
-    k: &Kernel,
-    b: &mut Brep,
-    picked: &[EdgeId],
-    sizes: &[f64],
-) -> Result<MixedSaddlePlan> {
-    if picked.len() != sizes.len() || picked.len() < 3 {
-        return Ok(MixedSaddlePlan::NotApplicable);
-    }
-
-    let vertices = ends_of_picks(k, b, picked)?;
-
-    let mut candidates = Vec::new();
-    for v in vertices {
-        k.check_cancelled(OP)?;
-        let Some(corner) = picked_corner(k, b, picked, sizes, v)? else {
-            continue;
-        };
-        let PickedCorner {
-            picks: triple,
-            radii,
-            faces: face_pairs,
-            concave,
-        } = corner;
-        let [(_, e0), (_, e1), (_, e2)] = triple;
-        let concave_count = concave.iter().filter(|&&c| c).count();
-        let is_mixed = concave_count == 1 || concave_count == 2;
+impl PickedCorner {
+    /// Check the walls, angle and remaining length of both rim edges for this choice of
+    /// first-pass edge. The same checks apply when the opposite end chose that edge.
+    fn saddle(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        v: VertexId,
+        odd_slot: usize,
+        overflows_odd: bool,
+    ) -> Result<Option<SaddleCorner>> {
+        let (triple, radii, face_pairs) = (&self.picks, &self.radii, &self.faces);
+        let [c0, c1, c2] = self.concave;
+        let is_mixed = c0 != c1 || c0 != c2;
         let tol = b.tolerance().max(1e-7);
-        let (odd_slot, overflows_odd) = if is_mixed {
-            let odd_is_concave = concave_count == 1;
-            let Some(slot) = concave.iter().position(|&c| c == odd_is_concave) else {
-                continue;
-            };
-            (slot, false)
-        } else {
-            // Same-convexity valence-3 corner (all convex or all concave): require a unique
-            // edge whose radius differs from an equal-radius pair, or an all-convex equal-radius
-            // corner whose rolling ball reaches or dips past the cliff end of one short square
-            // edge (building that short edge first lets pass 2 clip the sphere at the cliff).
-            // Other equal-radius triples stay on the single-pass `Ball` sphere; three distinct
-            // radii stay on `Setback`.
-            let [r0, r1, r2] = radii;
-            if eq_r(r0, r1) && !eq_r(r2, r0) {
-                (2, false)
-            } else if eq_r(r0, r2) && !eq_r(r1, r0) {
-                (1, false)
-            } else if eq_r(r1, r2) && !eq_r(r0, r1) {
-                (0, false)
-            } else if concave_count == 0 && eq_r(r0, r1) && eq_r(r0, r2) {
-                let Some(slot) = overflowing_equal_odd_slot(k, b, v, [e0, e1, e2], r0, tol)? else {
-                    continue;
-                };
-                (slot, true)
-            } else {
-                continue;
-            }
-        };
         let [p0, p1] = match odd_slot {
             0 => [1usize, 2],
             1 => [0, 2],
@@ -578,19 +533,19 @@ pub fn mixed_saddle_plan(
             face_pairs.get(p1),
         )
         else {
-            continue;
+            return Ok(None);
         };
 
         // The two pair rounds must share one constant radius so pass 2 rolls a single constant
         // radius along the pass-1 arc.
         if !eq_r(r_a, r_b) {
-            continue;
+            return Ok(None);
         }
         let Some((shared_face, wall_a, wall_b)) = shared_face_of(f_a, f_b) else {
-            continue;
+            return Ok(None);
         };
         if !((f_odd == [wall_a, wall_b]) || (f_odd == [wall_b, wall_a])) {
-            continue;
+            return Ok(None);
         }
 
         let dir_odd = leaving(k, b, odd_edge, v, OP)?;
@@ -605,7 +560,7 @@ pub fn mixed_saddle_plan(
         let (lean_a, lean_b) = (dir_odd.dot(dir_a), dir_odd.dot(dir_b));
         let square = lean_a.abs() <= 1e-6 && lean_b.abs() <= 1e-6;
         if !square && (is_mixed || r_odd <= r_a) {
-            continue;
+            return Ok(None);
         }
 
         let cos_2theta = clamp_unit(dir_a.dot(dir_b));
@@ -613,7 +568,7 @@ pub fn mixed_saddle_plan(
         let sin_theta = det::sin(half_angle);
         let cos_theta = det::cos(half_angle);
         if sin_theta <= 1e-4 || cos_theta <= 1e-4 {
-            continue;
+            return Ok(None);
         }
         // For mixed-convexity corners, below the fold the single pass already builds the exact
         // torus inside `A`: leave it alone. Same-convexity unequal-radius corners always build
@@ -621,7 +576,7 @@ pub fn mixed_saddle_plan(
         if is_mixed {
             let r_fold = r_a * sin_theta / (1.0 - sin_theta);
             if r_odd < r_fold * (1.0 - 1e-6) {
-                continue;
+                return Ok(None);
             }
         }
         // Where `odd`'s round leaves each edge of the pair, measured from the vertex: its
@@ -637,29 +592,29 @@ pub fn mixed_saddle_plan(
                 det::sqrt(1.0 - lean_b * lean_b),
             );
             if sin_a <= 1e-4 || sin_b <= 1e-4 {
-                continue;
+                return Ok(None);
             }
             let half_alpha =
                 0.5 * det::acos(clamp_unit((cos_2theta - lean_a * lean_b) / (sin_a * sin_b)));
             let (sin_half, cos_half) = (det::sin(half_alpha), det::cos(half_alpha));
             if sin_half <= 1e-4 || cos_half <= 1e-4 {
-                continue;
+                return Ok(None);
             }
             let rail = r_odd * (cos_half / sin_half);
             [rail / sin_a, rail / sin_b]
         };
         let (Some(len_a), Some(len_b)) = (edge_length(b, pa_edge)?, edge_length(b, pb_edge)?)
         else {
-            continue;
+            return Ok(None);
         };
         // Require both pair edges to retain positive length past `odd`'s setback so pass 1
         // leaves remnants joining the new arc edge on `shared_face`.
         let [setback_a, setback_b] = setback_odd;
         if setback_a + 10.0 * tol >= len_a || setback_b + 10.0 * tol >= len_b {
-            continue;
+            return Ok(None);
         }
 
-        candidates.push(SaddleCorner {
+        Ok(Some(SaddleCorner {
             vertex: v,
             odd_pick,
             pair_picks: [pa_pick, pb_pick],
@@ -667,7 +622,187 @@ pub fn mixed_saddle_plan(
             setback_odd,
             shared_face,
             overflows_odd,
+            convex_torus: square && self.concave == [false; 3] && r_odd > r_a && !eq_r(r_odd, r_a),
+        }))
+    }
+}
+
+/// The other ends of the uprights of `tori`, where their radius is the rim's: on that cap the
+/// cylinder's offset by its own radius collapses to its axis, and both neighbouring rounds close
+/// the arc at the same ball. Take these pairs of ends only for uprights and whole constant-radius
+/// rims, every picked edge one of them, with every wall square to its cap, including the walls
+/// away from the uprights. A rim is the outline of its cap that the uprights stand on: a hole in
+/// the cap has an outline of its own. Every one of `balls` is such an end, or none is taken.
+fn opposite_balls(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+    tori: &[SaddleCorner],
+    balls: &[(VertexId, PickedCorner)],
+) -> Result<Option<Vec<SaddleCorner>>> {
+    let mut remaining: std::collections::BTreeMap<_, _> =
+        picked.iter().copied().zip(sizes.iter().copied()).collect();
+    let all_convex = tori.iter().all(|t| t.convex_torus);
+    if balls.is_empty() || !all_convex || remaining.len() != picked.len() {
+        return Ok(None);
+    }
+    let mut ends = Vec::new();
+    for (v, ball) in balls {
+        k.check_cancelled(OP)?;
+        let [radius, ..] = ball.radii;
+        // the one upright of this corner that has a torus at its other end
+        let mut slots = (0..3).filter(|&slot| {
+            ball.picks
+                .get(slot)
+                .is_some_and(|&(pick, _)| tori.iter().any(|t| t.odd_pick == pick && t.vertex != *v))
         });
+        let (Some(slot), None) = (slots.next(), slots.next()) else {
+            return Ok(None);
+        };
+        if ball.radii != [radius; 3] {
+            return Ok(None);
+        }
+        let Some(end) = ball.saddle(k, b, *v, slot, false)? else {
+            return Ok(None);
+        };
+        ends.push(end);
+    }
+    let corners = || tori.iter().chain(&ends);
+    for corner in corners() {
+        if let (Some(&upright), Some(&radius)) =
+            (picked.get(corner.odd_pick), sizes.get(corner.odd_pick))
+        {
+            // both ends of an upright name it
+            if remaining.remove(&upright).is_some_and(|r| r != radius) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut rims = Vec::new();
+    for corner in corners() {
+        k.check_cancelled(OP)?;
+        let cap = corner.shared_face;
+        let (Some(&upright), Some(&beside)) = (
+            picked.get(corner.odd_pick),
+            corner.pair_picks.first().and_then(|&p| picked.get(p)),
+        ) else {
+            return Ok(None);
+        };
+        let Some(SurfaceKind::Plane(plane)) = face2::surface(b, cap)?.map(Surface::kind) else {
+            return Ok(None);
+        };
+        // Both cuts must be circles, not the ellipses of a leaning wall. Use the
+        // square-plane test of the rim's section mitres, as in `curved_rim_plan`.
+        let axis = leaving(k, b, upright, corner.vertex, OP)?;
+        let normal = plane.is_planar().1;
+        if axis.cross(normal).length() > super::section_mitre::AGREE * normal.length() {
+            return Ok(None);
+        }
+        let mut outline = None;
+        for l in face2::loops(b, cap, false, None)? {
+            let edges = crate::topology::face::p4::edges(b, cap, None, true, Some(&[l]))?;
+            if edges.contains(&beside) {
+                outline = Some((l, edges));
+                break;
+            }
+        }
+        let Some((l, edges)) = outline else {
+            return Ok(None);
+        };
+        if rims.contains(&(cap, l)) {
+            continue;
+        }
+        rims.push((cap, l));
+        for e in edges {
+            k.check_cancelled(OP)?;
+            if remaining.remove(&e) != Some(corner.pair_radius) || !is_straight_manifold(b, e)? {
+                return Ok(None);
+            }
+            let wall = match *edge::faces(b, e, None)?.as_slice() {
+                [a, z] if a == cap && z != cap => z,
+                [a, z] if z == cap && a != cap => a,
+                _ => return Ok(None),
+            };
+            let Some(SurfaceKind::Plane(side)) = face2::surface(b, wall)?.map(Surface::kind) else {
+                return Ok(None);
+            };
+            if !normal
+                .direction_cosine(side.is_planar().1, 0.0)
+                .is_some_and(|cos| cos.abs() <= super::section_mitre::AGREE)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(remaining.is_empty().then_some(ends))
+}
+
+/// Plan two passes for a constant-radius round selection containing qualifying valence-3
+/// corners between planes (kinds 1 and 2 above).
+///
+/// # Errors
+/// Cancellation, allocation or topology/geometry query errors on `b`.
+pub fn mixed_saddle_plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+) -> Result<MixedSaddlePlan> {
+    if picked.len() != sizes.len() || picked.len() < 3 {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
+
+    let vertices = ends_of_picks(k, b, picked)?;
+
+    let mut candidates = Vec::new();
+    let mut balls = Vec::new();
+    for v in vertices {
+        k.check_cancelled(OP)?;
+        let Some(corner) = picked_corner(k, b, picked, sizes, v)? else {
+            continue;
+        };
+        let concave = corner.concave;
+        let concave_count = concave.iter().filter(|&&c| c).count();
+        let is_mixed = concave_count == 1 || concave_count == 2;
+        let tol = b.tolerance().max(1e-7);
+        let (odd_slot, overflows_odd) = if is_mixed {
+            let odd_is_concave = concave_count == 1;
+            let Some(slot) = concave.iter().position(|&c| c == odd_is_concave) else {
+                continue;
+            };
+            (slot, false)
+        } else {
+            // Same-convexity valence-3 corner (all convex or all concave): require a unique
+            // edge whose radius differs from an equal-radius pair, or an all-convex equal-radius
+            // corner whose rolling ball reaches or dips past the cliff end of one short square
+            // edge (building that short edge first lets pass 2 clip the sphere at the cliff).
+            let [r0, r1, r2] = corner.radii;
+            if eq_r(r0, r1) && !eq_r(r2, r0) {
+                (2, false)
+            } else if eq_r(r0, r2) && !eq_r(r1, r0) {
+                (1, false)
+            } else if eq_r(r1, r2) && !eq_r(r0, r1) {
+                (0, false)
+            } else if concave_count == 0 && eq_r(r0, r1) && eq_r(r0, r2) {
+                let edges = corner.picks.map(|(_, e)| e);
+                let Some(slot) = overflowing_equal_odd_slot(k, b, v, edges, r0, tol)? else {
+                    // No distinguished edge here. Only the opposite end can supply one.
+                    balls.push((v, corner));
+                    continue;
+                };
+                (slot, true)
+            } else {
+                continue;
+            }
+        };
+        if let Some(c) = corner.saddle(k, b, v, odd_slot, overflows_odd)? {
+            candidates.push(c);
+        }
+    }
+
+    if let Some(ends) = opposite_balls(k, b, picked, sizes, &candidates, &balls)? {
+        candidates.extend(ends);
     }
 
     if candidates.is_empty() {
@@ -1522,6 +1657,151 @@ mod tests {
             let (first, first_sizes) = passes.first_pass();
             assert_eq!(first, vec![inc[2]]);
             assert_eq!(first_sizes, vec![sizes[2]]);
+        }
+    }
+
+    #[test]
+    fn one_upright_between_two_rims_needs_both_joins_and_room_for_both() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        for (width, height) in [(30.0, 12.0), (30.0, 7.5), (30.0, 7.0), (5.0, 12.0)] {
+            let mut b =
+                create_box(&mut k, Point3::new(0.0, 0.0, 0.0), width, 20.0, height).unwrap();
+            let mut rims = Vec::new();
+            let mut uprights = Vec::new();
+            for &e in b.edge_list() {
+                let (Some(s), Some(t)) = edge::start_end_vertices(&b, e).unwrap() else {
+                    panic!("box edge missing endpoints");
+                };
+                let (p, q) = (b.vertex(s).unwrap().point, b.vertex(t).unwrap().point);
+                if p.z == q.z {
+                    rims.push((e, if p.z == 0.0 { 2.5 } else { 5.0 }));
+                } else {
+                    uprights.push((e, 5.0));
+                }
+            }
+            // Visit the torus first, then the ball first, regardless of the box's edge order.
+            rims.sort_by_key(|&(_, radius)| radius == 5.0);
+            let upright = uprights[0];
+            let (a, z) = edge::start_end_vertices(&b, upright.0).unwrap();
+            let remote = rims
+                .iter()
+                .position(|&(e, _)| {
+                    let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                    s != a && s != z && t != a && t != z
+                })
+                .unwrap();
+            let mut picks = rims;
+            picks.push(upright);
+            let mut plan = |picks: &[(crate::topology::EdgeId, f64)]| {
+                let (edges, sizes): (Vec<_>, Vec<_>) = picks.iter().copied().unzip();
+                mixed_saddle_plan(&k, &mut b, &edges, &sizes).unwrap()
+            };
+            if height <= 7.5 || width <= 5.0 {
+                assert!(matches!(plan(&picks), MixedSaddlePlan::NotApplicable));
+                continue;
+            }
+            for _ in 0..2 {
+                let MixedSaddlePlan::Passes(passes) = plan(&picks) else {
+                    panic!("the upright should go first");
+                };
+                assert_eq!(passes.first_pass(), (vec![upright.0], vec![5.0]));
+                assert_eq!(passes.first_picks(), [8]);
+                assert_eq!(passes.second.len(), 8);
+                for &(i, e, r) in &passes.second {
+                    assert_eq!(picks[i], (e, r));
+                }
+                assert_eq!(passes.corners.len(), 2);
+                assert_ne!(passes.corners[0].shared_face, passes.corners[1].shared_face);
+                for join in &passes.corners {
+                    let super::Along::Arc { pair, radius } = join.along else {
+                        panic!("each rim needs its own joining arc");
+                    };
+                    assert_eq!(pair.map(|i| picks[i].1), [radius; 2]);
+                }
+                picks[..8].reverse();
+            }
+            // A missing edge anywhere breaks the complete rims, even away from the upright.
+            for i in 0..8 {
+                let mut partial = picks.clone();
+                partial.remove(i);
+                assert!(matches!(plan(&partial), MixedSaddlePlan::NotApplicable));
+            }
+            let all_equal = picks.iter().map(|&(e, _)| (e, 5.0)).collect::<Vec<_>>();
+            assert!(matches!(plan(&all_equal), MixedSaddlePlan::NotApplicable));
+            let mut smaller = picks.clone();
+            smaller[8].1 = 2.5;
+            assert!(matches!(plan(&smaller), MixedSaddlePlan::NotApplicable));
+            let mut duplicate = picks.clone();
+            duplicate.push(upright);
+            assert!(matches!(plan(&duplicate), MixedSaddlePlan::NotApplicable));
+            // Changing an edge away from the corner must not make its whole rim take
+            // the corner's radius.
+            let mut nonuniform = picks.clone();
+            nonuniform[remote].1 = 1.0;
+            assert!(matches!(plan(&nonuniform), MixedSaddlePlan::NotApplicable));
+            // A second upright of the same radius has the same two ends: both go first (#43664).
+            picks.push(uprights[1]);
+            let MixedSaddlePlan::Passes(passes) = plan(&picks) else {
+                panic!("both uprights should go first");
+            };
+            assert_eq!(passes.first_picks(), [8, 9]);
+            assert_eq!(passes.second.len(), 8);
+            assert_eq!(passes.corners.len(), 4);
+        }
+    }
+
+    #[test]
+    fn two_complete_rims_exclude_a_remote_drafted_wall_or_a_leaning_cap() {
+        use crate::primitive::api_primitives::create_wedge;
+
+        let mut k = Kernel::new(&KernelOptions::default());
+        // Only the high Z plane slopes, falling by 40 * slope along Y. With Y as
+        // the upright it is a remote wall. With Z as the upright it is the ball's
+        // cap, leaning less than the saddle's 1e-6 but more than the mitre allows.
+        for (along_y, slope) in [(true, 0.05), (false, 5e-7)] {
+            let mut b = create_wedge(
+                &mut k,
+                Point3::ZERO,
+                [30.0, 40.0, 20.0],
+                [0.0, 30.0],
+                [0.0, 20.0 - 40.0 * slope],
+            )
+            .unwrap();
+            let tol = b.tolerance();
+            let high = |p: Point3| if along_y { p.y > tol } else { p.z > tol };
+            let mut low_rim = Vec::new();
+            let mut high_rim = Vec::new();
+            let mut upright = None;
+            for &e in b.edge_list() {
+                let (Some(s), Some(t)) = edge::start_end_vertices(&b, e).unwrap() else {
+                    panic!("wedge edge missing endpoints");
+                };
+                let (p, q) = (b.vertex(s).unwrap().point, b.vertex(t).unwrap().point);
+                match (high(p), high(q)) {
+                    (false, false) => low_rim.push(e),
+                    (true, true) => high_rim.push(e),
+                    _ if p.length() <= tol || q.length() <= tol => upright = Some(e),
+                    _ => {}
+                }
+            }
+            assert_eq!((low_rim.len(), high_rim.len()), (4, 4));
+            // The same upright with just the small rim remains eligible.
+            let mut edges = low_rim;
+            edges.push(upright.unwrap());
+            let mut sizes = [5.0; 9];
+            sizes[..4].fill(2.5);
+            assert!(matches!(
+                mixed_saddle_plan(&k, &mut b, &edges, &sizes[..5]).unwrap(),
+                MixedSaddlePlan::Passes(_)
+            ));
+            edges.extend(high_rim);
+            assert!(
+                matches!(
+                    mixed_saddle_plan(&k, &mut b, &edges, &sizes).unwrap(),
+                    MixedSaddlePlan::NotApplicable
+                ),
+                "along_y={along_y} slope={slope}"
+            );
         }
     }
 

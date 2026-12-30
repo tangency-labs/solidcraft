@@ -1150,6 +1150,73 @@ fn parallel_component_properties_matches_sequential_bit_for_bit() {
     assert_eq!(par, seq, "parallel component.properties must match sequential output bit-for-bit");
 }
 
+#[test]
+fn body_visual_style_applies_and_clears_a_selection_in_one_undo_step() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+    let mut s = Session::default();
+    for (name, x) in [("Plate", 0), ("Cover", 20)] {
+        run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"corner":[x,0,0],"body_name":name,"operation":"new"}));
+    }
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    assert_eq!(s.doc.body_visual_styles.len(), 1);
+    let before = s.undo.len();
+    let both = json!({"bodies":["Cover","Plate"],"style":"wireframe"});
+    assert_eq!(run(&mut s, cmd, both.clone()), both);
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+    assert_eq!(s.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Shaded);
+    assert!(!s.doc.body_visual_styles.contains_key("Plate"));
+    // Neither repeated style nor an already inherited choice may discard redo.
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    run(&mut s, cmd, json!({"body":"Plate","style":"inherit"}));
+    assert_eq!(s.undo.len(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+    let clear = json!({"bodies":["Cover","Plate"],"style":"inherit"});
+    assert_eq!(run(&mut s, cmd, clear.clone()), clear);
+    assert!(s.doc.body_visual_styles.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+}
+
+#[test]
+fn body_visual_style_on_a_placed_name_updates_the_definition() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"K"}));
+    run(&mut s, "solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10}));
+    run(&mut s, "occurrence.copy", json!({"component":"K","translate":[30,0,0]}));
+    let r = run(&mut s, "body.visual_style", json!({"body":"KB (K:2)","style":"wireframe"}));
+    assert_eq!(r["bodies"], json!(["KB"]));
+    assert_eq!(s.doc.body_visual_styles["KB"], solidcraft_doc::BodyVisualStyle::Wireframe);
+}
+
+#[test]
+fn body_visual_style_rejects_bad_names_and_styles_before_any_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":8,"height":3,"body_name":"Plate"}));
+    let cmd = "body.visual_style";
+    run(&mut s, cmd, json!({"body":"Plate","style":"wireframe"}));
+    let before = (s.doc.to_json(), s.undo.len());
+    for bad in [
+        json!({"body":"Plate"}),
+        json!({"body":"Plate","style":null}),
+        json!({"body":"Plate","style":"ghost"}),
+        json!({"style":"inherit"}),
+        json!({"bodies":[],"style":"inherit"}),
+        json!({"body":"Plate","bodies":["Plate"],"style":"inherit"}),
+        json!({"body":false,"bodies":["Plate"],"style":"inherit"}),
+        json!({"bodies":["Plate",2],"style":"inherit"}),
+        json!({"bodies":["Plate","Missing"],"style":"inherit"}),
+    ] {
+        assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), before, "{bad}");
+    }
+}
+
 /// Edge Lines (#21975): one body, an overlay label on a plate, is drawn without its edge lines
 /// while the plate keeps its own. The setting is saved, follows a rename, is undone in one step
 /// and is refused for a body that isn't there.
@@ -1237,6 +1304,89 @@ fn a_body_left_out_of_the_mass_weighs_nothing() {
         assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
     }
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A body given a mass (`body.mass`'s `mass`, kg) weighs that, not its volume times its
+/// material's density, wherever mass is worked out: component and assembly properties, Measure,
+/// the bill of materials, and the URDF, MJCF and OpenUSD exports. Its centre of mass stays its
+/// shape's and its inertia scales by the same factor; it keeps its material. `null` takes the
+/// mass off. Saved in the design, kept across a rename; refused for several bodies, below or at
+/// 0, and with `include: false`.
+#[test]
+fn a_body_given_a_mass_weighs_it() {
+    let mut s = Session::default();
+    let (component, _, body) = box_at(&mut s, "Link", 0.0);
+    let before = run(&mut s, "component.properties", json!({"component": component}));
+    let m0 = before["total"]["mass_g"].as_f64().unwrap();
+    let out = run(&mut s, "body.mass", json!({"body": body, "mass": 0.25}));
+    assert_eq!(out, json!({"bodies": [body], "include": true, "mass": 0.25}));
+    let given = run(&mut s, "component.properties", json!({"component": component}));
+    close(&given["total"]["mass_g"], 250.0);
+    for axis in 0..3 {
+        close(&given["total"]["center_of_mass"][axis], before["total"]["center_of_mass"][axis].as_f64().unwrap());
+    }
+    let scaled = tensor(&before["total"]["inertia_g_mm2"]).map(|row| row.map(|x| x * 250.0 / m0));
+    tensor_close(&given["total"]["inertia_g_mm2"], scaled, 1e-9);
+    let assembly = run(&mut s, "assembly.mass_properties", json!({}));
+    let kg: f64 = assembly["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum();
+    assert!((kg - 0.25).abs() < 1e-12, "{assembly}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": [body]}));
+    close(&measured["bodies"][0]["mass_g"], 250.0);
+    assert_eq!(measured["bodies"][0]["material"].as_str(), Some(s.doc.body_material(&body).as_str()), "it keeps its material");
+    // URDF and MJCF weigh it as given.
+    let mjcf = solidcraft_io::mjcf(&s.doc, &s.doc.painted(&s.model.state()), "t").unwrap().xml;
+    assert!(mjcf.contains("mass=\"0.25\""), "{mjcf}");
+    // OpenUSD physics writes it as the link's mass.
+    let dir = std::env::temp_dir().join(format!("solidcraft-body-mass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("link.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let usd = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let line = usd.lines().find(|l| l.contains("float physics:mass = ")).unwrap_or_else(|| panic!("{usd}"));
+    let written: f64 = line.rsplit('=').next().unwrap().trim().parse().unwrap();
+    assert!((written - 0.25).abs() < 1e-6, "{line}");
+
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.body_mass(&body), Some(0.25), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": body, "name": "Block"}));
+    assert_eq!(s.doc.body_mass("Block"), Some(0.25), "follows the rename");
+    let before_refusals = s.doc.to_json();
+    for bad in [
+        json!({"bodies": ["Block"], "mass": 1.0}),
+        json!({"component": component, "mass": 1.0}),
+        json!({"body": "Block", "mass": 0.0}),
+        json!({"body": "Block", "mass": -1.0}),
+        json!({"body": "Block", "mass": "heavy"}),
+        json!({"body": "Block", "mass": 1.0, "include": false}),
+    ] {
+        assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before_refusals);
+    let cleared = run(&mut s, "body.mass", json!({"body": "Block", "mass": null}));
+    assert_eq!(cleared, json!({"bodies": ["Block"], "include": true}));
+    close(&run(&mut s, "component.properties", json!({"component": component}))["total"]["mass_g"], m0);
+}
+
+/// The mirror image of a body weighs what the body is given, or nothing when it is left out.
+#[test]
+fn a_mirrored_copy_takes_the_mass_of_its_body() {
+    let mut s = Session::default();
+    let (_, _, body) = box_at(&mut s, "Link", 20.0);
+    let mut mirrored_g = |choice: Value| {
+        run(&mut s, "body.mass", choice);
+        let reply = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ"}));
+        let id = reply["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        let copy = state.bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        assert_ne!(copy, body);
+        (run(&mut s, "inspect.measure", json!({"bodies": [copy]}))["bodies"][0]["mass_g"].clone(), s.doc.adds_mass(&copy))
+    };
+    let (mass, counted) = mirrored_g(json!({"body": body, "mass": 2.93}));
+    close(&mass, 2930.0);
+    assert!(counted);
+    let (_, counted) = mirrored_g(json!({"body": body, "include": false}));
+    assert!(!counted, "left out as its body is");
 }
 
 /// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a

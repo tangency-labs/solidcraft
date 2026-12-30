@@ -97,6 +97,17 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
     }))
 }
 
+/// [`heal_ahead`], stopped once it makes more changes than `most`, which its caller would not take.
+fn heal_within(body: &Body, most: solidcore_ops::heal::Most) -> Option<OpsHeal> {
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    let heal = || solidcore_ops::heal::heal_tolerance_defects_within(ops, order, most);
+    Some(OpsHeal(match stop_also(None) {
+        Some(token) => solidcore_ops::cancel::within(&token, heal),
+        None => heal(),
+    }))
+}
+
 /// This thread's stop, joined with `also` where given.
 fn stop_also(also: Option<&solidcore_ops::cancel::CancelToken>) -> Option<solidcore_ops::cancel::CancelToken> {
     match (also, solidcraft_smlib::stop::token()) {
@@ -120,7 +131,7 @@ pub(crate) fn heal_given_check_ahead(
     if let Some(heal) = crate::validation::tried(body).tolerance.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let healed = tolerance_heal_of(body, own, ahead, cusps);
+    let healed = tolerance_heal_of(body, own, ahead, None, cusps);
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.tolerance = Some(crate::validation::Heal { untaken, on }));
@@ -128,16 +139,17 @@ pub(crate) fn heal_given_check_ahead(
     healed
 }
 
-/// [`heal_given_check`], run.
+/// [`heal_given_check`], run: with `most`, `None` also where the heal makes more changes than that.
 fn tolerance_heal_of(
     body: &Body,
     own: Option<&CheckFailure>,
     ahead: Option<OpsHeal>,
+    most: Option<solidcore_ops::heal::Most>,
     cusps: &mut Option<OpsCusps>,
 ) -> Result<Option<(Body, ToleranceHeal)>> {
     // a caller that ran the heal beside its check has a core free for the cusp heal too
     let beside = ahead.is_some();
-    let Some(OpsHeal(healed)) = ahead.or_else(|| heal_ahead(body)) else {
+    let Some(OpsHeal(healed)) = ahead.or_else(|| most.map_or_else(|| heal_ahead(body), |most| heal_within(body, most))) else {
         return Ok(None);
     };
     let (healed, report) = healed.map_err(|e| match e {
@@ -246,6 +258,161 @@ fn tolerance_heal_of(
     };
     *cusps = next;
     Ok(Some((out, heal)))
+}
+
+/// The most tolerance, mm, the kernel may hold at a side [`heal_narrow_sides`] takes, or beside an edge
+/// [`heal_short_edges`] does (0.1 mm in the record): a file whose edges lie further off their faces than that covers, about a fortieth of a
+/// millimetre, has a fault to be seen and repaired. Smaller parts are held to less: the tolerance has
+/// to stay clear of every other vertex and of each edge's far end.
+const MOST_AT_A_NARROW_SIDE: f64 = 0.05;
+
+/// What [`heal_narrow_sides`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NarrowSideHeal {
+    /// The sides made one edge, each by its face in the body as it was.
+    pub sides: Vec<solidcore_ops::narrow_sides::NarrowSide>,
+    /// For each face of the healed body, the face of the body as it was.
+    pub face_source: Vec<usize>,
+    /// What SMLib's check of the healed body still fails, if anything.
+    pub check: Option<CheckFailure>,
+}
+
+impl NarrowSideHeal {
+    /// The heal in a line, for the import's note.
+    pub(crate) fn summary(&self) -> String {
+        let most = |of: fn(&solidcore_ops::narrow_sides::NarrowSide) -> f64| self.sides.iter().map(of).fold(0.0, f64::max);
+        let (width, gap, tolerance) = (most(|s| s.width), most(|s| s.gap), most(|s| s.tolerance));
+        let what = match self.sides.len() {
+            1 => format!("a side at most {width:.2e} mm wide, with an edge up to {gap:.2e} mm off its face, made one edge"),
+            n => format!("{n} sides at most {width:.2e} mm wide, with edges up to {gap:.2e} mm off their faces, each made one edge"),
+        };
+        format!("{what} (the edges that meet there hold up to {tolerance:.2e} mm now)")
+    }
+}
+
+/// `body` with each of its narrow sides made one edge: a side a few thousandths of a millimetre wide
+/// whose edge lies off a face beside it by more than half its length, so that the check refuses the
+/// edge ([`solidcore_ops::narrow_sides`], issue #42563). The edges at the side's corners are given the
+/// tolerance their gaps ask for, and [`heal_tolerance_defects`] then does the rest. `own` is what the
+/// check of `body` fails. `None` where the body has no such side, and unless the result is better than
+/// `own` at every kind of test, exactly those sides went and no other edge, and the wider edges are
+/// proved clear of the rest.
+///
+/// # Errors
+/// As [`heal_tolerance_defects`].
+pub(crate) fn heal_narrow_sides(body: &Body, own: &CheckFailure) -> Result<Option<(Body, NarrowSideHeal)>> {
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let widened = stoppable(|| solidcore_ops::narrow_sides::widened(body.record(), ops, order, &too_short(own), MOST_AT_A_NARROW_SIDE))?;
+    let Some((record, sides)) = widened else { return Ok(None) };
+    let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // Two edges of each side squeezed and the side collapsed: a heal that does more is refused below,
+    // so it stops there. A large part with many defects of its own waited for all of it (#43399).
+    let most = solidcore_ops::heal::Most { squeezed: 2 * sides.len(), collapsed: sides.len() };
+    let Some((healed, heal)) = tolerance_heal_of(&wide, None, None, Some(most), &mut None)? else { return Ok(None) };
+    let gone: Vec<usize> = (0..body.face_count()).filter(|f| !heal.face_source.contains(f)).collect();
+    // (a hairpin folded or a piece cut out is an edit the heal of `body` itself did not keep)
+    let more = heal.squeezed_edges > 2 * sides.len() || heal.folded_hairpins > 0 || heal.cut_pieces > 0;
+    if gone != sides.iter().map(|s| s.face).collect::<Vec<_>>() || more {
+        log::debug!(target: "repair", "narrow sides not made one edge: faces gone {gone:?}, {}, sides {sides:?}", heal.summary());
+        return Ok(None);
+    }
+    if let Some(why) = worse_than(own, heal.check.as_ref()) {
+        log::debug!(target: "repair", "narrow sides not made one edge: {why}");
+        return Ok(None);
+    }
+    let Some(form) = healed.ops_body() else { return Ok(None) };
+    if !stoppable(|| solidcore_ops::narrow_sides::stay_clear(&form.0, &sides))? {
+        log::debug!(target: "repair", "narrow sides not made one edge: a widened edge or vertex may reach something else");
+        return Ok(None);
+    }
+    Ok(Some((healed, NarrowSideHeal { sides, face_source: heal.face_source, check: heal.check })))
+}
+
+/// The edges the check refuses as shorter than their tolerance.
+fn too_short(own: &CheckFailure) -> Vec<u32> {
+    own.tests.iter().filter(|t| t.name.starts_with("SmEdge::Test #7 ")).flat_map(|t| t.edges.iter().copied()).collect()
+}
+
+/// [`heal_tolerance_defects`] of `record`, which is `body`'s with some tolerances raised.
+fn heal_widened(body: &Body, record: solidcore_record::brep::Brep) -> Result<Option<(Body, ToleranceHeal)>> {
+    let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
+    heal_tolerance_defects(&wide)
+}
+
+/// What [`heal_short_edges`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShortEdgeHeal {
+    /// The edges made a vertex.
+    pub edges: Vec<solidcore_ops::short_edges::ShortEdge>,
+    /// For each face of the healed body, the face of the body as it was.
+    pub face_source: Vec<usize>,
+    /// What SMLib's check of the healed body still fails, if anything.
+    pub check: Option<CheckFailure>,
+}
+
+impl ShortEdgeHeal {
+    /// The heal in a line, for the import's note.
+    pub(crate) fn summary(&self) -> String {
+        let most = |of: fn(&solidcore_ops::short_edges::ShortEdge) -> f64| self.edges.iter().map(of).fold(0.0, f64::max);
+        let (length, gap, tolerance) = (most(|e| e.length), most(|e| e.gap), most(|e| e.tolerance));
+        let what = match self.edges.len() {
+            1 => format!("an edge at most {length:.2e} mm long made a point"),
+            n => format!("{n} edges at most {length:.2e} mm long each made a point"),
+        };
+        format!("{what} (the edges that meet there lie up to {gap:.2e} mm off their faces and need up to {tolerance:.2e} mm of tolerance)")
+    }
+}
+
+/// `body` with each short edge made a vertex that [`heal_tolerance_defects`] left because an edge beside
+/// it holds too little for its end to move ([`solidcore_ops::short_edges`], issue #42664): those edges
+/// are given the tolerance their gaps and the move ask for, and the heal does the rest. `own` is what
+/// the check of `body` fails. `None` where the body has no such edge, and unless the result is better
+/// than `own` at every kind of test, exactly those edges went and no face, and the wider edges are
+/// proved clear of the rest.
+///
+/// # Errors
+/// As [`heal_tolerance_defects`].
+pub(crate) fn heal_short_edges(body: &Body, own: &CheckFailure) -> Result<Option<(Body, ShortEdgeHeal)>> {
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let widened = stoppable(|| solidcore_ops::short_edges::widened(body.record(), ops, order, &too_short(own), MOST_AT_A_NARROW_SIDE))?;
+    let Some((record, edges)) = widened else { return Ok(None) };
+    let Some((healed, heal)) = heal_widened(body, record)? else { return Ok(None) };
+    let only = heal.squeezed_edges == edges.len() && heal.folded_hairpins == 0 && heal.cut_pieces == 0;
+    if healed.face_count() != body.face_count() || !only {
+        log::debug!(target: "repair", "short edges not made a point: {}, edges {edges:?}", heal.summary());
+        return Ok(None);
+    }
+    if let Some(why) = worse_than(own, heal.check.as_ref()) {
+        log::debug!(target: "repair", "short edges not made a point: {why}");
+        return Ok(None);
+    }
+    let Some(form) = healed.ops_body() else { return Ok(None) };
+    // (as many edges could have gone with another in the place of one of these)
+    if !stoppable(|| solidcore_ops::short_edges::made_vertices(&form.0, &edges))? {
+        log::debug!(target: "repair", "short edges not made a point: another edge went in the place of one of {edges:?}");
+        return Ok(None);
+    }
+    if !stoppable(|| solidcore_ops::short_edges::stay_clear(&form.0, &edges))? {
+        log::debug!(target: "repair", "short edges not made a point: a widened edge or vertex may reach something else");
+        return Ok(None);
+    }
+    Ok(Some((healed, ShortEdgeHeal { edges, face_source: heal.face_source, check: heal.check })))
+}
+
+/// `run` under the token over this thread's work, its errors as a heal's.
+fn stoppable<T>(run: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
+    let made = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, run),
+        None => run(),
+    };
+    made.map_err(|e| match e {
+        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("heal: {m}")),
+        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    })
 }
 
 /// Heals B-spline curve cusps (`SmBSplineCurve::Test #13` and `#14`) on `body` without raising any

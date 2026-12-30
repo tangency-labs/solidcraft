@@ -10,6 +10,9 @@
 //! | `notify_edge_and_vertices` (private) | `sm_NotifyEdgeAndVertices` |
 //! | [`OffsetExecutive::replace_implicit_offsets`] | `ReplaceImplicitOffsets` |
 //! | `seams_onto_iso_curves`, `seam_iso_curve` (private) | none (a replaced face's seams onto its net's seam) |
+//! | `net_onto_face` (private) | `ReplaceImplicitOffsets`' swap of one face (a mate's slot is read for a grown solid's faces only) |
+//! | [`seamed_implicit_offset_faces`], [`seamed_faces_onto_nets`] | none (a grown solid's faces with a seam edge given the net they are written with) |
+//! | [`seam_passes_on_net`], `seam_edges`, `seam_trim`, `seam_line`, `iso_along` (private) | none (whether the check passes the curve a face's seam edge would be given on its net) |
 //! | [`certified_offset_surface`] | none (the net `ReplaceImplicitOffsets` puts in an offset face's place, certified; WR-718) |
 //! | [`OffsetExecutive::remove_excess_faces`] | `RemoveExcessFaces` |
 //! | `forget_seconds`, `forget_firsts`, `removed_faces_edgeuses` (private) | `sm_ForgetSeconds`, `sm_ForgetFirsts`, `RemoveExcessFaces`' `sGone` |
@@ -58,9 +61,9 @@
 //! loop's set inside p2). Cap faces are built with the caller's result identities.
 //! The executive's creator snapshot keeps its angular tolerance.
 //! `BuildOffsetOfFaceuse` moves the offset surface into `MakeFaceWithCurves` (upstream
-//! hands over the pointer); a failed constructor drops it and, as upstream, relates no
-//! face. Its `SmSSIData` UV curves are cloned into the merge input; a missing entry,
-//! which upstream dereferences, is [`OffsetFailure::SelfIntersectionWithoutUvCurve`].
+//! hands over the pointer). It passes on a failure to copy a stationary boundary with
+//! its 3D curves. Its `SmSSIData` UV curves are cloned into the merge input. A missing
+//! entry, which upstream dereferences, is [`OffsetFailure::SelfIntersectionWithoutUvCurve`].
 //! `GetInfiniteRegion` is the
 //! `Brep` accessor. In the 2D-boolean branch the offset surface goes to the first
 //! resulting face and each later face owns an exact copy (upstream they all share the
@@ -127,9 +130,12 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
+use crate::offset::offset_geometry_creation::{
+    MatchedEnds, MateSsiAhead, OffsetGeometryCreation, SsiData,
+};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
+use crate::surface::extend::AxisRun;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -145,7 +151,7 @@ use crate::topology::edge::{self, NotificationStores, NotifyEnv, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face, p3 as face3};
 use crate::topology::topology;
-use crate::topology::topology_traverser::face_edges;
+use crate::topology::topology_traverser::{face_edges, has_lamina_edge};
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
@@ -238,6 +244,17 @@ pub struct EliminatedBand {
     pub pairs: Vec<(EdgeId, EdgeId)>,
 }
 
+/// A face of a local operation's input whose corners go round the axis its surface turns about
+/// ([`OffsetExecutive::grown_walls`]).
+pub(super) struct GrownWall {
+    face: FaceId,
+    /// The offset faces made of it.
+    made: Vec<FaceId>,
+    /// The margin its surface is extended by.
+    margin: f64,
+    runs: Vec<AxisRun>,
+}
+
 /// Topological offset state. Original ids and result ids belong to separate B-reps.
 /// Geometry-creator parameters are an immutable scalar snapshot; this executive does
 /// not retain a creator reference or implement its offset-geometry algorithms.
@@ -265,6 +282,10 @@ pub struct OffsetExecutive {
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
     pub(super) edgeuse_to_edgeuses: Relation<EdgeuseId, EdgeuseId>,
+    /// Not upstream (tangency-labs/solidcore#3411): for an original edge use and the offset use
+    /// matched to it, which ends of the two stand for each other ([`MatchedEnds`]), as they
+    /// were when the uses were matched, before any mating moved a vertex.
+    pub(super) matched_ends: BTreeMap<(EdgeuseId, EdgeuseId), MatchedEnds>,
     pub(super) edge_to_faces: Relation<EdgeId, FaceId>,
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
@@ -293,6 +314,10 @@ pub struct OffsetExecutive {
     /// (not upstream, #37378) whether such skins are taken out ([`Self::set_drop_swallowed`]).
     drop_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
+    /// Not upstream (solidcraft#39040): in a local operation, where the corners of each original
+    /// face use go round the axis its face's surface turns about
+    /// ([`super::reach::LocalReach::runs`]), for the extension to hold.
+    faceuse_extension_runs: BTreeMap<FaceuseId, Vec<AxisRun>>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
     /// when the local surfaces are set and when the relations are cleared.
@@ -315,9 +340,16 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429, #37284): the tori and other revolved arcs that stay which a local
     /// operation carries on round their tubes ([`super::reach::carries_round`]).
     pub(super) carries_round: super::reach::Rounds,
+    /// Not upstream (solidcraft#39008): [`Self::set_turned_over`].
+    pub(super) turned_over: bool,
+    /// Not upstream (solidcraft#39008): [`Self::set_moved_whole`].
+    pub(super) moved_whole: bool,
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
+    /// Not upstream (#36371): in a local operation, the edges where a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
+    not_followed: BTreeSet<EdgeId>,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -331,6 +363,10 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#38166): the original vertices that open into two in a local
+    /// operation beside a crossing edge, joined by the section of its curved face by a face
+    /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
+    pub(super) opened_corners: BTreeSet<VertexId>,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -347,6 +383,15 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#33240): the original vertices of a foot corner's patch that is
+    /// taken out, each with the point of the offset where its mitre ends (`foot_corner`): on the
+    /// floor's offset, or where the walls' offsets meet. Those only touch the mated faces there.
+    pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
+    /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
+    /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
+    pub(super) closed_ends: BTreeSet<EdgeId>,
+    /// Not upstream (solidcraft#33240): where those mitres end on the floor's offset.
+    pub(super) mitre_feet: Vec<crate::math::Point3>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -394,12 +439,20 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
     /// Not upstream (#22792): the original edge-use pairs left unmated only because a seam
     /// end waited ([`OffsetExecutive::periodic_pending`]), mated again after every other edge.
     pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
+    /// Not upstream (#39008): an edge with one branch left through a seam that disappears waited
+    /// for its far corner ([`OffsetExecutive::mate_pending_periodic_edges`]).
+    pub(super) far_corner_awaited: bool,
+    /// Not upstream (#39008): such an edge takes that branch now, no corner being left to wait for.
+    pub(super) takes_lone_branch: bool,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
@@ -420,10 +473,6 @@ pub struct OffsetExecutive {
     /// another neighbour part (`open_lens`): an edge of the open face's neighbours between two
     /// of them runs on across the edge, its offset the whole of its closed curve.
     pub(super) open_lens_vertices: BTreeSet<VertexId>,
-    /// Not upstream (solidcraft#39608): the original's vertices where two concave and two convex
-    /// edges meet by turns and one pair are told to be creases, `true` the convex ones
-    /// (`OffsetGeometryCreation::first_cut_from_far_end`).
-    pub(super) creases_at: BTreeMap<VertexId, bool>,
     /// Not upstream (#24625): each of those edges, with its open face and its two neighbours
     /// (`rebuild_around_open_lenses`).
     pub(super) open_lens_rings: Vec<(EdgeId, FaceId, [FaceId; 2])>,
@@ -604,6 +653,7 @@ impl OffsetExecutive {
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
             edgeuse_to_edgeuses: Relation::default(),
+            matched_ends: BTreeMap::new(),
             edge_to_faces: Relation::default(),
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
@@ -618,6 +668,7 @@ impl OffsetExecutive {
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
+            faceuse_extension_runs: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             left_recesses: Vec::new(),
@@ -625,15 +676,22 @@ impl OffsetExecutive {
             closed_a_recess: false,
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
+            turned_over: false,
+            moved_whole: false,
             reads_tori: false,
+            not_followed: BTreeSet::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
+            opened_corners: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            known_ends: BTreeMap::new(),
+            closed_ends: BTreeSet::new(),
+            mitre_feet: Vec::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -646,15 +704,17 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
+            far_corner_awaited: false,
+            takes_lone_branch: false,
             mated_edgeuses: BTreeSet::new(),
             closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
             open_lens_vertices: BTreeSet::new(),
-            creases_at: BTreeMap::new(),
             open_lens_rings: Vec::new(),
             open_lens_steps: Vec::new(),
             kept_pinches: BTreeSet::new(),
@@ -820,18 +880,28 @@ impl OffsetExecutive {
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
         self.carries_round = super::reach::Rounds::default();
+        self.not_followed.clear();
         self.edge_bounds.clear();
     }
 
     /// Not upstream (#36429): reads off `original`, the body before the operation, whether the
     /// tori that stay beside the faces [`Self::set_local_surfaces`] moves carry on round their
-    /// tubes ([`super::reach::carries_round`]).
+    /// tubes ([`super::reach::carries_round`]), and at which edges a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
     ///
     /// # Errors
     ///
-    /// Those of [`super::reach::carries_round`].
+    /// Those of [`super::reach::carries_round`] and [`super::reach::walls_not_followed`].
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
+        let surfaces: Vec<(FaceId, &Surface)> = self
+            .local_faces
+            .iter()
+            .copied()
+            .zip(&self.local_surfaces)
+            .collect();
+        self.not_followed =
+            super::reach::walls_not_followed(kernel, original, &self.moved_faces, &surfaces)?;
         Ok(())
     }
 
@@ -912,14 +982,7 @@ impl OffsetExecutive {
             {
                 continue;
             }
-            let mut all_vertices_kept = true;
-            for v in face_vertices(original, f)? {
-                if !self.keeps_vertex(original, v)? {
-                    all_vertices_kept = false;
-                    break;
-                }
-            }
-            if !all_vertices_kept {
+            if !self.keeps_face_vertices(original, f)? {
                 continue;
             }
             let (primary, mate) = face::faceuses(original, f)?;
@@ -927,6 +990,17 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Every surface incident to a vertex of the face stays put, including both
+    /// sides of each boundary edge. This can be checked before the sheets are built.
+    fn keeps_face_vertices(&self, original: &Brep, f: FaceId) -> Result<bool> {
+        for v in face_vertices(original, f)? {
+            if !self.keeps_vertex(original, v)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
@@ -1047,6 +1121,14 @@ impl OffsetExecutive {
     /// The mapped offset use only when there is exactly one (`GetOffsetEdgeuse`).
     pub fn offset_edgeuse(&self, original: EdgeuseId) -> Option<EdgeuseId> {
         self.edgeuse_to_edgeuses.second(original)
+    }
+
+    /// Not upstream (tangency-labs/solidcore#3411): which ends of the offset use of `original`
+    /// ([`Self::offset_edgeuse`]) stand for which of its own; `None` where there is no such use,
+    /// or it was not matched by `MapEdgeuses` (a use related later, to a piece of a split edge).
+    pub(super) fn matched_ends(&self, original: EdgeuseId) -> Option<MatchedEnds> {
+        let offset = self.offset_edgeuse(original)?;
+        self.matched_ends.get(&(original, offset)).copied()
     }
 
     /// The offset faces related to a face use (`m_vFUToF.GetSeconds`; protected
@@ -1257,16 +1339,19 @@ impl OffsetExecutive {
     fn clear_relations(&mut self) {
         self.faceuse_to_faces.remove_all();
         self.edgeuse_to_edgeuses.remove_all();
+        self.matched_ends.clear();
         self.edge_to_faces.remove_all();
         self.vertex_to_faces.remove_all();
         self.blend_to_faces.remove_all();
         self.extension_reaches.clear();
         self.faceuse_extension_reaches.clear();
+        self.faceuse_extension_runs.clear();
         self.edge_bounds.clear();
         self.covered_recesses.clear();
         self.left_recesses.clear();
         self.closed_a_recess = false;
         self.crossing_edgeuses.clear();
+        self.opened_corners.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
@@ -1307,10 +1392,11 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
+        let mut runs = Vec::new();
         let reach = if let Some(thread) = &self.thread_reach {
             thread.margin(face)
         } else if self.local_faces.is_empty() {
-            super::reach::extension_reach(
+            let margin = super::reach::extension_reach(
                 kernel,
                 original,
                 faceuse,
@@ -1318,7 +1404,20 @@ impl OffsetExecutive {
                 &self.shell_faces,
                 self.tangency_tol_radians,
             )?
-            .map_or(0.0, |reach| reach + self.offset_distance.abs())
+            .map_or(0.0, |reach| reach + self.offset_distance.abs());
+            // (solidcraft#33240) mated across a foot corner's patch, further on than any
+            // neighbour's offset meets it
+            if kernel.foot_corners.mitred() {
+                margin.max(super::foot_corner::mitre_margin(
+                    kernel,
+                    original,
+                    face,
+                    self.offset_distance,
+                    &self.shell_faces,
+                )?)
+            } else {
+                margin
+            }
         } else {
             // the moved faces' new surfaces, and the copies the others keep
             let (mut moved, mut kept) = (Vec::new(), Vec::new());
@@ -1342,6 +1441,8 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 &self.carries_round,
                 self.reads_tori,
+                self.turned_over,
+                &self.not_followed,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -1360,6 +1461,7 @@ impl OffsetExecutive {
                 0.0
             };
             found.map_or(0.0, |r| {
+                runs = r.runs;
                 (r.reach + r.shift + spare).max(original.tolerance())
             })
         };
@@ -1367,8 +1469,23 @@ impl OffsetExecutive {
         let (primary, mate) = crate::topology::face::p2::faceuses(original, face)?;
         for faceuse in [Some(faceuse), primary, mate].into_iter().flatten() {
             self.faceuse_extension_reaches.insert(faceuse, reach);
+            self.faceuse_extension_runs.insert(faceuse, runs.clone());
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#39008): a local operation turns a face by a right angle or more.
+    /// A direction before the move and the same one after it may then be opposite, so which way
+    /// two faces cross, or an edge runs, is not told by comparing them.
+    pub(crate) fn set_turned_over(&mut self) {
+        self.turned_over = true;
+    }
+
+    /// Not upstream (solidcraft#39008): each moved face's surface is its own moved as a whole, so
+    /// that a corner of three faces is where the three surfaces meet after the move too, and is not
+    /// closed by a face of its own (`cap_vertex_gaps`).
+    pub(crate) fn set_moved_whole(&mut self) {
+        self.moved_whole = true;
     }
 
     pub(crate) fn set_thread_reach(
@@ -1581,6 +1698,89 @@ impl OffsetExecutive {
         }
     }
 
+    /// The runs round its axis the surface of offset face `face` is extended to hold: those of
+    /// the original face use it was made from.
+    pub(super) fn offset_extension_runs(&self, face: FaceId) -> Vec<AxisRun> {
+        self.faceuse_to_faces
+            .firsts(face)
+            .iter()
+            .filter_map(|faceuse| self.faceuse_extension_runs.get(faceuse))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The faces of the local operation's input whose corners go round the axis their surface
+    /// turns about, for [`Self::closed_wall_lost`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn grown_walls(&self, original: &Brep) -> Result<Vec<GrownWall>> {
+        let mut walls: Vec<GrownWall> = Vec::new();
+        for (&faceuse, runs) in &self.faceuse_extension_runs {
+            let Some(face) = original.faceuse(faceuse)?.face.filter(|_| !runs.is_empty()) else {
+                continue;
+            };
+            // (either use of the face may be the one its offset face was made from)
+            let made = self.faceuse_to_faces.seconds(faceuse);
+            if let Some(wall) = walls.iter_mut().find(|w| w.face == face) {
+                wall.made.extend(made);
+                continue;
+            }
+            let margin = self.faceuse_extension_reaches.get(&faceuse);
+            walls.push(GrownWall {
+                face,
+                made,
+                margin: margin.copied().unwrap_or_default(),
+                runs: runs.clone(),
+            });
+        }
+        Ok(walls)
+    }
+
+    /// Whether one of `walls` whose two ends meet round its axis is gone from `result`: a wall that
+    /// grew to a whole turn, as a disc's where the plate's side it ended on comes to touch the
+    /// disc from inside (solidcraft#39040). Its corners fell into one, and it was taken for a wall
+    /// that shrank to nothing: the body would be the plate without the disc.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn closed_wall_lost(
+        &self,
+        kernel: &Kernel,
+        walls: &[GrownWall],
+        result: &Brep,
+    ) -> Result<bool> {
+        let left = crate::topology::brep::p1::faces(result, None)?;
+        let gone = |w: &&GrownWall| !w.made.iter().any(|f| left.contains(f));
+        Ok(walls.iter().filter(gone).any(|w| {
+            let given = self.local_faces.iter().position(|f| *f == w.face);
+            given
+                .and_then(|i| self.local_surfaces.get(i))
+                .is_some_and(|s| super::reach::takes_the_open_turn(kernel, s, w.margin, &w.runs))
+        }))
+    }
+
+    /// [`Self::get_create_extended_surface`] of offset face `face`'s surface `base`, holding the
+    /// runs round its axis too ([`Self::offset_extension_runs`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::get_create_extended_surface`].
+    pub(super) fn extended_offset_face(
+        &mut self,
+        kernel: &Kernel,
+        base_key: u64,
+        face: FaceId,
+        base: &Surface,
+        margin: f64,
+    ) -> Result<&Surface> {
+        let runs = self.offset_extension_runs(face);
+        self.create_extended_surface(kernel, base_key, base, margin, &runs)
+    }
+
     /// Synchronizes mapped edge ranges, splitting offset edges at the other side's
     /// breaks with `MakeVertexSplitEdge`. `notifications` and `curve_ref` identify the
     /// offset B-rep's entities and edge curves for the split's notifications.
@@ -1712,6 +1912,18 @@ impl OffsetExecutive {
         base: &Surface,
         margin: f64,
     ) -> Result<&Surface> {
+        self.create_extended_surface(kernel, base_key, base, margin, &[])
+    }
+
+    /// [`Self::get_create_extended_surface`], the extension holding `runs` round its axis.
+    fn create_extended_surface(
+        &mut self,
+        kernel: &Kernel,
+        base_key: u64,
+        base: &Surface,
+        margin: f64,
+        runs: &[AxisRun],
+    ) -> Result<&Surface> {
         if !(margin.is_finite() && margin >= 0.0) {
             return Err(SolidError::invalid_input(
                 "offset::offset_executive::p1::get_create_extended_surface",
@@ -1741,7 +1953,7 @@ impl OffsetExecutive {
                     )?
                 } else {
                     // (a margin of zero: the base itself)
-                    extension_of(kernel, base, margin, round)?
+                    extension_of(kernel, base, margin, round, runs)?
                 };
                 Ok(entry.insert(extension))
             }
@@ -1853,75 +2065,18 @@ impl OffsetExecutive {
         let mut state = NotifyState::from_kernel_stores(notifications);
         for (f, new_surface, bound) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
-                let face_ref = (env.key_of)(EntityRef::Face(f));
-                // SM_NO_GET_BREP is NULL in the pinned reference
-                ignore_status(face3::notify(
-                    brep,
-                    f,
-                    env,
-                    None,
-                    NotifyOperation::PreEdit,
-                    [Some(face_ref), None, None],
-                ))?;
-                let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
-                crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
-                // Not upstream: the net is the offset surface's own parametrisation (the base's,
-                // `certified_offset`), so the UV trims the face's uses hold on the offset surface
-                // are its trims on the net too; they are kept across the swap, as a record's
-                // blend keeps its trims when its definition is adopted. Dropping the edges' curves
-                // onto the net again (upstream) turned exact trims (an iso line of two points) into
-                // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
-                // (solidcore#3551, T-5010 and T-5017's thinner walls).
-                let kept = held_uv_trims(brep, f)?;
-                // swap the approx surface for the exact offset surface
-                crate::topology::brep::p2::replace_surface(
-                    kernel,
-                    brep,
-                    env,
-                    f,
-                    new_surface,
-                    face_ref,
-                    crate::topology::brep::p2::OldSurface::AddToDeletedList,
-                    false,
-                )?;
-                let kept = {
-                    let net = brep.face(f)?.surface.as_ref();
-                    kept.into_iter()
-                        .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
-                        .collect::<Vec<_>>()
-                };
-                for (eu, trim) in kept {
-                    brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
-                    if let Some(e) = eu::edge(brep, eu)? {
-                        let tolerance = brep.edge(e)?.tolerance;
-                        let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                net_onto_face(kernel, brep, env, f, new_surface, false, &mut |brep, e| {
+                    let tolerance = brep.edge(e)?.tolerance;
+                    let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
+                    entry.1 = entry.1.max(bound);
+                    let (v0, v1) = edge::start_end_vertices(brep, e)?;
+                    for v in [v0, v1].into_iter().flatten() {
+                        let tolerance = brep.vertex(v)?.tolerance;
+                        let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
                         entry.1 = entry.1.max(bound);
-                        let (v0, v1) = edge::start_end_vertices(brep, e)?;
-                        for v in [v0, v1].into_iter().flatten() {
-                            let tolerance = brep.vertex(v)?.tolerance;
-                            let entry = kept_vertices.entry(v).or_insert((tolerance, 0.0));
-                            entry.1 = entry.1.max(bound);
-                        }
                     }
-                }
-                // the uses without a trim get one, and the vertices their gaps (upstream's
-                // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
-                crate::topology::face::p3::create_uv_trim_curves_notified(
-                    kernel,
-                    brep,
-                    f,
-                    true,
-                    None,
-                    Some(env),
-                )?;
-                ignore_status(face3::notify(
-                    brep,
-                    f,
-                    env,
-                    None,
-                    NotifyOperation::PostEdit,
-                    [Some(face_ref), None, None],
-                ))
+                    Ok(())
+                })
             })?;
             // (not upstream) the face holds its net, within the net's bound of the exact offset:
             // its tolerance, and its edges' (which lie on the exact offset), cover that bound
@@ -2053,6 +2208,34 @@ impl OffsetExecutive {
         forget_firsts(&mut self.blend_to_faces, gone)
     }
 
+    /// Not upstream (solidcraft#33240): whether an end of `edge` of `result` is one of
+    /// [`Self::mitre_feet`], where the mitre across a foot corner's patch ends on the floor's
+    /// inset. The mitre stands in for the patch's tube, which the caller puts back, so it is no
+    /// excess though it runs nearer the input than the wall: for uprights rounded by 3, a foot by
+    /// 2 and a wall of 3.5 its middle is `(s, s, 5.5 sin 45)` from the centre of the patch's
+    /// torus, `s = 5 - 5.5 cos 45 = 1.111`, so `5 - 1.571 = 3.429` across from the torus's
+    /// centre circle and 3.889 down: `5.185 - 2 = 3.185` from the patch, below 0.95 of 3.5. The
+    /// caller measures the wall of what it gives. `false` for every edge of an offset without
+    /// such a corner, which has no such mitres.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn ends_at_a_mitre_foot(&self, original: &Brep, result: &Brep, edge: EdgeId) -> Result<bool> {
+        if self.mitre_feet.is_empty() {
+            return Ok(false);
+        }
+        let tol = 10.0 * result.tolerance().max(original.tolerance());
+        let (start, end) = edge::start_end_vertices(result, edge)?;
+        for v in [start, end].into_iter().flatten() {
+            let at = vertex::point(result, v)?;
+            if self.mitre_feet.iter().any(|p| p.distance(at) <= tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn excess_faces(
         &self,
         kernel: &Kernel,
@@ -2067,6 +2250,9 @@ impl OffsetExecutive {
         let mut original_cache = None;
         // SmBrep::GetEdges (unit topology.brep_p1): the m_pEdgeListHead list order
         for id in crate::topology::brep::p1::edges(result, None)? {
+            if self.ends_at_a_mitre_foot(original, result, id)? {
+                continue;
+            }
             let primary = present(eu::primary_edgeuse(result, id)?, EDGE_NO_EDGEUSE)?;
             // NormalizedEvaluate(0.5, FALSE, sPnt): 3d. Upstream ignores the evaluation
             // status and keeps the initialized point; it is passed on here (WR-658).
@@ -2143,6 +2329,13 @@ impl OffsetExecutive {
         if at_joins.is_empty() {
             return Ok(());
         }
+        // (solidcraft#43041) a face here with an edge no other face has: the inset is open
+        for &f in &at_joins {
+            if has_lamina_edge(result, f)? {
+                kernel.open_insets.note();
+                break;
+            }
+        }
         let wall = self.offset_distance.abs();
         let tol = result.tolerance().max(original.tolerance());
         let step = 100.0 * tol;
@@ -2154,16 +2347,16 @@ impl OffsetExecutive {
             let Some(at) = face_middle(kernel, result, f)? else {
                 continue;
             };
-            let Some(fu) = result.face(f)?.faceuse else {
-                continue;
-            };
+            // Both sides are tested, so the sense of the normal does not matter. Asked for one with
+            // its sense proved, a wall face that is an offset surface had none and the shell was
+            // refused, or not, by whether the face's kept cache placed `at` on it.
             let Some(normal) =
-                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+                crate::query::api_queries::face_normal_line_at_point(kernel, result, f, at, tol)?
             else {
                 continue;
             };
             let mut inside_either = false;
-            for side in [at + normal.value * step, at - normal.value * step] {
+            for side in [at + normal * step, at - normal * step] {
                 // as above: the solve runs with the original's editing disabled
                 original.set_editing_enabled(false);
                 let (cache, keys) = &*match &mut *original_cache {
@@ -2224,6 +2417,18 @@ impl OffsetExecutive {
         };
         let within = self.approximation_tol_3d;
         let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
+        // In a symmetric thicken the original is itself an offset. Either rail
+        // can pass a short span to both sides of the ruled wall.
+        for (brep, use_id) in [(&mut *original_brep, original), (&mut *offset_brep, offset)] {
+            let rail = edge_of(brep, use_id)?;
+            if let Some(segment) = straight_rail(kernel, brep.edge(rail)?)? {
+                let curve = present(brep.edge_mut(rail)?.curve.as_mut(), OFFSET_EDGE_NO_CURVE)?;
+                *curve.kind_mut() = segment;
+                // The old drop can carry the same short span. Let the face
+                // drop the new segment when it next needs this trim.
+                eu::delete_uv_trim_curve(brep, use_id)?;
+            }
+        }
         let exact = match wall_square_to_a_flat_face(
             kernel,
             original_brep,
@@ -2596,7 +2801,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces
@@ -3201,7 +3407,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
-            return self.stitch_assembled_offset(kernel, notifications, self.create_offset_solid);
+            let pairs = self.kept_edge_pairs(original)?;
+            return self.stitch_assembled_offset(
+                kernel,
+                notifications,
+                self.create_offset_solid,
+                pairs.as_ref(),
+            );
         }
 
         // Surfaces are face-owned concrete values. Face ids identify the two sides
@@ -3375,7 +3587,7 @@ impl OffsetExecutive {
         {
             if let Some(trimmed) = planar_inset_ready_for_stitch(kernel, result, &no_ssi)? {
                 self.offset_brep = Some(trimmed);
-                return self.stitch_assembled_offset(kernel, notifications, false);
+                return self.stitch_assembled_offset(kernel, notifications, false, None);
             }
         }
         self.clear_relations();
@@ -3500,11 +3712,66 @@ impl OffsetExecutive {
         Ok(pairs)
     }
 
+    /// Not upstream: keep the identity of the edges `restore_kept_edges` copied
+    /// onto both sheets before the stitch clears the relations. Two different
+    /// such edges can share both ends, e.g. the sides of a thin spherical patch
+    /// at a dip in a round's radius law (solidcraft#40434).
+    fn kept_edge_pairs(&self, original: &Brep) -> Result<Option<BTreeMap<EdgeId, EdgeId>>> {
+        if self.operation != OffsetOperation::LocalOperation
+            || self.create_offset_solid
+            || self.kept_edges.is_empty()
+            || !crate::topology::brep::p2::is_manifold_solid(original)?
+        {
+            return Ok(None);
+        }
+        let offset = self.required_offset_brep()?;
+        let mut pairs = BTreeMap::new();
+        'edges: for &e in &self.kept_edges {
+            // A manifold edge has four uses. One use on each face maps to
+            // the copy on that sheet. A split or shared copy is ambiguous.
+            let mut copies = Vec::with_capacity(2);
+            for &u in &original.edge(e)?.edgeuses {
+                let mapped = self.edgeuse_to_edgeuses.seconds(u);
+                if mapped.is_empty() {
+                    continue;
+                }
+                let &[v] = mapped.as_slice() else {
+                    continue 'edges;
+                };
+                let copy = edge_of(offset, v)?;
+                if !edge::is_lamina(offset, copy)?
+                    || self.edgeuse_to_edgeuses.firsts(v) != [u]
+                    || edge::interval(offset, copy)? != edge::interval(original, e)?
+                {
+                    continue 'edges;
+                }
+                let mate = present(eu::mate(offset, v)?, EU_NO_MATE)?;
+                if !self.edgeuse_to_edgeuses.firsts(mate).is_empty() {
+                    continue 'edges;
+                }
+                let (Some(from), Some(to)) = (eu::face(original, u)?, eu::face(offset, v)?) else {
+                    continue 'edges;
+                };
+                copies.push((from, to, copy));
+            }
+            let &[(a, sheet_a, first), (b, sheet_b, second)] = copies.as_slice() else {
+                continue;
+            };
+            // A seam's two sides belong to the same face.
+            if a != b && sheet_a != sheet_b && first != second {
+                pairs.insert(first, second);
+                pairs.insert(second, first);
+            }
+        }
+        Ok(Some(pairs))
+    }
+
     fn stitch_assembled_offset(
         &mut self,
         kernel: &mut Kernel,
         mut notifications: Option<&mut OffsetNotifications<'_>>,
         create_offset_solid: bool,
+        pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
     ) -> Result<Brep> {
         self.clear_relations();
         let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -3526,7 +3793,8 @@ impl OffsetExecutive {
                 // (not upstream) each sheet is the image of a face of the input body:
                 // two vertices an edge of a sheet joins stay two however near their
                 // tolerances put them ([`Stitch::keep_edge_ends`])
-                let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
+                let stitched =
+                    stitch::stitch_into_solid_with_pairs(kernel, result, edits, true, pairs)?;
                 Ok(stitched.produces_a_solid)
             }
         };
@@ -4089,8 +4357,8 @@ impl OffsetExecutive {
     }
 
     /// The contained-domain branch of `BuildOffsetOfFaceuse` (cpp:3613–3762): the
-    /// offset faces to relate to the face use, empty when the face constructor fails
-    /// (upstream ignores that status).
+    /// offset faces to relate to the face use. A failed offset can give no faces
+    /// (upstream ignores that status). A copy of a stationary boundary must build.
     #[allow(clippy::too_many_arguments)]
     fn build_contained_offset_faces(
         &mut self,
@@ -4098,7 +4366,7 @@ impl OffsetExecutive {
         original: &mut Brep,
         face_id: FaceId,
         orientation: OrientType,
-        curves: face::FaceCurves,
+        mut curves: face::FaceCurves,
         surface: Surface,
         offset_domain: &Extent2d,
         self_intersections: &SsiData<Curve>,
@@ -4106,6 +4374,19 @@ impl OffsetExecutive {
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
         offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
     ) -> Result<Vec<FaceId>> {
+        // A UV-only copy fills a gap between uses with a line that has no source
+        // edge. At a pole the line lifts to one point. Even a vertex slot is lifted
+        // before it is discarded, so this can fail with NothingLifted (#40434).
+        // Where the surface and its whole boundary stay put, take one trimmed 3D
+        // curve and its UV trim per original use, with no gap lines in either list.
+        let copy_boundary = !curves.filled_gaps.is_empty()
+            && self.operation == OffsetOperation::LocalOperation
+            && self.keeps_surface(face_id)
+            && self.keeps_face_vertices(original, face_id)?;
+        if copy_boundary {
+            curves =
+                face::create_curves_from_face(kernel, original, face_id, orientation, true, true)?;
+        }
         let mut loops = Vec::new();
         for &count in &curves.curve_loops {
             loops.push(
@@ -4116,8 +4397,7 @@ impl OffsetExecutive {
         // Not upstream: a moved face of a local operation keeps its loops' topology, one
         // edge per original edge use, each mapped to it and rebuilt where the new surfaces
         // meet. A UV gap the copy fills (a pole: two edge uses ending at one vertex at two
-        // parameters) is no edge: on the face's own surface its line lifts to that vertex
-        // and the face constructor drops it, but on the new surface it lifts to a curve.
+        // parameters) is no edge, even when its line lifts to a curve on the new surface.
         // The constructor is told so: the gap's line closes the UV loop and stands for the
         // vertex, made no edge, and its neighbours meet at one vertex there, as the
         // original's edge uses do.
@@ -4139,7 +4419,9 @@ impl OffsetExecutive {
             && !self.moved_faces.contains(&face_id);
         let input = FaceCurvesInput {
             loops,
-            curves_3d: None,
+            curves_3d: curves
+                .curves_3d
+                .map(|curves| curves.into_iter().map(Some).collect()),
             uv_curves: curves.uv_curves,
             orientations: curves.curve_orients,
             loop_points: curves.loop_points,
@@ -4147,9 +4429,8 @@ impl OffsetExecutive {
         let this_face = |face| offset_key_of(EntityRef::Face(face));
         let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
         let region = brep.infinite_region();
-        // Only success continues; a failed constructor leaves no face to relate (upstream
-        // ignores its status), but a defect is passed on, never read as no face.
-        // The surface moves into the face constructor and is dropped on failure.
+        // Upstream treats a failed construction as an empty offset. A copied boundary
+        // cannot vanish: it would leave only the neighbouring faces' copies to stitch.
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
             kernel,
@@ -4167,7 +4448,9 @@ impl OffsetExecutive {
             &mut offset_env(notifications, offset_key_of),
         ) {
             Ok(made) => made,
-            Err(error) if error.is_unported_or_cancelled() || error.is_defect() => {
+            Err(error)
+                if copy_boundary || error.is_unported_or_cancelled() || error.is_defect() =>
+            {
                 return Err(error)
             }
             Err(_) => return Ok(Vec::new()),
@@ -4487,7 +4770,7 @@ impl OffsetExecutive {
                         // Not upstream (WR-671, tangency-labs/solidcore#2111): the offset
                         // edge and its vertices, made at the B-rep's zone tolerance, keep
                         // the matched original edge's tolerance and its vertices' own.
-                        keep_source_tolerances(
+                        let ends = keep_source_tolerances(
                             kernel.kernel(),
                             original,
                             original_use,
@@ -4499,6 +4782,7 @@ impl OffsetExecutive {
                             // piece's middle, never moves an end (#18010).
                             uv_tol,
                         )?;
+                        self.matched_ends.insert((original_use, offset), ends);
                         if let Some(slot) = original_uses.get_mut(slot) {
                             *slot = None;
                         }
@@ -4572,6 +4856,8 @@ impl OffsetExecutive {
 /// joined that edge's two ends. A NaN distance is near nothing. Tolerances only grow
 /// (`SetTolerance(.., bUpdateOnlyIfLarger = TRUE)`).
 ///
+/// Returns that pairing of the ends.
+///
 /// # Errors
 ///
 /// [`SolidError::PortInvariant`] for a matched edge use without a mate or vertex; those
@@ -4585,7 +4871,7 @@ fn keep_source_tolerances(
     offset_use: EdgeuseId,
     offset_edge: EdgeId,
     uv_tol: f64,
-) -> Result<()> {
+) -> Result<MatchedEnds> {
     const OP: &str = "offset::offset_executive::keep_source_tolerances";
     let edge_tolerance = edge::tolerance(original, original_edge)?;
     edge::set_tolerance(result, offset_edge, edge_tolerance, true, true)?;
@@ -4608,14 +4894,20 @@ fn keep_source_tolerances(
         (source_start_uv, vertex::tolerance(original, source_start)?),
         (source_end_uv, vertex::tolerance(original, source_end)?),
     ];
-    for (v, at) in made.into_iter().zip(uv_ends(result, offset_use)?) {
-        for (end, tolerance) in source_ends {
+    let mut ends = MatchedEnds::default();
+    for ((v, at), stands_for) in made
+        .into_iter()
+        .zip(uv_ends(result, offset_use)?)
+        .zip(&mut ends.0)
+    {
+        for ((end, tolerance), same) in source_ends.into_iter().zip(stands_for) {
             if end.distance(at) < uv_tol {
                 vertex::set_tolerance(result, v, tolerance, true, true)?;
+                *same = true;
             }
         }
     }
-    Ok(())
+    Ok(ends)
 }
 
 /// The vertex an edge use starts at (`GetVertexuse()->GetVertex()`).
@@ -5845,6 +6137,246 @@ fn clear_offset_roles(b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// The faces of `brep` that hold an implicit offset surface and have a seam edge (an edge with
+/// the face on both of its sides), in face order.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub fn seamed_implicit_offset_faces(brep: &Brep) -> Result<Vec<FaceId>> {
+    let mut seamed = Vec::new();
+    for f in bp1::faces(brep, None)? {
+        if !matches!(
+            brep.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::OffsetSurface(_))
+        ) {
+            continue;
+        }
+        for e in face_edges(brep, f)? {
+            if edge::face_on_both_sides(brep, e, f)? {
+                seamed.push(f);
+                break;
+            }
+        }
+    }
+    Ok(seamed)
+}
+
+/// Whether face `f` of `brep`, which holds an implicit offset, can have its seam edges put on
+/// the seam of `net`, the net of that offset in its own parametrisation
+/// ([`seamed_faces_onto_nets`]): asked before the body is changed. Each seam edge must have the
+/// trim its curve is read from ([`seam_trim`]), kept across the swap ([`keeps_trim_on_net`]), so
+/// that the curve the edge is given, the net's iso curve along that trim or along the seam's
+/// line it lies on ([`iso_along`], [`seam_line`]), is known now; and the body's check must pass
+/// that curve on that edge
+/// ([`crate::topology::brep::validation::edge_curve_assert_valid`]). A trim that is not kept
+/// objects only where that check passes it as it is held. Why a net's seam can fail the check
+/// where the offset's own does not: docs/offset-and-shell.md §3.2.
+///
+/// # Errors
+///
+/// Those of the topology queries, of the iso curve's extraction and of the curve's check.
+pub fn seam_passes_on_net(kernel: &Kernel, brep: &Brep, f: FaceId, net: &Surface) -> Result<bool> {
+    use crate::topology::brep::validation::edge_curve_assert_valid as check_passes;
+    let domain = net.natural_uv_domain_with_nurb(kernel)?;
+    for e in seam_edges(brep, f)? {
+        kernel.check_cancelled(OP)?;
+        let Some(trim) = seam_trim(brep, f, e)? else {
+            return Ok(false);
+        };
+        if !keeps_trim_on_net(kernel, trim, Some(net)) {
+            // The trim is made again on the net, so the edge's curve there is not known. A
+            // held trim the body's check passes on the surface the face has is a good body
+            // to keep; one it refuses is not, and the face goes on its net.
+            let held = brep.face(f)?.surface.as_ref();
+            if check_passes(kernel, brep, e, &mut trim.clone(), held)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        // on a seam of the net the edge is given the curve along the seam's own line
+        // ([`closed_rims_on_seam`]), else the one along its trim
+        let line = match iso_curve_seam(kernel, net, trim)? {
+            Some(seam) => seam_line(kernel, &domain, trim, seam, &edge::interval(brep, e)?)?,
+            None => None,
+        };
+        let along = line.as_ref().map_or(trim, |(line, _)| line);
+        let tolerance = edge::tolerance(brep, e)?;
+        let Some(mut iso) = iso_along(kernel, net, &domain, along, tolerance)? else {
+            return Ok(false);
+        };
+        if !check_passes(kernel, brep, e, &mut iso, None)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The seam edges of face `f` (the face on both of their sides), each once, in the order of
+/// the face's edges.
+fn seam_edges(brep: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
+    let mut seams: Vec<EdgeId> = Vec::new();
+    for e in face_edges(brep, f)? {
+        if !seams.contains(&e) && edge::face_on_both_sides(brep, e, f)? {
+            seams.push(e);
+        }
+    }
+    Ok(seams)
+}
+
+/// The UV trim seam edge `e`'s curve on face `f` is read from: that of `e`'s first use on `f`
+/// that holds one in its own slot.
+fn seam_trim(brep: &Brep, f: FaceId, e: EdgeId) -> Result<Option<&Curve>> {
+    for u in edge::edgeuses(brep, e, None, None)? {
+        if eu::face(brep, u)? == Some(f) {
+            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
+                return Ok(Some(c));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Not upstream: each face of `nets` given its net in place of the implicit offset it holds
+/// ([`net_onto_face`]), then its seam edges put on the net's seam ([`seams_onto_iso_curves`]).
+/// For a body whose implicit offset faces are written as nets later (a grown solid's, by
+/// SolidCraft's writer of its flat arrays): the net of a face with a seam is put in the body
+/// here, so that the seam edge is the seam of the surface the body is written with. The net must
+/// be the one that writer writes for the face, within the tolerance the face already states:
+/// the face's tolerance is not raised and nothing is shrunk, so the faces not in `nets` are
+/// written as before. An edge is raised only to the gap measured for a trim made new here (a
+/// use whose trim is not kept, and the seam edge on its new curve).
+///
+/// A trim kept across the swap raises no edge, unlike in
+/// [`OffsetExecutive::replace_implicit_offsets`], whose net is new to the body's record: here
+/// the writer wrote this same net with this same trim under the edge's same tolerance before
+/// the net was in the body, so the kept trim's gap on the net is the one the written body
+/// already had, and a raise would change bodies that were written so. A vertex is another
+/// matter: the trims' creation measures every use of the face, kept or new, where it starts
+/// against its vertex, and raises a vertex that states less than twice that gap to cover it
+/// (`CreateUVTrimCurves`, [`crate::topology::face::p3::create_uv_trim_curves_notified`]).
+/// `notifications` must be keyed by `brep`'s identities.
+///
+/// # Errors
+///
+/// Those of [`net_onto_face`] and of [`seams_onto_iso_curves`].
+pub fn seamed_faces_onto_nets(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    nets: Vec<(FaceId, Surface)>,
+    notifications: &mut NotificationStores<'_>,
+) -> Result<()> {
+    let mut replaced = Vec::new();
+    let mut state = NotifyState::from_kernel_stores(notifications);
+    for (f, net) in nets {
+        kernel.check_cancelled(OP)?;
+        state.with_kernel_env(kernel, |kernel, env| {
+            net_onto_face(kernel, brep, env, f, net, true, &mut |_, _| Ok(()))
+        })?;
+        replaced.push(f);
+    }
+    for f in replaced {
+        kernel.check_cancelled(OP)?;
+        seams_onto_iso_curves(kernel, brep, f, notifications)?;
+    }
+    Ok(())
+}
+
+/// Face `f` of `brep`, which holds an implicit offset, given the net `new_surface` in its place:
+/// the face is notified (`PRE_EDIT`), given the net's natural domain and the net
+/// (`SmBrep::ReplaceSurface`, the old surface to the deleted list), its uses' UV trims kept where
+/// they are trims on the net too ([`keeps_trim_on_net`]; `kept_on` is called with the edge of
+/// each use whose trim is kept, before the other uses get theirs), the uses without one given a
+/// new drop, and the face notified again (`POST_EDIT`). The swap of
+/// [`OffsetExecutive::replace_implicit_offsets`] (a shell's, a thicken's and a moved face's
+/// nets) and of [`seamed_faces_onto_nets`].
+///
+/// A pair of uses holds its one trim in the slot of the use that runs with the edge
+/// (`SetUVTrimCurve`, [`eu::set_uv_trim_curve`]), so every use of the face that runs against
+/// its edge has its trim in its mate's slot. `ReplaceSurface` empties that slot too. With
+/// `mates`, a grown solid's faces alone ([`seamed_faces_onto_nets`]), each trim is read as its
+/// use reads it and put back into the slot it lay in ([`held_uv_trims`]): read from the uses'
+/// own slots alone, the trims of the uses running against their edges were dropped onto the
+/// net again (on a grown spheroid's seam a fit of 301 points beside the box's side, where an
+/// exact iso line of two points stood). Every other swap keeps the own slots' trims alone: it
+/// raises a kept trim's edge by the net's bound, and saved designs keep their numbers.
+///
+/// # Errors
+///
+/// Those of the net's domain, of `ReplaceSurface`, of `kept_on` and of the UV trims' creation.
+/// The notifications' statuses are not checked.
+fn net_onto_face(
+    kernel: &mut Kernel,
+    brep: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    new_surface: Surface,
+    mates: bool,
+    kept_on: &mut dyn FnMut(&Brep, EdgeId) -> Result<()>,
+) -> Result<()> {
+    let face_ref = (env.key_of)(EntityRef::Face(f));
+    // SM_NO_GET_BREP is NULL in the pinned reference
+    ignore_status(face3::notify(
+        brep,
+        f,
+        env,
+        None,
+        NotifyOperation::PreEdit,
+        [Some(face_ref), None, None],
+    ))?;
+    let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
+    crate::topology::face::p2::set_uv_domain(brep, f, &domain)?;
+    // Not upstream: the net is the offset surface's own parametrisation (the base's,
+    // `certified_offset`), so the UV trims the face's uses hold on the offset surface
+    // are its trims on the net too; they are kept across the swap, as a record's
+    // blend keeps its trims when its definition is adopted. Dropping the edges' curves
+    // onto the net again (upstream) turned exact trims (an iso line of two points) into
+    // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
+    // (solidcore#3551, T-5010 and T-5017's thinner walls).
+    let kept = held_uv_trims(brep, f, mates)?;
+    // swap the approx surface for the exact offset surface
+    crate::topology::brep::p2::replace_surface(
+        kernel,
+        brep,
+        env,
+        f,
+        new_surface,
+        face_ref,
+        crate::topology::brep::p2::OldSurface::AddToDeletedList,
+        false,
+    )?;
+    let kept = {
+        let net = brep.face(f)?.surface.as_ref();
+        kept.into_iter()
+            .filter(|(_, trim)| keeps_trim_on_net(kernel, trim, net))
+            .collect::<Vec<_>>()
+    };
+    for (eu, trim) in kept {
+        brep.edgeuse_mut(eu)?.uv_trim_curve = Some(trim);
+        if let Some(e) = eu::edge(brep, eu)? {
+            kept_on(brep, e)?;
+        }
+    }
+    // the uses without a trim get one, and the vertices their gaps (upstream's
+    // `CreateUVTrimCurves` of the swap, which keeps a use's trim where it has one)
+    crate::topology::face::p3::create_uv_trim_curves_notified(
+        kernel,
+        brep,
+        f,
+        true,
+        None,
+        Some(env),
+    )?;
+    ignore_status(face3::notify(
+        brep,
+        f,
+        env,
+        None,
+        NotifyOperation::PostEdit,
+        [Some(face_ref), None, None],
+    ))
+}
+
 /// Not upstream: each seam edge of face `f` (the face on both of its sides) whose UV trim
 /// curve on `f` is an iso line gets the iso curve of `f`'s surface along that line as its
 /// curve, exactly, where that curve runs between the edge's own vertices within the edge's
@@ -5869,14 +6401,8 @@ fn seams_onto_iso_curves(
     f: FaceId,
     notifications: &mut NotificationStores<'_>,
 ) -> Result<()> {
-    let mut seams: Vec<EdgeId> = Vec::new();
-    for e in face_edges(brep, f)? {
-        if !seams.contains(&e) && edge::face_on_both_sides(brep, e, f)? {
-            seams.push(e);
-        }
-    }
     let mut replaced = false;
-    for e in seams {
+    for e in seam_edges(brep, f)? {
         kernel.check_cancelled(OP)?;
         let Some(replacement) = seam_iso_curve(kernel, brep, f, e)? else {
             continue;
@@ -5950,8 +6476,6 @@ fn closed_rims_on_seam(
     surface: &Surface,
     domain: &Extent2d,
 ) -> Result<Option<SeamRimPlan>> {
-    use crate::nurbs::b_spline_curve::BSplineCurve;
-
     let SurfaceKind::BSpline(net) = surface.kind() else {
         return Ok(None);
     };
@@ -5992,22 +6516,11 @@ fn closed_rims_on_seam(
     if closure_gap >= resolution || !trims.iter().any(|&(_, d, v)| d == direction && v != value) {
         return Ok(None);
     }
-    let ends = trim.ends(k)?;
-    let snap = |p: Vec3| {
-        let p = domain.clamp_point(Point2::new(p.x, p.y));
-        match direction {
-            SurfParamType::U => Point2::new(value, p.y),
-            _ => Point2::new(p.x, value),
-        }
-    };
-    let start_uv = snap(ends.start);
-    let end_uv = snap(ends.end);
-    let [a, b] = [start_uv, end_uv].map(|uv| Vec3::new(uv.x, uv.y, 0.0));
-    if a == b {
+    let Some((uv_line, [start_uv, end_uv])) =
+        seam_line(k, domain, trim, (direction, value), &interval)?
+    else {
         return Ok(None);
-    }
-    let mut uv_line = Curve::from(BSplineCurve::create_line_segment(2, a, b)?);
-    uv_line.edit_parameterization(k, &interval)?;
+    };
     let mut moves = Vec::new();
     for (v, uv) in [(first, start_uv), (last, end_uv)] {
         let point = surface.evaluate_point(k, uv)?;
@@ -6035,6 +6548,35 @@ fn closed_rims_on_seam(
         line: uv_line,
         vertices: moves,
     }))
+}
+
+/// The UV line over `interval` along the seam `trim` lies on, the side `value` of `direction`
+/// of a net's box `domain` ([`iso_curve_seam`]), with its two ends: the trim's ends put into
+/// the box and onto that side. `None` where they are one point.
+fn seam_line(
+    k: &Kernel,
+    domain: &Extent2d,
+    trim: &Curve,
+    (direction, value): (SurfParamType, f64),
+    interval: &Extent1d,
+) -> Result<Option<(Curve, [Point2; 2])>> {
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    let ends = trim.ends(k)?;
+    let snap = |p: Vec3| {
+        let p = domain.clamp_point(Point2::new(p.x, p.y));
+        match direction {
+            SurfParamType::U => Point2::new(value, p.y),
+            _ => Point2::new(p.x, value),
+        }
+    };
+    let uvs = [snap(ends.start), snap(ends.end)];
+    let [a, b] = uvs.map(|uv| Vec3::new(uv.x, uv.y, 0.0));
+    if a == b {
+        return Ok(None);
+    }
+    let mut uv_line = Curve::from(BSplineCurve::create_line_segment(2, a, b)?);
+    uv_line.edit_parameterization(k, interval)?;
+    Ok(Some((uv_line, uvs)))
 }
 
 /// Whether vertex `v`, one end of seam `seam` on `seam_face`, may move to `point` (on the net's
@@ -6175,16 +6717,7 @@ fn seam_iso_curve(kernel: &Kernel, brep: &Brep, f: FaceId, e: EdgeId) -> Result<
     let Some(surface) = face::surface(brep, f)? else {
         return Ok(None);
     };
-    let mut uv_curve = None;
-    for u in edge::edgeuses(brep, e, None, None)? {
-        if eu::face(brep, u)? == Some(f) {
-            if let Some(c) = brep.edgeuse(u)?.uv_trim_curve.as_ref() {
-                uv_curve = Some(c);
-                break;
-            }
-        }
-    }
-    let Some(uv_curve) = uv_curve else {
+    let Some(uv_curve) = seam_trim(brep, f, e)? else {
         return Ok(None);
     };
     let (Some(start), Some(end)) = (edge::start_vertex(brep, e)?, edge::end_vertex(brep, e)?)
@@ -6248,11 +6781,7 @@ fn iso_between_vertices(
     tolerance: f64,
     ends: [(VertexId, Option<Vec3>); 2],
 ) -> Result<Option<Curve>> {
-    let interval = uv_curve.natural_interval();
-    let Some((iso, _)) = crate::surface::surface::p11::extract_iso_curve(
-        kernel, surface, domain, uv_curve, &interval, tolerance,
-    )?
-    else {
+    let Some(iso) = iso_along(kernel, surface, domain, uv_curve, tolerance)? else {
         return Ok(None);
     };
     let span = iso.natural_interval();
@@ -6266,6 +6795,22 @@ fn iso_between_vertices(
         }
     }
     Ok(Some(iso))
+}
+
+/// The iso curve of `surface` along the iso line `uv_curve` over its interval; `None` where
+/// `uv_curve` is no iso line.
+fn iso_along(
+    kernel: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    uv_curve: &Curve,
+    tolerance: f64,
+) -> Result<Option<Curve>> {
+    let interval = uv_curve.natural_interval();
+    let iso = crate::surface::surface::p11::extract_iso_curve(
+        kernel, surface, domain, uv_curve, &interval, tolerance,
+    )?;
+    Ok(iso.map(|(iso, _)| iso))
 }
 
 /// Not upstream (#27699): the tolerances that cover a kept trim on its face's net. A trim kept
@@ -6334,6 +6879,46 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
     let one_weight = !n.is_rational() || cpts.iter().all(|p| same(p.w, first.w));
     one_weight
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
+}
+
+/// A straight offset rail can inherit a break at a surface knot just inside the trim.
+/// The ruled wall makes its rails compatible, copying that tiny span onto the other
+/// edge too. Where the span fails the curve check's pole test, use the single segment
+/// only if its distance at **each parameter** is within rounding and the edge tolerance.
+/// This preserves the end points, interval and direction of travel.
+fn straight_rail(k: &Kernel, rail: &crate::topology::Edge) -> Result<Option<CurveKind>> {
+    use crate::curve::joint_copies::joint_knot_tolerance;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_deviation::certified_distance;
+
+    let Some(CurveKind::BSpline(spline)) = rail.curve.as_ref().map(Curve::kind) else {
+        return Ok(None);
+    };
+    let Some(net) = spline.gw_nurb() else {
+        return Ok(None);
+    };
+    if net.cpts().len() <= net.degree() + 1
+        || net.is_rational()
+        || !spline.has_internal_pole(k, crate::geom::tol::ZONE_TOL_3D / 10.0)?
+    {
+        return Ok(None);
+    }
+    let [first, .., last] = net.cpts() else {
+        return Ok(None);
+    };
+    let interval = spline.natural_interval();
+    let (a, b) = (interval.min(), interval.max());
+    let line = BSplineCurve::from_data(3, 1, 3, 1, &[*first, *last], &[a, a, b, b])?;
+    let Some(segment) = line.gw_nurb() else {
+        return Ok(None);
+    };
+    let Some(bound) = ignored_unless_defect(certified_distance(net, segment))? else {
+        return Ok(None);
+    };
+    Ok(
+        (bound <= rail.tolerance && bound <= joint_knot_tolerance(spline)?)
+            .then_some(CurveKind::BSpline(line)),
+    )
 }
 
 /// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
@@ -6442,12 +7027,18 @@ fn without_sliver_ends(
     }
 }
 
-/// The UV trims the uses of face `f`'s loops hold, each with its use.
-fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
+/// The UV trims the uses of face `f`'s loops read, each with the use whose slot holds it: the
+/// use's own where it runs with its edge, its mate's where it runs against it (`GetUVTrimCurve`,
+/// [`eu::uv_trim_curve`]; `SetUVTrimCurve` stores a pair's one curve at the use that runs with
+/// the edge). Each slot comes once: the walk takes the upward face use's uses, and a use's mate
+/// is in the mate face use. Without `mates`, only the trims in the uses' own slots.
+fn held_uv_trims(brep: &Brep, f: FaceId, mates: bool) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
-    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
-        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            held.push((eu, c.clone()));
+    for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
+            if mates || slot == u {
+                held.push((slot, c.clone()));
+            }
         }
     }
     Ok(held)
@@ -6458,8 +7049,8 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// (a blend as its net; an offset of a blend keeping its own definition when it reaches
 /// `margin`, else its net) extended `margin` past every side
 /// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
-/// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
-/// intersection ahead makes the same one.
+/// `carries_round`), far enough round its axis to hold `runs`. It reads nothing but its
+/// arguments, so a worker making a mate's intersection ahead makes the same one.
 ///
 /// # Errors
 ///
@@ -6469,6 +7060,7 @@ pub(super) fn extension_of(
     base: &Surface,
     margin: f64,
     round: &super::reach::Rounds,
+    runs: &[AxisRun],
 ) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
@@ -6482,14 +7074,14 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
+    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round, runs) {
         // (work given up, a cancel or a proof's budget spent, never becomes another surface)
         Err(e) if !e.is_unported_or_cancelled() => e,
         made => return made,
     };
     // the offset of a blend, as the offset of its net
     match offset_of_net(kernel, base)? {
-        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round),
+        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round, runs),
         None => Err(refused),
     }
 }
@@ -7955,6 +8547,173 @@ mod tests {
         );
     }
 
+    /// A face given its net with `mates` keeps the UV trim of a use that runs against its edge,
+    /// which lies in the mate's slot (`SetUVTrimCurve` stores a pair's one curve at the use
+    /// running with the edge): after the swap the mate's slot holds that same curve and the
+    /// use's own stays empty. A box's face is put on the offset by 0.25 of the bilinear patch
+    /// 0.25 under it, its corners at the patch's, and each edge's trim is the box side between
+    /// its corners as a line raised to degree 2, three control points on one `u` or one `v`: a
+    /// trim dropped onto the net again is never that curve. Without `mates` (a shell's, a
+    /// thicken's and a moved face's swap) the trims in the uses' own slots are kept so, and
+    /// the mate's is made again.
+    #[test]
+    fn a_face_given_its_net_keeps_the_trim_in_a_mates_slot() {
+        for mates in [true, false] {
+            net_given_to_a_box_face(mates);
+        }
+    }
+
+    fn net_given_to_a_box_face(mates: bool) {
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut kernel = Kernel::default();
+        let mut body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        // the first face with a use that runs against its edge, and its uses in loop order
+        let loop_of = |body: &Brep, f: FaceId| {
+            let faceuse = face::upward_faceuse(body, f).unwrap().unwrap();
+            let boundary = eu::faceuse_loopuses(body, faceuse, false, None).unwrap()[0];
+            eu::loopuse_edgeuses(body, boundary).unwrap()
+        };
+        let against =
+            |body: &Brep, u: EdgeuseId| body.edgeuse(u).unwrap().orientation != OrientType::Same;
+        let f = body
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| loop_of(&body, f).iter().any(|&u| against(&body, u)))
+            .unwrap();
+        let uses = loop_of(&body, f);
+        assert_eq!(uses.len(), 4);
+        let corner = |u: EdgeuseId| {
+            let vu = eu::vertexuse(&body, u).unwrap().unwrap();
+            let v = crate::topology::vertexuse::vertex(&body, vu)
+                .unwrap()
+                .unwrap();
+            body.vertex(v).unwrap().point
+        };
+        let p: Vec<Vec3> = uses.iter().map(|&u| corner(u)).collect();
+        // the patch's normal is its `u` direction crossed with its `v` direction; a box's face
+        // is a rectangle, so that is the cross product of two sides over their lengths
+        let (du, dv) = (p[1] - p[0], p[3] - p[0]);
+        let down = du.cross(dv) * (0.25 / (du.length() * dv.length()));
+        let patch = BSplineSurface::create_bilinear_surface(
+            p[0] - down,
+            p[1] - down,
+            p[3] - down,
+            p[2] - down,
+        )
+        .unwrap();
+        let offset = OffsetSurface::new(&kernel, 0.25, patch.into(), true, 0).unwrap();
+        {
+            let face = body.face_mut(f).unwrap();
+            face.surface = Some(Surface::from(offset));
+            face.uv_domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        }
+        // each use's trim in the slot of the use that runs with the edge, along the edge
+        let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut slots = Vec::new();
+        for (i, &u) in uses.iter().enumerate() {
+            let mate = eu::mate(&body, u).unwrap().unwrap();
+            let (from, to) = (uv[i], uv[(i + 1) % 4]);
+            let (slot, empty, start, end) = if against(&body, u) {
+                (mate, u, to, from)
+            } else {
+                (u, mate, from, to)
+            };
+            let e = eu::edge(&body, u).unwrap().unwrap();
+            let mut trim = BSplineCurve::create_line_segment(
+                2,
+                Vec3::new(start.0, start.1, 0.0),
+                Vec3::new(end.0, end.1, 0.0),
+            )
+            .unwrap();
+            trim.edit_parameterization(&body.edge(e).unwrap().interval)
+                .unwrap();
+            trim.degree_elevate(2).unwrap();
+            body.edgeuse_mut(slot).unwrap().uv_trim_curve = Some(Curve::from(trim));
+            body.edgeuse_mut(empty).unwrap().uv_trim_curve = None;
+            slots.push((u, slot, empty));
+        }
+        let points = |body: &Brep, slot: EdgeuseId| -> Option<Vec<[u64; 2]>> {
+            match body.edgeuse(slot).unwrap().uv_trim_curve.as_ref()?.kind() {
+                CurveKind::BSpline(b) => Some(
+                    b.nurb_ref()
+                        .unwrap()
+                        .cpts()
+                        .iter()
+                        .map(|c| [c.x.to_bits(), c.y.to_bits()])
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        let before: Vec<_> = slots
+            .iter()
+            .map(|&(_, slot, _)| points(&body, slot).unwrap())
+            .collect();
+        assert!(before.iter().all(|trim| trim.len() == 3));
+        // the net: the offset by 0.25 of the patch 0.25 under the face is the face's own patch
+        let net = BSplineSurface::create_bilinear_surface(p[0], p[1], p[3], p[2]).unwrap();
+        face_env(|env, _| {
+            net_onto_face(
+                &mut kernel,
+                &mut body,
+                env,
+                f,
+                net.into(),
+                mates,
+                &mut |_, _| Ok(()),
+            )
+        })
+        .unwrap();
+        assert!(matches!(
+            body.face(f).unwrap().surface.as_ref().unwrap().kind(),
+            SurfaceKind::BSpline(_)
+        ));
+        let mut in_mates_slot = 0;
+        for (&(u, slot, empty), before) in slots.iter().zip(&before) {
+            let kept = points(&body, slot).as_ref() == Some(before);
+            assert_eq!(kept, mates || slot == u, "use {u:?}, mates {mates}");
+            assert!(
+                body.edgeuse(empty).unwrap().uv_trim_curve.is_none(),
+                "use {u:?}, mates {mates}"
+            );
+            in_mates_slot += usize::from(slot != u);
+        }
+        assert!(in_mates_slot > 0);
+    }
+
+    /// The curve a seam edge would be given is judged by the body's check of an edge's curve, at
+    /// that check's own limit of 1 degree for a turn at a knot of full multiplicity: two straight
+    /// cubic pieces joined at a knot of multiplicity 3, the second leaving the first's line by
+    /// `rise` over a run of 1, asked as the curve of a box's edge. A rise of 0.0174 is a turn of
+    /// 0.9969 degrees (the cosine `1 / sqrt(1 + rise^2)` = 0.999 848 66, above cos 1 degree =
+    /// 0.999 847 70) and passes; 0.0175 is 1.0026 degrees (0.999 846 92) and is refused.
+    #[test]
+    fn a_seam_curve_is_refused_past_the_checks_one_degree() {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::validation::edge_curve_assert_valid;
+        let mut kernel = Kernel::default();
+        let body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let e = body.edge_list()[0];
+        let turned = |rise: f64| {
+            let mut pieces = [
+                BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap(),
+                BSplineCurve::create_line_segment(3, Vec3::X, Vec3::new(2.0, rise, 0.0)).unwrap(),
+            ];
+            for piece in &mut pieces {
+                piece.degree_elevate(3).unwrap();
+            }
+            let joined = BSplineCurve::create_by_joining(&mut pieces, None).unwrap();
+            let knots = joined.nurb_ref().unwrap().knots().to_vec();
+            assert_eq!(knots.len(), 11, "{knots:?}");
+            assert!(knots[4] == knots[6] && knots[3] < knots[4] && knots[6] < knots[7]);
+            edge_curve_assert_valid(&kernel, &body, e, &mut Curve::from(joined), None).unwrap()
+        };
+        assert!(turned(0.0174));
+        assert!(!turned(0.0175));
+    }
+
     /// The class, the status the goldens read and whether it is a defect, of `r`'s error.
     fn outcome<T: core::fmt::Debug>(r: &Result<T>) -> (ErrorKind, Option<i32>, bool) {
         let e = r.as_ref().unwrap_err();
@@ -9380,6 +10139,71 @@ mod tests {
                 5e-4,
                 "{reversed}"
             );
+        }
+    }
+
+    /// `keep_source_tolerances` returns which ends stand for each other
+    /// (tangency-labs/solidcore#3411), whichever way the matched uses run. On a box's edge
+    /// matched whole, start with start and end with end, or crossed where the match is the
+    /// edge's mate. On a piece of the edge, the split end stands for neither, and is where the
+    /// offset ends only at the corner the piece does not reach.
+    #[test]
+    fn matched_ends_stand_for_each_other_either_way() {
+        let mut k = Kernel::default();
+        let original = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let e = original.edges().ids().next().unwrap();
+        let u = edge::edgeuses(&original, e, None, None).unwrap()[0];
+        let start = use_vertex(&original, u).unwrap();
+        let mate = eu::mate(&original, u).unwrap().unwrap();
+        for (matched, ends, at_start, at_end) in [
+            (
+                u,
+                [[true, false], [false, true]],
+                [true, false],
+                [false, true],
+            ),
+            (
+                mate,
+                [[false, true], [true, false]],
+                [false, true],
+                [true, false],
+            ),
+        ] {
+            let mut result = original.clone_standing_for_self().unwrap();
+            let made =
+                keep_source_tolerances(&k, &original, u, e, &mut result, matched, e, 1e-6).unwrap();
+            assert_eq!(made, MatchedEnds(ends));
+            assert_eq!(made.at(true), at_start);
+            assert_eq!(made.at(false), at_end);
+        }
+        let (mut result, pieces, split) = split_copy(&mut k, &original, e, u, 1e-5);
+        for (piece, use_on) in pieces {
+            let tol = uv_tol_at(&k, &result, use_on);
+            let made = keep_source_tolerances(&k, &original, u, e, &mut result, use_on, piece, tol)
+                .unwrap();
+            let split_first = use_vertex(&result, use_on).unwrap() == split;
+            let holds_start = edge::vertices(&result, piece, None)
+                .unwrap()
+                .contains(&Some(start));
+            let kept = [holds_start, !holds_start];
+            assert_eq!(
+                made,
+                MatchedEnds(if split_first {
+                    [[false; 2], kept]
+                } else {
+                    [kept, [false; 2]]
+                })
+            );
+            let own = [!split_first, split_first];
+            assert_eq!(made.at(holds_start), own);
+            assert_eq!(made.at(!holds_start), [split_first, !split_first]);
         }
     }
 
