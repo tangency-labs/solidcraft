@@ -136,6 +136,7 @@ use crate::blend::fillet_standard_solver::p1::{
 };
 use crate::blend::law_corners::{ArcApproximation, LawCornerPieces};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
+use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::trace::defect;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure, TraceFailure};
@@ -336,6 +337,51 @@ fn stations_of_own_end(
     };
     runs.into_iter()
         .max_by(|a, b| covered(a).total_cmp(&covered(b)))
+}
+
+/// The stations of an open edge's round up to where their feet (`user_doubles[0]`) turn back past
+/// an end of `own`, the part of the edge's curve this solver rounds; `None` where all run on, or
+/// where the first and the last station on `own` stand at one place, so that they run no way.
+///
+/// Far past an edge's end the ball can come round so that its foot on the edge's extension runs
+/// back the way it came. The round is described over that foot's place, one section at each, so
+/// the stations past the turn are not on it: sorted by their place they interleave with the ones
+/// before it, and the sections between them do not solve. Over `own` nothing is left out.
+fn stations_running_on(own: &Extent1d, points: &[TsectPnt]) -> Option<Vec<TsectPnt>> {
+    let foot = |p: &TsectPnt| p.user_doubles.first().copied().unwrap_or(f64::NAN);
+    let mut ordered = points.to_vec();
+    ordered.sort_by(|a, b| a.curve_parameter.total_cmp(&b.curve_parameter));
+    let on_own = |p: &TsectPnt| own.contains_value(foot(p), 0.0);
+    let (first, last) = (
+        ordered.iter().position(on_own)?,
+        ordered.iter().rposition(on_own)?,
+    );
+    // (which way the feet run along the trace: a round with one station on its edge has none)
+    let way = foot(ordered.get(last)?) - foot(ordered.get(first)?);
+    if !(way != 0.0 && way.is_finite()) {
+        return None;
+    }
+    // (two stations nearer than this are one, as the section build merges them)
+    let same = 1.0e-9 * own.length().max(1.0);
+    let runs_on = |a: usize, b: usize| {
+        let step = ordered
+            .get(a)
+            .zip(ordered.get(b))
+            .map(|(p, q)| foot(q) - foot(p));
+        step.is_some_and(|step| step * way.signum() >= -same)
+    };
+    let mut lo = first;
+    while lo > 0 && runs_on(lo - 1, lo) {
+        lo -= 1;
+    }
+    let mut hi = last;
+    while hi + 1 < ordered.len() && runs_on(hi, hi + 1) {
+        hi += 1;
+    }
+    if lo == 0 && hi + 1 == ordered.len() {
+        return None;
+    }
+    ordered.get(lo..=hi).map(<[TsectPnt]>::to_vec)
 }
 
 /// Upstream `if (status != SM_SUCCESS) return SM_ERR;` after loading the equations: any
@@ -2871,6 +2917,83 @@ impl VariableRadiusFs {
         Ok(None)
     }
 
+    /// The station the trace stands at (`FilletSolver::near_station`) where it has run on past an
+    /// end of the edge. The round follows the edge's extension there, so its next station follows
+    /// on from this one, while the nearest foot on the whole edge can be the edge's other end. On
+    /// the edge itself, and on a closed edge, which runs on into itself, there is none.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve's closed check.
+    fn station_past_an_end(&self, k: &Kernel) -> Result<Option<f64>> {
+        let (Some(near), Some(edge)) = (
+            self.curve_based.solver.near_station,
+            &self.curve_based.original,
+        ) else {
+            return Ok(None);
+        };
+        let own = edge.natural_interval();
+        if own.contains_value(near, 0.0) || edge.is_closed(k, &own, 0.0)? {
+            return Ok(None);
+        }
+        Ok(Some(near))
+    }
+
+    /// The foot of `pnt` on the whole of `curve`, over `ivl`; of two feet the one nearer the law's
+    /// interval, else the nearer one (`LoadInitialValues`'s curve drop).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` when the drop finds no single solution; those of the solve.
+    fn whole_edge_foot(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        ivl: &Extent1d,
+        pnt: Point3,
+    ) -> Result<f64> {
+        let mut sols = curve.global_point_solve(
+            k,
+            ivl,
+            SolverOperation::Minimize,
+            pnt,
+            self.curve_based.solver.approx_tol_3d,
+            SolutionRequested::All,
+            &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        )?;
+        if let [sol0, sol1] = sols.as_slice() {
+            // [B391]
+            let t0 = sol0.start.param(0)?;
+            let t1 = sol1.start.param(0)?;
+            let dist0 = self.law_interval.distance_from(t0);
+            let dist1 = self.law_interval.distance_from(t1);
+            if dist0 < dist1 / 2.0 {
+                sols.remove_at(1, 1);
+            } else if dist1 < dist0 / 2.0 {
+                sols.remove_at(0, 1);
+            } else {
+                let val0 = sol0.start.solution_value;
+                let val1 = sol1.start.solution_value;
+                if val0 < val1 * 0.9 {
+                    sols.remove_at(1, 1);
+                } else if val1 < val0 * 0.9 {
+                    sols.remove_at(0, 1);
+                } else {
+                    // (SE_MSG(SM_ERR, ..): only signalled) This preserves previous
+                    // behavior.
+                    sols.remove_at(1, 1);
+                }
+            }
+        }
+        let [sol] = sols.as_slice() else {
+            return Err(SolidError::blend_solver(
+                OP_VR_INIT,
+                SolverFailure::NoSingleCurveFoot { count: sols.len() },
+            ));
+        };
+        sol.start.param(0)
+    }
+
     /// `SmVariableRadiusFS::LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1,
     /// lSurface1Index, pSurface2, rlSurface2Index, rIntervals, rPeriodicities, rGuessT)`:
     /// the point of `surface1` (`None`: the solver's `GetSurface(lRailIndex)`) at the
@@ -2926,48 +3049,29 @@ impl VariableRadiusFs {
                 .ok_or_else(|| SolidError::invalid_input(OP, "no original curve"))?,
         };
         let ivl = curve.natural_interval();
-        let mut sols = curve.global_point_solve(
-            k,
-            &ivl,
-            SolverOperation::Minimize,
-            pnt,
-            self.curve_based.solver.approx_tol_3d,
-            SolutionRequested::All,
-            &GlobalPointSolveOptions::<ObjectHandle>::default(),
-        )?;
-        if let [sol0, sol1] = sols.as_slice() {
-            // [B391]
-            let t0 = sol0.start.param(0)?;
-            let t1 = sol1.start.param(0)?;
-            let dist0 = self.law_interval.distance_from(t0);
-            let dist1 = self.law_interval.distance_from(t1);
-            if dist0 < dist1 / 2.0 {
-                sols.remove_at(1, 1);
-            } else if dist1 < dist0 / 2.0 {
-                sols.remove_at(0, 1);
-            } else {
-                let val0 = sol0.start.solution_value;
-                let val1 = sol1.start.solution_value;
-                if val0 < val1 * 0.9 {
-                    sols.remove_at(1, 1);
-                } else if val1 < val0 * 0.9 {
-                    sols.remove_at(0, 1);
-                } else {
-                    // (SE_MSG(SM_ERR, ..): only signalled) This preserves previous
-                    // behavior.
-                    sols.remove_at(1, 1);
+        let drop_t = match self.station_past_an_end(k)? {
+            // Not upstream: a step's station follows on from the one the trace stands at.
+            Some(near) => {
+                let (found, foot) = curve.local_point_solve::<ObjectHandle>(
+                    k,
+                    &ivl,
+                    SolverOperation::Minimize,
+                    pnt,
+                    &PointSolveOptions::default(),
+                    near,
+                )?;
+                if !found {
+                    return Err(SolidError::blend_solver(
+                        OP,
+                        SolverFailure::NoSingleCurveFoot { count: 0 },
+                    ));
                 }
+                foot.start.param(0)?
             }
-        }
-        let [sol] = sols.as_slice() else {
-            return Err(SolidError::blend_solver(
-                OP,
-                SolverFailure::NoSingleCurveFoot { count: sols.len() },
-            ));
+            None => self.whole_edge_foot(k, &curve, &ivl, pnt)?,
         };
         // A foot on or past the curve's end moves along the tangent there (upstream's
         // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
-        let drop_t = sol.start.param(0)?;
         let (fillet_edge_t, seed_t) = match self.nearer_other_end(k, drop_t, pnt)? {
             Some(other) => (other, other),
             None => (law_station(k, &curve, drop_t, pnt)?, drop_t),
@@ -4098,6 +4202,27 @@ pub fn law_in_parameter(lb: &LawBall) -> Result<Option<BSplineCurve>> {
     }))
 }
 
+/// The t a round of the radius `law` is needed over: its edge's own, run on past each end by the
+/// ball's diameter there along the `leader`. The end faces cut the round within that reach
+/// (a face that leans further is met by the round's own extension, or the fillet is refused).
+/// `None` where the leader does not move at an end.
+fn needed_past_the_ends(
+    leader: &BSplineCurve,
+    law: &BSplineCurve,
+    own: &Extent1d,
+) -> Option<Extent1d> {
+    let reach = |t: f64| {
+        let speed = leader.evaluate(t, 1, false, false).ok()?.get(1)?.length();
+        let radius = law.evaluate_point(t).ok()?.x;
+        let reach = 2.0 * radius / speed;
+        (reach.is_finite() && reach >= 0.0).then_some(reach)
+    };
+    Some(Extent1d::from_min_max(
+        own.min() - reach(own.min())?,
+        own.max() + reach(own.max())?,
+    ))
+}
+
 const OP_LAW: &str = "blend::fillet_standard_solver::p2::law_in_parameter";
 
 impl CircularCrossSectionFsg {
@@ -4230,6 +4355,12 @@ impl CircularCrossSectionFsg {
                     None
                 };
                 let points = own_end.as_deref().unwrap_or(points);
+                let onward = if unwrapped.is_none() {
+                    stations_running_on(&lb.interval, points)
+                } else {
+                    None
+                };
+                let points = onward.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about
                 // 1e-9 mm, and every move of the round's frame (its recertificate is taken in its
@@ -4498,6 +4629,10 @@ impl CircularCrossSectionFsg {
                 law,
                 points: kept,
                 range: *range,
+                needed: ball
+                    .law
+                    .as_ref()
+                    .and_then(|b| needed_past_the_ends(leader, law, &b.interval)),
             });
         let first = gn.build_given_ball(
             k,
@@ -5368,6 +5503,69 @@ pub struct SurfaceSurfaceStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    /// The feet of the stations [`stations_running_on`] keeps of a trace with its feet at `feet`,
+    /// over an edge from 0 to 2.
+    fn feet_kept(feet: &[f64]) -> Option<Vec<f64>> {
+        let points: Vec<TsectPnt> = (0_u32..)
+            .zip(feet)
+            .map(|(i, &foot)| {
+                let mut p = TsectPnt::new();
+                p.curve_parameter = f64::from(i);
+                p.user_doubles[0] = foot;
+                p
+            })
+            .collect();
+        let kept = stations_running_on(&Extent1d::from_min_max(0.0, 2.0), &points)?;
+        Some(kept.iter().map(|p| p.user_doubles[0]).collect())
+    }
+
+    /// A round's stations end where its trace turns back past an end of the edge, whichever way
+    /// the trace runs; a trace that runs on throughout is kept as it is.
+    #[test]
+    fn stations_end_where_the_trace_turns_back_past_the_edge() {
+        assert_eq!(feet_kept(&[-1.0, 0.0, 1.0, 2.0, 3.0]), None);
+        assert_eq!(feet_kept(&[3.0, 2.0, 1.0, 0.0, -1.0]), None);
+        assert_eq!(
+            feet_kept(&[-1.0, -1.5, 0.0, 1.0, 2.0, 3.0, 2.5]),
+            Some(vec![-1.5, 0.0, 1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            feet_kept(&[2.5, 3.0, 2.0, 1.0, 0.0, -1.5, -1.0]),
+            Some(vec![3.0, 2.0, 1.0, 0.0, -1.5])
+        );
+        // no way to run along: one station on the edge, or none
+        assert_eq!(feet_kept(&[-1.0, 1.0, 3.0]), None);
+        assert_eq!(feet_kept(&[3.0, 4.0, 3.5]), None);
+    }
+
+    /// A round is needed past each end of its edge by its ball's diameter there, in the
+    /// parameter of the leader the ball runs along.
+    #[test]
+    fn a_round_is_needed_a_diameter_past_its_edge() {
+        let line = |a, b| BSplineCurve::create_line_segment(3, a, b).unwrap();
+        // ten long over [0, 1], and radii from 1 to 0.5
+        let leader = line(Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let law = line(Point3::new(1.0, 0.0, 0.0), Point3::new(0.5, 0.0, 0.0));
+        let own = Extent1d::from_min_max(0.0, 1.0);
+        let needed = needed_past_the_ends(&leader, &law, &own).unwrap();
+        assert!((needed.min() + 0.2).abs() < 1.0e-12, "{needed:?}");
+        assert!((needed.max() - 1.1).abs() < 1.0e-12, "{needed:?}");
+        let still = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &[Point3::new(1.0, 0.0, 0.0); 2],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        assert!(needed_past_the_ends(&still, &law, &own).is_none());
+    }
 
     /// A G^n section certificate that spent its work budget is not flattened to `SM_ERR`.
     #[test]

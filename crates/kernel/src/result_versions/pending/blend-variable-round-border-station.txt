@@ -1,0 +1,1 @@
+blend: a variable round's step onto a face's border solves for its own place along the edge, so its radius there can move by a hair; rounds that run out to nothing, or whose proof fails only past the edge's end, build; so do rounds beside a knife edge whose section is nearly half a circle, up to the largest ball that rolls there

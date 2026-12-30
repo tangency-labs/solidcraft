@@ -7755,6 +7755,69 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
     }
 }
 
+/// A round running out from 3.2 to nothing along a top edge of a tapering rib, the ruled loft of two
+/// sections symmetric about x = 0 (its side walls are twisted, its top is flat). At either edge,
+/// with the 3.2 at either end and the sections drawn either way round, it builds and takes the same.
+/// Where the round starts on past the edge's end, its first point's radius was the one twice as
+/// far out, and where it runs out, its last point's was read a little off the end: six of the
+/// eight were refused with status 1001 ("Fillet Surface Computation Failure"), one of them only
+/// at the right edge.
+///
+/// The volumes are worked out apart from the kernel. A slice across the rib is straight on both
+/// sides of the edge, so what a round takes of it is half the integral of `q x dq` over the ball's
+/// envelope alone, `q` measured from the edge. That is integrated over the circles in which each
+/// ball touches the envelope, cut off at the rib's ends, by Gauss-Legendre at two orders that
+/// agree to 1e-8; the ball at a point of the edge is the one in the plane square to it there, and
+/// the law runs on past the edge's ends. The same sum on a cube's edge gives the closed form.
+#[test]
+fn a_variable_round_running_out_along_a_lofted_rib_is_the_same_at_both_edges() {
+    all_fixes();
+    // half the width at the foot and at the top, and the height, at y = 0 and y = 47
+    let (wide, narrow) = ([11.0, 9.0, 17.0], [7.5, 5.5, 11.0]);
+    for backwards in [false, true] {
+        let section = |y: f64, [foot, top, h]: [f64; 3]| -> Vec<Curve> {
+            let mut p = [[-foot, y, 0.0], [foot, y, 0.0], [top, y, h], [-top, y, h]];
+            if backwards {
+                p.reverse();
+            }
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect()
+        };
+        for (y, [_, top, h], want) in [(0.0, wide, 24.766_050_9), (47.0, narrow, 23.297_585_4)] {
+            let removed = [1.0, -1.0].map(|side| {
+                let case = format!("3.2 at y = {y}, side {side}, backwards {backwards}");
+                let sections = [section(0.0, wide), section(47.0, narrow)];
+                let b = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+                let before = volume(&b);
+                let e = edge_at(&b, [side * 7.25, 23.5, 14.0]);
+                let start = [side * top, y, h];
+                fillet_variable_from(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[3.2, 0.0])
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let removed = before - volume(&b);
+                // The skin is proved within 4e-5 of the balls, over some 110 mm2: 4e-3 if it lay
+                // that far to one side everywhere. It crosses them, so ask for less: 1e-3 is a
+                // mean of 9e-6, and 4e-5 of the volume.
+                assert!(
+                    (removed - want).abs() < 1e-3,
+                    "{case}: {removed}, not {want}"
+                );
+                removed
+            });
+            let [right, left] = removed;
+            // two mirror images of one computation: only rounding is between them
+            assert!(
+                (right - left).abs() < 1e-6,
+                "3.2 at y = {y}, backwards {backwards}: {right} at the right, {left} at the left"
+            );
+        }
+    }
+}
+
 /// #14405: a variable round's definition net is certified on wide pieces. Over a piece of
 /// the round the touch circle's rows are bounded by Taylor models in s as well as by
 /// interval series, which take the rails and the ball's centre (they move together) as
@@ -44842,15 +44905,19 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     );
 }
 
-/// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
-/// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
-/// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
-/// they are halved, and is given up on that, its spans cut no finer than a short proof's. The work is
-/// counted in the cancel token's polls: 30,314 before the refusal, 74,623 with spans cut to the
-/// certificate's own finest level, and 1,448,555 when the proof ran to its end, so a token
-/// cancelled after 50,000 lets only the first through.
+/// #32976: variable rounds on a knife edge between crossing R = 13.5 and R = 18.9 cylinders are
+/// made without minutes of proofs. Their sections run on far past the edge, where no halving
+/// proves them and the end faces cut the round away: the proof leaves that part out. The work is
+/// counted in the cancel token's polls: under 40,000 for the first, which ran to 1,448,555 (and was
+/// refused) when every section had to be proved.
+///
+/// The volumes are those of an envelope of balls worked out apart from the kernel: a ball of the
+/// law's radius at each point of the edge, its centre solved to touch both cylinders in the plane
+/// across the edge, its characteristic circles joined, and the area between them, the edge and the
+/// cylinders summed over 60 sections. At half the steps along the edge it moves by 0.02 %, and the
+/// rounds within 0.05 % of it.
 #[test]
-fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
+fn issue_32976_a_knife_edge_round_is_proved_where_it_is_needed() {
     use solidcore_ops::cancel::{within, CancelToken};
     use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
     use solidcore_ops::BooleanOp;
@@ -44880,25 +44947,118 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
         let y = (post * post - x * x).sqrt();
         [x, y, (bar * bar - y * y).sqrt()]
     };
-    // the edge is a fitted curve, near its points and not on them
-    let edge = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
-        .unwrap()
-        .unwrap()[0];
-    let before = part.to_record().unwrap().0;
-    let token = CancelToken::after_polls(50_000);
-    let refused = within(&token, || {
-        fillet_variable_from(
-            &part,
-            edge,
-            on(9.0),
-            1,
-            &[0.0, 0.0, 1.0, 1.0],
-            &[0.211, 0.154],
-        )
-    });
-    let e = refused.unwrap_err();
-    assert!(!matches!(e, Error::Cancelled), "{e:?}");
-    assert_eq!(part.to_record().unwrap().0, before);
+    let whole = volume(&part);
+    for (radii, want) in [
+        ([0.211, 0.154], 0.152_244),
+        ([0.25, 0.15], 0.182_796),
+        ([0.2, 0.1], 0.103_305),
+    ] {
+        let round = part.copy().unwrap();
+        // the edge is a fitted curve, near its points and not on them
+        let edge = solidcore_ops::pick::edges(&round, &[on(6.3)], 1.0e-2)
+            .unwrap()
+            .unwrap()[0];
+        within(&CancelToken::after_polls(50_000), || {
+            fillet_variable_from(&round, edge, on(9.0), 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+        })
+        .unwrap_or_else(|e| panic!("{radii:?}: {e:?}"));
+        assert!(
+            round.check(CheckLevel::All).unwrap().is_valid(),
+            "{radii:?}"
+        );
+        let removed = whole - volume(&round);
+        assert!(
+            (removed - want).abs() < 1.0e-3 * want,
+            "{radii:?} takes {removed} off, not {want}"
+        );
+    }
+}
+
+/// Half the rim of an upright hole, radius 6, through a lying R = 10 cylinder: the wall between
+/// them is thinnest where the rim is nearest the cylinder's side, and there the round's section is
+/// an arc of more than 170 degrees. Right up to the largest ball that rolls round that bend (0.4866
+/// with the hole 3 off the cylinder's axis, 0.9571 with it 2 off) the round builds, plain or by a
+/// law, and a larger one, whose surface folds over itself, is refused and the body left as it was.
+/// The net of such arcs was taken for the fold.
+///
+/// The volumes are worked out apart from the kernel, by the flux of `z` through the ball's
+/// envelope and the cylinder, integrated along the rim and the arcs; at half the steps they agree
+/// to seven figures.
+#[test]
+fn a_round_of_a_hole_s_rim_beside_a_knife_edge_builds_up_to_its_largest_ball() {
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (hole, bar) = (6.0_f64, 10.0_f64);
+    let cylinder = |radius: f64, center: [f64; 3], axis: [f64; 3], reference: [f64; 3]| {
+        let circle = SweepCurve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        };
+        sweep_extrude(&[circle], axis, 40.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let cut = |body: Body, tool: Body| {
+        solidcore_ops::boolean::boolean(body, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (off, radius, want) in [
+        (3.0, 0.45, Some(4.089_234_9)),
+        (3.0, 0.48, Some(4.899_920_7)),
+        (2.0, 0.94, Some(15.267_011_5)),
+        (3.0, 0.5, None),
+        (2.0, 0.98, None),
+    ] {
+        let part = cut(
+            cylinder(bar, [0.0, -20.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            cylinder(hole, [off, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        );
+        let part = cut(
+            part,
+            make_box([-40.0, 0.0, -40.0], [80.0, 40.0, 80.0]).unwrap(),
+        );
+        let on = |x: f64, y: f64| [x, y, (bar * bar - x * x).sqrt()];
+        let whole = volume(&part);
+        for by_a_law in [false, true] {
+            let case = format!("hole {off} off, radius {radius}, by a law {by_a_law}");
+            let round = part.copy().unwrap();
+            let before = round.to_record().unwrap().0;
+            let edge = solidcore_ops::pick::edges(&round, &[on(off, -hole)], 1.0e-2)
+                .unwrap()
+                .unwrap()[0];
+            let made = if by_a_law {
+                let start = on(off + hole, 0.0);
+                let law = [radius, radius];
+                fillet_variable_from(&round, edge, start, 1, &[0.0, 0.0, 1.0, 1.0], &law)
+            } else {
+                blend(
+                    &round,
+                    Blend::Round,
+                    &[edge],
+                    &[radius],
+                    &[],
+                    Corners::Filled,
+                )
+                .map(|_| ())
+            };
+            let Some(want) = want else {
+                assert!(made.is_err(), "{case}");
+                assert_eq!(round.to_record().unwrap().0, before, "{case}");
+                continue;
+            };
+            made.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(round.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let removed = whole - volume(&round);
+            assert!(
+                (removed - want).abs() < 2.0e-6 * want,
+                "{case}: {removed}, not {want}"
+            );
+        }
+    }
 }
 
 /// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'

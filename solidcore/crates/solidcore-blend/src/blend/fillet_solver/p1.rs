@@ -803,6 +803,12 @@ pub struct FilletSolver {
     /// side edge (`rail_edgeuse_intersect`) starts on the other rail's surface, instead of where
     /// the guess on the side edge drops onto it.
     pub(crate) other_rail_start: Option<Point2>,
+    /// Not upstream: the station a variable-radius trace stands at while it solves its next point
+    /// (`step_solve`), or the one between two of its points where another is put in
+    /// (`FilletIntersector::flush_curve`). `load_initial_values` takes the foot that follows on
+    /// from it, instead of the nearest foot on the whole edge, which can be the edge's other end
+    /// where the edge bends back towards it.
+    pub(crate) near_station: Option<f64>,
     /// Smooth seams, by rail, when a pair of contact stations reversed order.
     pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
@@ -1014,6 +1020,7 @@ impl FilletSolver {
             detached: Vec::new(),
             rolled_faces: [None, None],
             other_rail_start: None,
+            near_station: None,
             crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,

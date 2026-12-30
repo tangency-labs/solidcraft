@@ -149,6 +149,10 @@ impl UnprovedRounds {
     /// So few unproved spans are left to their halvings: each costs little beside the round.
     const FEW: usize = 8;
 
+    /// The rounds of halving in which a short proof's unproved spans must become fewer, however few
+    /// they are ([`Self::few_stay`]): as many as the certificate's own finest level has halvings.
+    const FEW_WAIT: usize = SPAN_MAX_LEVEL as usize;
+
     /// Takes a round that left `now` spans unproved: whether the proof is given up. It is where
     /// - two rounds in a row proved fewer than a quarter of the halves of the spans the round
     ///   before left (over 1.5 times as many unproved), or
@@ -166,6 +170,53 @@ impl UnprovedRounds {
         };
         now > Self::FEW && ((grew(0) && grew(1)) || ago(3).is_some_and(|before| now >= before))
     }
+
+    /// Whether the last round left spans unproved, however few, and [`Self::FEW_WAIT`] rounds of
+    /// halving have left no fewer. Asked of a short proof only: a few spans about a place the
+    /// enclosure never holds cost little a round, but one such proof ran on for 28 rounds, on the
+    /// pieces that the fillet's other edges share. Of 221 proofs in the tests of `solidcore-ops`
+    /// that close, none was halved for more than six rounds (2026-12-31). A proof that is not
+    /// short has its budget to itself, and runs on.
+    fn few_stay(&self) -> bool {
+        let ago = |n: usize| self.0.iter().rev().nth(n).copied();
+        ago(0)
+            .zip(ago(Self::FEW_WAIT))
+            .is_some_and(|(now, before)| now > 0 && now >= before)
+    }
+}
+
+/// The spans between the stations `at` that a round is kept over where its proof does not close in: the run of them
+/// about `needed` that ends, on each side, at the first span lying wholly past `needed` whose
+/// bound (`bounds`, one for each two stations) is over `target`. `None` where a span left without a
+/// finite bound reaches into `needed`, or where no span is left out. Not upstream.
+fn proved_about(
+    at: &[f64],
+    bounds: &[f64],
+    target: f64,
+    needed: &Extent1d,
+) -> Option<core::ops::Range<usize>> {
+    let mut kept = 0..bounds.len();
+    for (j, (pair, &bound)) in at.windows(2).zip(bounds).enumerate() {
+        let &[a, b] = pair else { continue };
+        if bound <= target {
+            continue;
+        }
+        if b <= needed.min() {
+            kept.start = j + 1;
+        } else if a >= needed.max() {
+            kept.end = j;
+            break;
+        } else if !bound.is_finite() {
+            return None;
+        }
+    }
+    (kept.start < kept.end && kept.len() < bounds.len()).then_some(kept)
+}
+
+/// Leaves the items of `run` in `list`. Not upstream.
+fn keep_run<T>(list: &mut Vec<T>, run: core::ops::Range<usize>) {
+    let all = core::mem::take(list).into_iter();
+    list.extend(all.skip(run.start).take(run.len()));
 }
 
 /// The finest level a short proof ([`GnSectionFsg::proving_shortly`]) cuts a span to: 2^2 = 4
@@ -196,7 +247,8 @@ const GN_COARSE_SPANS: usize = 128;
 
 /// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
 /// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
-/// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
+/// The three-edge chain #32976 reports spends 1,631, its hardest single edge 1,115, and the
+/// hardest round of one edge in its tests 1,683. Of the 165
 /// rounds in a set of 688 that build since #32976 and were refused before (2026-12-23), 2,000 and
 /// 3,000 both lose the same one, a knife edge asked for with and without its proof. It counts the
 /// proofs' work, not their spans: a long rim starts from many spans, each proved at once, and is no
@@ -323,6 +375,11 @@ pub struct GnLawRound<'a> {
     /// Not the fork's (#430): the t the round runs over, within the points' (`None`: the
     /// points', as the fork's); the points about its ends seed its end stations there.
     pub range: Option<Extent1d>,
+    /// Not the fork's: the t the round is needed over. The solver's points run on well past the
+    /// edge's ends, where the end faces cut the round away. A short proof
+    /// ([`GnSectionFsg::proving_shortly`]) that does not close in there ends the round before
+    /// it ([`proved_about`]). `None`: the round is proved over all of its range or refused.
+    pub needed: Option<Extent1d>,
 }
 
 /// What `Build` makes: the surface, and with a law and `bReplaceRails` the centre line it
@@ -2119,6 +2176,9 @@ impl GnSectionFsg {
             equal_area,
             gn_law,
             law_round.is_some(),
+            law_round
+                .and_then(|l| l.needed.as_ref())
+                .filter(|_| self.short.is_some()),
             &mut pieces,
         );
         self.pieces = pieces;
@@ -2414,6 +2474,7 @@ impl GnSectionFsg {
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
+        needed: Option<&Extent1d>,
         pieces: &mut usize,
     ) -> Result<CertifiedSpans> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
@@ -3038,15 +3099,31 @@ impl GnSectionFsg {
                 break;
             }
             let judged = self.short.is_none() || rounds >= GN_SHORT_WAIT;
-            if net_law && judged && unproved_rounds.stuck_after(unproved) {
-                // the budget's refusal, only earlier, so a caller acts on it the same
-                return Err(SolidError::blend(
-                    OP_CERTIFY,
-                    BlendFailure::NotCertified {
-                        halvings,
-                        stations: stations.len(),
-                    },
-                ));
+            if net_law
+                && judged
+                && (unproved_rounds.stuck_after(unproved)
+                    || self.short.is_some() && unproved_rounds.few_stay())
+            {
+                // the round ends before the spans that cannot be proved where it is not needed
+                // that far, else the budget's refusal, only earlier, so a caller acts on it the
+                // same
+                let at: Vec<f64> = stations.iter().map(|st| st.s).collect();
+                let kept = needed.and_then(|n| proved_about(&at, &bounds, target, n));
+                let Some(kept) = kept else {
+                    return Err(SolidError::blend(
+                        OP_CERTIFY,
+                        BlendFailure::NotCertified {
+                            halvings,
+                            stations: stations.len(),
+                        },
+                    ));
+                };
+                keep_run(&mut stations, kept.start..kept.end + 1);
+                keep_run(&mut bounds, kept.clone());
+                keep_run(&mut levels, kept.clone());
+                keep_run(&mut parents, kept.clone());
+                keep_run(&mut stalled, kept);
+                unproved_rounds = UnprovedRounds::default();
             }
             // the spans this round halves (a bound that is no number is over the target)
             let over = bounds
@@ -3592,6 +3669,52 @@ mod tests {
         ] {
             assert_eq!(stops_after(closes), None, "{closes:?}");
         }
+    }
+
+    /// A short proof is given up too where a few spans stay unproved for six rounds of halving, as
+    /// about a curve whose bend's centre the ball's centre passes. A proof with its budget to
+    /// itself runs on there.
+    #[test]
+    fn a_short_proof_is_given_up_where_a_few_spans_stay_unproved() {
+        let few_stay_after = |rounds: &[usize]| {
+            let mut seen = UnprovedRounds::default();
+            rounds.iter().position(|&now| {
+                assert!(!seen.stuck_after(now), "{rounds:?}");
+                seen.few_stay()
+            })
+        };
+        for (rounds, at) in [
+            (&[13, 7, 4, 3, 2, 3, 3, 3, 3, 3, 3, 3][..], Some(9)),
+            (
+                &[22, 15, 8, 5, 4, 5, 5, 4, 3, 3, 3, 3, 3, 2, 2, 4, 4],
+                Some(15),
+            ),
+            (&[1; 7], Some(6)),
+            // not for six rounds yet, or closed
+            (&[1; 6], None),
+            (&[22, 18, 13, 5, 2, 1, 1, 1, 1, 1], None),
+            (&[2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], None),
+        ] {
+            assert_eq!(few_stay_after(rounds), at, "{rounds:?}");
+        }
+    }
+
+    /// A round is kept up to the first span over its target past each end of the part it is needed
+    /// over, and not cut within that part, where a span with no finite bound refuses it.
+    #[test]
+    fn a_round_ends_before_the_spans_it_is_not_needed_over() {
+        let at = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+        let needed = Extent1d::from_min_max(-0.5, 2.0);
+        let (good, over, none) = (0.5, 2.0, f64::INFINITY);
+        let kept = |bounds: [f64; 6]| proved_about(&at, &bounds, 1.0, &needed);
+        assert_eq!(kept([good, good, good, good, good, none]), Some(0..5));
+        assert_eq!(kept([none, good, good, good, over, none]), Some(1..4));
+        // a span over the target where the round is needed is left to be halved
+        assert_eq!(kept([good, over, over, good, good, none]), Some(0..5));
+        // nothing to leave out, or no proof where the round is needed
+        assert_eq!(kept([good; 6]), None);
+        assert_eq!(kept([none, none, good, good, good, none]), None);
+        assert_eq!(kept([good, good, good, f64::NAN, good, none]), None);
     }
 
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].
