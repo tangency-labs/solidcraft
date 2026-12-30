@@ -3283,7 +3283,7 @@ fn rails_cross_beside_a_closing_face(
     let mut blended = Vec::new();
     for &eu in solver_eus {
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
-        let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+        let concave = is_concave_edge(k, b, e)?;
         let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
         blended.push((concave, edge::faces(b, e, None)?, ends));
     }
