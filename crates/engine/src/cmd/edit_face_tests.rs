@@ -1795,8 +1795,9 @@ fn an_edit_face_saved_by_0_77_0_raises_the_corner_it_was_made_at() {
             let world = s.world_state().unwrap();
             let b = &world.body("P").unwrap().body;
             let nets = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok());
+            let there = |p: &[f64; 3]| (p[0] - corner[0]).abs().max((p[1] - corner[1]).abs()) < 5e-7;
             let high: Vec<[f64; 3]> = nets.flat_map(|n| n.points).filter(|p| (p[2] - height - 2.0).abs() < 1e-9).collect();
-            assert!(!high.is_empty() && high.iter().all(|p| (p[0] - corner[0]).hypot(p[1] - corner[1]) < 1e-6), "{file}, {when}: {high:?}");
+            assert!(!high.is_empty() && high.iter().all(|p| there(p)), "{file}, {when}: {high:?}");
         };
         raised(&s, "opened", 8.0);
         let extrude = s.doc.features[1].name.clone();
