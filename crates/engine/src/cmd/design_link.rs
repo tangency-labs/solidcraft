@@ -213,6 +213,13 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
         whole.to_string_lossy().into_owned()
     });
     put(doc, whole);
+    // The file a point cloud is read from again is one against the design's folder too (#44829).
+    for cloud in &mut doc.point_clouds {
+        if let Some(whole) = whole_cloud(from, &cloud.source) {
+            solidcraft_bookmarks::restore(Path::new(&whole));
+            cloud.source = whole;
+        }
+    }
     // A sketch text's font file is read against the design's folder too (#20502).
     let fonts = {
         let mut seen = Cow::Borrowed(&*doc);
@@ -224,29 +231,6 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     };
     if let Some(changed) = fonts {
         *doc = changed;
-    }
-    // So is the file a point cloud is read from again (#44829).
-    for cloud in &mut doc.point_clouds {
-        if let Some(whole) = whole_cloud(from, &cloud.source) {
-            solidcraft_bookmarks::restore(Path::new(&whole));
-            cloud.source = whole;
-        }
-    }
-}
-
-/// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
-/// ([`map_paths`]).
-pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str) {
-    map_paths(design, |path| rebase(path, from, to));
-    let base = base_dir(Some(to));
-    font_paths_through(design, |font| kept_font(base.as_deref(), font));
-    let kept: Vec<Option<String>> = design.point_clouds.iter().map(|cloud| kept_cloud(&cloud.source, from, to)).collect();
-    if kept.iter().any(Option::is_some) {
-        for (cloud, kept) in design.to_mut().point_clouds.iter_mut().zip(kept) {
-            if let Some(kept) = kept {
-                cloud.source = kept;
-            }
-        }
     }
 }
 
@@ -277,6 +261,22 @@ fn kept_cloud(source: &str, from: Option<&str>, to: &str) -> Option<String> {
         return None;
     }
     Some(rebase(source, from, to)).filter(|kept| kept != source)
+}
+
+/// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
+/// ([`map_paths`]).
+pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str) {
+    map_paths(design, |path| rebase(path, from, to));
+    let kept: Vec<Option<String>> = design.point_clouds.iter().map(|cloud| kept_cloud(&cloud.source, from, to)).collect();
+    if kept.iter().any(Option::is_some) {
+        for (cloud, kept) in design.to_mut().point_clouds.iter_mut().zip(kept) {
+            if let Some(kept) = kept {
+                cloud.source = kept;
+            }
+        }
+    }
+    let base = base_dir(Some(to));
+    font_paths_through(design, |font| kept_font(base.as_deref(), font));
 }
 
 /// A font file path of a sketch text as the design keeps it in memory: relative to the design's
