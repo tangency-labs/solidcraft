@@ -157,6 +157,11 @@ const SAVED_GAP: f64 = 0.01;
 /// through (#39228) is refused as a record, and its STEP text can come back without the face at the
 /// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
 /// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
+/// One whose STEP text is no single body, as of a body in two pieces that fails a check
+/// (#40692), is frozen as its own record where that comes back as it was saved: it is what the
+/// design was saved with, and the choice left is to show another body in its place.
+/// A surface whose STEP copy differs keeps its own records, including any repair issues, only
+/// where the records read back as the saved shape. Its tolerances are left as saved.
 pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let frozen = freeze(s, body);
     let back = match &frozen {
@@ -166,8 +171,23 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         }
         Err(_) => false,
     };
-    if back || body.body.is_surface() {
+    if back {
         return frozen;
+    }
+    if body.body.is_surface() {
+        let kept = || {
+            let issues = super::component_link::record_issues(&s.model, &body.name, &body.body, true);
+            let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues };
+            let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+            let read = solidcraft_kernel::records_import(&records).ok()?;
+            // A repair warning belongs to the saved surface too. The record reader checks its
+            // structure and geometry; the full comparison must still find the saved shape.
+            matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body)).then_some(FrozenPayload::Records(records))
+        };
+        return match kept() {
+            Some(payload) => Ok(as_records(s, body, payload)),
+            None => frozen,
+        };
     }
     let stated = || {
         let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
@@ -181,7 +201,14 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if sound(&read.body) && comes_back(body, &read.body));
         kept.then_some(records)
     };
-    let Some(records) = stated() else { return frozen };
+    let as_it_is = || {
+        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
+        let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+        let read = solidcraft_kernel::records_import(&records).ok()?;
+        let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body));
+        kept.then_some(records)
+    };
+    let Some(records) = stated().or_else(|| if frozen.is_err() { as_it_is() } else { None }) else { return frozen };
     Ok(Frozen {
         payload: FrozenPayload::Records(records),
         faces: (0..body.body.face_count()).map(Some).collect(),
@@ -576,6 +603,7 @@ fn trial(
             _ => name.to_string(),
         };
         f.closed_surface_models = records.is_none();
+        f.complex_unit_factors = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
@@ -781,8 +809,9 @@ pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after:
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and
 /// fails in `doc` (evaluated as `model`) because bodies it takes away are no longer built before
-/// it: one whose bodies are all gone is deleted (named in `removed`), one with some left keeps
-/// only those. `added` is the Remove feature this removal put in, never folded. Whether anything
+/// it, or that opening the design added and that has lost some of those bodies without failing:
+/// one whose bodies are all gone is deleted (named in `removed`), one with some left keeps only
+/// those. `added` is the Remove feature this removal put in, never folded. Whether anything
 /// changed, so `doc` is evaluated again.
 fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Option<u64>, removed: &mut Vec<u64>) -> Result<bool> {
     let mut deleted = Vec::new();
@@ -790,7 +819,11 @@ fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Opti
     for (i, f) in doc.features.iter().enumerate() {
         let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
         let worked = s.model.result(f.id).is_some_and(|r| r.error.is_none());
-        let fails = model.result(f.id).is_some_and(|r| r.error.is_some());
+        let lost = || {
+            let (was, now) = (s.model.state_before(f.id), model.state_before(f.id));
+            bodies.iter().any(|b| was.body(&b.0).is_some() && now.body(&b.0).is_none())
+        };
+        let fails = model.result(f.id).is_some_and(|r| r.error.is_some()) || f.added_by_open.is_some() && lost();
         if Some(f.id) == added || !worked || !fails {
             continue;
         }
