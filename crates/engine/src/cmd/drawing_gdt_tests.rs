@@ -4020,6 +4020,73 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
 }
 
+/// #43288: removing the right half of a slotted top must not move its PMI onto the left half.
+#[test]
+fn step_export_with_pmi_keeps_a_removed_faces_datum_off_the_surviving_face() {
+    let mut s = model_fixture();
+    let cut = |x: u32, length: u32| json!({"corner": [x, -1, 20], "length": length, "width": 42, "height": 11, "operation": "cut"});
+    run(&mut s, "solid.box", cut(30, 10));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [60.0, 20.0, 30.0]);
+    let [left, right] = [15, 60].map(|x| tolerance_on(&mut s, plane, json!({"face": [x, 20, 30]}), "flatness", 0.1, &[]));
+    let front = tolerance_on(&mut s, plane, json!({"face": [5, 0, 5]}), "perpendicularity", 0.1, &["A"]);
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-split-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |s: &mut Session, file: &str, removed: bool| {
+        let path = dir.join(file);
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        let report = &reply["pmi"];
+        let text = std::fs::read_to_string(path).unwrap();
+        let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let target = |aspect: u64| {
+            let faces: Vec<_> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .into_iter()
+                .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+                .collect();
+            assert_eq!(faces.len(), 1);
+            assert_eq!(ex.get(faces[0]).unwrap().name(), "ADVANCED_FACE");
+            faces[0]
+        };
+        let flat = named("FLATNESS_TOLERANCE");
+        let face = |id: u64| {
+            let label = id.to_string();
+            let (_, frame) = flat.iter().find(|(_, f)| f.params()[0].as_str() == Some(label.as_str())).unwrap();
+            target(frame.params()[3].as_ref_id().unwrap())
+        };
+        let left_face = face(left);
+        let datums = named("DATUM_FEATURE");
+        if removed {
+            assert_eq!(flat.len(), 1);
+            assert!(datums.is_empty());
+            assert!(named("PERPENDICULARITY_TOLERANCE").is_empty());
+            assert_eq!(report["datums"].as_u64(), Some(0));
+            assert_eq!(report["tolerances"].as_u64(), Some(1));
+            let skipped = report["not_written"].as_array().unwrap();
+            assert_eq!(skipped.len(), 3);
+            for (item, why) in
+                [("datum A".to_owned(), "exact history"), (format!("frame {right} on"), "exact history"), (format!("frame {front} on"), "datum A")]
+            {
+                assert!(skipped.iter().filter_map(Value::as_str).any(|line| line.contains(&item) && line.contains(why)), "{report}");
+            }
+        } else {
+            assert!(report.get("not_written").is_none(), "{report}");
+            assert_eq!(flat.len(), 2);
+            assert_eq!(datums.len(), 1);
+            assert_eq!(named("PERPENDICULARITY_TOLERANCE").len(), 1);
+            assert_ne!(left_face, face(right));
+            assert_eq!(target(datums[0].0), face(right));
+        }
+    };
+    check(&mut s, "before.step", false);
+    run(&mut s, "solid.box", cut(35, 46));
+    check(&mut s, "after.step", true);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "undo.step", false);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #34415: a STEP export with PMI writes no notes (they are personal documentation, not PMI),
 /// and its reply says how many it left out, one `not_written` line, so a manufacturing
 /// instruction kept as a note is never dropped unseen. Before the fix the reply had no
@@ -4759,13 +4826,72 @@ fn step_export_with_pmi_writes_an_angle_between_two_model_edges() {
     assert!((limits[0] + 0.25f64.to_radians()).abs() < 1e-12 && (limits[1] - 0.5f64.to_radians()).abs() < 1e-12, "{limits:?}");
 }
 
-/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
-/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
-/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
-/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
-/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
+/// #39568: an angle on an annotation plane between a block's bottom edge and its slanted top edge
+/// still reads 33.69° +1/-2 after a parameter leans that edge the other way, in the list and as the
+/// STEP file's nominal value (0.5880 rad, `.SMALL.`), and also where another dimension on the plane
+/// has lost what it measured.
 #[test]
-fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+fn a_plane_angle_keeps_its_angle_when_an_edit_leans_its_edge_the_other_way() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "right", "expression": "100 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 100], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    for (line, length) in [("l2", json!("right")), ("l4", json!(60))] {
+        run(&mut s, "sketch.constraint.vertical", json!({"line": line}));
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": length}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 60, "base": [10, -30, -20], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [30, 0, -80], "body": "Block"}, {"edge": [30, 0, 0], "body": "Block"}], "type": "angle", "tolerance": {"plus": 1, "minus": 2}}),
+    );
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [14, 0, -20], "body": "Block"}], "type": "diameter"}));
+    let reads = |s: &mut Session, hole: &str, when: &str| {
+        let dims = run(s, "annotation.list", json!({"kind": "dimension"}));
+        let read = |i: usize| (dims["items"][i]["text"].as_str().unwrap().to_owned(), dims["items"][i]["status"].as_str().unwrap().to_owned());
+        assert_eq!(read(0), ("33.6901° +1/−2".into(), "ok".into()), "{when}: {dims}");
+        assert_eq!(read(1).1, hole, "{when}: {dims}");
+    };
+    let set = |s: &mut Session, right: &str| run(s, "parameters.change", json!({"name": "right", "expression": right}));
+    reads(&mut s, "ok", "as dimensioned");
+    set(&mut s, "20 mm");
+    reads(&mut s, "ok", "leaning the other way");
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-leaning-angle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Block.step");
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let location = ex.entities.values().find(|e| e.name() == "ANGULAR_LOCATION").unwrap();
+    assert_eq!(location.params()[4].as_enum(), Some("SMALL"), "{text}");
+    let nominal = ex
+        .entities
+        .values()
+        .filter(|e| e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") && e.record("REPRESENTATION_ITEM").is_some_and(|r| r[0].as_str() == Some("nominal value")))
+        .map(|e| e.record("MEASURE_WITH_UNIT").unwrap()[0].as_f64().unwrap())
+        .collect::<Vec<_>>();
+    // atan(40 / 60) = 0.5880 rad = 33.69°.
+    assert!(nominal.len() == 1 && (nominal[0] - 0.588_002_603_547_567_5).abs() < 1e-9, "{nominal:?}");
+    set(&mut s, "100 mm");
+    reads(&mut s, "ok", "back again");
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    reads(&mut s, "lost", "with the hole gone");
+    set(&mut s, "20 mm");
+    reads(&mut s, "lost", "leaning the other way with the hole gone");
+}
+
+fn model_with_dimensioned_bore() -> (Session, u64) {
     let mut s = model_fixture();
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     run(
@@ -4773,6 +4899,53 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
         "sketch.dimension",
         json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
     );
+    (s, plane)
+}
+
+/// #41641: the diameter and its two limits still refer to the bore after an Edition 2 export.
+#[test]
+fn step_edition_two_keeps_the_bore_diameter_and_limits_on_its_cylinder() {
+    use solidcraft_kernel::api::record::step::{p21, protocol};
+    use solidcraft_kernel::{Ap242Edition, PmiItem, PmiMeasured, PmiSize};
+
+    let (mut s, _) = model_with_dimensioned_bore();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bore.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true, "ap242_edition": 2}));
+    assert_eq!(reply["ap242_edition"], 2);
+    assert_eq!(reply["pmi"]["dimensions"], 1);
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+
+    let text = std::fs::read_to_string(path).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    assert_eq!(protocol::declared(&ex.schemas).protocol, protocol::Protocol::Ap242(Some(Ap242Edition::Second)));
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    assert_eq!((read.report.parts, read.report.solids), (1, 1));
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let annotations = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap();
+    assert!(annotations.not_read.is_empty(), "{:?}", annotations.not_read);
+    let [dimension] = annotations.pmi.dimensions.as_slice() else { panic!("expected one bore dimension") };
+    assert!((dimension.value - 12.0).abs() < 1e-9);
+    assert_eq!(dimension.deviations, Some([0.1, -0.05]));
+    let PmiMeasured::Size { size: PmiSize::Diameter, items } = &dimension.measured else { panic!("{dimension:?}") };
+    assert!(!items.is_empty());
+    for item in items {
+        let PmiItem::Face(f) = item else { panic!("{item:?}") };
+        let face = ex.get(read.bodies[f.body].face_origin[f.face]).unwrap();
+        let surface = ex.get(face.params()[2].as_ref_id().unwrap()).unwrap();
+        assert_eq!(surface.name(), "CYLINDRICAL_SURFACE");
+        assert!(surface.params()[2].as_f64().is_some_and(|r| (r - 6.0).abs() < 1e-9), "{text}");
+    }
+}
+
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
+/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
+/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
+/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
+/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
+#[test]
+fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+    let (mut s, plane) = model_with_dimensioned_bore();
     run(
         &mut s,
         "sketch.dimension",
@@ -5095,4 +5268,179 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     };
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
+}
+
+/// The import keeps the source, including text that disagrees. Reviewing it changes neither
+/// annotation.list nor the undo history, and works after reopening without the supplier file.
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_text_survives_search_review_and_reopening() {
+    let source = solidcraft_kernel::STEP_WASHER;
+    let records = r"#200=DRAUGHTING_CALLOUT('Bore',(#201,#202));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#203);
+#202=ANNOTATION_CURVE_OCCURRENCE('',(),#204);
+#203=TEXT_LITERAL('', '(\X2\2300\X0\10) +0.02 -0.01',#205,'',.RIGHT.,$);
+#204=GEOMETRIC_CURVE_SET('diameter',());
+#205=AXIS2_PLACEMENT_3D('',#14,#15,#206);
+#206=DIRECTION('',(0.,1.,0.));
+#207=ANNOTATION_PLANE('',(),$,(#201,#202));
+#208=SHAPE_ASPECT('','',#13,.T.);
+#209=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#208,#100,#61);
+#210=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#208,#100,#200);
+#211=(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''));
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','(\X2\2300\X0\10) +0.03 -0.01');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+#220=ANNOTATION_TEXT_OCCURRENCE('Unknown',(),#221);
+#221=TEXT_LITERAL('','\X2\25AF\X0\ 8',#17,'',.RIGHT.,$);
+#230=DRAUGHTING_CALLOUT('Note',(#231));
+#231=ANNOTATION_TEXT_OCCURRENCE('',(),#232);
+#232=TEXT_LITERAL('','A-B',#17,'',.RIGHT.,$);
+#240=DRAUGHTING_CALLOUT('Linked',(#241));
+#241=ANNOTATION_TEXT_OCCURRENCE('',(),#242);
+#242=TEXT_LITERAL('','FCF\\w\\w.015',#17,'',.RIGHT.,$);
+#243=DIMENSIONAL_SIZE(#208,'diameter');
+#244=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#243,#100,#241);
+";
+    let step = source.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let path = std::env::temp_dir().join(format!("solidcraft-drawn-pmi-{}.step", std::process::id()));
+    std::fs::write(&path, step).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_file(path).unwrap();
+    let feature = inserted["feature"].as_u64().unwrap();
+    let cmd = "annotation.graphics.read";
+    let saved = s.doc.to_json_checked().unwrap();
+    let all = run(&mut s, cmd, json!({"feature": feature}));
+    let rows = all["readings"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{all}");
+    let bore = &rows[0];
+    assert_eq!(bore["item"], 200);
+    assert_eq!(bore["occurrences"], json!([201, 202]));
+    assert_eq!(bore["planes"], json!([207]));
+    assert_eq!(bore["faces"], json!([61]));
+    assert_eq!(bore["state"], "unknown");
+    assert_eq!(bore["reasons"], json!(["different_texts", "confirm_target_and_units"]));
+    assert_eq!(bore["texts"].as_array().unwrap().len(), 2);
+    assert_eq!(bore["texts"][0]["source"], "validation");
+    assert_eq!(bore["texts"][0]["record"], 215);
+    assert_eq!(bore["texts"][0]["text"], "(⌀10) +0.03 -0.01");
+    assert_eq!(bore["texts"][1]["owner"], 201);
+    assert_eq!(bore["texts"][1]["placement"], 205);
+    assert_eq!(bore["texts"][1]["text"], "(⌀10) +0.02 -0.01");
+    assert_eq!(rows[1]["texts"][0]["text"], "▯ 8");
+    assert_eq!(rows[1]["state"], "unknown");
+    assert_eq!(rows[1]["reasons"][0], "unknown_symbol");
+    assert_eq!(rows[2]["state"], "check");
+    assert_eq!(rows[2]["texts"][0]["text"], "A-B");
+    assert_eq!(rows[3]["state"], "linked");
+    assert_eq!(rows[3]["semantic"], json!([243]));
+    assert_eq!(rows[3]["texts"][0]["text"], r"FCF\w\w.015");
+    assert_eq!(rows[3]["reasons"][0], "unknown_symbol");
+    for search in ["bOrE", "DIAMETER", "⌀10", "+0.03", "-0.01"] {
+        let found = run(&mut s, cmd, json!({"feature": feature, "search": search}));
+        assert_eq!(found["readings"], json!([bore]));
+    }
+    let one = run(&mut s, cmd, json!({"feature": feature, "items": [220, 220]}));
+    assert_eq!(one["readings"], json!([rows[1]]));
+    assert_eq!(run(&mut s, cmd, json!({"feature": feature, "items": []}))["readings"], json!([]));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "items": [200, 999]})).contains("#999"));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "confirm": true})).contains("confirm"));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]));
+    assert_eq!(saved, s.doc.to_json_checked().unwrap());
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    // A live sketch drag leaves geometry stale. The stored import text needs no rebuild.
+    reopened.model.results[0].stale = true;
+    assert_eq!(run(&mut reopened, cmd, json!({"feature": feature})), all);
+    assert!(reopened.model.is_stale());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&mut s, cmd, json!({"feature": feature})).contains("STEP import"));
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_validation_follows_simple_and_complex_owners() {
+    for owner in [
+        "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100)",
+        "(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''))",
+    ] {
+        let records = format!(
+            "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211={owner};
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+"
+        );
+        let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+        let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Bore");
+        let feature = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+        let mut s = Session::new(doc);
+        let cmd = "annotation.graphics.read";
+        let found = run(&mut s, cmd, json!({"feature":feature,"search":"11"}));
+        let row = &found["readings"][0];
+        assert_eq!(row["item"], 200, "{owner}");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "different_texts");
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["texts"][0]["record"], 215);
+        assert_eq!(row["texts"][0]["text"], "11");
+        assert_eq!(row["texts"][1]["record"], 202);
+        assert_eq!(row["texts"][1]["text"], "10");
+
+        // Leave the literal intact, but break the reference to the validation text.
+        let import = s.doc_mut().feature_mut(feature).unwrap();
+        let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind else { panic!("expected a STEP import") };
+        *step = file.replace("#215=", "#217=").into();
+        let incomplete = run(&mut s, cmd, json!({"feature":feature}));
+        let row = &incomplete["readings"][0];
+        assert_eq!(row["missing"], json!([215]));
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "missing_record");
+        assert_eq!(row["texts"].as_array().unwrap().len(), 1);
+        assert_eq!(row["texts"][0]["text"], "10");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
+    let records = "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE()
+      GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('lbl') STYLED_ITEM((),#202));
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100);
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+";
+    let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+    let mut doc = solidcraft_doc::Document::new("Bore");
+    let feature = doc.add_feature(imported.kind, None).unwrap();
+    doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+    let mut s = Session::new(doc);
+    let found = run(&mut s, "annotation.graphics.read", json!({"feature": feature, "search": "10"}));
+    let row = &found["readings"][0];
+    assert_eq!(row["name"], "Bore");
+    assert_eq!(row["state"], "unknown");
+    assert_eq!(row["reasons"][0], "different_texts");
+    assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+    let validation = &row["texts"][0];
+    assert_eq!(validation["record"], 215);
+    assert_eq!(validation["text"], "11");
+    let literal = &row["texts"][1];
+    assert_eq!(literal["owner"], 201);
+    assert_eq!(literal["record"], 202);
+    assert_eq!(literal["text"], "10");
 }
