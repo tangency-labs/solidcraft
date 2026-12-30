@@ -91,7 +91,9 @@ fn rounded_corners(d: f64) -> f64 {
 
 /// A flat sheet with rounded outline corners, a side beside one moved in: the rounds are no bends,
 /// so the sheet takes the change. It has a flat pattern, and a flange made later on another edge
-/// builds on the moved sheet.
+/// builds on the moved sheet. That flange stays on the straight stretch under the top round (#28979):
+/// 50 − 6 = 44 long, so it weighs about 830 (it used to run onto the round and weigh over 900). Moving
+/// the far side must not change that weight.
 #[test]
 fn a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet() {
     // what the flange weighs, from the sheet with no side moved
@@ -113,13 +115,16 @@ fn a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet() {
         let (_, bent) = bends(&mut s);
         let more = bent - plain;
         let first = *flange.get_or_insert(more);
-        assert!(more > 900.0 && (more - first).abs() < 1e-3, "moved {d}: the flange weighs {more}, not {first}");
+        // ~830 on the 44 mm straight edge (#28979); same for every move of the far side.
+        assert!(more > 800.0 && more < 860.0 && (more - first).abs() < 1e-3, "moved {d}: the flange weighs {more}, not {first}");
     }
 }
 
 /// `offset-face-rounded-corner-sheet-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
-/// --save`): that sheet with its end moved 1 mm in and the flange made after. Computed again, the
-/// end is still moved: 80 - 1 mm long, not 80.
+/// --save`): that sheet with its end moved 1 mm in and the flange made after. 0.70.0's flange ran onto
+/// the round at the top of the left edge; rebuilt, the flange stays on the straight edge (#28979) as
+/// [`a_side_moved_beside_a_rounded_corner_stays_part_of_the_sheet`] does now. The end is still moved:
+/// 80 − 1 mm long, not 80.
 #[test]
 fn a_saved_flange_after_a_side_moved_beside_a_rounded_corner_keeps_the_move() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-rounded-corner-sheet-0.70.0.sc");
@@ -128,7 +133,18 @@ fn a_saved_flange_after_a_side_moved_beside_a_rounded_corner_keeps_the_move() {
     let (_, saved) = bends(&mut s);
     run(&mut s, "timeline.compute_all", json!({}));
     let (_, rebuilt) = bends(&mut s);
-    assert!((rebuilt - saved).abs() < 1e-6 * saved, "{rebuilt}, not {saved}");
+    // Fresh build with the end moved 1 mm in: plate 79 × 50 less two R6 corners, flange 12 high on
+    // the left edge of length 44 (the top round kept for bend relief).
+    let mut fresh = Session::default();
+    run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut fresh, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[80, 50, 1.25], [0, 50, 1.25]], "radius": 6}));
+    run(&mut fresh, "solid.offset_face", json!({"distance": -1.0, "faces": [[80, 12, 1.25]]}));
+    run(&mut fresh, "sheet.flange", json!({"type": "edge", "edges": [[0, 25, 2.5]], "height": 12}));
+    let (_, want) = bends(&mut fresh);
+    assert!(rebuilt < saved && (rebuilt - want).abs() < 1e-6 * want, "{rebuilt}, not {want} (saved {saved})");
     run(&mut s, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": "-3"}}));
     let (_, shorter) = bends(&mut s);
     let less = 2.0 * 50.0 * 2.5;

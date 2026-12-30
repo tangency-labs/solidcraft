@@ -5245,14 +5245,11 @@ fn an_edge_flange_is_refused_on_the_bend_line_of_a_flange() {
 fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_dxf() {
     // A 200 x 100 plate with its corners rounded 8, drawn as arcs, and a 40 high flange on its
     // bottom edge (2 mm, R 1, K 0.5: setback 3 inside, half of it in the middle; BA π, panel
-    // 37). With the bend inside or in the middle the base is cut back through the two lower
-    // arcs: the DXF's outline was about 150 LINEs then, every arc as chords a quarter
-    // millimetre long, where the bend outside gives 6 LINEs and 4 ARCs: each of the flange's
-    // sides is one line through its bend and its panel (their union has no vertex where the
-    // two sides meet in line).
+    // 37). The flange stays on the straight edge between the rounds (#28979): outside starts on
+    // the edge (6 outline lines, 4 arcs, plus the bend centre line), and inside / middle keep the
+    // arcs whole with rectangular bend relief at each end (four more outline lines). Each of the
+    // flange's sides is one line through its bend and its panel.
     let h = 8.0 * (1.0 - 0.5f64.sqrt());
-    // ∫ √(64 − z²): the area under an arc of radius 8, from its centre's height on.
-    let under = |z: f64| z / 2.0 * (64.0 - z * z).sqrt() + 32.0 * (z / 8.0).det_asin();
     for (position, setback) in [("outside", 0.0f64), ("middle", 3.0 / 2.0), ("inside", 3.0)] {
         let mut s = Session::default();
         run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
@@ -5274,15 +5271,31 @@ fn a_flange_bent_inside_keeps_the_base_sketchs_arcs_in_the_flat_pattern_and_the_
         let lines = shapes.iter().filter(|g| matches!(g, solidcraft_io::Geom2::Line(..))).count();
         let radii: Vec<f64> =
             shapes.iter().filter_map(|g| if let solidcraft_io::Geom2::Arc { c, a, .. } = g { Some(c.dist(*a)) } else { None }).collect();
-        // Six lines of outline (the plate's top, left and right; the flange's two sides and its
-        // end) and the bend's centre line; the four corners.
-        assert_eq!((lines, radii.len(), shapes.len()), (7, 4, 11), "{position}");
+        // Outside: six outline lines (the plate's top, left and right; the flange's two sides and
+        // its end) and the bend's centre line; the four corners. Inside and middle: the flange
+        // stays on the straight edge between the rounds (#28979), so each end adds a rectangular
+        // bend-relief cut (two more lines apiece) while the four arcs stay whole.
+        let (want_lines, want_shapes) = if setback == 0.0 { (7, 11) } else { (11, 15) };
+        assert_eq!((lines, radii.len(), shapes.len()), (want_lines, 4, want_shapes), "{position}");
         assert!(radii.iter().all(|r| (r - 8.0).abs() < 1e-9), "{position}: {radii:?}");
-        // The plate less what lies below the bend line, ∫ 184 + 2·√(64 − (8 − y)²) from 0 to the
-        // setback, and the flange along the trimmed edge, which runs from arc to arc.
-        let below = 184.0 * setback + 2.0 * (under(8.0) - under(8.0 - setback));
-        let edge = 184.0 + 2.0 * (64.0 - (8.0 - setback) * (8.0 - setback)).sqrt();
-        let want = 20_000.0 - (4.0 - PI) * 64.0 - below + edge * (PI + 37.0);
+        // The flange runs on the straight stretch only (184): outside still starts on the edge, and
+        // inside / middle keep the rounds for bend relief instead of cutting the bend through them.
+        // The plate loses a 184 × setback strip under the bend line; each whole corner still takes
+        // (4 − π) r² / 4 off the blank, and the flange adds 184 × (π + 37). Inside / middle also
+        // cut a rectangular bend relief at each end (rule defaults: width = thickness = 2, depth =
+        // thickness/2 = 1), sitting in the lower corners just past the straight edge: each notch is
+        // the part of the 2 × (setback + 1) band that lies in the plate under the R8 arc,
+        // ∫ √(r² − u²) du − w (r − setback − depth) for u from −w to 0.
+        let below = 184.0 * setback;
+        let edge = 184.0;
+        let (r, w, depth) = (8.0_f64, 2.0, 1.0);
+        let relief = if setback > 0.0 {
+            let one = 0.5 * (w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin()) - w * (r - setback - depth);
+            2.0 * one
+        } else {
+            0.0
+        };
+        let want = 20_000.0 - (4.0 - PI) * 64.0 - below - relief + edge * (PI + 37.0);
         let regions = s.model.state().surface_sheets[0].shown().regions;
         assert!(regions.len() == 1 && (regions[0].area() - want).abs() < 1e-6, "{position}: {} vs {want}", regions[0].area());
         let f = flat(&mut s);
@@ -18556,33 +18569,35 @@ fn a_flange_beside_a_rounded_inside_corner_is_as_long_as_its_edge() {
 }
 
 /// A flange on the edge of a tab with rounded corners, the tab standing out by less than the bend
-/// takes, is as wide as the tab: past the round the outline turns along the plate's shoulder, and
-/// following that took the bend to the plate's far ends (#43317). The plate is 160 x 29 with a tab
-/// 80 x 1, its corners rounded by 0.5: the bend takes 2 of the tab and what lies under it, rounds and
-/// all, but for slivers of the rounds under 0.1.
+/// takes, stays on the tab's straight edge (#28979 / #43317): past the round the outline turns along
+/// the plate's shoulder, and following that used to take the bend to the plate's far ends. The plate
+/// is 160 x 29 with a tab 80 x 1, its corners rounded by 0.5: the straight tip is 79, and the bend
+/// takes 2 of that with the rounds kept for bend relief.
 #[test]
 fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
     let tab = [[0.0, 0.0], [160.0, 0.0], [160.0, 29.0], [120.0, 29.0], [120.0, 30.0], [40.0, 30.0], [40.0, 29.0], [0.0, 29.0]];
-    let want = 160.0 * 29.0 + 80.0 * (1.0 - 2.0 + 13.0 + 0.75 * PI);
+    let tip = 79.0;
+    let rounds = 2.0 * 0.25 * (1.0 - PI / 4.0);
+    let want = 160.0 * 29.0 + 80.0 - rounds + tip * (11.0 + 0.75 * PI);
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&tab, &[("l4.end", 0.5), ("l5.end", 0.5)], [80.0, 30.0, z], "inside");
-        assert!((volume - want).abs() < 0.1 && (length - 80.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+        assert!((volume - want).abs() < 0.1 && (length - tip).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
 }
 
-/// Between rounded outside corners a flange is as wide as the plate is where the bend starts, as
-/// before #43317. The corner at (160, 30) is rounded by 5: 2 inside the edge the plate reaches
-/// x = 155 + √(5² - 3²) = 159, so the bend is 139 long, and below that line the round leaves out
-/// 15 - 6 - 12.5 asin 0.6 of the plate. So it is where the outline runs on from a round at a slant of
-/// 3 in 100 to the edge, far under the slant a sharp corner's flange follows: the plate 400 x 60 is cut
-/// off along the line from (240, 60) to (0, 52.8), which is 2 below the edge at x = 240 - 200 / 3.
+/// Beside a rounded outside corner a flange stays on the straight edge (#28979): the corner at
+/// (160, 30) rounded by 5 leaves the edge from x 20 to 155, so the bend is 135 long, and the round
+/// stays whole with bend relief at that end. A shallow slant past the end is still followed: the
+/// plate 400 x 60 is cut off along the line from (240, 60) to (0, 52.8), which is 2 below the edge
+/// at x = 240 − 200 / 3.
 #[test]
-fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend() {
+fn a_flange_beside_a_rounded_outside_corner_stays_on_the_straight_edge() {
     let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
-    let want = 5120.0 - (9.0 - 12.5 * 0.6_f64.det_asin()) + 139.0 * (13.0 + 0.75 * PI);
+    let plate = 5400.0 - 25.0 * (1.0 - PI / 4.0);
+    let want = plate + 135.0 * (11.0 + 0.75 * PI);
     for z in [0.0, 1.0] {
         let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
-        assert!((volume - want).abs() < 1e-3 && (length - 139.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+        assert!((volume - want).abs() < 1e-3 && (length - 135.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
     }
     let shallow = [[0.0, 0.0], [400.0, 0.0], [400.0, 60.0], [240.0, 60.0], [0.0, 52.8]];
     for (position, start) in [("inside", 2.0), ("middle", 1.0)] {

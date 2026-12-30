@@ -6351,6 +6351,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside it to its far side (#43317): they rebuild once, so a design that comes out
         // differently says so.
         "sheet-flange-past-a-rounded-inside-corner-43317".hash(&mut h);
+        // Saved flanges beside a rounded outside corner followed the round past the edge end
+        // (#28979): they rebuild once, so a design that comes out differently says so.
+        "sheet-flange-beside-a-rounded-outside-corner-28979".hash(&mut h);
     }
     if matches!(
         f.kind,

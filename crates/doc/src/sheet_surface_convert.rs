@@ -1156,8 +1156,32 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                 }
             }
         }
+        // An outside rounded corner past the bend's end: the panel runs on through the round
+        // (#28979). An outside flange's strip can leave a square side Across at the end, which
+        // would otherwise look like neither panel runs on and skip the bend relief. The round
+        // still meets the old edge (same place along the bend as the sharp), not the sharp
+        // itself. A slant that meets past the end is still followed (see the shallow-side case).
+        // An inside round (midpoint off the panel) is not that (#43317).
+        let into_from_anchor = (tangent - base).signum();
+        let round_past = std::iter::once(&region.outer).chain(&region.holes).flat_map(|l| &l.segs).any(|s| {
+            let Seg2::Arc { .. } = s else { return false };
+            let at_end = [s.start(), s.end()].into_iter().any(|p| (flat(p).0 - end).abs() <= tol);
+            if !at_end {
+                return false;
+            }
+            let mid = flat(s.point_at(0.5));
+            (mid.0 - end) * inward < -tol && (mid.1 - base) * into_from_anchor > tol
+        });
         if let Some((_, s, way)) = beside {
+            // Square side at the end with an outside round: Slot (#28979). A slant past the end
+            // keeps its Outline end.
+            if round_past && (s - end).abs() <= tol {
+                return None;
+            }
             return Some((s, way));
+        }
+        if round_past {
+            return None;
         }
         // Where the panel's edge runs on along its anchor either side of the end, no side of the
         // panel ends there on the anchor. A cut-out that only touches the edge at the end (one drawn
