@@ -144,6 +144,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
@@ -203,6 +204,7 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_sketch_file;
 pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;
@@ -508,7 +510,8 @@ pub fn is_step_xml_path(path: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepNames {
     /// Keep meaningful solid names; use a shared face label for `NONE`, otherwise replace
-    /// placeholders with the nearest named product.
+    /// placeholders with the nearest named product. In a file SolidWorks wrote, a name it made up
+    /// from the body's last feature (`Chamfer8`) is a placeholder.
     #[default]
     Auto,
     /// The solid's own name in the file, else the name of the product that holds it.
@@ -566,13 +569,72 @@ pub fn translator_name(n: &str) -> bool {
     label("step translator") || label("step processor") || n.starts_with("=>[")
 }
 
+/// Whether the header of the file `import` was read from names SolidWorks as the program that
+/// wrote it. A file SolidCraft wrote is its own, whatever its description says.
+pub fn written_by_solidworks(import: &solidcraft_kernel::StepImport) -> bool {
+    !import.system.trim().starts_with("SolidCraft")
+        && [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"))
+}
+
+/// The features SolidWorks names a body after when its user gave it no name: in small letters,
+/// without the hyphens and spaces some of them are written with.
+const SOLIDWORKS_FEATURES: &[&str] = &[
+    "bossextrude",
+    "bossthin",
+    "chamfer",
+    "cirpattern",
+    "combine",
+    "cutextrude",
+    "cutloft",
+    "cutrevolve",
+    "cutsweep",
+    "cutthin",
+    "dome",
+    "draft",
+    "extrude",
+    "fillet",
+    "hole",
+    "loft",
+    "lpattern",
+    "mirror",
+    "pattern",
+    "revolve",
+    "rib",
+    "scale",
+    "shell",
+    "split",
+    "sweep",
+    "thicken",
+    "varfillet",
+];
+
+/// A name SolidWorks gives a body by itself: the last feature that made it and that feature's
+/// number (`Chamfer8`, `Boss-Extrude1`), with the body's number behind it where one feature made
+/// several (`LPattern1[2]`), or `Sharp Edges`. A feature word alone, or with more words, is a
+/// name somebody chose (`Chamfer`, `Mirror bracket 2`).
+fn solidworks_feature_name(n: &str) -> bool {
+    let n = n.trim();
+    let counted = n.strip_suffix(']').and_then(|n| n.rsplit_once('[')).filter(|(_, k)| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()));
+    let n = counted.map_or(n, |(n, _)| n);
+    let word = n.trim_end_matches(|c: char| c.is_ascii_digit());
+    let word_alone: String = word.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+    (word.len() < n.len() && SOLIDWORKS_FEATURES.contains(&word_alone.as_str())) || n.eq_ignore_ascii_case("sharp edges")
+}
+
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
-/// one is missing or says nothing.
-fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[String], instance: Option<&String>, names: StepNames) -> String {
+/// one is missing or says nothing. `solidworks`: a name SolidWorks made up says nothing either.
+fn choose_body_name(
+    name: &str,
+    common_face_name: Option<&String>,
+    path: &[String],
+    instance: Option<&String>,
+    names: StepNames,
+    solidworks: bool,
+) -> String {
     let usable = |n: &&String| !generic_name(n);
     let chosen = match names {
         StepNames::Auto if name.trim().eq_ignore_ascii_case("none") => common_face_name.filter(usable),
-        StepNames::Auto if !generic_name(name) => None,
+        StepNames::Auto if !generic_name(name) && !(solidworks && solidworks_feature_name(name)) => None,
         StepNames::Auto => path.iter().rev().find(usable).or_else(|| instance.filter(usable)),
         StepNames::Solid => None,
         StepNames::Product => path.last().filter(usable),
@@ -581,14 +643,25 @@ fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[Strin
     chosen.cloned().unwrap_or_else(|| name.to_string())
 }
 
-fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
-    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names)
+fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames, solidworks: bool) -> String {
+    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names, solidworks)
+}
+
+/// The automatic names the bodies of a SolidWorks file had while its feature names counted as
+/// names (before #8196), in one flat component or not; `None` for any other file. A link
+/// finds its bodies by them: the part's name is the same for all its bodies.
+pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, flat: bool) -> Option<Vec<String>> {
+    if !written_by_solidworks(import) {
+        return None;
+    }
+    let names: Vec<String> = import.bodies.iter().map(|b| body_name(b, StepNames::Auto, false)).collect();
+    Some(if flat { flat_body_names(import, &names) } else { names })
 }
 
 /// The body names `records` produces under `names`, read directly from the stored metadata without
 /// rebuilding any B-rep bodies.
 pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
-    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names)).collect()
+    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names, false)).collect()
 }
 
 /// A name a flattened body should not keep: one [`generic_name`] gives up on, a name an exporting
@@ -895,11 +968,12 @@ pub(crate) fn restated_import_feature(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     // Automatic names never keep a translator's: with no named product, the file's name.
+    let solidworks = written_by_solidworks(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names);
+            let n = body_name(b, names, solidworks);
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -997,7 +1071,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    let solidworks = written_by_solidworks(&imp);
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names, solidworks)).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
@@ -1048,7 +1123,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default())).collect();
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default(), false)).collect();
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
@@ -3948,7 +4023,7 @@ fn has_facet_line(text: &[u8]) -> bool {
 
 /// An ASCII STL's keyword in the lower case the format writes it, whatever case the file uses.
 fn stl_keyword(word: &str) -> &str {
-    ["vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
+    ["facet", "vertex", "endfacet"].into_iter().find(|keyword| word.eq_ignore_ascii_case(keyword)).unwrap_or(word)
 }
 
 /// Most triangles we read from one STL file.
@@ -4232,6 +4307,50 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
         assert_eq!(read_stl(unread.as_bytes()).unwrap().len(), 1, "the facet after it imports as before");
+    }
+
+    /// Uppercase and mixed-case ASCII STL facets (`FACET NORMAL`, `Facet Normal`) count truncated,
+    /// unreadable-vertex, and run-on facets into `StlLeftOut::unusable` identically to lowercase,
+    /// while complete uppercase facets report no left-out triangles.
+    #[test]
+    fn uppercase_and_mixed_case_ascii_stl_facets_are_accounted_like_lowercase() {
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let clean = format!("solid t\n{}{}endsolid t\n", facet("0 1 0"), facet("1 1 0"));
+        let cut = format!("solid t\n{}facet normal 0 0 1\n outer loop\n", facet("0 1 0"));
+        let unread = format!("solid t\nfacet normal 0 0 1\n outer loop\n  vertex a b c\n{}", facet("0 1 0"));
+        let run_on = format!("solid t\n{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n{}", facet("0 1 0"), facet("0 1 0"));
+
+        for (label, lower, want_tris, want_unusable) in
+            [("clean", clean, 2, 0), ("cut", cut, 1, 1), ("unread", unread, 1, 1), ("run_on", run_on, 1, 2)]
+        {
+            let (lower_tris, lower_left_out) = read_stl_counting(lower.as_bytes()).unwrap();
+            assert_eq!(lower_tris.len(), want_tris, "{label} lower tris");
+            assert_eq!(lower_left_out, StlLeftOut { unusable: want_unusable, missing: 0 }, "{label} lower left_out");
+            let lower_warnings = mesh_import_feature(lower.as_bytes(), "x.stl").unwrap().warnings;
+
+            let upper = lower.to_uppercase();
+            let mixed = lower
+                .replace("solid", "Solid")
+                .replace("facet normal", "Facet Normal")
+                .replace("outer loop", "Outer Loop")
+                .replace("vertex", "Vertex")
+                .replace("endloop", "EndLoop")
+                .replace("endfacet", "EndFacet");
+
+            for (case, text) in [("upper", upper), ("mixed", mixed)] {
+                let (tris, left_out) = read_stl_counting(text.as_bytes()).unwrap();
+                assert_eq!(tris, lower_tris, "{label} {case} tris");
+                assert_eq!(left_out, lower_left_out, "{label} {case} left_out");
+                let warnings = mesh_import_feature(text.as_bytes(), "x.stl").unwrap().warnings;
+                assert_eq!(warnings, lower_warnings, "{label} {case} warnings");
+                if want_unusable == 0 {
+                    assert!(warnings.is_empty(), "{label} {case}: {warnings:?}");
+                } else {
+                    assert_eq!(warnings.len(), 1, "{label} {case}: {warnings:?}");
+                    assert!(warnings[0].starts_with(&format!("{want_unusable} STL triangle(s) were left out")), "{label} {case}: {warnings:?}");
+                }
+            }
+        }
     }
 
     /// The warning names every reason a triangle is left out, not only the coordinates.
@@ -5683,9 +5802,9 @@ ENDSEC;END-ISO",
         assert_eq!(body.common_face_name, None);
         body.path = vec!["Part".into()];
         body.instance = Some("Part-1".into());
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "without a shared face name, preserve the source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "without a shared face name, preserve the source label");
         body.path.clear();
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "an instance does not replace an unchanged source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "an instance does not replace an unchanged source label");
         // The timeline entry is the root product's name whatever the bodies are called.
         for choice in [StepNames::Auto, StepNames::Solid, StepNames::Product, StepNames::Instance] {
             assert_eq!(step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().name, "Frame");
@@ -5704,6 +5823,43 @@ ENDSEC;END-ISO",
         assert_eq!(StepNames::parse(" Product "), Some(StepNames::Product));
         assert_eq!(StepNames::parse("INSTANCE"), Some(StepNames::Instance));
         assert_eq!(StepNames::parse("label"), None);
+    }
+
+    /// The frame as SolidWorks would write it: automatic names pass over the last feature's name,
+    /// whichever part of the header names the program, and keep a name somebody chose.
+    #[test]
+    fn a_solidworks_files_feature_names_give_way_to_the_parts() {
+        let ours = frame_step();
+        let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
+        assert_ne!(ours, text, "the header names the program");
+        let names = |text: &str, choice| step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().body_names;
+        assert_eq!(names(&text, StepNames::Auto), ["Plate", "Post", "Post"]);
+        assert_eq!(names(&text, StepNames::Solid), ["Cut-Extrude3", "Boss-Extrude1", "Boss-Extrude1"]);
+        let before = |text: &str| names_with_solidworks_features(&step_import_feature(text.as_bytes(), "frame.step").unwrap().import, false);
+        assert_eq!(before(&text), Some(names(&text, StepNames::Solid)));
+        assert_eq!(before(&ours), None);
+        // A name of the user's own stays.
+        let chosen = text.replace("'Cut-Extrude3'", "'Mirror'").replace("'Boss-Extrude1'", "'Fillet gauge 5'");
+        assert_eq!(names(&chosen, StepNames::Auto), ["Mirror", "Fillet gauge 5", "Fillet gauge 5"]);
+        for name in ["Chamfer8", "Fillet1", "Sharp Edges", "Boss-Extrude1", "Cut-Extrude12", "LPattern1[2]", "CirPattern3", " mirror2 "] {
+            assert!(solidworks_feature_name(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "Chamfer",
+            "8",
+            "Shell",
+            "Fillet gauge 5",
+            "Bracket2",
+            "Mirror bracket 2",
+            "Fillet1 left",
+            "LPattern[2]",
+            "Fillet1[a]",
+            "Fillet1[]",
+            "]",
+        ] {
+            assert!(!solidworks_feature_name(name), "{name:?}");
+        }
     }
 
     fn stl_volume(bytes: &[u8]) -> f64 {

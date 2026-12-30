@@ -287,6 +287,25 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
+/// that can't be the asked width out from its edge all along.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RuledNote {
+    /// The edge bends tighter than the strip is wide, so the strip folds over itself.
+    Folds {
+        /// The point of the edge where it bends the tightest.
+        at: Vec3,
+        /// The widest strip that does not fold there.
+        up_to: f64,
+    },
+    /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
+    CrossesItself {
+        /// The middle of the edge.
+        at: Vec3,
+    },
+}
+
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SidePart {
@@ -1237,8 +1256,10 @@ impl PatchSpec {
     }
 }
 
+pub use solidcore_nurbs::loop_bulge::PastLoop;
+
 /// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within `face_tolerance` and ask nothing else).
+/// edges within `face_tolerance` and ask nothing else, but for `past`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the general fill made the face.
@@ -1259,6 +1280,9 @@ pub struct PatchReport {
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
     /// The farthest point from the surface.
     pub point_gap: f64,
+    /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
+    /// loop, where that is worth telling and more than its crown asks for.
+    pub past: Option<PastLoop>,
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
