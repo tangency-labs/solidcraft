@@ -17,7 +17,7 @@ pub use crate::{
 };
 
 /// Not given out: the router has no facade for these, and the app needs none.
-#[allow(unused_imports)]
+#[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::surfaces::{
     as_surface, copy_faces, extend, extrude_sheet, extrude_sheet_whole_curves, fill_closed_shells, loft_sheet, loft_sheet_space_with_rails,
     loft_sheet_with_rails, loft_sheet_with_rails_joined, loft_sheet_with_rails_legacy_sides, morph_surface, offset_faces_joined, patch_edges,

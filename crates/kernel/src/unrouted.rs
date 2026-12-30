@@ -702,7 +702,7 @@ pub fn sew(faces: &[FaceSpec]) -> Result<Body> {
 }
 
 /// [`solidcraft_kernel_solidcore::solid_from_faces`]: a body made from nothing, as [`sew`].
-pub fn solid_from_faces(solid: &faces::Solid) -> Result<Body> {
+pub fn solid_from_faces(solid: &solidcraft_kernel_api::faces::Solid) -> Result<Body> {
     crate::held_kernel::only_solidcore(&[], "solid from faces")?;
     solidcraft_kernel_solidcore::solid_from_faces(solid)
 }

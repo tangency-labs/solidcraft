@@ -15,7 +15,7 @@ pub use crate::{
 };
 
 /// Not given out: the router has no facade for these, and the app needs none.
-#[allow(unused_imports)]
+#[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::ops::{behind_planes_with, half_space_body_sized_with, half_space_part_with, half_space_with, union_apart_with};
 
 use solidcraft_kernel_api::record::Vec3;

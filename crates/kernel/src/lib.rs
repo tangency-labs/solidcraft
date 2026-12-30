@@ -56,16 +56,16 @@ pub use solidcraft_kernel_api::step_export::{
 pub use solidcraft_kernel_solidcore::*;
 
 #[cfg(feature = "backend-loopback")]
-#[allow(unused_imports)]
+#[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::loopback;
 #[cfg(feature = "backend-occt")]
-#[allow(unused_imports)]
+#[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::occt_exchange;
 /// Makers of a body, and the modules of them, that the glob above would hand on past the router:
 /// named here without `pub`, so nothing outside this crate reaches them. The app needs none of
 /// them; one it comes to need gets a facade in `unrouted` (`cargo xtask layers` says which).
 #[cfg(feature = "solidcore")]
-#[allow(unused_imports)]
+#[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::{
     adopt, behind_planes_with, body_from_smlib, build, carried_section, chamfer_max, convex_polyhedron, decode_native_body_with,
     fillet_g2_with_g2_corners, fillet_max, fillet_max_each, foot_blend_body, half_space_body_sized_with, half_space_part_with, half_space_with,
