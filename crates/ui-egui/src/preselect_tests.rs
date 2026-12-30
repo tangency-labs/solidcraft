@@ -2078,6 +2078,31 @@ fn press_pull_on_two_placements_of_a_part_moves_each_face_once() {
     }
 }
 
+/// Both placements of a part and another body, picked in turn, are two bodies (#36833): one feature
+/// each, and one Undo.
+#[test]
+fn press_pull_on_two_placements_and_another_body_makes_two_features() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Block"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.copy", json!({"component": "Block", "translate": [80, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new"})).unwrap();
+    h.settle();
+    h.app.session.selection = [10.0, 50.0, 90.0].map(|x| crate::dialogs::face_sel(&h.app.session, Vec3::new(x, 10.0, 10.0)).unwrap()).to_vec();
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(3);
+    type_distance(&mut h, "3 mm");
+    let (features, undo) = (h.app.session.doc.features.len(), h.app.session.undo.len());
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.preview.error);
+    assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (features + 2, undo + 1));
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let volumes: Vec<f64> = world.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).collect();
+    assert!(volumes.len() == 3 && volumes.iter().all(|v| (v - 5200.0).abs() < 1e-6), "{volumes:?}");
+}
+
 /// A distance that names a parameter as it is typed makes it once, and it drives both bodies (#36833).
 #[test]
 fn a_parameter_typed_for_two_bodies_drives_both() {
@@ -2173,17 +2198,19 @@ fn type_distance(h: &mut crate::scenario::Harness, text: &str) {
 /// the picks made in the window (#20226).
 #[test]
 fn cancel_after_the_picks_switch_press_pull_restores_the_first_selection() {
-    for instead in [false, true] {
+    for back in [false, true] {
         let (mut h, top, other) = press_pull_on_a_top(true);
+        let side = face(&h.app, Vec3::new(0.0, 10.0, 5.0));
         toggle_pick(&mut h, &other, false);
-        if instead {
-            toggle_pick(&mut h, &top, true);
+        if back {
+            toggle_pick(&mut h, &other, true);
+            toggle_pick(&mut h, &side, true);
         }
-        let picked = if instead { vec![other] } else { vec![top.clone(), other] };
+        let picked = vec![top.clone(), if back { side } else { other }];
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.session.selection, vec![top], "instead {instead}");
+        assert_eq!(h.app.session.selection, vec![top], "back {back}");
     }
 }
 
