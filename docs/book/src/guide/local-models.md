@@ -9,8 +9,9 @@ Flatpak on Linux Mint, with Ollama on another computer). Other versions may diff
 
 ## What you need
 
-- Ollama, LM Studio, Rapid-MLX (Apple Silicon Macs), or another OpenAI-compatible
-  server, running on your computer or on another computer SolidCraft can reach.
+- Ollama, LM Studio, Rapid-MLX or dory2-metal (both for Apple Silicon Macs), or another
+  OpenAI-compatible server, running on your computer or on another computer SolidCraft
+  can reach.
 - A model that supports **tool calling**: this lets it ask SolidCraft to read or
   change the design. On Ollama's model page, look for the **tools** tag, or run
   `ollama show <model>` and look for `tools` under capabilities. Tool support alone
@@ -36,8 +37,8 @@ Flatpak on Linux Mint, with Ollama on another computer). Other versions may diff
    **Add agent…**.
 3. Set **Kind** to **API endpoint** and **Protocol** to **OpenAI-compatible API**.
 4. Choose a **Preset**:
-   - **The server is on this computer:** choose Ollama, LM Studio or Rapid-MLX. The
-     preset fills in the base URL, such as `http://localhost:11434/v1` for Ollama.
+   - **The server is on this computer:** choose Ollama, LM Studio, Rapid-MLX or dory2-metal.
+     The preset fills in the base URL, such as `http://localhost:11434/v1` for Ollama.
    - **The server is on another computer:** choose **Custom URL** and enter that
      computer's address, such as `http://192.168.1.50:11434/v1`. The server must accept
      connections from your network; Ollama listens only on its own computer until you

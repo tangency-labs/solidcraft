@@ -1173,7 +1173,19 @@ fn prepare_vertex_join(
         if let Some(analytic) =
             surviving_copy.create_analytic_curve(k, &surviving_copy.natural_interval())?
         {
-            surviving_copy = analytic;
+            // Not upstream (#36787): two arcs of an ellipse whose radii differ by a few 1e-12
+            // (the rim of a wall that leans by a hair) read as a circle there, but are not
+            // one to rounding, and a B-rep's record refuses a circle its own form is off.
+            // Such a curve stays the exact form it was joined as.
+            let is_its_form = match analytic.kind() {
+                crate::curve::curve::CurveKind::Ellipse(e) => {
+                    crate::curve::from_parameters::ellipse_form_is_exact(e)?
+                }
+                _ => true,
+            };
+            if is_its_form {
+                surviving_copy = analytic;
+            }
         }
         // Not upstream (#30988): between curves, where a piece is not straight, a joined curve
         // that is would have dropped it (the B-spline join's line test, made at the gap, takes
@@ -3584,11 +3596,11 @@ pub(crate) fn stitch_and_orient_one_solid(
 /// edge the stitch joined (it holds more edge uses than before, or is new with two or more)
 /// covers its UV trims after the orientation, on the trims the B-rep ends with
 /// ([`crate::topology::edgeuse::p3::cover_joined_trims`], #20373).
-struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
+pub(super) struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
 
 impl StitchRaises {
     /// The tolerance and the number of edge uses of every edge of `b`.
-    fn before(b: &Brep) -> Self {
+    pub(super) fn before(b: &Brep) -> Self {
         Self(
             b.edges()
                 .iter()
@@ -3602,7 +3614,7 @@ impl StitchRaises {
     /// the B-rep's edge order: an edge the join raised (`UpdateObjectTolerance`) but no face
     /// bound did covers its trims nowhere else, and one a face bound raised covered them on
     /// the trims before the orientation; covering again only raises where a trim needs it.
-    fn joined(&self, b: &Brep) -> Vec<EdgeId> {
+    pub(super) fn joined(&self, b: &Brep) -> Vec<EdgeId> {
         b.edges()
             .iter()
             .filter(|(e, rec)| match self.0.get(e) {

@@ -11,7 +11,7 @@
 //! catalogs. Each line is its own paragraph and takes its direction from its first strong
 //! character, so English text comes back unchanged. The layout itself stays left to right, and
 //! text egui wraps onto several lines keeps the order of the whole string, so long right-to-left
-//! messages are best kept to one line or split with `\n`.
+//! messages are best kept to one line, split with `\n` or wrapped by [`first_line`].
 
 use std::borrow::Cow;
 
@@ -86,6 +86,26 @@ pub fn visual_template(text: &str) -> Cow<'_, str> {
     }
     marked.push_str(rest);
     Cow::Owned(visual(&marked).into_owned())
+}
+
+/// The first line that right-to-left `text`, in display order (see [`visual`]), wraps to, and the
+/// text left for the next ones. Such text reads from its right end, so a line takes the words at
+/// the end of the string: as many as `fits` takes, one at least. It breaks at spaces and after `/`.
+pub fn first_line(text: &str, fits: impl Fn(&str) -> bool) -> (&str, &str) {
+    let text = text.trim();
+    let breaks = text.char_indices().filter(|(_, c)| c.is_whitespace() || *c == '/').map(|(at, c)| at + c.len_utf8());
+    let mut start = text.len();
+    for cut in std::iter::once(0).chain(breaks).collect::<Vec<_>>().into_iter().rev() {
+        if cut >= start {
+            continue;
+        }
+        if start < text.len() && !fits(text.get(cut..).unwrap_or_default().trim()) {
+            break;
+        }
+        start = cut;
+    }
+    let (rest, first) = text.split_at(start);
+    (first.trim(), rest.trim())
 }
 
 fn visual_line(line: &str, output: &mut String) {
@@ -176,6 +196,28 @@ mod tests {
         assert_eq!(visual("\nשלום עולם\n\nworld\n"), "\nעולם שלום\n\nworld\n");
         assert_eq!(visual_template("שלום\n\n{count}"), "שלום\n\n{count}");
         assert_eq!(screen_order("\n\n"), "\n\n");
+    }
+
+    /// Wrapped at any width, the lines from the top down hold every word once in reading order, and
+    /// each fits or is a single word.
+    #[test]
+    fn wrapped_lines_keep_the_reading_order_at_any_width() {
+        for logical in ["אחת שתיים שלוש ארבע חמש שש", "العمق 20.5 مم أقل من الحد", "שלום", ""] {
+            let shown = visual(logical);
+            for width in 0..=logical.chars().count() + 1 {
+                let fits = |line: &str| line.chars().count() <= width;
+                let (mut rest, mut read) = (&*shown, Vec::new());
+                while !rest.is_empty() {
+                    let (line, left) = first_line(rest, fits);
+                    assert!(!line.is_empty() && left.len() < rest.len(), "{logical} at {width}: no line taken");
+                    assert!(fits(line) || !line.contains(' '), "{logical} at {width}: {line}");
+                    read.extend(line.split(' ').rev());
+                    rest = left;
+                }
+                assert_eq!(read, logical.split_whitespace().collect::<Vec<_>>(), "{logical} at {width}");
+            }
+        }
+        assert_eq!(first_line("ב/א", |_| false), ("א", "ב/"));
     }
 
     #[test]
