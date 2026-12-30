@@ -1244,11 +1244,17 @@ pub trait OffsetExecutive<O> {
     fn note_closed_edgeuse(&mut self, original: O, point: Point3) {
         let _ = (original, point);
     }
-    /// Not upstream (tangency-labs/solidcore#3411): whether [`Self::note_closed_edgeuse`] was
-    /// called for `original` in an inset; `false` unless the adapter says so.
-    fn closes_in_inset(&self, original: O) -> bool {
+    /// Not upstream (tangency-labs/solidcore#3411): the point [`Self::note_closed_edgeuse`]
+    /// noted for `original` in an inset; `None` unless the adapter says so.
+    fn closes_in_inset(&self, original: O) -> Option<Point3> {
         let _ = original;
-        false
+        None
+    }
+    /// Not upstream (tangency-labs/solidcore#3411): in an inset, `original`'s edge does not
+    /// close after all: what [`Self::note_closed_edgeuse`] noted for it is dropped. The default
+    /// ignores it.
+    fn forget_closed_in_inset(&mut self, original: O) {
+        let _ = original;
     }
     /// `GetCreateExtendedSurface(pBase, rUVDomainOfOffset, rpExtSurface)`: the extension
     /// of `base` cached by the executive (`m_vSurfExtSurf`), created on a miss by
@@ -8947,8 +8953,10 @@ impl OffsetGeometryCreation {
             // (#26099) the distance from the base vertex of the nearest candidate passed over
             // as the first trim point again
             let mut again_dist = BIG_DOUBLE;
-            // (tangency-labs/solidcore#3411) the candidates at the first trim point itself
+            // (tangency-labs/solidcore#3411) the candidates at the first trim point itself, and
+            // those anywhere else
             let mut again_at = Vec::new();
+            let mut elsewhere_at = Vec::new();
             // (not upstream, #29948) the first trim point, for a closed edge
             let first_point = if closed_second {
                 Some(curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?)
@@ -8985,8 +8993,12 @@ impl OffsetGeometryCreation {
                     if open_second && dist_moved < again_dist && (at_first(t)? || first_again(t)?) {
                         again_dist = dist_moved;
                     }
-                    if corner_ends_count && open_second && at_first(t)? {
-                        again_at.push(ix);
+                    if corner_ends_count && open_second {
+                        if at_first(t)? {
+                            again_at.push(ix);
+                        } else if !first_again(t)? {
+                            elsewhere_at.push(ix);
+                        }
                     }
                     if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
@@ -9015,8 +9027,9 @@ impl OffsetGeometryCreation {
             let within = |ranges: &[(usize, usize)], ix: usize| {
                 ranges.iter().any(|&(lo, hi)| lo <= ix && ix < hi)
             };
+            let is_cut = |ix: usize| within(&corner_ends, ix) || within(&face_solutions, ix);
             let at_corner = found_at.is_some_and(|ix| within(&corner_ends, ix));
-            let mut cut = at_corner || found_at.is_some_and(|ix| within(&face_solutions, ix));
+            let mut cut = found_at.is_some_and(is_cut);
             if let Some(corner) = from_corner.get_mut(i) {
                 *corner = at_corner;
             }
@@ -9028,7 +9041,10 @@ impl OffsetGeometryCreation {
             let closes = |ix: usize| {
                 within(&corner_ends, ix) || from_corner[0] && within(&face_solutions, ix)
             };
-            if cuts == [true, false] && !cut && again_at.into_iter().any(closes) {
+            if cuts == [true, false]
+                && !elsewhere_at.into_iter().any(is_cut)
+                && again_at.into_iter().any(closes)
+            {
                 let point = curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?;
                 executive.note_closed_edgeuse(base_edgeuse, point);
                 return Ok(None);
@@ -9334,8 +9350,9 @@ impl OffsetGeometryCreation {
         let short = trim_ivl.length() <= scaled_zero;
         // Not upstream (tangency-labs/solidcore#3411): two ends given by neighbours' offsets,
         // one of them a mated neighbour's own, no farther apart than the gap the edges beside it
-        // may leave in both its loops for the merge to close: the edge closes there
-        if cuts == [true, true] && from_corner != [false, false] {
+        // may leave in both its loops for the merge to close: the edge closes there. An arc
+        // across a closed curve's seam is no interval of this curve, and is left as it is
+        if cuts == [true, true] && from_corner != [false, false] && !across_seam {
             let same_tol = self.gap_without(brep, [Some(base_edgeuse), other_base_edgeuse])?;
             let curve = curve_of(brep, curve_3d)?;
             if short || curve.is_degenerate(k, same_tol, Some(&trim_ivl))? {
@@ -9370,7 +9387,8 @@ impl OffsetGeometryCreation {
     /// `uses`, its use on each of its faces, may leave in every loop it is in: ten times the
     /// larger tolerance of the two edges beside it there, the gap `close_loop_gaps` leaves for
     /// the merge to close. Its own tolerance says nothing of that gap: an edge that joins two
-    /// pieces of a round loosely can have one as large as the edge is long.
+    /// pieces of a round loosely can have one as large as the edge is long. No wider than ten of
+    /// its own either, past which it is not squeezed out (`squeeze_closed_inset_edges`).
     ///
     /// # Errors
     ///
@@ -9382,6 +9400,11 @@ impl OffsetGeometryCreation {
     ) -> Result<f64> {
         let mut gap = BIG_DOUBLE;
         for eu in uses.into_iter().flatten() {
+            let own = brep
+                .edgeuse_edge(eu)?
+                .ok_or(dangling("edge use without edge"))?;
+            let own = max2(self.this_approx_tol_3d, brep.edge_tolerance(own)?);
+            gap = min2(gap, 10.0 * own);
             let mut tolerance = self.this_approx_tol_3d;
             for beside in [brep.edgeuse_cw(eu)?, brep.edgeuse_ccw(eu)?] {
                 let beside = beside.ok_or(dangling("edge use without neighbour"))?;
@@ -12428,6 +12451,10 @@ impl OffsetGeometryCreation {
         // (#22792) the branches that reach a material boundary through a seam that disappears
         let mut periodic_claims: Vec<PeriodicClaim<O>> = Vec::new();
 
+        // (tangency-labs/solidcore#3411) an earlier try, before its neighbours were mated, says
+        // nothing of this one
+        executive.forget_closed_in_inset(edgeuse);
+
         // for every intersection solution
         for ii in 0..curves_3d.len() {
             let c3 = *curves_3d.get(ii).ok_or(dangling("curve index"))?;
@@ -12759,9 +12786,22 @@ impl OffsetGeometryCreation {
 
         // Not upstream (tangency-labs/solidcore#3411): the edge closes on one of the curves,
         // where its neighbours' offsets end it. Another curve the two faces meet in (a plane
-        // through a cylinder meets it in two lines) is not its offset, whatever trims it
-        if executive.closes_in_inset(edgeuse) {
-            min_curve = None;
+        // through a cylinder meets it in two lines) can be trimmed too: as between two curves,
+        // one whose ends neighbours give comes first, then the one nearer the edge's middle
+        if let Some(point) = executive.closes_in_inset(edgeuse) {
+            let nearer = match &min_curve {
+                Some((c3, _, _)) if dropped_vertices.is_empty() => {
+                    let middle =
+                        edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?;
+                    let on = curve_of(brep, *c3)?.evaluate_point(k, trim_ivl.evaluate(0.5))?;
+                    distance(on, middle) < distance(point, middle)
+                }
+                _ => false,
+            };
+            if !nearer {
+                return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
+            }
+            executive.forget_closed_in_inset(edgeuse);
         }
 
         // Error Exit - no XSectCurve found: no curve was cut at the edge's ends
