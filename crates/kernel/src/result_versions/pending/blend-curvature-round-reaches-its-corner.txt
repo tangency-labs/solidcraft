@@ -1,0 +1,1 @@
+blend: a curvature-continuous round that turns an outside corner is traced as far as the corner, so it builds at half its edge's length and more, where it was refused

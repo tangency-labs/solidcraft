@@ -442,6 +442,18 @@ impl RailRailSolvers<'_> {
         }
     }
 
+    /// Whether solver `i` rolls a round of the G^n section, which is traced between planes too:
+    /// the exact classes (`c3_exact_by_class`) hold none.
+    fn traces_a_section(&self, i: usize) -> bool {
+        let solver = match self {
+            Self::Indexed(solvers) => solvers.get(i),
+            Self::Live(solvers) => solvers.get(i).map(|(_, ops)| ops.solver()),
+        };
+        solver
+            .and_then(FilletSolver::fillet_surface_generator)
+            .is_some_and(|g| g.continuity().is_some())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rail_rail_intersect(
         &mut self,
@@ -4753,9 +4765,12 @@ impl FilletBrep {
         // notch of 32.5 degrees crosses 0.69 behind the vertex, and found no crossing on a wall
         // kept as a B-spline whose first edge is 0.75 long). Each round's reach along its edge is
         // raised to twice the crossing's distance, as its reach across the edge is twice its
-        // rail's. Not between planes: their crossing is solved without bounds, at every size, and
-        // their rounds are not traced.
-        let bounded = !(solvers.planar(s1, OP)? && solvers.planar(s2, OP)?);
+        // rail's. Not between planes, whose crossing is solved without bounds, at every size, and
+        // whose rounds are not traced, but for the curvature rounds: those are, and ended a trace
+        // short of a crossing half the edge's length or more behind the vertex.
+        let bounded = !(solvers.planar(s1, OP)? && solvers.planar(s2, OP)?)
+            || solvers.traces_a_section(s1)
+            || solvers.traces_a_section(s2);
         let behind = if bounded {
             let common = face_surface(target, face, OP)?;
             ignored(rails_at_vertex(

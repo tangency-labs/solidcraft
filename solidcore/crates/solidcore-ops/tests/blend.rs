@@ -43246,6 +43246,78 @@ fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
     }
 }
 
+/// Curvature rounds that go round an outside corner cross one radius behind it, past the end of
+/// each edge. Their traces ran on by half the faces' length only, and a round of half the edge's
+/// length or more was refused ("Fillet Surface Computation Failure"); the circular round, which is
+/// not traced between planes, built.
+///
+/// The section takes the area the ball's circle does, `A = (1 - pi / 4) r^2`, and has its centroid
+/// `c` from the wall, `c / r` the same at every radius. Round the foot of a square boss of side
+/// `a` the mitred bands add `A (4 a + 8 c)`: one small round gives `c / r`, and so the volume of
+/// every larger one. Round a slot's mouth, open at one side, the corners' parts cancel and the
+/// curvature round takes off what the circular one does.
+#[test]
+fn curvature_rounds_turn_an_outside_corner_at_any_radius() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let run = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let change = |b: Body, edges: &[[f64; 3]], kind, r: f64| {
+        let before = volume(&b);
+        let edges: Vec<_> = edges.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, kind, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} of {r}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{kind:?} of {r}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{kind:?} of {r}");
+        volume(&b) - before
+    };
+    let area = 1.0 - 0.25 * PI;
+    let foot = |r: f64| {
+        let part = run(
+            make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap(),
+            make_box([-8.0, -8.0, 10.0], [16.0, 16.0, 15.0]).unwrap(),
+            Union,
+        );
+        let at = [
+            [1.0, -8.0, 10.0],
+            [1.0, 8.0, 10.0],
+            [-8.0, 1.0, 10.0],
+            [8.0, 1.0, 10.0],
+        ];
+        change(part, &at, Blend::Curvature, r)
+    };
+    let c = (foot(5.0) / (area * 25.0) - 64.0) / 40.0;
+    assert!(c > 0.2 && c < 0.2234, "{c}: near the circle's 0.22340 r");
+    for r in [8.0, 8.1, 11.0] {
+        let (made, want) = (foot(r), area * r * r * (64.0 + 8.0 * c * r));
+        assert!((made - want).abs() < 1e-6 * want, "{r}: {made} for {want}");
+    }
+    let mouth = |kind, r| {
+        let part = run(
+            make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+            make_box([15.0, -1.0, 10.0], [10.0, 11.0, 11.0]).unwrap(),
+            Subtract,
+        );
+        let at = [
+            [5.0, 0.0, 20.0],
+            [35.0, 0.0, 20.0],
+            [15.0, 4.0, 20.0],
+            [25.0, 4.0, 20.0],
+            [21.0, 10.0, 20.0],
+        ];
+        change(part, &at, kind, r)
+    };
+    for r in [5.0, 6.0] {
+        let (made, want) = (mouth(Blend::Curvature, r), mouth(Blend::Round, r));
+        assert!(
+            (made - want).abs() < 1e-6 * want.abs(),
+            "{r}: {made} for {want}"
+        );
+    }
+}
+
 /// [`stepped_block`] with a boss of radius 0.5 and `height` on its floor, its axis 1 from the
 /// wall.
 fn short_boss(height: f64) -> Body {
