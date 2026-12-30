@@ -9,13 +9,13 @@
 use solidcore::blend::fill_to_mitre::{self as kernel, FillToMitre};
 use solidcore::error::ErrorKind;
 use solidcore::geom::attribute::{Attribute, Behavior};
-use solidcore::{Brep, EdgeId, EntityRef, Point3};
+use solidcore::{Brep, EdgeId, EntityRef, Kernel, Point3};
 
 use super::fill_past_flat::copied;
 use super::wall_carried_down::prism;
 use super::{
-    blend_expect, done, edge_end_points, tag_step_end_faces, take_step_end_faces, BlendOptions,
-    Blended, TurnMade, HIDDEN_ID,
+    blend_expect, done, edge_point, tag_step_end_faces, take_step_end_faces, BlendOptions, Blended,
+    TurnMade, HIDDEN_ID,
 };
 use crate::boolean::boolean_with;
 use crate::error::OpeningAtEnd;
@@ -289,7 +289,7 @@ fn opening_at_end(
             .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         match picked(&all, edges) {
             Some(picked) => {
-                let middles = middles_of(b, &picked)?;
+                let middles = middles_of(k, b, &picked)?;
                 let ends = kernel::openings_at_ends(k, b, &picked, &each)?;
                 Ok(Some((ends, middles)))
             }
@@ -309,17 +309,9 @@ fn opening_at_end(
     Ok(None)
 }
 
-/// The middle of each of `edges`, a straight edge's, where it has two ends.
-fn middles_of(b: &Brep, edges: &[EdgeId]) -> solidcore::Result<Vec<Option<[f64; 3]>>> {
-    edges
-        .iter()
-        .map(|&e| {
-            Ok(edge_end_points(b, e)?.map(|[p, q]| {
-                let mid = p + (q - p) * 0.5;
-                [mid.x, mid.y, mid.z]
-            }))
-        })
-        .collect()
+/// The middle of each of `edges`, where its curve can be read ([`edge_point`]).
+fn middles_of(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> solidcore::Result<Vec<Option<[f64; 3]>>> {
+    edges.iter().map(|&e| edge_point(k, b, e)).collect()
 }
 
 /// The points of `rims`, as a body's points are asked.
@@ -408,7 +400,7 @@ fn plan_on_copy(
             .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         match picked(&all, edges) {
             Some(picked) => {
-                let middles = middles_of(b, &picked)?;
+                let middles = middles_of(k, b, &picked)?;
                 Ok(Some((kernel::plan(k, b, &picked, each)?, middles)))
             }
             None => Ok(None),
