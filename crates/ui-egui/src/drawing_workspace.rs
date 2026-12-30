@@ -2549,6 +2549,93 @@ mod tests {
         assert_eq!(h.app.session.doc.drawings.len(), 2);
     }
 
+    /// The Drawing browser lists every drawing of the design in its order (#37114): the open one with
+    /// its sheets, the others by name; a click on one opens it, from the setup page too.
+    #[test]
+    fn the_browser_lists_every_drawing_and_a_click_opens_one() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h);
+        for name in ["Second", "Third"] {
+            h.app.run("drawing.create", serde_json::json!({ "name": name })).unwrap();
+        }
+        let encode = solidcraft_engine::doc::ids::encode;
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), 3);
+        let row = |id: u64| format!("drawing:browser:{}", encode(id));
+        // The drawings' rows and the open one's sheet rows, from the top down.
+        let listed = |h: &mut Harness| {
+            h.frames(3);
+            let mut known: Vec<(String, String)> = Vec::new();
+            for drawing in &h.app.session.doc.drawings {
+                known.push((row(drawing.id), row(drawing.id)));
+                known.extend(
+                    drawing.sheets.iter().map(|s| (format!("drawing:browser:sheet:{}", encode(s.id)), format!("sheet of {}", row(drawing.id)))),
+                );
+            }
+            let mut seen: Vec<(f32, String)> = crate::scenario::handles("drawing:browser:")
+                .into_iter()
+                .filter_map(|(name, at)| known.iter().find(|(key, _)| *key == name).map(|(_, what)| (at.y, what.clone())))
+                .collect();
+            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+            seen.into_iter().map(|(_, what)| what).collect::<Vec<_>>()
+        };
+        for open in [ids[0], ids[2], ids[1]] {
+            h.frames(3);
+            h.step(&serde_json::json!({"click":{"handle":row(open)}})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.session.open_drawing, Some(open), "a click on its row opens the drawing");
+            let wanted: Vec<String> =
+                ids.iter().flat_map(|id| std::iter::once(row(*id)).chain((*id == open).then(|| format!("sheet of {}", row(open))))).collect();
+            assert_eq!(listed(&mut h), wanted, "in the design's order, with the sheets of the open one");
+        }
+        new_drawing(&mut h.app);
+        assert_eq!(listed(&mut h), ids.iter().map(|id| row(*id)).collect::<Vec<_>>(), "no sheets while the setup page shows");
+        h.step(&serde_json::json!({"click":{"handle":row(ids[2])}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.open_drawing, Some(ids[2]));
+        assert!(left_for_new(&h.app).is_none(), "the setup page is left");
+    }
+
+    /// A double-click on another drawing's row only opens the drawing (#37114): the first click
+    /// takes the rows of the drawing left away, and the second falls on a row of the one opened.
+    #[test]
+    fn a_double_click_on_a_drawing_row_opens_no_view_of_it() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h);
+        for name in ["Second", "Third"] {
+            h.app.run("drawing.create", serde_json::json!({ "name": name })).unwrap();
+            h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        }
+        let ids: Vec<u64> = h.app.session.doc.drawings.iter().map(|d| d.id).collect();
+        // The design keeps its drawings by name, so the open one is the first by its place in the list.
+        for (id, clicks) in [(ids[1], 2), (ids[2], 2), (ids[1], 3), (ids[2], 3)] {
+            open_drawing(&mut h.app, ids[0]);
+            // Long enough that no click before counts with these.
+            h.frames(30);
+            let at = |id: u64| {
+                let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(id));
+                crate::scenario::handles(&row).into_iter().find(|(name, _)| *name == row).unwrap().1
+            };
+            let (open, at) = (at(ids[0]), at(id));
+            // Two clicks at one place, a few frames apart as a hand's are, so that the second meets
+            // the rows of the drawing the first one opened.
+            let (pos, button, modifiers) = (egui::pos2(at.x, at.y), egui::PointerButton::Primary, egui::Modifiers::NONE);
+            // With a click on the open drawing's row just before them, the second counts as a third.
+            for click in (0..clicks).rev() {
+                let pos = if click == 2 { egui::pos2(open.x, open.y) } else { pos };
+                h.app.synthetic.extend((0..4).map(|_| egui::Event::PointerMoved(pos)));
+                h.app.synthetic.extend([true, false].map(|pressed| egui::Event::PointerButton { pos, button, pressed, modifiers }));
+            }
+            h.settle();
+            h.frames(4);
+            let met = crate::scenario::handles("drawing:browser:sheet:").into_iter().any(|(name, on)| name.contains(":view:") && on.y == at.y);
+            assert!(met, "the second click fell on a view's row");
+            assert_eq!(h.app.session.open_drawing, Some(id));
+            assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+            assert_eq!(h.app.drawing_workspace.options, None, "no Edit View");
+        }
+    }
+
     /// A sheet sketch being edited never holds Design: the model's commands and sketch tools work on
     /// the model there, a model command ends the sheet sketch as Finish would, and undo takes the
     /// model's steps.
@@ -4770,6 +4857,67 @@ mod tests {
         assert!(close(stored(&h), (0.254, 0.0508)), "{:?}", stored(&h));
     }
 
+    /// #39134: the panel of a dimension that shows its sketch dimension's fit shows that fit and says
+    /// where it is changed. Its rows take no click, and OK on another field sets no tolerance of its own.
+    #[test]
+    fn the_dimension_panel_shows_a_sketch_dimensions_fit_and_leaves_it_to_the_sketch() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        for (id, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Disc"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+            ("sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Disc", "distance": 5})),
+        ] {
+            h.app.run(id, params).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let view = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [120, 120]});
+        let view = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
+        let made = h.app.run("drawing.dimension.from_model", json!({"view": view, "sketch": "Disc"})).unwrap();
+        let id = ids::decode(made["added"][0]["dimension"].as_str().unwrap()).unwrap();
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        for text in ["H7", "Set on the sketch dimension. Change it in the sketch."] {
+            h.step(&json!({"expect": {"shown": text}})).unwrap();
+        }
+        h.step(&json!({"widget": "Normal", "near": "Role"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"expect": {"not_shown": "Basic"}})).unwrap();
+
+        h.step(&json!({"widget": "2", "near": "Decimals"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "3"})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+        assert!(dimension.decimals == 3 && dimension.own().is_plain(), "{dimension:?}");
+
+        // Moved to the disc's other rim with the panel open, it follows the sketch no more. The fit
+        // shown until then isn't left in the fields for OK to save; the decimals picked are.
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        h.step(&json!({"expect": {"shown": "H7"}})).unwrap();
+        h.step(&json!({"widget": "3", "near": "Decimals"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "4"})).unwrap();
+        h.frames(2);
+        let onto = json!({"dimension": ids::encode(id), "slot": "edge", "pick": {"edge": [0, 10, 5]}});
+        h.app.run("drawing.dimension.attach", onto).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.drawing("test").unwrap().dimension(id).unwrap().tolerance_from, None);
+        h.step(&json!({"expect": {"not_shown": "Set on the sketch dimension. Change it in the sketch."}})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+        assert!(dimension.decimals == 4 && dimension.own().is_plain(), "{dimension:?}");
+    }
+
     /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and
     /// the status line says so.
     #[test]
@@ -5757,6 +5905,71 @@ mod tests {
         assert_eq!(direction, ViewDirection::rotated(NamedView::IsoFrontLeft, 90.0));
         let projected = drawing.views.iter().find(|view| view.kind.parent() == Some(base.id)).unwrap();
         assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
+    }
+
+    /// The Base View panel's Saved view list places a view along one of the design's named views. An
+    /// Orientation button takes over from it again, before the view is placed and after.
+    #[test]
+    fn base_view_placement_offers_the_designs_named_views() {
+        use cad_geom::det::DetMath;
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.3, "distance": 100});
+        h.app.run("view.save", json!({"name": "Detail", "camera": camera})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"button:drawing.view.base.planned"}})).unwrap();
+        h.frames(6);
+        let asked = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            h.app.drawing_workspace.placement.as_ref().unwrap().request(drawing).unwrap()["view"].clone()
+        };
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        let choose = |h: &mut Harness| {
+            h.step(&json!({"click":{"handle":"drawing:placement:saved_view"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"Detail"})).unwrap();
+            h.frames(3);
+        };
+        choose(&mut h);
+        assert_eq!(asked(&h), json!({"saved": "Detail"}));
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "a named view has no angle to give");
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(asked(&h), json!("top"), "an Orientation button replaces the named view");
+        choose(&mut h);
+
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let at = [paper.left() + paper.width() * 0.35, paper.center().y];
+        h.step(&json!({"move":at})).unwrap();
+        h.step(&json!({"click":at})).unwrap();
+        h.frames(4);
+        let placed = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            assert_eq!(drawing.views.len(), 1);
+            let ViewKind::Base { view, .. } = drawing.views[0].kind else { panic!("a base view") };
+            view
+        };
+        let ViewDirection::Looking(looking) = placed(&h) else { panic!("the named view's own direction") };
+        // Yaw 0.5, pitch 0.3: the line of sight, from the orbit camera's definition.
+        let sight = [0.5_f64.det_sin() * 0.3_f64.det_cos(), 0.5_f64.det_cos() * 0.3_f64.det_cos(), -0.3_f64.det_sin()];
+        assert!(looking.direction.iter().zip(sight).all(|(a, b)| (a - b).abs() < 1e-9), "{looking:?}");
+        h.app.run("view.delete", json!({"view": "Detail"})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("drawing:placement:angle:90").is_none(), "the placed view keeps its own direction");
+        assert_eq!(placed(&h), ViewDirection::Looking(looking));
+        click(&mut h, "drawing:placement:orientation:top");
+        assert_eq!(placed(&h), ViewDirection::Named(NamedView::Top), "the button turns the view just placed");
     }
 
     /// Sheet Settings sets the scale the sheet's views follow. Edit View shows a view that follows it
