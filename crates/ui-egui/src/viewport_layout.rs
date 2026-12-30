@@ -113,7 +113,8 @@ impl Layout {
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, position, corner, navigation, true)
+        let extent = super::viewport::navigator_extent(style, viewport.size());
+        Self::host_with_axis_at(viewport, usable, extent, position, corner, navigation, true)
     }
 
     #[cfg(test)]
@@ -125,19 +126,20 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, show_axis)
+        let extent = super::viewport::navigator_extent(style, viewport.size());
+        Self::host_with_axis_at(viewport, usable, extent, crate::prefs::NavigatorPosition::TopRight, corner, navigation, show_axis)
     }
 
     pub(crate) fn host_with_axis_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
+        extent: f32,
         position: crate::prefs::NavigatorPosition,
         corner: egui::Vec2,
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, position, corner, navigation, show_axis, None)
+        Self::host_impl(viewport, usable, extent, position, corner, navigation, show_axis, None)
     }
 
     #[cfg(test)]
@@ -149,26 +151,27 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_with_retained_confirm_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, confirm, navigation, show_axis)
+        let extent = super::viewport::navigator_extent(style, viewport.size());
+        Self::host_with_retained_confirm_at(viewport, usable, extent, crate::prefs::NavigatorPosition::TopRight, confirm, navigation, show_axis)
     }
 
     pub(crate) fn host_with_retained_confirm_at(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
+        extent: f32,
         position: crate::prefs::NavigatorPosition,
         confirm: Rect,
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, position, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+        Self::host_impl(viewport, usable, extent, position, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn host_impl(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
-        style: crate::prefs::NavigatorStyle,
+        extent: f32,
         position: crate::prefs::NavigatorPosition,
         corner: egui::Vec2,
         navigation: Rect,
@@ -206,7 +209,6 @@ impl Layout {
             obstacles.push(logical_rect(confirm));
         }
         let before_axis = resolve_usable_region(usable.domain, &obstacles).ok();
-        let extent = super::viewport::axis_view_size(style);
         let preferred_center = match position {
             NavigatorPosition::TopLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.top() + extent / 2.0 + clearance },
             NavigatorPosition::TopRight => Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
@@ -346,7 +348,7 @@ impl Layout {
             }
         };
         let confirm = below_bar(confirm);
-        let axis_size = super::viewport::axis_view_size(style);
+        let axis_size = super::viewport::navigator_extent(style, available.size());
         let axis_left = |size| if position.is_left() { available.left() } else { available.right() - size };
         let axis_view = if position.is_top() {
             // The axis view starts below the pair while it shares the top right corner.

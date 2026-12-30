@@ -1320,7 +1320,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.dialogInput` | `index` | what clicking an input's Select chip does: picks go to that input |
 | `ui.at` | `world: [x,y,z]` \| `sketch: [x,y]` \| `plane: "XY"` \| `axis: "Z"` \| `dimension: "d1"` (its value text) \| `handle: "arrow"` (a manipulator handle, see `scenario::publish_handle`) | the screen point (a scenario step's target; see `crates/ui-egui/src/scenario.rs`) |
 | `ui.pick` | `pixels?: [[x,y]…]`, `rays?: [{origin, dir}…]`, `frame?: "window"\|"model"`, `width?`, `height?`, `edges?` (default true), `edge_px?` (default 6), `all?`, `include_ghosted?`, `bodies?: [names]` | read-only geometry under each pixel or ray (#6304): one entry per input, `null` where nothing is hit — body, face index, exact world `point` and outward `normal`, `depth`, `occurrence`/`component` for placed parts, `edge`/`vertex` within `edge_px` of a pixel, `section_cap: true` and the `section_plane` (its id in `inspect.section`) on a cut face. `window` pixels are physical pixels of a window screenshot; `model` pixels are pixels of a `ui.render` of `width`×`height` (default 960×600), without needing a window screenshot. Both pixel frames require the app's control channel; they are unavailable through `solidcraft-cli mcp --headless`. As `view.pick` through `engine.execute`/`engine.batch` when connected to the app. Without the app (`solidcraft-cli exec`, `run`, `mcp --headless`) the engine's `view.pick` answers `rays` (and `all`) with the same fields, decided on the bodies' exact faces, edges and vertices (`edge`/`vertex` name the one a ray passes through), and refuses `pixels`. `bodies` picks among those bodies only, in the app and headless alike (a name that is no body is refused, `[]` meets none). See `crates/ui-egui/src/view_pick.rs` and `crates/engine/src/cmd/view_pick.rs` |
-| `ui.handles` | `prefix?` | the handles drawn last frame, `[{name, x, y}]`: toolbar buttons and drop-down items `toolbar:<command id>` (the button alone: `button:<command id>`; a drop-down row: `dropdown:<command id>`, highlighted `dropdown_hot:<command id>`, its ⋯ menu button `dropdown_more:<command id>`, a grid icon's pin `dropdown_pin:<command id>`; Customize Toolbar's check boxes `customize:<command id>`), ribbon tabs `tab:<name>` (MODEL, SURFACE, ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW, SHEET METAL, WELDMENTS; contextual SKETCH; workspace RENDER), the toolbar menu button `ribbon:add_tab`, the hint when every tab is hidden `ribbon:tabs_hidden`, Preferences tab check boxes `prefs:toolbar_tab:<NAME>`, panel labels `panel:<tab>:<panel>` (also `ribbon:section:<TAB>:<SECTION>`), document overflow list `tab:overflow`, workspace column `ribbon:workspace`, command-search launcher `ribbon:search`, browser rows `row:<label>`, where each row's depth puts it `indent:<label>`, and fold arrows `fold:<label>` (a Section Analysis plane's row is `row:Section <id>` and its eye `eye:Section <id>`, by its `inspect.section` id, in every language), manipulator handles; signed-axis tips `axis_view:z`, `axis_view:-y`; the custom navigator's controls `navigator:control:home` (and other actions); Preferences navigator picker `prefs:navigator`, options `prefs:navigator:Signed axes` and `prefs:navigator:Custom`; in the Motion Study dialog, where the chart puts its first and last step `motion:chart_start` and `motion:chart_end`, the Check collisions button `motion:check` and each collision found `motion:collision:<n>`; with Placement handles on, the move marker of an open placement dialog `<tool>:position` and its ring `<tool>:rotate` (`rest`, `boss`, `snap_fit`, `emboss`; `primitive:position` for Box, Cylinder, Cone, Sphere, Torus and Coil, which have no ring); with `hole_moves` on, a Single hole's markers `hole:<n>`; with Review on (`view.review`), Mark this `review:mark`, each pin `review:pin:<n>`, the list's rows `review:row:<n>`, filters `review:filter:<all|open|done|rejected>`, eye `review:eye` and close `review:close`, and the card's note `review:note`, `review:add`, `review:cancel`, `review:reply`, `review:send`, `review:go_there`, `review:select`, `review:screenshot`, `review:attach`, `review:resolve`, `review:reject`, `review:reopen` and `review:delete` |
+| `ui.handles` | `prefix?` | the handles drawn last frame, `[{name, x, y}]`: toolbar buttons and drop-down items `toolbar:<command id>` (the button alone: `button:<command id>`; a drop-down row: `dropdown:<command id>`, highlighted `dropdown_hot:<command id>`, its ⋯ menu button `dropdown_more:<command id>`, a grid icon's pin `dropdown_pin:<command id>`; Customize Toolbar's check boxes `customize:<command id>`), ribbon tabs `tab:<name>` (MODEL, SURFACE, ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW, SHEET METAL, WELDMENTS; contextual SKETCH; workspace RENDER), the toolbar menu button `ribbon:add_tab`, the hint when every tab is hidden `ribbon:tabs_hidden`, Preferences tab check boxes `prefs:toolbar_tab:<NAME>`, panel labels `panel:<tab>:<panel>` (also `ribbon:section:<TAB>:<SECTION>`), document overflow list `tab:overflow`, workspace column `ribbon:workspace`, command-search launcher `ribbon:search`, browser rows `row:<label>`, where each row's depth puts it `indent:<label>`, and fold arrows `fold:<label>` (a Section Analysis plane's row is `row:Section <id>` and its eye `eye:Section <id>`, by its `inspect.section` id, in every language), manipulator handles; signed-axis tips `axis_view:z`, `axis_view:-y`; visible cube faces `view_cube:top`, edges `view_cube:edge:front:right` and corners `view_cube:corner:front:right:top`, controls on the cube and custom navigator `navigator:control:home` (and other actions); Preferences navigator picker `prefs:navigator`, options `prefs:navigator:Signed axes`, `prefs:navigator:View Cube` and `prefs:navigator:Custom`; in the Motion Study dialog, where the chart puts its first and last step `motion:chart_start` and `motion:chart_end`, the Check collisions button `motion:check` and each collision found `motion:collision:<n>`; with Placement handles on, the move marker of an open placement dialog `<tool>:position` and its ring `<tool>:rotate` (`rest`, `boss`, `snap_fit`, `emboss`; `primitive:position` for Box, Cylinder, Cone, Sphere, Torus and Coil, which have no ring); with `hole_moves` on, a Single hole's markers `hole:<n>`; with Review on (`view.review`), Mark this `review:mark`, each pin `review:pin:<n>`, the list's rows `review:row:<n>`, filters `review:filter:<all|open|done|rejected>`, eye `review:eye` and close `review:close`, and the card's note `review:note`, `review:add`, `review:cancel`, `review:reply`, `review:send`, `review:go_there`, `review:select`, `review:screenshot`, `review:attach`, `review:resolve`, `review:reject`, `review:reopen` and `review:delete` |
 | `ui.editFolder` | `folder` (id or name) | Edit Holes on a History folder that holds holes only: one Hole dialog, filled in from its first hole, whose OK gives every hole in the folder the fields changed there. Replies as `ui.start` does |
 | `ui.editFeature` | `feature` (id or name) | what double-clicking a timeline item does: rolls back to it and opens its dialog filled in (sketches open in sketch mode). Items without an edit dialog show a status message naming their kind and saying there is nothing to edit; no command palette opens. Replies as `ui.start` does, with `dialog: null` for these items and the restored history `marker` |
 | `ui.scroll` | `x`, `y`, `delta?`, `ctrl?`, `alt?`, `hold_modifiers?`, `unit?`: `point` \| `line` | wheel zoom at the cursor. `ctrl: true` replays a Ctrl+wheel pinch (Ctrl held and the wheel in points); `unit` selects the wheel unit and defaults to points with `ctrl` and lines without it. `delta` is in points either way. `alt: true` sends Alt with the wheel; `hold_modifiers: true` retains explicit modifiers across calls for a continuous gesture. Omitted/false releases them as before; `ui.move` with omitted modifiers releases a held gesture. Invalid units or coordinates outside the finite screen-coordinate range are rejected before queuing input |
@@ -1584,11 +1584,11 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
 - `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `freecad`, `freecad-gesture`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
-- `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
+- `navigator_arrows` (default true: orbit and roll arrows on the cube and custom navigator, also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
-- `navigator_home` (default true: the custom view navigator has a Home button beside it; also `view.navigator {home}`)
-- `navigator_style` (`axes` (default), `custom`: the body chosen with `view.navigator`, the signed axes until one is chosen; a value this version doesn't know loads as `axes`)
-- `navigator_turn_around` (default true: show the axes navigator's Turn Around button; false restores the previous layout)
+- `navigator_home` (default true: a Home button on the cube and custom navigator, also `view.navigator {home}`)
+- `navigator_style` (`axes` by default, `cube` for six named faces, or `custom` for a body chosen with `view.navigator`). Unknown values and Custom with no body show signed axes.
+- `navigator_turn_around` (default true, show the Turn Around button on the view navigator)
 - `navigator_texture` (`themed` (default): the custom view navigator in the theme's navigator colours; `modeled`: in its body's own appearance and edge colour)
 - `number_pad` (default true: a value field tapped with a finger or a pen, and the sketch dimension box, show a number pad; false: no pad, and a tapped field asks for the system keyboard, #33837)
 - `offer_stand_up`
@@ -1815,12 +1815,16 @@ channel; see [mcp.md](mcp.md).
 {"id":5,"method":"ui.screenshot","params":{"path":"/tmp/part.png"}}
 ```
 
-Preferences → Navigation → View navigator offers **Signed axes** (the default) and **Custom**; a
-right-click anywhere on the navigator offers the same two. This choice is saved independently of
-the mouse preset. The control channel selects it with `ui.prefs {"navigator_style":"axes"}` or
-`"custom"`. A saved style this version doesn't know loads as signed axes; `ui.prefs` and
-`view.navigator` refuse one with an error. Existing settings without this field keep signed
-axes. Signed-axis tips choose principal views; clicking an aligned tip again reverses the view.
+Preferences → Navigation → View navigator offers **Axes** (the default), **View Cube** and
+**Custom**. Right-click anywhere on the navigator for the same choices. The choice is saved
+independently of the mouse preset. Set it with `ui.prefs {"navigator_style":"cube"}` or
+`view.navigator {"style":"cube"}`. Both also accept `"axes"` and `"custom"` and refuse unknown
+values. Missing or unknown saved values load as signed axes.
+
+Click an axis tip to choose a principal view. Clicking an aligned tip again reverses the view.
+On the cube, click a named face to look straight at that side. Click a bevelled edge or a corner
+for a diagonal view. Drag the cube to see the other faces. Switching to the cube preserves the body
+chosen for the custom navigator.
 
 Custom draws a body in place of the signed axes; a click on one of its faces looks straight at it,
 and with `navigator_fit` on it also frames the model. Picking Custom from the navigator's menu
@@ -1843,18 +1847,18 @@ snapshot with the preferences and in settings profiles (`settings.profile.*`, as
 it stays across runs and designs and travels with an exported profile.
 
 Hold Shift during an orbit gesture to snap to the nearest standard or diagonal view. This applies to
-right-drag, the Orbit navigation tool, and dragging either view navigator. Under the default preset,
-Shift+middle also orbits with snapping; middle alone pans. The custom navigator's inward-pointing
-arrows orbit by 90 degrees; the curved arrows at the upper right roll the view by 90 degrees, and
-its Home button at the upper left returns to isometric. View changes ease through intermediate
-orientations when Navigation animated view changes is enabled (the default), at the configured
-animation speed.
+right-drag, the Orbit navigation tool, and dragging any view navigator. Under the default preset,
+Shift+middle also orbits with snapping. Middle alone pans. On the cube and custom navigator,
+the inward-pointing arrows orbit by 90 degrees. The curved arrows at the upper right roll the view
+by 90 degrees. The upper-left Home button returns to the saved Home view or the default isometric
+view. In Preferences → Navigation, **Animate view changes** is on by default. **Animation speed**
+sets how quickly the camera turns.
 
 `view.navigate` runs through the command engine. Programmatic callers pass `camera`
 and either `direction: [x,y,z]` in the camera's up-axis frame or `action` (`left`, `right`, `up`,
 `down`, `clockwise`, `counterclockwise`, `turn_around`, `home`, `fit`). `turn_around` turns
 180° about the screen's vertical axis, keeping screen up, the camera target, zoom and projection.
-The axes navigator exposes this action beside Home. Preferences › Navigation can hide its
+The view navigator offers this action beside Home. Preferences › Navigation can hide its
 Turn Around button (`navigator_turn_around`, enabled by default).
 `fit: true` with a `direction` or a
 turn asks for the whole model to be framed from the new direction as well, as `home` does. The

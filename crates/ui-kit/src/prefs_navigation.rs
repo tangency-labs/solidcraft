@@ -555,23 +555,26 @@ pub struct MouseGestureSettings {
     pub wheels: BTreeMap<String, Vec<String>>,
 }
 
-/// How the navigator figure of the view shows its axes or a custom body.
+/// Which figure shows the orientation of the view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorStyle {
     /// Also what a navigator this version doesn't know reads as (`lenient`).
     #[default]
     Axes,
+    /// A cube labelled with the six standard views.
+    Cube,
     /// A body of the user's choice; the signed axes until one is chosen.
     Custom,
 }
 
 impl NavigatorStyle {
-    pub const ALL: [Self; 2] = [Self::Axes, Self::Custom];
+    pub const ALL: [Self; 3] = [Self::Axes, Self::Cube, Self::Custom];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Axes => "Signed axes",
+            Self::Cube => "View Cube",
             Self::Custom => "Custom",
         }
     }
@@ -806,13 +809,13 @@ pub struct NavigationSettings {
     pub mark_orbit_point: bool,
     /// The upright orbit stands a rolled view up as the pointer moves (#12458).
     pub upright_orbit_unrolls: bool,
-    /// View orientation widget: the signed axes (default) or a custom body.
+    /// View orientation widget: the signed axes (default), a labelled cube or a custom body.
     pub navigator_style: NavigatorStyle,
     /// The custom view gizmo's colours: the theme's or the body's own.
     pub navigator_texture: NavigatorTexture,
-    /// The custom view gizmo has the orbit and roll arrows around it.
+    /// Show orbit and roll arrows around the cube or custom body.
     pub navigator_arrows: bool,
-    /// The custom view gizmo has the Home button beside it.
+    /// Show the Home button beside the cube or custom body.
     pub navigator_home: bool,
     /// Show the axes navigator's half-turn button; off restores the previous layout.
     pub navigator_turn_around: bool,

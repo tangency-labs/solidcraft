@@ -2629,8 +2629,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
 }
 
 /// The view navigator's menu: Set as Front / Top (#6455) makes the principal axis nearest the
-/// view that face for this design; then the navigator's own items (its type, Axes or Custom, and
-/// Home).
+/// view that face for this design. The navigator's own items follow.
 fn view_gizmo_items(app: &SolveApp) -> Vec<Item> {
     let mut items = vec![set_as_item(app), Item::sep()];
     items.extend(crate::view_gizmo::menu_items(app));

@@ -3603,7 +3603,7 @@ fn render_preview_navigates_like_the_modelling_viewport_in_every_preset() {
 /// view controls all work in the Render workspace, framing the product scene.
 #[test]
 fn render_workspace_view_keys_double_middle_click_and_navigators_work() {
-    for style in [crate::prefs::NavigatorStyle::Axes, crate::prefs::NavigatorStyle::Custom] {
+    for style in crate::prefs::NavigatorStyle::ALL {
         let mut h = Harness::new();
         h.app.preferences.navigation.navigator_style = style;
         h.app.preferences.navigation.look_at_anim = false;
@@ -3645,18 +3645,19 @@ fn render_workspace_view_keys_double_middle_click_and_navigators_work() {
         assert_product_fits_canvas(&h.app);
         // The navigator's Home control.
         off(&mut h);
-        let handle = match style {
+        let (home_handle, top_handle) = match style {
+            crate::prefs::NavigatorStyle::Cube => ("navigator:control:home", "view_cube:top"),
             // Custom draws the signed axes until a body is chosen.
-            crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => "axis_view:home",
+            crate::prefs::NavigatorStyle::Axes | crate::prefs::NavigatorStyle::Custom => ("axis_view:home", "axis_view:z"),
         };
-        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.step(&json!({"click":{"handle":home_handle}})).unwrap();
         h.settle();
         assert!(
             (h.app.cam.yaw - home.yaw).abs() < 1e-6 && (h.app.cam.pitch - home.pitch).abs() < 1e-6,
             "{style:?}: navigator Home turns to the home view"
         );
         // A standard view from the navigator.
-        h.step(&json!({"click":{"handle":"axis_view:z"}})).unwrap();
+        h.step(&json!({"click":{"handle":top_handle}})).unwrap();
         h.settle();
         assert!(h.app.cam.back().dot(cad_values::Vec3::Z) > 0.999, "{style:?}: view from +Z, got {:?}", h.app.cam.back());
         assert!(h.app.session.selection.is_empty());

@@ -660,10 +660,16 @@ fn paint_signed_axes(p: &egui::Painter, rect: Rect) {
 
 fn view(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &Tokens) {
     crate::settings_section(ui, "navigation_view", text("ui.tab_view"), |ui| {
-        let options = [
-            crate::PictureChoice { key: "Signed axes", label: text("prefs.navigation.axes_signed"), figure: paint_signed_axes },
-            crate::PictureChoice { key: "Custom", label: solidcraft_ui_text::tr_label("Custom"), figure: crate::paint_navigation_custom },
-        ];
+        let options = NavigatorStyle::ALL.map(|style| {
+            let key = style.label();
+            match style {
+                NavigatorStyle::Axes => crate::PictureChoice { key, label: text("prefs.navigation.axes_signed"), figure: paint_signed_axes },
+                NavigatorStyle::Cube => crate::PictureChoice { key, label: text("prefs.navigation.view_cube"), figure: crate::paint_navigation_cube },
+                NavigatorStyle::Custom => {
+                    crate::PictureChoice { key, label: solidcraft_ui_text::tr_label("Custom"), figure: crate::paint_navigation_custom }
+                }
+            }
+        });
         if let Some(index) = crate::settings_picture_choices_sized(
             ui,
             "navigator",
@@ -675,9 +681,9 @@ fn view(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &
         ) {
             s.navigator_style = NavigatorStyle::ALL.get(index).copied().unwrap_or_default();
         }
-        if let Some(all) = ["Signed axes", "Custom"]
-            .into_iter()
-            .map(|key| registry::rect_of(&format!("prefs:navigator:{key}")))
+        if let Some(all) = options
+            .iter()
+            .map(|option| registry::rect_of(&format!("prefs:navigator:{}", option.key)))
             .collect::<Option<Vec<_>>>()
             .and_then(|rects| rects.into_iter().reduce(Rect::union))
         {

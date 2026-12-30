@@ -126,6 +126,16 @@ fn the_defaults_are_the_settings_the_page_starts_from() {
 }
 
 #[test]
+fn every_navigator_style_round_trips_independently_of_the_mouse_mapping() {
+    for (key, style) in [("axes", NavigatorStyle::Axes), ("cube", NavigatorStyle::Cube), ("custom", NavigatorStyle::Custom)] {
+        let mut settings: NavigationSettings = serde_json::from_value(serde_json::json!({"navigator_style": key})).unwrap();
+        assert_eq!(settings.navigator_style, style);
+        settings.choose_preset(nav_preset("solidworks"));
+        assert_eq!(serde_json::to_value(settings).unwrap()["navigator_style"], key);
+    }
+}
+
+#[test]
 fn choosing_a_preset_sets_what_the_preset_names_and_leaves_the_rest() {
     let mut s = NavigationSettings::default();
     s.choose_preset(nav_preset("solidworks"));
@@ -153,6 +163,7 @@ fn restore_defaults_resets_the_navigation_page_and_cancel_returns_to_the_snapsho
     let (ctx, mut host) = opened();
     host.navigation.zoom_to_cursor = false;
     host.navigation.wheel_zoom_speed = 2.0;
+    host.navigation.navigator_style = NavigatorStyle::Cube;
     frame(&ctx, &mut host, Vec::new());
     assert_eq!(click(&ctx, &mut host, "test_nav:defaults"), Some(Button::Defaults));
     assert_eq!(host.navigation, NavigationSettings::default(), "Restore Defaults resets every setting on the page");

@@ -1753,7 +1753,7 @@ fn navigator_position_places_in_each_corner_without_overlap() {
 /// each corner in the running app without overlapping panels, navigation bar, view angles readout,
 /// or viewport status pills, and clicking an axis tip still turns the view.
 #[test]
-fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_clear() {
+fn navigator_position_moves_all_styles_and_keeps_overlays_clear() {
     use crate::prefs::{NavigatorPosition, NavigatorStyle};
 
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
@@ -1768,12 +1768,8 @@ fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_cl
         h.app.run("view.navigator", json!({"body": body_name, "arrows": true, "home": true})).unwrap();
         h.settle();
 
-        for style in [NavigatorStyle::Axes, NavigatorStyle::Custom] {
-            let style_id = match style {
-                NavigatorStyle::Axes => "axes",
-                NavigatorStyle::Custom => "custom",
-            };
-            h.call("ui.prefs", json!({"navigator_style": style_id}));
+        for style in NavigatorStyle::ALL {
+            h.call("ui.prefs", json!({"navigator_style": style}));
             h.settle();
 
             let mut centers = Vec::new();
@@ -1803,15 +1799,16 @@ fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_cl
                     assert!(readout.bottom() <= outer.top(), "{mode:?} {style:?} {pos:?}: readout above bottom navigator");
                 }
 
-                if style == NavigatorStyle::Axes {
-                    // Clicking an axis tip in the moved corner still turns the view.
+                if style != NavigatorStyle::Custom {
+                    // Clicking the top face or Z tip in the moved corner still turns the view.
                     h.call("ui.view", json!({"view": "home"}));
                     h.settle();
                     let before = h.app.cam.back();
-                    let tip = crate::scenario::handle_at("axis_view:z").expect("Z tip in moved corner");
+                    let target = if style == NavigatorStyle::Cube { "view_cube:top" } else { "axis_view:z" };
+                    let tip = crate::scenario::handle_at(target).expect("navigator target in moved corner");
                     h.step(&json!({"click": [tip.x, tip.y]})).unwrap();
                     h.settle();
-                    assert!(h.app.cam.back().dist(before) > 0.1, "{mode:?} {pos:?}: clicking Z tip turns view");
+                    assert!(h.app.cam.back().dist(before) > 0.1, "{mode:?} {pos:?}: clicking {target} turns view");
                 }
 
                 centers.push(outer.center());
@@ -1824,4 +1821,16 @@ fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_cl
             assert!(centers[1].y < centers[3].y, "{mode:?} {style:?}: top_right above bottom_right");
         }
     }
+}
+
+#[test]
+fn cube_scales_down_before_a_small_window_hides_the_navigator() {
+    use crate::prefs::NavigatorStyle;
+    use crate::viewport::navigator_extent;
+    let view = vec2(640.0, 375.0);
+    let extent = navigator_extent(NavigatorStyle::Cube, view);
+    assert_eq!(extent, 125.0);
+    assert!(crate::small_window::navigator_shown(vec2(900.0, 600.0), view, extent));
+    assert_eq!(navigator_extent(NavigatorStyle::Axes, view), 116.0);
+    assert_eq!(navigator_extent(NavigatorStyle::Custom, view), 112.0);
 }

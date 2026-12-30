@@ -51,7 +51,7 @@ its own page." Tag: In profile. Source today: Navigation page (`crates/ui-kit/sr
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| View navigator: Signed axes / Custom | Two picture cards (190 x 149) | `Prefs.navigator_style` (`NavigatorStyle`: Axes, Custom) | Axes | none | `navigator-axes` | The cards have no ground rectangle. The Axes figure draws a disc with signed axis labels. Paint from the `Tokens` in the app's navigator (`axis_x`..`axis_z`). |
+| View navigator: Axes / View Cube / Custom | Three picture cards (190 x 149) | `Prefs.navigator_style` (`NavigatorStyle`: Axes, Cube, Custom) | Axes | none | `navigator-axes` | The cards have no ground rectangle. The Axes figure draws a disc with signed axis labels. The View Cube shows three named faces. Paint from the `Tokens` in the app's navigator (`axis_x`..`axis_z`). |
 | Animate view changes | Checkbox | `Prefs.look_at_anim` | `true` | "Axis view, Look At, Home and Fit." | none | |
 | Animation speed | Slider, "1.00x" readout | `Prefs.look_at_speed` (0.25 to 4.0; slider 0.5 to 3.0) | `1.0` | none | none | Disabled while Animate view changes is off. |
 | Keep the highlight while the view moves | Checkbox | `Prefs.keep_hover_while_navigating` | `true` | "The face under the pointer keeps its highlight while the view moves under it (off: the highlight goes off while the view moves, as before, #2130)." | none | |
