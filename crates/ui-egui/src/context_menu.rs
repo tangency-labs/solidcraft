@@ -1459,6 +1459,7 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 /// The sheet's menu in the Drawing workspace, laid out as a sketch's: what the selection takes
 /// (Edit, Delete), the tools, then Undo and Redo.
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     if app.session.sheet_sketching() {
@@ -1494,6 +1495,31 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(
                 tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
+            // A section flips from its menu (and its cutting line's) as by a double-click on an
+            // arrow: one `drawing.view.edit` of its line (#32740).
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && crate::drawing_workspace::kinds::grips(drawing, *one).is_some()
+            {
+                let flipped = line.flipped();
+                let params = flipped.as_ref().map_or(json!({}), |line| crate::drawing_workspace::section::line_edit(*one, line));
+                let mut item = cmd(app, "drawing.view.edit", tr!(app, "ui.drawing_panel.flip_direction")).with(params).on(flipped.is_ok());
+                item.icon = "pattern_flip".into();
+                v.push(item);
+            }
+            // A full section's straight cutting line lines up on the sheet (#33230), one undo step each.
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && line.points().len() == 2
+            {
+                for (to, key, icon) in [
+                    ("horizontal", "ui.drawing_section.make_horizontal", "c_horizontal"),
+                    ("vertical", "ui.drawing_section.make_vertical", "c_vertical"),
+                    ("parent_centre", "ui.drawing_section.through_view_centre", "c_midpoint"),
+                ] {
+                    let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
+                    item.icon = icon.into();
+                    v.push(item);
+                }
+            }
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
                 v.push(
@@ -2581,6 +2607,13 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             }
         }
     }
+    // Show All Bodies is for the selected placements, not for the component's first one.
+    let at = entries.iter().position(|item| item.id == "ui.showAllBodies" || item.id == "ui.hide" || item.id == "ui.show");
+    entries.retain(|item| item.id != "ui.showAllBodies");
+    if let (Some(item), Some(at)) = (show_bodies_in(app, &selected_paths), at) {
+        let after = if entries.get(at + 1).is_some_and(|item| item.id == "ui.opacity") { at + 2 } else { at + 1 };
+        entries.insert(after.min(entries.len()), item);
+    }
     // The component's menu asks its first placement; this row may be another one.
     let movable = !placement.grounded && app.session.held_by_rigid_group(placement.occurrence).is_none();
     each_item(&mut entries, &mut |item: &mut Item| match item.id.as_str() {
@@ -2774,6 +2807,15 @@ fn bodies_hidden(app: &SolveApp) -> bool {
     s.visibility.hidden_bodies.iter().any(|b| world.body(b).is_some())
         || !s.visibility.hidden_occurrences.is_empty()
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
+}
+
+/// Show All Bodies for the placements at `paths`: the bodies in them, and nothing else (#42087). None while no body in
+/// them is hidden.
+fn show_bodies_in(app: &SolveApp, paths: &[Vec<u64>]) -> Option<Item> {
+    let hidden = paths.iter().any(|path| solidcraft_engine::cmd::bodies_hidden_in(&app.session, path));
+    let mut item = hidden.then(|| act("ui.showAllBodies", "Show All Bodies", "eye").with(json!({ "paths": paths })))?;
+    item.tip = Some(tr!(app, "browser.bodies_all_in_component_tip").to_string());
+    Some(item)
 }
 
 /// Show All Sketches would bring a sketch back: one still here whose eye is off — hidden itself,
@@ -2995,8 +3037,14 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             .on(!visibility_bodies.is_empty()),
     );
     crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(visibility_bodies));
-    if bodies_hidden(app) {
-        v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
+    // On a component, the bodies in it (#42087); on the design, every body.
+    let first = doc.first_path(id);
+    if id == 0 || first.is_empty() {
+        if bodies_hidden(app) {
+            v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
+        }
+    } else {
+        v.extend(show_bodies_in(app, &[first]));
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));

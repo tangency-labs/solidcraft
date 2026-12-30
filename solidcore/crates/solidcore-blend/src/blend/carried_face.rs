@@ -2331,6 +2331,165 @@ pub fn any_sample_tilted_from_face(
     Ok(false)
 }
 
+/// Where a flat face of an edge ends in a straight sharp edge, seen square to the picked one from its
+/// middle: how far along the picked edge and how far from its line that end starts and stops.
+fn sharp_end(
+    k: &Kernel,
+    b: &mut Brep,
+    (face, e): (FaceId, EdgeId),
+    origin: Point3,
+    [along, off, normal]: [Vec3; 3],
+    middle: f64,
+    tol: f64,
+) -> Result<Option<[[f64; 2]; 2]>> {
+    let mut end = None;
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        if rim == e {
+            continue;
+        }
+        let points = points_along(k, b, rim, origin)?;
+        let points: Vec<[f64; 2]> = points.iter().map(|p| [p.dot(along), p.dot(off)]).collect();
+        let crossed = points
+            .iter()
+            .zip(points.iter().skip(1))
+            .filter(|(p, q)| (p[0] > middle) != (q[0] > middle))
+            .count();
+        if crossed == 0 {
+            continue;
+        }
+        // a second end there: a hole in the face, or a gap past which it goes on
+        if crossed > 1 || end.is_some() {
+            return Ok(None);
+        }
+        let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        let straight = match edge::curve(b, rim)? {
+            Some(c) => c.is_linear(k, tol, false)?.linear,
+            None => false,
+        };
+        if !straight {
+            return Ok(None);
+        }
+        let t = b.edge(rim)?.interval.evaluate(0.5);
+        for u in edge::edgeuses(b, rim, None, None)? {
+            let (next, turned) = outward(k, b, u, t)?;
+            if next != face && turned.dot(normal) >= 1.0 - SMOOTH {
+                return Ok(None);
+            }
+        }
+        end = Some([from, to]);
+    }
+    Ok(end)
+}
+
+/// How high the ledge is that a ball of `radius` leaves at the end of a flat face carried on past it.
+/// The two faces' normals have the cosine `cos` between them, `own` is how far from the edge the
+/// carried face ends and `other` how far the other one does. The ball touches the carried plane, and
+/// the other face, or that face's end where it ends before the ball touches it: `past` the carried
+/// face's own end it stands `past² / 2r` over it.
+fn ledge_of_ball(radius: f64, cos: f64, own: f64, other: f64) -> f64 {
+    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+    let tangent = radius * ((1.0 - cos) / (1.0 + cos)).sqrt();
+    let contact = if other < tangent {
+        // the other face's end, in the carried plane and over it: the faces open by 180° less the
+        // angle between their normals
+        let (x, rise) = (-other * cos, other * sin);
+        let below = radius - rise;
+        x + (radius * radius - below * below).max(0.0).sqrt()
+    } else {
+        tangent
+    };
+    let past = (contact - own).max(0.0);
+    past * past / (radius + (radius * radius - past * past).max(0.0).sqrt())
+}
+
+/// For a round of `radius` of the straight edge `e` between two flat faces that both end before the
+/// ball touches them: each face, with the height of the ledge the round leaves at that face's end when
+/// it is built with the face carried on ([`carried_faces`]) and cut off there. The ball needs both ends
+/// then. With one face carried on it rests on the other's end alone, and stands over the first one's
+/// by a hair or by a lot: that height tells which face to carry on, and whether either will do
+/// (tangency-labs/solidcraft#43591).
+///
+/// Empty where the ball does not need both ends, and where it is not known: a face that is not flat, or
+/// that ends otherwise than in one straight sharp edge across from the middle of `e`. The height is the
+/// greatest along the part of `e` beside both ends.
+///
+/// # Errors
+/// Those of the topology, curve and surface queries.
+pub fn ledges_past_both_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+) -> Result<Vec<(FaceId, f64)>> {
+    let (Some(start), Some(stop)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(Vec::new());
+    };
+    let (origin, to) = (vertex::point(b, start)?, vertex::point(b, stop)?);
+    let length = (to - origin).length();
+    if !(length > 0.0 && radius > 0.0) {
+        return Ok(Vec::new());
+    }
+    let along = (to - origin) * (1.0 / length);
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(Vec::new());
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(Vec::new());
+    };
+    let tol = ((length + radius) * 1e-9).max(1e-9);
+    let straight = match edge::curve(b, e)? {
+        Some(c) => c.is_linear(k, tol, false)?.linear,
+        None => false,
+    };
+    if !straight || !is_concave_edge(k, b, e)? {
+        return Ok(Vec::new());
+    }
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
+    let cos = sides[0].1.dot(sides[1].1);
+    if cos.abs() > 1.0 - SMOOTH {
+        return Ok(Vec::new());
+    }
+    let mut ends = Vec::new();
+    for ((face, normal), other) in [(sides[0], sides[1].1), (sides[1], sides[0].1)] {
+        if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
+            return Ok(Vec::new());
+        }
+        // away from the edge, on the side the other face looks to
+        let off = normal.cross(along);
+        let off = if off.dot(other) < 0.0 { -off } else { off };
+        let frame = [along, off, normal];
+        let Some(end) = sharp_end(k, b, (face, e), origin, frame, 0.5 * length, tol)? else {
+            return Ok(Vec::new());
+        };
+        ends.push(end);
+    }
+    let [first, second] = ends.as_slice() else {
+        return Ok(Vec::new());
+    };
+    // how far the end lies from the edge's line, `x` along it
+    let far = |[a, b]: &[[f64; 2]; 2], x: f64| a[1] + (b[1] - a[1]) * ((x - a[0]) / (b[0] - a[0]));
+    let low = |[a, b]: &[[f64; 2]; 2]| a[0].min(b[0]);
+    let high = |[a, b]: &[[f64; 2]; 2]| a[0].max(b[0]);
+    let from = low(first).max(low(second)).max(0.0);
+    let to = high(first).min(high(second)).min(length);
+    let tangent = radius * ((1.0 - cos) / (1.0 + cos)).sqrt();
+    let mut both = false;
+    let mut ledges = [0.0_f64; 2];
+    for x in [from, 0.5 * (from + to), to] {
+        let (own, other) = (far(first, x), far(second, x));
+        both |= own < tangent && other < tangent;
+        ledges[0] = ledges[0].max(ledge_of_ball(radius, cos, own, other));
+        ledges[1] = ledges[1].max(ledge_of_ball(radius, cos, other, own));
+    }
+    if !both {
+        return Ok(Vec::new());
+    }
+    Ok(vec![(sides[0].0, ledges[0]), (sides[1].0, ledges[1])])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2353,6 +2512,53 @@ mod tests {
             .collect();
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         create_taper_extrude(k, &refs, h, 0.0, 3, false).unwrap()
+    }
+
+    /// The ledge at each face's end of an L's inner edge, by hand: the ball of 25 rests on the end of
+    /// the face not carried on, `(r² - (r - o)²)^½` along the carried one.
+    #[test]
+    fn the_ledge_is_measured_at_the_end_of_the_face_carried_on() {
+        let mut k = Kernel::default();
+        let l = |k: &mut Kernel, high: f64, wide: f64| {
+            let (w, h) = (30.0 + wide, 30.0 + high);
+            let pts = [
+                (0.0, 0.0),
+                (w, 0.0),
+                (w, 30.0),
+                (30.0, 30.0),
+                (30.0, h),
+                (0.0, h),
+            ];
+            prism(k, &pts, 60.0)
+        };
+        let foot = Point3::new(30.0, 30.0, 30.0);
+        let (high, wide) = (24.999_813_3, 24.909_003_5);
+        let mut b = l(&mut k, high, wide);
+        let e = edge_at(&k, &b, foot);
+        let found = ledges_past_both_ends(&k, &mut b, e, 25.0).unwrap();
+        assert_eq!(found.len(), 2);
+        for (face, ledge) in found {
+            let normal = face_normal_at(&k, &b, face, foot, 1e-2).unwrap().unwrap();
+            let (own, other) = if normal.x > 0.5 {
+                (high, wide)
+            } else {
+                (wide, high)
+            };
+            let past = (625.0_f64 - (25.0 - other) * (25.0 - other)).sqrt() - own;
+            let by_hand = past * past / 50.0;
+            assert!(
+                (ledge - by_hand).abs() < 1e-3 * by_hand + 1e-13,
+                "{ledge} {by_hand}"
+            );
+            assert_eq!(ledge < 1e-7, normal.x > 0.5, "{ledge}");
+        }
+        // the ball touches one face, or both: nothing to choose
+        for (high, wide) in [(25.5, 24.9), (24.9, 25.5), (26.0, 26.0)] {
+            let mut b = l(&mut k, high, wide);
+            let e = edge_at(&k, &b, foot);
+            let found = ledges_past_both_ends(&k, &mut b, e, 25.0).unwrap();
+            assert!(found.is_empty(), "{high} {wide}: {found:?}");
+        }
     }
 
     /// The edge of `b` through `p`.
