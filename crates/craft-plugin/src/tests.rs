@@ -1134,6 +1134,34 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
             assert!(parsed.is_err(), "default_height {hostile} is refused");
         }
     }
+    assert!(declarations.panels[0].context_menu.is_empty(), "a panel offers no row menu unless it lists one");
+    let mut menu = valid.clone();
+    // Node 0 is a tree, not a button, so only the menu branch can answer a pick of the item.
+    menu["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"item-tree": {"bind": "/tree"}});
+    menu["runtime"]["ui"]["panels"][0]["context_menu"] = json!([{"label": "Make", "entry": "make"}]);
+    let parsed = parse(&menu).unwrap().runtime.unwrap().ui.unwrap();
+    let pick = |path: &str, value: Option<ui::UiValue>| ui::UiEvent {
+        panel: parsed.panels[0].id.clone(),
+        event: ui::EventKind::Press,
+        path: path.into(),
+        row: Some("a".into()),
+        value,
+    };
+    let item = || Some(ui::UiValue::Text("make".into()));
+    assert_eq!(parsed.action_command("sample", 0, &pick("/tree", item())).unwrap(), "sample.make");
+    assert!(parsed.action_command("sample", 0, &pick("make", None)).is_err(), "a press without the item named is no menu pick");
+    assert!(parsed.action_command("sample", 0, &pick("make", item())).is_err(), "a pick names the widget's binding, not the entry");
+    assert!(parsed.action_command("sample", 0, &pick("/other", item())).is_err(), "a pick of another widget's binding is refused");
+    for hostile in [
+        json!([{"label": "Make", "entry": "undeclared"}]),
+        json!([{"label": "  ", "entry": "make"}]),
+        json!([{"label": "Make", "entry": "make", "extra": 1}]),
+        json!((0..9).map(|_| json!({"label": "Make", "entry": "make"})).collect::<Vec<_>>()),
+        json!("Make"),
+    ] {
+        menu["runtime"]["ui"]["panels"][0]["context_menu"] = hostile.clone();
+        assert!(parse(&menu).is_err(), "context_menu {hostile} is refused");
+    }
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
@@ -1214,6 +1242,23 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
     let mut old = valid.clone();
     old["runtime"]["ui"]["ui_version"] = json!(1);
     assert!(parse(&old).is_err(), "a controls panel needs ui_version 2");
+}
+
+#[test]
+fn an_item_tree_selection_runs_its_declared_entry_and_no_other_event_does() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"item-tree": {"bind": "/setups", "on_select": "make"}});
+    let runtime = parse(&value).unwrap().runtime.unwrap();
+    let declarations = runtime.ui.as_ref().unwrap();
+    let select =
+        ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Select, path: "/setups".into(), row: Some("0001-S-s1".into()), value: None };
+    assert_eq!(declarations.action_command("sample", 0, &select), Ok("sample.make".into()));
+    let mut elsewhere = select.clone();
+    elsewhere.path = "/other".into();
+    assert!(declarations.action_command("sample", 0, &elsewhere).is_err(), "only the tree's own binding");
+    let mut edit = select.clone();
+    edit.event = ui::EventKind::Edit;
+    assert!(declarations.action_command("sample", 0, &edit).is_err(), "a tree declares no edit action");
 }
 
 #[test]
