@@ -1,6 +1,7 @@
 //! `cargo xtask test`: build the workspace's tests once, then run every test binary.
 //! By default they all run at once, with sequential doc/wasm `side` jobs alongside.
-//! SOLIDCRAFT_TEST_JOBS opts into a shared bound for test binaries and those side jobs, and
+//! CI's libtest runner defaults to one job per four available CPUs, rounded up.
+//! SOLIDCRAFT_TEST_JOBS sets a shared bound for test binaries and those side jobs, and
 //! splits each binary's libtest threads and action-matrix workers across the binaries in flight.
 
 use std::ffi::OsStr;
@@ -48,9 +49,10 @@ impl Allowed {
 /// Build the tests with `cargo_args` (e.g. `--locked`), run each binary with `test_args`, and run
 /// the `side` jobs in order. A configured job bound includes the sequential side-job worker.
 /// Each prints a line when it ends; a failure prints its whole output and does not cancel work.
-pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>) -> Result<(), String> {
-    let limit = job_limit(std::env::var_os("SOLIDCRAFT_TEST_JOBS").as_deref())?;
-    let split = thread_split(limit, std::thread::available_parallelism().map_or(1, |n| n.get()));
+pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>, ci: bool) -> Result<(), String> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let limit = job_limit(std::env::var_os("SOLIDCRAFT_TEST_JOBS").as_deref(), ci, cpus)?;
+    let split = thread_split(limit, cpus);
     let allowed = Allowed::read(&root())?;
     let mut bins = build(cargo_args)?;
     if std::env::var_os("SOLIDCRAFT_PROPERTY_TESTS").is_none() && bins.iter().any(|b| b.id == PROPERTY_TESTS) {
@@ -149,9 +151,9 @@ fn graded_args<'a>(test_args: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-/// An absent limit preserves the existing unbounded default; invalid input fails before the test build.
-fn job_limit(value: Option<&OsStr>) -> Result<Option<usize>, String> {
-    let Some(value) = value else { return Ok(None) };
+/// Only CI bounds the run by default. Invalid overrides fail before the test build.
+fn job_limit(value: Option<&OsStr>, ci: bool, cpus: usize) -> Result<Option<usize>, String> {
+    let Some(value) = value else { return Ok(ci.then(|| cpus.div_ceil(4))) };
     value
         .to_str()
         .and_then(|v| v.parse::<usize>().ok())
@@ -399,13 +401,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn job_limit_is_opt_in_and_rejects_invalid_values() {
-        assert_eq!(job_limit(None).unwrap(), None);
+    fn ci_libtest_defaults_to_one_job_per_four_cpus_rounded_up() {
+        for (cpus, jobs) in [(1, 1), (4, 1), (5, 2), (16, 4), (17, 5)] {
+            assert_eq!(job_limit(None, true, cpus).unwrap(), Some(jobs));
+        }
+    }
+
+    #[test]
+    fn job_limit_preserves_standalone_default_and_validates_overrides() {
+        assert_eq!(job_limit(None, false, 16).unwrap(), None);
         for value in [1, 2, usize::MAX] {
-            assert_eq!(job_limit(Some(OsStr::new(&value.to_string()))).unwrap(), Some(value));
+            assert_eq!(job_limit(Some(OsStr::new(&value.to_string())), true, 16).unwrap(), Some(value));
         }
         for value in ["", "0", "-1", "two", "1.5", " 2", "2 ", "184467440737095516150"] {
-            assert!(job_limit(Some(OsStr::new(value))).is_err(), "{value:?}");
+            assert!(job_limit(Some(OsStr::new(value)), true, 16).is_err(), "{value:?}");
         }
     }
 
