@@ -833,15 +833,23 @@ impl<'a> Thread<'a> {
         if !(ran * (to - from) > 0.0 && (to - from).abs() * radius > self.apart) {
             return Ok(None);
         }
-        flank.surface.offset_screw_cylinder_section(
-            k,
-            &flank.domain(flank.p, [from, to]),
-            &round.surface,
-            &round.net,
-            &round.net.natural_uv_domain_with_nurb(k)?,
-            self.tolerance / 4.0,
-            true,
-        )
+        // (a net's own distance from its definition counts, and grows with the thread and with each
+        // move: one that leaves no room under a quarter of the tolerance is held to the whole)
+        for most in [self.tolerance / 4.0, self.tolerance] {
+            let section = flank.surface.offset_screw_cylinder_section(
+                k,
+                &flank.domain(flank.p, [from, to]),
+                &round.surface,
+                &round.net,
+                &round.net.natural_uv_domain_with_nurb(k)?,
+                most,
+                true,
+            )?;
+            if section.is_some() {
+                return Ok(section);
+            }
+        }
+        Ok(None)
     }
 
     /// Gives an edge between a flank and a land its helix.
