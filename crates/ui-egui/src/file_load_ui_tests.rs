@@ -1186,8 +1186,8 @@ fn open_timed(path: &str) -> (Win, (f64, &'static str)) {
     (w, slowest)
 }
 
-/// An assembly a person opens has its parts locked together, as before; with Preferences > Design
-/// > "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
+/// An assembly a person opens has its parts locked together, as before; with Preferences > Design >
+/// "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
 /// mode, so a drag moves one at once. An insert stays locked, and a program that opens the file gets what it asked for (#25335).
 #[test]
 fn a_person_opens_an_assembly_with_its_parts_unlocked_when_the_preference_says_so() {
