@@ -158,6 +158,15 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// The parts of the flat ends a shell opens at the faces `open` of `body` (its own order) that are
+/// not open, and whether an inward wall of `wall` can hold no lid over them
+/// ([`solidcore_ops::Body::rest_of_flat_ends`]).
+pub(crate) fn rest_of_flat_ends(body: &Body, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+    const CALL: &str = "rest_of_flat_ends";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.rest_of_flat_ends(&body.own_order(), open, wall))
+}
+
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
@@ -276,6 +285,26 @@ pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) ->
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_by_joints(&w, thickness, symmetric))?;
     Ok(w)
+}
+
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], its offsets made by `rules`
+/// ([`solidcore_ops::offset::thicken_with`]).
+pub(crate) fn thicken_with(body: &Body, thickness: f64, symmetric: bool, by_joints: bool, rules: ShellRules) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_with";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_with(&w, thickness, symmetric, by_joints, rules))?;
+    Ok(w)
+}
+
+/// Whether two faces of `body` touch at an end of an edge they meet sharply along
+/// ([`solidcore_ops::Body::faces_touch_at_edge_end`]).
+pub(crate) fn faces_touch_at_edge_end(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_faces_touch_at_edge_end";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || body.faces_touch_at_edge_end())
 }
 
 /// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
