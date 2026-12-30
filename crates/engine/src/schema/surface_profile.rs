@@ -17,8 +17,8 @@ use super::types::{
 
 /// Extrude a sketch's curves or profiles into a surface body: walls only, no caps.
 ///
-/// The extent keys `solid.extrude` has beyond these (`through_all`, `extent`, `taper2` and
-/// `from`) are left out: a surface extrude refuses them as "not supported yet".
+/// The extent keys `solid.extrude` has beyond these (`through_all`, `extent`, `taper2`,
+/// `profile_offset` and `from`) are left out: a surface extrude refuses them as "not supported yet".
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceExtrudeParams {
@@ -85,6 +85,10 @@ pub struct SurfaceExtrudeParams {
     /// walls are. False: a wall per span, as surface extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept into a wall. False sweeps one, as surface
+    /// extrudes saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -125,7 +129,8 @@ pub struct SurfaceRevolveParams {
     /// Split `angle` evenly either side of the sketch. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
-    /// `symmetric` is the same as `symmetric: true`.
+    /// `symmetric` is the same as `symmetric: true`, `positive` the same as leaving it out. The
+    /// command refuses every other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// Each face faces the side Surface Extrude's would: the curve's direction crossed with the
@@ -141,6 +146,10 @@ pub struct SurfaceRevolveParams {
     /// are. False: a wall per span, as surface revolves saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not turned into a wall. False turns one, as surface
+    /// revolves saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

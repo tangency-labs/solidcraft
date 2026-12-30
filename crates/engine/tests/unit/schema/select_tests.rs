@@ -18,7 +18,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);
     assert_keys(input_schema_for::<SameLookParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<ParallelEdgesParams>(), &["body", "edge"]);
-    assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body"]);
+    assert_keys(input_schema_for::<SharpEdgesParams>(), &["add", "angle_deg", "body", "convexity"]);
 }
 
 /// #16536: `select.filter` takes one of three words and answers it, and says so: the published
@@ -290,6 +290,13 @@ fn same_look_selects_the_objects_with_that_appearance() {
 /// a `Sel`, is read by the item type, matches the item schema, and is accepted in strict.
 #[test]
 fn every_selection_kind_is_taken() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "A"})).unwrap();
+    s.execute("inspect.section", &json!({"plane": "XY", "at": 3})).unwrap();
+    let cut_edge = json!({"type": "cut_edge", "body": "A", "plane": 1, "point": [5, 0, 3]});
+    let cut_vertex = json!({"type": "cut_vertex", "body": "A", "plane": 1, "point": [0, 0, 3]});
+    assert_eq!(s.execute("select.set", &json!({"items": [cut_edge, cut_vertex]})).unwrap(), json!({"selected": 2}));
+
     let items = [
         json!({"type": "occurrence", "path": [1, 2]}),
         json!({"type": "joint_origin", "name": "Seat"}),
@@ -312,6 +319,9 @@ fn every_selection_kind_is_taken() {
         json!({"type": "construction_point", "name": "P"}),
         json!({"type": "axis", "name": "X"}),
         json!({"type": "vertex", "body": "A", "point": [0, 0, 0]}),
+        json!({"type": "cut_face", "body": "A", "plane": 1, "point": [1, 2, 3]}),
+        cut_edge,
+        cut_vertex,
     ];
     let schema = input_schema_for::<SelectSetParams>();
     let schema = schema.as_value();
@@ -357,5 +367,26 @@ fn strict_takes_valid_calls_and_warn_reports_wrong_types() {
         assert!(r["param_warnings"].as_array().is_some_and(|w| !w.is_empty()), "{p}: {r}");
         s.param_check = ParamCheck::Strict;
         assert!(s.execute("select.set", &p).is_err(), "{p}");
+    }
+}
+
+/// A call that breaks the contract is refused in words that name the parameter and the value, at
+/// every check level. `select.filter` and `select.same_look` answered with serde's own text
+/// ("missing field `mode`", "invalid value: integer `-1`, expected usize").
+#[test]
+fn a_wrong_parameter_is_refused_by_name_and_value() {
+    for level in [ParamCheck::Off, ParamCheck::Warn] {
+        let mut s = crate::schema::tests::session_at(level);
+        for (id, p, said) in [
+            ("select.filter", json!({}), "`mode` is required"),
+            ("select.filter", json!({"mode": 3}), "mode must be body, face or component (got 3)"),
+            ("select.same_look", json!({"face": -1}), "`face` must be a whole number, 0 or more (got -1)"),
+            ("select.same_look", json!({"face": "top"}), r#"`face` must be a whole number, 0 or more (got "top")"#),
+            ("select.same_look", json!({"face": 1.5}), "`face` must be a whole number, 0 or more (got 1.5)"),
+            ("select.same_look", json!([]), "parameters must be an object"),
+        ] {
+            let e = s.execute(id, &p).err().unwrap_or_else(|| panic!("{id} {p} runs with the check {level:?}"));
+            assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: {said}"), "{id} {p}");
+        }
     }
 }

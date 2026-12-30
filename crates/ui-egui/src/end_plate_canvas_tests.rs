@@ -903,6 +903,38 @@ fn end_plate_sketch_pan_goes_on_through_another_buttons_click() {
     h.frame_with(vec![button(c + egui::vec2(40.0, 0.0), PointerButton::Middle, false)]);
 }
 
+/// A two-finger swipe pans the sketch to its last move, also when that move and the lift arrive
+/// in one frame: the model view reads the same events first and must not end the sketch's swipe.
+#[test]
+fn end_plate_sketch_two_finger_pan_keeps_panning_as_the_fingers_lift() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let wheel = |phase, y| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, y),
+        phase,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Trackpad,
+    };
+    let mut h = editor();
+    open_window(&mut h);
+    h.app.preferences.navigation.trackpad_pan = true;
+    assert!(h.app.preferences.trackpad_pans(), "the preset pans with two fingers");
+    let at = canvas(&h, "open").1.big.rect.unwrap().center();
+    let cam = |h: &crate::scenario::Harness| canvas(h, "swipe").1.big.cam.unwrap();
+    h.frame_with(vec![Event::PointerMoved(at)]);
+    let (model, start) = (h.app.cam, cam(&h));
+    h.frame_with(vec![wheel(TouchPhase::Start, 0.0)]);
+    h.frame_with(vec![wheel(TouchPhase::Move, 20.0)]);
+    let moved = cam(&h);
+    assert_ne!(moved.target, start.target, "the swipe pans the sketch");
+    h.frame_with(vec![wheel(TouchPhase::Move, 20.0), wheel(TouchPhase::End, 0.0)]);
+    let lifted = cam(&h);
+    assert_eq!(lifted.distance, start.distance, "the last move does not zoom");
+    let (first, last) = (moved.target - start.target, lifted.target - moved.target);
+    assert!(last.distance(first) < 1e-6 * moved.target.distance(start.target), "the last move pans as far: {first:?} then {last:?}");
+    assert_eq!(h.app.cam, model, "and the model view stays");
+}
+
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as
 /// it was.
 /// The axis view moves left of the Endplate Connector dialog, which takes the view's full
@@ -1517,8 +1549,8 @@ fn end_plate_face_plate_and_mating_surface_untick_each_other() {
 fn end_plate_mating_segment_shows_mating_fields() {
     let mut h = editor();
     let plate = ["Thickness", "Corner Chamfer", "Top Chamfer", "Bottom Chamfer", "Bolts", "Hole Edge Limit"];
-    let holes = ["Hole Ø", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
-    assert!(h.widget("Hole Ø").is_none() && h.widget("Bolts").is_some());
+    let holes = ["Hole ⌀", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
+    assert!(h.widget("Hole ⌀").is_none() && h.widget("Bolts").is_some());
     tick(&mut h, "Mating Surface");
     for label in holes {
         assert!(h.widget(label).is_some(), "{label} is shown");
@@ -1526,7 +1558,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     for label in plate {
         assert!(h.widget(label).is_none(), "{label} is the plate's");
     }
-    h.step(&json!({"widget": "18 mm", "near": "Hole Ø"})).unwrap();
+    h.step(&json!({"widget": "18 mm", "near": "Hole ⌀"})).unwrap();
     h.step(&json!({"key": "A", "ctrl": true})).unwrap();
     h.step(&json!({"text": "22 mm"})).unwrap();
     h.step(&json!({"key": "Tab"})).unwrap();
@@ -1538,7 +1570,7 @@ fn end_plate_mating_segment_shows_mating_fields() {
     click(&mut h, egui::accesskit::Role::Button, "End Plate");
     let k = editing(&h);
     assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
-    assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
+    assert!(h.widget("Bolts").is_some() && h.widget("Hole ⌀").is_none());
 }
 
 /// The Mating Faces line counts the inspect reply's kinds, their ends and the kinds in conflict;

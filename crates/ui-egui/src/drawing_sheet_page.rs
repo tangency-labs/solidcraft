@@ -30,6 +30,8 @@
 
 use cad_geom::det::DetMath;
 
+pub(crate) mod auto_marks;
+
 mod centre_ends;
 mod detail_region;
 pub(crate) mod text_snap;
@@ -130,7 +132,7 @@ const MAX_POINTS: usize = 1 << 22;
 /// How far from a mark's true path its flattened lines may stray, in physical pixels.
 const TOLERANCE_PX: f64 = 0.2;
 /// How close the pointer must come to an object's box to be over it, in points.
-const HOVER_BAND: f64 = 6.0;
+pub(crate) const HOVER_BAND: f64 = 6.0;
 /// The paper's corner radius on screen, in points: very slight (D29).
 const PAPER_CORNER: u8 = 4;
 
@@ -315,12 +317,20 @@ pub struct Page {
     /// The sheet's pictures' pixels on the GPU: they change apart from the marks, as each is drawn.
     pictures: PictureTextures,
     view_tools: view_tools::State,
+    /// The automatic centre marks and lines the last frame drew, and the one picked (#34859).
+    auto_marks: auto_marks::State,
     /// The object under the pointer on the last frame, as the selection names it: what a
     /// right-click's menu is about.
     hover: Option<solidcraft_engine::Sel>,
     /// The parts list under the pointer on the last frame. A table is not one of the selection's
     /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
     parts_list: Option<u64>,
+    /// What the last frame drew, in paint order: Select Other lists what is under the
+    /// pointer from it ([`everything_under`]).
+    objects: Arc<[SheetObject]>,
+    /// What was chosen from that list last, and the list: a right-click that finds the same objects
+    /// again is about it.
+    chosen: Option<(Vec<Under>, Under)>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -346,8 +356,11 @@ impl Default for Page {
             marks: None,
             pictures: PictureTextures::default(),
             view_tools: Default::default(),
+            auto_marks: Default::default(),
             hover: None,
             parts_list: None,
+            objects: Arc::from([]),
+            chosen: None,
             drawn_at: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
@@ -509,6 +522,91 @@ pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
     app.drawing_workspace.page.parts_list
 }
 
+/// Something under the pointer on the sheet, as Select Other lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Under {
+    /// An object of the drawing, by its id.
+    Object(u64),
+    /// An automatic centre mark, or centre line: part of its view, picked on its own.
+    AutoMark(auto_marks::Which),
+}
+
+impl Under {
+    /// Whether it is selected, or for an automatic mark picked.
+    fn is_selected(&self, app: &SolveApp) -> bool {
+        match self {
+            Self::Object(id) => app.session.selection.iter().any(|sel| matches!(sel, solidcraft_engine::Sel::Drawing { object, .. } if object == id)),
+            Self::AutoMark(which) => auto_marks::is_picked(app, which),
+        }
+    }
+}
+
+/// One row of Select Other on a sheet.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub under: Under,
+    /// Its name in the browser.
+    pub label: String,
+    pub icon: &'static str,
+}
+
+/// Everything under screen point `at` on the sheet the last frame drew: what a click there selects
+/// first, then what lies beneath it. An automatic centre mark or line comes before the view it is
+/// part of and after what is placed over that; beneath a table, which isn't selected, none is found.
+pub(crate) fn everything_under(app: &SolveApp, at: Pos2) -> Vec<Under> {
+    let page = &app.drawing_workspace.page;
+    let (Some((_, on_screen)), Ok(drawing)) = (page.drawn_at, app.session.drawing(drawing_scene::CMD)) else { return Vec::new() };
+    let point = on_screen.paper(at);
+    let hits = drawing_scene::hits(&page.objects, point, HOVER_BAND / on_screen.scale);
+    let covered = hits.first().is_some_and(|hit| matches!(hit.kind, ObjectKind::PartsList | ObjectKind::RevisionTable));
+    let mut all: Vec<_> = hits.into_iter().map(|hit| hit.object).filter(|object| drawing.has_object(*object)).collect();
+    let beneath = all.split_off(all.iter().take_while(|object| drawing.view(**object).is_none()).count());
+    let marks = if covered { Vec::new() } else { auto_marks::all_at(app, point, on_screen) };
+    let marks = marks.iter().map(|mark| Under::AutoMark(auto_marks::Which::of(mark)));
+    all.into_iter().map(Under::Object).chain(marks).chain(beneath.into_iter().map(Under::Object)).collect()
+}
+
+/// The rows of Select Other at screen point `at`: [`everything_under`] it, by name.
+pub(crate) fn listed_under(app: &SolveApp, at: Pos2) -> Vec<Listed> {
+    let Some(sheet) = active_sheet(app) else { return Vec::new() };
+    let row = |under: Under| {
+        let (label, icon) = match &under {
+            Under::Object(id) => crate::drawing_workspace::browser::object_name(app, sheet, *id)?,
+            Under::AutoMark(mark) if mark.line => (tr!(app, "ui.drawing_panel.center_line").to_owned(), "drawing_centre_line"),
+            Under::AutoMark(_) => (tr!(app, "ui.drawing_panel.center_mark").to_owned(), "drawing_centre_mark"),
+        };
+        Some(Listed { under, label, icon })
+    };
+    everything_under(app, at).into_iter().filter_map(row).collect()
+}
+
+/// Select `under`, chosen in Select Other opened at `at`: with `add` beside what is selected, with
+/// `toggle` out of it if it is in. An automatic mark takes the selection's place.
+pub(crate) fn choose(app: &mut SolveApp, at: Pos2, under: Under, add: bool, toggle: bool) {
+    let list = everything_under(app, at);
+    match &under {
+        Under::Object(object) => {
+            let Ok(drawing) = app.session.drawing(drawing_scene::CMD).map(|drawing| drawing.id) else { return };
+            crate::viewport::select(app, Some(solidcraft_engine::Sel::Drawing { drawing, object: *object }), add, toggle);
+        }
+        Under::AutoMark(which) => {
+            if let Some(mark) = auto_marks::find(app, which) {
+                auto_marks::pick(app, mark);
+            }
+        }
+    }
+    app.drawing_workspace.page.chosen = Some((list, under));
+}
+
+/// What was chosen from the things in `list` last, while it is still selected: the menu opened on
+/// the same things again is about it, not about what covers it. Of two marks as near the pointer,
+/// either may come first, so their order says nothing.
+pub(crate) fn chosen_from(app: &SolveApp, list: &[Under]) -> Option<Under> {
+    let (of, chosen) = app.drawing_workspace.page.chosen.as_ref()?;
+    let same = of.len() == list.len() && of.iter().all(|under| list.contains(under));
+    (same && chosen.is_selected(app)).then(|| chosen.clone())
+}
+
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
 /// page's hover uses: the view it is in and the body that drew it. Returns `None` over empty
 /// canvas or before the sheet has been drawn.
@@ -528,11 +626,25 @@ pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
+    // Discard the previous wheel gesture's smoothing tail. Shared navigation still
+    // applies fresh wheel events and restores the user's smoothing choice at idle.
+    app.viewport.wheel_zoom_raw_until_idle = true;
 }
 
 /// Clear the selected view or cancel its drag.
 pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
-    view_tools::clear(app)
+    view_tools::clear(app) || auto_marks::clear(app)
+}
+
+/// Whether the pointer was on something placed on a view, or beside one, on the last frame: it
+/// covers the view's automatic centre marks and lines (#34859).
+pub(crate) fn over_placed(app: &SolveApp) -> bool {
+    match &app.drawing_workspace.page.hover {
+        Some(solidcraft_engine::Sel::Drawing { object, .. }) => {
+            app.session.drawing(drawing_scene::CMD).ok().is_none_or(|drawing| drawing.view(*object).is_none())
+        }
+        _ => false,
+    }
 }
 
 /// The sheet's selected drawing view, shared by every camera that shows that sheet.
@@ -751,13 +863,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         return false;
     };
     select_sheet(app, sheet);
+    crate::drawing_workspace::say_other_projection(app, ui.ctx(), &drawing);
     let t = Tokens::get();
     let canvas = ui.max_rect();
     let (stage, paper, colours) = sheet_colours(app);
     ui.painter().rect_filled(canvas, 0.0, stage);
     app.viewport.rect = Some(canvas);
     crate::viewport::refresh_layout(app, ui.ctx());
-    let response = ui.allocate_rect(canvas, Sense::click_and_drag());
+    // While Select Other is open, a press beside it only closes it, and only its row lights up.
+    let listing = crate::select_other::is_open(app);
+    let response = ui.allocate_rect(canvas, if listing { Sense::hover() } else { Sense::click_and_drag() });
     let (view, working) = match scene_for_frame(app, sheet) {
         Ok(view) => view,
         Err(e) => {
@@ -765,6 +880,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             return true;
         }
     };
+    auto_marks::keep(app, view.auto_marks.clone());
     // A view worked out beside the window, or text waiting for its font: look again soon.
     if working || view.waiting_for_fonts {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -796,7 +912,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut box_free = true;
     if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
         with_sheet_camera(app, |app| {
-            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
+            let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
             box_free = input.primary_nav.is_none() && input.mode.is_none();
         });
     } else {
@@ -846,13 +962,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let pen_scale = line_width_scale(page.line_width_scale);
     set_ideal_pen(ideal.then(|| true_size_now(app, ui.ctx()) * pen_scale));
     if let Some(marks) = &page.marks {
-        marks.paint_except(&painter, &at, visible, colours, ppp as f32, &page.pictures, &live);
+        marks.paint_with(&painter, &at, visible, colours, ppp as f32, &page.pictures, &live, app.mesh_pictures.as_ref());
     }
     crate::scenario::publish_rect("sheet:paper", sheet_rect);
     if app.drawing_workspace.page_view != 0 {
         crate::scenario::publish_rect(&format!("sheet:paper:{}", app.drawing_workspace.page_view), sheet_rect);
     }
-    let hover_screen = response.hover_pos().filter(|p| !crate::shell::covered(app, *p));
+    let hover_screen = response.hover_pos().filter(|p| !listing && !crate::shell::covered(app, *p));
     // Views and annotations use sheet coordinates throughout the unobstructed canvas.
     // Preview them with the same clip as their ink. Images and the title block stay on paper.
     let hover = hover_screen.map(|p| at.paper(p)).filter(|p| p.is_finite());
@@ -994,6 +1110,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
     let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    // An automatic centre mark or line lights under the pointer inside its view, not over what sits on it.
+    let hovered_mark = hover
+        .filter(|_| owns_tools && !placing && hovered_balloon_tip.is_none() && hit.is_none_or(|hit| hit.kind == ObjectKind::View))
+        .and_then(|p| auto_marks::at(app, p, at));
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
@@ -1002,6 +1122,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     app.drawing_workspace.page.parts_list =
         hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
+    app.drawing_workspace.page.objects = view.objects.clone();
+    // A choice from Select Other ends with its selection: selecting the same object again later,
+    // on its own, says nothing about what covers it elsewhere.
+    if app.drawing_workspace.page.chosen.as_ref().is_some_and(|(_, chosen)| !chosen.is_selected(app)) {
+        app.drawing_workspace.page.chosen = None;
+    }
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
     // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools
@@ -1065,11 +1191,23 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    // Select Other lights what its row stands for, and nothing else, to tell it from what covers it.
+    let listed = crate::select_other::hovered_on_sheet(app).cloned();
+    match &listed {
+        Some(Under::Object(object)) => lit = vec![*object],
+        Some(Under::AutoMark(_)) => lit.clear(),
+        None => {}
+    }
     lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &view.objects, &lit, t.accent);
+    }
+    match &listed {
+        Some(Under::Object(_)) => {}
+        Some(Under::AutoMark(which)) => auto_marks::paint_listed(app, &painter, at, which),
+        None => auto_marks::paint_lit(app, &painter, at, hovered_mark.as_ref()),
     }
     for (r, text, colour, view) in state_words {
         say(&painter, r, text, colour, view);
@@ -1077,7 +1215,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
-    let first_lines = waiting_views(&painter, &at, &drawing, &view);
+    // Only asked where a view has no lines yet: a held drawing opened from its file (#41094).
+    let undrawn = undrawn_views(&view);
+    let held = !undrawn.is_empty() && app.session.drawing_is_held();
+    say_undrawn(&painter, &at, &drawing, &undrawn, held);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
@@ -1111,7 +1252,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "lines": colours[1..].iter().copied().map(hex).collect::<Vec<_>>(),
         "generation": view.generation,
         "views": states,
-        "waiting_views": first_lines.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_views": undrawn.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_for_update": held,
         "pictures": app.drawing_workspace.page.pictures.inspect(),
         "working": working,
         "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
@@ -1121,6 +1263,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // them to that view. The sheet draws no frame-rate readout for the panel to stack on.
     if !app.viewport.card {
         app.frame_rate.top = None;
+        crate::select_other::show(app, ui.ctx());
         crate::operations::show(app, ui, canvas);
     }
     // The shared toasts, as the model and render pages show them: what a command or an export or
@@ -1188,6 +1331,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::DrawingBorder => "drawing_border",
         ObjectKind::FeatureFrame => "feature_frame",
         ObjectKind::DatumFeature => "datum_feature",
+        ObjectKind::WeldAnnotation => "weld_annotation",
         ObjectKind::Provenance => "provenance",
     }
 }
@@ -1214,7 +1358,7 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, out_of_date);
+        let words = words(&state.status, state.left_out.as_ref(), out_of_date);
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1256,46 +1400,63 @@ fn view_states(
 /// A view's state in words on a chip above its box `r`, for every state alike.
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    // A backend diagnostic can be wider than the space to the right of this view.
+    let clip = painter.clip_rect().shrink(t.space_4);
+    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(1.0));
+    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    if r.intersects(clip) {
+        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
+        if at.y < clip.top() && r.bottom() + t.space_8 + galley.size().y <= clip.bottom() {
+            at.y = r.bottom() + t.space_8;
+        }
+    }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
     painter.galley(at, galley, colour);
     crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(view)), chip);
 }
 
-/// The views placed on the sheet whose first lines are still being worked out: each says
-/// "Projecting…" at its place on the sheet, from the frame it is placed, so a view that takes long
-/// is never silence. Their ids, for `ui.inspect`. Where it says so is the view's centre, which the
-/// drawing has without measuring anything: the window never works a view's extents out for it. A
-/// view drawn before keeps its last lines and says Needs update instead ([`view_states`]).
-fn waiting_views(
-    painter: &egui::Painter,
-    at: &OnScreen,
-    drawing: &solidcraft_engine::doc::drawing::Drawing,
-    view: &drawing_scene::SheetView,
-) -> Vec<u64> {
+/// The views placed on the sheet that have no lines yet. Their ids, for `ui.inspect` too.
+fn undrawn_views(view: &drawing_scene::SheetView) -> Vec<u64> {
+    view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect()
+}
+
+/// Each of the `undrawn` views says "Projecting…" at its place on the sheet, from the frame it is
+/// placed, so a view that takes long is never silence. In a deferred drawing that is `held`, nobody
+/// is working on it: it says Needs update, as a held view that has its last lines does
+/// ([`view_states`]). Where it says so is the view's centre, which the drawing has without
+/// measuring anything: the window never works a view's extents out for it.
+fn say_undrawn(painter: &egui::Painter, at: &OnScreen, drawing: &solidcraft_engine::doc::drawing::Drawing, undrawn: &[u64], held: bool) {
     let t = Tokens::get();
-    let waiting: Vec<u64> =
-        view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect();
-    for id in &waiting {
+    let (text, colour) = if held {
+        (format!("⟳ {}", tr!("ui.sheet_page.needs_update")), t.warning)
+    } else {
+        (tr!("ui.sheet_page.projecting").to_owned(), t.text_dim)
+    };
+    for id in undrawn {
         let Ok(centre) = drawing.view_centre(*id) else { continue };
         // The words alone, on the chip the other states use: no outline round an empty place.
         let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
-        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+        say(painter, place, text.clone(), colour, *id);
     }
-    waiting
 }
 
-/// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
-/// "Needs update"). Nothing for a
-/// view drawn and current.
-pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
+/// What is missing from a view, why it draws nothing, and whether it needs an update.
+fn words(status: &Status, left_out: Option<&drawing_scene::ViewOmission>, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
-        Status::Drawn => {}
+        Status::Drawn => match left_out {
+            Some(drawing_scene::ViewOmission::Tessellation(why)) => {
+                words.push(tr!("ui.sheet_page.left_out", reason = &crate::i18n::tr_diagnostic(why)))
+            }
+            Some(drawing_scene::ViewOmission::PerforationLimit(count)) => {
+                words.push(tr!("ui.sheet_page.perforation_limit", count = &count.to_string()))
+            }
+            Some(drawing_scene::ViewOmission::Perforations(_)) => words.push(tr!("ui.sheet_page.perforations_invalid").to_owned()),
+            None => {}
+        },
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
-        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = &crate::i18n::tr_diagnostic(why))),
     }
     if out_of_date {
         words.push(tr!("ui.sheet_page.needs_update").to_owned());
@@ -1435,6 +1596,8 @@ pub(crate) struct Marks {
     /// [`Marks::lit_before`] keeps highlights: a drag's dimensions left out of the sheet keep the ink
     /// with them aside, and it is shown again, not made again, once the drag ends with nothing moved.
     ink_before: std::sync::Mutex<Vec<KeptInk>>,
+    /// The GPU's last picture of the whole sheet, for a zoom ([`WholePicture`]).
+    whole: std::sync::Mutex<Option<WholePicture>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1467,7 +1630,7 @@ const LIT_INKS: usize = 4;
 #[derive(Clone, PartialEq)]
 struct InkKey {
     only: Option<(Vec<u64>, Vec<u64>)>,
-    /// The objects whose marks are left out ([`Marks::paint_except`]).
+    /// The objects whose marks are left out ([`Marks::paint_with`]).
     except: Vec<u64>,
     scale: u64,
     colours: [Color32; 5],
@@ -1506,6 +1669,22 @@ impl InkKey {
         }
     }
 
+    /// Whether `other` is this ink at another place within a pixel ([`InkKey::phase`]) only.
+    fn moved_from(&self, other: &InkKey) -> bool {
+        let InkKey { only, except, scale, colours, ppp, options, tessellated, phase, pen } = self;
+        *phase != other.phase
+            && (only, except, scale, colours, ppp, options, tessellated, pen)
+                == (&other.only, &other.except, &other.scale, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
+    }
+
+    /// Whether `other` is this ink at another scale: the same marks in the same colours and line widths,
+    /// wherever the sheet lies ([`InkKey::phase`]).
+    fn zoomed_from(&self, other: &InkKey) -> bool {
+        let InkKey { only, except, scale: _, colours, ppp, options, tessellated, phase: _, pen } = self;
+        (only, except, colours, ppp, options, tessellated, pen)
+            == (&other.only, &other.except, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
+    }
+
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
     /// is named, so a new one has to be placed here or with [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
@@ -1526,7 +1705,9 @@ fn phase_of(origin: Pos2, ppp: f32) -> [i32; 2] {
 }
 
 /// Puts the ink kept for `key` into `current`, when it is `current` or among `before`, or else
-/// leaves `current` empty to be made. A `current` for other marks goes to the end of `before`.
+/// leaves `current` empty to be made. A `current` for other marks goes to the end of `before`,
+/// without its picture: only the ink shown holds one, so a drag's sheet, drawn again without what it
+/// moves, never needs the memory of two.
 /// Inks of another size or colour go: a zoom seldom comes back to the same scale exactly. Then
 /// the oldest go until `before` holds [`LIT_INKS`] - 1.
 fn reuse_kept(current: &mut Option<KeptInk>, before: &mut Vec<KeptInk>, key: &InkKey) {
@@ -1534,7 +1715,7 @@ fn reuse_kept(current: &mut Option<KeptInk>, before: &mut Vec<KeptInk>, key: &In
         return;
     }
     before.retain(|ink| ink.key.looks_like(key));
-    before.extend(current.take().filter(|ink| ink.key.looks_like(key)));
+    before.extend(current.take().filter(|ink| ink.key.looks_like(key)).map(|ink| KeptInk { picture: None, ..ink }));
     *current = before.iter().position(|ink| ink.key == *key).map(|i| before.remove(i));
     let over = before.len().saturating_sub(LIT_INKS - 1);
     before.drain(..over);
@@ -1563,16 +1744,82 @@ struct KeptInk {
     /// The meshes of the runs made so far, as [`MadeRun::lines`] and [`MadeRun::fills`] index them:
     /// for a key not [`InkKey::tessellated`], the shapes as stroked, fills already meshes.
     meshes: Vec<egui::Shape>,
-    /// A drag's marks drawn as one picture ([`Marks::paint_picture`]).
+    /// The marks drawn as one picture ([`Marks::paint_picture`]): a drag's, or the still sheet's
+    /// where the window's GPU draws it.
     picture: Option<InkPicture>,
+    /// Where the sheet's origin lay on the last frame, and when it last moved, by the window's clock.
+    moved: (Pos2, f64),
+    /// Whether the GPU took no picture of it on the last frame, so its meshes were painted: a pan
+    /// then makes them again at each place within a pixel, as it never waits for a rest.
+    refused: bool,
+    /// The scale (its bits) the sheet was last shown at, and when that last changed, by the window's clock.
+    zoomed: (u64, f64),
+    /// The size of the canvas it was last shown on at its own scale: a sheet fitted to a canvas changes scale
+    /// with the canvas's size, and that isn't a zoom.
+    canvas: egui::Vec2,
 }
+
+/// How long the scale stays as it is before a sheet shown as a stretched picture is drawn sharp again, in
+/// seconds (#37713).
+const ZOOM_REST: f64 = 0.08;
+
+/// The scales a picture is stretched to, as parts of its own: past them it would show as blocks, or lose thin
+/// lines, and the sheet's ink is drawn again.
+const STRETCH: std::ops::RangeInclusive<f64> = 0.4..=4.0;
+/// [`STRETCH`] for the picture of the whole sheet, coarser round a sharp one than nothing there at all.
+const STRETCH_WHOLE: std::ops::RangeInclusive<f64> = 0.4..=16.0;
+
+/// The most pixels of a picture of the whole sheet kept beside a sharper one of a part of it: 16 MiB.
+const WHOLE_PIXELS: usize = 1 << 22;
+
+/// The GPU's picture of all of the sheet's ink, kept when the sheet zooms in past it: a zoom out shows it
+/// where the sharper picture of a part doesn't reach (#37713). It was drawn to be shown, so it costs nothing
+/// to make; without one, as after an edit made zoomed in, the sheet's ink is drawn again there.
+struct WholePicture {
+    key: InkKey,
+    made_at: OnScreen,
+    picture: InkPicture,
+}
+
+/// How long a sheet drawn as the GPU's picture rests before its picture is drawn again at the
+/// sheet's place within a pixel ([`InkKey::phase`]), in seconds. While it pans, the picture made at
+/// another phase moves by whole pixels, up to half a pixel off, rather than being drawn again at each
+/// step (#32725).
+const PHASE_REST: f64 = 0.25;
 
 /// Kept marks drawn into a texture: its top-left pixel and its size, in physical pixels on the
 /// screen as at [`KeptInk::made_at`].
 struct InkPicture {
     origin: [i32; 2],
     size: [usize; 2],
-    texture: egui::TextureHandle,
+    texture: PictureTexture,
+}
+
+/// Where an [`InkPicture`] was drawn: on the CPU ([`picture_of`]) and uploaded, or on the window's GPU
+/// (#32723).
+enum PictureTexture {
+    Cpu(egui::TextureHandle),
+    Gpu(crate::gpu::mesh_picture::MeshPicture),
+}
+
+impl PictureTexture {
+    fn id(&self) -> egui::TextureId {
+        match self {
+            PictureTexture::Cpu(texture) => texture.id(),
+            PictureTexture::Gpu(picture) => picture.id,
+        }
+    }
+
+    /// Whether it is what `gpu` (a GPU maker, or none) shows: drawn on the CPU when there is none, and
+    /// else by this maker, the draw last asked for done. A picture from a lost device's maker, or one
+    /// whose frame was dropped before the window prepared it, is drawn again.
+    fn shown_by(&self, gpu: Option<&crate::gpu::mesh_picture::MeshPictures>) -> bool {
+        match (self, gpu) {
+            (PictureTexture::Cpu(_), None) => true,
+            (PictureTexture::Gpu(picture), Some(maker)) => maker.owns(picture) && picture.landed(),
+            _ => false,
+        }
+    }
 }
 
 /// The most pixels a drag's picture holds (64 MiB): a larger one paints the meshes instead.
@@ -1756,6 +2003,19 @@ impl Marks {
     }
 
     fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
+        // The same drawing with its curves cut finer or coarser, as a zoom asks: its last pictures still show
+        // it, stretched, until it rests. The ink they come with is never this one's, as the scale it was made
+        // at asks for the other fineness.
+        let pictures = match &previous {
+            Some(marks) if marks.generation == generation && marks.tolerance != tolerance && marks.detail == detail && marks.error.is_none() => {
+                let take = |ink: Option<KeptInk>| ink.filter(|ink| ink.picture.is_some());
+                (marks.ink.lock().ok().and_then(|mut ink| take(ink.take())), marks.whole.lock().ok().and_then(|mut whole| whole.take()))
+            }
+            Some(marks) if marks.generation == generation && marks.detail == detail => {
+                (None, marks.whole.lock().ok().and_then(|mut whole| whole.take()))
+            }
+            _ => (None, None),
+        };
         let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
         // Which groups draw what they drew before, and the sheet's ink kept for them then.
         let same = previous.as_ref().map(|marks| unchanged(marks, scene)).unwrap_or_default();
@@ -1770,7 +2030,8 @@ impl Marks {
             groups: Vec::new(),
             source: None,
             error: None,
-            ink: Default::default(),
+            ink: std::sync::Mutex::new(pictures.0),
+            whole: std::sync::Mutex::new(pictures.1),
             ink_before: Default::default(),
             dragged: Default::default(),
             dragged_more: Default::default(),
@@ -1816,13 +2077,15 @@ impl Marks {
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
-        self.paint_except(painter, at, visible, colours, ppp, pictures, &[]);
+        self.paint_with(painter, at, visible, colours, ppp, pictures, &[], None);
     }
 
-    /// [`Marks::paint`] without the marks of the objects in `except`: the dimensions a sheet drag lays
-    /// out where they go ([`view_tools::live_dimensions`]).
+    /// [`Marks::paint`] without the marks of the objects in `except` (the dimensions a sheet drag lays
+    /// out where they go, [`view_tools::live_dimensions`]), the kept meshes drawn once into a picture by
+    /// `gpu`, the window's GPU, when it is given and takes them: each frame then sends the picture's four
+    /// corners (#32723).
     #[allow(clippy::too_many_arguments)]
-    fn paint_except(
+    fn paint_with(
         &self,
         painter: &egui::Painter,
         at: &OnScreen,
@@ -1831,6 +2094,7 @@ impl Marks {
         ppp: f32,
         pictures: &PictureTextures,
         except: &[u64],
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
             // Every other object's marks, `except` tested on each group: a drag's few live dimensions cost
@@ -1841,14 +2105,115 @@ impl Marks {
         };
         // The ink kept for these marks, or else made from ink kept with others left out: a drag's
         // dimensions leave the sheet's ink without making it all again, and the ink with them comes back.
+        // Ink that has only moved within a pixel is left to `paint_kept`: a GPU picture of it stays
+        // while the sheet pans.
         let key = InkKey::new(painter, at, colours, ppp, None, except, KeptAs::Meshes);
-        if let Ok(mut before) = self.ink_before.lock() {
+        if gpu.is_some_and(|gpu| self.paint_stretched(&mut kept, painter, at, &key, ppp, gpu)) {
+            return;
+        }
+        self.keep_whole(&mut kept, &key, ppp);
+        let only_moved = kept.as_ref().is_some_and(|ink| ink.key.moved_from(&key));
+        if !only_moved && let Ok(mut before) = self.ink_before.lock() {
             reuse_kept(&mut kept, &mut before, &key);
             if kept.is_none() {
                 *kept = before.iter().rev().find_map(|ink| self.ink_over(ink, &key, |_| true));
             }
         }
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes);
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes, gpu);
+    }
+
+    /// While the sheet zooms, paints the GPU's last picture of its ink stretched to the scale `at` has now,
+    /// so a step of the wheel sends a few corners rather than making every line again (#37713). The first
+    /// frame [`ZOOM_REST`] after the last change of scale draws the ink sharp, as [`Marks::paint_kept`] does.
+    /// Where the picture doesn't reach, the picture of the whole sheet shows ([`WholePicture`]). False,
+    /// painting nothing, when the sheet isn't zooming, a canvas of another size is what changed its scale, or its
+    /// pictures don't hold all the ink on screen.
+    fn paint_stretched(
+        &self,
+        kept: &mut Option<KeptInk>,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        key: &InkKey,
+        ppp: f32,
+        gpu: &crate::gpu::mesh_picture::MeshPictures,
+    ) -> bool {
+        let Some(ink) = kept.as_mut() else { return false };
+        let now = painter.ctx().input(|i| i.time);
+        if ink.zoomed.0 != key.scale {
+            ink.zoomed = (key.scale, now);
+        }
+        let canvas = painter.clip_rect().size();
+        if ink.key.scale == key.scale {
+            ink.canvas = canvas;
+            return false;
+        }
+        if ink.canvas != canvas || !ink.key.zoomed_from(key) || now - ink.zoomed.1 >= ZOOM_REST {
+            return false;
+        }
+        let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return false };
+        let moved = |from: &OnScreen, area: Rect| Rect::from_two_pos(at.screen(from.paper(area.min)), at.screen(from.paper(area.max)));
+        let need = moved(&ink.made_at, bounds).intersect(painter.clip_rect());
+        // Where a picture made at `from` lies now, while it is this maker's, drawn, and not stretched too far.
+        let shown = |picture: &InkPicture, from: &OnScreen, stretch: &std::ops::RangeInclusive<f64>| {
+            let usable = picture.texture.shown_by(Some(gpu)) && stretch.contains(&(at.scale / from.scale));
+            usable.then(|| moved(from, picture_area(picture.origin, picture.size, ppp)))
+        };
+        let near = ink.picture.as_ref().and_then(|picture| Some((picture.texture.id(), shown(picture, &ink.made_at, &STRETCH)?)));
+        // A hair of a pixel's rounding between the two placings of one edge is no gap.
+        let covers = |area: Rect| area.expand(0.5 / ppp).contains_rect(need);
+        let whole = self.whole.lock().ok();
+        let whole = whole.as_deref().and_then(Option::as_ref).filter(|whole| whole.key.zoomed_from(key) && key.except.is_empty());
+        let far = whole.and_then(|whole| Some((whole.picture.texture.id(), shown(&whole.picture, &whole.made_at, &STRETCH_WHOLE)?)));
+        let (sharp, soft) = match (near, far) {
+            (Some(near), _) if covers(near.1) => (Some(near), None),
+            (near, Some(far)) if covers(far.1) => (near, Some(far)),
+            _ => return false,
+        };
+        let paint = |(texture, area): (egui::TextureId, Rect), part: Rect| {
+            let part = part.intersect(area);
+            if part.is_positive() {
+                let picture = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                let mut mesh = egui::Mesh::with_texture(texture);
+                mesh.add_rect_with_uv(part, egui::emath::RectTransform::from_to(area, picture).transform_rect(part), WHITE);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        };
+        if let Some(sharp) = sharp {
+            paint(sharp, sharp.1);
+        }
+        if let Some(soft) = soft {
+            // Round the sharper picture, never under it: a line blended twice would show darker.
+            let hole = sharp.map_or(Rect::NOTHING, |(_, area)| area.intersect(soft.1));
+            if hole.is_positive() {
+                let Rect { min, max } = soft.1;
+                paint(soft, Rect::from_min_max(min, Pos2::new(max.x, hole.min.y)));
+                paint(soft, Rect::from_min_max(Pos2::new(min.x, hole.max.y), max));
+                paint(soft, Rect::from_min_max(Pos2::new(min.x, hole.min.y), Pos2::new(hole.min.x, hole.max.y)));
+                paint(soft, Rect::from_min_max(Pos2::new(hole.max.x, hole.min.y), Pos2::new(max.x, hole.max.y)));
+            } else {
+                paint(soft, soft.1);
+            }
+        }
+        painter.ctx().request_repaint_after(Duration::from_secs_f64(ZOOM_REST));
+        true
+    }
+
+    /// Before `kept` is drawn at another scale (`key`), keeps its GPU picture as the sheet's whole one when it
+    /// holds all of the sheet's ink ([`WholePicture`]).
+    fn keep_whole(&self, kept: &mut Option<KeptInk>, key: &InkKey, ppp: f32) {
+        let Some(ink) = kept.as_mut().filter(|ink| ink.key.scale != key.scale && ink.key.except.is_empty()) else { return };
+        let bounds = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b));
+        let whole = |picture: &InkPicture| {
+            matches!(&picture.texture, PictureTexture::Gpu(gpu) if gpu.landed())
+                && picture.size[0].saturating_mul(picture.size[1]) <= WHOLE_PIXELS
+                && bounds.is_some_and(|bounds| picture_area(picture.origin, picture.size, ppp).contains_rect(bounds))
+        };
+        if ink.picture.as_ref().is_some_and(whole)
+            && let Some(picture) = ink.picture.take()
+            && let Ok(mut slot) = self.whole.lock()
+        {
+            *slot = Some(WholePicture { key: ink.key.clone(), made_at: ink.made_at, picture });
+        }
     }
 
     /// `ink` made over for `key` and these marks. `same` says whether group `g` draws the marks it
@@ -1860,7 +2225,8 @@ impl Marks {
     ///   [`Marks::ink_runs`] says.
     ///
     /// So a dimension a drag picks up, or a release that moves it, makes one or two runs again, not
-    /// the whole sheet. None when `ink` is for other marks, another size or other colours.
+    /// the whole sheet. The meshes come over, never the picture: it shows the marks `ink` was for, so
+    /// one is drawn anew. None when `ink` is for other marks, another size or other colours.
     fn ink_over(&self, ink: &KeptInk, key: &InkKey, same: impl Fn(usize) -> bool) -> Option<KeptInk> {
         if ink.key.only != key.only || !ink.key.looks_like(key) {
             return None;
@@ -1883,7 +2249,17 @@ impl Marks {
             })
             .collect();
         let runs = self.ink_runs(kept, &ink.made_at, ppp, only, &key.except, false);
-        Some(KeptInk { key: key.clone(), made_at: ink.made_at, runs, meshes: ink.meshes.clone(), picture: None })
+        Some(KeptInk {
+            key: key.clone(),
+            made_at: ink.made_at,
+            runs,
+            meshes: ink.meshes.clone(),
+            picture: None,
+            moved: ink.moved,
+            refused: false,
+            zoomed: ink.zoomed,
+            canvas: ink.canvas,
+        })
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1897,7 +2273,8 @@ impl Marks {
     /// tessellation options: the runs that meet `visible`, each made the first time it shows, moved
     /// as far as the sheet has moved since.
     /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
-    /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]).
+    /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]);
+    /// tessellated runs are painted as one picture drawn by `gpu` too, when it is given.
     #[allow(clippy::too_many_arguments)]
     fn paint_kept(
         &self,
@@ -1911,20 +2288,36 @@ impl Marks {
         except: &[u64],
         skip_callouts: bool,
         kept_as: KeptAs,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let key = InkKey::new(painter, at, colours, ppp, only, except, kept_as);
         let options = key.options;
-        if kept.as_ref().is_none_or(|ink| ink.key != key) {
+        let (origin, now) = (at.screen(Vec2::ZERO), painter.ctx().input(|i| i.time));
+        // A GPU picture moving within a pixel keeps the ink made at its last phase until it rests.
+        let resting = |ink: &mut KeptInk| {
+            if ink.moved.0 != origin {
+                ink.moved = (origin, now);
+            }
+            now - ink.moved.1 >= PHASE_REST
+        };
+        let moving =
+            kept_as == KeptAs::Meshes && gpu.is_some() && kept.as_mut().is_some_and(|ink| !resting(ink) && !ink.refused && ink.key.moved_from(&key));
+        if moving {
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
+        } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
             let runs = self.ink_runs(Vec::new(), at, ppp, only, except, skip_callouts);
-            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None });
+            let (zoomed, canvas) = ((key.scale, now), painter.clip_rect().size());
+            *kept =
+                Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false, zoomed, canvas });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
         // Whole physical pixels, so lines the tessellator put on pixels stay on them.
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
         let clip = painter.clip_rect().translate(-by);
-        if kept_as == KeptAs::Picture {
-            if self.paint_picture(ink, painter, clip, by, colours, ppp, options) {
+        if kept_as == KeptAs::Picture || (kept_as == KeptAs::Meshes && gpu.is_some()) {
+            ink.refused = !self.paint_picture(ink, painter, clip, by, colours, ppp, options, gpu);
+            if !ink.refused {
                 return;
             }
             ink.picture = None;
@@ -1989,10 +2382,10 @@ impl Marks {
     }
 
     /// Paints `ink` as one textured rectangle moved `by`, so each frame of a drag sends four corners
-    /// rather than every mesh (#30733). The picture is drawn from the runs' meshes as the GPU draws
-    /// them ([`picture_of`]), over the ink that `clip` shows grown a quarter of the clip each way, and
-    /// drawn again once the drag shows ink outside it. False, painting nothing, when the GPU or
-    /// [`PICTURE_PIXELS`] takes no picture of even what `clip` shows.
+    /// rather than every mesh (#30733). The picture is drawn from the runs' meshes, by `gpu` when it is
+    /// given (#32723) and else as the GPU draws them ([`picture_of`]), over the ink that `clip` shows
+    /// grown a quarter of the clip each way, and drawn again once the drag shows ink outside it. False,
+    /// painting nothing, when the GPU or [`PICTURE_PIXELS`] takes no picture of even what `clip` shows.
     #[allow(clippy::too_many_arguments)]
     fn paint_picture(
         &self,
@@ -2003,6 +2396,7 @@ impl Marks {
         colours: [Color32; 5],
         ppp: f32,
         options: egui::epaint::TessellationOptions,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) -> bool {
         let Some(bounds) = ink.runs.iter().map(|run| run.area).reduce(|a, b| a.union(b)) else { return true };
         let need = bounds.intersect(clip);
@@ -2011,14 +2405,36 @@ impl Marks {
         }
         let max_side = painter.ctx().input(|i| i.max_texture_side);
         let Some(needed) = pixel_window(need, ppp, max_side) else { return false };
-        if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed)) {
+        if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed) || !picture.texture.shown_by(gpu)) {
             let grown = need.expand2(clip.size() * 0.25).intersect(bounds);
             let (origin, size) = pixel_window(grown, ppp, max_side).unwrap_or(needed);
+            let pixels = size.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+            // A picture the GPU won't take, as after it refused a draw this size, falls back before
+            // anything is made for it, or painted: the meshes show the current ink.
+            if gpu.is_some_and(|maker| !maker.fits(pixels)) {
+                return false;
+            }
             let area = picture_area(origin, size, ppp);
             let shown = self.made_runs(ink, area, area, colours, ppp, options);
             let meshes = in_order(&ink.meshes, &shown).filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(&**mesh) } else { None });
-            let image = egui::ColorImage::new(size, picture_of(meshes, origin, size, ppp));
-            let texture = painter.ctx().load_texture("sheet-drag-picture", image, egui::TextureOptions::NEAREST);
+            let texture = match gpu {
+                Some(maker) => {
+                    // The texture is kept while the picture's size stays.
+                    let mut slot = ink.picture.take().and_then(|picture| match picture.texture {
+                        PictureTexture::Gpu(picture) => Some(picture),
+                        PictureTexture::Cpu(_) => None,
+                    });
+                    // The draw goes before the picture's mesh: the window prepares it first.
+                    let Some(draw) = maker.draw(&mut slot, meshes, origin, pixels, ppp) else { return false };
+                    painter.add(draw);
+                    let Some(picture) = slot else { return false };
+                    PictureTexture::Gpu(picture)
+                }
+                None => {
+                    let image = egui::ColorImage::new(size, picture_of(meshes, origin, size, ppp));
+                    PictureTexture::Cpu(painter.ctx().load_texture("sheet-drag-picture", image, egui::TextureOptions::NEAREST))
+                }
+            };
             ink.picture = Some(InkPicture { origin, size, texture });
         }
         if let Some(picture) = &ink.picture {
@@ -2182,7 +2598,7 @@ impl Marks {
         if let Ok(mut before) = self.lit_before.lock() {
             reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), &[], KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes, None);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2204,8 +2620,9 @@ impl Marks {
         self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners: moving, labels: &[] }), true);
     }
 
-    /// What a sheet drag moves, in `accent`, as [`Self::paint_moving`] paints a moving view: every
-    /// mark of `owners`, and of the views in `labels` only their labels, which move without them.
+    /// [`Self::paint_dragged_group`] for a drag's first group, with no GPU: its picture drawn on the CPU
+    /// ([`picture_of`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_dragged(
         &self,
@@ -2219,12 +2636,14 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
     ) {
-        self.paint_dragged_group(painter, at, visible, ppp, pictures, objects, owners, labels, accent, 0);
+        self.paint_dragged_group(painter, at, visible, ppp, pictures, objects, owners, labels, accent, 0, None);
     }
 
-    /// [`Self::paint_dragged`] for one of a drag's groups, `slot`: each group keeps its own meshes,
-    /// the first in [`Marks::dragged`], so groups going different ways don't make each other's again
-    /// every frame.
+    /// What one of a sheet drag's groups, `slot`, moves, in `accent`, as [`Self::paint_moving`] paints a
+    /// moving view: every mark of `owners`, and of the views in `labels` only their labels, which move
+    /// without them. Each group keeps its own meshes, the first in [`Marks::dragged`], so groups going
+    /// different ways don't make each other's again every frame. Its picture is drawn by `gpu`, the
+    /// window's GPU, when it is given, as the still sheet's is (#32723), and else on the CPU.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_dragged_group(
         &self,
@@ -2238,10 +2657,11 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
         slot: usize,
+        gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let only = Only { owners, labels };
         let paint =
-            |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture);
+            |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture, gpu);
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
         let kept = !self.pictured(Some(only))
             && match slot.checked_sub(1) {
@@ -2269,7 +2689,6 @@ impl Marks {
             more.truncate(groups.saturating_sub(1));
         }
     }
-
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
     /// ([`Marks::paint`]).
     #[allow(clippy::too_many_arguments)]

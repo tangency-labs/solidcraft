@@ -179,6 +179,125 @@ fn an_open_record_marked_closed_is_still_open() {
     assert_eq!(imp.report.solids, 0);
 }
 
+/// The washer's record with a loose square beside it, in one body: a closed region and an open
+/// shell, as a reader leaves a solid whose other faces it could not read.
+fn washer_and_loose_square() -> ImportRecords {
+    use solidcore_record::brep::{Loop, Shell};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let mut r = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    // Clear of the washer: 500 mm above where the sheet is written.
+    let far = ["0.,0.", "10.,0.", "10.,10.", "0.,10."].iter().fold(SQUARE_SHEET.to_string(), |text, at| {
+        text.replace(&format!("CARTESIAN_POINT('',({at},0.))"), &format!("CARTESIAN_POINT('',({at},500.))"))
+    });
+    let mut square = kept(&far).bodies.remove(0).brep.unwrap();
+    let all = r.bodies[0].brep.as_mut().unwrap();
+    let [s0, f0, e0, v0] = [all.shells.len(), all.faces.len(), all.edges.len(), all.vertices.len()].map(|n| u32::try_from(n).unwrap());
+    all.regions[0].shells.extend(square.regions[0].shells.iter().map(|s| s + s0));
+    for shell in &mut square.shells {
+        let Shell::Faces { faces, .. } = shell else { panic!("the square is a face") };
+        faces.iter_mut().for_each(|f| f.face += f0);
+    }
+    for l in square.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { panic!("the square has edges") };
+        edges.iter_mut().for_each(|u| u.edge += e0);
+    }
+    for e in &mut square.edges {
+        e.vertices = e.vertices.map(|v| v + v0);
+        e.uses.iter_mut().for_each(|u| u.face += f0);
+    }
+    all.shells.append(&mut square.shells);
+    all.faces.append(&mut square.faces);
+    all.edges.append(&mut square.edges);
+    all.vertices.append(&mut square.vertices);
+    *all = all.canonical().unwrap().brep;
+    let faces = all.faces.len() as u64;
+    r.bodies[0].face_origin = (0..faces).collect();
+    r
+}
+
+/// A body with a closed region and an open shell beside it is no solid: it has no volume, so the
+/// import does not count it as one.
+#[test]
+fn a_solid_with_loose_faces_beside_it_is_open() {
+    let r = washer_and_loose_square();
+    let brep = r.bodies[0].brep.as_ref().unwrap();
+    assert!(!r.bodies[0].sheet && brep.regions.len() > 1, "its record alone looks like a solid");
+    assert!(r.bodies[0].is_open());
+    let imp = records_import(&r).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].body.is_surface() && !imp.bodies[0].closed);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 0));
+    // The washer alone is a solid.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let washer = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    let imp = records_import(&washer).unwrap();
+    assert!(!washer.bodies[0].is_open() && imp.bodies[0].closed);
+    assert_eq!(imp.report.solids, 1);
+}
+
+/// Every kind of solid is still counted as one: poles and seams (a sphere, a cone, a torus, a
+/// cylinder), a void, two lumps in one body, and a copy placed elsewhere.
+#[test]
+fn whole_solids_are_not_taken_for_open_bodies() {
+    use crate::BoolOp;
+    use solidcore_record::Vec3;
+    let cube = |at: f64, size: f64| crate::box_solid(Vec3::new(at, at, at), Vec3::new(at + size, at + size, at + size)).unwrap();
+    let cone = crate::revolve_about_axis(Vec3::ZERO, Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [0.0, 10.0]]).remove(0);
+    let shapes = [
+        ("sphere", crate::sphere(Vec3::ZERO, 5.0).unwrap()),
+        ("cone", cone),
+        ("torus", crate::torus(Vec3::ZERO, 10.0, 3.0).unwrap()),
+        ("cylinder", crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap()),
+        ("void", crate::boolean(&cube(0.0, 20.0), &cube(5.0, 5.0), BoolOp::Cut).unwrap().unwrap()),
+        ("round void", crate::boolean(&cube(-10.0, 20.0), &crate::sphere(Vec3::ZERO, 5.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
+        ("two lumps", crate::boolean(&cube(0.0, 5.0), &cube(20.0, 5.0), BoolOp::Union).unwrap().unwrap()),
+    ];
+    for (name, body) in &shapes {
+        let input = [super::NativeRecordBody { name: (*name).into(), body, issues: Vec::new() }];
+        let (shared, made) = super::records_from_bodies("Part", &input).unwrap();
+        let mut records = ImportRecords::clone(&shared);
+        let mut copy = RecordBody { brep: None, face_origin: Vec::new(), copy_of: Some(0), ..records.bodies[0].clone() };
+        copy.placement = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 400.0, 0.0, 1.0]]);
+        records.bodies.push(copy);
+        records.tree[0].bodies = vec![0, 1];
+        let read = records_import(&records).unwrap();
+        let regions = records.bodies[0].brep.as_ref().unwrap().material_regions().len();
+        assert_eq!(regions, if *name == "two lumps" { 2 } else { 1 }, "{name}");
+        assert!(records.bodies.iter().all(|b| !b.is_open()), "{name}");
+        assert!(made.bodies[0].closed && read.bodies.len() == 2 && read.bodies.iter().all(|b| b.closed), "{name}: {:?}", read.warnings);
+        assert_eq!((made.report.solids, read.report.solids, read.report.parts), (1, 1, 1), "{name}: a part placed twice is one solid");
+        let volume = |b: &crate::Body| measure(b).unwrap().volume;
+        let v = volume(body);
+        assert!(read.bodies.iter().all(|b| (volume(&b.body) - v).abs() < 1e-6 * v), "{name}");
+    }
+}
+
+/// Why a body came in as surfaces is the same whether its records are made from bodies or read
+/// back, and a body beside it has no such reason.
+#[test]
+fn records_from_bodies_keep_why_a_body_came_in_as_surfaces() {
+    let open = records_import(&kept(SQUARE_SHEET)).unwrap().bodies.remove(0).body;
+    let solid = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let why = crate::ImportIssue {
+        kind: crate::IssueKind::ImportedAsSurfaces,
+        item: None,
+        part: "Open".into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "Open: came in as surfaces".into(),
+    };
+    let inputs = [
+        super::NativeRecordBody { name: "Open".into(), body: &open, issues: vec![why] },
+        super::NativeRecordBody { name: "Box".into(), body: &solid, issues: Vec::new() },
+    ];
+    let (records, made) = super::records_from_bodies("Part", &inputs).unwrap();
+    let read = records_import(&records).unwrap();
+    let refused = |imp: &crate::StepImport| imp.bodies.iter().map(|b| b.refused.clone()).collect::<Vec<_>>();
+    assert_eq!(refused(&made), [Some("Open: came in as surfaces".to_string()), None]);
+    assert_eq!(refused(&read), refused(&made));
+}
+
 /// A copy of a record body is that body's part placed again: the same faces and volume where its
 /// own placement puts it, and the same file item and face sources, so the design knows both as one
 /// part, and the import's report counts it once. The copy carries no record of its own.
@@ -1071,4 +1190,58 @@ fn native_records_from_bodies_preserve_body_issues_across_json_reload_without_fl
     assert_eq!(reloaded_noted.report.issues.len(), 4);
     assert_eq!(reloaded_noted.report.issues[3].kind, super::IssueKind::File);
     assert_eq!(reloaded_noted.report.issues[3].detail, file_note);
+}
+
+/// A box record whose first edge is a polyline of `points` points, an item each. `at` places point
+/// `i` of the edge that runs from `a` to `b`.
+fn box_with_dense_edge(points: usize, at: impl Fn(usize, [f64; 3], [f64; 3]) -> [f64; 3]) -> ImportRecords {
+    use solidcore_record::Vec3;
+    let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let input = super::NativeRecordBody { name: "Dense".into(), body: &bx, issues: Vec::new() };
+    let (records, _) = super::records_from_bodies("Dense", &[input]).unwrap();
+    let mut records: ImportRecords = (*records).clone();
+    let brep = records.bodies[0].brep.as_mut().unwrap();
+    let [a, b] = brep.edges[0].vertices.map(|v| brep.vertices[v as usize].point);
+    let [old0, old1] = brep.edges[0].interval;
+    // A polyline's parameter counts its segments, and each pcurve runs on its edge's interval.
+    let last = (points - 1) as f64;
+    for u in brep.edges[0].uses.clone() {
+        let brep::Loop::Edges { edges } = &mut brep.faces[u.face as usize].loops[u.r#loop as usize] else { panic!("an edge loop") };
+        let (brep::Curve2::Spline { knots, .. } | brep::Curve2::RationalSpline { knots, .. }) = &mut *edges[u.position as usize].pcurve;
+        knots.iter_mut().for_each(|k| *k = (*k - old0) / (old1 - old0) * last);
+    }
+    brep.edges[0].curve = brep::Curve::Polyline { points: (0..points).map(|i| at(i, a, b)).collect() };
+    brep.edges[0].interval = [0.0, last];
+    records
+}
+
+#[test]
+fn a_record_past_the_fixed_item_cap_reads_when_its_size_pays_for_it() {
+    // A body the kernel built can hold more items than the fixed cap on a record from outside it.
+    // SolidCraft writes its record, so it should read it back: the cap rises with the length of
+    // the records as SolidCraft writes them.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, a, b| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * (i as f64 / (n - 1) as f64)));
+    assert!(records.bodies[0].brep.as_ref().unwrap().validate().is_err(), "past the fixed cap");
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert!(brep::item_limit(bytes) > n + 1000, "{bytes} bytes pay for the record");
+    let imp = records_import(&records).unwrap();
+    assert_eq!(imp.warnings, Vec::<String>::new());
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.record().faces.len(), 6);
+    assert!((measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_record_with_more_items_than_its_size_pays_for_is_refused() {
+    // Points as short as SolidCraft writes them, 14 bytes an item where the cap charges 16: the
+    // records as written again do not pay for a raised cap, and the body is refused before
+    // anything is built.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, _, _| [if i % 2 == 0 { 0.0 } else { 1.0 }, 0.0, 0.0]);
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert_eq!(brep::item_limit(bytes), brep::MAX_ITEMS, "{bytes} bytes keep the floor");
+    let imp = records_import(&records).unwrap();
+    assert!(imp.bodies.is_empty());
+    assert!(imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
 }

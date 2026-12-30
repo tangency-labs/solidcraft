@@ -230,7 +230,15 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     h.call("ui.view", json!({"view":"fit"}));
     let measured = result(&h).clone();
     assert!((measured["center_distance"].as_f64().unwrap() - 50.).abs() < 1e-8);
-    assert!(measured["distance_mm"].as_f64().unwrap() < 50. && measured["max"].as_f64().unwrap() > 50.);
+    // 50 - 3 - 5 and 50 + 3 + 5 along the line through the centres, (0.6, 0.8): the components shown
+    // are those of the length shown (#41441).
+    for (distance, from, to, length) in [("distance_mm", "from", "to", 42.), ("max", "max_from", "max_to", 58.)] {
+        assert!((measured[distance].as_f64().unwrap() - length).abs() < 1e-8);
+        for (index, part) in [(0, 0.6), (1, 0.8), (2, 0.)] {
+            let delta = measured[to][index].as_f64().unwrap() - measured[from][index].as_f64().unwrap();
+            assert!((delta - length * part).abs() < 1e-8, "{distance}: {measured}");
+        }
+    }
 
     for (label, distance, from, to) in [
         ("Center to center", "center_distance", "center_from", "center_to"),
@@ -248,6 +256,84 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
         assert!(texts.contains(&crate::prefs::show_mm(&h.app, measured[distance].as_f64().unwrap(), 1)));
         assert_eq!(*result(&h), measured, "changing the displayed distance must retain upstream measurement results");
     }
+}
+
+#[test]
+fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distances() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.preferences.length_decimals = 3;
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let made = h.app.run("component.create", json!({"name":"Plate","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":12,"height":4,"corner":[-10,-6,0],"body_name":"Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":made["occurrence"],"axis":[0,1,0],"angle":"30 deg","capture":true})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let body = world.body("Block").unwrap();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection = [[2., 0., 2. * 3f64.sqrt()], [0., 0., 0.]]
+        .into_iter()
+        .map(|p| {
+            let point = cad_values::Vec3::from(p);
+            let index = solidcraft_engine::doc::appearance::face_index_at(body, point).unwrap();
+            Sel::Face { body: "Block".into(), index, point }
+        })
+        .collect();
+    h.app.start("inspect.measure");
+    let before = result(&h).clone();
+    check_plate_readout(&mut h, "world", false);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    check_plate_readout(&mut h, "part", true);
+    assert_eq!(*result(&h), before);
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    check_plate_readout(&mut h, "small", true);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:report:part_z").is_none());
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:Value").is_some());
+}
+
+fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
+    use crate::scenario::rect_of;
+    let save = |h: &mut Harness, suffix: &str| {
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_PART_AXES_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join(format!("{name}{suffix}.png"))).unwrap();
+        }
+    };
+    h.frames(5);
+    save(h, "");
+    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
+    if !local {
+        assert!(rect_of("dialog:column:measure_results:Value").is_some());
+        return;
+    }
+    let body = rect_of("dialog:body:viewport").unwrap();
+    let scroll = |h: &mut Harness, delta: f32| {
+        let at = body.center();
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":delta}));
+        h.frames(28);
+        h.call("ui.move", json!({"x":5,"y":5}));
+        h.frames(3);
+    };
+    for (first, last, suffix) in [("distance", "ΔZ", "-world"), ("part_frame", "part_z", "-part")] {
+        let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
+        scroll(h, body.center().y - cell(first).union(cell(last)).center().y);
+        save(h, suffix);
+        // Check the text inside the actual scroll viewport at this window size.
+        let visible = |label: &str| {
+            h.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label
+                && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
+            })
+        };
+        let expected =
+            if first == "distance" { ["World ΔX", "2.000 mm", "3.464 mm", "4.000 mm"] } else { ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"] };
+        for label in expected {
+            assert!(visible(label), "{name} {suffix}: {label} in {body:?}");
+        }
+        assert!(!visible("-0.000 mm"));
+    }
+    scroll(h, 1000.);
 }
 
 #[test]
@@ -473,6 +559,7 @@ fn hovering_an_offset_row_draws_only_that_offset() {
 /// STL outlines are real distances even though they are not B-rep operands.
 #[test]
 fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.set_origin_shown(false);
@@ -539,6 +626,41 @@ fn measure_lists_a_faces_perimeter_after_its_area() {
     let plain = rows(&mut h, [5., 0., 5.]);
     assert_eq!(plain.len(), 2, "a face with no hole has one perimeter row: {plain:?}");
     assert!(plain[1].starts_with("Perimeter  "), "{plain:?}");
+}
+
+/// #37691: a flat face's second moments of area are folded away at first; opened, they show with the
+/// centroid and the axes. A round face has none.
+#[test]
+fn measure_folds_a_flat_faces_second_moments_of_area() {
+    const HEADER: &str = "dialog:section:Second moments of area";
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [10, 5, 5], "diameter": 4})).unwrap();
+    let face = |h: &Harness, x: f64, y: f64, z: f64| {
+        let point = cad_values::Vec3::new(x, y, z);
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let index = solidcraft_engine::doc::appearance::face_index_at(st.body("Plate").unwrap(), point).unwrap();
+        Sel::Face { body: "Plate".into(), index, point }
+    };
+    h.app.session.selection = vec![face(&h, 3.0, 3.0, 5.0)];
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
+    h.step(&json!({"click": {"handle": HEADER}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    let wall = face(&h, 12.0, 5.0, 2.5);
+    let mut d = h.app.dialog.take().unwrap();
+    d.inputs[0].items = vec![wall];
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert!(crate::scenario::rect_of(HEADER).is_none(), "a hole's wall isn't flat");
 }
 
 /// Snap points (#5912): hovering each hole's rim wakes its centre, and clicking the
@@ -825,7 +947,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     let sp = result(&h)["spacing"].clone();
     assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
     // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
-    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  Ø  3.00 mm"] {
+    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  ⌀  3.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 2, "each gap is labelled in the view: {text:?}");
@@ -898,4 +1020,58 @@ fn spacing_evidence(h: &mut Harness, name: &str) {
             image.save(std::path::Path::new(&dir).join(name)).unwrap();
         }
     }
+}
+
+/// Measure's "Area inside several edges" option (#37717): off, a third pick starts over; on, the
+/// edges round an opening add up to the area inside and the perimeter. It and the spacing option
+/// turn each other off.
+#[test]
+fn measure_area_option_gives_the_area_inside_an_opening() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":40,"width":24,"height":5,"corner":[-20,-12,0],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":6,"height":5,"corner":[-5,-3,0],"operation":"cut"})).unwrap();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let pick = |h: &mut Harness, [x, y]: [f64; 2]| {
+        let point = cad_values::Vec3::new(x, y, 5.0);
+        let index = {
+            let st = crate::open_meshing::session_world(&h.app.session);
+            let mesh = st.body("Plate").unwrap().mesh();
+            mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+        };
+        let mut d = h.app.dialog.take().unwrap();
+        d.pick(&h.app.session, Sel::Edge { body: "Plate".into(), index, point });
+        h.app.dialog = Some(d);
+    };
+    let sides = [[-5.0, 0.0], [5.0, 0.0], [0.0, 3.0], [0.0, -3.0]];
+    for side in &sides[..3] {
+        pick(&mut h, *side);
+    }
+    assert_eq!(measure_picks(&h), 1, "off, a third pick starts over from itself");
+
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.step(&json!({"click":{"handle":"measure:enclosed"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: false, enclosed: true, .. }));
+    for side in [sides[0], sides[1]] {
+        pick(&mut h, side);
+    }
+    h.frames(2);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("one closed loop")), "three sides: {text:?}");
+    pick(&mut h, sides[3]);
+    h.frames(2);
+    let text = painted_text(&mut h);
+    for want in ["Enclosed area", "60.00 mm²", "Perimeter", "32.00 mm"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
+    assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
+    h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+    h.frames(3);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }

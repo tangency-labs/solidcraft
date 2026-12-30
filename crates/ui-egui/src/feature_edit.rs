@@ -123,7 +123,7 @@ impl SolveApp {
         if let Err(error) = std::thread::Builder::new().name("feature edit".into()).spawn(move || {
             let _ = tx.send(compute());
         }) {
-            self.set_status(format!("could not prepare feature editor: {error}"), true);
+            self.set_localized_status(tr!(self, "feature_edit.failed", error = &error.to_string()), true);
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -170,11 +170,24 @@ impl SolveApp {
             Ok((original, rolled)) => {
                 // A stale result is discarded, never restarted against a newer design.
                 // Adoption preserves the live history stacks and current selection.
-                let restore = if pending.feature.is_some() { rolled } else { original.scratch() };
-                if let Err(error) = self.session.restore_editor(&pending.source, restore) {
-                    ended(self, "feature_edit", Outcome::Failed(error.to_string()));
-                    self.set_status(error.to_string(), true);
-                    return;
+                // Parameters changed meanwhile go into the design the editor opens on (#38464).
+                // Their undo steps were taken before its rollback, on the whole design: they stay.
+                let changed = !std::sync::Arc::ptr_eq(&self.session.doc, &pending.source.doc);
+                let history = changed.then(|| (self.session.undo.clone(), self.session.redo.clone()));
+                let prepared = self.session.with_changed_parameters(&pending.source, original).and_then(|original| {
+                    let restore = if pending.feature.is_some() { rolled } else { original.scratch() };
+                    self.session.restore_editor(&pending.source, restore).map(|()| original)
+                });
+                let original = match prepared {
+                    Ok(original) => original,
+                    Err(error) => {
+                        ended(self, "feature_edit", Outcome::Failed(error.to_string()));
+                        self.set_status(error.to_string(), true);
+                        return;
+                    }
+                };
+                if let Some((undo, redo)) = history {
+                    (self.session.undo, self.session.redo) = (undo, redo);
                 }
                 ended(self, "feature_edit", if pending.opens() { Outcome::Done } else { Outcome::Cancelled });
                 if let Some(feature) = pending.feature {

@@ -65,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "flip",
+            "free_ends",
             "instances",
             "param",
             "param2",
@@ -188,7 +189,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.offset", json!({"curves": null, "distance": 1})),
         ("sketch.offset", json!({"curves": 5, "distance": 1})),
         ("sketch.offset", json!({"curves": [5], "distance": 1})),
-        ("sketch.offset", json!({"curves": many(501, json!("l1")), "distance": 1})),
+        ("sketch.offset", json!({"curves": many(2001, json!("l1")), "distance": 1})),
         ("sketch.offset", json!({"curves": ["l1"]})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": true})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": ""})),
@@ -379,6 +380,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     // A `side` that is not a point is read as left out, as the handler does.
     assert_eq!(offset(json!({"side": "left"})), none);
     assert_eq!(offset(json!({"flip": 1})), ["`flip` must be true or false"]);
+    assert_eq!(offset(json!({"free_ends": true})), none);
+    assert_eq!(offset(json!({"free_ends": "yes"})), ["`free_ends` must be true or false"]);
     assert_eq!(offset(json!({"direction": "down"})), ["unknown direction `down` (one_side, symmetric)"]);
     assert_eq!(
         offset(json!({"direction": "FLIP"})),
@@ -518,6 +521,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<OffsetParams>(),
         &[
             (json!({"curves": ["l1"], "distance": 2}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": true}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": "yes"}), false),
             (json!({"curves": "l1", "distance": "w / 2", "direction": "symmetric", "instances": 3, "side": [1, 2]}), true),
             (json!({"curves": ["l1"]}), false),
             (json!({"distance": 2}), false),
@@ -930,4 +935,29 @@ fn replies_keep_their_shape() {
     // A piece cut from a projected edge names the edge it follows (#8979).
     let live = TrimOutcome::Trimmed { trimmed: "l7".into(), offset_released: Vec::new(), follows: None }.following(Some("l2".into()));
     assert_eq!(serde_json::to_value(&live).unwrap_or_default(), json!({"trimmed": "l7", "follows": "l2"}));
+}
+
+/// Patterning a closed sketch group returns the copy group ids in `groups`, conforming to
+/// [`PatternResult`], while patterning plain curves omits `groups` (#38115).
+#[test]
+fn a_group_pattern_answers_with_its_copy_groups_and_matches_its_schema() {
+    let schema = output_schema_for::<PatternResult>();
+    let (mut s, _) = editing(ParamCheck::Warn);
+    let plain = id_of(&run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 2})), "curves");
+    let plain_res = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [plain], "count": 2, "spacing": 10}));
+    assert!(plain_res.get("groups").is_none(), "plain pattern omits groups: {plain_res}");
+    matches(schema.clone(), "sketch.pattern.rectangular", &plain_res);
+
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed", "name": "Frame"}));
+    let group_id = made["group"].as_str().unwrap_or_default().to_string();
+    let rect_res = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group_id], "count": 3, "spacing": 30}));
+    assert_eq!(rect_res["groups"].as_array().map(Vec::len), Some(2), "{rect_res}");
+    matches(schema.clone(), "sketch.pattern.rectangular", &rect_res);
+
+    let (mut s, _) = editing(ParamCheck::Warn);
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed"}));
+    let group_id = made["group"].as_str().unwrap_or_default().to_string();
+    let circ_res = run(&mut s, "sketch.pattern.circular", json!({"entities": [group_id], "center": [50, 0], "count": 4}));
+    assert_eq!(circ_res["groups"].as_array().map(Vec::len), Some(3), "{circ_res}");
+    matches(schema, "sketch.pattern.circular", &circ_res);
 }

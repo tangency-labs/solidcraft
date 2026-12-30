@@ -124,14 +124,15 @@ fn resolution(k: &Kernel, target: &Brep) -> f64 {
 /// but on a face that continues its plane across a split (an imprint, a seam, a plate of two
 /// faces: [`continuing_faces`]) holds there. `target` is only read.
 ///
-/// shortcut: checked at those stations, not between them (a notch in a face narrower than a
-/// piece is missed); upgrade to the toe line against the face's boundary when a part can be
-/// notched that finely
+/// A toe off its face at a station is off it for good only where `opened` (side, leg) says no: an
+/// opening of the face under a toe is built over, and told once the bead is built
+/// ([`BeadNotice::ToeNotProved`]), as one between two stations is.
 ///
 /// # Errors
 ///
 /// The refusal [`NoRoomReason::LegPastFace`] naming the edge and the face, with the largest
-/// leg on that side whose toes stay on the face at the stations (halved down from the leg
+/// leg on that side whose toes stay on the face at the stations, but for openings (halved down
+/// from the leg
 /// until the bracket is `1e-7 (1 + hi)` wide, `hi` its upper end, for legs below about
 /// `1e-7 * 2^64`, past which the 64 halvings end first), or 0 where that leg is below the
 /// smallest the body builds ([`is_radius_supported`]: eight times its tolerance), as no leg
@@ -143,23 +144,27 @@ fn toes_on_faces(
     sides: [(FaceId, &Surface, Vec3, f64); 2],
     start: Point3,
     run: Vec3,
+    opened: &mut dyn FnMut(&mut Brep, usize, f64) -> Result<bool>,
 ) -> Result<()> {
     crate::profile::profile_scope!(k, "weld::bead::toes_on_faces");
-    for (face, surface, u, d) in sides {
+    for (i, (face, surface, u, d)) in sides.into_iter().enumerate() {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
+        // how many of the stations' toes are on the face
+        let stations = TOE_PIECES + 1;
         let holds =
-            |target: &mut Brep, onward: &[(FaceId, Vec<LoopId>)], leg: f64| -> Result<bool> {
-                for j in 0..=TOE_PIECES {
+            |target: &mut Brep, onward: &[(FaceId, Vec<LoopId>)], leg: f64| -> Result<u32> {
+                let mut on = 0;
+                for j in 0..stations {
                     let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
-                    if !toe_on_face(k, target, face, surface, &domain, p)?
-                        && !held_on_any(k, target, onward, p)?
+                    if toe_on_face(k, target, face, surface, &domain, p)?
+                        || held_on_any(k, target, onward, p)?
                     {
-                        return Ok(false);
+                        on += 1;
                     }
                 }
-                Ok(true)
+                Ok(on)
             };
-        if holds(target, &[], d)? {
+        if holds(target, &[], d)? == stations {
             continue;
         }
         // a toe off its face: the faces it may run on onto past a split of the face (an
@@ -173,7 +178,10 @@ fn toes_on_faces(
         // their holes read once, for every toe point of the halving
         let onward = with_holes(k, target, &onward)?;
         let holds = |target: &mut Brep, leg: f64| holds(target, &onward, leg);
-        if !onward.is_empty() && holds(target, d)? {
+        if !onward.is_empty() && holds(target, d)? == stations {
+            continue;
+        }
+        if opened(target, i, d)? {
             continue;
         }
         // the largest leg that holds, halved down until the bracket is a ten-millionth of its
@@ -185,7 +193,9 @@ fn toes_on_faces(
                 break;
             }
             let mid = 0.5 * (lo + hi);
-            if holds(target, mid)? {
+            // (on the face at some stations: off it over an opening, or not)
+            let on = holds(target, mid)?;
+            if on == stations || (on > 0 && opened(target, i, mid)?) {
                 lo = mid;
             } else {
                 hi = mid;
@@ -405,6 +415,16 @@ fn frame(
     // no span runs is no toe of the bead's)
     let whole = [BeadSpan::WHOLE];
     let covered: &[BeadSpan] = if within.is_empty() { &whole } else { within };
+    // the foot blend of the same pair tells an opening under a toe from a toe off its face
+    let mut opened = |target: &mut Brep, i: usize, leg: f64| -> Result<bool> {
+        let blend = crate::blend::foot_blend::FootBlend::of_edge(k, target, edge_id, pair)?;
+        let along = span_parameters(k, &blend, within)?;
+        let mut legs = [d1, d2];
+        if let Some(own) = legs.get_mut(i) {
+            *own = leg;
+        }
+        blend.toe_over_openings(k, target, i, legs, &along)
+    };
     for span in covered {
         toes_on_faces(
             k,
@@ -413,6 +433,7 @@ fn frame(
             [(face1, &f1, u1, d1), (face2, &f2, u2, d2)],
             start + run * span.from,
             run * (span.to - span.from),
+            &mut opened,
         )?;
     }
     // a sagitta past its bound: refused with the bound, the size that builds
@@ -544,19 +565,13 @@ fn flat_plane(
 ///
 /// Those of reading the control points.
 fn straight(curve: &Curve, start: Point3, end: Point3, tol: f64) -> Result<bool> {
-    let (points, weights) = match curve.kind() {
-        CurveKind::Line(_) => return Ok(true),
-        CurveKind::BSpline(c) => c.control_polygon()?,
-        _ => return Ok(false),
-    };
-    if (end - start).length() <= tol || !weights.iter().all(|&w| w > 0.0) {
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(true);
+    }
+    if (end - start).length() <= tol {
         return Ok(false);
     }
-    let dir = (end - start).unitize()?;
-    Ok(points.iter().all(|&p| {
-        let v = p - start;
-        (v - dir * v.dot(dir)).length() <= tol
-    }))
+    crate::blend::straight_wedge::straight_along(curve, start, (end - start).unitize()?, tol)
 }
 
 impl Frame {
@@ -917,13 +932,13 @@ fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
 /// square to the floor within that tolerance, an inside corner below 90 degrees with a wall
 /// that is neither a plane nor the outside of a cylinder (T29), two beads that share both
 /// faces without running on, and a bead no longer than the bound on its part behind the
-/// other's wall (with the beads it runs on into smoothly along material that runs on: the bound
-/// is a plane's, so a bead against a cylinder can be refused although its cut would leave some
-/// of it); [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
+/// other's wall (with the beads it runs on into smoothly along material that runs on) that reaches
+/// a gap, or runs on into no other bead and keeps nothing the parts build out of the cut at its
+/// other end; [`WeldGap::HalvesDifferAtCorner`] at the corner for an outside pair to mitre of
 /// two halves with different halves on the floor (their faces named in other orders); the same
 /// naming the edge for a concave bead on a
-/// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: any face but a
-/// plane and the outside of a cylinder, a cone or a sphere) and a convex bead on such a face
+/// face where the arc's bound is not proved ([`WeldGap::ConcaveNotProved`]: one that curves
+/// towards the bead too tightly for its leg, or folds back over it) and a convex bead on such a face
 /// of a joint that is not straight between two planes ([`WeldGap::ConvexNotProved`]), or
 /// where another face of the part stands over the bead beyond a toe
 /// ([`WeldGap::FaceBeyondToe`]); the foot blend's refusals, typed and with the size that
@@ -1054,6 +1069,33 @@ pub enum BeadNotice {
         /// A mitre builds here.
         mitre_builds: bool,
     },
+    /// A toe of a bead is on its face at every station looked at, so the bead is built, but the
+    /// strip from the joint to it is not proved on the face all along
+    /// ([`crate::blend::foot_blend::FootBlend::strip_unproved_on`]): the bead may run over an edge
+    /// of the face there, a notch. Or a toe runs off its face there, over an opening the bead is
+    /// built over at the legs asked
+    /// ([`crate::blend::foot_blend::FootBlend::toes_on_faces_except`]). One for each such place,
+    /// between two parts and along an edge of one; none where a bead cut at a wall is cut away, and of
+    /// a bead carried on to a mitre those along its own joint. In a tapered or rounded end the toe is
+    /// the one the end's legs give.
+    ToeNotProved {
+        /// The bead's joint, its place among those given.
+        joint: usize,
+        /// A point of the face's boundary there; `None` where the proof did not get so far (its
+        /// limit, or an error in it): the place is not known.
+        at: Option<Point3>,
+    },
+}
+
+/// The notices of beads built from some of a call's joints, each toe's joint named by its place
+/// in the call: `at` has it for each joint built.
+fn named_by(mut notices: Vec<BeadNotice>, at: &[usize]) -> Vec<BeadNotice> {
+    for notice in &mut notices {
+        if let BeadNotice::ToeNotProved { joint, .. } = notice {
+            *joint = at.get(*joint).copied().unwrap_or(*joint);
+        }
+    }
+    notices
 }
 
 /// [`bead_body_with`] and what it tells the user ([`BeadNotice`]).
@@ -1148,11 +1190,13 @@ pub fn bead_body_within(
     }
     // each edge's spans within its stretch; an edge left none builds nothing
     let along = spans_along(spans)?;
+    let mut kept_at = Vec::new();
     let (mut kept, mut kept_sizes, mut kept_pairs, mut kept_spans) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, (&e, &size)) in edges.iter().zip(sizes).enumerate() {
         let mine = within_stretch(&along, within.get(i).and_then(Option::as_deref))?;
         if !mine.is_empty() {
+            kept_at.push(i);
             kept.push(e);
             kept_sizes.push(size);
             kept_pairs.push(pairs.get(i).copied().flatten());
@@ -1186,10 +1230,9 @@ pub fn bead_body_within(
     // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
     // foot blend's
     if seen.is_empty() && spans.is_empty() && !clipped && ends == [BeadEnd::Square; 2] {
-        return Ok((
-            planar_and_foot(k, target, edges, sizes, face, pairs)?,
-            Vec::new(),
-        ));
+        let mut notices = Vec::new();
+        let body = planar_and_foot(k, target, edges, sizes, face, pairs, &mut notices)?;
+        return Ok((body, named_by(notices, &kept_at)));
     }
     let joints: Vec<BeadJoint> = edges
         .iter()
@@ -1249,23 +1292,22 @@ pub fn bead_body_within(
             &corner.into(),
             &mut notices,
         )?;
-        return Ok((body, notices));
+        return Ok((body, named_by(notices, &kept_at)));
     }
-    Ok((
-        beads_together(
-            k,
-            &mut parts,
-            &joints,
-            sizes,
-            face,
-            spans_each,
-            ends,
-            &[],
-            &[],
-            &[],
-        )?,
-        notices,
-    ))
+    let body = beads_together(
+        k,
+        &mut parts,
+        &joints,
+        sizes,
+        face,
+        spans_each,
+        ends,
+        &[],
+        &[],
+        &[],
+        &mut notices,
+    )?;
+    Ok((body, named_by(notices, &kept_at)))
 }
 
 /// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
@@ -1607,6 +1649,16 @@ pub fn beads_among_with_notices(
     beads_among_within(k, parts, joints, sizes, face, spans, &[], ends, corner)
 }
 
+fn least_corner_point(points: impl IntoIterator<Item = Point3>) -> Option<Point3> {
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    points.into_iter().min_by(|p, q| {
+        norm(p.x)
+            .total_cmp(&norm(q.x))
+            .then_with(|| norm(p.y).total_cmp(&norm(q.y)))
+            .then_with(|| norm(p.z).total_cmp(&norm(q.z)))
+    })
+}
+
 /// [`beads_among_with_notices`] with each joint's bead only within stretches of it (#24180
 /// W20: a fillet weld round a branch tube on a main tube, two parts, stops where the angle
 /// between the faces passes its limit or a leg runs off its face, [`joint_stretches`]):
@@ -1664,10 +1716,12 @@ pub fn beads_among_within(
     }
     // each joint's spans within its stretches; a joint left none builds nothing
     let along = spans_along(spans)?;
+    let mut kept_at = Vec::new();
     let (mut kept, mut kept_sizes, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     for (i, (joint, &size)) in joints.iter().zip(sizes).enumerate() {
         let mine = within_stretch(&along, within.get(i).and_then(Option::as_deref))?;
         if !mine.is_empty() {
+            kept_at.push(i);
             kept.push(joint.clone());
             kept_sizes.push(size);
             spans.push(mine);
@@ -1725,11 +1779,7 @@ pub fn beads_among_within(
             .map(|(&e, _)| e)
             .collect();
         // the corner's point: the least of its ends by x, then y, then z, whatever their order
-        let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| {
-            (p.x, p.y, p.z)
-                .partial_cmp(&(q.x, q.y, q.z))
-                .unwrap_or(core::cmp::Ordering::Equal)
-        }) else {
+        let Some(at) = least_corner_point(members.iter().map(|e| e.2)) else {
             continue;
         };
         let site = Site::point(at);
@@ -1781,11 +1831,22 @@ pub fn beads_among_within(
         corners.push(c);
     }
     let mut notices = Vec::new();
-    if corners.is_empty() {
-        return Ok((
-            beads_together(k, parts, joints, sizes, face, &spans, ends, &[], &[], &[])?,
-            notices,
-        ));
+    let at_sides = side_cuts(k, parts, joints, sizes, face, &spans, ends, &[])?;
+    if corners.is_empty() && at_sides.iter().flatten().all(Option::is_none) {
+        let body = beads_together(
+            k,
+            parts,
+            joints,
+            sizes,
+            face,
+            &spans,
+            ends,
+            &[],
+            &[],
+            &[],
+            &mut notices,
+        )?;
+        return Ok((body, named_by(notices, &kept_at)));
     }
     let body = corner_beads(
         k,
@@ -1799,7 +1860,7 @@ pub fn beads_among_within(
         &corner.into(),
         &mut notices,
     )?;
-    Ok((body, notices))
+    Ok((body, named_by(notices, &kept_at)))
 }
 
 /// [`setback_below_resolution`]'s refusal for a joint that is no edge: a leg below the
@@ -1832,6 +1893,7 @@ fn below_resolution(legs: [f64; 2], resolution: f64) -> Result<()> {
 /// refuses legs with an obtuse toe ([`WeldGap::ObtuseToe`]), which the foot blend builds, its
 /// whole group is the foot blend's. A sagitta the planar group refuses names the smallest fit
 /// over the foot blend's joints too, so a retry at it is not refused for its sagitta by them.
+/// `notices` takes each bead's toes not proved on their faces ([`BeadNotice::ToeNotProved`]).
 ///
 /// # Errors
 ///
@@ -1844,6 +1906,7 @@ fn planar_and_foot(
     sizes: &[ChamferSize],
     face: BeadFace,
     pairs: &[Option<[FaceId; 2]>],
+    notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "weld::bead::planar_and_foot");
     use crate::blend::foot_blend::FootBlend;
@@ -1886,7 +1949,23 @@ fn planar_and_foot(
     if let (false, Some(sagitta)) = (planar.is_empty(), arc) {
         let (pe, ps, pp, _) = pick(&planar);
         match beads_apart(k, target, &pe, &ps, sagitta, &pp) {
-            Ok(beads) => bodies.extend(beads),
+            Ok(beads) => {
+                bodies.extend(beads);
+                // their toes were read at stations only ([`toes_on_faces`])
+                for &i in &planar {
+                    let (Some(&edge), Some(ChamferSize::Distances(legs))) =
+                        (edges.get(i), sizes.get(i))
+                    else {
+                        continue;
+                    };
+                    let blend = FootBlend::of_edge(k, target, edge, pair_of(i))?;
+                    let square = [BeadEnd::Square; 2];
+                    let kept = |_: Point3| false;
+                    for at in blend.strip_unproved_on(k, target, *legs, &[], square, &kept)? {
+                        notices.push(BeadNotice::ToeNotProved { joint: i, at });
+                    }
+                }
+            }
             Err(refused)
                 if matches!(
                     refused.failure().map(|f| &f.reason),
@@ -1905,6 +1984,7 @@ fn planar_and_foot(
             Err(refused) if toe_off_face(&refused) => {
                 let (_, ps, _, pj) = pick(&planar);
                 let square = [BeadEnd::Square; 2];
+                let mut told = Vec::new();
                 match beads_together(
                     k,
                     &mut [&mut *target],
@@ -1916,8 +1996,12 @@ fn planar_and_foot(
                     &[],
                     &[],
                     &[],
+                    &mut told,
                 ) {
-                    Ok(bead) => bodies.push(bead),
+                    Ok(bead) => {
+                        bodies.push(bead);
+                        notices.extend(named_by(told, &planar));
+                    }
                     Err(stop) if stop.is_cancelled() || is_defect(&stop) => return Err(stop),
                     Err(other)
                         if toe_off_face(&other)
@@ -1952,6 +2036,7 @@ fn planar_and_foot(
     if !foot.is_empty() {
         let (_, fs, _, fj) = pick(&foot);
         let square = [BeadEnd::Square; 2];
+        let mut told = Vec::new();
         bodies.push(beads_together(
             k,
             &mut [&mut *target],
@@ -1963,7 +2048,9 @@ fn planar_and_foot(
             &[],
             &[],
             &[],
+            &mut told,
         )?);
+        notices.extend(named_by(told, &foot));
     }
     let mut body: Option<Brep> = None;
     for bead in bodies {
@@ -1989,7 +2076,8 @@ fn planar_and_foot(
 /// end, is a corner (none: neither): a span reaching it ends square there whatever `ends`
 /// says (#17916, the corner joined square;
 /// [`crate::blend::foot_blend::FootBlend::span_shapes`]). `spans` are one list per joint, each
-/// in order along it ([`spans_along`]; a joint with none: the whole joint).
+/// in order along it ([`spans_along`]; a joint with none: the whole joint). `notices` takes, once
+/// the beads are built, each edge's toes not proved on their faces ([`BeadNotice::ToeNotProved`]).
 ///
 /// # Errors
 ///
@@ -2006,6 +2094,7 @@ fn beads_together(
     behind: &[Vec<WallCut>],
     past: &[[f64; 2]],
     square: &[[bool; 2]],
+    notices: &mut Vec<BeadNotice>,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "weld::bead::beads_together");
     use crate::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
@@ -2019,6 +2108,9 @@ fn beads_together(
     // refused for one of them
     let mut built: Vec<JointBlend> = Vec::new();
     let mut resolutions = Vec::new();
+    // how each built joint's toes lie on their faces, and its blend and spans on the joint itself,
+    // not carried past it
+    let mut toes_read = Vec::new();
     // each built joint's index in `joints`, and the beads carried over a round ([`carried_beads`])
     let mut which = Vec::new();
     let mut carried: Vec<Brep> = Vec::new();
@@ -2068,23 +2160,32 @@ fn beads_together(
                 &excused,
             ),
         };
-        if let Err(refused) = toes {
+        let toes = match toes {
+            Ok(toes) => toes,
             // a toe off its flat face over a round (an edge break, a bend): carried over it
             // where nothing else shapes this joint's bead (no wall cut, not carried past, no
             // corner at either end, square ends); where the carry declines, the refusal. An
             // error of the carry itself is this call's
-            let plain = behind.get(i).is_none_or(Vec::is_empty)
-                && past.get(i).is_none_or(|by| by.iter().all(|&b| b <= 0.0))
-                && square.get(i).is_none_or(|&[a, b]| !a && !b)
-                && ends == [BeadEnd::Square; 2];
-            if plain && toe_off_face(&refused) {
-                if let Some(beads) = carried_beads(k, parts, joint, &blend, legs, face, mine)? {
-                    carried.extend(beads);
-                    continue;
+            Err(refused) => {
+                let plain = behind.get(i).is_none_or(Vec::is_empty)
+                    && past.get(i).is_none_or(|by| by.iter().all(|&b| b <= 0.0))
+                    && square.get(i).is_none_or(|&[a, b]| !a && !b)
+                    && ends == [BeadEnd::Square; 2];
+                if plain && toe_off_face(&refused) {
+                    if let Some(beads) = carried_beads(k, parts, joint, &blend, legs, face, mine)? {
+                        carried.extend(beads);
+                        continue;
+                    }
                 }
+                return Err(refused);
             }
-            return Err(refused);
-        }
+        };
+        // a toe past its face over an opening: a point of its plane, whose domain may end there
+        let blend = if toes.past {
+            blend.on_whole_planes(legs)?
+        } else {
+            blend
+        };
         // an arc only on supports where its bound is proved: refused here, before any
         // joint's sagitta is read against its size (a convex arc straight between two
         // planes is the planar bead's, and is not gated); a concave half beside a convex one
@@ -2108,6 +2209,7 @@ fn beads_together(
                 )?;
             }
         }
+        let on_joint = (blend.clone(), params.clone());
         let (blend, params) = match past.get(i) {
             Some(&by) if by.iter().any(|&b| b > 0.0) => {
                 // the farthest a foot stands from the root: a leg, and the arc's rise past it
@@ -2138,6 +2240,7 @@ fn beads_together(
             _ => (blend, params),
         };
         built.push((legs, blend, params));
+        toes_read.push((toes, on_joint));
         resolutions.push(resolution);
         which.push(i);
     }
@@ -2190,6 +2293,28 @@ fn beads_together(
             None => bead,
             Some(all) => crate::boolean::api_brep::boolean_union(k, all, bead)?,
         });
+    }
+    for (((legs, ..), &i), (toes, (blend, params))) in built.iter().zip(&which).zip(toes_read) {
+        // (none where the bead is cut away)
+        let cuts = behind.get(i).map_or(&[][..], Vec::as_slice);
+        let cut = |p: Point3| cuts.iter().any(|c| c.holds(p, tol));
+        let places = match (joints.get(i), toes.places) {
+            // one part's toes were read at stations only. Asked last, so a build refused pays
+            // nothing for it
+            (Some(BeadJoint::Edge { body, .. }), _) => {
+                let part = part_mut(parts, *body)?;
+                blend.strip_unproved_on(k, part, *legs, &params, ends, &cut)?
+            }
+            // two parts' strips are proved before anything is built
+            (_, Some(places)) => places.into_iter().map(Some).collect(),
+            _ => Vec::new(),
+        };
+        for at in places {
+            if at.is_some_and(cut) {
+                continue;
+            }
+            notices.push(BeadNotice::ToeNotProved { joint: i, at });
+        }
     }
     joined.ok_or_else(|| defect("no bead was made, though every joint is built or refused"))
 }
@@ -3234,7 +3359,8 @@ pub fn stretches_within_angle(
 ///
 /// Those of [`joints_found_between`]'s stretches; those of reading the faces' edges, their intervals and their points; any error trimming an
 /// edge's curve to the edge's interval (as the kernel's own trimmed edge curves take it: a curve
-/// that does not trim to its edge's interval is a fault of the part, not a missing joint); any
+/// that does not trim to its edge's interval is a fault of the part, not a missing joint), but for
+/// a straight edge told from its ends to lie off a flat face, which is skipped untrimmed; any
 /// error of [`FootBlend::of_faces`] but its native invalid input (the statement that the edge is
 /// not a joint); native invalid input for joints that overlap only in part; those of the closest
 /// points read for that. An edge with no curve and one that is not a joint are skipped.
@@ -3275,18 +3401,26 @@ pub struct CutShort {
 /// [`joints_between`], each joint with whether it was cut short. An edge of one face that lies on
 /// the other face only over part of its length (a web longer than the plate it stands on: its
 /// foot runs past the plate's end) gives a joint over each stretch it lies on the other face
-/// (read at 65 stations, each stretch's ends placed between a station on the face and the next
-/// off it), each a joint only where [`FootBlend::of_faces`] takes it, and says so
-/// ([`FoundJoint::cut_short`]). Such stretches are sought only for an edge that is not a joint
-/// over its whole length, and not on a closed edge (a foot's circle partly off a plate is refused,
-/// as before). The joints along whole edges of both faces come first; a cut stretch that lies along
+/// (read at 65 stations and between each two crossings of the edge with the face's boundary, so a
+/// slot across the joint is found however narrow; each stretch's ends placed between a station on
+/// the face and the next off it), each a joint only where [`FootBlend::of_faces`] takes it, and
+/// says so ([`FoundJoint::cut_short`]). Such stretches are sought only for an edge that is not a
+/// joint over its whole length or between two of those crossings. A closed edge (a foot's circle)
+/// is cut the same way, from its seam round to it: the stretches on both sides of the seam are two
+/// joints that meet there.
+///
+/// The joints along whole edges of both faces come first; a cut stretch that lies along
 /// one of them (to twice its margin, [`stretches_on`]) is that joint, found once: a web standing on
-/// a plate's whole edge and running past both its ends gives the plate's edge, not cut short.
+/// a plate's whole edge and running past both its ends gives the plate's edge, not cut short. So
+/// is a whole edge along a longer joint (the side of a slot under the standing part, level with its
+/// face).
 ///
 /// # Errors
 ///
-/// Those of [`joints_between`]; those of the stretches' points and classifications, of trimming
-/// an edge's curve to a stretch and of the lengths.
+/// Those of [`joints_between`]; those of the crossings ([`crossings_with_boundary`]); those of the
+/// stretches' points and classifications, of trimming
+/// an edge's curve to a stretch and of the lengths. A straight edge whose ends tell that it lies
+/// off a flat face is skipped before any of them.
 ///
 /// [`FootBlend::of_faces`]: crate::blend::foot_blend::FootBlend::of_faces
 pub fn joints_found_between(
@@ -3310,6 +3444,30 @@ pub fn joints_found_between(
     // stretch along a joint found whole (a web past both ends of a plate's edge) is that joint
     let mut wholes = Vec::new();
     let mut cuts = Vec::new();
+    // a straight edge against a flat face that is no joint, whole or in part, told from its two
+    // ends without a copy of either part: both off the face's plane on one side, or one off it
+    // and the edge climbing by a quarter of its length or more, so that it lies within the
+    // face's tolerance `t` of the plane for `2 t / (1 / 4)`, the four margins of `2 t` a stretch
+    // has to be longer than ([`stretches_on`])
+    let faces_tol = crate::topology::face::p2::tolerance(a, f)?
+        .max(crate::topology::face::p2::tolerance(b, g)?);
+    let off = tol.max(faces_tol) + crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let clear = |curve: &Curve, interval: Extent1d, other: &Brep, face: FaceId| -> Result<bool> {
+        let Some(surface) = other.face(face)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let (SurfaceKind::Plane(plane), CurveKind::Line(_)) = (surface.kind(), curve.kind()) else {
+            return Ok(false);
+        };
+        let start = curve.evaluate_point(k, interval.min())?;
+        let end = curve.evaluate_point(k, interval.max())?;
+        let (at, normal, _) = plane.is_planar();
+        let (from, to) = ((start - at).dot(normal), (end - at).dot(normal));
+        let one_side = from * to > 0.0 && from.abs().min(to.abs()) > off;
+        let climbs =
+            from.abs().max(to.abs()) > off && (from - to).abs() >= 0.25 * start.distance(end);
+        Ok(one_side || climbs)
+    };
     for (on, face, (other, other_face)) in [(a, f, (b, g)), (b, g, (a, f))] {
         for e in crate::topology::face::p4::edges(on, face, None, false, None)? {
             k.check_cancelled(OP)?;
@@ -3317,19 +3475,49 @@ pub fn joints_found_between(
                 continue;
             };
             let mut interval = edge::interval(on, e)?;
+            if clear(&curve, interval, other, other_face)? {
+                continue;
+            }
             if curve.natural_interval() != interval {
                 curve.trim(k, &mut interval, TrimMode::Silent)?;
             }
-            if joint(&curve)? {
+            let start = curve.evaluate_point(k, interval.min())?;
+            let end = curve.evaluate_point(k, interval.max())?;
+            let closed = start.distance(end) <= tol;
+            let crossed = crossings_with_boundary(k, other, other_face, &curve, interval, tol)?;
+            // a joint over the whole edge is read at a few stations: between two crossings with
+            // the face's boundary it can still be off the face (a slot between two stations), or
+            // run along the side of an opening, on the face's boundary with no face beside it
+            let whole_joint = joint(&curve)?;
+            let mut slot = false;
+            let mut gone = Vec::new();
+            for (from, to) in crossed.iter().zip(crossed.iter().skip(1)) {
+                let mut between = Extent1d::from_min_max(*from, *to);
+                let mut piece = curve.clone();
+                piece.trim(k, &mut between, TrimMode::Silent)?;
+                if !joint(&piece)? {
+                    slot = true;
+                    // (a piece shorter than a joint can be is a corner that touches the line)
+                    let from_at = curve.evaluate_point(k, *from)?;
+                    if from_at.distance(curve.evaluate_point(k, *to)?) > 4.0 * off {
+                        gone.push([*from, *to]);
+                    }
+                }
+            }
+            if whole_joint && !slot {
                 wholes.push((curve, interval, None, 0.0));
                 continue;
             }
-            let start = curve.evaluate_point(k, interval.min())?;
-            let end = curve.evaluate_point(k, interval.max())?;
-            if start.distance(end) <= tol {
+            if closed && !slot {
                 continue;
             }
-            let (stretches, margin) = stretches_on(k, other, other_face, &curve, interval)?;
+            let (stretches, margin) =
+                stretches_on(k, other, other_face, &curve, interval, &crossed, &gone)?;
+            // a slot that only touches the line, beside it, leaves the whole edge on the face
+            if whole_joint && stretches.iter().any(|(stretch, _)| *stretch == interval) {
+                wholes.push((curve, interval, None, 0.0));
+                continue;
+            }
             // a stretch's end may lie up to a margin inside the joint it repeats, and that
             // joint's own end up to a margin inside its edge
             let slack = tol + 2.0 * margin;
@@ -3356,6 +3544,32 @@ pub fn joints_found_between(
             }
         }
     }
+    // a whole edge that lies along a longer joint is that joint: the side of a slot under the
+    // standing part, level with its face, where the bead's own side has all its metal
+    let mut lines = Vec::new();
+    for (curve, over, ..) in &wholes {
+        let mut at = [curve.evaluate_point(k, over.min())?; 3];
+        at[1] = curve.evaluate_point(k, over.evaluate(0.5))?;
+        at[2] = curve.evaluate_point(k, over.max())?;
+        lines.push((curve.clone(), at, curve.length(k, over, LENGTH_ACCURACY)?));
+    }
+    let mut within = Vec::new();
+    for (_, at, length) in &lines {
+        let mut inside = false;
+        for (longer, _, _) in lines.iter().filter(|(_, _, other)| *other > *length + tol) {
+            let mut on = true;
+            for &point in at {
+                on &= crate::query::api_queries::curve_closest_point(k, longer, point)?
+                    .closest
+                    .distance
+                    <= tol;
+            }
+            inside |= on;
+        }
+        within.push(inside);
+    }
+    let mut within = within.into_iter();
+    wholes.retain(|_| !within.next().unwrap_or(false));
     let mut found: Vec<(FoundJoint, [Point3; 3])> = Vec::new();
     for (curve, interval, cut_short, slack) in wholes.into_iter().chain(cuts) {
         let ends = [
@@ -3414,19 +3628,69 @@ const STRETCH_HALVINGS: u32 = 48;
 /// its start and its end are where that face ends.
 type Stretch = (Extent1d, [bool; 2]);
 
+/// Where `curve` over `interval` meets the boundary of face `face` of `body` (its outer loop and
+/// its holes) within `tol`: the parameters, in order, from the interval's start to its end, both
+/// included; a place met twice (at a corner of the boundary) once. Between two neighbours the curve
+/// is all on the face or all off it. Empty where it meets the boundary nowhere but at its own ends.
+///
+/// # Errors
+///
+/// Those of the face's edges, their intervals, the boxes, the intersections and the points.
+fn crossings_with_boundary(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    curve: &Curve,
+    interval: Extent1d,
+    tol: f64,
+) -> Result<Vec<f64>> {
+    let mut at = Vec::new();
+    for t in [interval.min(), interval.max()] {
+        at.push((t, curve.evaluate_point(k, t)?));
+    }
+    let hull = curve.certified_bounding_box(k, &interval)?;
+    for e in crate::topology::face::p4::edges(body, face, None, false, None)? {
+        k.check_cancelled(OP)?;
+        let Some(bound) = body.edge(e)?.curve.as_ref() else {
+            continue;
+        };
+        let over = edge::interval(body, e)?;
+        if let (Some(a), Some(b)) = (&hull, bound.certified_bounding_box(k, &over)?) {
+            if a.are_disjoint(&b, tol) {
+                continue;
+            }
+        }
+        let met = crate::intersect::api_intersectors::curve_contacts(
+            k, curve, &interval, bound, &over, tol,
+        )?;
+        for &(t, _) in met.points.iter().chain(met.stretches.iter().flatten()) {
+            let p = curve.evaluate_point(k, t)?;
+            if at.iter().all(|&(_, q)| p.distance(q) > tol) {
+                at.push((t, p));
+            }
+        }
+    }
+    if at.len() == 2 {
+        return Ok(Vec::new());
+    }
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(at.into_iter().map(|(t, _)| t).collect())
+}
+
 /// The stretches of `curve` over `interval` (an edge's) that lie on face `face` of `body`, in
 /// order, as parameter intervals of the curve, each with whether its start and its end are where
 /// the face ends (not the interval's): the runs of [`STRETCH_STATIONS`]` + 1` evenly spaced
-/// stations whose points lie on the face's surface (to the face's tolerance) and on the face
+/// stations, and one half way between each two neighbours of `crossed` ([`crossings_with_boundary`]),
+/// that lie in none of the intervals `gone` (no joint there, though on the face's boundary) and
+/// whose points lie on the face's surface (to the face's tolerance) and on the face
 /// ([`face_holds`], its boundary included), a run of one station among them (a part that ends
 /// within a station's step of the edge's end), each end placed between its run's last station and
 /// the next one off the face by [`STRETCH_HALVINGS`] halvings, then pulled back towards the run by
 /// the margin (twice the face's tolerance, the zone tolerance where that is larger), so it lies on
 /// the face's surface and not on its boundary's tolerance past a surface that ends there (at the
 /// interval's end where the run reaches it). A stretch no longer than four margins (an edge that
-/// only touches the face, or crosses it) is none. Also gives the margin. A gap between two
-/// stations is not seen here: [`crate::blend::foot_blend::FootBlend::of_faces`] and the strip's
-/// proof read the joint after. `body` is only read (classified on a standing copy).
+/// only touches the face, or crosses it) is none. Also gives the margin. `body` is only read
+/// (classified on a standing copy).
 ///
 /// # Errors
 ///
@@ -3438,6 +3702,8 @@ fn stretches_on(
     face: FaceId,
     curve: &Curve,
     interval: Extent1d,
+    crossed: &[f64],
+    gone: &[[f64; 2]],
 ) -> Result<(Vec<Stretch>, f64)> {
     let mut copy = body.clone_standing_for_self()?;
     let surface = copy
@@ -3448,6 +3714,9 @@ fn stretches_on(
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = copy.face(face)?.tolerance.max(copy.tolerance());
     let mut on = |t: f64| -> Result<bool> {
+        if gone.iter().any(|&[from, to]| from < t && t < to) {
+            return Ok(false);
+        }
         let p = curve.evaluate_point(k, t)?;
         let Some(uv) = dropped(k, &surface, &domain, p, None)? else {
             return Ok(false);
@@ -3458,10 +3727,15 @@ fn stretches_on(
         face_holds(k, &mut copy, face, uv)
     };
     // each station's parameter, and whether its point lies on the face
+    let mut at: Vec<f64> = (0..=STRETCH_STATIONS)
+        .map(|i| interval.evaluate(f64::from(i) / f64::from(STRETCH_STATIONS)))
+        .collect();
+    let between = crossed.iter().zip(crossed.iter().skip(1));
+    at.extend(between.map(|(from, to)| 0.5 * (from + to)));
+    at.sort_by(f64::total_cmp);
     let mut stations = Vec::new();
-    for i in 0..=STRETCH_STATIONS {
+    for t in at {
         k.check_cancelled(OP)?;
-        let t = interval.evaluate(f64::from(i) / f64::from(STRETCH_STATIONS));
         stations.push((t, on(t)?));
     }
     // the end between `off` (a parameter off the face) and `inside` (one on it), on the face
@@ -3652,6 +3926,39 @@ struct CornerEnd {
 }
 
 impl CornerEnd {
+    /// The end of the bead of legs `legs` along `joint`: at the joint's start, or its end.
+    ///
+    /// # Errors
+    ///
+    /// Those of the joint's foot blend and of its station there.
+    fn at(
+        k: &Kernel,
+        parts: &[&mut Brep],
+        joint: &BeadJoint,
+        legs: [f64; 2],
+        at_start: bool,
+    ) -> Result<Self> {
+        let blend = joint.blend(k, parts)?;
+        let t = if at_start {
+            blend.interval().min()
+        } else {
+            blend.interval().max()
+        };
+        let station = blend.station(k, t, legs, None)?;
+        let away = if at_start {
+            station.tangent
+        } else {
+            -station.tangent
+        };
+        Ok(Self {
+            blend,
+            bodies: joint.bodies(),
+            t,
+            station,
+            away,
+        })
+    }
+
     /// Its supports' faces, each with the part it is on.
     fn faces(&self) -> Vec<(usize, FaceId)> {
         self.blend
@@ -3755,11 +4062,13 @@ struct WallCut {
     ahead: bool,
 }
 
-/// A cylinder: a point of its axis, its unit axis and its radius.
+/// A cylinder: a point of its axis, its unit axis, the unit direction from the axis to its
+/// surface's seam (its frame's x, square to the axis) and its radius.
 #[derive(Debug, Clone, Copy)]
 struct Rod {
     origin: Point3,
     axis: Vec3,
+    x: Vec3,
     radius: f64,
 }
 
@@ -3775,10 +4084,14 @@ impl Rod {
         }
         let place = cone.rev().position();
         let axis = place.z_axis().unitize().ok()?;
+        // the frame's x, kept square to the axis (unchanged where it already is)
+        let x = place.x_axis();
+        let x = (x - axis * x.dot(axis)).unitize().ok()?;
         let radius = cone.radius(0.0);
         (radius.is_finite() && radius > 0.0).then(|| Self {
             origin: place.origin(),
             axis,
+            x,
             radius,
         })
     }
@@ -3835,7 +4148,9 @@ impl WallCut {
     ///
     /// Those of the frame.
     fn inside(o: Point3, rod: Rod, reach: f64) -> Result<Self> {
-        let [x, y] = square_to(rod.axis)?;
+        // on the rod's own frame: the block's cylinder is the wall's surface with its seam and
+        // its parametrization, so the points they share come out as the same numbers
+        let (x, y) = (rod.x, rod.axis.cross(rod.x).unitize()?);
         Ok(Self {
             o,
             n: rod.axis,
@@ -3863,6 +4178,76 @@ impl WallCut {
             && (!self.ahead || d.dot(self.x) >= -slack)
             && d.dot(self.y).abs() <= side
     }
+
+    /// How far `p` lies out of the cut, at least: in front of the wall's plane (along `-n`),
+    /// or outside the wall's cylinder (its distance from the axis less the radius); zero or
+    /// less for a point the cut may take. The block lies within that half-space or cylinder,
+    /// so a point this far out of them is at least this far from the block.
+    fn clear_of(&self, p: Point3) -> f64 {
+        match self.rod {
+            Some(rod) => rod.off_axis(p).length() - rod.radius,
+            None => (self.o - p).dot(self.n),
+        }
+    }
+}
+
+/// Whether a bead keeps material out of a cut at an inside corner below 90 degrees: one of
+/// `points`, points of the bead itself, lies out of the cut ([`WallCut::clear_of`]) by a size
+/// the parts build, [`is_radius_supported`] at `resolution` (eight times the tolerance, the
+/// least leg a bead takes). The bead's root leaves the corner in front of the other's wall, so
+/// a sliver along it always remains; one no wider than that is no material the kernel builds
+/// (a bead of such a leg is refused as below the resolution), and counts as nothing.
+fn keeps_material(cut: &WallCut, points: &[Point3], resolution: f64) -> bool {
+    points
+        .iter()
+        .any(|&p| is_radius_supported(cut.clear_of(p), resolution))
+}
+
+/// Whether the bead of joint `out.0` keeps material out of `cut` at its end `out` (its start
+/// for `out.1`), where a run of cut beads stops with no bead to run on into ([`corner_beads`]):
+/// read only at a free end (no other joint's end meets it there: what joins on past a corner is
+/// another bead, and stays refused), from the end's station, its root and its two feet, against
+/// the parts' resolution or the kernel's zone tolerance, the larger (the bead is swept at the
+/// zone tolerance) ([`keeps_material`]).
+///
+/// # Errors
+///
+/// Native invalid input for a size that is not two legs; the defect of a joint index with no
+/// joint or no size; those of the joint's foot blend and station.
+fn keeps_material_at(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    corners: &[Corner],
+    out: EndOf,
+    cut: &WallCut,
+) -> Result<bool> {
+    let met = corners
+        .iter()
+        .any(|c| c.ends.contains(&out) && c.ends.iter().any(|e| e.0 != out.0));
+    if met {
+        return Ok(false);
+    }
+    let (Some(joint), Some(size)) = (joints.get(out.0), sizes.get(out.0)) else {
+        return Err(defect("a run of cut beads named a joint with no joint or no size, though its indices come from the joints given"));
+    };
+    let ChamferSize::Distances(legs) = *size else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a weld bead's size is its two legs",
+        ));
+    };
+    let blend = joint.blend(k, parts)?;
+    let t = if out.1 {
+        blend.interval().min()
+    } else {
+        blend.interval().max()
+    };
+    let station = blend.station(k, t, legs, None)?;
+    let resolution = joint.resolution(parts)?.max(k.context.this_zone_tol_3d());
+    let [one, two] = station.feet;
+    Ok(keeps_material(cut, &[station.root, one, two], resolution))
 }
 
 /// A bead's end profile at a corner: the root, and the section's control points from the
@@ -3927,6 +4312,192 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
     Some(a.root.distance(b.root).max(section) + rounding)
 }
 
+/// The cuts at the start and the end of one joint's bead, and how far it is carried on for each.
+type WallCuts = [Option<(WallCut, f64)>; 2];
+
+/// Per joint, for its start and its end, the cut that ends its bead along the side of the part it
+/// crosses there ([`side_cut`]) and how far the bead is carried on past the joint for it. None for
+/// an end no span of `spans` reaches, one with a shape of its own (`ends`), and one joined at a corner
+/// (`square`).
+///
+/// # Errors
+///
+/// Those of [`side_cut`].
+#[allow(clippy::too_many_arguments)]
+fn side_cuts(
+    k: &Kernel,
+    parts: &mut [&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    face: BeadFace,
+    spans: &[Vec<BeadSpan>],
+    ends: [BeadEnd; 2],
+    square: &[[bool; 2]],
+) -> Result<Vec<WallCuts>> {
+    let mut found = Vec::with_capacity(joints.len());
+    for (i, (joint, size)) in joints.iter().zip(sizes).enumerate() {
+        let along = spans_of(spans, i);
+        let reached = [
+            along.first().filter(|s| s.from <= 0.0),
+            along.last().filter(|s| s.to >= 1.0),
+        ];
+        let corner = square.get(i).copied().unwrap_or_default();
+        let mut cuts = [None; 2];
+        let each = cuts.iter_mut().zip(reached).zip(ends).zip(corner);
+        for (at, (((slot, span), end), joined)) in each.enumerate() {
+            if let (Some(span), BeadEnd::Square, false, ChamferSize::Distances(legs)) =
+                (span, end, joined, *size)
+            {
+                *slot = side_cut(k, parts, joint, legs, face, at == 0, span.share())?;
+            }
+        }
+        found.push(cuts);
+    }
+    Ok(found)
+}
+
+/// Where the bead along `joint` between two parts ends at a flat side of one of them that the other
+/// crosses at an angle: the block past that side's plane, to be cut from the bead, and how far the
+/// bead is carried on past the joint first, so that it reaches the plane all across. Cut square to
+/// the joint, a bead there hangs over the side on the one hand and stops short of it on the other.
+///
+/// The side: a flat face of a part meeting the joint's face in an edge that runs through the
+/// joint's end (not from it: a part's own end, whose shape the bead does not follow). Carried on
+/// only where the other part runs on past the end too. `None` for no such side, one the square end
+/// already lies on within the fit tolerance, a joint not straight between two planes, and a cut or
+/// a carry as long as the bead (`share` of the joint): built square there, as before.
+///
+/// # Errors
+///
+/// Those of the topology, the blend and the classification.
+fn side_cut(
+    k: &Kernel,
+    parts: &mut [&mut Brep],
+    joint: &BeadJoint,
+    legs: [f64; 2],
+    face: BeadFace,
+    at_start: bool,
+    share: f64,
+) -> Result<Option<(WallCut, f64)>> {
+    use crate::blend::foot_blend::{normal_at, WELD_FIT_TOLERANCE};
+    let BeadJoint::Faces { bodies, faces, .. } = joint else {
+        return Ok(None);
+    };
+    let tol = WELD_FIT_TOLERANCE;
+    let (curve, interval) = joint.curve(parts)?;
+    let t = if at_start {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let end = curve.evaluate_point(k, t)?;
+    let along = curve.evaluate_point(k, interval.evaluate(0.5))? - end;
+    // the side: the support it bounds, a point of it and its plane's unit normal
+    let mut side: Option<(usize, Point3, Vec3)> = None;
+    for (i, (&b, &f)) in bodies.iter().zip(faces).enumerate() {
+        let body = part(parts, b)?;
+        for l in crate::topology::face::p2::loops(body, f, false, None)? {
+            for eu in crate::topology::loopuse::loop_edgeuses(body, l)? {
+                let Some(e) = crate::topology::edgeuse::p1::edge(body, eu)? else {
+                    continue;
+                };
+                let Some(line) = edge::curve(body, e)? else {
+                    continue;
+                };
+                let range = edge::interval(body, e)?;
+                let from = line.evaluate_point(k, range.min())?;
+                let run = line.evaluate_point(k, range.max())? - from;
+                let long = run.length();
+                if long <= 2.0 * tol {
+                    continue;
+                }
+                let s = (end - from).dot(run) / long;
+                let on = from + run * (s / long);
+                if on.distance(end) > tol || s <= tol || long - s <= tol {
+                    continue;
+                }
+                // (the edge the joint itself runs along, a foot's, is no side)
+                if run.cross(along).length() <= EFF_ZERO_RAD * long * along.length() {
+                    continue;
+                }
+                let others = edge::faces(body, e, None)?;
+                let mut others = others.iter().filter(|&&g| g != f);
+                let (Some(&other), None) = (others.next(), others.next()) else {
+                    continue;
+                };
+                let Some(surface) = body.face(other)?.surface.clone() else {
+                    continue;
+                };
+                if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    continue;
+                }
+                let domain = surface.natural_uv_domain_with_nurb(k)?;
+                let Some(uv) = dropped(k, &surface, &domain, on, None)? else {
+                    continue;
+                };
+                let at = surface.evaluate_point(k, uv)?;
+                if let (true, Some(n)) = (at.distance(on) <= tol, normal_at(k, &surface, uv)?) {
+                    side = side.or(Some((i, at, n.unitize()?)));
+                }
+            }
+        }
+    }
+    let Some((i, at, n)) = side else {
+        return Ok(None);
+    };
+    let blend = joint.blend(k, parts)?;
+    if blend.closed || !blend.straight_between_planes()? {
+        return Ok(None);
+    }
+    // (its toe may lie past the side already, off the plane's own domain)
+    let blend = blend.on_whole_planes(legs)?;
+    let station = blend.station(k, t, legs, None)?;
+    let out = if at_start {
+        station.tangent * -1.0
+    } else {
+        station.tangent
+    };
+    // out of the part, as the joint leaves it there
+    let n = if n.dot(out) < 0.0 { n * -1.0 } else { n };
+    let slope = n.dot(out);
+    if slope <= EFF_ZERO_RAD {
+        return Ok(None);
+    }
+    // how far the end section stands past the plane, and short of it, along the plane's normal
+    let past = station.feet.map(|p| n.dot(p - station.root));
+    let (over, short) = (past[0].max(past[1]), -past[0].min(past[1]));
+    let run = |by: f64| {
+        // (less stays as it was: the toes' proof does not see the side then)
+        if by <= 2.0 * tol {
+            0.0
+        } else {
+            (by + rise(face)) / slope
+        }
+    };
+    let lead = legs[0].max(legs[1]) + rise(face);
+    let mut carry = run(short);
+    if carry > 0.0 {
+        // (the other part, a step out past the end and up from the root)
+        let w = 1 - i;
+        let (Some(&foot), Some(&b), Some(&f)) = (station.feet.get(w), bodies.get(w), faces.get(w))
+        else {
+            return Ok(None);
+        };
+        let step = (out + (foot - station.root).unitize()?) * (2.0 * tol);
+        let runs_on = on_face_at(k, part_mut(parts, b)?, f, &[end], step)?;
+        // a little more than it takes, which the cut removes
+        carry = if runs_on { carry + 0.25 * lead } else { 0.0 };
+    }
+    let length = share * curve.length(k, &interval, LENGTH_ACCURACY)?;
+    let over = run(over);
+    if over.max(carry) <= 0.0 || over.max(carry) >= length {
+        return Ok(None);
+    }
+    let o = end - n * n.dot(end - at);
+    let cut = WallCut::new(o, n, 2.0 * (lead + over + carry))?;
+    Ok(Some((cut, carry)))
+}
+
 /// The beads along `joints` where some meet at `corners` (each with two or more of the
 /// joints' ends): the beads that meet no other in one body
 /// ([`beads_together`]), and each bead at a corner alone, an inside corner's beads joined as
@@ -3960,7 +4531,9 @@ fn turned_gap(a: &Profile, b: &Profile) -> Option<f64> {
 ///   (the bead is cut at that cylinder itself, T29), each square to the floor in the same
 ///   way (the cut's block is sized for a square wall), and each bead, with the beads it runs
 ///   on into smoothly (a tube's foot split by its seam), longer than its part behind the
-///   other's wall, the cut placed on each of them.
+///   other's wall, the cut placed on each of them; or, with no bead to run on into, keeping
+///   material out of the cut at its free other end, more than the parts build
+///   ([`keeps_material_at`]).
 ///
 /// Everything else at a corner is refused ([`WeldGap::BeadsMeetAtVertex`] at the corner's
 /// site). A face is a part's face: beads on different parts share a floor only on the same
@@ -4035,7 +4608,7 @@ fn corner_beads(
                     "a weld bead's size is its two legs",
                 ));
             };
-            let blend = joint.blend(k, parts)?;
+            let end = CornerEnd::at(k, parts, joint, legs, at_start)?;
             // the corner is joined square, whatever shape the weld asks for its ends (Q286)
             if let Some([start, end]) = square.get_mut(i) {
                 *if at_start { start } else { end } = true;
@@ -4043,33 +4616,12 @@ fn corner_beads(
             // the bead's length at the corner: its span there
             let share = reaching(i, at_start).map_or(1.0, |s| s.share());
             let length = share
-                * Curve::from(blend.leader().clone()).length(
+                * Curve::from(end.blend.leader().clone()).length(
                     k,
-                    blend.interval(),
+                    end.blend.interval(),
                     LENGTH_ACCURACY,
                 )?;
-            let t = if at_start {
-                blend.interval().min()
-            } else {
-                blend.interval().max()
-            };
-            let station = blend.station(k, t, legs, None)?;
-            let away = if at_start {
-                station.tangent
-            } else {
-                -station.tangent
-            };
-            corner.push((
-                CornerEnd {
-                    blend,
-                    bodies: joint.bodies(),
-                    t,
-                    station,
-                    away,
-                },
-                legs,
-                length,
-            ));
+            corner.push((end, legs, length));
         }
         // the unit normal of support `i` of a corner's bead end at `uv`
         let normal = |k: &Kernel, e: &CornerEnd, i: usize, uv: Point2| -> Result<Vec3> {
@@ -4397,8 +4949,12 @@ fn corner_beads(
                 return Err(defect("an outside corner's wrap named an end the corner does not hold, though the wraps are built from its ends"));
             };
             let [ja, jb] = w.floors;
-            let ends = [(ea, *legs_a, ja), (eb, *legs_b, jb)];
-            let (piece, lean) = wrap_piece(k, ends, face, w.axis, w.angle, WELD_FIT_TOLERANCE)?
+            let lead = legs_a[0].max(legs_a[1]).max(legs_b[0]).max(legs_b[1]) + rise(face);
+            let ends = [
+                (ea, ja, wrap_end(k, ea, *legs_a, ja, face, false)?),
+                (eb, jb, wrap_end(k, eb, *legs_b, jb, face, false)?),
+            ];
+            let (piece, lean) = wrap_piece(k, ends, lead, w.axis, w.angle, WELD_FIT_TOLERANCE)?
                 .ok_or_else(refuse)?;
             if let Some(lean) = lean {
                 notices.push(BeadNotice::WrapOnLeaningWalls { at: c.at, lean });
@@ -4410,9 +4966,10 @@ fn corner_beads(
     // runs on into smoothly from its other end until their lengths together pass its part
     // behind the wall (`lead / sine`), along material that runs on: a bead whose span stops
     // short of its other end (a weld in spans) has a gap there, past which nothing of this
-    // part is. A run no longer than that bound (it may lie wholly behind the wall) is refused;
-    // the bound is a plane's, so it can refuse a bead against a cylinder whose cut would leave
-    // some of it (decided from the cut itself: a tracker task)
+    // part is. A run no longer than that bound with no bead to run on into is decided from the
+    // cut itself (the bound is a plane's: a curved bead shorter than it can come out in front
+    // of the wall): it is built where its last bead keeps material out of the cut at its free
+    // other end ([`keeps_material_at`]), and refused otherwise, as across a gap
     let whole = |i: usize| {
         spans_of(spans, i).len() == 1 && reaching(i, true).is_some() && reaching(i, false).is_some()
     };
@@ -4440,6 +4997,13 @@ fn corner_beads(
                 }
             });
             let Some((into, lj)) = next else {
+                // the cut is on every bead of the run: does it leave the last one any material
+                // at that bead's other end, a free end, square ends asked
+                if ends == [BeadEnd::Square; 2]
+                    && keeps_material_at(k, parts, joints, sizes, corners, out, &cut)?
+                {
+                    break;
+                }
                 return Err(not_built_at(site));
             };
             seen.push(into.0);
@@ -4450,14 +5014,27 @@ fn corner_beads(
             }
         }
     }
-    // the beads that meet no other in one body, as without corners
-    let at_corner: Vec<usize> = corners
+    // the free ends at a side of a part the other part crosses at an angle, cut along it
+    let at_sides = side_cuts(k, parts, joints, sizes, face, spans, ends, &square)?;
+    for ((sides, cuts), carried) in at_sides.into_iter().zip(&mut cuts).zip(&mut carried) {
+        for (side, by) in sides.into_iter().zip(carried) {
+            if let Some((cut, carry)) = side {
+                cuts.push(cut);
+                *by = carry;
+            }
+        }
+    }
+    // the beads that meet no other and are not cut in one body, as without corners
+    let mut at_corner: Vec<usize> = corners
         .iter()
         .flat_map(|c| c.ends.iter().map(|e| e.0))
         .collect();
+    at_corner.extend((0..joints.len()).filter(|&i| cuts.get(i).is_some_and(|c| !c.is_empty())));
+    let mut free_at = Vec::new();
     let (mut free_joints, mut free_sizes, mut free_spans) = (Vec::new(), Vec::new(), Vec::new());
     for (i, (joint, &size)) in joints.iter().zip(sizes).enumerate() {
         if !at_corner.contains(&i) {
+            free_at.push(i);
             free_joints.push(joint.clone());
             free_sizes.push(size);
             free_spans.push(spans_of(spans, i).to_vec());
@@ -4466,7 +5043,8 @@ fn corner_beads(
     let mut joined: Option<Brep> = if free_joints.is_empty() {
         None
     } else {
-        Some(beads_together(
+        let mut told = Vec::new();
+        let beads = beads_together(
             k,
             parts,
             &free_joints,
@@ -4477,7 +5055,10 @@ fn corner_beads(
             &[],
             &[],
             &[],
-        )?)
+            &mut told,
+        )?;
+        notices.extend(named_by(told, &free_at));
+        Some(beads)
     };
     // each bead whose end meets another's alone, cut at the walls it runs into, square where
     // it is joined at a corner, then all joined (beads whose ends meet with no corner, a span
@@ -4489,6 +5070,7 @@ fn corner_beads(
         let mine = cuts.get(i).cloned().unwrap_or_default();
         let by = carried.get(i).copied().unwrap_or_default();
         let squared = square.get(i).copied().unwrap_or_default();
+        let mut told = Vec::new();
         let mut bead = beads_together(
             k,
             parts,
@@ -4500,7 +5082,9 @@ fn corner_beads(
             core::slice::from_ref(&mine),
             core::slice::from_ref(&by),
             core::slice::from_ref(&squared),
+            &mut told,
         )?;
+        notices.extend(named_by(told, &[i]));
         for cut in &mine {
             let block = wall_block(k, cut)?;
             bead = boolean_difference(k, bead, block)?;
@@ -4534,19 +5118,57 @@ struct Wrap {
 /// rung from the root to the floor's foot, the end section to the wall, and back to the root),
 /// how far its wall's foot stands out over the bead from the floor's normal through the root
 /// (negative: back from it), the wall's lean off square to the floor in degrees (signed alike),
-/// the wall's unit normal toward the bead, and whether the wall's surface is a plane.
+/// the wall's unit normal toward the bead, whether the wall's surface is a plane, and whether the
+/// section keeps clear of the floor and the wall (no control point behind either: an arc's
+/// tangent at a toe runs to its control point).
 struct WrapEnd {
     curves: Vec<Curve>,
     off: f64,
     lean: f64,
     wall_normal: Vec3,
     wall_planar: bool,
+    clear: bool,
+}
+
+/// The arc of bead end `e`'s section at `sagitta`, from its first foot to its second, as one
+/// rational quadratic piece. The kernel's own sections are two pieces
+/// ([`BeadArc::rows`]), and two such arcs of other heights blend into a face with a crease along
+/// its middle; with one piece each the face is smooth.
+///
+/// # Errors
+///
+/// Those of the piece ([`half_rows`]): an arc that turns near a half circle has none.
+fn whole_arc(e: &CornerEnd, sagitta: f64) -> Result<BSplineCurve> {
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+    use crate::surface::procedural_blend::bead::half_rows;
+    let [a, b] = e.station.feet;
+    let convex = (a + (b - a) * 0.5) - e.station.root;
+    // the first half of a face over a chord twice as long is the arc over this one
+    let ([_, corner, ..], [_, weight, ..]) = half_rows(
+        a,
+        a + (b - a) * 2.0,
+        e.station.tangent,
+        convex,
+        [sagitta, 0.0],
+    )?;
+    BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: 2,
+        control_points: &[a, corner, b],
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &[3, 3],
+        knots: &[0.0, 1.0],
+        knot_type: KnotType::Unspecified,
+        weights: Some(&[1.0, weight, 1.0]),
+        trim: None,
+    })
 }
 
 /// The profile of bead end `e` (legs `legs`, floor support `floor`) that a wrap-around turns:
 /// in the plane of its end section, from the root along the floor to the floor's foot, along
 /// the end section (`face`: a curve, or a curve per half, the kink between them a vertex) to
-/// the wall's foot, and back to the root.
+/// the wall's foot, and back to the root. With `one_piece` an arc is one piece ([`whole_arc`]), so it
+/// pairs with an arc of another height and with a chord.
 ///
 /// # Errors
 ///
@@ -4557,6 +5179,7 @@ fn wrap_end(
     legs: [f64; 2],
     floor: usize,
     face: BeadFace,
+    one_piece: bool,
 ) -> Result<WrapEnd> {
     crate::profile::profile_scope!(k, "weld::bead::wrap_end");
     let wall = 1 - floor;
@@ -4568,24 +5191,35 @@ fn wrap_end(
     let rise = top - s.root;
     let off = rise.dot(u);
     let lean = det::atan2(off, (rise - u * off).length()).to_degrees();
+    let mut wall_normal = e.away.cross(e.toward(wall)?).unitize()?;
+    if wall_normal.dot(u) < 0.0 {
+        wall_normal = -wall_normal;
+    }
+    let mut floor_normal = e.away.cross(u);
+    if floor_normal.dot(rise) < 0.0 {
+        floor_normal = -floor_normal;
+    }
+    let arcs = match face {
+        BeadFace::Arc(sagitta) if one_piece && sagitta != 0.0 => vec![whole_arc(e, sagitta)?],
+        _ => e.blend.end_section_curves(k, e.t, legs, face)?,
+    };
+    let slack = 1e-9 * (1.0 + legs[0].max(legs[1]));
+    let mut clear = true;
+    for arc in &arcs {
+        for p in arc.control_polygon()?.0 {
+            let from_root = p - s.root;
+            clear &= from_root.dot(floor_normal) >= -slack && from_root.dot(wall_normal) >= -slack;
+        }
+    }
     // the end section from the floor's foot to the wall's: the curves run backwards and in
     // the other order where the floor is support 2, each half still at its own foot
-    let mut section: Vec<Curve> = e
-        .blend
-        .end_section_curves(k, e.t, legs, face)?
-        .into_iter()
-        .map(Curve::from)
-        .collect();
+    let mut section: Vec<Curve> = arcs.into_iter().map(Curve::from).collect();
     if floor != 0 {
         section.reverse();
         for arc in &mut section {
             let whole = arc.natural_interval();
             arc.reverse_parameterization(k, &whole)?;
         }
-    }
-    let mut wall_normal = e.away.cross(e.toward(wall)?).unitize()?;
-    if wall_normal.dot(u) < 0.0 {
-        wall_normal = -wall_normal;
     }
     let mut curves = vec![Curve::from(create_line_segment(s.root, foot)?)];
     curves.extend(section);
@@ -4596,13 +5230,15 @@ fn wrap_end(
         lean,
         wall_normal,
         wall_planar: e.planar(wall),
+        clear,
     })
 }
 
-/// The piece that closes an outside corner between two bead ends (each with its legs and its
-/// floor support), the first turned `angle` about the unit `axis` (the floor's normal) through
-/// its root to the second (Q06): a blended revolve whose section changes from the first end's
-/// profile to the second's ([`wrap_end`], [`blended_revolve`]), any legs and face profiles. A
+/// The piece that closes an outside corner between two bead ends (each with its floor support
+/// and its profile, [`wrap_end`]; `lead` the farthest a section reaches from the root), the first
+/// turned `angle` about the unit `axis` (the floor's normal) through its root to the second (Q06):
+/// a blended revolve whose section changes from the first end's profile to the second's
+/// ([`blended_revolve`]), any legs and face profiles. A
 /// wall whose foot stands out over its bead past `tolerance` (a wall leaning out) turns into
 /// the part near the walls' corner: the part's corner, the block behind both walls' planes, is
 /// cut from the piece (Q287), so both walls must then be flat (a plane, or a surface flat within
@@ -4614,21 +5250,17 @@ fn wrap_end(
 ///
 /// # Errors
 ///
-/// Those of the ends, the revolve and the boolean.
+/// Those of the revolve and the boolean.
 fn wrap_piece(
     k: &mut Kernel,
-    ends: [(&CornerEnd, [f64; 2], usize); 2],
-    face: BeadFace,
+    ends: [(&CornerEnd, usize, WrapEnd); 2],
+    lead: f64,
     axis: Vec3,
     angle: f64,
     tolerance: f64,
 ) -> Result<Option<(Brep, Option<f64>)>> {
     crate::profile::profile_scope!(k, "weld::bead::wrap_piece");
-    let [(ea, legs_a, ja), (eb, legs_b, jb)] = ends;
-    let (from, to) = (
-        wrap_end(k, ea, legs_a, ja, face)?,
-        wrap_end(k, eb, legs_b, jb, face)?,
-    );
+    let [(ea, ja, from), (eb, jb, to)] = ends;
     if from.off < -tolerance || to.off < -tolerance {
         return Ok(None);
     }
@@ -4653,7 +5285,6 @@ fn wrap_piece(
         tolerance,
     )?;
     if over {
-        let lead = legs_a[0].max(legs_a[1]).max(legs_b[0]).max(legs_b[1]) + rise(face);
         let wedge = corner_wedge(
             k,
             ea.station.root,
@@ -4670,6 +5301,177 @@ fn wrap_piece(
         to.lean
     };
     Ok(Some((piece, leaning.then_some(lean))))
+}
+
+/// One of the two beads [`corner_between`] closes a corner between.
+#[derive(Debug, Clone, Copy)]
+pub struct CornerBead<'a> {
+    /// The joints it lies along; one end of one of them is at the corner.
+    pub joints: &'a [BeadJoint],
+    /// Its two legs, the first along each joint's first face.
+    pub legs: [f64; 2],
+    /// Its face.
+    pub face: BeadFace,
+}
+
+impl<'a> CornerBead<'a> {
+    /// Its joints' ends: each with its joint, whether it is the joint's start, and its point.
+    ///
+    /// # Errors
+    ///
+    /// Those of the joints' curves.
+    fn ends(&self, k: &Kernel, parts: &[&mut Brep]) -> Result<Vec<(&'a BeadJoint, bool, Point3)>> {
+        let mut ends = Vec::with_capacity(2 * self.joints.len());
+        for joint in self.joints {
+            let (curve, interval) = joint.curve(parts)?;
+            for (at_start, t) in [(true, interval.min()), (false, interval.max())] {
+                ends.push((joint, at_start, curve.evaluate_point(k, t)?));
+            }
+        }
+        Ok(ends)
+    }
+}
+
+/// The piece round an outside corner between two beads laid apart, each with its own legs and its
+/// own face: the wrap-around of [`bead_body`]'s corners ([`OutsideCorner::Wrap`]) as a body of its
+/// own, its section growing round the corner from the first bead's end section to the second's,
+/// its two flat ends the beads' own end sections. The beads themselves are not built. The corner
+/// is where an end of a joint of the first meets one of the second's (within the weld's fit
+/// tolerance); or, with `round`, the part's face (its part and the face) that rounds the corner
+/// off, a cylinder both walls run on into smoothly: each bead then ends where its wall does, and
+/// the piece turns about the cylinder's axis, its wall that cylinder exactly.
+///
+/// Both beads lie on one plane (the floor) on the same side of it. Each face is flat, convex or
+/// concave as it likes, or both have two halves (a flat one counts as two flat halves); each leg
+/// changes on its own. A sharp corner takes leaning walls as [`bead_body`] does; a rounded one
+/// needs walls square to the floor. Every part is only read. Not looked at, as for the wrap in a
+/// weld: whether the piece's toe stays on the floor, and other faces of the parts near it.
+///
+/// # Errors
+///
+/// Native invalid input for a joint naming a part not given, beads with no one end each at the
+/// corner, a `round` that is not a cylinder and an arc that turns near a half circle;
+/// [`BlendFailure::SizeBelowResolution`]; [`WeldGap::BeadsMeetAtVertex`] at the corner where it is
+/// not an outside corner of two beads on one plane, a round corner's wall leans or does not run on
+/// into the round, two halves meet an arc, or a section would cut into the floor or its wall (its
+/// own bead is refused with the size that fits); those of the joints' foot blends and the revolve.
+pub fn corner_between(
+    k: &mut Kernel,
+    parts: &[&mut Brep],
+    beads: [CornerBead<'_>; 2],
+    round: Option<(usize, FaceId)>,
+) -> Result<Brep> {
+    crate::profile::profile_scope!(k, "weld::bead::corner_between");
+    use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use core::f64::consts::{PI, TAU};
+    let tol = WELD_FIT_TOLERANCE;
+    let [first, second] = beads;
+    for bead in &beads {
+        bead.face.check()?;
+    }
+    let rod = match round {
+        None => None,
+        Some((i, face)) => {
+            let surface = part(parts, i)?.face(face)?.surface.as_ref();
+            Some(surface.and_then(Rod::of).ok_or_else(|| {
+                SolidError::invalid_input(OP, "the face that rounds a corner off is a cylinder")
+            })?)
+        }
+    };
+    let on_rod = |r: &Rod, p: Point3| (r.off_axis(p).length() - r.radius).abs() <= tol;
+    let mut found = Vec::new();
+    for (joint_a, start_a, p) in first.ends(k, parts)? {
+        for (joint_b, start_b, q) in second.ends(k, parts)? {
+            let meet = match &rod {
+                None => p.distance(q) <= tol,
+                Some(r) => on_rod(r, p) && on_rod(r, q),
+            };
+            if meet {
+                found.push(((joint_a, start_a), (joint_b, start_b), p));
+            }
+        }
+    }
+    let [((joint_a, start_a), (joint_b, start_b), at)] = found[..] else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "two beads round a corner each have one end there",
+        ));
+    };
+    let refuse = || not_built_at(Site::point(at));
+    below_resolution(first.legs, joint_a.resolution(parts)?)?;
+    below_resolution(second.legs, joint_b.resolution(parts)?)?;
+    // flat beside two halves: two flat halves; an arc beside them has no halves to pair with
+    let faces = match (first.face, second.face) {
+        (BeadFace::Halves(a), BeadFace::Arc(0.0)) => {
+            [BeadFace::Halves(a), BeadFace::Halves([0.0; 2])]
+        }
+        (BeadFace::Arc(0.0), BeadFace::Halves(b)) => {
+            [BeadFace::Halves([0.0; 2]), BeadFace::Halves(b)]
+        }
+        (BeadFace::Halves(_), BeadFace::Arc(_)) | (BeadFace::Arc(_), BeadFace::Halves(_)) => {
+            return Err(refuse());
+        }
+        (a, b) => [a, b],
+    };
+    let ea = CornerEnd::at(k, parts, joint_a, first.legs, start_a)?;
+    let eb = CornerEnd::at(k, parts, joint_b, second.legs, start_b)?;
+    let on_a = ea.faces();
+    let common: Vec<(usize, FaceId)> = eb
+        .faces()
+        .into_iter()
+        .filter(|f| on_a.contains(f))
+        .collect();
+    let [floor] = common[..] else {
+        return Err(refuse());
+    };
+    let (Some(ja), Some(jb)) = (ea.side_on(floor), eb.side_on(floor)) else {
+        return Err(refuse());
+    };
+    if !ea.planar(ja) || !eb.planar(jb) {
+        return Err(refuse());
+    }
+    // the floor's normal, the way the corner turns on from the first bead's end
+    let (ua, ub) = (ea.toward(ja)?, eb.toward(jb)?);
+    let axis = ea.away.cross(ua).unitize()?;
+    let mut angle = det::atan2(ua.cross(ub).dot(axis), ua.dot(ub));
+    if angle < 0.0 {
+        angle += TAU;
+    }
+    // an outside corner: less than half a turn at a sharp edge, and the turn comes to the second
+    // bead's end the way that bead goes on
+    let most = if rod.is_some() { TAU } else { PI };
+    let outside = angle > EFF_ZERO_RAD
+        && angle < most - EFF_ZERO_RAD
+        && axis.cross(ub).dot(eb.away) > 0.0
+        && ea.toward(1 - ja)?.dot(axis) * eb.toward(1 - jb)?.dot(axis) > 0.0;
+    if !outside {
+        return Err(refuse());
+    }
+    let from = wrap_end(k, &ea, first.legs, ja, faces[0], true)?;
+    let to = wrap_end(k, &eb, second.legs, jb, faces[1], true)?;
+    if !from.clear || !to.clear {
+        return Err(refuse());
+    }
+    let reach = |b: &CornerBead<'_>| b.legs[0].max(b.legs[1]) + rise(b.face);
+    let lead = reach(&first).max(reach(&second));
+    let Some(rod) = rod else {
+        let ends = [(&ea, ja, from), (&eb, jb, to)];
+        return wrap_piece(k, ends, lead, axis, angle, tol)?
+            .map(|(piece, _)| piece)
+            .ok_or_else(refuse);
+    };
+    // round a cylinder: its axis the floor's normal, each wall square to the floor and running on
+    // into it, all to the tolerance over the section's reach
+    let mut runs_on =
+        from.off.abs() <= tol && to.off.abs() <= tol && rod.axis.cross(axis).length() * lead <= tol;
+    for (e, u) in [(&ea, ua), (&eb, ub)] {
+        runs_on &= (rod.off_axis(e.station.root).unitize()? - u).length() * lead <= tol;
+    }
+    if !runs_on {
+        return Err(refuse());
+    }
+    let centre = ea.station.root - rod.off_axis(ea.station.root);
+    blended_revolve(k, &from.curves, &to.curves, centre, axis, angle, tol)
 }
 
 /// The block of a part's outside corner at `at` between two planar walls of unit normals `na`
@@ -4767,7 +5569,9 @@ fn kept_with_gaps<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{kept_with_gaps, overlap_in_part, turned_gap, Profile};
+    use super::{
+        keeps_material, kept_with_gaps, overlap_in_part, turned_gap, Profile, Rod, WallCut,
+    };
 
     /// A gap is told only between stretches that are kept: an end facing a stretch that is no
     /// joint is where the bead stops (`CodeRabbit` on #29090).
@@ -4796,6 +5600,36 @@ mod tests {
             points: points.to_vec(),
             weights: weights.to_vec(),
         }
+    }
+
+    /// A short bead's refusal is decided from what the cut leaves: a plane cut through the
+    /// origin, its block behind `y = 0` (the normal `+y` into the wall), and points of a bead
+    /// against parts of tolerance 1e-5, whose least size is 8 x 1e-5 = 8e-5. A point 1 mm in
+    /// front keeps material; one 4e-5 in front is a sliver that counts as nothing, and one on or
+    /// behind the plane is cut; one 9e-5 in front among them keeps material. Against a rod of
+    /// radius 10 the same, read from the cylinder.
+    #[test]
+    fn a_bead_keeps_material_out_of_a_cut_only_past_the_least_size_built() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let plane = WallCut::new(o, Vec3::new(0.0, 1.0, 0.0), 10.0).unwrap();
+        // a point `front` in front of the wall: on the side away from its normal
+        let at = |front: f64| Point3::new(3.0, -front, 0.0);
+        assert!(keeps_material(&plane, &[at(1.0)], 1e-5));
+        assert!(!keeps_material(&plane, &[at(4e-5)], 1e-5));
+        assert!(!keeps_material(&plane, &[at(-1.0), at(0.0)], 1e-5));
+        assert!(keeps_material(&plane, &[at(-1.0), at(9e-5)], 1e-5));
+        assert!(!keeps_material(&plane, &[], 1e-5));
+        let rod = Rod {
+            origin: o,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            radius: 10.0,
+        };
+        let cylinder = WallCut::inside(Point3::new(10.0, 0.0, 0.0), rod, 10.0).unwrap();
+        let out = |r: f64| Point3::new(r, 0.0, 2.0);
+        assert!(keeps_material(&cylinder, &[out(11.0)], 1e-5));
+        assert!(!keeps_material(&cylinder, &[out(10.0 + 4e-5)], 1e-5));
+        assert!(!keeps_material(&cylinder, &[out(9.0)], 1e-5));
     }
 
     /// A square wrap: the floor `z = 0`, the first bead's floor foot along `x` turned a quarter
@@ -4908,5 +5742,16 @@ mod tests {
             .into_error();
         let kept = no_leg_below_resolution(1e-6, no_leg);
         assert_eq!((kept.fit(), kept.none_builds()), (None, None));
+    }
+
+    #[test]
+    fn least_corner_point_treats_signed_zeros_as_equal_and_survives_nan() {
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let q = Point3::new(-0.0, 0.001, 0.0);
+        assert_eq!(super::least_corner_point([p, q]).unwrap().y, 0.0);
+        assert_eq!(super::least_corner_point([q, p]).unwrap().y, 0.0);
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(super::least_corner_point([nan, q, p]), Some(p));
+        assert_eq!(super::least_corner_point([p, q, nan]), Some(p));
     }
 }

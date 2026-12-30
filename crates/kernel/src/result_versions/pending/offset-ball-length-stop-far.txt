@@ -1,1 +1,0 @@
-offset: a ball patch's extension whose measured length is within one rounding of its points' coordinates of the length it was solved to is met, so a fully rounded block hollowed far from the origin builds where its corner balls' extensions were refused (#32235)

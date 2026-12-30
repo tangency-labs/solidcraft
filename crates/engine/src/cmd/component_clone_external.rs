@@ -94,7 +94,8 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
     }
 }
 
-fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
+/// The body a feature that edits one body at its picks names.
+pub(super) fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
     match kind {
         FeatureKind::Fillet { body, .. }
         | FeatureKind::Chamfer { body, .. }
@@ -824,11 +825,18 @@ pub(super) fn prepare_brought_kind(kind: &mut FeatureKind, info: &BroughtExterna
     }
 }
 
+/// How the frame of body `name` changes when the feature that made it is brought along: what a pick
+/// kept on that body (`picks_on_bodies`) moves by. `None` for a body that is not brought.
+fn brought_body_delta(before: &solidcraft_doc::ModelState, brought: &BTreeMap<u64, BroughtExternal>, name: &str) -> Option<Mat> {
+    brought.get(&before.body(name)?.feature)?.frame_delta
+}
+
 pub(super) fn prepare_brought_feature(
     f: &mut Feature,
     old: &Feature,
     info: &BroughtExternal,
     source: &Document,
+    before: &solidcraft_doc::ModelState,
     features: &BTreeMap<u64, u64>,
     brought: &BTreeMap<u64, BroughtExternal>,
 ) -> crate::Result<()> {
@@ -853,7 +861,9 @@ pub(super) fn prepare_brought_feature(
     ) && !info.affected_bodies.is_empty()
     {
         f.participants = info.affected_bodies.clone();
+        f.participant_features.retain(|id| cloned_ids.contains(&id.0));
     }
+    let body_delta = |name: &str| brought_body_delta(before, brought, name);
     if let Some(delta) = info.frame_delta
         && !solidcraft_doc::is_identity(&delta)
     {
@@ -863,7 +873,7 @@ pub(super) fn prepare_brought_feature(
             }
             _ => {}
         }
-        f.kind.transform_geometry(&delta);
+        f.kind.transform_geometry_with_bodies(&delta, &body_delta);
         let dep_delta = |id: u64| brought.get(&id).and_then(|b| b.frame_delta).unwrap_or(solidcraft_doc::IDENTITY);
         match &mut f.kind {
             FeatureKind::Sketch { plane, sketch } => {
@@ -875,13 +885,15 @@ pub(super) fn prepare_brought_feature(
             }
             _ => {}
         }
+    } else if f.kind.keeps_picks_on_bodies() {
+        f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
     }
     if let Some(m) = f.profile_frame
-        && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-        && let Some(old_o) = source.feature(sketch_id).map(|g| g.component)
+        && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
     {
+        let old_o = read.component;
         let delta = info.frame_delta.unwrap_or(solidcraft_doc::IDENTITY);
-        let sketch_brought = brought.get(&sketch_id);
+        let sketch_brought = read.feature.and_then(|id| brought.get(&id));
         let new_o = sketch_brought.map_or(old_o, |b| b.target_comp);
         let old_lca = source.common_ancestor(old.component, old_o);
         let new_lca = source.common_ancestor(info.target_comp, new_o);
@@ -909,12 +921,21 @@ pub(super) fn prepare_brought_feature(
     Ok(())
 }
 
-pub(super) fn rebase_owned_profile_frame(f: &mut Feature, old: &Feature, source: &Document, brought: &BTreeMap<u64, BroughtExternal>) {
+pub(super) fn rebase_owned_profile_frame(
+    f: &mut Feature,
+    old: &Feature,
+    source: &Document,
+    before: &solidcraft_doc::ModelState,
+    brought: &BTreeMap<u64, BroughtExternal>,
+) {
+    if f.kind.keeps_picks_on_bodies() {
+        f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &|name| brought_body_delta(before, brought, name));
+    }
     if let Some(m) = f.profile_frame
-        && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-        && let Some(sketch_brought) = brought.get(&sketch_id)
-        && let Some(old_o) = source.feature(sketch_id).map(|g| g.component)
+        && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
+        && let Some(sketch_brought) = read.feature.and_then(|id| brought.get(&id))
     {
+        let old_o = read.component;
         let new_o = sketch_brought.target_comp;
         let old_lca = source.common_ancestor(old.component, old_o);
         let new_lca = source.common_ancestor(old.component, new_o);

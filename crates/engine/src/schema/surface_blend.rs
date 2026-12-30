@@ -57,7 +57,7 @@ pub struct BlendSide {
     pub edges: Vec<Point3>,
 }
 
-/// One end, with the handler's messages. A malformed point, which the handler drops, is refused.
+/// One end, with the handler's messages.
 fn side(key: &str, v: &Value) -> Result<BlendSide, String> {
     let body = v.get("body").and_then(Value::as_str).ok_or_else(|| format!("`{key}.body` must name a body"))?;
     let list = v.get("edges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();

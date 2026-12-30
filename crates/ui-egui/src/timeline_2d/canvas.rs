@@ -23,7 +23,8 @@ pub const PINNED_LEFT_WIDTH: f32 = 160.0;
 pub const CHIP_WIDTH: f32 = 38.0;
 pub const CHIP_HEIGHT: f32 = 32.0;
 pub const SCROLLBAR_RESERVE_HEIGHT: f32 = 10.0;
-pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
+/// Two rows at least: a short resize keeps the 2D view and never leaves a lone row.
+pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 2.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const DOCK_TOTAL_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 4.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const VIRTUAL_GROUP_HEIGHT: f32 = DOCK_TOTAL_HEIGHT;
 
@@ -65,11 +66,12 @@ impl ComponentTracks {
         }
         let f = &session.doc.features[i];
         let results = &session.model.results;
+        let before_state = self.states.get(&f.id).and_then(|&(before, _)| before.map(|b| results[b].state.as_ref()));
         let states = self
             .states
             .get(&f.id)
             .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
-        let affected = affected_components(&session.doc, f, states, Some(final_state));
+        let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
             *first = (*first).min(i);
@@ -636,7 +638,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let res = app.session.model.result(fid);
                             let err = res.and_then(|r| r.error.as_deref());
                             let warn = res.and_then(|r| r.warning.as_deref());
-                            let mut tip = crate::timeline::status_tip(&f.name, f.kind.type_name(), err, warn).plain();
+                            let mut tip =
+                                crate::timeline::status_tip(&f.name, &crate::timeline::type_label(f.kind.default_name_kind()), err, warn).plain();
                             if is_suppressed {
                                 tip.push_str("\nSuppressed (excluded from 3D solid geometry rebuild)");
                             }
@@ -701,9 +704,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             } else {
                                 vec![fid]
                             };
-                            let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, sel_count, &targets);
+                            // The folder entries of the other History layouts, after Edit.
+                            items.splice(1..1, crate::timeline_folders::menu_items(app, &targets, &[]));
                             if targets.as_slice() == [fid]
                                 && let Some(feature) = app.session.doc.feature(fid)
                             {
@@ -723,11 +727,11 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     "edit" => {
                                         action_to_edit = Some(fid);
                                     }
-                                    "group" => {
-                                        let ordered_selected: Vec<u64> =
-                                            dep_graph.features.iter().copied().filter(|id| state.selected_features.contains(id)).collect();
+                                    "timeline.move_to_group" => crate::context_menu::run_item(app, &picked, chip_rect.left_top()),
+                                    "ui.groupFeatures" => {
                                         // As the 1D timeline groups: folded, with its name to type.
-                                        if let Some(gid) = crate::timeline_folders::group(app, &ordered_selected, None, chip_rect.left_top()) {
+                                        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets, &[]);
+                                        if let Some(gid) = crate::timeline_folders::group(app, &targets, &[], parent, chip_rect.left_top()) {
                                             state.folded_groups.insert(gid);
                                         }
                                     }
@@ -855,8 +859,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 {
                     state.set_group_folded(*group_id, false);
                 } else {
-                    // Like a plain chip click, the group's features replace any picked joints too.
-                    app.tree.picked_joints.clear();
+                    // Like a plain chip click, the group's features replace any Browser picks too.
+                    crate::browser::let_go_of_picks(app);
                     state.selected_joints.clear();
                     state.selected_features.clear();
                     for &fid in features {
@@ -1156,6 +1160,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     {
         if modifiers.shift {
             keep_other_selection = modifiers.command || modifiers.ctrl;
+            if !keep_other_selection {
+                crate::browser::let_go_of_picks(app);
+                state.selected_joints.clear();
+            }
             state.select_range(&dep_graph.features, fid, keep_other_selection);
         } else if modifiers.command || modifiers.ctrl {
             keep_other_selection = true;
@@ -1164,7 +1172,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
-            app.tree.picked_joints.clear();
+            crate::browser::let_go_of_picks(app);
             state.selected_joints.clear();
             state.select_single(fid);
         }
@@ -2163,13 +2171,9 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
 
 /// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
 /// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
-fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+fn chip_menu_items(is_suppressed: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
-    if is_adjacent && sel_count >= 2 {
-        let label = tr!("ui.timeline_2d_group_selection", count = &sel_count.to_string());
-        items.push(Item::action("group", &label, "folder"));
-    }
     if sel_count <= 1 {
         items.push(Item::action("rename", solidcraft_ui_text::tr_label("Rename"), "rename"));
     }
@@ -2195,7 +2199,7 @@ pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Fe
     let after = model.and_then(|m| m.result(f.id));
     let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
     let final_state = model.map(Model::state);
-    affected_components(doc, f, states, final_state.as_deref())
+    affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
 
 #[cfg(test)]
@@ -2203,7 +2207,13 @@ thread_local! {
     pub(super) static FEATURES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody], &[ModelBody])>, final_state: Option<&ModelState>) -> Vec<u64> {
+fn affected_components(
+    doc: &Document,
+    f: &Feature,
+    states: Option<(&[ModelBody], &[ModelBody])>,
+    before_state: Option<&ModelState>,
+    final_state: Option<&ModelState>,
+) -> Vec<u64> {
     #[cfg(test)]
     FEATURES_CHECKED.with(|n| n.set(n.get() + 1));
     let mut comps = BTreeSet::new();
@@ -2268,6 +2278,20 @@ fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody]
     for p in &f.participants {
         if let Some(cid) = resolve_body(p) {
             comps.insert(cid);
+        }
+    }
+
+    for fid in f.feature_body_ids() {
+        if let Some(state) = before_state {
+            for name in state.feature_body_names(fid.0) {
+                if let Some(mb) = state.bodies.iter().find(|body| body.name == name) {
+                    comps.insert(doc.model_body_component(mb));
+                }
+            }
+        } else if states.is_none()
+            && let Some(feat) = doc.feature(fid.0)
+        {
+            comps.insert(feat.component);
         }
     }
 
@@ -2412,7 +2436,7 @@ mod tests {
         let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
         assert!(made.is_ok(), "{made:?}");
         let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
-        let items = chip_menu_items(false, true, 1, &[feature]);
+        let items = chip_menu_items(false, 1, &[feature]);
         let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
         crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
         h.frames(2);
@@ -2425,6 +2449,33 @@ mod tests {
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));
+    }
+
+    #[test]
+    fn feature_body_refs_report_upstream_components_even_without_model_states() {
+        let mut s = solidcraft_engine_app::session();
+        let comp = s.execute("component.create", &serde_json::json!({"name": "Sub", "activate": true})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "SubBox", "name": "SubMaker"})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": 0})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["SubMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = affected_components(&s.doc, mv, None, None, None);
+        assert!(comps.contains(&0), "includes feature's own component: {comps:?}");
+        assert!(comps.contains(&comp), "includes component of referenced body_features: {comps:?}");
+    }
+
+    #[test]
+    fn feature_body_refs_keep_historical_component_before_later_body_transfer() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBox", "name": "BoxMaker"})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["BoxMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let comp = s.execute("component.from_bodies", &serde_json::json!({"bodies": ["RootBox"], "name": "LaterComp"})).unwrap()["components"][0]
+            ["component"]
+            .as_u64()
+            .unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = feature_affected_components(&s.doc, Some(&s.model), mv);
+        assert_eq!(comps, vec![0], "earlier Move must stay on root track, not later transfer target {comp}: {comps:?}");
     }
 
     /// #24364: a folder moved into another belongs to it. Folded, the outer folder is one card

@@ -62,13 +62,15 @@ pub(crate) struct Opts {
     pub engagement: f64,
     /// `washer_thickness_mm`: washers under the head that are not placed in the model, in mm.
     pub washer: f64,
+    /// `offset`: how far the part is moved out of its hole (mm, negative into it). Not read here: the caller sets it.
+    pub offset: f64,
     /// `through_bolt`: with no tapped layer, size for a nut and two pitches of protrusion.
     pub through_bolt: bool,
 }
 
 impl Opts {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
-        let defaults = Self { auto: false, engagement: 1.5, washer: 0.0, through_bolt: false };
+        let defaults = Self { auto: false, engagement: 1.5, washer: 0.0, offset: 0.0, through_bolt: false };
         // The companions are read only with `auto_length`: a call without it behaves as before.
         match p.get("auto_length") {
             None | Some(Value::Null) => return Ok(defaults),
@@ -89,6 +91,7 @@ impl Opts {
             auto: flag("auto_length")?,
             engagement: amount("min_engagement_d", 1.5, true, 10.0)?,
             washer: amount("washer_thickness_mm", 0.0, false, 100.0)?,
+            offset: 0.0,
             through_bolt: flag("through_bolt")?,
         })
     }
@@ -167,7 +170,7 @@ impl Scene {
         for (i, b) in st.bodies.iter().enumerate() {
             if !s.doc.parts.contains_key(&s.doc.model_body_component(b)) {
                 solids.push(i);
-                bodies.push(&b.body);
+                bodies.push(b);
             }
         }
         let o = solidcraft_feature_holes::hole_stacks_data::Options {
@@ -176,7 +179,7 @@ impl Scene {
             slots: true,
             diameters: Vec::new(),
         };
-        let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
+        let out = crate::cmd::holes::stacks_of(&s.doc, &st, &bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =
@@ -329,23 +332,33 @@ pub(crate) struct Need {
     pub grip: f64,
 }
 
+/// Where a screw begins to engage a tapped layer, mm from the seat: where the layer starts or, for a
+/// screw moved down past that by its `offset`, where the screw itself starts.
+fn engages_from(fit: &Fit, o: &Opts) -> f64 {
+    fit.grip.max(-(o.washer + o.offset))
+}
+
 /// The thread engagement a tapped fit is sized for (mm): the requested `min_engagement_d`, but no
-/// more than the tapped layer holds (a thin plate between clearance plates is engaged over its own
-/// thickness, not over the layers beyond it).
+/// more than the tapped layer holds under the screw (a thin plate between clearance plates is
+/// engaged over its own thickness, not over the layers beyond it).
 fn engaged(fit: &Fit, d: f64, o: &Opts) -> f64 {
     let wanted = o.engagement * d;
-    let held = fit.tapped_end - fit.grip;
+    let held = fit.tapped_end - engages_from(fit, o);
     if held > LENGTH_EPS { wanted.min(held) } else { wanted }
 }
 
 /// What a fit asks of a screw: `lead` is the length from the head's top to the seat (a
 /// countersunk head sunk in its countersink), `nut` the nut's height.
 fn need(fit: &Fit, lead: f64, d: f64, pitch: f64, nut: Option<f64>, o: &Opts) -> std::result::Result<Need, String> {
-    let head = lead + o.washer;
+    let head = lead + o.washer + o.offset;
     if fit.tapped {
         // A blind tapped hole's floor, less the bottoming clearance of two pitches.
         let max = fit.floor.map(|f| f + head - BOTTOMING_PITCHES * pitch);
-        return Ok(Need { grip: fit.grip + head, min: fit.grip + head + engaged(fit, d, o), max });
+        let from = engages_from(fit, o);
+        if from > fit.grip && from > fit.tapped_end - LENGTH_EPS {
+            return Err("the offset puts the screw past the tapped layer".into());
+        }
+        return Ok(Need { grip: from + head, min: from + head + engaged(fit, d, o), max });
     }
     if fit.floor.is_some() {
         return Err("the stack ends in a blind hole with no thread to hold a screw".into());
@@ -455,7 +468,7 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
         // The head sits at the end of the wall the pick is nearest, the shank runs to the other.
         let (near, far) = if along(e0, axis, wall.at).abs() <= along(e1, axis, wall.at).abs() { (e0, e1) } else { (e1, e0) };
         let shank = if along(near, axis, far) >= 0.0 { axis } else { axis * -1.0 };
-        let Some(fit) = scene.fit(near, shank, d, WASHER_SLACK) else {
+        let Some(fit) = scene.fit(wall.flat_support.unwrap_or(near), shank, d, WASHER_SLACK) else {
             warnings.push(format!("auto_length: no hole stack found at pick {n}"));
             continue;
         };
@@ -475,7 +488,7 @@ pub(super) fn resolve(s: &Session, o: &Opts, family: &str, size: &str, sh: &Shap
         if fit.tapped && !floor_short && engaged(&fit, d, &here) < here.engagement * d - LENGTH_EPS {
             warnings.push(format!(
                 "auto_length: pick {n}: the tapped layer leaves {} mm of thread, short of the {} mm of engagement asked: sized for the {} mm it holds",
-                mm(fit.tapped_end - fit.grip),
+                mm(fit.tapped_end - engages_from(&fit, &here)),
                 mm(here.engagement * d),
                 mm(engaged(&fit, d, &here))
             ));
@@ -529,7 +542,7 @@ mod tests {
     }
 
     fn opts() -> Opts {
-        Opts { auto: true, engagement: 1.5, washer: 0.0, through_bolt: false }
+        Opts { auto: true, engagement: 1.5, washer: 0.0, offset: 0.0, through_bolt: false }
     }
 
     #[test]
@@ -554,6 +567,24 @@ mod tests {
         assert!((fit.tapped_end - 25.0).abs() < 1e-9);
         let need = need(&fit, 0.0, 6.0, 1.0, None, &opts()).unwrap();
         assert!((need.min - 14.0).abs() < 1e-9, "{need:?}");
+    }
+
+    /// A negative offset sinks the screw into its hole (#31199): it engages the tapped layer only from
+    /// where it starts, so its length does not count thread above it. An offset that leaves the screw's
+    /// start above the layer only shortens it, and one past the layer leaves nothing to hold it.
+    #[test]
+    fn a_screw_sunk_into_the_tapped_layer_engages_only_from_where_it_starts() {
+        let layers = [rel(0.0, 5.0, 6.6), rel(5.0, 23.0, 5.0)];
+        let fit = Scene::classify(&layers, 6.0, None);
+        // (offset, grip, shortest length): 1.5 d = 9 mm asked, less where 23 mm leaves less.
+        for (offset, grip, min) in [(2.0, 7.0, 16.0), (-3.0, 2.0, 11.0), (-5.0, 0.0, 9.0), (-10.0, 0.0, 9.0), (-17.0, 0.0, 6.0)] {
+            let need = need(&fit, 0.0, 6.0, 1.0, None, &Opts { offset, ..opts() }).unwrap();
+            assert!((need.min - min).abs() < 1e-9 && (need.grip - grip).abs() < 1e-9, "{offset}: {need:?}");
+        }
+        // A washer lifts the screw, and a countersunk head's 3 mm above the shank stays counted.
+        let washer = need(&fit, 3.0, 6.0, 1.0, None, &Opts { offset: -10.0, washer: 2.0, ..opts() }).unwrap();
+        assert!((washer.min - 12.0).abs() < 1e-9 && (washer.grip - 3.0).abs() < 1e-9, "{washer:?}");
+        assert!(need(&fit, 0.0, 6.0, 1.0, None, &Opts { offset: -23.0, ..opts() }).is_err());
     }
 
     #[test]
