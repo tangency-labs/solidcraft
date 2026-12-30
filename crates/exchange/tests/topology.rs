@@ -8,7 +8,11 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 use common::*;
-use solidcraft_exchange::{Body, Bounds, ControlPoint, Curve, Edge, Knots, MeshVertex, Mm, Options, Point, Radians, Surface, Tolerance, open};
+use solidcraft_doc::{Document, FeatureKind, Operation, Touching, point_expr};
+use solidcraft_exchange::{
+    Body, Bounds, ControlPoint, Curve, Edge, Knots, MeshVertex, Mm, Options, Point, Radians, Surface, Tolerance, from_json, open, to_json,
+};
+use solidcraft_values::Vec3;
 
 /// How far welding may move a point of the 30 mm plate (10⁻⁶ of its size, with margin).
 const WELD: f64 = 1e-4;
@@ -236,4 +240,56 @@ fn free_form_faces_are_nurbs_patches_their_mesh_lies_on() {
         .collect();
     assert!(seams.len() == 1 && (seams[0] - 15.0).abs() < 1e-9, "the seam is one line of the extrusion's 15 mm: {seams:?}");
     assert!(b.edges.iter().all(|e| !e.path.is_empty()), "every edge is traced");
+}
+
+/// Two 10 mm cubes that touch along the line x = y = 10, kept as one body: 12 faces and
+/// 12 + 12 - 1 edges. Four faces meet on the line: the first cube's at x = 10 and y = 10 and the
+/// second's at x = 10 and y = 10, each of the other normal. Every other edge bounds two.
+#[test]
+fn an_edge_two_solids_touch_along_bounds_all_four_faces() {
+    let mut doc = Document::new("edge");
+    let mut cube = |x: f64, operation| {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(x, x, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    cube(0.0, Operation::NewBody);
+    let join = cube(10.0, Operation::Join);
+    doc.feature_mut(join).unwrap().touching = Touching::OneBody;
+    let s = snap(&doc);
+    s.validate().unwrap();
+    assert_eq!(from_json(&to_json(&s).unwrap()).unwrap(), s, "it reads back");
+    assert_eq!(s.bodies.len(), 1);
+    let b = &s.bodies[0];
+    assert_eq!((b.faces.len(), b.edges.len()), (12, 23));
+    let on_line = |p: [f64; 3]| (p[0] - 10.0).abs() < WELD && (p[1] - 10.0).abs() < WELD;
+    let (shared, others): (Vec<&Edge>, Vec<&Edge>) = b.edges.iter().partition(|e| e.path.iter().all(|v| on_line(at(b, *v))));
+    let [edge] = shared.as_slice() else { panic!("{} edges on the line", shared.len()) };
+    assert!(edge.path.len() >= 2 && matches!(edge.curve, Curve::Line { .. }), "{edge:?}");
+    // Each of its faces by its plane: which axis it is square to, and which way it looks along it.
+    let mut walls: Vec<(usize, i32)> = edge
+        .faces()
+        .map(|f| {
+            assert!(b.edges_of(f).any(|e| e.index == edge.index), "face {f} has the edge");
+            let Surface::Plane { point: Point(p), normal } = &b.faces[f.index()].surface else { panic!("a plane") };
+            let axis = (0..3).find(|k| normal.get()[*k].abs() > 0.5).unwrap();
+            assert!((p[axis] - 10.0).abs() < 1e-9, "face {f} at {p:?}");
+            (axis, normal.get()[axis].round() as i32)
+        })
+        .collect();
+    walls.sort_unstable();
+    assert_eq!(walls, [(0, -1), (0, 1), (1, -1), (1, 1)]);
+    for e in others {
+        assert!(matches!(e.bounds, Bounds::Between(..)) && e.also.is_empty(), "{}: {:?} {:?}", e.name, e.bounds, e.also);
+    }
 }

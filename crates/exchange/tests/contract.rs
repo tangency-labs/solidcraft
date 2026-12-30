@@ -541,11 +541,14 @@ fn snapshots_are_checked_when_read() {
         *at = value;
         from_json(&v.to_string())
     };
-    let cases: [(&[&str], serde_json::Value); 9] = [
+    let cases: [(&[&str], serde_json::Value); 11] = [
         (&["bodies", "0", "faces", "0", "triangles", "0"], serde_json::json!([0, 1, 999_999])),
         (&["bodies", "0", "faces", "1", "index"], serde_json::json!(7)),
         (&["bodies", "0", "edges", "0", "bounds"], serde_json::json!({"between": [0, 99]})),
         (&["bodies", "0", "edges", "0", "bounds"], serde_json::json!({"between": [2, 2]})),
+        // A further face that isn't there, and one the edge has already.
+        (&["bodies", "0", "edges", "0", "also"], serde_json::json!([99])),
+        (&["bodies", "0", "edges", "0", "also"], serde_json::json!([3, 3])),
         (&["bodies", "0", "edges", "0", "path"], serde_json::json!([0, 999_999])),
         (&["bodies", "0", "vertices", "0", "edges"], serde_json::json!([99])),
         (&["bodies", "0", "material"], serde_json::json!("Unobtainium")),

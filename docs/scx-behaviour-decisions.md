@@ -2224,6 +2224,13 @@ Each entry says:
 - **Decided:** the port coordinator, 2026-12-30.
 - **Tests:** kernel `a_sweep_that_runs_into_itself_says_which_pieces_meet_and_where`, `a_refused_piece_of_a_path_is_counted_from_one`, `a_top_that_leaves_a_strip_too_narrow_says_how_wide_and_what_to_do`, `a_gap_that_does_not_close_says_what_and_between_which_faces`; engine `a_ring_and_a_rod_that_overlap_by_a_hair_stay_two_bodies_and_say_so`.
 
+### 265. An edge where more than two faces meet names all of them in the exchange snapshot (APP-205)
+- **The case:** two blocks kept as one body that touch along an edge, or three sheets joined on one edge. scx has one edge there; solidcore's record has one for each pair of faces.
+- **Before:** the snapshot (`export-snapshot`) wrote such an edge as a seam of its first face and left the others out.
+- **Now:** `bounds` names two of the faces and the new field `also` the others. The field is left out for every other edge, so other snapshots are byte for byte as before and the schema stays 1. A reader that doesn't know the field has two faces that do meet there.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** exchange `an_edge_two_solids_touch_along_bounds_all_four_faces`.
+
 ### 266. A round at a wall's foot that a hole in the wall's top round reaches is built, with the hole open
 - **The case:** a wall 5 high runs on into a round of 3 at its top, and a hole of radius 0.02 comes out of that round 0.03 behind the wall. A round of 10 at the wall's foot rolls on over the top's round and across the hole.
 - **SolidCraft on solidcore:** refuses the round. Which way the foot's edge was kept once decided whether it was refused, or cut off at the flat wall's end without a word.

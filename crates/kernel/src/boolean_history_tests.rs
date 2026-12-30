@@ -494,8 +494,8 @@ mod direct {
         assert!((v - 2000.0).abs() < 1e-6 * 2000.0, "{v}");
     }
 
-    /// A block touching itself along a line: a through hole tangent to its side from inside, and
-    /// a blind hole tangent to its side. It comes back as one solid whose edges each bound two
+    /// A hole tangent to a block's side from inside, through and blind: where the wall left standing
+    /// is thinner than the resolution scx opens it, a slit about 0.02 mm wide. It comes back as one solid whose edges each bound two
     /// faces, of the block's volume less the hole's, every face and edge's history verified
     /// against the geometry.
     #[test]
@@ -505,8 +505,8 @@ mod direct {
             let b = crate::cylinder(Vec3::new(10.0, 15.0, z0), Vec3::Z, 5.0, depth).unwrap();
             let r = through_scx(&a, &b, BoolOp::Cut);
             assert_eq!(r.shell_count(), 1, "{name}");
-            // scx keeps the line the block touches itself along as one edge of four uses (two
-            // wedges of material); every other edge bounds two faces.
+            // Every edge bounds two faces: with the slit the block does not touch itself. Kept as a
+            // line contact it would be one edge of four uses (two wedges of material).
             let uses: Vec<usize> = r.scx().unwrap().edges().map(|e| e.uses().len()).collect();
             assert!(uses.iter().all(|n| *n == 2 || *n == 4) && uses.iter().filter(|n| **n == 4).count() <= 1, "{name}: {uses:?}");
             let hole = std::f64::consts::PI * 25.0 * (10.0 - z0.max(0.0));
