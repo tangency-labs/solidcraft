@@ -1461,6 +1461,39 @@ impl ShellRayTarget {
         }
     }
 
+    /// Whether `point` lies on one of this shell's boundary faces within `tol` or the face's own
+    /// tolerance: there no ray tells which side of the shell the point is on.
+    ///
+    /// # Errors
+    ///
+    /// Those of the faces' boxes and of the point's classification on a face.
+    pub(crate) fn holds_on_boundary(
+        &self,
+        kernel: &Kernel,
+        brep: &mut Brep,
+        point: crate::math::Point3,
+        tol: f64,
+    ) -> Result<bool> {
+        for &(_, face) in &self.faces {
+            let near = tol.max(brep.face(face)?.tolerance);
+            let bbox =
+                crate::query::face::p1::calculate_bounding_box(kernel, &mut *brep, face, false)?;
+            // (a fitted surface's box may miss a little of the face: such a face is asked)
+            let boxed = brep
+                .face(face)?
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.procedural_definition().is_none() && !s.net_is_fitted());
+            if boxed && !bbox.contains_point(point, near) {
+                continue;
+            }
+            if crate::query::face::p1::point_on_face(kernel, brep, face, point, near)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Fire a ray against this prepared shell, building its [`Shape`] at most once and reusing
     /// it across subsequent rays.
     pub(crate) fn ray_fire<O, W>(

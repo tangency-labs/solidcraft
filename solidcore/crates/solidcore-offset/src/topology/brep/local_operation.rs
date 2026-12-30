@@ -108,7 +108,7 @@ use crate::topology::brep::validation::{self, FailureClass};
 use crate::topology::edge::NotificationStores;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId, FaceuseId, ShellId};
 
 pub use crate::offset::offset_executive::p2::{local_operation_moved, local_operation_simple};
 
@@ -6332,9 +6332,84 @@ fn passes_near(on: &implicit::Implicit, x: Point3, tolerance: f64) -> bool {
     off.abs() <= tolerance
 }
 
+/// Not upstream (solidcraft#43775): `faces` in the order to copy them one by one. Where a hollow
+/// touches the outside of its solid at a vertex, both are in one shell of the material, and the
+/// copy joins them at that vertex again. A hollow copied after its solid has closed would hang on
+/// the solid's outside there, and close as a solid of its own. So the faces with no side outside
+/// go first: the hollow closes, and the solid that closes round it takes it in. The order stays
+/// where no shell has both.
+fn hollows_first(b: &Brep, faces: Vec<FaceId>) -> Result<Vec<FaceId>> {
+    let Some(infinite) = b.infinite_region() else {
+        return Ok(faces);
+    };
+    let mut outer = Vec::new();
+    // per shell, whether a void outside and whether a hollow lies across one of its faces
+    let mut across: BTreeMap<ShellId, (bool, bool)> = BTreeMap::new();
+    for &face in &faces {
+        let mut outside = false;
+        let (upper, lower) = face_ops::faceuses(b, face)?;
+        for side in upper.into_iter().chain(lower) {
+            let (shell, region) = side_of(b, side)?;
+            outside |= region == Some(infinite);
+            let Some(mate) = b.faceuse(side)?.mate else {
+                continue;
+            };
+            let (Some(shell), Some(beyond)) = (shell, side_of(b, mate)?.1) else {
+                continue;
+            };
+            let seen = across.entry(shell).or_default();
+            if beyond == infinite {
+                seen.0 = true;
+            } else if b.region(beyond)?.is_void() == 1 {
+                seen.1 = true;
+            }
+        }
+        outer.push(outside);
+    }
+    if !across.values().any(|seen| *seen == (true, true)) {
+        return Ok(faces);
+    }
+    let (outer, hollows): (Vec<_>, Vec<_>) = faces.into_iter().zip(outer).partition(|&(_, o)| o);
+    Ok(hollows
+        .into_iter()
+        .chain(outer)
+        .map(|(face, _)| face)
+        .collect())
+}
+
+/// How many regions of `b` hold material, and how many are hollows.
+fn solids_and_hollows(b: &Brep) -> Result<(usize, usize)> {
+    let mut count = (0, 0);
+    for region in bp1::regions(b, None)? {
+        if b.region(region)?.is_void() == 0 {
+            count.0 += 1;
+        } else if Some(region) != b.infinite_region() {
+            count.1 += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The shell a face use is in and that shell's region.
+fn side_of(
+    b: &Brep,
+    side: FaceuseId,
+) -> Result<(Option<ShellId>, Option<crate::topology::RegionId>)> {
+    let shell = b.faceuse(side)?.shell;
+    let region = match shell {
+        Some(shell) => b.shell(shell)?.region,
+        None => None,
+    };
+    Ok((shell, region))
+}
+
 /// `RemoveFaces(GetFaces)` of `b`, then `pNewBrep->CopyFaces(GetFaces, b)`.
 fn move_faces(k: &mut Kernel, b: &mut Brep, new_brep: &mut Brep) -> Result<()> {
     let old_faces = bp1::faces(b, None)?;
+    // (not upstream, solidcraft#43775) the offset can hang a hollow that touches the walls round it
+    // on their outside, as a solid of its own. Its regions say where each piece goes only where
+    // they are as many as the body's were; elsewhere a point of the piece is asked.
+    let placed = solids_and_hollows(b)? == solids_and_hollows(new_brep)?;
     p5::remove_faces(k, b, true, &old_faces)?;
     // (not upstream) the read's kept-trim cover record ([`Brep::trim_cover_raises`]) names
     // edges and vertices of the faces just removed: none of them is in the body now, so
@@ -6347,7 +6422,7 @@ fn move_faces(k: &mut Kernel, b: &mut Brep, new_brep: &mut Brep) -> Result<()> {
         .vertices
         .retain(|&v, _| b.is_live_entity(EntityRef::Vertex(v)));
     b.set_trim_cover_raises(raises);
-    let new_faces = bp1::faces(new_brep, None)?;
+    let new_faces = hollows_first(new_brep, bp1::faces(new_brep, None)?)?;
     // (not upstream: upstream's surface owner is the face itself) the copied faces'
     // surfaces are owned under the identity `b`'s naming scheme names a face by when it
     // records none: the notification identity of a `Notify` B-rep, else the arena
@@ -6358,7 +6433,7 @@ fn move_faces(k: &mut Kernel, b: &mut Brep, new_brep: &mut Brep) -> Result<()> {
     // arena-only store (a default record per object of both B-reps) whose source
     // identities are distinct from `b`'s, holding both B-reps' attributes; `b` gets the
     // attributes its objects end with (the merge branch of `p7::copy_faces`)
-    crate::boolean::merge::p3::copy_component(k, new_brep, &new_faces, b, &face_ref)?;
+    crate::boolean::merge::p3::copy_component(k, new_brep, &new_faces, b, placed, &face_ref)?;
     // (not upstream, as for the surfaces) the copied edges' curves and edge uses' UV trim
     // curves are owned under the copy's notification identities; a B-rep not named by
     // them names its edges and edge uses by the arena identities: rebound to those, so

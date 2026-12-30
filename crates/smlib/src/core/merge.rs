@@ -76,7 +76,17 @@ fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_o
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into()));
     }
-    ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || sew(body.copy()?, tolerance))
+    ops_as("SmBrep::StitchFaces", &[("brep", body)], not_sewn, || sew(body.copy()?, tolerance))
+}
+
+/// Why a stitch refused: solids that would take the same space are carried as solidcore-ops types
+/// them ([`Error::Refused`]), for the app to word; any other error as [`super::blend::refused`]
+/// says it.
+fn not_sewn(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match e {
+        e @ solidcore_ops::Error::FilledTwice { .. } => Error::Refused(e),
+        e => super::blend::refused(call, e, detail),
+    }
 }
 
 /// The capi's merge contract, as solidcore-ops runs it ([`solidcore_ops::stitch::merge_faces_with`]):

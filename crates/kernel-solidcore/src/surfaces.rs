@@ -6172,6 +6172,19 @@ mod imp {
         sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
     }
 
+    /// Why the kernel sewed nothing. Solids that would take the same space are told in the words of
+    /// the app, whose Combine makes one solid of them; any other error keeps the kernel's own.
+    fn not_sewn(e: solidcraft_smlib::Error) -> KernelError {
+        use solidcraft_smlib::Error as SmError;
+        match e {
+            SmError::Refused(solidcore_ops::Error::FilledTwice { at: [x, y, z] })
+            | SmError::RefusedWithDiagnostic { refusal: solidcore_ops::Error::FilledTwice { at: [x, y, z] }, .. } => failed(format!(
+                "two solids would take the same space at ({x:.3}, {y:.3}, {z:.3}): the solids overlap there, or their faces lie on each other and don't say which solid each is of. Stitch the faces of each solid on their own, then join them with Combine (Join)"
+            )),
+            e => sm("stitch")(e),
+        }
+    }
+
     /// The refusal of a body the Stitch command (`sew`) sewed, where its `check` finds shells that
     /// don't lie in each other (test 12) because two of its solids cut into each other: the check's
     /// own words say neither what is wrong nor where.
@@ -6405,7 +6418,7 @@ mod imp {
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),
         }
-        .map_err(sm("stitch"))?;
+        .map_err(not_sewn)?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
         // result is accepted, so the check of the result sees the same history the body keeps. The
         // export that proves it rewrites what it exports (a sheet kinked a hair, #32959: its

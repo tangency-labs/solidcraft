@@ -128,6 +128,8 @@
 //!   back the body through [`Brep::with_rollback`].
 //! - **Bounds.** No recursion; every loop is over input arrays or B-rep lists.
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p1::{MergeState, VertexCopy};
 use crate::boolean::merge::p2::{make_faceuse_with, MergeContext, MergeOperand, TopologyCopy};
 use crate::boolean::topology_intersector::p1::{Relations, TopologyIntersector};
@@ -435,6 +437,106 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// Not upstream (solidcraft#43775): where the regions of a B-rep copied face by face lie in the
+/// copy. A face none of whose edges is there yet begins a piece of its own. Upstream then asks a
+/// point of it which region it is in, which says nothing where the piece lies on another one: a
+/// solid that stands on another came out inside it. The source says it: a region that faces
+/// already copied bound is, in the copy, the one on the same side of such a face.
+#[derive(Debug, Default)]
+struct SourceRegions {
+    /// For each region of the source, a side of a copied face it is on, and that copy.
+    sides: BTreeMap<RegionId, (OrientType, FaceId)>,
+}
+
+impl SourceRegions {
+    /// The region of `dest` that `face` of `src` begins a piece in: `None` where one of its
+    /// edges is there, no copied face bounds a region of its, or two of them disagree.
+    fn region_of(
+        &self,
+        src: &Brep,
+        dest: &Brep,
+        face: FaceId,
+        relations: &Relations,
+    ) -> Result<Option<RegionId>> {
+        for e in face_edges(src, face)? {
+            if relations.edges.primary(e).is_some() {
+                return Ok(None);
+            }
+        }
+        let mut found = None;
+        for (_, region) in sides_of(src, face)? {
+            let Some(&(side, copied)) = self.sides.get(&region) else {
+                continue;
+            };
+            let there = sides_of(dest, copied)?;
+            let Some(&(_, there)) = there.iter().find(|&&(s, _)| s == side) else {
+                continue;
+            };
+            if found.is_some_and(|other| other != there) {
+                return Ok(None);
+            }
+            found = Some(there);
+        }
+        Ok(found)
+    }
+
+    /// Gives each region of `dest` the void flag its region of `src` has. A closed piece copied
+    /// before the one around it closes as a solid of its own, so a hollow would come out as
+    /// material. A region the copy made of several that differ keeps the flag it has, and so do
+    /// all of a source that holds no material: closed there, it is a solid in the copy as before.
+    fn flag_voids(&self, src: &Brep, dest: &mut Brep) -> Result<()> {
+        let mut material = false;
+        for &region in self.sides.keys() {
+            material |= src.region(region)?.is_void() == 0;
+        }
+        if !material {
+            return Ok(());
+        }
+        let mut flags: BTreeMap<RegionId, Option<i32>> = BTreeMap::new();
+        for (&region, &(side, copied)) in &self.sides {
+            let there = sides_of(dest, copied)?;
+            let Some(&(_, there)) = there.iter().find(|&&(s, _)| s == side) else {
+                continue;
+            };
+            // 2 is a region nothing told yet
+            let is_void = Some(src.region(region)?.is_void()).filter(|&f| f < 2);
+            flags
+                .entry(there)
+                .and_modify(|flag| *flag = is_void.filter(|_| *flag == is_void))
+                .or_insert(is_void);
+        }
+        for (region, is_void) in flags {
+            if let Some(is_void) = is_void {
+                dest.region_mut(region)?.set_is_void(is_void);
+            }
+        }
+        Ok(())
+    }
+
+    /// `made` is the copy of `face` of `src`.
+    fn copied(&mut self, src: &Brep, face: FaceId, made: FaceId) -> Result<()> {
+        for (side, region) in sides_of(src, face)? {
+            self.sides.entry(region).or_insert((side, made));
+        }
+        Ok(())
+    }
+}
+
+/// The sides of `face` that lie in a region, each with it.
+fn sides_of(b: &Brep, face: FaceId) -> Result<Vec<(OrientType, RegionId)>> {
+    let mut sides = Vec::new();
+    let (upper, lower) = fp2::faceuses(b, face)?;
+    for side in upper.into_iter().chain(lower) {
+        let side = b.faceuse(side)?;
+        let region = match side.shell {
+            Some(shell) => b.shell(shell)?.region,
+            None => None,
+        };
+        sides.extend(region.map(|region| (side.orientation, region)));
+    }
+    Ok(sides)
+}
+
 /// `SmMerge sMerge(ctx, pDestinationBrep, this, pDestinationBrep->GetTolerance(), 20 deg)`,
 /// then per face the `GetBrep() == this` check (`SM_ERR`) and its
 /// `MakeFaceuse(pFace->GetUpwardFaceuse(), .., NULL, &sNewFaceList)` with the context's
@@ -451,6 +553,7 @@ fn merge_copy_faces(
     relations: &mut Relations,
     copy: &mut TopologyCopy<'_>,
     mut copies: Option<&mut FaceCopyReport>,
+    mut regions: Option<&mut SourceRegions>,
 ) -> Result<Vec<FaceId>> {
     let mut new_faces = Vec::new();
     let on_failure = copies.as_ref().and_then(|r| r.on_failure);
@@ -460,6 +563,10 @@ fn merge_copy_faces(
         }
         let faceuse = fp2::upward_faceuse(src, f)?
             .ok_or(SolidError::invalid_input(OP, "face without face use"))?;
+        let region = match regions.as_deref() {
+            Some(regions) => regions.region_of(src, dest, f, relations)?,
+            None => None,
+        };
         let doing_boolean = context.kernel().context.doing_boolean();
         context.kernel_mut().context.set_doing_boolean(true);
         let mut list = Vec::new();
@@ -468,7 +575,7 @@ fn merge_copy_faces(
             dest,
             src,
             faceuse,
-            None,
+            region,
             relations,
             copy,
             Some(&mut list),
@@ -488,6 +595,9 @@ fn merge_copy_faces(
         }
         if let Some(copies) = copies.as_deref_mut() {
             copies.pairs.extend(list.iter().map(|&made| (f, made)));
+        }
+        if let (Some(regions), Some(&made)) = (regions.as_deref_mut(), list.first()) {
+            regions.copied(src, f, made)?;
         }
         new_faces.extend(list);
     }
@@ -2980,6 +3090,7 @@ fn copy_faces_named(
             &mut Relations::default(),
             &mut copy,
             copies,
+            None,
         );
         let made = if checked {
             made?
@@ -3103,6 +3214,46 @@ pub fn copy_faces_with_merge(
     relations: &mut Relations,
     copy: &mut TopologyCopy<'_>,
 ) -> Result<Vec<FaceId>> {
+    copy_faces_placed(context, src, faces, dest, relations, copy, None)
+}
+
+/// [`copy_faces_with_merge`] of all faces of `src` to an empty `dest`: each piece goes to the
+/// region of `dest` that its region of `src` is there ([`SourceRegions`]).
+///
+/// # Errors
+///
+/// As [`copy_faces_with_merge`].
+pub fn copy_body_with_merge(
+    context: MergeContext<'_>,
+    src: &mut Brep,
+    faces: &[FaceId],
+    dest: &mut Brep,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+) -> Result<Vec<FaceId>> {
+    let mut regions = SourceRegions::default();
+    let made = copy_faces_placed(
+        context,
+        src,
+        faces,
+        dest,
+        relations,
+        copy,
+        Some(&mut regions),
+    )?;
+    regions.flag_voids(src, dest)?;
+    Ok(made)
+}
+
+fn copy_faces_placed(
+    context: MergeContext<'_>,
+    src: &mut Brep,
+    faces: &[FaceId],
+    dest: &mut Brep,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    regions: Option<&mut SourceRegions>,
+) -> Result<Vec<FaceId>> {
     brep_set_tolerance(context.kernel(), dest, src.tolerance(), true, true)?;
     // C++ constructs this local even when the caller supplies a merge object.
     let _local_merge = MergeState::<TopologyIntersector<MergeOperand>>::with_breps(
@@ -3113,7 +3264,7 @@ pub fn copy_faces_with_merge(
         20.0 * PI / 180.0,
         None,
     )?;
-    merge_copy_faces(context, src, dest, faces, relations, copy, None)
+    merge_copy_faces(context, src, dest, faces, relations, copy, None, regions)
 }
 
 // ---- MergeSelfIntersectionCurves ------------------------------------------------------------

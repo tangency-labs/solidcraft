@@ -362,7 +362,50 @@ fn solid_or_sheets(
             return Ok(Err(Error::FilledTwice { at }));
         }
     }
+    // Kept a surface, one solid in another is as faces sewn in one go make it: its space void.
+    // Sewn each on its own, both came as material, which no record holds one inside the other.
+    if touching && closed && !how.material && !faces_between_material(&b)?.is_empty() {
+        void_in_turn(&mut b)?;
+    }
     Ok(Ok((Body::new(b), closed)))
+}
+
+/// The void flags of `b` set across its faces: the space outside void, what lies across a face
+/// of it material, what lies across a face of that void again. As [`void_by_nesting`] where every
+/// shell lies apart; that goes from shell to shell, and one that touches the shell around it is
+/// in one with it there. Left as they are where a space would be both, or a face has no space on
+/// a side of it.
+fn void_in_turn(b: &mut Brep) -> solidcore::Result<()> {
+    let mut across: BTreeMap<RegionId, BTreeSet<RegionId>> = BTreeMap::new();
+    for f in bl::faces(b, None)? {
+        let [Some(r1), Some(r2)] = face_side_regions(b, f)? else {
+            return Ok(());
+        };
+        across.entry(r1).or_default().insert(r2);
+        across.entry(r2).or_default().insert(r1);
+    }
+    let Some(outside) = b.infinite_region() else {
+        return Ok(());
+    };
+    let mut void = BTreeMap::from([(outside, true)]);
+    let mut next = vec![outside];
+    while let Some(r) = next.pop() {
+        let here = void.get(&r) == Some(&true);
+        for &other in across.get(&r).into_iter().flatten() {
+            match void.entry(other) {
+                Entry::Vacant(flag) => {
+                    flag.insert(!here);
+                    next.push(other);
+                }
+                Entry::Occupied(flag) if *flag.get() == here => return Ok(()),
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    for (r, is_void) in void {
+        b.region_mut(r)?.set_is_void(i32::from(is_void));
+    }
+    Ok(())
 }
 
 /// `b` glued, closed onto shared edges where that closes a space, and its faces oriented; the
@@ -1451,6 +1494,12 @@ fn fill_closed_shell(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
             return Ok(());
         }
     }
+    void_by_nesting(k, b)
+}
+
+/// The void flags of `b` set by nesting: the space outside void, the one in each shell there
+/// material, that in a shell inside it void again.
+fn void_by_nesting(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
     let old = b.editing_enabled();
     b.set_editing_enabled(false);
     let query = BrepQuery::of_brep(b);

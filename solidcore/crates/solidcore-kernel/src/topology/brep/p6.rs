@@ -78,7 +78,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::ObjectKey;
 use crate::geom::context::{MarkLock, MarkType, ALL_MARKS};
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::intersect::point_class::PointClassification;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2200,6 +2200,228 @@ fn edge_zone_tol_3d(brep: &Brep, edge: EdgeId) -> Result<f64> {
     crate::topology::edge::tolerance(brep, edge)
 }
 
+/// The most points [`side_told_elsewhere`] tries on one piece: a piece that lies on the inner
+/// shell this often keeps the answer of its first ray.
+const SIDE_POINTS: usize = 64;
+
+/// `asked`, or `None` where it failed: a question that upstream does not ask never fails the
+/// split. Only a cancellation is passed up.
+fn quiet<T>(asked: Result<T>) -> Result<Option<T>> {
+    Ok(quiet_failure(asked)?.ok())
+}
+
+/// `asked` with its failure kept for the caller, except a cancellation, which is passed up.
+fn quiet_failure<T>(asked: Result<T>) -> Result<Result<T>> {
+    match asked {
+        Err(e) if e.is_cancelled() => Err(e),
+        kept => Ok(kept),
+    }
+}
+
+/// Not upstream (solidcraft#43775): whether a ray fired from `point` at `target`, its nearest hit
+/// classified as `hit`, tells the side of `target` that `point` is on. It does not where the ray
+/// meets the shell at an edge or a vertex (it may run along a face there), nor where `point`
+/// lies on the shell.
+fn side_is_told(
+    k: &Kernel,
+    brep: &mut Brep,
+    target: &shell::ShellRayTarget,
+    point: Point3,
+    tol: f64,
+    hit: &PointClassification<CacheObject>,
+) -> Result<bool> {
+    if !matches!(
+        hit.point_class(),
+        PointClassType::Unknown | PointClassType::Face
+    ) {
+        return Ok(false);
+    }
+    Ok(!target.holds_on_boundary(k, brep, point, tol)?)
+}
+
+/// The region a ray fired at `target` from a point of face use `fu` finds, the point stepped off
+/// its first edge use, and whether [`side_is_told`] accepts that ray.
+///
+/// # Errors
+///
+/// [`TopologyFailure::FaceWithoutEdges`]; [`TopologyFailure::NoClassifiablePoint`] where the
+/// steps leave the face before a ray succeeds; those of the edge and ray queries.
+fn side_of_first_edge(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    ray_ctx: &mut LazySplitRayContext<'_>,
+    target: &mut shell::ShellRayTarget,
+    fu: FaceuseId,
+) -> Result<(Option<RegionId>, bool)> {
+    let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
+    // get first edgeuse and its edge
+    let Some(&first_eu) = edgeuses.first() else {
+        return Err(SolidError::topology(OP, TopologyFailure::FaceWithoutEdges));
+    };
+    let edge = split_link(brep.edgeuse(first_eu)?.edge)?;
+    let edge_zone_tol = edge_zone_tol_3d(brep, edge)?;
+
+    // classification point locals
+    let mut step_dist = 20.0 * edge_zone_tol;
+    // the last native failure of a step or a ray fire, the cause if no point is placed
+    let mut last_failure = None;
+    let ray = Vec3::new(1.0, 0.0, 0.0);
+    let mut state = ShellRayState {
+        region: None,
+        classification: PointClassification::<CacheObject>::new(edge_zone_tol),
+    };
+
+    // the point the last ray was fired from
+    let mut fired_from = None;
+
+    // find a point to classify somewhere on the current face, for 100 iterations
+    // with increasing stepOff distances, until the 1st successful rayfire (usually
+    // the 1st iteration) or until we step off a sliver surface (error)
+    for jj in 0..100 {
+        let mut last_try = false;
+        // pick a point on the Face (close to the edge)
+        let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
+        let stepped = native_keeping(
+            eu2::evaluate_binormal_step_off(
+                k,
+                brep,
+                first_eu,
+                parameter,
+                step_dist,
+                &StepOffOptions::default(),
+            ),
+            &mut last_failure,
+        )?;
+        let point = if let Some(eval) = stepped {
+            eval.point
+        } else {
+            // stepped off the surface (or it failed to evaluate): if not the 1st
+            // iteration cascade the error, else give classification one try at a
+            // zero stepOffDistance point
+            if jj > 0 {
+                return Err(no_classifiable_point(last_failure));
+            }
+            last_try = true;
+            eu3::evaluate_binormal(
+                k,
+                brep,
+                first_eu,
+                parameter,
+                false,
+                &eu3::BinormalOptions::default(),
+            )?
+            .point
+        };
+
+        fired_from = Some(point);
+        // fire a ray from faceuse to the shell known to be an InnerShell
+        let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
+        let attempt = fire_at_inner_target(
+            k,
+            brep,
+            query,
+            brep_radius,
+            target,
+            (point, ray, edge_zone_tol),
+            state,
+        );
+        state = attempt.state;
+        if native_keeping(attempt.status, &mut last_failure)?.is_none() {
+            // binormal stepoff failed (maybe a sliver surface) and classification
+            // of the point projected from the edge failed: cascade the error
+            if last_try {
+                return Err(no_classifiable_point(last_failure));
+            }
+            // else increase binormal step off distance and try again
+            step_dist *= 2.0;
+            continue;
+        }
+        break;
+    }
+
+    let told = match fired_from {
+        Some(point) => quiet(side_is_told(
+            k,
+            brep,
+            target,
+            point,
+            edge_zone_tol,
+            &state.classification,
+        ))?,
+        None => None,
+    };
+    // (a question that fails leaves the ray's answer)
+    Ok((state.region, told != Some(false)))
+}
+
+/// The region a ray that tells a side found: none where it met nothing, so outside the shell.
+struct ToldSide(Option<RegionId>);
+
+/// Not upstream (solidcraft#43775): the region [`side_is_told`] accepts for the face uses `piece`,
+/// from the first of their points that has one. The piece only touches the inner shell, so all of
+/// it is on one side and any such point answers for it. The points are stepped off the edge uses
+/// as the first one is: one of each face, then the others, at most [`SIDE_POINTS`]. From each a
+/// ray is fired along x and one oblique to the axes, which a flat wall square to them does not
+/// hold. `None` where no point tells.
+///
+/// # Errors
+///
+/// Those of the face use queries; a cancellation. A point or a ray that fails is passed over.
+fn side_told_elsewhere(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    ray_ctx: &mut LazySplitRayContext<'_>,
+    target: &mut shell::ShellRayTarget,
+    piece: &[FaceuseId],
+) -> Result<Option<ToldSide>> {
+    let (mut firsts, mut others) = (Vec::new(), Vec::new());
+    for &member in piece {
+        let mut edgeuses = eu::faceuse_edgeuses(brep, member, false, None)?.into_iter();
+        firsts.extend(edgeuses.next());
+        others.extend(edgeuses);
+    }
+    for edgeuse in firsts.into_iter().chain(others).take(SIDE_POINTS) {
+        k.check_cancelled(OP)?;
+        let edge = split_link(brep.edgeuse(edgeuse)?.edge)?;
+        let tol = edge_zone_tol_3d(brep, edge)?;
+        let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
+        let stepped = eu2::evaluate_binormal_step_off(
+            k,
+            brep,
+            edgeuse,
+            parameter,
+            20.0 * tol,
+            &StepOffOptions::default(),
+        );
+        let Some(stepped) = quiet(stepped)? else {
+            continue;
+        };
+        for ray in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.48, 0.6, 0.64)] {
+            let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
+            let attempt = fire_at_inner_target(
+                k,
+                brep,
+                query,
+                brep_radius,
+                target,
+                (stepped.point, ray, tol),
+                ShellRayState {
+                    region: None,
+                    classification: PointClassification::<CacheObject>::new(tol),
+                },
+            );
+            if quiet(attempt.status)?.is_none() {
+                continue;
+            }
+            let hit = &attempt.state.classification;
+            if quiet(side_is_told(k, brep, target, stepped.point, tol, hit))? == Some(true) {
+                return Ok(Some(ToldSide(attempt.state.region)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 // Distribute the old shell's faceuses joined to the split only by a vertex. Classify
 // against the boundary that closed this split, before adding any of these pieces:
 // adding one side of a cavity makes that face a boundary of the destination shell,
@@ -2219,7 +2441,11 @@ fn distribute_faceuses(
 ) -> Result<()> {
     let mark = lock.mark_type();
     let mut more_replaced = Vec::new();
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), rays.inner)?;
+    // Not upstream (solidcraft#43775): the boundary that closed this split is what the new shell
+    // holds now, one side of each of its faces. Upstream fires at the inner shell. Where that is
+    // the old one, it still holds the pieces to place: the rays then hit the piece they start on,
+    // fail, and leave the split half made, one solid's outside in a shell with another's inside.
+    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), split.new_shell)?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2230,90 +2456,26 @@ fn distribute_faceuses(
         }
         // arrive here when a Faceuse was found that is not yet distributed.
         // It will be a faceuse connected to start through a vertexuse not an edgeuse.
-        let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
-        // get first edgeuse and its edge
-        let Some(&first_eu) = edgeuses.first() else {
-            return Err(SolidError::topology(OP, TopologyFailure::FaceWithoutEdges));
-        };
-        let edge = split_link(brep.edgeuse(first_eu)?.edge)?;
-        let edge_zone_tol = edge_zone_tol_3d(brep, edge)?;
-
-        // classification point locals
-        let mut step_dist = 20.0 * edge_zone_tol;
-        // the last native failure of a step or a ray fire, the cause if no point is placed
-        let mut last_failure = None;
-        let ray = Vec3::new(1.0, 0.0, 0.0);
-        let mut state = ShellRayState {
-            region: None,
-            classification: PointClassification::<CacheObject>::new(edge_zone_tol),
-        };
-
-        // find a point to classify somewhere on the current face, for 100 iterations
-        // with increasing stepOff distances, until the 1st successful rayfire (usually
-        // the 1st iteration) or until we step off a sliver surface (error)
-        for jj in 0..100 {
-            let mut last_try = false;
-            // pick a point on the Face (close to the edge)
-            let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
-            let stepped = native_keeping(
-                eu2::evaluate_binormal_step_off(
-                    k,
-                    brep,
-                    first_eu,
-                    parameter,
-                    step_dist,
-                    &StepOffOptions::default(),
-                ),
-                &mut last_failure,
-            )?;
-            let point = if let Some(eval) = stepped {
-                eval.point
+        // Not upstream (solidcraft#43775): solids that touch can put the point on the inner shell
+        // itself, or its ray along one of that shell's faces. Such a ray tells no side or fails,
+        // and upstream gave up there with the split half made: one solid's outside was left in
+        // one shell with the other's inside.
+        let fired = quiet_failure(side_of_first_edge(k, brep, ray_ctx, &mut target, fu))?;
+        let region = if let Ok((region, true)) = fired {
+            region
+        } else {
+            let mut piece = vec![fu];
+            quiet(eu::faceuse_collect_adjacent(k, brep, fu, &mut piece, None))?;
+            let told = side_told_elsewhere(k, brep, ray_ctx, &mut target, &piece);
+            if let Some(ToldSide(region)) = quiet(told)?.flatten() {
+                region
             } else {
-                // stepped off the surface (or it failed to evaluate): if not the 1st
-                // iteration cascade the error, else give classification one try at a
-                // zero stepOffDistance point
-                if jj > 0 {
-                    return Err(no_classifiable_point(last_failure));
-                }
-                last_try = true;
-                eu3::evaluate_binormal(
-                    k,
-                    brep,
-                    first_eu,
-                    parameter,
-                    false,
-                    &eu3::BinormalOptions::default(),
-                )?
-                .point
-            };
-
-            // fire a ray from faceuse to the shell known to be an InnerShell
-            let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-            let attempt = fire_at_inner_target(
-                k,
-                brep,
-                query,
-                brep_radius,
-                &mut target,
-                (point, ray, edge_zone_tol),
-                state,
-            );
-            state = attempt.state;
-            if native_keeping(attempt.status, &mut last_failure)?.is_none() {
-                // binormal stepoff failed (maybe a sliver surface) and classification
-                // of the point projected from the edge failed: cascade the error
-                if last_try {
-                    return Err(no_classifiable_point(last_failure));
-                }
-                // else increase binormal step off distance and try again
-                step_dist *= 2.0;
-                continue;
+                fired?.0
             }
-            break;
-        }
+        };
 
         // The faceuse either classifies to the InnerShell or is in the OtherShell
-        let move_shell = split.move_shell(rays, state.region);
+        let move_shell = split.move_shell(rays, region);
 
         // mark and move faceuse and all faceuses connected to it through edgeuses to
         // the MoveShell
@@ -2492,7 +2654,7 @@ fn nest_shells(
         let cull_margin = nest_cull_margin(point, brep_zone_tol);
         let found = if target.may_contain(point, cull_margin) {
             let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-            let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
+            let fired = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
                 fire_at_inner_target(
                     k,
                     brep,
@@ -2502,7 +2664,22 @@ fn nest_shells(
                     (point, dir, brep_zone_tol),
                     state,
                 )
-            })?;
+            });
+            // Not upstream (solidcraft#43775): where the shell touches the inner shell, its point
+            // can lie on it, and the ray tells no side: another point of the shell is asked.
+            let fired = quiet_failure(fired)?;
+            let on_target = quiet(target.holds_on_boundary(k, brep, point, brep_zone_tol))?;
+            let hit = if fired.is_ok() && on_target != Some(true) {
+                fired?
+            } else {
+                let members = brep.shell(shell_id)?.get_faceuses().unwrap_or_default();
+                let told = side_told_elsewhere(k, brep, ray_ctx, target, &members);
+                if let Some(ToldSide(region)) = quiet(told)?.flatten() {
+                    region
+                } else {
+                    fired?
+                }
+            };
 
             // Default to OtherShell: if the ray-fire didn't hit anything, the shell is in
             // the OtherShell region.

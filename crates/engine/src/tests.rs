@@ -3576,6 +3576,7 @@ mod sketch_line_beside_a_projected_edge;
 mod slope_foot_round_saved;
 mod slot_across_two_breaks_refused_saved;
 mod small_chamfer_on_a_steep_flat_saved;
+mod solid_on_a_solid_round_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spindle_torus_flag_saved;

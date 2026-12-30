@@ -1171,11 +1171,14 @@ fn list_operand(k: &mut Kernel, breps: &[Brep], surfaces: &[Surface]) -> Result<
 /// component's (`loopuse::notify_ref`, faces by `face_ref`), seeded with `result`'s own
 /// attributes and the component's; the component gets the attributes its objects end
 /// with. The ordinary status is not acted on, as `copy_faces`' merge branch does not.
+/// `whole`: `connected` are all faces of `result`, so its regions place them
+/// ([`bp7::copy_body_with_merge`]).
 pub fn copy_component(
     k: &mut Kernel,
     result: &mut Brep,
     connected: &[FaceId],
     component: &mut Brep,
+    whole: bool,
     face_ref: &dyn Fn(FaceId) -> crate::geom::object::ObjectRef,
 ) -> Result<()> {
     use crate::topology::loopuse::notify_ref;
@@ -1211,7 +1214,12 @@ pub fn copy_component(
             surface_attributes: false,
             face_destination_key: face_ref,
         };
-        ignored(bp7::copy_faces_with_merge(
+        let copy_faces = if whole {
+            bp7::copy_body_with_merge
+        } else {
+            bp7::copy_faces_with_merge
+        };
+        ignored(copy_faces(
             super::p2::MergeContext::Split(k, None),
             result,
             connected,
@@ -1409,7 +1417,14 @@ pub fn boolean_lists_with_notifications(
                             // notifications give the component's objects theirs; the
                             // component keeps them (one attribute per B-rep for a
                             // reference attribute) and the result keeps its own.
-                            copy_component(k, &mut result, &connected, &mut component, &face_ref)?;
+                            copy_component(
+                                k,
+                                &mut result,
+                                &connected,
+                                &mut component,
+                                false,
+                                &face_ref,
+                            )?;
                         }
                         stitch_and_orient(k, &mut component, -0.1, false, None, None)?;
                         output.breps.push(component);
