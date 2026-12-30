@@ -2175,6 +2175,142 @@ fn update_links_keeps_the_placement_and_the_joint_of_a_part_its_design_moves_int
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A kept measurement (#39287) of a part its design moves into another component stays on that
+/// placement of it, in each placement of the unit. Where the other component is placed twice, the
+/// part is in two places and the measurement is lost rather than read at one of them.
+#[test]
+fn a_kept_measurement_follows_a_part_its_design_moves_into_another_component() {
+    for cells in [1, 2] {
+        let dir = scratch(&format!("kept-moved-in-{cells}"));
+        let unit = save_unit(&dir);
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "reuse": true, "translate": [200, 0, 0]}));
+        // The unit's first pin stands at (5, 5, 5) in it: its side faces the block's from there.
+        let world = s.world_state().unwrap();
+        for x in [105.0, 205.0] {
+            let corner = |b: &&solidcraft_doc::ModelBody| {
+                let min = b.body.exact_bounds().unwrap().min;
+                [min.x - x, min.y - 5.0, min.z - 5.0].iter().all(|d| d.abs() < 1e-6)
+            };
+            let pin = world.bodies.iter().find(corner).unwrap().name.clone();
+            let items = json!([{"type": "face", "body": "Block", "at": [-40, 7, 7]}, {"type": "face", "body": pin, "at": [x, 8, 7]}]);
+            run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        }
+        let numbers = |s: &mut Session| -> Vec<Option<i64>> {
+            let list = run(s, "measurement.list", json!({}));
+            list["measurements"].as_array().unwrap().iter().map(|m| m["mm"].as_f64().map(|n| (n * 1e3).round() as i64)).collect()
+        };
+        assert_eq!(numbers(&mut s), [Some(145_000), Some(245_000)]);
+
+        let mut source = open(&unit);
+        run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
+        run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
+        if cells == 2 {
+            run(&mut source, "occurrence.copy", json!({"component": "Cell", "translate": [0, 50, 0]}));
+        }
+        run(&mut source, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+        let want = if cells == 1 { [Some(145_000), Some(245_000)] } else { [None, None] };
+        assert_eq!(numbers(&mut s), want, "{cells} placements of the cell");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(numbers(&mut s), [Some(145_000), Some(245_000)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// As before, where the design takes one of the other component's two placements out in the same
+/// edit, or places it a second time as the part leaves it: of the placements the design had and the
+/// ones it has now there is one way to the part each, so the measurement stays on it.
+#[test]
+fn a_kept_measurement_follows_a_moved_part_past_placements_that_come_or_go_with_it() {
+    for leaves in [false, true] {
+        let dir = scratch(&format!("kept-moved-past-{leaves}"));
+        let unit = save_unit(&dir);
+        let mut source = open(&unit);
+        run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
+        let second = |source: &mut Session| run(source, "occurrence.copy", json!({"component": "Cell", "translate": [0, 50, 0]}));
+        if leaves {
+            run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
+        } else {
+            second(&mut source);
+        }
+        run(&mut source, "file.save", json!({}));
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
+        let world = s.world_state().unwrap();
+        let first = |b: &&solidcraft_doc::ModelBody| {
+            let min = b.body.exact_bounds().unwrap().min;
+            [min.x - 105.0, min.y - 5.0, min.z - 5.0].iter().all(|d| d.abs() < 1e-6)
+        };
+        let pin = world.bodies.iter().find(first).unwrap().name.clone();
+        let items = json!([{"type": "face", "body": "Block", "at": [-40, 7, 7]}, {"type": "face", "body": pin, "at": [105, 8, 7]}]);
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+
+        let mut source = open(&unit);
+        if leaves {
+            run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": 0}));
+            second(&mut source);
+        } else {
+            run(&mut source, "selection.delete", json!({"occurrences": ["Cell:2"]}));
+            run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
+        }
+        run(&mut source, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+        let row = run(&mut s, "measurement.list", json!({}))["measurements"][0].clone();
+        assert!(row["mm"].as_f64().is_some_and(|mm| (mm - 145.0).abs() < 1e-6), "leaves: {leaves}, {row}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The ways to a moved part are only looked through up to a number of placements. Beyond it a
+/// second way can be out of sight, so the one way found is not taken for the only one: the
+/// measurement keeps its old way, where nothing is any more, and is lost.
+#[test]
+fn a_kept_measurement_takes_no_way_out_of_a_search_that_stopped_short() {
+    use solidcraft_doc::Occurrence;
+    use solidcraft_doc::measurements::{KeptMeasurement, MeasuredItem};
+    // In component 1 the part, component 5, goes by its occurrence 20 from component 2 to
+    // component 3. Component 4 holds `rows` of component 6, each with 300 of component 7.
+    let after = |cells: &[u64], rows: u64| {
+        let placed = |id: u64, component: u64, parent: u64| Occurrence {
+            id,
+            component,
+            parent,
+            name: format!("C{component}:{id}"),
+            transform: solidcraft_doc::IDENTITY,
+            base_transform: None,
+            grounded: false,
+            bom_type: None,
+            expressed_moves: Vec::new(),
+        };
+        let mut d = solidcraft_doc::Document::default();
+        d.occurrences.extend([placed(20, 5, 3), placed(10, 1, 0)]);
+        // The walk goes through the last placed first: component 2, one of component 3, then 4.
+        let (last, others) = cells.split_last().unwrap();
+        d.occurrences.extend(others.iter().map(|id| placed(*id, 3, 1)));
+        d.occurrences.extend([placed(13, 4, 1), placed(*last, 3, 1), placed(11, 2, 1)]);
+        d.occurrences.extend((0..rows).map(|i| placed(1000 + i, 6, 4)));
+        d.occurrences.extend((0..300).map(|i| placed(5000 + i, 7, 6)));
+        let item = MeasuredItem { kind: "face".into(), component: 5, path: vec![10, 11, 20], ..MeasuredItem::default() };
+        let id = solidcraft_doc::ids::ObjectId::numbered(1);
+        d.measurements.push(KeptMeasurement { id, name: "Area 1".into(), value: "area".into(), items: vec![item] });
+        let all = d.occurrences.iter().map(|o| o.id).collect();
+        super::tree::reroute_measurements(&mut d, 1, &[20].into(), &[(0, 2, 3)], &all, &all);
+        assert_eq!(d.occurrences[0].parent, 3, "the part stays where the design has it now");
+        d.measurements[0].items[0].path.clone()
+    };
+    assert_eq!(after(&[12], 1), [10, 12, 20], "the one way there is");
+    assert_eq!(after(&[14, 12], 1), [10, 11, 20], "two ways");
+    const { assert!(400 * 300 > solidcraft_doc::MAX_PLACEMENTS) };
+    assert_eq!(after(&[14, 12], 400), [10, 11, 20], "two ways, one of them out of sight");
+}
+
 /// A design holds at most 10 000 joints. When the linked design replaces a joint by another,
 /// the one here goes and the new one takes its place: the count does not grow, so a design
 /// that is full takes the update. Here one joint of the design's own, 9 998 suppressed copies of
@@ -4903,7 +5039,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
     };
 
     let mut source_doc = Document {
-        components: vec![comp(1, "unit", 0), comp(2, "base", 1), comp(3, "arm", 1), comp(4, "carrier", 1), comp(5, "pin", 4)],
+        components: vec![comp(1, "unit", 0), comp(2, "base", 1), comp(3, "arm", 1), comp(4, "carrier", 1), comp(5, "pin", 4)].into(),
         occurrences: vec![
             occ(10, 1, 0, 100.0, true),
             occ(11, 1, 0, 200.0, true),
@@ -4952,8 +5088,12 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
     assert_eq!(source.joints.len(), 3, "{:?}", source.joints);
     assert_eq!(source.uncarried.len(), 3, "{:?}", source.uncarried);
 
-    let mut host_doc =
-        Document { components: vec![comp(100, "Rig", 0)], occurrences: vec![occ(300, 100, 0, 0.0, false)], next_id: 400, ..Document::default() };
+    let mut host_doc = Document {
+        components: vec![comp(100, "Rig", 0)].into(),
+        occurrences: vec![occ(300, 100, 0, 0.0, false)],
+        next_id: 400,
+        ..Document::default()
+    };
     host_doc.links.insert(
         100,
         DesignLink {

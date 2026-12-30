@@ -117,8 +117,6 @@ pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
 }
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
-/// What an ordinate set's origin reads.
-pub(crate) const ORIGIN_TEXT: &str = "0";
 
 /// The room each way between an exact (basic) dimension's text and the box drawn round it, at
 /// [`TEXT_MM`]; it grows with the text.
@@ -1337,7 +1335,7 @@ fn ordinate(
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = set_coords(points, direction)?;
-    let mut places = vec![(*origin, set(Some(ORIGIN_TEXT)))];
+    let mut places = vec![(*origin, set(Some(&resolved.origin)))];
     // The origin's 0 also covers targets at the same distance along the measured axis; a target on
     // either side of it keeps its own number (#15539).
     places.extend(

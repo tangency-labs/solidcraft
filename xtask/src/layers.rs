@@ -65,8 +65,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
-    // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
-    ("design-preview", Class::Standalone),
+    // a saved design's picture and summary for file browsers, read without the kernel (format only)
+    ("design-preview", Class::Layer(0)),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
     ("sketch", Class::Layer(1)),

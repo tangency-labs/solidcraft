@@ -759,6 +759,92 @@ fn pocket_export_button_uses_the_picker_and_preserves_depth_layers() {
     }
 }
 
+/// Export Flat Pattern as DXF in a design with two sheet metal bodies (#43406): it starts on the
+/// last one, any other can be chosen, and all of them go to a folder, a file each. A file already
+/// there is kept, and then none is written.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dxf_export_offers_each_sheet_body_and_all_of_them() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.app.session.doc_mut().name = "Box 1/2".into();
+        let sheet = |h: &mut crate::scenario::Harness, name: &str, x: f64| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 50.0, 40]})),
+                ("sketch.finish", json!({})),
+                ("sheet.flange", json!({"sketch": name, "body_name": name})),
+            ] {
+                h.app.run(command, params).unwrap();
+            }
+        };
+        let choice = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) => (body.clone(), *every),
+            _ => panic!("the export window is open"),
+        };
+        let choose = |h: &mut crate::scenario::Harness, name: &str, all: bool| {
+            if let Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *body = name.to_string();
+                *every = all;
+            }
+            h.frames(2);
+        };
+        let folder = h.dir.clone();
+        let answer = folder.to_string_lossy().into_owned();
+        h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(answer.clone())))));
+
+        // One sheet metal body: nothing to choose, whatever was asked.
+        sheet(&mut h, "Lid", 0.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        crate::dialogs::cancel(&mut h.app);
+
+        sheet(&mut h, "Side Wall", 100.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false), "it starts on the last body, as before");
+        choose(&mut h, "Lid", false);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        // A body that is gone gives way to the last one.
+        choose(&mut h, "Gone", false);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false));
+
+        // Every body, but one file is there already: it stays, and the other isn't written.
+        let (lid, wall) = (folder.join("Box 1_2-Lid.dxf"), folder.join("Box 1_2-Side Wall.dxf"));
+        std::fs::write(&wall, "mine").unwrap();
+        let undo = h.app.session.undo.len();
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), true));
+        let export = |h: &mut crate::scenario::Harness| {
+            export_every_flat(&mut h.app, DxfExportOptions { units: 1, ..DxfExportOptions::default() });
+            h.frames(2);
+        };
+        export(&mut h);
+        assert!(!lid.exists());
+        assert_eq!(std::fs::read_to_string(&wall).unwrap(), "mine");
+        let said = h.app.status.clone().unwrap();
+        assert!(said.2 && said.0.contains("Box 1_2-Side Wall.dxf"), "{}", said.0);
+
+        std::fs::remove_file(&wall).unwrap();
+        export(&mut h);
+        for (path, body) in [(&lid, "Lid"), (&wall, "Side Wall")] {
+            let one = h.app.session.execute("sheet.export_dxf", &json!({"body": body, "units": "inches"})).unwrap();
+            assert_eq!(Some(std::fs::read_to_string(path).unwrap().as_str()), one["dxf"].as_str(), "{body}");
+        }
+        let said = h.app.status.clone().unwrap();
+        assert!(!said.2 && said.0.starts_with('2'), "{}", said.0);
+        assert_eq!(h.app.session.undo.len(), undo, "export does not alter the design");
+
+        // Where no folder can be picked, only single bodies are offered.
+        h.app.services.pick_folder = None;
+        choose(&mut h, "Lid", true);
+        assert!(!choice(&h).1);
+    }
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn bend_table_picker_writes_the_current_body() {

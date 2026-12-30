@@ -10721,6 +10721,34 @@ fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
     assert_eq!(r.counts().unwrap(), [12, 24, 16]);
 }
 
+/// Two fillet beads of SolidCraft's own weld builder (a tube 33.7 mm across set 21.2 mm off the axis
+/// of one 76.1 mm across), each other's mirror image about x = 0 and 0.28 mm apart, 8 fitted faces
+/// each. Their tolerances differ by 2e-15, so the list unites them with the full boolean. The ray
+/// along x from a point on an edge of the first meets the same edge of the second, 25 mm on: the
+/// point was read as inside it and the union was the second solid alone, without an error. That is
+/// the order a, b; b, a was never seen to fail. Both must be there: 16 faces, 2 solids and the two
+/// volumes together.
+#[test]
+fn union_all_keeps_both_of_two_mirrored_fitted_solids() {
+    all_fixes();
+    let pair = || {
+        [
+            smb_gz(include_bytes!("data/mirrored_fitted_solids_a.smb.gz")),
+            smb_gz(include_bytes!("data/mirrored_fitted_solids_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let [c, d] = pair();
+    let want = volume(&a) + volume(&b);
+    for (order, given) in [("a, b", vec![a, b]), ("b, a", vec![d, c])] {
+        let made = union_all(given).unwrap_or_else(|e| panic!("{order}: {e:?}"));
+        assert_eq!(made.solid_count().unwrap(), 2, "{order}");
+        assert_eq!(made.counts().unwrap()[0], 16, "{order}");
+        let v = volume(&made);
+        assert!(near(v, want), "{order}: {v} of {want}");
+    }
+}
+
 #[test]
 fn union_all_mixed_touching_and_apart_preserves_volume_solids_and_validity() {
     let mut bodies = vec![
@@ -15021,6 +15049,62 @@ fn rings_crossing_where_one_touches_the_others_seam_combine() {
                 if (v - want).abs() > 4.0 * PI * PI * 105.0 * 1e-5 / scale.min(1.0) {
                     failures.push(format!("{case}: volume {v}, closed form {want}"));
                 }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Two flat rings that cross (#18804): radii 13 and 4 about the origin, radii 13 and 5 about
+/// (x, 0, -5). As above, the second one's top circle touches the first one's seam where the two
+/// circles meet. The common keeps the first ring's face below the seam only, so its edges run
+/// straight through each touch and the seam leaves it along both. At six of these positions one
+/// of the two touches was read as the seam running on inside the face ("Face crosses Seam").
+///
+/// The common and the first less the second make up the first ring, 2π² · 13 · 16.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn the_common_of_rings_where_one_touches_the_others_seam_is_what_the_cut_takes() {
+    use solidcore_ops::{affine::rotation, make_torus};
+    session::set_thread_certify(false);
+    let first = 2.0 * PI * PI * 13.0 * 16.0;
+    let mut failures = Vec::new();
+    for (place, scale, turned) in [
+        ("as drawn", 1.0, None),
+        ("turned", 1.0, Some([0.3, -0.5, 0.8])),
+        ("small", 0.01, None),
+    ] {
+        for x in [
+            -12.0, -11.0, -10.5, -10.0, -9.5, -9.0, -8.0, -7.0, 9.0, 10.0,
+        ] {
+            let case = format!("{place}, x {x}");
+            let volume = |op: BooleanOp| -> Result<f64, String> {
+                let a = make_torus([0.0; 3], 13.0 * scale, 4.0 * scale).unwrap();
+                let at = [x * scale, 0.0, -5.0 * scale];
+                let b = make_torus(at, 13.0 * scale, 5.0 * scale).unwrap();
+                if let Some(axis) = turned {
+                    let pose = rotation([0.0; 3], axis, 0.7).unwrap();
+                    a.transform(&pose).unwrap();
+                    b.transform(&pose).unwrap();
+                }
+                let made = match boolean(a, b, op) {
+                    Ok(Some(made)) => made,
+                    other => return Err(format!("{op:?}: {other:?}")),
+                };
+                let report = made.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    return Err(format!("{op:?}: {}", report.text));
+                }
+                Ok(made.volume(1e-9).unwrap() / (scale * scale * scale))
+            };
+            match (volume(BooleanOp::Intersect), volume(BooleanOp::Subtract)) {
+                (Ok(common), Ok(rest)) => {
+                    // the trace's tolerance over both rings' area, as in the test above
+                    if (common + rest - first).abs() > 4.0 * PI * PI * 117.0 * 1e-5 / scale {
+                        failures.push(format!("{case}: {common} and {rest}, not {first}"));
+                    }
+                }
+                (common, rest) => failures.push(format!("{case}: {common:?}, {rest:?}")),
             }
         }
     }
@@ -19691,6 +19775,96 @@ fn a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_vali
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// tangency-labs/solidcraft#43006: #31988's first block, the wall leaning 2e-6 into the
+/// cylinder's side, but the fillet at its top starts `kink` off the wall's direction instead
+/// of tangent to it: centre (-r + 2e-6 - 1, 2), radius 1, from `kink` to 90°, the wall ending
+/// at the fillet's start (-r + 2e-6 - 1 + cos kink, 2 + sin kink). The block is swept from its
+/// profile's curves, the square and the pocket in one extrusion, as SolidCraft's extrude sweeps
+/// it. The cut is one valid solid, the block less the pocket's prism and the 21.5 of the
+/// cylinder inside the block.
+#[test]
+fn a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid() {
+    session::set_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let failures: Vec<String> = [0.0005_f64, -0.0005, 0.01]
+        .into_iter()
+        .filter_map(|kink_deg| {
+            kinked_fillet_cut(kink_deg)
+                .err()
+                .map(|e| format!("kink {kink_deg}°: {e}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cut of [`a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`]
+/// with the fillet starting `kink_deg` degrees off the wall, checked as one valid solid of its
+/// volume.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn kinked_fillet_cut(kink_deg: f64) -> Result<(), String> {
+    let kink = kink_deg.to_radians();
+    let r = 7.55;
+    let lean = 2e-6;
+    let circle = [Curve::Arc {
+        center: [0.0, 16.0, 25.0],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    }];
+    let bore = PI * r * r * 21.5;
+    let cx = -r + lean - 1.0;
+    let top = (cx + det::cos(kink), 2.0 + det::sin(kink));
+    let at = |(x, y): (f64, f64)| [x, y, -50.0];
+    let edge = |a, b| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = [
+        edge((-15.0, -15.0), (15.0, -15.0)),
+        edge((15.0, -15.0), (15.0, 15.0)),
+        edge((15.0, 15.0), (-15.0, 15.0)),
+        edge((-15.0, 15.0), (-15.0, -15.0)),
+        edge((-r, -2.0), (-11.0, -2.0)),
+        edge((-11.0, -2.0), (-11.0, 3.0)),
+        edge((-11.0, 3.0), (cx, 3.0)),
+        // clockwise in the plane: counter-clockwise about -z, from 90° to `kink`
+        Curve::Arc {
+            center: at((cx, 2.0)),
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.0,
+            start: -PI / 2.0,
+            end: -kink,
+        },
+        edge(top, (-r, -2.0)),
+    ];
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tool = extrude(
+        &circle,
+        [0.0, -1.0, 0.0],
+        22.5,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // the pocket: its polygon to the fillet's chord, and the fillet's segment beyond it
+    let sweep = PI / 2.0 - kink;
+    let area = twice_area(&[(-11.0, -2.0), (-r, -2.0), top, (cx, 3.0), (-11.0, 3.0)]) / 2.0
+        + (sweep - det::sin(sweep)) / 2.0;
+    let want = 30.0 * 30.0 * 100.0 - 100.0 * area - bore;
+    one_valid_cut(block, tool, want)
 }
 
 /// #32155: two linked tori (A about Z at origin with R=30*s, r=15*s; B revolved from the
