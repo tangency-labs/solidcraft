@@ -1,0 +1,1 @@
+make: two flat faces that could be parallel within the tolerance no longer give a butt or groove weld a slanted direction

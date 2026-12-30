@@ -1172,7 +1172,7 @@ pub struct BrowserSwapParams {
     pub origin_shown: Option<bool>,
 }
 
-/// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
+/// `browser.toggle_bodies`, `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
 /// parameters: an empty object.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1221,7 +1221,9 @@ pub struct BrowserVisibilityParams {
     /// also the groups inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
-    /// Exact placements and their descendants, each by its occurrence ids.
+    /// Exact placements and their descendants, each by its occurrence ids. Hiding one and showing
+    /// it again leaves the bodies hidden one by one below it hidden. Showing one that is not
+    /// hidden itself, or whose bodies are all hidden, shows them too.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
@@ -1714,8 +1716,15 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-fn sketch_and_plane_required(schema: &mut Schema) {
-    require(schema, &["sketch", "plane"]);
+fn sketch_and_support_or_attachment_required(schema: &mut Schema) {
+    require(schema, &["sketch"]);
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([
+            {"required":["plane"]},
+            {"required":["attachment"],"not":{"anyOf":[{"required":["offset"]},{"required":["flip"]},{"required":["frame"]}]}}
+        ]),
+    );
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.
@@ -2086,7 +2095,7 @@ impl<'de> Deserialize<'de> for ViewApplyParams {
         } else if let Some(keys) = value.as_object_mut() {
             keys.remove("view");
         }
-        serde_path_to_error::deserialize(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2292,15 +2301,18 @@ impl JsonSchema for AuthorPath {
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
+#[schemars(deny_unknown_fields, transform = sketch_and_support_or_attachment_required)]
 pub struct RedefineSketchParams {
-    // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
+    // Optional in the type and required in the schema (`sketch_and_support_or_attachment_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one.
+    /// The new plane, as `sketch.create` takes it. Omit to edit just the attachment on the current support.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,
@@ -2366,6 +2378,10 @@ pub struct RedefineSketchResult {
     /// For a world plane put into a component that is moved or turned: how it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Features that worked before and fail with the sketch on its new plane. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<super::edit::FailingFeature>,
     /// What the session reports for every sketch command: the ids of the points, curves,
     /// constraints and dimensions the sketch gained, `{points, curves, constraints, dimensions}`.
     /// The handler leaves it out; the session adds it.

@@ -378,6 +378,22 @@ fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
 }
 
 #[test]
+fn export_reports_kept_measurements_alongside_mass_and_contact_properties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
+    run(&mut s, "body.mass", json!({"body": "Block", "mass": 0.25}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Block"}]}));
+    let before = s.doc.clone();
+    let export = run(&mut s, "timeline.export_script", json!({}));
+    for what in ["masses given to bodies (body.mass)", "material contact properties (material.contact)", "kept measurements (measurement.add)"] {
+        assert!(export["omitted"].as_array().unwrap().iter().any(|entry| entry == what), "{export}");
+    }
+    assert_eq!(s.doc, before);
+    assert!(replay(&export["script"]).doc.measurements.is_empty());
+}
+
+#[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"}));
@@ -538,6 +554,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], json!([]));
     for (command, params, what) in [
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
+        ("body.visual_style", json!({"body": "Block", "style": "wireframe"}), "body visual styles"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
         ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
@@ -1235,6 +1252,32 @@ fn a_joint_made_as_an_assembly_constraint_is_refused() {
     );
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("assembly constraint"), "{e}");
+}
+
+#[test]
+fn a_flat_fastener_seat_replays_with_the_wall_and_chamfer_walk() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Plate", "name": "Blank"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6.6}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[23.3, 15, 20]], "distance": 1, "name": "Mouth"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": [23.3, 15, 18]}));
+    let exported = script(&mut s);
+    let seat = exported["commands"].as_array().unwrap().iter().find(|c| c["command"] == "joint.create").unwrap();
+    assert_eq!(seat["params"]["a"]["past_chamfer"], true, "{seat}");
+    assert!(seat["params"]["a"]["circle"].is_string(), "the wall's name survives replay: {seat}");
+    let mut t = replay(&exported);
+    let host = t.doc.assembly.joints[0].a.clone();
+    assert!(matches!(host.snap, solidcraft_doc::joints::Snap::CircleCenter { past_chamfer: true, .. }));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // The flat support is the plate's z=20 top; the 1 mm chamfer's foot is z=19.
+    assert!((frame[3][2] - 20.0).abs() < 1e-6);
+    run(&mut t, "timeline.suppress", json!({"feature": "Mouth", "suppressed": true}));
+    run(&mut t, "timeline.edit", json!({"feature": "Blank", "set": {"height": "28 mm"}}));
+    let frame = t.doc.origin_world(&t.model.state(), &host).unwrap();
+    // With no chamfer, the same bore opens directly on the new z=28 top face.
+    assert!((frame[3][2] - 28.0).abs() < 1e-6);
 }
 
 /// A standard part replays through parts.insert at its own ids: the library

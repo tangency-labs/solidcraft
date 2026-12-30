@@ -182,6 +182,9 @@ pub struct CheckpointResult {
     /// (a new design, a revert).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// With `forget`: the recovery copies the steps since discarded that are still there, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_kept: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -755,7 +758,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -821,6 +824,10 @@ pub struct TimelineDependentsResult {
     pub deleted_with_it: Vec<String>,
     /// The names of the features that work now and would fail without it.
     pub would_fail: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go. They
+    /// stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1047,7 +1054,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1628,7 +1635,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1992,6 +1999,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
+    /// Later features that worked before the edit and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// What the feature's command noticed building it. Also, where a value in `params` reads
     /// differently in the world and in the component's coordinates: that it was kept as saved, or
     /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
@@ -1999,7 +2009,8 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds.
+    /// kept at the radius an older version saved it with, gets the size this version builds, or
+    /// which bodies an edit that names its bodies leaves the material and colour of behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.

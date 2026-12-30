@@ -13,6 +13,13 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+pub mod scad;
+mod spread;
+pub use spread::Spread;
+
+/// What reading an expression gives.
+type Result2<T> = Result<T, DocError>;
+
 const MAX_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
 const MAX_ARGS: usize = 64;
@@ -405,7 +412,7 @@ impl Value {
     }
 }
 
-fn kind_word(k: Kind) -> &'static str {
+pub(crate) fn kind_word(k: Kind) -> &'static str {
     match k {
         Kind::Length => "a length",
         Kind::Angle => "an angle",
@@ -1160,6 +1167,42 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
 }
 
+/// A sketch diameter taper is the change in diameter over the axial run. Store it as an
+/// ordinary angle expression, so older versions also solve it with the correct half-slope.
+/// Keep the two numbers separate so the editor can show the ratio as entered.
+pub fn diametral_taper_expression(text: &str) -> Option<String> {
+    if text.len() > MAX_LEN {
+        return None;
+    }
+    let (diameter, run) = text.split_once(':')?;
+    let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
+    let number = |text: &str| {
+        if text.contains(',') {
+            // Use the lexer's decimal comma rules, including a leading comma but not a trailing one.
+            is_bare_number(text).then_some(())?;
+            text.replace(',', ".").parse::<f64>().ok()
+        } else {
+            text.parse::<f64>().ok()
+        }
+    };
+    let change = number(&diameter)?;
+    let length = number(run)?;
+    let slope = (change / 2.0) / length;
+    if !length.is_finite() || length <= 0.0 || !slope.is_finite() || slope == 0.0 {
+        return None;
+    }
+    let expression = format!("atan2(({diameter}) / 2; ({run}))");
+    (expression.len() <= MAX_LEN).then_some(expression)
+}
+
+/// Only the literal form written by [`diametral_taper_expression`] is a ratio. Leave general
+/// angle formulas, including those with references, editable as formulas.
+pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
+    let (diameter, run) = expression.strip_prefix("atan2((")?.strip_suffix("))")?.split_once(") / 2; (")?;
+    let ratio = format!("{diameter}:{run}");
+    (diametral_taper_expression(&ratio)? == expression).then_some(ratio)
+}
+
 /// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
 /// the definition's name and expression, as [`definition`] gives them. Until
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
@@ -1211,20 +1254,61 @@ pub fn unit_for_design(k: Kind, units: &str) -> String {
     if unit_info(&unit).is_some_and(|(kind, _)| kind == k) { unit } else { k.default_unit().into() }
 }
 
-struct Parser<'a> {
+/// What the parser works with: one value ([`Value`]), or all the values an expression takes
+/// over a range of a variable ([`Spread`]). The grammar and the rules for units are the same.
+trait Number: Copy + From<Value> {
+    fn dims(&self) -> Dims;
+    fn neg(self) -> Self;
+    /// Feet and the inches written after them.
+    fn plus_inches(self, inches: Self) -> Self;
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError>;
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError>;
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError>;
+    fn pow(self, e: Self) -> Result<Self, DocError>;
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError>;
+}
+
+impl Number for Value {
+    fn dims(&self) -> Dims {
+        Value::dims(self)
+    }
+    fn neg(self) -> Self {
+        Value { v: -self.v, ..self }
+    }
+    fn plus_inches(self, inches: Self) -> Self {
+        Value { v: self.v + inches.v, ..self }
+    }
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError> {
+        add(self, b, sub, d)
+    }
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError> {
+        mul(self, b, div)
+    }
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError> {
+        modulo(self, b, d)
+    }
+    fn pow(self, e: Self) -> Result<Self, DocError> {
+        pow(self, e)
+    }
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError> {
+        call(f, args, d)
+    }
+}
+
+struct Parser<'a, N> {
     toks: Vec<Tok>,
     /// Each token's byte range in the source: whether a fraction is written closed up.
     spans: Vec<(usize, usize)>,
     pos: usize,
-    lookup: &'a dyn Fn(&str) -> Result<Value, DocError>,
+    lookup: &'a dyn Fn(&str) -> Result<N, DocError>,
     /// The coordinates of points a name with dots reads (`p1.x`), when the expression may
     /// read them (a sketch point's expression may; a parameter's may not).
-    members: Option<&'a dyn Fn(&str, &str) -> Result<Value, DocError>>,
+    members: Option<&'a dyn Fn(&str, &str) -> Result<N, DocError>>,
     depth: usize,
     defaults: Defaults,
 }
 
-impl Parser<'_> {
+impl<N: Number> Parser<'_, N> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -1237,57 +1321,57 @@ impl Parser<'_> {
         self.depth += 1;
         if self.depth > MAX_DEPTH { Err(DocError::Expr("expression nested too deeply".into())) } else { Ok(()) }
     }
-    fn expr(&mut self) -> Result<Value, DocError> {
+    fn expr(&mut self) -> Result<N, DocError> {
         self.enter()?;
         let mut a = self.term()?;
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek().cloned() {
             self.pos += 1;
             let b = self.term()?;
-            a = add(a, b, c == '-', self.defaults)?;
+            a = a.add(b, c == '-', self.defaults)?;
         }
         self.depth -= 1;
         Ok(a)
     }
-    fn term(&mut self) -> Result<Value, DocError> {
+    fn term(&mut self) -> Result<N, DocError> {
         let mut a = self.unary()?;
         loop {
             match self.peek().cloned() {
                 Some(Tok::Op('*')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = mul(a, b, false)?;
+                    a = a.mul(b, false)?;
                 }
                 Some(Tok::Op('/')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = mul(a, b, true)?;
+                    a = a.mul(b, true)?;
                 }
                 Some(Tok::Op('%')) => {
                     self.pos += 1;
                     let b = self.unary()?;
-                    a = modulo(a, b, self.defaults)?;
+                    a = a.modulo(b, self.defaults)?;
                 }
                 // Juxtaposition: `10 mm`, `2 width`.
                 Some(Tok::Id(_) | Tok::Num(_)) | Some(Tok::Op('(')) => {
                     let b = self.unary()?;
-                    a = mul(a, b, false)?;
+                    a = a.mul(b, false)?;
                 }
                 _ => return Ok(a),
             }
         }
     }
-    fn unary(&mut self) -> Result<Value, DocError> {
+    fn unary(&mut self) -> Result<N, DocError> {
         self.signed(true)
     }
     /// A signed operand. `glue`: a number takes the unit written after it (not in an exponent).
-    fn signed(&mut self, glue: bool) -> Result<Value, DocError> {
+    fn signed(&mut self, glue: bool) -> Result<N, DocError> {
         match self.peek() {
             Some(Tok::Op('-')) => {
                 self.pos += 1;
                 self.enter()?;
                 let v = self.signed(glue)?;
                 self.depth -= 1;
-                Ok(Value { v: -v.v, ..v })
+                Ok(v.neg())
             }
             Some(Tok::Op('+')) => {
                 self.pos += 1;
@@ -1299,7 +1383,7 @@ impl Parser<'_> {
             _ => self.power(glue),
         }
     }
-    fn power(&mut self, glue: bool) -> Result<Value, DocError> {
+    fn power(&mut self, glue: bool) -> Result<N, DocError> {
         let number = matches!(self.peek(), Some(Tok::Num(_)));
         let at = self.pos;
         let mut base = self.atom()?;
@@ -1315,14 +1399,14 @@ impl Parser<'_> {
                 && self.unit_at(self.pos + 2)
                 && (!self.after_division(at) || self.closed_up(at, self.pos + 1))
             {
-                let d = Value::num(*d);
+                let d = N::from(Value::num(*d));
                 self.pos += 2;
-                base = mul(base, d, true)?;
+                base = base.mul(d, true)?;
             }
             if self.unit_at(self.pos) {
                 let feet = matches!(self.peek(), Some(Tok::Id(id)) if is_length_unit(id, FOOT_MM));
                 let u = self.power(false)?;
-                let whole = mul(base, u, false)?;
+                let whole = base.mul(u, false)?;
                 return if feet { self.with_inches(whole) } else { Ok(whole) };
             }
         }
@@ -1332,15 +1416,15 @@ impl Parser<'_> {
             // The exponent is a plain number: `2^3 mm` stays 8 mm.
             let e = self.signed(false)?;
             self.depth -= 1;
-            return pow(base, e);
+            return base.pow(e);
         }
         Ok(base)
     }
     /// Feet written with inches after them (`5' 3"`, `5 ft 3 1/2 in`) are one length, as sizes are
     /// said: 5 ft and 3 in, not their product. Anything else after the feet is left to the caller.
-    fn with_inches(&mut self, feet: Value) -> Result<Value, DocError> {
+    fn with_inches(&mut self, feet: N) -> Result<N, DocError> {
         let start = self.pos;
-        if feet.len != 1 || feet.ang != 0 || !matches!(self.toks.get(start), Some(Tok::Num(_))) {
+        if !matches!(feet.dims(), [1, 0, _]) || !matches!(self.toks.get(start), Some(Tok::Num(_))) {
             return Ok(feet);
         }
         let fraction = matches!((self.toks.get(start + 1), self.toks.get(start + 2)), (Some(Tok::Op('/')), Some(Tok::Num(_))));
@@ -1348,12 +1432,12 @@ impl Parser<'_> {
             return Ok(feet);
         }
         let inches = self.power(true)?;
-        if inches.len != 1 || inches.ang != 0 {
+        if !matches!(inches.dims(), [1, 0, _]) {
             // `3 in^2` and the like: not inches to add.
             self.pos = start;
             return Ok(feet);
         }
-        Ok(Value { v: feet.v + inches.v, ..feet })
+        Ok(feet.plus_inches(inches))
     }
     /// Whether the operand starting at token `i` is divided by: a `/` before it, past any signs.
     fn after_division(&self, i: usize) -> bool {
@@ -1371,9 +1455,9 @@ impl Parser<'_> {
     fn unit_at(&self, i: usize) -> bool {
         matches!(self.toks.get(i), Some(Tok::Id(id)) if unit(id).is_some()) && !matches!(self.toks.get(i + 1), Some(Tok::Op('(')))
     }
-    fn atom(&mut self) -> Result<Value, DocError> {
+    fn atom(&mut self) -> Result<N, DocError> {
         match self.next() {
-            Some(Tok::Num(v)) => Ok(Value::num(v)),
+            Some(Tok::Num(v)) => Ok(Value::num(v).into()),
             Some(Tok::Op('(')) => {
                 let v = self.expr()?;
                 match self.next() {
@@ -1400,7 +1484,7 @@ impl Parser<'_> {
                     } else {
                         self.pos += 1;
                     }
-                    return call(&id, &args, self.defaults);
+                    return N::call(&id, &args, self.defaults);
                 }
                 // A name with dots: the coordinate of a point (`p1.x`). It is read as that
                 // whatever the name is, so a point named `pi` is read like any other.
@@ -1408,11 +1492,11 @@ impl Parser<'_> {
                     return self.coordinate(id);
                 }
                 match id.as_str() {
-                    "pi" | "PI" => return Ok(Value::num(std::f64::consts::PI)),
+                    "pi" | "PI" => return Ok(Value::num(std::f64::consts::PI).into()),
                     _ => {}
                 }
                 if let Some(u) = unit(&id) {
-                    return Ok(u);
+                    return Ok(u.into());
                 }
                 (self.lookup)(&id)
             }
@@ -1422,7 +1506,7 @@ impl Parser<'_> {
     }
     /// The coordinate of a point: a name with dots (`p1.x`, `l1.start.x`). The name before the
     /// last dot is the point; the one after it is the coordinate (`x` or `y`).
-    fn coordinate(&mut self, first: String) -> Result<Value, DocError> {
+    fn coordinate(&mut self, first: String) -> Result<N, DocError> {
         let Some(members) = self.members else {
             return Err(DocError::Expr("a point's coordinate is only available in a sketch point's expression".into()));
         };
@@ -1774,6 +1858,25 @@ pub fn eval_with_defaults_members(
     members: Option<&dyn Fn(&str, &str) -> Result<Value, DocError>>,
     defaults: Defaults,
 ) -> Result<Value, DocError> {
+    let v: Value = parse(s, lookup, members, defaults)?;
+    if !v.v.is_finite() {
+        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
+    }
+    Ok(v)
+}
+
+/// Every value an expression takes while the names `lookup` resolves are in their ranges, read
+/// as [`eval_with_defaults`] reads it.
+pub fn eval_spread(s: &str, lookup: &dyn Fn(&str) -> Result<Spread, DocError>, defaults: Defaults) -> Result<Spread, DocError> {
+    parse(s, lookup, None, defaults)
+}
+
+fn parse<N: Number>(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Result<N, DocError>,
+    members: Option<&dyn Fn(&str, &str) -> Result<N, DocError>>,
+    defaults: Defaults,
+) -> Result<N, DocError> {
     let (toks, spans): (Vec<Tok>, Vec<(usize, usize)>) = lex_spans(s)?.into_iter().map(|(t, a, b)| (t, (a, b))).unzip();
     if toks.is_empty() {
         if let Some((name, _)) = definition(s) {
@@ -1785,9 +1888,6 @@ pub fn eval_with_defaults_members(
     let v = p.expr()?;
     if p.pos < p.toks.len() {
         return Err(DocError::Expr(format!("unexpected input in `{s}`")));
-    }
-    if !v.v.is_finite() {
-        return Err(DocError::Expr(format!("`{s}` is not a finite number")));
     }
     Ok(v)
 }
@@ -2186,7 +2286,8 @@ mod tests {
             ("max(w, pow(2, n))", None),
             ("w + 3 * 2^n", Some("w + 3 in * 2^n")),
             ("w + n * 2", Some("w + n * 2 in")),
-            ("w + 2^2", None),
+            // The unit is on the whole power here, 4 in: nothing in it can change.
+            ("w + 2^2", Some("w + 2^2 in")),
         ] {
             assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &once).as_deref(), want, "{e}");
         }
