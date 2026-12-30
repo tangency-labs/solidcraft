@@ -513,6 +513,45 @@ fn a_click_in_the_middle_of_a_circle_on_the_origin_lofts_to_the_circle() {
     assert_eq!(items, &vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }]);
 }
 
+/// #12195: an end of a loft at a sketch point has a Tip and no continuity: the dialog shows the
+/// continuity of the profile's end alone, whichever comes first, and leaves out what was chosen
+/// for the other end before. A 10 mm circle to the point 10 above it, tangent to its extrusion, is
+/// 8/15 of the cylinder round it.
+#[test]
+fn the_loft_dialog_offers_continuity_at_the_profiles_end_of_a_loft_to_a_point() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"name": "Apex", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0], "id": "p1"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let profile = Sel::Profile { sketch: id(&h, "Base"), index: 0 };
+    let point = Sel::SketchPoint { id: format!("{}:p1", id(&h, "Apex")) };
+    let rows = |h: &Harness| ["Start continuity", "End continuity"].map(|row| h.widget(row).is_some());
+    let sent = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1["continuity"].clone();
+
+    h.step(&json!({"call": "ui.start", "params": {"command": "solid.loft"}})).unwrap();
+    h.frames(3);
+    assert_eq!(rows(&h), [true, true]);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Loft { continuity, .. } = &mut d.kind else { panic!("not a loft dialog") };
+    *continuity = [Continuity::G1, Continuity::G2];
+    d.inputs[0].items = vec![point.clone(), profile.clone()];
+    h.frames(3);
+    assert_eq!(rows(&h), [false, true], "the point first");
+    assert_eq!(sent(&h), json!(["g0", "g2"]));
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![profile, point];
+    h.frames(3);
+    assert_eq!(rows(&h), [true, false], "the point last");
+    assert_eq!(sent(&h), json!(["g1", "g0"]));
+    ok(&mut h);
+    let want = std::f64::consts::PI * 1000.0 * 8.0 / 15.0;
+    let volume = solidcraft_kernel::measure(&h.app.session.model.state().bodies[0].body).unwrap().volume;
+    assert!((volume - want).abs() < 1e-6 * want, "{volume}, wanted {want}");
+}
+
 /// #12195: the Loft dialog's Tip row shows once a sketch point is among the profiles. Tangent
 /// reaches the command as the point section's `tip`, is saved on that section, and comes back
 /// when the loft is edited; Pointed, the default, is left out of the design.

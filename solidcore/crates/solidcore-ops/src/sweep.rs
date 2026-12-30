@@ -63,7 +63,7 @@ use solidcore::sweep::api_surfaces::{
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
 use solidcore::sweep::past_face;
-use solidcore::sweep::point_dome::dome_wall_net;
+use solidcore::sweep::point_dome::{dome_wall_net, smooth_wall_net};
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
     build_faces, line_placements, section_past_corner, segments_square_to, sweep_along_segments,
@@ -3936,10 +3936,58 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
 /// [`Error::Argument`] for a section that is not one closed loop of lines, arcs and splines, or
 /// an apex not proved off its plane; the kernel's status; [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
+    loft_to_point_walls("loft_to_point_tangent", section, apex, 2, dome_wall_net)
+}
+
+/// A loft from the planar `section` (one closed loop of curves, in order) to `apex` (off the
+/// section's plane) that leaves the section smoothly: at the section its walls agree with the
+/// section's straight extrusion, square to its plane, in the first `order` derivatives, 1 to
+/// [`LOFT_END_MOST_ORDER`] (tangent G1, curvature continuous G2, and G3). At the apex they end in
+/// a sharp point or, with `rounded`, tangent to the plane through it parallel to the section's.
+/// Built as [`loft_to_point_tangent`], each wall polynomial of degree `m = order + 1` across.
+///
+/// With `F` the apex's foot on the section's plane, the walls are
+/// `S(u, t) = F + (1 - t^m) (C(u) - F) + z(t) (apex - F)` for `t` from 0 to 1, where `z(t)` is
+/// `t`, or `(m t - t^m) / (m - 1)` when `rounded`. Every section parallel to the base is the base
+/// scaled about `F`. So the volume is a fixed part of the base's area times `h = |apex - F|`,
+/// wherever the foot lies: 8/15, 9/14 and 32/45 for the orders 1, 2 and 3 to a sharp point, and
+/// 67/84 and 113/135 for the orders 2 and 3 when `rounded`.
+///
+/// # Errors
+/// [`Error::Argument`] for an order outside 1 to [`LOFT_END_MOST_ORDER`], a section that is not
+/// one closed loop of lines, arcs and splines, or an apex not proved off its plane; the kernel's
+/// status; [`Error::Empty`], [`Error::NotSolid`].
+pub fn loft_to_point_smooth(
+    section: &[Curve],
+    apex: [f64; 3],
+    order: usize,
+    rounded: bool,
+) -> Result<Body> {
+    if !(1..=LOFT_END_MOST_ORDER).contains(&order) {
+        return Err(Error::Argument);
+    }
+    let across = u32::try_from(order).map_err(|_| Error::Argument)?;
+    let net = |points: &[Point3], weights: &[f64], normal, top| {
+        smooth_wall_net(points, weights, normal, top, across, rounded)
+    };
+    loft_to_point_walls("loft_to_point_smooth", section, apex, order + 1, net)
+}
+
+/// The solid between the planar `section` and `apex`, one wall over each of its curves: `net`
+/// gives a wall's control points and weights from the curve's own, the section's unit normal and
+/// the apex, `degree + 1` across, the last of them the apex. What [`loft_to_point_tangent`] and
+/// [`loft_to_point_smooth`] build, as `name`.
+fn loft_to_point_walls(
+    name: &'static str,
+    section: &[Curve],
+    apex: [f64; 3],
+    degree: usize,
+    net: impl Fn(&[Point3], &[f64], Vec3, Point3) -> (Vec<Point3>, Vec<f64>),
+) -> Result<Body> {
     if !coord_ok(&apex) {
         return Err(Error::Argument);
     }
-    making("loft_to_point_tangent", |k| {
+    making(name, |k| {
         let made = parsed!(parse(k, section));
         let curves = &made.curves;
         if curves.is_empty() || !path::closed_loop(k, curves, 1e-6)?.is_yes() {
@@ -3953,17 +4001,16 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
         let Some((_, normal)) = compute_crvs_normal(k, curves)?.length_and_unit() else {
             return Ok(Err(Error::Argument));
         };
-        // Each curve's wall: its control points, the same lifted into the apex's plane, and the
-        // apex, with the quarter ellipse's weights across.
         let mut walls = Vec::new();
         for c in curves {
             let Some(base) = bspline(c)? else {
                 return Ok(Err(Error::Argument));
             };
             let base = base.canonical()?;
-            let (points, weights) = dome_wall_net(&base.control_points, &base.weights, normal, top);
+            let (points, weights) = net(&base.control_points, &base.weights, normal, top);
             walls.push((base, points, weights));
         }
+        let ends = [degree + 1; 2];
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
         let region = b.infinite_region();
         let tol = 1e-6;
@@ -3975,11 +4022,11 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
             for (base, points, weights) in &walls {
                 let wall = called(BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: base.degree,
-                    v_degree: 2,
+                    v_degree: degree,
                     control_points: points,
                     form: BSplineSurfaceForm::Unspecified,
                     u_multiplicities: &base.knot_multiplicities,
-                    v_multiplicities: &[3, 3],
+                    v_multiplicities: &ends,
                     u_knots: &base.knots,
                     v_knots: &[0.0, 1.0],
                     knot_type: KnotType::Unspecified,

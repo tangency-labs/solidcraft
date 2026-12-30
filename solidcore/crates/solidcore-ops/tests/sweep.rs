@@ -29,11 +29,11 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
-    join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
-    loft_to_point_through, planar_faces, project_curves, project_curves_past_face,
-    project_curves_with_turns, revolve, screw_sweep, sweep_along_open_path, sweep_placed,
-    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
-    SweepRoute, Verdict,
+    join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_smooth,
+    loft_to_point_tangent, loft_to_point_through, planar_faces, project_curves,
+    project_curves_past_face, project_curves_with_turns, revolve, screw_sweep,
+    sweep_along_open_path, sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner,
+    Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -5210,6 +5210,63 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
         loft_to_point_tangent(&base, [5.0, 5.0, 0.0]).err(),
         Some(Error::Argument)
     );
+}
+
+/// A loft to a point that leaves its section smoothly (tangency-labs/solidcraft#12195): at `t` its
+/// section is the base scaled about the apex's foot by 1 - t^m, m one more than the order, at the
+/// height h t (sharp) or h (m t - t^m) / (m - 1) (rounded), so its volume is the base's area times
+/// h times the integral of (1 - t^m)^2 along the height, the parts below. A circle, a half disc
+/// and a square, over the centre, off it and below, each with a wall per curve. Orders 0 and 4 and
+/// an apex in the base's plane are refused.
+#[test]
+fn a_loft_to_a_point_leaves_its_section_smoothly() {
+    rig_fixes();
+    let base = square(0.0, 0.0, 10.0, 0.0);
+    let parts = [
+        (1, false, 8.0 / 15.0),
+        (2, false, 9.0 / 14.0),
+        (3, false, 32.0 / 45.0),
+        (1, true, 11.0 / 15.0),
+        (2, true, 67.0 / 84.0),
+        (3, true, 113.0 / 135.0),
+    ];
+    for (order, rounded, part) in parts {
+        let what = format!("order {order}, rounded {rounded}");
+        let made = |section: &[Curve], apex| {
+            loft_to_point_smooth(section, apex, order, rounded)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+        };
+        let round = made(&halves(), [0.0, 0.0, 10.0]);
+        assert_eq!(faces(&round), 3, "{what}: the base and two walls");
+        assert!(
+            rel(round.volume(1e-8).unwrap(), 250.0 * PI * part) < 1e-7,
+            "{what}"
+        );
+        let half = made(&half_disc(), [0.0, 0.0, 10.0]);
+        assert_eq!(faces(&half), 4, "{what}: the base and three walls");
+        assert!(
+            rel(half.volume(1e-8).unwrap(), 125.0 * PI * part) < 1e-7,
+            "{what}"
+        );
+        for apex in [[5.0, 5.0, 6.0], [8.0, 3.0, 6.0], [14.0, 5.0, -6.0]] {
+            let b = made(&base, apex);
+            assert_eq!(faces(&b), 5, "{what}: the base and four walls, to {apex:?}");
+            assert!(
+                rel(b.volume(1e-8).unwrap(), 600.0 * part) < 1e-7,
+                "{what}, to {apex:?}"
+            );
+        }
+    }
+    for (apex, order) in [
+        ([5.0, 5.0, 6.0], 0),
+        ([5.0, 5.0, 6.0], 4),
+        ([5.0, 5.0, 0.0], 1),
+    ] {
+        assert_eq!(
+            loft_to_point_smooth(&base, apex, order, false).err(),
+            Some(Error::Argument)
+        );
+    }
 }
 
 /// A loft from a face to a section that shares a straight line with it, as lofting from the top

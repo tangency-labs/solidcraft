@@ -412,6 +412,16 @@ impl Brep {
         r
     }
 
+    /// A loft from the planar `section` (one closed loop of curves, in order) to the point `apex`
+    /// off its plane that leaves the section with `order` derivatives (1 to 3) of its straight
+    /// extrusion: one curved wall on each curve, ending in a sharp point or, `rounded`, tangent to
+    /// the plane through `apex` parallel to the section's.
+    pub fn loft_to_point_smooth(section: &[Curve], apex: [f64; 3], order: usize, rounded: bool) -> Result<Brep> {
+        let r = core::sweep::loft_to_point_smooth(section, apex, order, rounded).map(Brep::made_core);
+        trace::made("loft_to_point_smooth", &[], &r, || json!({"section": trace::curves(section), "apex": apex, "order": order, "rounded": rounded}));
+        r
+    }
+
     /// A loft from the planar first of `sections` through the rest (stations, each a NURBS curve
     /// per curve of the first, a column's curves of one degree and knots) to the point `apex` off
     /// the first's plane: the base the first section, and on each of its curves one wall skinned

@@ -5864,6 +5864,92 @@ fn a_loft_to_a_point_takes_a_tangent_tip() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #12195: a loft to a sketch point leaves its profile as smoothly as the profile's end of
+/// `continuity` asks. The 20 mm square to the point 30 above it: at `t` the walls' section is the
+/// square scaled by 1 - t^m, m = 2, 3, 4 for g1, g2, g3, at the height 30 t to a pointed tip and
+/// 30 (m t - t^m) / (m - 1) to a tangent one, so the volume is 12000 times the integral of
+/// (1 - t^m)^2 over the height: 8/15, 9/14 and 32/45 pointed, 67/84 and 113/135 tangent at g2 and
+/// g3. The tangent tip at g1 is the dome it is at g0, 2/3. The point first, with the entries
+/// swapped, is the same solid, and so is a point off the centre. The point's own end above g0,
+/// guide rails, a third section and a face beside drafted walls are refused, and a saved design
+/// keeps the loft.
+#[test]
+fn a_loft_to_a_point_leaves_its_profile_smoothly() {
+    let mut s = Session::default();
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    for (name, z, half) in [("Base", 0.0, 10), ("Middle", 15.0, 6)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-half, -half], "p1": [half, half]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": plane(30.0), "name": "Top"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.point", json!({"point": [16, -4], "id": "aside"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, -30]], "ids": ["edge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let loft = |point: &str, tip: &str, g: &str, name: &str| {
+        json!({
+            "sections": [{"sketch": "Base"}, {"sketch": "Top", "point": point, "tip": tip}],
+            "continuity": [g, "g0"], "operation": "new", "body_name": name
+        })
+    };
+    let parts = [
+        ("pointed", "g1", 8.0 / 15.0),
+        ("pointed", "g2", 9.0 / 14.0),
+        ("pointed", "g3", 32.0 / 45.0),
+        ("tangent", "g1", 2.0 / 3.0),
+        ("tangent", "g2", 67.0 / 84.0),
+        ("tangent", "g3", 113.0 / 135.0),
+    ];
+    for (tip, g, part) in parts {
+        for point in ["apex", "aside"] {
+            let name = format!("{tip} {g} {point}");
+            run(&mut s, "solid.loft", loft(point, tip, g, &name));
+            assert!(rel(body_volume(&s, &name), 12000.0 * part) < 1e-7, "{name}: {}", body_volume(&s, &name));
+        }
+        let name = format!("{tip} {g} from the point");
+        run(
+            &mut s,
+            "solid.loft",
+            json!({
+                "sections": [{"sketch": "Top", "point": "apex", "tip": tip}, {"sketch": "Base"}],
+                "continuity": ["g0", g], "operation": "new", "body_name": name
+            }),
+        );
+        assert!(rel(body_volume(&s, &name), 12000.0 * part) < 1e-7, "{name}: {}", body_volume(&s, &name));
+    }
+    let before = s.doc.to_json();
+    let mut at_the_point = loft("apex", "pointed", "g0", "X");
+    at_the_point["continuity"] = json!(["g0", "g1"]);
+    let mut railed = loft("apex", "pointed", "g1", "X");
+    railed["rails"] = json!([{"sketch": "Rail", "curves": ["edge"]}]);
+    let mut three = loft("apex", "pointed", "g1", "X");
+    three["sections"] = json!([{"sketch": "Base"}, {"sketch": "Middle"}, {"sketch": "Top", "point": "apex"}]);
+    for (bad, why) in [(at_the_point, "end at a point"), (railed, "guide rails"), (three, "three or more sections")] {
+        let refusal = s.execute("solid.loft", &bad).unwrap_err().to_string();
+        assert!(refusal.contains(why), "{refusal}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+
+    // On a drafted block's top face the walls beside it lean, and the loft would crease there.
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": -10, "taper": 5, "operation": "new", "body_name": "Drafted"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": -10, "operation": "new", "body_name": "Square"}));
+    let on = |body: &str| {
+        let mut p = loft("apex", "pointed", "g1", &format!("On {body}"));
+        p["sections"][0] = json!({"face": [0, 0, 0], "body": body});
+        p
+    };
+    let refusal = s.execute("solid.loft", &on("Drafted")).unwrap_err().to_string();
+    assert!(refusal.contains("drafted walls"), "{refusal}");
+    run(&mut s, "solid.loft", on("Square"));
+    assert!(rel(body_volume(&s, "On Square"), 12000.0 * 8.0 / 15.0) < 1e-7, "{}", body_volume(&s, "On Square"));
+
+    let saved = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(saved.to_json(), s.doc.to_json());
+}
+
 /// #15860: a loft of three or more sections may start or end at a sketch point. Sections that all
 /// lie on one cone or pyramid with that point as its apex loft into that solid exactly: each wall
 /// runs through its piece of every section, placed along the loft by the distance between the

@@ -17286,6 +17286,69 @@ fn loft_sections_to_point(
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 
+/// The angle (radians) the walls beside the loft's `which` section, `sec`, lean at, for an end
+/// above g0 to follow: 0 off a body's face and on one whose walls stand square to it.
+///
+/// # Errors
+/// Walls that no such end can follow, and a face that is not there.
+fn loft_end_angle(doc: &Document, st: &ModelState, sec: &crate::LoftSection, which: &str) -> Result<f64> {
+    // A 3D sketch loop's end meets the extrusion square to the loop's own plane, not walls of a
+    // face its sketch may be on.
+    if !sec.loop_3d.is_empty() {
+        return Ok(0.0);
+    }
+    match loft_end_draft(doc, st, sec.sketch.0) {
+        LoftEndDraft::Angle(a) => Ok(a),
+        LoftEndDraft::UnsupportedWalls => Err(DocError::Invalid(format!(
+            "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
+        ))),
+        LoftEndDraft::MissingFace(reason) => Err(DocError::Invalid(format!(
+            "the loft's {which} section is on a face that is no longer there ({reason}), so an end above g0 cannot follow it: set that end to g0"
+        ))),
+        LoftEndDraft::UnresolvedFace(reason) => Err(DocError::Invalid(format!(
+            "the loft's {which} section is on a face attachment that could not be resolved ({reason}), so an end above g0 cannot follow it: set that end to g0"
+        ))),
+    }
+}
+
+/// How smoothly a loft of `sections`, one of them a point, leaves its profile (#12195): the
+/// profile end's entry of `continuity`, g0 for a wall that only passes through it.
+///
+/// # Errors
+/// The point's end above g0 (its `tip` says how the loft closes there); an end above g0 with
+/// three or more sections, along guide rails (`railed`), or on a face beside leaning walls, which
+/// are not built yet.
+fn loft_to_point_start(
+    doc: &Document,
+    st: &ModelState,
+    sections: &[crate::LoftSection],
+    railed: bool,
+    continuity: [kernel::Continuity; 2],
+) -> Result<kernel::Continuity> {
+    use kernel::Continuity::G0;
+    let invalid = |why: String| Err(DocError::Invalid(why));
+    let [first, last] = continuity;
+    let point_first = sections.first().is_some_and(|sec| sec.point.is_some());
+    let (at_point, start, profile, which) =
+        if point_first { (first, last, sections.last(), "last") } else { (last, first, sections.first(), "first") };
+    if at_point != G0 {
+        return invalid("a loft's end at a point takes no continuity: set it to g0, and choose the point's `tip`, pointed or tangent".into());
+    }
+    let Some(profile) = profile.filter(|_| start != G0) else { return Ok(G0) };
+    if sections.len() > 2 {
+        return invalid("not supported yet: an end above g0 on a loft of three or more sections that closes at a point".into());
+    }
+    if railed {
+        return invalid("not supported yet: guide rails on a loft to a point whose profile end is above g0".into());
+    }
+    if loft_end_angle(doc, st, profile, which)? != 0.0 {
+        return invalid(format!(
+            "not supported yet: the loft's {which} section is a face beside drafted walls, and the loft closes at a point: set that end to g0"
+        ));
+    }
+    Ok(start)
+}
+
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
 fn refuse_loft_holes(r: &Region2) -> Result<()> {
     if r.holes.is_empty() {
@@ -28727,9 +28790,7 @@ fn feature_tools_with_constructor(
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
             }
-            if *continuity != [kernel::Continuity::G0; 2] {
-                return Err(DocError::Invalid("not supported yet: a loft to a point whose ends are above g0".into()));
-            }
+            let smooth = loft_to_point_start(doc, st, sections, !rails.is_empty(), *continuity)?;
             if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                 return Err(DocError::Invalid(
                     "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
@@ -28758,7 +28819,14 @@ fn feature_tools_with_constructor(
                 if !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a tangent tip on a loft that follows guide rails".into()));
                 }
-                kernel::loft_to_point_tangent(&ss.plane, &r.outer, apex)?
+                // The dome leaves its profile tangent to the straight extrusion as it is.
+                if smooth > kernel::Continuity::G1 {
+                    kernel::loft_to_point_smooth(&ss.plane, &r.outer, apex, smooth, true)?
+                } else {
+                    kernel::loft_to_point_tangent(&ss.plane, &r.outer, apex)?
+                }
+            } else if smooth > kernel::Continuity::G0 {
+                kernel::loft_to_point_smooth(&ss.plane, &r.outer, apex, smooth, false)?
             } else if rails.is_empty() {
                 kernel::loft_to_point(&ss.plane, &r.outer, apex)?
             } else {
@@ -29070,26 +29138,7 @@ fn feature_tools_with_constructor(
                 }
                 let Some(sec) = at else { continue };
                 let which = if end == 0 { "first" } else { "last" };
-                // A 3D sketch loop's end meets the extrusion square to the loop's own plane, not
-                // walls of a face its sketch may be on.
-                let a = match if sec.loop_3d.is_empty() { loft_end_draft(doc, st, sec.sketch.0) } else { LoftEndDraft::Angle(0.0) } {
-                    LoftEndDraft::Angle(a) => a,
-                    LoftEndDraft::UnsupportedWalls => {
-                        return Err(DocError::Invalid(format!(
-                            "not supported yet: the loft's {which} section is a face whose neighbouring faces are not straight or drafted walls, so an end above g0 cannot follow them: set that end to g0"
-                        )));
-                    }
-                    LoftEndDraft::MissingFace(reason) => {
-                        return Err(DocError::Invalid(format!(
-                            "the loft's {which} section is on a face that is no longer there ({reason}), so an end above g0 cannot follow it: set that end to g0"
-                        )));
-                    }
-                    LoftEndDraft::UnresolvedFace(reason) => {
-                        return Err(DocError::Invalid(format!(
-                            "the loft's {which} section is on a face attachment that could not be resolved ({reason}), so an end above g0 cannot follow it: set that end to g0"
-                        )));
-                    }
-                };
+                let a = loft_end_angle(doc, st, sec, which)?;
                 if a != 0.0 && secs.get(if end == 0 { 0 } else { secs.len().saturating_sub(1) }).is_some_and(|(_, r)| !r.holes.is_empty()) {
                     return Err(DocError::Invalid(format!(
                         "not supported yet: the loft's {which} section is a face with holes beside drafted walls, so an end above g0 cannot follow them: set that end to g0"

@@ -512,6 +512,17 @@ impl Modelling for Occt {
         unsupported("a loft to a point with a tangent tip")
     }
 
+    fn loft_to_point_smooth(
+        &self,
+        _plane: &Plane,
+        _section: &Loop2,
+        _apex: Vec3,
+        _start: crate::Continuity,
+        _rounded: bool,
+    ) -> Result<Shape, BackendError> {
+        unsupported("a loft to a point that leaves its section smoothly")
+    }
+
     fn assemble(
         &self,
         _assembly: &solidcraft_kernel_api::assembly::Assembly,

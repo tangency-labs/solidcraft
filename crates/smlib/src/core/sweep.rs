@@ -557,6 +557,13 @@ pub(crate) fn loft_to_point_tangent(section: &[Profile], apex: [f64; 3]) -> Resu
     super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_tangent(&curves, apex))
 }
 
+/// The planar closed `section` lofted to `apex` (off its plane), leaving the section with `order`
+/// derivatives of its straight extrusion ([`solidcore_ops::sweep::loft_to_point_smooth`]).
+pub(crate) fn loft_to_point_smooth(section: &[Profile], apex: [f64; 3], order: usize, rounded: bool) -> Result<Body> {
+    let curves = ops_curves(section);
+    super::call::ops_as("smlib_loft_to_point_smooth", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_smooth(&curves, apex, order, rounded))
+}
+
 /// The planar first section of `sections` lofted through the rest (stations) to `apex`: a loft
 /// to a point that follows guide rails (#20985). solidcore-ops builds it
 /// ([`solidcore_ops::sweep::loft_to_point_through`]).

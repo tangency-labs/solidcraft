@@ -15,12 +15,13 @@
 //! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
 //! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
-//! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
+//! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_smooth`],
+//! [`loft_to_point_with_rails`].
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, FurtherSide, HeldBody, HeldKernel, Helix, Modelling,
-    OpKind, Primitive, RailFit, RevolveSides, ShortSides, Taper, ThickWall, TrimKeep,
+    Axis2, BoolOp, ChamferSide, Continuity, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, FurtherSide, HeldBody, HeldKernel, Helix,
+    Modelling, OpKind, Primitive, RailFit, RevolveSides, ShortSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -1411,6 +1412,22 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     }
 }
 
+/// [`loft_to_point`] leaving the loop smoothly: at the loop the walls agree with its straight
+/// extrusion, square to `plane`, to the order `start` (G1 to G3), and they end in a sharp point
+/// or, `rounded`, tangent to the plane through the apex parallel to `plane`.
+///
+/// # Errors
+/// As [`loft_to_point`], and an order outside G1 to G3.
+pub fn loft_to_point_smooth(plane: &Plane, lp: &Loop2, apex: Vec3, start: Continuity, rounded: bool) -> Result<Body> {
+    let op = OpKind::Loft;
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_to_point_smooth(plane, lp, apex, start, rounded)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.loft_to_point_smooth(plane, lp, apex, start, rounded)),
+    }
+}
+
 /// [`loft_to_point`] following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
 /// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
 /// plain loft to a point.
@@ -2427,6 +2444,8 @@ mod tests {
         let apex = Vec3::new(0.0, 0.0, 6.0);
         assert_eq!(rec(loft_to_point(&pl, &sq(2.0), apex)), rec(adapter::loft_to_point(&pl, &sq(2.0), apex)));
         assert_eq!(rec(loft_to_point_tangent(&pl, &sq(2.0), apex)), rec(adapter::loft_to_point_tangent(&pl, &sq(2.0), apex)));
+        let smooth = |f: fn(&Plane, &Loop2, Vec3, Continuity, bool) -> Result<Body>| rec(f(&pl, &sq(2.0), apex, Continuity::G2, false));
+        assert_eq!(smooth(loft_to_point_smooth), smooth(adapter::loft_to_point_smooth));
     }
 
     /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
@@ -2460,11 +2479,12 @@ mod tests {
                 loft_regions(&[(plane, region.clone()), (top, region.clone())]).unwrap(),
                 loft_to_point(&plane, &square, apex).unwrap(),
                 loft_to_point_tangent(&plane, &square, apex).unwrap(),
+                loft_to_point_smooth(&plane, &square, apex, Continuity::G1, false).unwrap(),
             ]
         };
         let want = make();
         let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), make);
-        let names = ["sweep", "loft", "sweep_helix", "loft_regions", "loft_to_point", "loft_to_point_tangent"];
+        let names = ["sweep", "loft", "sweep_helix", "loft_regions", "loft_to_point", "loft_to_point_tangent", "loft_to_point_smooth"];
         for ((what, got), want) in names.iter().zip(&got).zip(&want) {
             assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");

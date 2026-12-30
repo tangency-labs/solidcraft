@@ -7,6 +7,7 @@ use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
 use crate::assembly::Assembly;
+use crate::continuity::Continuity;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -846,6 +847,10 @@ pub trait Modelling: Backend {
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// A solid from a planar loop to an apex off its plane whose walls agree at the loop with its
+    /// straight extrusion, square to its plane, to the order `start` (G1 to G3), and end in a
+    /// sharp point or, `rounded`, tangent to the plane through the apex parallel to the loop's.
+    fn loft_to_point_smooth(&self, plane: &Plane, section: &Loop2, apex: Vec3, start: Continuity, rounded: bool) -> Result<Self::Form, Self::Error>;
     /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
     /// with the history over its one operand when `from` gives it and the provenance of each of
     /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the

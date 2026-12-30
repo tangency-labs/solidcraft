@@ -200,6 +200,15 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     crate::smlib_sweeps::loft_to_point_tangent(plane, &loft_to_point_plan(plane, lp, apex)?, apex)
 }
 
+/// [`loft_to_point`] leaving the loop smoothly (#12195): at the loop the walls agree with its
+/// straight extrusion, square to `plane`, as `start` says (G1 to G3; G0 asks for nothing and is
+/// refused, as [`loft_to_point`] makes it). They reach the apex in a sharp point or, `rounded`,
+/// tangent to the plane through it parallel to `plane`.
+pub fn loft_to_point_smooth(plane: &Plane, lp: &Loop2, apex: Vec3, start: crate::Continuity, rounded: bool) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_to_point_smooth");
+    crate::smlib_sweeps::loft_to_point_smooth(plane, &loft_to_point_plan(plane, lp, apex)?, apex, start.order(), rounded)
+}
+
 /// [`loft_to_point`]'s section, checked and wound so its normal points away from the apex, as
 /// the pieces it lofts: what another kernel lofts, and what names its faces after.
 pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Vec<crate::smlib_sweeps::Piece>> {

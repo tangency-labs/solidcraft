@@ -2728,7 +2728,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     crate::dialogs_sweep::rail_fit_row(host, "lf", rail_fit);
                 }
                 // How smoothly each end meets its section's extrusion (#20545).
-                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, None);
+                let points = d.inputs.first().map_or([false; 2], |inp| crate::loft_sections::point_ends(&inp.items));
+                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, points, None);
             }
             keep_circle_starts_row(host, &mut d.extra);
         }
