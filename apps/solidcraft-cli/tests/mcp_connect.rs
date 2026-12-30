@@ -434,6 +434,66 @@ mod scratch_cleanup {
         }
     }
 
+    /// #42749: Windows 10 refuses to save a file straight in the scratch folder while the server
+    /// holds it open to remove it. A call that names the folder, in its arguments or in the script
+    /// file it runs, has it let go first. Asked by opening the folder without sharing deletion,
+    /// which every Windows refuses while it is held; a newer Windows would save the file regardless.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_named_in_the_scratch_folder_is_saved_with_the_folder_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let held = |folder: &Path| {
+            let opened =
+                std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder);
+            match opened {
+                Ok(_) => false,
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => true,
+                Err(e) => panic!("{}: {e}", folder.display()),
+            }
+        };
+        for from_file in [false, true] {
+            let (dir, mut command) = command(if from_file { "named-in-script" } else { "named" });
+            // The server refuses paths with short (8.3) names, as the temporary folder can have.
+            let dir = solidcraft_engine::io::vfs::long_names(&dir);
+            let mut child = command.arg("--allow-path").arg(&dir).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut replies = BufReader::new(child.stdout.take().unwrap());
+            let mut ask = |request: Value| {
+                writeln!(input, "{request}").unwrap();
+                let mut reply = String::new();
+                replies.read_line(&mut reply).unwrap();
+                serde_json::from_str::<Value>(&reply).unwrap()
+            };
+            let call = |name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            ask(initialize());
+            let scratch = scratch_folders(&dir).pop().expect("the server made its scratch folder");
+            let reply = ask(call("inspect_design", json!({})));
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+            assert!(held(&scratch), "a call that does not name the folder leaves it held");
+
+            let saved = scratch.join("part.sc");
+            let step = json!({"command": "file.save_as", "params": {"path": saved}});
+            let reply = if from_file {
+                let script = dir.join("steps.json");
+                std::fs::write(&script, json!([step]).to_string()).unwrap();
+                ask(call("batch", json!({"path": script})))
+            } else {
+                ask(call("execute", step))
+            };
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+            assert!(!held(&scratch), "the folder is still held: {reply}");
+            let left: Vec<_> = std::fs::read_dir(&scratch).unwrap().map(|e| e.unwrap().path()).collect();
+            assert_eq!(left, [saved], "only the file asked for is there");
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(left[0].exists(), "the saved file outlives the server");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn failed_screenshot_scratch_folder_is_removed_without_a_path_scope() {
         let (dir, mut command) = command("screenshot");

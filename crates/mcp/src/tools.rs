@@ -1644,6 +1644,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         args
     });
     let args = read.as_ref().unwrap_or(args);
+    crate::let_go_if_named(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     // A script's steps come one by one, and what they did is taken back from here.
@@ -3544,6 +3545,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if steps.is_empty() {
         return Err(format!("script file `{path}` has no steps"));
     }
+    steps.iter().for_each(crate::let_go_if_named);
     Ok(Some(steps))
 }
 
