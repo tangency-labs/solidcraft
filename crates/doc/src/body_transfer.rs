@@ -133,7 +133,7 @@ pub(crate) fn evaluate(
         body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));
         body.imported = old.imported.clone();
         body.repair_issue = old.repair_issue.clone();
-        body.names = crate::naming::NameCell::same(old);
+        body.names = crate::naming::NameCell::same(old).moved_by(&transform);
         body.drawn_as_moved(old, &transform);
         moved.push((slot, body));
     }

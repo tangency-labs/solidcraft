@@ -50,7 +50,7 @@ Choose an original built-in with either request:
 Import PAT text with `kind: "pat"`, `source`, optional `units: "mm"` or
 `"inches"`, and optional positive `scale` (default 1). PAT angles are degrees;
 stored angles are radians. Lengths are converted once to paper millimetres.
-The parser requires a final blank physical line after the last family.
+The last family may end the text: no blank line or newline has to follow it.
 
 ```json
 {
