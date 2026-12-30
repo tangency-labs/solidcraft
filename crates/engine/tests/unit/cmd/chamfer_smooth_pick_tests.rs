@@ -49,8 +49,15 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// `variable-fillet-knife-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
 /// #32976's crossing-cylinder knife edge rounded with a 3:1 variable fillet (`0.15 -> 0.05 mm`,
 /// saved volume `30.455676612157376 mm³`). Opened now with `blend-variable-extension-pinch-and-chain.txt`
-/// active, the recheck rebuilds the round to the same volume (within `1e-9 mm³`), keeps it
-/// without reporting that it came out differently, and matches the fresh build.
+/// active, the recheck rebuilds the round to the same volume, keeps it without reporting that it
+/// came out differently, and matches the fresh build.
+///
+/// The same volume is within `7e-5 mm³`. The edge is 11.7 mm long and the round 3.1 mm² (its radius
+/// times the turn between the walls, along the edge). A fitted face lies within 0.00001 mm of its
+/// place, so one build is off by 0.000031 mm³ at most and two builds, off to opposite sides, differ by
+/// 0.000062. solidcore and scx differ by 0.000002. By hand the round takes 0.32 mm³ off; 0.05 mm all
+/// along would take 0.11. The body shown first is the saved one, not a build, so it has the saved
+/// volume within `1e-9 mm³`.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
@@ -66,7 +73,7 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
         json!({"body": "Part", "edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.15, "radius2": 0.05, "start": [10, 15, 10]}),
     );
     let now = volume(&mut fresh);
-    assert!((now - saved_volume).abs() < 1e-9, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
+    assert!((now - saved_volume).abs() < 7e-5, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-knife-edge-0.69.0.sc");
     let mut opened = crate::session();
@@ -76,7 +83,7 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
     assert!((shown - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first: {shown}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
-    assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
+    assert!((volume(&mut opened) - now).abs() < 7e-5, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
 }
 
 /// The knife edge between crossing cylinders of radius 14 and 18, 0.1 to 0.3 mm, that 0.69.0
