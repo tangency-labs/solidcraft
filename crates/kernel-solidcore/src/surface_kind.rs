@@ -754,14 +754,16 @@ const TURN_FACE_STEPS: [usize; 2] = [16, 256];
 ///
 /// # Errors
 ///
-/// [`KernelError::Failed`] for a mesh body and for an axis or point that is not usable; a stop.
+/// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for an axis or point that is not
+/// usable and for a held body whose record can't be made; a stop.
 pub fn farthest_turn_about(b: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    b.brep_query("a turn to an object", || farthest_turn(b, on, axis, towards))
+}
+
+fn farthest_turn(b: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
     use solidcore_ops::axial_section::{AxialTurn, WHOLE, stations};
-    let fail = |why: &str| KernelError::Failed(format!("how far a body goes round an axis: {why}"));
-    if b.is_mesh() {
-        return Err(fail("a mesh body"));
-    }
-    let turn = AxialTurn::new(arr(on), arr(axis), arr(towards)).ok_or_else(|| fail("an axis or point that is not usable"))?;
+    let turn = AxialTurn::new(arr(on), arr(axis), arr(towards))
+        .ok_or_else(|| KernelError::Failed("a turn to an object: its axis or start is not usable".into()))?;
     let mut far = (0..b.vertex_count()).filter_map(|v| turn.turn_to(arr(b.vertex_point(v)?))).fold(0.0, f64::max);
     let record = b.record();
     let curved: Vec<usize> = (0..record.faces.len())
@@ -1009,6 +1011,10 @@ mod tests {
         let block = crate::box_solid(Vec3::new(-5.0, 10.0, 0.0), Vec3::new(5.0, 20.0, 3.0)).unwrap();
         assert!((round(&block) - (90.0 + 0.5_f64.det_atan2(1.0).to_degrees())).abs() < 1e-9, "{}", round(&block));
         assert!(farthest_turn_about(&ball, Vec3::ZERO, Vec3::Z, Vec3::Z).is_err());
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = crate::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        let refused = farthest_turn_about(&mesh, Vec3::ZERO, Vec3::Z, Vec3::X).unwrap_err().to_string();
+        assert!(refused.contains("needs a solid body"), "{refused}");
     }
 
     /// Across the side it is measured from, a curved body goes a whole turn and a flat-sided one as

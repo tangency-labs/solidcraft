@@ -125,7 +125,10 @@ impl AxialTurn {
             }
             let climb = |[t]: [f64; 1]| (t >= start && t <= end).then(|| point(t)).flatten();
             let step = [step_at(stations, i)];
-            let ([at], top) = self.climb([*t], *p, step, &[[1.0], [-1.0]], climb);
+            let ([at], top, over) = self.climb([*t], *p, step, &[[1.0], [-1.0]], climb);
+            if over.is_some() {
+                return Some(WHOLE);
+            }
             if at != start && at != end {
                 best = best.into_iter().chain(self.turn_to(top)).reduce(f64::max);
             }
@@ -194,7 +197,10 @@ impl AxialTurn {
                         .flatten()
                 };
                 let step = [step_at(us, i), step_at(vs, j)];
-                let (_, top) = self.climb([*u, *v], *p, step, &WAYS, climb);
+                let (_, top, over) = self.climb([*u, *v], *p, step, &WAYS, climb);
+                if let Some((at, p, to)) = over {
+                    turns.crossings.push(self.crossing(at, p, to, &mut point));
+                }
                 if let Some(angle) = self.turn_to(top) {
                     turns.tops.push((angle, top));
                 }
@@ -226,7 +232,9 @@ impl AxialTurn {
     }
 
     /// From `p` at `at`, moves by `step` the way (of `ways`) that turns farthest on, halving the
-    /// step where none does.
+    /// step where none does. The last of it is the move that crosses the direction [`SHORT`] of a
+    /// whole turn, if one does: a top just past it can lie between places that are not.
+    #[allow(clippy::type_complexity)]
     fn climb<const N: usize>(
         &self,
         mut at: [f64; N],
@@ -234,7 +242,8 @@ impl AxialTurn {
         mut step: [f64; N],
         ways: &[[f64; N]],
         mut point: impl FnMut([f64; N]) -> Option<Point3>,
-    ) -> ([f64; N], Point3) {
+    ) -> ([f64; N], Point3, Option<([f64; N], Point3, [f64; N])>) {
+        let mut over = None;
         let mut halved = 0;
         for _ in 0..MOVES {
             if halved > 30 {
@@ -253,14 +262,19 @@ impl AxialTurn {
                 }
             }
             match next {
-                Some((_, to, q)) => (at, p) = (to, q),
+                Some((_, to, q)) => {
+                    if over.is_none() && self.crosses(p, q) {
+                        over = Some((at, p, to));
+                    }
+                    (at, p) = (to, q);
+                }
                 None => {
                     step = step.map(|s| s * 0.5);
                     halved += 1;
                 }
             }
         }
-        (at, p)
+        (at, p, over)
     }
 }
 
@@ -361,6 +375,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(at(350.0), WHOLE);
+        // To 360.05, past the start only between two of the places searched from.
+        assert_eq!(at(330.05), WHOLE);
         assert!(
             (at(329.0) - 359_f64.to_radians()).abs() < 1e-9,
             "{}",
@@ -404,14 +420,15 @@ mod tests {
             (top - 2.0 * PI / 3.0).abs() < 1e-9 && (at.z - 7.0).abs() < 1e-3,
             "{top} {at:?}"
         );
-        let across = turns(350.0).crossings;
-        assert!(
-            !across.is_empty()
-                && across
-                    .iter()
-                    .all(|p| p.x > 4.0 && (p.y / p.x + 1e-3).abs() < 1e-6),
-            "{across:?}"
-        );
+        // At 330.05 it goes to 360.05, past the start only between the places searched from.
+        for degrees in [350.0, 330.05] {
+            let across = turns(degrees).crossings;
+            let short = |p: &Point3| p.x > 4.0 && (p.y / p.x + 1e-3).abs() < 1e-6;
+            assert!(
+                !across.is_empty() && across.iter().all(short),
+                "{degrees}: {across:?}"
+            );
+        }
     }
 
     /// Four steps a span or more, the least in all, and no more than the most.
