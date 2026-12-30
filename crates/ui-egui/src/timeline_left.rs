@@ -703,6 +703,7 @@ fn vertical_group_row(
     ui: &mut egui::Ui,
     group: &solidcraft_engine::doc::TimelineGroup,
     table: &RowPlan,
+    view_pick: Option<u64>,
     contents: &[u64],
     joints: &[u64],
     order: &[TimelineItem],
@@ -717,6 +718,8 @@ fn vertical_group_row(
     let t = Tokens::get();
     let open = crate::timeline_folders::is_open(app, group.id, true);
     let selected = app.tree.picked_timeline_groups.contains(&group.id);
+    // Folded, it is lit for the feature inside that made what is picked in the view (#39569).
+    let lit = selected || (!open && view_pick.is_some_and(|id| contents.contains(&id)));
     slots.push(VerticalSlot {
         y: ui.cursor().top(),
         position,
@@ -726,11 +729,11 @@ fn vertical_group_row(
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::ui_kit::HistoryStyle::Names.height()), Sense::click_and_drag());
     drop_zones.push((rect, group.id));
     slots.push(VerticalSlot { y: rect.bottom(), position: if open { position } else { end_position }, group: Some(group.id), indent_group: None });
-    if selected || response.hovered() {
+    if lit || response.hovered() {
         ui.painter().rect_filled(
             rect,
             t.radius_sm.saturating_sub(1),
-            if selected { solidcraft_theme::TabAccent::current(ui.ctx()).soft } else { t.hover },
+            if lit { solidcraft_theme::TabAccent::current(ui.ctx()).soft } else { t.hover },
         );
     }
     let offset = if names { depth as f32 * 14.0 } else { 0.0 };
@@ -946,6 +949,7 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
                     ui,
                     group,
                     &table,
+                    from_view[1],
                     table.contents.get(at).map_or(&[][..], Vec::as_slice),
                     table.joints.get(at).map_or(&[][..], Vec::as_slice),
                     &order,
@@ -994,6 +998,7 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
                 ui,
                 group,
                 &table,
+                from_view[1],
                 table.contents.get(at).map_or(&[][..], Vec::as_slice),
                 table.joints.get(at).map_or(&[][..], Vec::as_slice),
                 &order,
@@ -1246,7 +1251,8 @@ fn feature_row_body(
         icon,
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
-        selected,
+        // Picked in the view, it shows as picked here (#39569); what the list acts on stays `selected`.
+        selected: selected || rows.from_view[1] == Some(id),
         editing: crate::timeline::editing_feature(app) == Some(id),
         recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
