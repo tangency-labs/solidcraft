@@ -527,6 +527,43 @@ fn names_of(f: &fs::File) -> std::io::Result<u64> {
 /// crash or a failed write.
 const TORN: [u8; 8] = [0; 8];
 
+/// Most bytes after the start of a zip file's closing record: the record and its longest comment.
+const ZIP_END_BYTES: u64 = 22 + 65_535;
+
+/// Whether the file at `path` can't be a whole design: it is empty, it starts with [`TORN`] (also
+/// what a drive that lost the content leaves), or it is a container without its closing record.
+/// Only the ends are read. A file that can't be read isn't said to be damaged.
+fn is_damaged(path: &Path) -> bool {
+    let look = || -> std::io::Result<bool> {
+        let mut f = fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        let mut head = Vec::new();
+        f.by_ref().take(TORN.len() as u64).read_to_end(&mut head)?;
+        if head.is_empty() || head == TORN {
+            return Ok(true);
+        }
+        if !head.starts_with(b"PK\x03\x04") {
+            return Ok(false);
+        }
+        f.seek(std::io::SeekFrom::Start(len.saturating_sub(ZIP_END_BYTES)))?;
+        let mut tail = Vec::new();
+        f.take(ZIP_END_BYTES).read_to_end(&mut tail)?;
+        Ok(!tail.windows(4).any(|w| w == b"PK\x05\x06"))
+    };
+    look().unwrap_or(false)
+}
+
+/// Whether a save over `path` leaves its backup as it is: the file is damaged and the backup is
+/// not, so the backup may be the only good version left.
+fn keeps_backup(path: &Path) -> bool {
+    let bak = backup_path(path);
+    let keeps = bak.is_file() && is_damaged(path) && !is_damaged(&bak);
+    if keeps {
+        log::warn!("{} is damaged: saving over it leaves its backup {} as it is", path.display(), bak.display());
+    }
+    keeps
+}
+
 /// Save over a file that can be written but not deleted ([`delete_refused`]). The old version is
 /// whole and flushed in `<file>.bak` before the file changes, so a crash at any moment leaves one
 /// of the two whole; a write that fails puts the old content back. The file is opened first, so a
@@ -545,7 +582,7 @@ fn replace_in_place(path: &Path, bytes: &[u8], stop: Option<Step>, expected: Opt
     // The last moment Cancel stops it: nothing has changed yet.
     begin_commit()?;
     // A torn file never replaces the backup: that holds the last whole version.
-    if !old.starts_with(&TORN) {
+    if !old.starts_with(&TORN) && !keeps_backup(path) {
         back_up_in_place(path, &old)?;
     }
     if stop == Some(Step::BackupWritten) {
@@ -647,6 +684,8 @@ fn write_steps(
         let _ = fs::remove_file(&tmp);
         return Err(cancelled_error());
     }
+    // A damaged file never replaces a good backup.
+    let backup = backup && !keeps_backup(path);
     let linked = if backup && path.is_file() { link_backup(path, expected) } else { Ok(false) };
     let linked = match linked {
         Ok(linked) => linked,
