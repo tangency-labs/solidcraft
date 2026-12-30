@@ -27,6 +27,22 @@ pub fn first_support_distance<'a>(_solids: impl IntoIterator<Item = &'a Body>, _
     refused("distance to a support")
 }
 
+/// How far a path runs on along an arc to the first solid.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn arc_to_support<'a>(_solids: impl IntoIterator<Item = &'a Body>, _plane: &Plane, _arc: &Seg2, _wall: Option<f64>) -> Result<Option<f64>> {
+    refused("distance to a support along an arc")
+}
+
+/// The length along an arc to the first of the segments it meets.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn arc_meets_segments(_arc: &Seg2, _others: &[Seg2]) -> Result<Option<f64>> {
+    refused("where an arc meets a path")
+}
+
 /// Whether a run supported just inside a curve leaves the part at its tip.
 ///
 /// # Errors

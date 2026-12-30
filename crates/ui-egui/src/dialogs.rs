@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibExtension, RibGrowth, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -572,6 +572,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 start_offset: String,
                 end_mode: usize,
                 end_offset: String,
+                /// An end that is lengthened keeps its own curve, not its straight tangent.
+                keep_curve: bool,
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
             },
@@ -1908,6 +1910,7 @@ impl Dialog {
                     start_offset: String::new(),
                     end_mode: 0,
                     end_offset: String::new(),
+                    keep_curve: false,
                     symmetric: false,
                 },
                 vec![SelInput::new("Curves", CURVES, true)],
@@ -11128,6 +11131,40 @@ fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
 
 const RIB_END_MODES: [RibEndMode; 4] = [RibEndMode::Auto, RibEndMode::Sketch, RibEndMode::Distance, RibEndMode::Support];
 
+/// Whether Rib or Web lengthens an end of its curves as it is set now, and if so whether one of
+/// those ends is curved, so that its tangent and its own curve part ways. `None`: no end goes on.
+pub(crate) fn rib_lengthens_a_curve(app: &SolveApp, d: &Dialog) -> Option<bool> {
+    let Kind::Rib { web, direction, extend, start_mode, start_offset, end_mode, end_offset, .. } = &d.kind else { return None };
+    if *direction > 1 {
+        return None;
+    }
+    let s = &app.session;
+    let goes_on = |mode: usize, offset: &str| match RIB_END_MODES.get(mode) {
+        Some(RibEndMode::Auto) => *extend && *direction == 0,
+        Some(RibEndMode::Distance) => s.doc.eval(offset, ValueKind::Length).is_ok_and(|v| v < 0.0),
+        Some(RibEndMode::Support) => true,
+        Some(RibEndMode::Sketch) | None => false,
+    };
+    let ends = [goes_on(*start_mode, start_offset), goes_on(*end_mode, end_offset)];
+    if ends == [false; 2] {
+        return None;
+    }
+    let ids = sels(d, 0).curve_ids();
+    let state = s.model.state();
+    let Some(sketch) = picks_sketch(app, sels(d, 0), None).and_then(|id| state.sketch(id)) else { return Some(false) };
+    let straight = |id: &String| {
+        let kind = sketch.sketch.curve_index(id).and_then(|i| sketch.sketch.curves.get(i)).map(|c| &c.kind);
+        matches!(kind, None | Some(solidcraft_engine::sketch::CurveKind::Line { .. }))
+    };
+    if *web {
+        return Some(!ids.iter().all(straight));
+    }
+    // A rib's curves are one chain in whatever order they were picked.
+    let chain = sketch.chain_order(&ids).unwrap_or(ids);
+    let at = [chain.first(), chain.last()];
+    Some(ends.iter().zip(at).any(|(goes_on, id)| *goes_on && id.is_some_and(|id| !straight(id))))
+}
+
 /// A Cone's two sizes as its edit fields show them, as [`round_size`] shows one (#37527). The dialog
 /// has one choice of Diameter or Radius for both, so where only one was made with a diameter, both
 /// show as radii.
@@ -13644,6 +13681,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             start_offset,
             end_mode,
             end_offset,
+            keep_curve,
             symmetric,
         } => {
             need(0, "open sketch curves")?;
@@ -13694,6 +13732,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if matches!(mode, RibEndMode::Distance | RibEndMode::Support) {
                     put(&mut p, &[(distance, value)]);
                 }
+            }
+            // Kept while no end is lengthened: the row hides then, and the wall is the same.
+            if *direction < 2 && *keep_curve {
+                p["extension"] = json!(RibExtension::Curve);
             }
             put(&mut p, &[("depth", depth), ("draft", draft)]);
             // A wall kept as a body of its own has no root on the part.
@@ -18530,6 +18572,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             start_offset,
             end_mode,
             end_offset,
+            extension,
             symmetric,
             ..
         } => {
@@ -18570,6 +18613,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 start_offset: start_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 end_mode: RIB_END_MODES.iter().position(|m| m == end_mode).unwrap_or_default(),
                 end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                keep_curve: *extension == RibExtension::Curve,
                 symmetric: *symmetric,
             };
             if let Some(inp) = d.inputs.first_mut() {

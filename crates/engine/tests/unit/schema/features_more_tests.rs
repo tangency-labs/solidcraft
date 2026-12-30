@@ -114,6 +114,7 @@ fn schemas_and_the_key_check_agree() {
             "end_mode",
             "end_offset",
             "extend",
+            "extension",
             "fillet",
             "flip",
             "growth",
@@ -436,12 +437,20 @@ fn rib_path_end_contract_checks_both_modes_and_lengths() {
         let valid = with(&with(&rib(), "start_mode", json!("distance")), "start_offset", json!("1 mm"));
         assert!(conforms(schema, schema, &valid));
         assert!(crate::schema::issues(id, &valid).is_empty());
+        for extension in [json!("tangent"), json!("curve"), Value::Null] {
+            let p = with(&valid, "extension", extension);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            assert!(crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+        }
         for (key, v) in [
             ("start_mode", json!("nearest")),
             ("end_mode", json!({"auto":null})),
             ("end_mode", json!(false)),
             ("start_offset", json!(true)),
             ("end_offset", json!(1e10)),
+            ("extension", json!("arc")),
+            ("extension", json!({"curve":null})),
+            ("extension", json!(true)),
         ] {
             let p = with(&valid, key, v);
             assert!(!conforms(schema, schema, &p), "{id} {p}");

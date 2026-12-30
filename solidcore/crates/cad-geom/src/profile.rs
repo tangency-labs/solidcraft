@@ -2547,6 +2547,157 @@ pub fn trim_open_path(
     Some(kept)
 }
 
+/// What an open path would follow if it ran on past one of its ends along its own curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathEndCurve {
+    /// The end is straight: the curve and its tangent are the same line.
+    Line,
+    /// The rest of the end's circle, running away from the end up to where the path itself first
+    /// lies on that circle again.
+    Arc(Seg2),
+    /// A free-form or conic end, which no one curve continues.
+    Free,
+}
+
+/// The least turn, in radians, left open between the two ends of an arc that was run on. The
+/// kernel builds an arc within 0.01 degrees of a whole turn as a closed circle.
+const LEAST_ARC_GAP: f64 = 4e-4;
+
+/// How many pieces from one end of `path` lie on the end's own circle, run the same way round, and
+/// how far they turn together. The pieces are given from the end inwards.
+fn turn_on_end_circle<'a>(from_end: impl Iterator<Item = &'a Seg2>) -> Option<(usize, f64)> {
+    let mut circle = None;
+    let (mut pieces, mut turn) = (0, 0.);
+    for segment in from_end {
+        let Seg2::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } = *segment
+        else {
+            break;
+        };
+        let (c, r, forward) = *circle.get_or_insert((center, radius, sweep >= 0.));
+        let same = 1e-9 * (1. + r.abs());
+        if c.dist(center) > same || (r - radius).abs() > same || forward != (sweep >= 0.) {
+            break;
+        }
+        pieces += 1;
+        turn += sweep.abs();
+    }
+    (pieces > 0).then_some((pieces, turn))
+}
+
+/// How `path`, whose segments run in traversal order, goes on past its start or its end along its
+/// own curve. `None` for an empty path.
+pub fn path_end_curve(path: &[(Seg2, usize)], start: bool) -> Option<PathEndCurve> {
+    let end = if start {
+        path.first()?.0.reversed()
+    } else {
+        path.last()?.0
+    };
+    let Seg2::Arc {
+        center,
+        radius,
+        start: from,
+        sweep,
+    } = end
+    else {
+        return Some(match end {
+            Seg2::Line { .. } => PathEndCurve::Line,
+            _ => PathEndCurve::Free,
+        });
+    };
+    let segments = path.iter().map(|(segment, _)| segment);
+    let (_, turn) = if start {
+        turn_on_end_circle(segments)
+    } else {
+        turn_on_end_circle(segments.rev())
+    }?;
+    Some(PathEndCurve::Arc(Seg2::Arc {
+        center,
+        radius,
+        start: from + sweep,
+        sweep: (TAU - turn).max(0.).copysign(sweep),
+    }))
+}
+
+/// Runs the arcs at the two ends of `path` on along their own circles by `lengths`, each zero or
+/// positive, keeping their centre, radius and curve index. An end that is no arc stays. `None`
+/// where an arc would come round to the path's own run on its circle.
+pub fn run_on_end_arcs(path: &[(Seg2, usize)], lengths: [f64; 2]) -> Option<Vec<(Seg2, usize)>> {
+    let mut out = path.to_vec();
+    for (at_start, length) in [(true, lengths[0]), (false, lengths[1])] {
+        if length == 0. {
+            continue;
+        }
+        let Some(PathEndCurve::Arc(Seg2::Arc { sweep: room, .. })) = path_end_curve(&out, at_start)
+        else {
+            continue;
+        };
+        let piece = if at_start {
+            out.first_mut()
+        } else {
+            out.last_mut()
+        };
+        let Some((
+            Seg2::Arc {
+                radius,
+                start,
+                sweep,
+                ..
+            },
+            _,
+        )) = piece
+        else {
+            continue;
+        };
+        let turn = length / *radius;
+        if !(turn > 0. && turn <= room.abs() - LEAST_ARC_GAP) {
+            return None;
+        }
+        let turn = turn.copysign(*sweep);
+        *sweep += turn;
+        if at_start {
+            *start -= turn;
+        }
+    }
+    Some(out)
+}
+
+/// What one end arc of a path that was run on by `length` can meet: the part it was run on by,
+/// from the old end outwards, and the path's other segments, without the ones on its own circle
+/// ([`run_on_end_arcs`] keeps clear of those). `None` where that end is no arc or was not run on.
+pub fn run_on_part(path: &[(Seg2, usize)], start: bool, length: f64) -> Option<(Seg2, Vec<Seg2>)> {
+    let segments: Vec<Seg2> = if start {
+        path.iter().map(|(segment, _)| segment.reversed()).collect()
+    } else {
+        path.iter().rev().map(|(segment, _)| *segment).collect()
+    };
+    let (own, _) = turn_on_end_circle(segments.iter())?;
+    let Seg2::Arc {
+        center,
+        radius,
+        start: from,
+        sweep,
+    } = *segments.first()?
+    else {
+        return None;
+    };
+    if !(length > 0.) {
+        return None;
+    }
+    let turn = (length / radius).copysign(sweep);
+    let part = Seg2::Arc {
+        center,
+        radius,
+        start: from + sweep - turn,
+        sweep: turn,
+    };
+    Some((part, segments.into_iter().skip(own).collect()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2675,6 +2826,119 @@ mod tests {
         assert!((d..=2. * d).contains(&p.x) && p.y >= 10. - d, "{p:?}");
         assert!(trim_open_path(&path, [9.99, 9.99]).is_some());
         assert!(trim_open_path(&path, [10., 10.]).is_none());
+    }
+
+    /// A quarter circle of radius 10 about the origin, from (10, 0) to (0, 10), after a line along
+    /// x = 10 that comes up to it.
+    fn line_and_quarter() -> Vec<(Seg2, usize)> {
+        vec![
+            (
+                Seg2::Line {
+                    a: Vec2::new(10., -5.),
+                    b: Vec2::new(10., 0.),
+                },
+                0,
+            ),
+            (
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 10.,
+                    start: 0.,
+                    sweep: FRAC_PI_2,
+                },
+                1,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_path_end_goes_on_along_its_own_curve() {
+        let path = line_and_quarter();
+        assert_eq!(path_end_curve(&path, true), Some(PathEndCurve::Line));
+        // The arc has three quarters of its circle left, from (0, 10) on.
+        let Some(PathEndCurve::Arc(rest)) = path_end_curve(&path, false) else {
+            panic!("the end is an arc");
+        };
+        assert!(rest.start().dist(Vec2::new(0., 10.)) < 1e-12);
+        assert!(rest.point_at(1. / 3.).dist(Vec2::new(-10., 0.)) < 1e-12);
+        assert!(rest.end().dist(Vec2::new(10., 0.)) < 1e-12);
+        // From its start the same arc runs on the other way round.
+        let Some(PathEndCurve::Arc(back)) = path_end_curve(&path[1..], true) else {
+            panic!("the start is an arc");
+        };
+        assert!(back.start().dist(Vec2::new(10., 0.)) < 1e-12);
+        assert!(back.point_at(1. / 3.).dist(Vec2::new(0., -10.)) < 1e-12);
+        let cubic = Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(1., 0.),
+            p2: Vec2::new(2., 1.),
+            p3: Vec2::new(3., 1.),
+        };
+        assert_eq!(
+            path_end_curve(&[(cubic, 0)], false),
+            Some(PathEndCurve::Free)
+        );
+        assert_eq!(path_end_curve(&[], false), None);
+        // Two arcs of one circle leave only what neither covers.
+        let next = Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 10.,
+            start: FRAC_PI_2,
+            sweep: PI,
+        };
+        let split = [path[1], (next, 2)];
+        let Some(PathEndCurve::Arc(Seg2::Arc { sweep, .. })) = path_end_curve(&split, false) else {
+            panic!("the end is an arc");
+        };
+        assert!((sweep - FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn end_arcs_run_on_keep_their_centre_and_radius() {
+        let path = line_and_quarter();
+        // 5π along a circle of radius 10 is another quarter turn.
+        let on = run_on_end_arcs(&path, [3., 5. * PI]).unwrap();
+        assert_eq!(on[0], path[0]);
+        assert_eq!(on.len(), 2);
+        let Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } = on[1].0
+        else {
+            panic!("an arc")
+        };
+        assert_eq!((center, radius, start), (Vec2::ZERO, 10., 0.));
+        assert!((sweep - PI).abs() < 1e-12);
+        // Both ends of one clockwise arc, by an eighth of a turn each.
+        let clockwise = [(path[1].0.reversed(), 4)];
+        let on = run_on_end_arcs(&clockwise, [2.5 * PI, 2.5 * PI]).unwrap();
+        let [(arc, 4)] = on[..] else {
+            panic!("one piece of curve 4")
+        };
+        let diagonal = 10. * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(arc.start().dist(Vec2::new(-diagonal, diagonal)) < 1e-12);
+        assert!(arc.end().dist(Vec2::new(diagonal, -diagonal)) < 1e-12);
+        assert!((arc.length() - 10. * PI).abs() < 1e-12);
+        // Three quarters are left, together. Coming round to the other end closes the arc.
+        assert!(run_on_end_arcs(&clockwise, [7.5 * PI, 7.4 * PI]).is_some());
+        assert!(run_on_end_arcs(&clockwise, [7.5 * PI, 7.5 * PI]).is_none());
+        assert!(run_on_end_arcs(&clockwise, [15. * PI, 0.]).is_none());
+        for bad in [-1., f64::NAN, f64::INFINITY] {
+            assert!(run_on_end_arcs(&clockwise, [bad, 0.]).is_none());
+        }
+    }
+
+    #[test]
+    fn the_run_on_part_is_told_from_the_rest_of_the_path() {
+        let on = run_on_end_arcs(&line_and_quarter(), [0., 5. * PI]).unwrap();
+        let (part, others) = run_on_part(&on, false, 5. * PI).unwrap();
+        assert!(part.start().dist(Vec2::new(0., 10.)) < 1e-12);
+        assert!(part.end().dist(Vec2::new(-10., 0.)) < 1e-12);
+        assert_eq!(others, [on[0].0]);
+        assert!(run_on_part(&on, true, 1.).is_none());
+        assert!(run_on_part(&on, false, 0.).is_none());
     }
 
     #[test]

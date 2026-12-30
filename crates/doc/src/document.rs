@@ -85,15 +85,33 @@ pub enum RibEndMode {
     Auto,
     /// Stop at the sketch endpoint.
     Sketch,
-    /// Positive distances trim along the path. Negative ones extend along the tangent.
+    /// Positive distances trim along the path. Negative ones extend it as [`RibExtension`] says.
     Distance,
-    /// Run to the nearest support along the tangent, less any clearance.
+    /// Run to the nearest support, as [`RibExtension`] says, less any clearance.
     Support,
 }
 
 impl RibEndMode {
     fn is_auto(&self) -> bool {
         *self == Self::Auto
+    }
+}
+
+/// What a wall follows where it runs on past the end of its sketch path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibExtension {
+    /// The straight tangent at the end.
+    #[default]
+    Tangent,
+    /// The end's own curve: a line as it runs, an arc about its centre with its radius. A
+    /// free-form end has none.
+    Curve,
+}
+
+impl RibExtension {
+    fn is_tangent(&self) -> bool {
+        *self == Self::Tangent
     }
 }
 
@@ -3176,6 +3194,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "End offset")]
         end_offset: Option<Expr>,
+        /// What the wall follows past an end of its curves, wherever Extend ends, a negative
+        /// distance or a support lengthens it. Ribs saved before this go on straight (#36494).
+        #[serde(default, skip_serializing_if = "RibExtension::is_tangent")]
+        extension: RibExtension,
         /// The wall's side along its curves follows them exactly, one face per spline or
         /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
         /// does the far side. A rib along the normal: both its sides are the curves' exact
