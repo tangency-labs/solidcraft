@@ -6740,10 +6740,11 @@ mod tests {
         let body = kernel::cylinder(Vec3::new(-2.0, 0.0, -10.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
         let mut st = ModelState::default();
         st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
-        let undrafted = RibDraft { angle: 0.0, pull: None, both_sides: None };
+        let top = RibTop { round: None, thickness: 2.0, drafted: false, solids: &[], copy: false, kept: None };
+        let undrafted = RibDraft { angle: 0.0, pull: None, both_sides: None, top };
         let path = rib_path(&st, &ss, &["line".into()], [(RibEndMode::Auto, 0.0); 2], false, false).unwrap();
-        let rib = rib_tool_normal(&st, &ss, &["line".into()], 2.0, None, false, path, false, false, undrafted, None).unwrap();
-        let bounds = rib.0.body.exact_bounds().unwrap();
+        let ((rib, _), _) = rib_tool_normal(&st, &ss, &["line".into()], 2.0, None, false, path, false, false, undrafted, None).unwrap();
+        let bounds = rib.body.exact_bounds().unwrap();
         assert!((bounds.min.z - (-7.0)).abs() < 1e-9, "{bounds:?}");
         assert_eq!(bounds.max.z, 0.0);
         // In-plane growth towards y = -10 probes z = ±4 at thickness 8.
@@ -6754,8 +6755,8 @@ mod tests {
         let body = kernel::cylinder(Vec3::new(-2.0, -10.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
         st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
         let path = rib_path(&st, &ss, &["line".into()], [(RibEndMode::Auto, 0.0); 2], false, false).unwrap();
-        let rib = rib_tool(&st, &ss, &["line".into()], 8.0, None, false, path, false, false, undrafted).unwrap();
-        let bounds = rib.0.body.exact_bounds().unwrap();
+        let ((rib, _), _) = rib_tool(&st, &ss, &["line".into()], 8.0, None, false, path, false, false, undrafted).unwrap();
+        let bounds = rib.body.exact_bounds().unwrap();
         assert!((bounds.min.y - (-7.5)).abs() < 1e-9, "{bounds:?}");
         assert_eq!(bounds.max.y, 3.0);
     }
