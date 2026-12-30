@@ -357,6 +357,10 @@ pub(crate) fn behind(app: &mut SolveApp, id: &str, params: &Value, serial: u64) 
 /// Whether a save asked for in the window waits, for what is [`pending`] or behind a save that waits: the file would
 /// lack it. The same save asked for twice is done once.
 pub(crate) fn save_behind(app: &mut SolveApp, id: &str, params: Value) -> bool {
+    // (a drag let go that still computes for no weld lands at once, as before any save)
+    if app.released.is_some() && !waiting(app) {
+        crate::joint_drag::land(app);
+    }
     let behind = may_wait(app) && (pending(app) || save_waits(app));
     if behind {
         app.deferred_queue.retain(|(q, ..)| q != id);
