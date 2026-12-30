@@ -997,6 +997,28 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     }
 }
 
+/// A blend that fails after a round was carried on behind a notch is refused as too large, but a
+/// chamfer refused for the pin or hole it would remove keeps that refusal (solidcraft#36808).
+#[test]
+fn a_chamfer_refused_for_a_hole_past_a_notch_keeps_its_reason() {
+    let refused = |error: Error| {
+        or_size_carried_past(|| {
+            note_carried_past(Some((2.0, None)));
+            Err(error)
+        })
+        .unwrap_err()
+    };
+    let (kind, at) = (BandFeatureKind::Hole, [1.0, 2.0, 3.0]);
+    assert!(matches!(
+        refused(Error::ChamferFeatureLost { kind, at }),
+        Error::ChamferFeatureLost { .. }
+    ));
+    assert!(matches!(
+        refused(Error::BandFeatureLost { kind, at }),
+        Error::TooLarge { .. }
+    ));
+}
+
 /// #41948: a chamfer that runs onto a round notes its width, and where that attempt is refused
 /// afterwards, the retry that builds in full must not be reported with the refused one's width.
 /// The part is an L 10 long whose 3 mm strip ends in a round of 2, so 1 mm of flat is left and a

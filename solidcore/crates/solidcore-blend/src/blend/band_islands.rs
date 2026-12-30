@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use crate::blend::carried_face::SMOOTH;
 use crate::blend::chamfer_side::{outward, wedge_at_middle};
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
@@ -20,6 +21,7 @@ use crate::query::api_queries::{
     face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, loopuse, Brep, EdgeId, FaceId};
 
@@ -50,16 +52,51 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
     chord / (2.0 * crate::math::det::sin(wedge / 2.0))
 }
 
-/// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
-/// picked edge `e` (each found once).
+/// The size of a blend along an edge, for the width of its band on each of the edge's faces.
+#[derive(Clone, Copy, Debug)]
+pub enum BandSize {
+    /// A round of this radius: as wide on both faces.
+    Radius(f64),
+    /// A chamfer, or a round between two setbacks, of these sizes, the first along this face.
+    Setbacks(ChamferSize, FaceId),
+}
+
+impl From<f64> for BandSize {
+    fn from(radius: f64) -> Self {
+        Self::Radius(radius)
+    }
+}
+
+impl BandSize {
+    /// The band's width on `face` of an edge whose faces' outward normals are `wedge` apart.
+    /// Not finite where the sizes make no blend there.
+    fn width(self, face: FaceId, wedge: f64) -> f64 {
+        match self {
+            Self::Radius(r) => band_width(r, wedge),
+            // the setbacks are measured in the angle between the faces themselves
+            Self::Setbacks(size, first) => ChamferDefinition::new(size, crate::math::PI - wedge)
+                .map_or(f64::NAN, |chamfer| {
+                    let [on_first, on_other] = chamfer.setbacks();
+                    if face == first {
+                        on_first
+                    } else {
+                        on_other
+                    }
+                }),
+        }
+    }
+}
+
+/// The islands of `b` whose rim reaches into the band of the blend of each picked edge `e`, by
+/// its size there (each found once).
 ///
 /// An island is found from each face across an edge of a face the round rolls on, and its rim
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
 /// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
-pub fn islands_in_band(
+pub fn islands_in_band<S: Copy + Into<BandSize>>(
     k: &Kernel,
     b: &mut Brep,
-    picked: &[(EdgeId, f64)],
+    picked: &[(EdgeId, S)],
 ) -> Result<Vec<BandIsland>> {
     let supports: BTreeSet<FaceId> = picked
         .iter()
@@ -69,13 +106,21 @@ pub fn islands_in_band(
         .flatten()
         .collect();
     let mut found: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
+    for &(e, size) in picked {
+        let size: BandSize = size.into();
         let wedge = wedge_at_middle(k, b, e)?;
-        let width = band_width(r, wedge) * BAND_MARGIN;
-        if !(width.is_finite() && width > 0.0) {
+        let faces = edge::faces(b, e, None)?;
+        let widths: Vec<(FaceId, f64)> = faces
+            .into_iter()
+            .map(|face| (face, size.width(face, wedge) * BAND_MARGIN))
+            .collect();
+        if !widths.iter().all(|&(_, w)| w.is_finite() && w > 0.0) {
             continue;
         }
-        for face in edge::faces(b, e, None)? {
+        let widest = widths.iter().fold(0.0_f64, |most, &(_, w)| most.max(w));
+        // (where it cannot be read the island is still watched, the blend not tried again)
+        let fills = fills(k, b, e)?;
+        for (face, width) in widths {
             let mut tried: BTreeSet<FaceId> = BTreeSet::new();
             for g in crate::topology::face::p4::edges(b, face, None, false, None)? {
                 for start in edge::faces(b, g, None)? {
@@ -92,12 +137,31 @@ pub fn islands_in_band(
                         continue;
                     };
                     tried.extend(faces.iter().copied());
-                    if !rim_in_band(k, b, &rim, e, width)? {
+                    if !rim_in_band(k, b, &rim, e, (width, widest))? {
                         continue;
                     }
-                    if let Some(mut island) = probe(k, b, faces, &rim)? {
-                        island.fills = fills(k, b, e)?;
-                        found.push(island);
+                    if let Some(island) = probe(k, b, faces, &rim)? {
+                        // (where it cannot be read, no tube is taken to stand there)
+                        let below = match below(k, b, &island, &rim, e, face) {
+                            Ok(below) => below,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => Vec::new(),
+                        };
+                        let mouth = if below.is_empty() {
+                            Vec::new()
+                        } else {
+                            match before_the_mouth(k, b, &rim, face) {
+                                Ok(mouth) => mouth,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => Vec::new(),
+                            }
+                        };
+                        found.push(BandIsland {
+                            below,
+                            mouth,
+                            fills,
+                            ..island
+                        });
                     }
                 }
             }
@@ -181,7 +245,7 @@ pub fn islands_rolled_onto(
                             continue;
                         };
                         tried.extend(faces.iter().copied());
-                        if !rim_in_band(k, b, &rim, e, width)? {
+                        if !rim_in_band(k, b, &rim, e, (width, width))? {
                             continue;
                         }
                         if let Some(mut island) = probe(k, b, faces, &rim)? {
@@ -263,8 +327,15 @@ pub fn may_roll_onto_islands(b: &Brep, e: EdgeId) -> Result<bool> {
 const NEAR_BANDS: f64 = 4.0;
 
 /// Whether the edges `rim` reach into the band of width `width` along `e` (a point of them
-/// nearer `e` than `width`) and lie beside it (every point nearer than [`NEAR_BANDS`] widths).
-fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], e: EdgeId, width: f64) -> Result<bool> {
+/// nearer `e` than `width`) and lie beside it (every point nearer than [`NEAR_BANDS`] times
+/// `widest`, the wider of the blend's two bands).
+fn rim_in_band(
+    k: &Kernel,
+    b: &Brep,
+    rim: &[EdgeId],
+    e: EdgeId,
+    (width, widest): (f64, f64),
+) -> Result<bool> {
     let mut reaches = false;
     for &r in rim {
         let Some(curve) = b.edge(r)?.curve.as_ref() else {
@@ -276,7 +347,7 @@ fn rim_in_band(k: &Kernel, b: &Brep, rim: &[EdgeId], e: EdgeId, width: f64) -> R
             let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
             let p = curve.evaluate_point(k, t)?;
             let d = edge_closest_point(k, b, e, p)?.closest.distance;
-            if d >= NEAR_BANDS * width {
+            if d >= NEAR_BANDS * widest {
                 return Ok(false);
             }
             reaches |= d < width;
@@ -360,7 +431,27 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825). With them, the points of that rim they were
     /// read from, which lie on the boundary: a round can lose a sliver thinner than the step in.
+    /// None where the far face has a hole in it, a tube's end: whether a round should cover the near
+    /// side of a tube is not settled, so a round reads it by its first probe alone.
     pub around: Vec<Point3>,
+    /// Those of [`BandIsland::around`] that are not on the rim, a tube's too: what a chamfer reads.
+    pub within: Vec<Point3>,
+    /// Points a little above the highest of its faces that stand out of the face its rim is on,
+    /// at its middle and along its edges: over a boss's top, or the end of a tube with a bore.
+    /// None for a plain hole.
+    pub over: Vec<Point3>,
+    /// For each face lower than that one that looks the same way, a point a little above it and
+    /// the point over it at the height of [`BandIsland::over`]: in the void of a pocket in a
+    /// boss's top, and over its mouth.
+    pub pockets: Vec<(Point3, Point3)>,
+    /// For a hole in a flat-bottomed cut, points round its walls, in their material, taken along
+    /// the cut to the other face of the blend's edge: a little above that face, and those above
+    /// it on the way back to the hole's mouth. All of the first in material mean that the cut
+    /// comes out of a tube standing there, and this hole is where it nicked the face above.
+    pub below: Vec<RunOn>,
+    /// Where [`BandIsland::below`] holds points, more of them round the hole's rim, just clear of the
+    /// face it is on: a blend that covers none of them leaves the hole's mouth as it is.
+    pub mouth: Vec<Point3>,
     /// By the edges of each hole in a boss's top, a point a little inside it and one straight over
     /// that, above the top, and points a little inside it by its floor: a round over the boss leaves
     /// all of them clear.
@@ -376,6 +467,29 @@ pub struct BandIsland {
     off: Vec3,
 }
 
+/// One line of a hole's wall run on out of its mouth, along the cut, to the other face of the blend's
+/// edge ([`BandIsland::below`]).
+pub struct RunOn {
+    /// In the wall's material, a little short of that face.
+    pub foot: Point3,
+    /// There too, near the mouth and half-way.
+    pub up: [Point3; 2],
+    /// The same three on the hole's side of the wall: open wherever the hole comes out of the blend
+    /// along its own axis. `None` on a wall that faces away from the rim's middle: a boss's side.
+    pub inside: Option<[Point3; 3]>,
+    /// The same three on the wall's own line, the last just short of that face: a blend that holds
+    /// them on every line holds the hole's whole run.
+    pub rim: Option<[Point3; 3]>,
+    /// Beside [`Self::inside`], just behind that face: material there means that the hole ends on the
+    /// face, void that it runs on through it.
+    pub past: Option<Point3>,
+    /// The direction of the line, out of the hole.
+    pub out: Vec3,
+    /// Whether that face leans to the cut. The hole can then come out of the blend on one side of it
+    /// or meet the face first, all round.
+    pub leans: bool,
+}
+
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
 /// below (a hole) or height above (a boss) the face its rim is on, along the far face's normal.
 const PROBE_STEP: f64 = 0.05;
@@ -387,22 +501,18 @@ const AROUND_STEP: f64 = 0.05;
 /// The most points of the rim [`BandIsland::around`] is read from, each giving two probes.
 const MOST_AROUND: usize = 16;
 
-/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each as it
-/// is, and moved [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`,
-/// the main probe's own step. One nearer the face the island stands on than half the far face's depth
-/// (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a dome's far
-/// face runs down to it. None for a far face with a hole in it, a tube's end: whether a round
-/// should cover the near side of a tube is not settled, so it is read by its first probe alone.
+/// The points of [`BandIsland::around`], in pairs: read along the edges of the far face `far`, each
+/// as it is, and moved [`AROUND_STEP`] of the way to the face's interior point `inner` and then
+/// `step`, the main probe's own step. One nearer the face the island stands on than half the far
+/// face's depth (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a
+/// dome's far face runs down to it.
 fn around(
     k: &Kernel,
     b: &Brep,
     far: FaceId,
     (inner, step): (Point3, Vec3),
     (middle, up): (Point3, Vec3),
-) -> Result<Vec<Point3>> {
-    if face_get_boundary_loops(b, far)?.edge_counts.len() != 1 {
-        return Ok(Vec::new());
-    }
+) -> Result<Vec<(Point3, Point3)>> {
     let depth = |p: Point3| (p - middle).dot(up).abs();
     let edges = crate::topology::face::p4::edges(b, far, None, false, None)?;
     let each = (MOST_AROUND / edges.len().max(1)).clamp(1, RIM_SAMPLES);
@@ -416,13 +526,344 @@ fn around(
             #[allow(clippy::cast_precision_loss)]
             let p = curve.evaluate_point(k, span.evaluate(i as f64 / each as f64))?;
             if depth(p) >= 0.5 * depth(inner) {
-                points.push(p);
-                points.push(p + (inner - p) * AROUND_STEP + step);
+                points.push((p, p + (inner - p) * AROUND_STEP + step));
             }
         }
     }
     Ok(points)
 }
+
+/// [`BandIsland::over`] and [`BandIsland::pockets`] of the island of `faces` whose highest face is
+/// `top`, its height, a point of it and the face; `middle` and `up` a point and the normal of the
+/// face the island stands on. What cannot be read is left out.
+///
+/// # Errors
+/// A cancellation.
+#[allow(clippy::type_complexity)]
+fn above(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &BTreeSet<FaceId>,
+    (height, inner, top): (f64, Point3, FaceId),
+    (middle, up): (Point3, Vec3),
+    zone: f64,
+) -> Result<(Vec<Point3>, Vec<(Point3, Point3)>)> {
+    let step = up * probe_step(height, zone);
+    let mut over = vec![inner + step];
+    match around(k, b, top, (inner, step), (middle, up)) {
+        Ok(points) => over.extend(points.into_iter().map(|(_, inside)| inside)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => {}
+    }
+    let mut pockets = Vec::new();
+    for &f in faces {
+        if f == top {
+            continue;
+        }
+        let Ok(p) = face_internal_point(k, b, f) else {
+            continue;
+        };
+        let below = height - (p - middle).dot(up);
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+            continue;
+        };
+        let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
+            continue;
+        };
+        if below > 2.0 * zone && normal.value.dot(up) > LOOKS_UP && walled_in(k, b, f, up, zone)? {
+            pockets.push((p + up * probe_step(below, zone), p + up * below + step));
+        }
+    }
+    Ok((over, pockets))
+}
+
+/// [`BandIsland::below`] of `island`, its `rim` on `face`, beside the blended edge `e`: none where
+/// the edge's other face is no plane the island's cut runs to.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn below(
+    k: &Kernel,
+    b: &mut Brep,
+    island: &BandIsland,
+    rim: &[EdgeId],
+    e: EdgeId,
+    face: FaceId,
+) -> Result<Vec<RunOn>> {
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let Some(other) = edge::faces(b, e, None)?.into_iter().find(|f| *f != face) else {
+        return Ok(Vec::new());
+    };
+    let Some(normal) = super::carried_face::plane_normal(k, b, other, b.tolerance())? else {
+        return Ok(Vec::new());
+    };
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let on_other = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    let Some(out) = drilled_along(k, b, island, rim, (face, normal))? else {
+        return Ok(Vec::new());
+    };
+    let fall = out.dot(normal);
+    if fall.abs() < RUNS_TO {
+        return Ok(Vec::new());
+    }
+    let mut points = Vec::new();
+    for &r in rim {
+        let Some(wall) = edge::faces(b, r, None)?
+            .into_iter()
+            .find(|f| island.faces.contains(f))
+        else {
+            continue;
+        };
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+            continue;
+        };
+        let span = edge::interval(b, r)?;
+        let straight = b
+            .edge(r)?
+            .curve
+            .as_ref()
+            .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+        let samples = if straight {
+            BELOW_SAMPLES
+        } else {
+            BELOW_BENT_SAMPLES
+        };
+        for i in 0..=samples {
+            let Some(curve) = b.edge(r)?.curve.as_ref() else {
+                break;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let p = curve.evaluate_point(k, span.evaluate(i as f64 / samples as f64))?;
+            let Some(void) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? else {
+                continue;
+            };
+            // (a wall of the cut, not its flat end)
+            if void.value.dot(out).abs() > ALONG_WALL {
+                continue;
+            }
+            let aside = ((p - island.at).length() * AROUND_STEP).max(2.0 * zone);
+            let within = void.value * (2.0 * aside);
+            let faces_in = (island.at - p).dot(void.value) > 0.0;
+            let p = p - void.value * aside;
+            let far = (on_other - p).dot(normal) / fall;
+            if far <= 8.0 * zone {
+                continue;
+            }
+            let at = |share: f64| p + out * (far * share);
+            let short = (far * FOOT_STEP).max(4.0 * zone);
+            let foot = p + out * (far - short);
+            let up = [at(PROBE_STEP), at(0.5)];
+            let leans = fall.abs() < SQUARE_TO;
+            // (a face that leans is nearer the hole's mouth, or further from it, on the hole's side)
+            let nearer = if leans {
+                within.dot(normal) / fall
+            } else {
+                0.0
+            };
+            let run = far - nearer;
+            let (rim, rim_run) = (p + within * 0.5, far - nearer * 0.5);
+            if faces_in && run <= 8.0 * zone {
+                continue;
+            }
+            let on = |along: f64| p + within + out * along;
+            // (a share of the hole's own run: that can be far shorter than the wall's)
+            let short = (run * FOOT_STEP).max(4.0 * zone);
+            points.push(RunOn {
+                foot,
+                up,
+                inside: faces_in.then(|| {
+                    if leans {
+                        [on(run * PROBE_STEP), on(run * 0.5), on(run - short)]
+                    } else {
+                        [up[0] + within, up[1] + within, foot + within]
+                    }
+                }),
+                rim: faces_in.then(|| {
+                    let near = (rim_run * FOOT_STEP).max(4.0 * zone);
+                    [rim_run * PROBE_STEP, rim_run * 0.5, rim_run - near]
+                        .map(|along| rim + out * along)
+                }),
+                past: faces_in.then(|| on(run + short)),
+                out,
+                leans,
+            });
+        }
+    }
+    Ok(points)
+}
+
+/// [`BandIsland::mouth`] of an island whose `rim` is on `face`.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn before_the_mouth(k: &Kernel, b: &mut Brep, rim: &[EdgeId], face: FaceId) -> Result<Vec<Point3>> {
+    let clear = 4.0 * brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, face)? else {
+        return Ok(Vec::new());
+    };
+    let mut points = Vec::new();
+    for &r in rim {
+        let span = edge::interval(b, r)?;
+        for i in 0..MOUTH_SAMPLES {
+            let Some(curve) = b.edge(r)?.curve.as_ref() else {
+                break;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let p = curve.evaluate_point(k, span.evaluate(i as f64 / MOUTH_SAMPLES as f64))?;
+            if let Some(out) = face_normal_at_point(k, b, face, p, b.tolerance(), fu)? {
+                points.push(p + out.value * clear);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// The direction out of the flat-bottomed cut `island` is, along its walls: the normal of the flat
+/// face of it that most of the walls at its `rim` run along, toward the rim and out of `face`, which
+/// the rim is on. Of two such faces the one that faces more along `toward_other`, the normal of the other
+/// face of the blend's edge. `None` where it has no flat face, or no wall runs so.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn drilled_along(
+    k: &Kernel,
+    b: &mut Brep,
+    island: &BandIsland,
+    rim: &[EdgeId],
+    (face, toward_other): (FaceId, Vec3),
+) -> Result<Option<Vec3>> {
+    let mut walls = Vec::new();
+    let mut leaves = None;
+    let on = crate::topology::face::p2::outer_faceuse(b, face)?;
+    for &r in rim {
+        let Some(wall) = edge::faces(b, r, None)?
+            .into_iter()
+            .find(|f| island.faces.contains(f))
+        else {
+            continue;
+        };
+        let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+            continue;
+        };
+        let Some(curve) = b.edge(r)?.curve.as_ref() else {
+            continue;
+        };
+        let p = curve.evaluate_point(k, edge::interval(b, r)?.evaluate(0.5))?;
+        if let Some(normal) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? {
+            walls.push(normal.value);
+        }
+        if let (None, Some(on)) = (leaves, on) {
+            leaves = face_normal_at_point(k, b, face, p, b.tolerance(), on)?.map(|n| n.value);
+        }
+    }
+    let mut best: Option<(usize, f64, Vec3)> = None;
+    for &f in &island.faces {
+        let Some(normal) = super::carried_face::plane_normal(k, b, f, b.tolerance())? else {
+            continue;
+        };
+        let along = walls
+            .iter()
+            .filter(|w| w.dot(normal).abs() <= ALONG_WALL)
+            .count();
+        // (a square nick is open on two sides, and as many walls run along either: the one toward the
+        // other face is the run's)
+        let fall = normal.dot(toward_other).abs();
+        if along == 0
+            || best.is_some_and(|(most, by, _)| along < most || (along == most && fall <= by))
+        {
+            continue;
+        }
+        let toward = (island.at - face_internal_point(k, b, f)?).dot(normal);
+        if toward != 0.0 {
+            let out = normal * toward.signum();
+            // (a ledge the cut starts at, above the lower side of its mouth, faces its other end)
+            let inward = leaves.is_some_and(|leaves| out.dot(leaves) < 0.0);
+            best = Some((along, fall, if inward { -out } else { out }));
+        }
+    }
+    Ok(best.map(|(_, _, out)| out))
+}
+
+/// How far from square a cut's wall may be to its flat end, as the cosine of the angle between
+/// their normals.
+const ALONG_WALL: f64 = 1e-6;
+
+/// The least part of a cut's direction along the normal of a face for the cut to run to it: a wall
+/// that leans by a degree closes the column of a hole at its foot within a chamfer.
+const RUNS_TO: f64 = 1e-3;
+
+/// The least part of a cut's direction along the normal of a face that is square to the cut.
+const SQUARE_TO: f64 = 1.0 - 1e-9;
+
+/// How many steps along each edge of a hole's rim [`below`] reads.
+const BELOW_SAMPLES: usize = 4;
+
+/// How many it reads along one that isn't straight: between two of them a round hole reaches past both
+/// by less than a fiftieth of its radius.
+const BELOW_BENT_SAMPLES: usize = 16;
+
+/// How many points along each edge of a hole's rim [`before_the_mouth`] reads: on a round hole the
+/// blend covers less than a two-hundredth of its radius before it reaches one.
+const MOUTH_SAMPLES: usize = 32;
+
+/// How far above the other face [`BandIsland::below`]'s first points lie, as a share of the way
+/// from it to the hole.
+const FOOT_STEP: f64 = 1e-3;
+
+/// Whether walls rise from every edge of `f`, as from a pocket's floor: not from the side of a boss
+/// sunk in a leaning wall, which may look the same way, and not from a shallow cone's at a boss's
+/// foot: the face past its lower edge looks along `up` too and lies no higher than the edge (by
+/// twice `zone`), so it is no wall. An edge that cannot be read counts as none.
+///
+/// # Errors
+/// A failed read of the topology, and a cancellation.
+fn walled_in(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, zone: f64) -> Result<bool> {
+    let mut walls = false;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let beside = edge::faces(b, e, None)?;
+        // (a seam)
+        if beside.iter().all(|&g| g == f) {
+            continue;
+        }
+        match is_concave_edge(k, b, e) {
+            Ok(true) => walls = true,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => return Ok(false),
+        }
+        for g in beside.into_iter().filter(|&g| g != f) {
+            if lies_flat(k, b, g, e, up, zone)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(walls)
+}
+
+/// Whether face `g` beside edge `e` looks along `up` ([`LOOKS_UP`]) and lies no higher than the
+/// edge by twice `zone`: the flat a boss stands on, not a wall, nor the other half of a pocket's
+/// floor that rises on both sides of the edge. `false` where it cannot be read.
+fn lies_flat(k: &Kernel, b: &mut Brep, g: FaceId, e: EdgeId, up: Vec3, zone: f64) -> Result<bool> {
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(false);
+    };
+    let at = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    let Ok(p) = face_internal_point(k, b, g) else {
+        return Ok(false);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, g)? else {
+        return Ok(false);
+    };
+    let Ok(Some(normal)) = face_normal_at_point(k, b, g, p, b.tolerance(), fu) else {
+        return Ok(false);
+    };
+    Ok(normal.value.dot(up) > LOOKS_UP && (p - at).dot(up) <= 2.0 * zone)
+}
+
+/// How nearly along the normal of the face an island stands on a face of it looks to be a
+/// pocket's floor: the cosine of the angle between the two.
+const LOOKS_UP: f64 = 0.9;
 
 /// Points read along each edge of a boss's top for [`BandIsland::brim`] and [`BandIsland::bores`].
 const BRIM_SAMPLES: u32 = 8;
@@ -605,14 +1046,14 @@ fn probe(
     };
     let up = frame.normal.value;
     let mut far: Option<(f64, Point3, FaceId)> = None;
-    let mut top: Option<(f64, FaceId)> = None;
+    let mut top: Option<(f64, Point3, FaceId)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
         let height = (p - middle).dot(up);
-        if height > 0.0 && top.is_none_or(|(best, _)| height > best) {
-            top = Some((height, f));
+        if height > 0.0 && top.is_none_or(|(best, _, _)| height > best) {
+            top = Some((height, p, f));
         }
         let d = height.abs();
         if far.is_none_or(|(best, _, _)| d > best) {
@@ -637,8 +1078,13 @@ fn probe(
     }
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let off = normal.value * (toward.signum() * probe_step(depth, zone));
-    let top = top.filter(|&(height, _)| height > 2.0 * zone);
-    let (bores, brim) = match top.map(|(height, f)| bored(k, b, (&faces, f), (height, up), zone)) {
+    let top = top.filter(|&(height, _, _)| height > 2.0 * zone);
+    let (over, pockets) = match top {
+        Some(top) => above(k, b, &faces, top, (middle, up), zone)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    let (bores, brim) = match top.map(|(height, _, f)| bored(k, b, (&faces, f), (height, up), zone))
+    {
         Some(Ok(found)) => found,
         Some(Err(e)) if e.is_cancelled() => return Err(e),
         Some(Err(_)) | None => (Vec::new(), Vec::new()),
@@ -649,11 +1095,26 @@ fn probe(
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => Vec::new(),
     };
+    let within = around.iter().map(|&(_, inside)| inside).collect();
+    let tube = face_get_boundary_loops(b, f).map_or(true, |loops| loops.edge_counts.len() != 1);
+    let around = if tube {
+        Vec::new()
+    } else {
+        around
+            .into_iter()
+            .flat_map(|(on, inside)| [on, inside])
+            .collect()
+    };
     Ok(Some(BandIsland {
         faces,
         at: middle,
         probe: p + off,
         around,
+        within,
+        over,
+        pockets,
+        below: Vec::new(),
+        mouth: Vec::new(),
         bores,
         brim,
         fills: false,

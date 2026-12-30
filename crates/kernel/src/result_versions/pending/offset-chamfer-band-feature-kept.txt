@@ -1,0 +1,1 @@
+offset: none for Move or Offset Faces: its put-back reblend makes no chamfer and never asks a fillet session to keep features in a fill, so it is unchanged; added by the coupled-family rule for the FilletSession change (#36808)
