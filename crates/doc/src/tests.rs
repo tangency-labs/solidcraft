@@ -490,7 +490,7 @@ mod weld_tests {
         ] {
             assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
         }
-        assert!(WeldSettings { sections: vec![skipped.clone()], ..Default::default() }.validate().is_err(), "no row");
+        assert!(WeldSettings { sections: vec![moved.clone()], ..Default::default() }.validate().is_err(), "no row");
         // pg2-4: a tack's or a spot's are the ones left out, with no row
         for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
             let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();
@@ -3286,7 +3286,8 @@ impl Edits {
                 let to = self.below(ids.len());
                 if at < doc.features.len() {
                     let f = doc.features.remove(at);
-                    doc.features.insert(to.min(doc.features.len()), f);
+                    let end = doc.features.len();
+                    doc.features.insert(to.min(end), f);
                 }
                 format!("move {id} to {to}")
             }
@@ -4077,6 +4078,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
         variable_unit: Default::default(),
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     });
     let curve = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
     let names = ["mm".to_string(), "deg".into(), "mm".into(), "width".into()];
@@ -5851,6 +5853,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once: true,
             },
             None,
         )
@@ -10966,7 +10969,7 @@ pub(crate) mod copy_lineage {
 
     fn design(features: Vec<Feature>) -> Document {
         let mut doc = Document::new("lineage");
-        doc.features = features;
+        doc.features = features.into();
         doc
     }
 
@@ -11671,6 +11674,33 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     let want = block - 2.0 * std::f64::consts::PI * 2.1 * 2.1 * 10.0;
     let got = built_volume(&doc, "Block");
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
+}
+
+#[test]
+fn body_visual_styles_round_trip_and_follow_body_names() {
+    use BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+
+    let mut doc = Document::new("Styles");
+    let plain = doc.to_json();
+    assert!(!plain.contains(r#""body_visual_styles""#));
+    assert!(Document::from_json(&plain).unwrap().body_visual_styles.is_empty());
+
+    let styles = [("Plate", ShadedWithEdges), ("Pin", Shaded), ("Cover", Wireframe), ("Bolt", ShadedWithHiddenEdges)];
+    let before = doc.clone();
+    for (index, (body, style)) in styles.into_iter().enumerate() {
+        assert_eq!(style.index() as usize, index);
+        assert_eq!(serde_json::to_value(style).unwrap(), style.name());
+        doc.body_visual_styles.insert(body.into(), style);
+    }
+    assert_ne!(before, doc);
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(reopened.body_visual_styles, doc.body_visual_styles);
+    reopened.rename_body_keys_batch(&[("Pin".into(), "Cover".into()), ("Cover".into(), "Pin".into())]);
+    assert_eq!(reopened.body_visual_styles["Cover"], Shaded);
+    assert_eq!(reopened.body_visual_styles["Pin"], Wireframe);
+    reopened.forget_bodies(&["Pin".into()].into());
+    assert!(!reopened.body_visual_styles.contains_key("Pin"));
+    assert_eq!(reopened.body_visual_styles.len(), 3);
 }
 
 #[test]

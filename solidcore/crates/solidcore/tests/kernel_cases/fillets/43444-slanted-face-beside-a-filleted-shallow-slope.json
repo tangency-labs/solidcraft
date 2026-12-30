@@ -395,7 +395,7 @@
    ]
   },
   "body_count": 1,
-  "method": "Block 110 x 40 x 20 = 88000. Less the prism above the slope from x = 78 to 110, 32 * 30^2 tan(20 deg) / 2 = 5241.1713734, and the slanted end, the integral over y of a triangle that grows with (y - 10)^2, 1263.4966704. The slope's two rounds of 0.5 are prisms of area r^2 (tan(h) - h), h half the angle between the normals, along their section's centroid from the slanted plane to x = 110: 0.7255449. The two rounds of 1 are such prisms along the slanted face's edges, from the other edge's plane to the slope's plane carried on under the slanted face, less their overlap at the corner (at depth 1 - cos q under the slanted face each reaches 1 - cos(phi - q) under its own face, a parallelogram): 2.7229124; a direct integration of the solid gives 2.7227. V = 81491.8834989 mm3.",
+  "method": "Block 110 x 40 x 20 = 88000. Less the prism above the slope from x = 78 to 110, 32 * 30^2 tan(20 deg) / 2 = 5241.1713734, and the slanted end, the integral over y of a triangle that grows with (y - 10)^2, 1263.4966704. The slope's two rounds of 0.5 are prisms of area r^2 (tan(h) - h), h half the angle between the normals, along their section's centroid from the slanted plane to x = 110: 0.7255449. The two rounds of 1 are such prisms along the slanted face's edges, from the other edge's plane to the slope's plane carried on under the slanted face, less their overlap at the corner (at depth 1 - cos q under the slanted face each reaches 1 - cos(phi - q) under its own face, a parallelogram): 2.7229124; a direct integration of the solid gives 2.7227. Behind that plane each round of 1 also takes the corner that the round of 0.5 cut off the slope: seen along x the kite between the slope's plane, the top or the back, and the earlier round's arc, and at each of its points the length along x from the slanted plane to the new round's cylinder. Integrated by Gauss's rule outside the kernel: 0.0001060 on the top and 0.0218873 on the back. V = 81491.8615055 mm3.",
   "outcome": "solid",
   "source": "analytic",
   "sources": [
@@ -404,7 +404,7 @@
   "tolerance": {
    "abs_mm": 0.01
   },
-  "volume_mm3": 81491.8834989,
+  "volume_mm3": 81491.8615055,
   "what": "a round of 1 mm on the two convex edges of a slanted face that ends a slope of 20 degrees, whose own top and back edges have a round of 0.5 mm: it runs into the slope at the foot of the slanted face"
  },
  "expressible": true,
@@ -412,9 +412,9 @@
  "outcome": {
   "ran": true,
   "raw_counts": {
-   "edges": 36,
-   "faces": 14,
-   "vertices": 24
+   "edges": 30,
+   "faces": 12,
+   "vertices": 20
   }
  },
  "records": "43444-slanted-face-beside-a-filleted-shallow-slope.bodies.json.gz",
@@ -428,12 +428,12 @@
   "error": null,
   "known_failing": null,
   "measured": {
-   "area_mm2": 14270.605079774768,
+   "area_mm2": 14270.502072066782,
    "body_count": 1,
-   "edges": 36,
-   "faces": 14,
-   "vertices": 24,
-   "volume_mm3": 81491.88349885185
+   "edges": 30,
+   "faces": 12,
+   "vertices": 20,
+   "volume_mm3": 81491.86150549009
   },
   "refused_with": null,
   "status": "pass"
