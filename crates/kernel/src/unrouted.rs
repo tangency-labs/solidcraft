@@ -572,6 +572,133 @@ mod tests {
         assert!(take_used().has(Family::Exchange));
     }
 
+    /// The square of side 20 with its bottom side drawn as two lines and a round hole of radius 4,
+    /// and a disc of radius 5 apart from it: 5 + 1 + 1 segments.
+    #[cfg(feature = "backend-loopback")]
+    fn holed_square_and_disc() -> [Region2; 2] {
+        let at = solidcraft_kernel_api::record::Vec2::new;
+        let square = Loop2::polygon(&[at(0.0, 0.0), at(10.0, 0.0), at(20.0, 0.0), at(20.0, 20.0), at(0.0, 20.0)]);
+        [
+            Region2 { outer: square, holes: vec![Loop2::circle(at(10.0, 10.0), 4.0)] },
+            Region2 { outer: Loop2::circle(at(50.0, 0.0), 5.0), holes: vec![] },
+        ]
+    }
+
+    /// With the loopback registered, a surface extruded with a taper is made by it and held by it,
+    /// with solidcore's faces, history and place. The slope is that of a 3-4-5 triangle: over a
+    /// height of 4 every wall moves 3 and is 5 along the slope.
+    ///
+    /// Leaning out, the square's four walls run from side 20 to 26, 4 · 23 · 5 = 460, its hole
+    /// shrinks from radius 4 to 1, π (4 + 1) 5 = 25π, and the disc grows from 5 to 8,
+    /// π (5 + 8) 5 = 65π. The hole's circle and the disc's are one segment and one wall each. With
+    /// rounded corners a square's walls keep their width, 4 · 20 · 5 = 400, and a quarter cone of
+    /// radius 0 to 3 stands at each corner, together π · 3 · 5 = 15π, which comes from no segment.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_makes_the_tapered_sheets() {
+        use solidcraft_kernel_api::history::FaceOrigin;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        use std::f64::consts::PI;
+        let slope = 0.75_f64.atan();
+        let both = holed_square_and_disc();
+        let plain = [Region2 { holes: vec![], ..both[0].clone() }];
+        let sharp = [DraftCorner::PreserveCurvature, DraftCorner::Tangent];
+        let sheets = || {
+            [
+                ("out and up", extrude_sheet_tapered(&Plane::XY, &both, &sharp, 1.0, 5.0, slope).expect("a sheet")),
+                ("out and down", extrude_sheet_tapered(&Plane::XY, &both, &sharp, 3.0, -1.0, slope).expect("a sheet")),
+                ("rounded", extrude_sheet_tapered(&Plane::XY, &plain, &[DraftCorner::Round], 0.0, 4.0, slope).expect("a sheet")),
+            ]
+        };
+        // Each wall's segments, sorted: the bottom side is one wall over its two lines.
+        let of_both = vec![vec![0, 1], vec![2], vec![3], vec![4], vec![5], vec![6]];
+        let of_plain = vec![vec![], vec![], vec![], vec![], vec![0, 1], vec![2], vec![3], vec![4]];
+        let by_hand = [
+            (460.0 + 90.0 * PI, [1.0, 5.0], [-3.0, 58.0], &of_both),
+            (460.0 + 90.0 * PI, [-1.0, 3.0], [-3.0, 58.0], &of_both),
+            (400.0 + 15.0 * PI, [0.0, 4.0], [-3.0, 23.0], &of_plain),
+        ];
+        let want = sheets();
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), sheets);
+        for (made, held) in [(&want, false), (&got, true)] {
+            for ((what, body), (area, z, x, walls)) in made.iter().zip(&by_hand) {
+                assert_eq!(body.held_body().is_some_and(|b| b.backend().0 == NAME), held, "{what}: who holds it");
+                let mass = crate::measure::measure_mass(body).expect("measured");
+                assert!((mass.area - area).abs() < 1e-9 * area, "{what}: {}, by hand {area}", mass.area);
+                let b = body.exact_bounds().expect("a box");
+                for (got, want) in [(b.min.z, z[0]), (b.max.z, z[1]), (b.min.x, x[0]), (b.max.x, x[1])] {
+                    assert!((got - want).abs() < 1e-9, "{what}: {b:?}");
+                }
+                let segment = |o: &FaceOrigin| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None };
+                let faces = &body.history().expect("a history").faces;
+                let mut from: Vec<Vec<usize>> = faces.iter().map(|f| f.origins.iter().filter_map(segment).collect()).collect();
+                from.sort();
+                assert_eq!(&from, *walls, "{what}");
+                assert_eq!((body.is_surface(), body.face_count()), (true, walls.len()), "{what}");
+            }
+        }
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert_eq!(got.edge_count(), want.edge_count(), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// Inputs of a tapered sheet that solidcore refuses are refused in the same words before a
+    /// registered kernel is asked; inputs it takes are asked of the kernel, and a kernel that does
+    /// not take the operation leaves it to solidcore.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_is_asked_only_for_tapered_sheets_solidcore_takes() {
+        #[derive(Debug)]
+        struct TakesNothing;
+        impl solidcraft_kernel_api::HeldKernel for TakesNothing {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId("takes-no-tapered-sheet")
+            }
+        }
+        type Case<'a> = (&'a str, Plane, &'a [Region2], &'a [DraftCorner], [f64; 3]);
+        let asked = || {
+            let counts = solidcraft_kernel_api::asked::counts();
+            counts.iter().filter(|((_, by), _)| by == "takes-no-tapered-sheet").map(|(_, c)| c.made + c.declined + c.failed).sum::<u64>()
+        };
+        let at = solidcraft_kernel_api::record::Vec2::new;
+        let [square, disc] = holed_square_and_disc();
+        let line = |a, b| Seg2::Line { a, b };
+        let region = |segs: Vec<Seg2>| Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let open = [region(vec![line(at(0.0, 0.0), at(9.0, 0.0)), line(at(9.0, 0.0), at(9.0, 9.0))])];
+        let gap = [region(vec![line(at(0.0, 0.0), at(9.0, 0.0)), line(at(9.0, 1.0), at(0.0, 0.0))])];
+        let flat = region(vec![line(at(0.0, 0.0), at(9.0, 0.0)), line(at(9.0, 0.0), at(0.0, 0.0))]);
+        let second_flat = [square.clone(), flat.clone()];
+        let flat = [flat];
+        let skewed = Plane { y: Plane::XY.x, ..Plane::XY };
+        let corner = [DraftCorner::PreserveCurvature; 2];
+        let good = [square, disc];
+        let refused: [Case<'_>; 11] = [
+            ("not finite and orthonormal", skewed, &good, &corner, [0.0, 4.0, 0.1]),
+            ("distance is not finite", Plane::XY, &good, &corner, [0.0, f64::INFINITY, 0.1]),
+            ("pick the profiles to extrude", Plane::XY, &[], &[], [0.0, 4.0, 0.1]),
+            ("one corner rule for each profile", Plane::XY, &good, &corner[..1], [0.0, 4.0, 0.1]),
+            ("has a gap", Plane::XY, &gap, &corner[..1], [0.0, 4.0, 0.1]),
+            ("a chain of curves is open", Plane::XY, &open, &corner[..1], [0.0, 4.0, 0.1]),
+            ("taper = NaN", Plane::XY, &good, &corner, [0.0, 4.0, f64::NAN]),
+            ("extrude distance is zero", Plane::XY, &good, &corner, [2.0, 2.0, 0.1]),
+            ("between −90° and 90°", Plane::XY, &good, &corner, [0.0, 4.0, std::f64::consts::FRAC_PI_2]),
+            ("profile has no area", Plane::XY, &flat, &corner[..1], [0.0, 4.0, 0.1]),
+            ("profile has no area", Plane::XY, &second_flat, &corner, [0.0, 4.0, 0.1]),
+        ];
+        for (words, plane, regions, corners, [start, end, taper]) in refused {
+            let run = || extrude_sheet_tapered(&plane, regions, corners, start, end, taper).map(drop).map_err(|e| e.to_string());
+            let ours = run();
+            assert!(ours.as_ref().is_err_and(|e| e.contains(words)), "{words}: {ours:?}");
+            assert_eq!(crate::held_kernel::with(std::sync::Arc::new(TakesNothing), run), ours);
+            assert_eq!(asked(), 0, "{words}: the kernel was asked");
+        }
+        let run = || extrude_sheet_tapered(&Plane::XY, &good, &corner, 0.0, 4.0, 0.1).expect("a sheet");
+        let (ours, left) = (run(), crate::held_kernel::with(std::sync::Arc::new(TakesNothing), run));
+        assert_eq!(asked(), 1, "a sheet solidcore takes is asked of the kernel once");
+        assert_eq!((left.record(), left.history()), (ours.record(), ours.history()), "and solidcore makes it");
+    }
+
     /// The offset of faces picked by index marks the offset family whichever entry is called
     /// (#33587: Frame Trim's cope offsets a surface body's faces through [`offset_surface`]), and
     /// gives what solidcore's own gives: the six faces of a 10 mm cube moved 1 out apart (each a
