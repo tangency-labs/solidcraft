@@ -973,9 +973,6 @@ pub struct OpenEnd<O> {
     /// fillet is cut off by its section through the vertex, the plane normal to the
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
-    /// Not the fork's (tangency-labs/solidcraft#42145): the face that looks back at the end and
-    /// cuts the fillet off in place of `end_face`, where one does.
-    pub ceiling: Option<crate::topology::FaceId>,
 }
 
 /// Error-only corner metadata, requested only after a corner operation fails.
@@ -5983,6 +5980,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         error_out: Option<&mut ErrorInfo<O>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::create_fillet_brep");
+        // (solidcraft#41907) what is noted of a blend's ends is of the one built last
+        super::session::note_ends_elsewhere(false);
         // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
         self.target.ok_or_else(no_target)?;
         ignored(access.creation_smooth(k, self))?;
@@ -6067,6 +6066,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             Ok(())
         })();
         if let Err(err) = build_result {
+            super::session::note_ends_elsewhere(false);
             if has_tight_corner
                 && !err.is_unported_or_cancelled()
                 && self.error.code != FilletErrorType::NoRoom as i32

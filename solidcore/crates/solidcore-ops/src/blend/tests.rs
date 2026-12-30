@@ -572,7 +572,7 @@ fn a_refused_blend_is_tried_looser_unless_it_is_known_not_to_fit() {
         assert_eq!(tolerance_try(), ToleranceTry::Outside, "put back");
         (ran.into_inner(), asked.get())
     };
-    let (first, looser) = (ToleranceTry::First, ToleranceTry::Looser);
+    let (first, looser) = (ToleranceTry::First(ShortPiece::None), ToleranceTry::Looser);
     on_a_carried_face(|| {
         assert_eq!(tries(false, Error::NotSolid), (vec![first, looser], 1));
         assert_eq!(tries(true, Error::NotSolid), (vec![first], 1));
