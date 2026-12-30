@@ -445,3 +445,5 @@ The groups are those of section 1. The figures above don't count these rows.
 | Bodies | A piece that only the rebuild has is shown and named beside a body kept as saved. | C | 247 |
 | Names | A number inside a face's name gives way to the saved point, as an edge's own number does. | C | 254 |
 | Faces | A spline wall goes on past its end by its own curve when it is moved, not straight, and an end moved in cuts off a crest of the wall beside it. | C | 255 |
+| Drawings | The hole callout's look at four sides round the rim (topic 83) goes in favour of main's at the next merge, once #44454 is in main. | A | – |
+| Fillet, Chamfer | `off_the_ends`, a pick at the end of its edge, goes in favour of main's (from the exact edge) at the next merge, once #44456 is in main. | A | – |
