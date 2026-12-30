@@ -1029,6 +1029,113 @@ fn a_drawings_line_group_is_set_as_one_undo_step_and_saved() {
     assert_eq!(run(&mut design(), "drawing.create", json!({"line_group": "1.4"}))["line_group"], "1.4");
 }
 
+/// A drawing's line weights (#25625) set a width for any of its layers over the line group's: on
+/// the sheet's scene, the visible edges and the dimensions take theirs while hidden lines keep the
+/// group's, and a sheet sets its own over the drawing's, layer by layer. A width is any number of
+/// millimetres from 0.05 to 2.11, or text in mm or inches; `null` for a layer follows the group again
+/// and `null` for all clears them. Each change is one undo step, and the design saves them.
+#[test]
+fn line_weights_set_each_layers_width_over_the_line_group_and_are_saved() {
+    let folder = Folder::new("drawing-line-weights");
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [150, 150]}))["view"].clone();
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [20, 0, 10]}}}));
+    let widths = |s: &mut Session, kind: &str| -> Vec<f64> {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap().clone();
+        let mut out: Vec<f64> = groups
+            .iter()
+            .filter(|group| group["kind"] == kind)
+            .flat_map(|group| group["items"].as_array().unwrap().clone())
+            .filter_map(|item| item["width_mm"].as_f64())
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out.dedup();
+        out
+    };
+    assert_eq!((widths(&mut s, "view"), widths(&mut s, "dimension")), (vec![0.5], vec![0.25]), "the 0.5 group's widths before any weight");
+    let steps = s.undo.len();
+    let set = run(&mut s, "drawing.set", json!({"line_weights": {"visible": 0.6, "dimension": "0.007 in"}}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let dimension = 0.007 * 25.4;
+    assert_eq!(set["line_weights"]["visible"], 0.6);
+    assert!((set["line_weights"]["dimension"].as_f64().unwrap() - dimension).abs() < 1e-12);
+    assert_eq!(widths(&mut s, "view"), vec![0.6]);
+    let dims = widths(&mut s, "dimension");
+    assert!(dims.len() == 1 && (dims[0] - dimension).abs() < 1e-12, "{dims:?}");
+    // A sheet's own weight wins over the drawing's for that layer only.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_weights": {"visible": "0.35 mm"}}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["line_weights"], json!({"visible": 0.35}));
+    assert_eq!(widths(&mut s, "view"), vec![0.35]);
+    assert!((widths(&mut s, "dimension")[0] - dimension).abs() < 1e-12);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "line_weights": null}));
+    assert_eq!(widths(&mut s, "view"), vec![0.6]);
+
+    run(&mut s, "file.save", json!({"path": folder.path("plate.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("plate.solidcraft")}));
+    assert_eq!(opened.doc.drawings[0].line_weights, s.doc.drawings[0].line_weights);
+
+    run(&mut s, "drawing.set", json!({"line_weights": {"visible": null}}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_weights"], json!({"dimension": dimension}));
+    run(&mut s, "drawing.set", json!({"line_weights": null}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["line_weights"], json!({}));
+    assert_eq!((widths(&mut s, "view"), widths(&mut s, "dimension")), (vec![0.5], vec![0.25]));
+    for (bad, why) in [
+        (json!({"visible": 0.01}), "from 0.05 to 2.11 mm"),
+        (json!({"visible": 3}), "from 0.05 to 2.11 mm"),
+        (json!({"visible": "thick"}), "a line weight is a width"),
+        (json!({"border": 0.5}), "`border` is not a layer"),
+        (json!({"visible": true}), "must be a width"),
+        (json!("0.5"), "must be an object of layers"),
+    ] {
+        let refusal = refused(&mut s, "drawing.set", json!({"line_weights": bad}));
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
+}
+
+/// A section's cut outline (#25625) is drawn only with a weight of its own: then each cut face's
+/// outline is one closed stroke at that width, under the view's own edges, and a section without it
+/// draws as before.
+#[test]
+fn a_sections_cut_outline_draws_only_with_its_own_weight() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "omit_first_sheet_title_block": true}));
+    let sheet = "Sheet 1";
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [90, 220]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top["view"], "line": {"kind": "full", "points": [[-10, 30], [110, 30]], "arrows": "left"}, "place": {"at": [270, 220]}}),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let closed_at = |s: &mut Session, width: f64| -> usize {
+        let reply = run(s, "drawing.scene", json!({"sheet": sheet}));
+        let groups = reply["scene"]["groups"].as_array().unwrap().clone();
+        let view = groups.iter().find(|group| group["kind"] == "view" && group["object"] == id).unwrap().clone();
+        view["items"].as_array().unwrap().iter().filter(|item| item["closed"] == true && item["width_mm"].as_f64() == Some(width)).count()
+    };
+    assert_eq!(closed_at(&mut s, 1.0), 0, "no outline without a weight");
+    run(&mut s, "drawing.set", json!({"line_weights": {"section_outline": 1.0}}));
+    assert_eq!(closed_at(&mut s, 1.0), 1, "the plate's one cut face, outlined at 1 mm");
+}
+
+/// A template carries its line weights into every drawing made from it.
+#[test]
+fn a_template_carries_its_line_weights() {
+    let folder = Folder::new("drawing-line-weights-template");
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({"line_weights": {"hidden": 0.3, "sketch": "0.01in"}}));
+    let path = folder.path("shop.scdwgt");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    let made = run(&mut design(), "drawing.create", json!({"template": path}));
+    assert_eq!(made["line_weights"]["hidden"], 0.3);
+    assert!((made["line_weights"]["sketch"].as_f64().unwrap() - 0.254).abs() < 1e-12);
+}
+
 /// Picking ANSI B paper does not change the template's line group. An explicit group still wins.
 #[test]
 fn ansi_paper_keeps_the_template_line_group() {
@@ -1821,6 +1928,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
                 name: "Sheet sketch".into(),
                 sketch: sheet_sketch.clone(),
                 format: false,
+                weights: Default::default(),
             }));
         }
         Ok(())
@@ -3156,6 +3264,7 @@ fn sheet_editor_same_numeric_id_in_two_drawings_and_model_never_retargets_geomet
             name: "Same id".into(),
             sketch: Sketch::new(),
             format: false,
+            weights: Default::default(),
         }));
         Ok(())
     })
@@ -3629,9 +3738,19 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
     use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
-    for (command, params, centres) in [
-        ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
-        ("sketch.slot.overall", json!({"p0":[30,30],"p1":[90,30],"width":10}), [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)]),
+    for (command, params, centres, axis_ends) in [
+        (
+            "sketch.slot.center_to_center",
+            json!({"p0":[30,30],"p1":[70,30],"width":10}),
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+        ),
+        (
+            "sketch.slot.overall",
+            json!({"p0":[30,30],"p1":[90,30],"width":10}),
+            [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0)],
+        ),
     ] {
         let (mut s, d, sk, _) = sheet_editor();
         let before = s.doc.clone();
@@ -3648,7 +3767,7 @@ fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
         let (axis, guide) = guides[0];
         assert_eq!(result["centre_line"].as_str(), Some(guide.id.as_str()));
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected slot centre line") };
-        assert!(sketch.points[a].pos.dist(centres[0]) < 1e-7 && sketch.points[b].pos.dist(centres[1]) < 1e-7);
+        assert!(sketch.points[a].pos.dist(axis_ends[0]) < 1e-7 && sketch.points[b].pos.dist(axis_ends[1]) < 1e-7);
         let middle = sketch.resolve_point(result["middle"].as_str().unwrap()).unwrap();
         assert!(sketch.points[middle].pos.dist((centres[0] + centres[1]) * 0.5) < 1e-7);
         assert!(
@@ -4150,6 +4269,11 @@ fn sheet_reviewer_reference_dimension_measures_paper_mm_and_tracks_drawing_undo(
     assert_eq!((&s.doc.params, &s.doc.features), (&source.params, &source.features));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);
+
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": dimension_id, "role": "auxiliary"}));
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().part), (steps + 3, Some(drawing)), "a tolerance is the drawing's step too");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
 }
 
 #[test]
@@ -5865,6 +5989,58 @@ fn a_failed_save_leaves_the_drawing_file_as_it_was() {
     run(&mut s, "file.save", json!({}));
     let saved = solidcraft_io::read_drawing_file(&file).unwrap();
     assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
+}
+
+/// Another program writes the design's file while a save of it is under way, once the drawing file is
+/// written. The refused save puts that back, but not over a version the other program wrote after it.
+#[test]
+fn a_refused_save_puts_a_drawing_file_back_only_over_its_own_version() {
+    use solidcraft_kernel::watch::{Watch, watching};
+
+    /// The other program: writes the design, and the drawing too if `both`, once the save has
+    /// written the drawing file.
+    struct Meanwhile {
+        part: String,
+        file: String,
+        before: Option<Vec<u8>>,
+        both: bool,
+        acted: std::sync::atomic::AtomicBool,
+    }
+    impl Watch for Meanwhile {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn progress(&self, stage: &'static str, _: usize, _: usize) {
+            if stage != "writing" || std::fs::read(&self.file).ok() == self.before || self.acted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if self.both {
+                std::fs::write(&self.file, b"their drawing").unwrap();
+            }
+            std::fs::write(&self.part, b"their design").unwrap();
+        }
+    }
+
+    for (there, both) in [(true, true), (true, false), (false, true), (false, false)] {
+        let folder = Folder::new(&format!("drawing-file-refused-save-{there}-{both}"));
+        let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+        let mut s = design();
+        run(&mut s, "file.save_as", json!({"path": part}));
+        run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+        if !there {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = std::fs::read(&file).ok();
+        let other = Arc::new(Meanwhile { part: part.clone(), file: file.clone(), before: before.clone(), both, acted: Default::default() });
+        let refused = watching(other, || s.execute("file.save", &json!({})));
+        assert!(matches!(refused, Err(EngineError::FileChangedOnDisk(_))), "there {there}, both {both}: {refused:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"their design");
+        let want = if both { Some(b"their drawing".to_vec()) } else { before };
+        assert!(std::fs::read(&file).ok() == want, "there {there}, both {both}: the drawing file");
+    }
 }
 
 /// Putting the drawing files back removes the file the save made, not a link to it, leaves a file

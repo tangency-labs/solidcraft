@@ -1,1 +1,0 @@
-split: a split by a plane through the bulge of a face creased inside it finds the body there, where its box ended at the face's edges (#40376)

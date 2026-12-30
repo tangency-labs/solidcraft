@@ -52,6 +52,7 @@ pub(crate) fn plate() -> Drawing {
         terminator: None,
         saved_zones: false,
         scale: None,
+        line_weights: Default::default(),
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -123,6 +124,7 @@ pub(crate) fn plate() -> Drawing {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             alternate_unit: None,
@@ -1291,6 +1293,7 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
         name: "Editable sketch".into(),
         sketch: Sketch::new(),
         format: false,
+        weights: Default::default(),
     }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
@@ -2248,6 +2251,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
             format: false,
+            weights: Default::default(),
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -2298,7 +2302,14 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 41,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Slot".into(),
+        sketch: sk,
+        format: false,
+        weights: Default::default(),
+    }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();

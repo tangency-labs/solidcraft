@@ -1781,6 +1781,31 @@ fn a_new_dimension_in_the_window_steps_previews_and_applies_once() {
     crate::dim_view::cancel();
 }
 
+/// The key chosen for fine steps works in the dimension window's field (#37117): from 20 mm, Up
+/// with it held gives 20.1 and a click on the up arrow with it held 20.2. Its field reads the key
+/// in every frame it has the keyboard, which must not wait for the input it is reading. macOS's
+/// Control+click stays a click on the arrows only where Ctrl makes the fine steps.
+#[test]
+fn the_dimension_window_steps_finely_with_the_chosen_key() {
+    for key in ["alt", "shift", "ctrl"] {
+        let mut h = windowed([20., 0.]);
+        h.call("ui.prefs", json!({"fine_step_key": key}));
+        place(&mut h, &[[10., 0.]], [10., 6.]);
+        h.frames(3);
+        assert_eq!(draft_value(), "20 mm", "{key}");
+        h.step(&json!({"key": "ArrowUp", (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.1 mm", "{key} and Up");
+        h.step(&json!({"click": {"handle": "dimwin:up"}, (key): true})).unwrap();
+        h.frames(2);
+        assert_eq!(draft_value(), "20.2 mm", "{key} and a click on the arrow");
+        let up = crate::scenario::handle_at("dimwin:up").unwrap();
+        let kept = crate::value_step::control_click_steps(&h.ctx).iter().any(|r| r.contains(up));
+        assert_eq!(kept, key == "ctrl", "{key}");
+        crate::dim_view::cancel();
+    }
+}
+
 /// #25905: the window keeps its value selected until the person takes the field over, so the
 /// first key replaces the measured number instead of being added to it. A field that misses the
 /// keyboard for a frame collapses its selection to a caret (a WebView2 showed it before the value,
@@ -5070,6 +5095,48 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
         let o = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
         assert!((o.x - centre[0]).abs() < 1e-6 && (o.y - centre[1]).abs() < 1e-6, "{picks:?}: {o:?} {:?}", h.app.status);
     }
+}
+
+#[test]
+fn create_variable_keeps_the_diameter_taper_label() {
+    let mut h = line([20., 1.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1","x"],"value":"1:10"})).unwrap();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    type_value(&mut h, "slope");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("slope").unwrap().expr, "atan2((1) / 2; (10))");
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+}
+
+#[test]
+fn a_diameter_taper_is_drawn_and_edited_as_a_ratio() {
+    let mut h = line([20., 20.]);
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    for p in [[5., 5., 0.], [3., 0., 0.]] {
+        h.step(&json!({"move":{"world":p}})).unwrap();
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    h.step(&json!({"move":{"world":[15,7,0]}})).unwrap();
+    keys(&mut h, "1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper 1:10")));
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    h.frames(5);
+    assert!(h.widget("1:10").is_some());
+    type_value(&mut h, "-1:10");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "⌀ taper -1:10")));
 }
 
 /// #3320: after a line or a line's end, the X axis is the second pick: an angle from the axis,
