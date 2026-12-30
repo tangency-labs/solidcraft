@@ -4,7 +4,7 @@
     "cmd.annotation.zone.save_check": "Guardar comprobación de planitud",
     "cmd.drawing_sketch_line_weight": "Grosor de línea del boceto",
     "cmd.occurrence_rename": "Renombrar instancia",
-    "diagnostic.shell_metal_over_opening": "hay metal sobre la abertura cerca de {point}; la dirección Dentro mantiene la abertura libre",
+    "diagnostic.shell_metal_over_opening": "hay metal sobre la abertura cerca de {point}; la dirección Interior mantiene la abertura libre",
     "file.open.no_chooser": "No se puede abrir ninguna ventana de archivos: el servicio de archivos del escritorio (xdg-desktop-portal) no está en marcha y zenity no está instalado. Instala uno de los dos e inténtalo de nuevo.",
     "prefs.default_units_for_imports": "Abrir STEP y otros archivos en las unidades de los diseños nuevos",
     "prefs.default_units_for_imports_tip": "Un archivo STEP, de malla, DXF u otro que abras se convierte en un diseño en las unidades de los diseños nuevos. Desactivado: se convierte en un diseño en mm. Las piezas conservan su tamaño en ambos casos. No se aplica a los archivos que abre un complemento de importación, ni a los STEP abiertos con Guardar como archivos separados.",
