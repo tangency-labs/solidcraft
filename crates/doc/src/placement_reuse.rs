@@ -169,6 +169,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 to2_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_guessed_end: _,
                 to_next,
             } = extent;
             to.is_none()
@@ -660,6 +661,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 to2_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_guessed_end: _,
                 to_next,
                 through_all_to_corner: _,
                 through_all_by_direction: _,
@@ -1542,6 +1544,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         network_face_history,
         sheet_walls,
         closed_surface_models,
+        complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
         copy_places,
@@ -1590,6 +1593,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *network_face_history == b.network_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *copy_places == b.copy_places

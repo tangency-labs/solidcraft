@@ -31,6 +31,7 @@ use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
+pub use solidcore::query::api_queries::{AreaPart, AreaPlace};
 use solidcore::query::brep::{
     face_hits_lent, BrepClassifier, BrepQuery, ClassifierState, KeptRays, LazyBrep,
     LiveBrepObjects, Ray,
@@ -78,6 +79,8 @@ impl Answer for Extent3d {}
 impl Answer for [f64; 3] {}
 impl Answer for Vec<[f64; 3]> {}
 impl Answer for Vec<Option<f64>> {}
+impl Answer for Vec<Option<bool>> {}
+impl Answer for Vec<Option<DistanceAndSide>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
@@ -2465,6 +2468,46 @@ impl Body {
         })
     }
 
+    /// The distance from each of `points` to the nearest of the faces `order` names (every face of
+    /// the body, in the order made with it), as the faces are trimmed, at most
+    /// `slack` more than the least the kernel's closest-point solve measures to any of them
+    /// ([`solidcore::query::api_queries::nearest_face_distances`]):
+    /// for many points at once, neighbours one after the other (a face's samples,
+    /// [`Body::area_samples`]), each solved on the few faces that can be the nearest. `None` for a
+    /// point whose nearest face is not known, as no face answers or one that may be nearer does
+    /// not. With each distance, whether the point lies in the material, where its nearest face
+    /// tells it (not off an edge, say). One kernel call.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite or a `slack` that is not finite and
+    /// at least zero; [`Error::Cancelled`] when the token over the call stops it; any other kernel
+    /// error.
+    pub fn surface_distances(
+        &self,
+        order: &Order,
+        points: &[[f64; 3]],
+        slack: f64,
+    ) -> Result<Vec<Option<DistanceAndSide>>> {
+        if !(slack.is_finite() && slack >= 0.0) {
+            return Err(Error::Argument);
+        }
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("surface_distances", self, |k, b| {
+            let id = BrepId::from_index(0);
+            let near = q::nearest_face_distances(k, b, id, &faces, &points, slack)?;
+            Ok(near
+                .into_iter()
+                .map(|n| n.map(|n| (n.distance, n.material)))
+                .collect())
+        })
+    }
+
     /// Each record face's box, least corner then greatest, in record order
     /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
     /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
@@ -2515,6 +2558,21 @@ impl Body {
         read_body("face_cylinder_band", self, |_k, b| {
             q::face_cylinder_band(b, f, tol)
         })
+    }
+
+    /// Record face `face`'s tight box, least corner then greatest
+    /// ([`solidcore::query::api_queries::face_tight_reach_box`]): [`Body::face_boxes`]' box of one
+    /// face, made from its tight box. The body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error for a face it cannot
+    /// box.
+    pub fn face_tight_box(&self, order: &Order, face: usize) -> Result<[[f64; 3]; 2]> {
+        let f = order::face(order, face)?;
+        let x = read_body("face_tight_box", self, |k, b| {
+            q::face_tight_reach_box(k, b, f)
+        })?;
+        Ok([array(x.min()), array(x.max())])
     }
 
     /// The rim of record faces `faces`: the record edges with a face of the set on one side only,
@@ -4008,6 +4066,36 @@ impl Body {
         })?
     }
 
+    /// [`Body::face_internal_point`] for each of `faces`, in their order, under one lock and one
+    /// rollback snapshot of the body. A face the kernel finds no point in is `None`, and the
+    /// others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past `order.faces`; a cancel, or the work budget spent
+    /// (the body is rolled back).
+    pub fn internal_points_of_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+    ) -> Result<Vec<Option<[f64; 3]>>> {
+        let faces = faces
+            .iter()
+            .map(|&face| order::face(order, face))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("internal_points_of_faces", self, |k, b| {
+            let mut out = Vec::new();
+            for &f in &faces {
+                k.check_cancelled("internal_points_of_faces")?;
+                match face_internal_point(k, b, f).map_err(status) {
+                    Ok(p) => out.push(Some(array(p)).filter(|p| p.iter().all(|x| x.is_finite()))),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Err(_) => out.push(None),
+                }
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// [`Body::face_internal_point`] of each of the record faces `faces`, in their order, under
     /// one lock and one rollback snapshot of the body. A face the kernel can give no point of is
     /// `None`, and the others are still answered.
@@ -4054,16 +4142,24 @@ impl Body {
     }
 
     /// Points on every face, about `spacing` apart, each with the area of its face it stands
-    /// for, the spacing coarsened so that there are about `max` at most (the kernel's
+    /// for, the spacing coarsened so that about `max` at most stand for an area (the points of the
+    /// trims, which stand for none, come on top; the kernel's
     /// [`solidcore::query::api_queries::area_samples`]): points of the faces' own surfaces
-    /// inside their trims, no mesh. Faces are record indices through `order`.
+    /// inside their trims, no mesh. Faces are record indices through `order`. The points of
+    /// `part` of the body, with where the next part starts.
     ///
     /// # Errors
     /// [`Error::Argument`] for a spacing that is not a length above zero, a `max` of zero or an
     /// `order` that does not list one of the body's faces; the kernel's error (a body without
     /// faces, cancellation, an unported step); the body is rolled back on error, refusal, cancel
     /// or panic.
-    pub fn area_samples(&self, order: &Order, spacing: f64, max: usize) -> Result<AreaSamples> {
+    pub fn area_samples(
+        &self,
+        order: &Order,
+        spacing: f64,
+        max: usize,
+        part: AreaPart,
+    ) -> Result<AreaSamples> {
         if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
             return Err(Error::Argument);
         }
@@ -4075,7 +4171,7 @@ impl Body {
                 .ok_or(Error::Argument)
         };
         let made = with_body("area_samples", self, |k, b| {
-            Ok(Ok(q::area_samples(k, b, spacing, max)?))
+            Ok(Ok(q::area_samples(k, b, spacing, max, part)?))
         })??;
         let mut unsampled = made
             .unsampled
@@ -4104,9 +4200,14 @@ impl Body {
             spacing: made.spacing,
             points,
             unsampled,
+            next: made.next,
         })
     }
 }
+
+/// A point's distance to the nearest face, and whether it lies in the material where that face
+/// tells it ([`Body::surface_distances`]).
+pub type DistanceAndSide = (f64, Option<bool>);
 
 /// A point of a face with the area of the face it stands for ([`Body::area_samples`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4124,10 +4225,12 @@ pub struct AreaSample {
 pub struct AreaSamples {
     /// The spacing the points were placed at: the one asked for, or coarser.
     pub spacing: f64,
-    /// The points, face by face in record order.
+    /// The points, a part's face by face in record order.
     pub points: Vec<AreaSample>,
     /// The record faces that gave no point (the kernel could not open, cut or evaluate them).
     pub unsampled: Vec<usize>,
+    /// Where the next part starts ([`AreaPart::from`]); `None` after the last one.
+    pub next: Option<AreaPlace>,
 }
 
 /// A body's topology in an [`Order`]'s indices ([`Body::adjacency`]).
@@ -5011,6 +5114,41 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// A wide witness zone still reaches a nearby wall at the origin. It must not
+    /// alter the region of a point well inside or well outside the box.
+    #[test]
+    fn witness_tolerances_apply_at_the_point_and_preserve_its_boundary_band() {
+        let b = make_box([0.0; 3], [4.0; 3]).unwrap();
+        let points = [
+            ([2.0; 3], 5e-4),
+            ([-1.0, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 2e-5),
+        ];
+        let locations = session::run("locate", |k| {
+            Ok(Some(locate_points_with_tolerances(k, &b.lock(), &points)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            locations[0],
+            Ok(Located::InRegion {
+                material: Some(true),
+                ..
+            })
+        ));
+        for i in [1, 3] {
+            assert!(matches!(
+                locations[i],
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(locations[2], Ok(Located::OnBoundary));
+    }
 
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.
@@ -6660,7 +6798,7 @@ pub(crate) mod tests {
         let size = [2.0, 3.0, 4.0];
         let b = make_box([0.0; 3], size).unwrap();
         let o = kernel_order(&b);
-        let s = b.area_samples(&o, 0.45, 1_000_000).unwrap();
+        let s = b.area_samples(&o, 0.45, 1_000_000, AreaPart::ALL).unwrap();
         assert_eq!(s.spacing, 0.45);
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
         assert_eq!(s.points.iter().filter(|p| p.area > 0.0).count(), 286);
@@ -6721,17 +6859,66 @@ pub(crate) mod tests {
         let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
         let o = kernel_order(&b);
         for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(b.area_samples(&o, spacing, 1000).is_err(), "{spacing}");
+            assert!(
+                b.area_samples(&o, spacing, 1000, AreaPart::ALL).is_err(),
+                "{spacing}"
+            );
         }
-        assert!(b.area_samples(&o, 0.5, 0).is_err());
+        assert!(b.area_samples(&o, 0.5, 0, AreaPart::ALL).is_err());
         // The smallest spacing there is starts at the one the points asked for allow.
-        let s = b.area_samples(&o, f64::MIN_POSITIVE, 1000).unwrap();
+        let s = b
+            .area_samples(&o, f64::MIN_POSITIVE, 1000, AreaPart::ALL)
+            .unwrap();
         assert!(
             s.points.iter().filter(|p| p.area > 0.0).count() <= 1000 && s.spacing > 0.1,
             "{} at {}",
             s.points.len(),
             s.spacing
         );
+    }
+
+    /// The points of a 2 × 3 × 4 box and of a cylinder come in parts as they come at once, in the
+    /// same order: a part of about 40 ends at the first strip after 40 points, so it holds less
+    /// than 40, a strip's (9 pieces at most, the box's 4 at 0.45) and the trims' of a face more.
+    #[test]
+    fn area_samples_in_parts_are_those_given_at_once() {
+        all_fixes();
+        let parts_of = |b: &Body, about: usize| -> Vec<AreaSamples> {
+            let (o, mut from, mut parts) = (kernel_order(b), AreaPlace::default(), Vec::new());
+            loop {
+                let made = b
+                    .area_samples(&o, 0.45, 1_000_000, AreaPart { from, about })
+                    .unwrap();
+                let next = made.next;
+                parts.push(made);
+                match next {
+                    Some(place) => from = place,
+                    None => return parts,
+                }
+            }
+        };
+        let cube = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let round = crate::make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+        for b in [&cube, &round] {
+            let whole = b
+                .area_samples(&kernel_order(b), 0.45, 1_000_000, AreaPart::ALL)
+                .unwrap();
+            assert_eq!(whole.next, None);
+            // a part of no points still goes on, a strip at a time
+            for about in [0, 40, 300] {
+                let parts = parts_of(b, about);
+                assert!(parts.len() > 1, "{about}: {} part(s)", parts.len());
+                let points: Vec<AreaSample> = parts.iter().flat_map(|p| p.points.clone()).collect();
+                assert_eq!(points, whole.points, "parts of about {about}");
+                assert!(parts
+                    .iter()
+                    .all(|p| p.spacing == whole.spacing && p.unsampled.is_empty()));
+            }
+        }
+        for part in parts_of(&cube, 40) {
+            let inside = part.points.iter().filter(|p| p.area > 0.0).count();
+            assert!(inside < 40 + 9, "{inside}");
+        }
     }
 
     /// An order that does not list one of the body's faces is refused: the answer would leave
@@ -6743,7 +6930,7 @@ pub(crate) mod tests {
         let mut o = kernel_order(&b);
         o.faces.pop();
         assert!(matches!(
-            b.area_samples(&o, 0.5, 1000),
+            b.area_samples(&o, 0.5, 1000, AreaPart::ALL),
             Err(Error::Argument)
         ));
     }
@@ -6756,7 +6943,8 @@ pub(crate) mod tests {
         let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
         let o = kernel_order(&b);
         let token = crate::cancel::CancelToken::after_polls(u64::MAX);
-        let s = crate::cancel::within(&token, || b.area_samples(&o, 0.1, 1_000_000)).unwrap();
+        let s = crate::cancel::within(&token, || b.area_samples(&o, 0.1, 1_000_000, AreaPart::ALL))
+            .unwrap();
         // a × b into ⌈a / 0.1⌉ × ⌈b / 0.1⌉ pieces, give or take one a side by rounding
         let inside = s.points.iter().filter(|p| p.area > 0.0).count();
         assert!(inside >= 2 * (20 * 30 + 20 * 40 + 30 * 40), "{inside}");
@@ -6782,7 +6970,7 @@ pub(crate) mod tests {
         let o = kernel_order(&body);
         let pi = std::f64::consts::PI;
         let wall_at = |h: f64| -> f64 {
-            let s = body.area_samples(&o, h, 1_000_000).unwrap();
+            let s = body.area_samples(&o, h, 1_000_000, AreaPart::ALL).unwrap();
             s.points
                 .iter()
                 .filter(|p| body.face_plane_normal(&o, p.face).unwrap().is_none())
@@ -6795,7 +6983,7 @@ pub(crate) mod tests {
         );
         assert!(fine <= 0.5 * coarse, "{coarse} at 0.9, {fine} at 0.45");
         let h = 0.45;
-        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        let s = body.area_samples(&o, h, 1_000_000, AreaPart::ALL).unwrap();
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
         let mut ends = [0.0; 2];
         for p in &s.points {
@@ -6835,7 +7023,7 @@ pub(crate) mod tests {
             .unwrap();
         let o = kernel_order(&body);
         let h = 0.3;
-        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        let s = body.area_samples(&o, h, 1_000_000, AreaPart::ALL).unwrap();
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
         let top: Vec<_> = s
             .points
@@ -6851,7 +7039,7 @@ pub(crate) mod tests {
         let want = 100.0 - 4.0 * std::f64::consts::PI;
         assert!((area - want).abs() <= h * 8.0, "{area} against {want}");
 
-        let few = body.area_samples(&o, h, 60).unwrap();
+        let few = body.area_samples(&o, h, 60, AreaPart::ALL).unwrap();
         assert!(few.spacing > h, "{}", few.spacing);
         let pieces = few.points.iter().filter(|p| p.area > 0.0).count();
         assert!(pieces <= 120, "{pieces}");

@@ -6226,7 +6226,9 @@ fn batch_reports_timings_and_profile() {
 /// A fake app on a loopback port that answers every request line with `answer(request)`. The
 /// shared state counts connections and records each request's method and command.
 #[allow(clippy::type_complexity)]
-fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+pub(crate) fn scripted_app(
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use std::io::{BufRead, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -6261,12 +6263,12 @@ fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (St
     (addr, seen)
 }
 
-fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
+pub(crate) fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
     use std::time::Duration;
     crate::backend::Waits { pending: Duration::from_millis(pending_ms), settle: Duration::from_millis(settle_ms), poll: Duration::from_millis(5) }
 }
 
-fn running() -> Value {
+pub(crate) fn running() -> Value {
     json!({"ok": false, "running": true, "error": "timeout: still running in the app"})
 }
 
@@ -8935,6 +8937,7 @@ fn batch_dry_run_refuses_commands_that_write_part_files() {
         ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
         ("component.save_part", json!({"component": "Plate"})),
         ("component.split_all", json!({})),
+        ("file.export_parts", json!({"folder": dir.path().to_string_lossy()})),
     ] {
         let step = json!({"command": command, "params": params});
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));
@@ -10955,8 +10958,55 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
 }
 
+/// Named checkpoints of a design that is not the one shown: the bookmark is that design's, and the
+/// same name in another design does not replace it.
+#[test]
+fn bridged_checkpoints_belong_to_the_design_they_name() {
+    solidcraft_engine_app::install();
+    use std::sync::{Arc, Mutex};
+    // The tab shown, and the designs each restore reached.
+    let shown = Arc::new(Mutex::new("shown".to_string()));
+    let restored = Arc::new(Mutex::new(Vec::<(Value, Value)>::new()));
+    // The design each checkpoint was taken in.
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (app, log, took) = (shown.clone(), restored.clone(), taken.clone());
+    let next = Mutex::new(0u64);
+    let (addr, _) = scripted_app(move |req| {
+        let target = req["params"]["document"].as_str().map_or_else(|| app.lock().unwrap().clone(), str::to_owned);
+        match (req["method"].as_str(), req["params"]["command"].as_str()) {
+            (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": target, "revision": 1}}),
+            (Some("engine.execute"), Some("edit.checkpoint")) => {
+                took.lock().unwrap().push(target.clone());
+                let mut next = next.lock().unwrap();
+                *next += 1;
+                json!({"ok": true, "result": {"checkpoint": *next}})
+            }
+            (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+                log.lock().unwrap().push((json!(target), req["params"]["params"]["checkpoint"].clone()));
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+
+    tool(&mut s, "checkpoint", json!({"document": "a", "name": "base"}));
+    let made = tool(&mut s, "checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(made["checkpoints"], json!([{"name": "base", "checkpoint": 2}]), "{made}");
+    *shown.lock().unwrap() = "other".to_string();
+    tool(&mut s, "restore_checkpoint", json!({"document": "a", "name": "base"}));
+    tool(&mut s, "restore_checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(*restored.lock().unwrap(), vec![(json!("a"), json!(1)), (json!("b"), json!(2))]);
+
+    // The temporary checkpoint a section view goes back to is that design's too.
+    taken.lock().unwrap().clear();
+    raw_tool(&mut s, "cross_section", json!({"document": "b", "plane": "XY"}));
+    assert_eq!(*taken.lock().unwrap(), vec!["b".to_string()]);
+}
+
 /// A window with two saved designs, A (`tabs[0]`) and B, each with a box made since. The second
-/// value is the front one. What replaces the design behind is refused, as the app refuses it.
+/// value is the front one. What replaces the design behind is refused, and what would replace one
+/// with unsaved changes opens a tab beside it, as in the app.
 type TwoSaved = std::sync::Arc<std::sync::Mutex<(Vec<Headless>, usize)>>;
 
 fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
@@ -10992,13 +11042,63 @@ fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
         let Some(on) = on else {
             return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
         };
+        if method == "engine.batch" && on != *front && params["commands"][0]["command"] == "file.new" {
+            return json!({"ok": false, "error": "not run: `file.new` requires the design tab to be active"});
+        }
+        // A batch that starts with a new design over unsaved work: it runs in a tab of its own, which
+        // stays when all of it ran.
+        if method == "engine.batch" && on == *front && params["commands"][0]["command"] == "file.new" && tabs[on].session.is_dirty() {
+            let kept = json!({"document_id": tabs[on].session.document_id, "name": tabs[on].session.doc.name});
+            let mut opened = Headless::new(app_session());
+            let mut results = Vec::new();
+            for (i, step) in params["commands"].as_array().unwrap().iter().enumerate() {
+                let mut step = step.clone();
+                if let Some(p) = step["params"].as_object_mut() {
+                    p.remove("new_tab");
+                }
+                match opened.call("engine.execute", step.clone()) {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        let failed = json!({"index": i, "command": step["command"], "error": error});
+                        return json!({"ok": true, "result": {"completed": i, "results": results, "failed": failed, "undone": i, "rolled_back": true}});
+                    }
+                }
+            }
+            let mut reply = json!({"completed": results.len(), "results": results, "undone": 0});
+            if params["discard"] == true {
+                reply["discarded"] = json!(true);
+            } else {
+                reply["document_id"] = json!(opened.session.document_id);
+                reply["kept_open"] = kept;
+                tabs.push(opened);
+                *front = tabs.len() - 1;
+            }
+            return json!({"ok": true, "result": reply});
+        }
         let replaces =
             matches!(command.as_str(), "file.revert_saved" | "doc.recover") || (command == "file.new" && params["params"]["new_tab"] != true);
-        if replaces && unnamed && tabs[on].session.is_dirty() {
+        if command == "file.revert_saved" && unnamed && tabs[on].session.is_dirty() {
             return json!({"ok": false, "error": format!("not run: `{command}` would drop the unsaved changes of the design in front")});
         }
         if replaces && on != *front {
             return json!({"ok": false, "error": format!("not run: `{command}` requires the design tab to be active")});
+        }
+        if replaces && on == *front && command != "file.revert_saved" && tabs[on].session.is_dirty() {
+            let left = &tabs[on].session;
+            let kept = json!({"document_id": left.document_id, "name": left.doc.name});
+            if let Some(p) = params["params"].as_object_mut() {
+                p.remove("new_tab");
+            }
+            let mut opened = Headless::new(app_session());
+            return match opened.call(method, params) {
+                Ok(mut reply) => {
+                    reply["kept_open"] = kept;
+                    tabs.push(opened);
+                    *front = tabs.len() - 1;
+                    json!({"ok": true, "result": reply})
+                }
+                Err(error) => json!({"ok": false, "error": error}),
+            };
         }
         if command == "document.close" {
             let closed = tabs.remove(on).session.document_id.clone();
@@ -11110,6 +11210,59 @@ fn a_clients_close_with_discard_closes_its_own_design() {
     assert_eq!(bodies_of(&app.0[0]), ["B", "B unsaved"], "{reply}");
 }
 
+/// A new design over unsaved work opens beside it (#42238). The steps after it and this client's later
+/// calls are for the new one, whichever design the user looks at by then, also where the client
+/// never said which design is its own. A batch taken back leaves the client in the old one, as it was.
+/// Where the client would have to take the steps back itself, the new design is not run (`refused`).
+#[test]
+fn a_clients_new_design_opens_beside_its_unsaved_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxed = |name: &str| json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": name}});
+    let new = json!({"command": "file.new", "params": {"new_tab": false}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    for (name, args, refused, made) in [
+        ("new_design", json!({"name": "Fresh"}), false, vec!["Later"]),
+        ("execute", new.clone(), false, vec!["Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")]}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "expect": {"bodies": 1}}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "delta": true, "rollback": false}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "dry_run": true}), false, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then"), bad]}), false, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then")], "dry_run": true, "expect": {"bodies": 1}}), true, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then")], "delta": true}), true, vec![]),
+        ("batch", json!({"commands": [boxed("Then"), new], "delta": true}), true, vec![]),
+        ("run_script", json!({"source": "doc.recover({id: '1-1'});"}), true, vec![]),
+    ] {
+        let stays = !made.is_empty();
+        for own in [true, false] {
+            let case = format!("{name} {args}, own: {own}");
+            let (addr, app) = two_saved_designs(dir.path());
+            let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+            let a = app.lock().unwrap().0[0].session.document_id.clone();
+            if own {
+                tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": a}}));
+            }
+            let reply = raw_tool(&mut s, name, args.clone());
+            assert_eq!(reply.to_string().contains("on its own first"), refused, "{case}: {reply}");
+            if stays {
+                assert_ne!(reply["result"]["isError"], true, "{case}: {reply}");
+                let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(body["document_id"], json!(app.lock().unwrap().0[2].session.document_id), "{case}: the reply names the new design");
+                assert_eq!(body["kept_open"]["document_id"], json!(a), "{case}: and the one left open");
+            }
+            // The user turns to B; a client that has a design of its own goes on in that one.
+            app.lock().unwrap().1 = if own || stays { 1 } else { 0 };
+            tool(&mut s, "execute", boxed("Later"));
+            let app = app.lock().unwrap();
+            let left = if stays { vec!["A", "A unsaved"] } else { vec!["A", "A unsaved", "Later"] };
+            assert_eq!(bodies_of(&app.0[0]), left, "{case}: {reply}");
+            assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{case}: {reply}");
+            assert_eq!(app.0.get(2).map(bodies_of).unwrap_or_default(), made, "{case}: {reply}");
+            assert_eq!(app.0.len(), if stays { 3 } else { 2 }, "{case}: {reply}");
+        }
+    }
+}
+
 /// A reverted or replaced design has another id. The call that did it, its way back and this
 /// client's later calls go on in it, whichever design the user looks at by then.
 #[test]
@@ -11121,9 +11274,6 @@ fn a_client_goes_on_in_its_design_after_reverting_it() {
     let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
     for (name, args, fails, bodies) in [
         ("execute", revert.clone(), false, vec!["A", "Later"]),
-        ("new_design", json!({"name": "Fresh"}), false, vec!["Later"]),
-        ("batch", json!({"commands": [{"command": "file.new", "params": {}}, boxed("Then")]}), false, vec!["Then", "Later"]),
-        ("batch", json!({"commands": [{"command": "file.new", "params": {}}, boxed("Then"), bad]}), true, vec!["A", "A unsaved", "Later"]),
         ("batch", json!({"commands": [revert, boxed("Then")]}), false, vec!["A", "Then", "Later"]),
         ("run_script", script(""), false, vec!["A", "Then", "Later"]),
         ("batch", json!({"commands": [revert, boxed("Then"), bad]}), true, vec!["A", "A unsaved", "Later"]),
@@ -11154,7 +11304,7 @@ fn a_client_goes_on_in_its_design_after_reverting_it() {
 #[test]
 fn a_batch_that_turns_to_a_design_names_it_for_the_steps_after() {
     let dir = tempfile::tempdir().unwrap();
-    for (command, bodies) in [("file.revert_saved", vec!["A", "Then"]), ("file.new", vec!["Then"])] {
+    for (command, bodies, made) in [("file.revert_saved", vec!["A", "Then"], None), ("file.new", vec!["A", "A unsaved"], Some(vec!["Then"]))] {
         let (addr, app) = two_saved_designs(dir.path());
         let a = app.lock().unwrap().0[0].session.document_id.clone();
         app.lock().unwrap().1 = 1;
@@ -11169,6 +11319,8 @@ fn a_batch_that_turns_to_a_design_names_it_for_the_steps_after() {
         let app = app.lock().unwrap();
         assert_eq!(bodies_of(&app.0[0]), bodies, "{command}: {reply}");
         assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{command}: {reply}");
+        let made = made.map(|made| made.iter().map(|b| b.to_string()).collect::<Vec<_>>());
+        assert_eq!(app.0.get(2).map(bodies_of), made, "{command}: a new design opens beside the unsaved one: {reply}");
     }
 }
 

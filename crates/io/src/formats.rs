@@ -393,6 +393,9 @@ static SDF_KIND: WriteKind = from_design(&["sdf"], "Sdf", "SDF", &[], &write::Fr
 /// A MuJoCo model of the assembly with its mesh files ([`crate::mjcf()`]). By name only: `.xml` is
 /// any XML, which an exporter plugin may claim.
 static MJCF_KIND: WriteKind = from_design(&["mjcf"], "Mjcf", "MJCF", &[], &write::FromDesign("mjcf (an assembly package; use file.export)"));
+/// The design's steps as OpenSCAD code ([`solidcraft_doc::write_openscad`]).
+static SCAD_KIND: WriteKind =
+    from_design(&["scad"], "Scad", "OpenSCAD", &["visible_only"], &write::FromDesign("scad (code of the design's steps; use file.export)"));
 
 static DESIGN: FormatSpec = FormatSpec {
     id: "design",
@@ -476,6 +479,16 @@ static MJCF: FormatSpec = FormatSpec {
     export: Some(ExportSpec { command: "file.export", format: Some("mjcf"), options: &[], scope: ExportScope::Design, lossless: false }),
 };
 
+static SCAD: FormatSpec = FormatSpec {
+    id: "scad",
+    label: "OpenSCAD code",
+    extensions: &["scad"],
+    role: Role::Artifact,
+    writes: &[&SCAD_KIND],
+    import: None,
+    export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Design, lossless: false }),
+};
+
 static DESIGN_JSON: FormatSpec = FormatSpec {
     id: "design-json",
     label: "Design as JSON",
@@ -546,6 +559,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &URDF,
     &SDF,
     &MJCF,
+    &SCAD,
     &DESIGN_JSON,
     &DXF_SKETCH,
     &VIEW_DXF,
