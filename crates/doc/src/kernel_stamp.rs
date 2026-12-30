@@ -6,6 +6,7 @@
 //! other, and saving it records the route it was saved under.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,20 +19,52 @@ use crate::{Feature, FeatureKind};
 /// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
 /// on their own.
 #[derive(Clone, Debug, Default)]
-pub struct RunsOn(Option<WorkKernel>);
+pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
+
+/// The kernel a design would run on and does not, as it can't build the design whole: the design
+/// runs on solidcore ([`RunsOn::solidcore_instead`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsteadOf {
+    /// The kernel's name.
+    pub kernel: &'static str,
+    /// The steps it can't build and solidcore builds, in the design's order.
+    pub steps: Vec<CantBuild>,
+}
+
+/// A step a kernel can't build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CantBuild {
+    pub feature: u64,
+    pub name: String,
+    /// The kernel's refusal.
+    pub why: String,
+}
 
 impl RunsOn {
     /// `kernel`, whatever the program is set to.
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
-        RunsOn(Some(kernel))
+        RunsOn(Some(kernel), None)
+    }
+
+    /// Solidcore alone, in the place of a kernel that can't build the design.
+    #[must_use]
+    pub fn solidcore_instead(of: InsteadOf) -> RunsOn {
+        RunsOn(Some(WorkKernel::solidcore()), Some(Arc::new(of)))
+    }
+
+    /// The kernel this design would run on and what it can't build; `None` where the design runs on
+    /// the kernel it is meant for.
+    #[must_use]
+    pub fn instead_of(&self) -> Option<&InsteadOf> {
+        self.1.as_deref()
     }
 
     /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
     /// as a linked design is, is built on the kernel of the design that asks for it.
     #[must_use]
     pub fn as_here() -> RunsOn {
-        RunsOn(work())
+        RunsOn(work(), None)
     }
 
     /// The kernel's name; `None` for the program's.
@@ -63,6 +96,14 @@ impl PartialEq for RunsOn {
 pub struct KernelKey {
     route: BTreeMap<String, String>,
     alone: bool,
+}
+
+impl DesignKernel {
+    /// Whether the design was built on `kernel` for everything the route names no other for.
+    #[must_use]
+    pub fn is_first(&self, kernel: &str) -> bool {
+        self.route.get("*").is_some_and(|first| first == kernel)
+    }
 }
 
 impl KernelKey {

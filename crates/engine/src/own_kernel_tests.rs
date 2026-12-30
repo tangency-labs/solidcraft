@@ -76,6 +76,79 @@ fn a_design_opened_from_one_on_another_kernel_is_not_held_to_it() {
     assert!(state.bodies.len() == 1 && state.bodies[0].body.held_body().is_none(), "solidcore's");
 }
 
+/// Where designs are to run on the probe, a design opens on it if it builds there whole, else whole on
+/// solidcore, and then says which steps the probe can't build. The probe makes boxes and no cylinder.
+/// The ways to open a design agree: a command, step by step, and a script's file.
+#[test]
+fn a_design_opens_on_the_designs_kernel_or_whole_on_solidcore() {
+    use solidcraft_kernel::held_kernel::with_for_designs;
+    let dir = tempfile::tempdir().unwrap();
+    let saved = |name: &str, commands: &[(&str, Value)]| {
+        let mut s = Session::default();
+        for (id, params) in commands {
+            run(&mut s, id, params.clone());
+        }
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        run(&mut s, "file.save", json!({"path": path}));
+        path
+    };
+    let post = ("solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    let block = saved("block.sc", &[("solid.box", a_block())]);
+    let both = saved("both.sc", &[("solid.box", a_block()), post.clone()]);
+    let ways: [(&str, fn(&str) -> Session); 3] = [
+        ("doc.open", |path| {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            s
+        }),
+        ("in steps", |path| {
+            let mut s = Session::default();
+            let steps = crate::OpenSteps::start(&json!({"path": path}), s.validation()).unwrap().unwrap();
+            steps.finish(&mut s).unwrap();
+            s
+        }),
+        ("a script's", |path| Session::opened_container_at(&std::fs::read(path).unwrap(), path, Default::default(), true).unwrap().0),
+    ];
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    for (way, open) in ways {
+        let s = open(&block);
+        assert_eq!((s.doc.runs_on.name(), not_the_probes(&s).len()), (None, 1), "{way}: no kernel is named for designs");
+        let s = with_for_designs(probe(), || open(&block));
+        assert_eq!((s.doc.runs_on.name(), s.doc.runs_on.instead_of()), (Some("probe"), None), "{way}");
+        assert_eq!((not_the_probes(&s), s.is_dirty()), (vec![], false), "{way}");
+        let mut s = with_for_designs(probe(), || open(&both));
+        let instead = s.doc.runs_on.instead_of().unwrap_or_else(|| panic!("{way}: {:?}", s.doc.runs_on));
+        let steps: Vec<(u64, bool)> = instead.steps.iter().map(|step| (step.feature, step.why.contains("probe"))).collect();
+        assert_eq!((s.doc.runs_on.name(), instead.kernel, steps), (Some("solidcore"), "probe", vec![(s.doc.features[1].id, true)]), "{way}");
+        assert_eq!((not_the_probes(&s), s.is_dirty()), (vec!["Block".to_owned(), "Post".to_owned()], false), "{way}: whole on solidcore");
+        run(&mut s, "solid.cylinder", json!({"base": [90, 0, 0], "radius": 5, "height": 10, "body_name": "Pin"}));
+        assert_eq!(not_the_probes(&s).len(), 3, "{way}: and stays there");
+    }
+}
+
+/// A design stays on the designs' kernel with a step that fails there if it was saved on it, or if the
+/// step fails on solidcore as well: the cylinder without a height does.
+#[test]
+fn a_step_that_fails_anyway_does_not_send_a_design_to_solidcore() {
+    use solidcraft_doc::kernel_stamp::DesignKernel;
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
+    let open = |doc: solidcraft_doc::Document| {
+        let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+        let s = solidcraft_kernel::held_kernel::with_for_designs(probe, || Session::opened_at(doc, None, None));
+        (s.doc.runs_on.name(), s.doc.runs_on.instead_of().is_some(), s.model.results.iter().filter(|r| r.error.is_some()).count())
+    };
+    assert_eq!(open((*from.doc).clone()), (Some("solidcore"), true, 0));
+    let mut there = (*from.doc).clone();
+    there.kernel = Some(DesignKernel { route: [("*".to_owned(), "probe".to_owned())].into(), ..Default::default() });
+    assert_eq!(open(there), (Some("probe"), false, 1), "saved on the probe");
+    let mut flat = (*from.doc).clone();
+    let solidcraft_doc::FeatureKind::Cylinder { height, .. } = &mut flat.features[1].kind else { panic!("a cylinder") };
+    *height = "0".into();
+    assert_eq!(open(flat), (Some("probe"), false, 1), "it fails on both");
+}
+
 /// Triangles are no kernel's, so a mesh comes in; the exact body Convert Mesh makes of it is
 /// solidcore's, and does not.
 #[cfg(feature = "mesh-convert")]

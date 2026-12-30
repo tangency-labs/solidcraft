@@ -4467,6 +4467,22 @@ impl Session {
         self.design_state = Arc::downgrade(&self.doc);
     }
 
+    /// The design just opened runs on `runs_on`: no change of it, so it stays saved and the revision
+    /// it was.
+    pub(crate) fn opened_on(&mut self, runs_on: solidcraft_doc::kernel_stamp::RunsOn) {
+        let (current, was) = (self.design_token_is_current(), self.doc.clone());
+        Arc::make_mut(&mut self.doc).runs_on = runs_on;
+        if Arc::ptr_eq(&self.saved, &was) {
+            self.saved = self.doc.clone();
+        }
+        if let Some((_, named)) = self.names_in_file.as_mut().filter(|(_, named)| Arc::ptr_eq(named, &was)) {
+            *named = self.doc.clone();
+        }
+        if current {
+            self.follow_design_token();
+        }
+    }
+
     fn commit_design_token(&mut self) {
         if !self.design_token_is_current() {
             self.design_revision = solidcraft_doc::ids::new_design_revision();

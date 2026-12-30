@@ -415,6 +415,7 @@ mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
+mod open_on_kernel;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;

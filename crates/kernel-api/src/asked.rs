@@ -31,7 +31,11 @@ static OFFERED: RwLock<Vec<Arc<dyn HeldKernel>>> = RwLock::new(Vec::new());
 #[allow(clippy::type_complexity)]
 static START: RwLock<Option<(Vec<Arc<dyn HeldKernel>>, Route)>> = RwLock::new(None);
 
+/// The kernel designs run on, each held to it alone ([`set_for_designs`]).
+static DESIGNS: RwLock<Option<Arc<dyn HeldKernel>>> = RwLock::new(None);
+
 thread_local! {
+    static SCOPED_DESIGNS: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
     static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
@@ -245,6 +249,36 @@ pub fn install(kernels: Vec<Arc<dyn HeldKernel>>, route: Route) {
 /// in the list.
 pub fn offer(kernels: Vec<Arc<dyn HeldKernel>>) {
     *OFFERED.write().unwrap_or_else(PoisonError::into_inner) = kernels;
+}
+
+/// Sets the kernel a design runs on, alone ([`WorkKernel::run`]), when it opens and can be built on
+/// it whole ([`for_designs`]). The composition root calls this once, at start. No build we ship does:
+/// every design then runs on the program's kernels, as ever.
+pub fn set_for_designs(kernel: Option<Arc<dyn HeldKernel>>) {
+    *DESIGNS.write().unwrap_or_else(PoisonError::into_inner) = kernel;
+}
+
+/// The kernel a design is to run on alone: the one [`with_for_designs`] set on this thread, else the
+/// program's ([`set_for_designs`]). `None` where designs run on the program's route.
+pub fn for_designs() -> Option<WorkKernel> {
+    if let Some(scoped) = SCOPED_DESIGNS.with(|d| d.borrow().clone()) {
+        return Some(scoped);
+    }
+    DESIGNS.read().unwrap_or_else(PoisonError::into_inner).clone().map(WorkKernel::only)
+}
+
+/// `f` run with designs opened on this thread to run on `kernel`, whatever the program's: for a test.
+/// The thread's earlier choice comes back after, even when `f` panics.
+pub fn with_for_designs<R>(kernel: Arc<dyn HeldKernel>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<WorkKernel>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SCOPED_DESIGNS.with(|d| *d.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(SCOPED_DESIGNS.with(|d| d.borrow_mut().replace(WorkKernel::only(kernel))));
+    f()
 }
 
 /// The names of the kernels the program may be switched to ([`offer`]), solidcore not among
@@ -797,6 +831,21 @@ mod tests {
         install(vec![Arc::new(Named("alt"))], Route::parse("fillet=alt").0);
         assert_eq!(route_for_a_cache().as_deref(), Some("route:fillet=alt"));
         install(Vec::new(), Route::default());
+    }
+
+    /// Designs run on the program's kernels until one is named for them; a thread's own choice stands
+    /// before it, and goes when its work ends.
+    #[test]
+    fn designs_have_a_kernel_of_their_own_once_one_is_named() {
+        let _routing = routing();
+        let name = || for_designs().map(|k| k.name());
+        assert_eq!(name(), None);
+        with_for_designs(Arc::new(Named("mine")), || assert_eq!(name(), Some("mine")));
+        set_for_designs(Some(Arc::new(Named("alt"))));
+        with_for_designs(Arc::new(Named("mine")), || assert_eq!(name(), Some("mine")));
+        assert_eq!((name(), first()), (Some("alt"), None), "the program's route is as it was");
+        set_for_designs(None);
+        assert_eq!(name(), None);
     }
 
     /// Switching the program inside a piece of work switches the program, not the work, and the

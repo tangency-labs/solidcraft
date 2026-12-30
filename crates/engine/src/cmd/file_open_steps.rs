@@ -8,8 +8,11 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use solidcraft_doc::kernel_stamp::{CantBuild, RunsOn};
 use solidcraft_doc::{Document, FeatureKind, Model, Visibility};
+use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
 
+use super::super::open_on_kernel::{failing, instead};
 use super::{OpenChecks, OpenedEvaluation, opened_design, read_design};
 use crate::params::bool_;
 use crate::{Result, Session};
@@ -53,13 +56,59 @@ pub struct OpenSteps {
     /// The file's own model where a kept one is taken: it says how the design's pieces were named
     /// ([`super::super::piece_names`]). The kept one doesn't: the build that kept it may have guessed.
     names: Option<solidcraft_doc::SavedModel>,
+    /// What to read the design with again, on solidcore, if the designs' own kernel can't build it
+    /// ([`super::super::open_on_kernel`]). `None` where it stays on the kernel it is on.
+    again: Option<(Value, solidcraft_kernel::Validation)>,
+    /// The design as that kernel builds it, the kernel's name and the steps it can't build, while
+    /// solidcore builds the design.
+    there: Option<(Box<OpenSteps>, &'static str, Vec<CantBuild>)>,
 }
 
 impl OpenSteps {
     /// Read the design file `doc.open` would open with parameters `p`, without evaluating it.
     /// `None` when `p` names a file `doc.open` reads in another way (a CAD, mesh or drawing file,
     /// or a point cloud), or asks for something only those take: run `doc.open` for it.
+    ///
+    /// The design is evaluated on the kernel designs run on, and again on solidcore where that one
+    /// can't build it, as `doc.open` does it.
     pub fn start(p: &Value, validation: solidcraft_kernel::Validation) -> Result<Option<OpenSteps>> {
+        let Some(kernel) = for_designs() else { return Self::start_on(p, validation, RunsOn::default()) };
+        let name = kernel.name();
+        let mut steps = Self::start_on(p, validation, RunsOn::only(kernel))?;
+        if let Some(steps) = steps.as_mut().filter(|steps| !steps.doc.kernel.as_ref().is_some_and(|saved| saved.is_first(name))) {
+            steps.again = Some((p.clone(), validation));
+            steps.settle_kernel()?;
+        }
+        Ok(steps)
+    }
+
+    fn start_on(p: &Value, validation: solidcraft_kernel::Validation, on: RunsOn) -> Result<Option<OpenSteps>> {
+        on.clone().run(|| Self::read_on(p, validation, on))
+    }
+
+    /// Once every feature is evaluated: where some fail on the designs' own kernel, the design is read
+    /// again to be evaluated on solidcore; once it is, the one of the two that stays is this one.
+    fn settle_kernel(&mut self) -> Result<()> {
+        while self.done() {
+            if let Some((mut there, kernel, steps)) = self.there.take() {
+                let mut runs_on = self.doc.runs_on.clone();
+                if instead(&self.model, &mut runs_on, kernel, steps) {
+                    Arc::make_mut(&mut self.doc).runs_on = runs_on;
+                } else {
+                    std::mem::swap(self, &mut *there);
+                }
+                return Ok(());
+            }
+            let Some((p, validation)) = self.again.take() else { return Ok(()) };
+            let steps = failing(&self.model);
+            let Some(kernel) = self.doc.runs_on.name().filter(|_| !steps.is_empty()) else { return Ok(()) };
+            let Some(here) = Self::start_on(&p, validation, RunsOn::only(WorkKernel::solidcore()))? else { return Ok(()) };
+            self.there = Some((Box::new(std::mem::replace(self, here)), kernel, steps));
+        }
+        Ok(())
+    }
+
+    fn read_on(p: &Value, validation: solidcraft_kernel::Validation, on: RunsOn) -> Result<Option<OpenSteps>> {
         let Some(path) = p.get("path").and_then(Value::as_str) else { return Ok(None) };
         let other = solidcraft_io::is_step_path(path)
             || solidcraft_io::is_mesh_path(path)
@@ -77,6 +126,7 @@ impl OpenSteps {
         let (mut file, mut unread) = read_design(&mut Session::default(), path, verify, true)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
+        doc.runs_on = on;
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
@@ -160,6 +210,8 @@ impl OpenSteps {
             taken,
             kept_stale,
             names,
+            again: None,
+            there: None,
         };
         Ok(Some(steps))
     }
@@ -211,12 +263,24 @@ impl OpenSteps {
         self.next += 1;
         Arc::make_mut(&mut self.doc).marker = Some(self.next);
         self.model.evaluate(&self.doc);
+        if let Err(e) = self.settle_kernel() {
+            // Read a moment ago, the file can't be read now: the design stays on the kernel it is on.
+            log::warn!("{}: not opened on solidcore: {e}", self.path);
+        }
         !self.done()
     }
 
     /// Put the design in `s`'s place as `doc.open` does, and answer as it does. Features not
     /// yet evaluated are evaluated now.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        while self.again.is_some() || self.there.is_some() {
+            self.step();
+        }
+        let runs_on = self.doc.runs_on.clone();
+        runs_on.run(|| self.place(s))
+    }
+
+    fn place(mut self, s: &mut Session) -> Result<Value> {
         Arc::make_mut(&mut self.doc).marker = self.marker;
         // The results so far hold another mode's checks: evaluated again, as `Session::opened` would.
         if self.model.validation() != s.validation() {
