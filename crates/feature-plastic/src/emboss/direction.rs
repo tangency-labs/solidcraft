@@ -169,11 +169,12 @@ pub fn deboss_goes_through(body: &Body, made: &Body, faces: &[(usize, Vec3)], de
                         convex == c && (sunk - r).abs() < tol && (*at - *centre).length() < tol
                     }
                     // Any other face: the line up from a point of the floor meets it at the depth,
-                    // squarely. Its offset is a fit, so neither is held to the body's tolerance.
+                    // squarely. Its offset is a fit, so neither is held to the body's tolerance. Of the
+                    // line's meetings the one nearest that depth counts, not the face's far side.
                     (FaceKind::Other, _) => {
                         let p = made.point_inside_face(f)?;
                         let Some(n) = made.face_normal_at(f, p)? else { continue };
-                        let Some(hit) = body.face_line_hit(*face, p, n)? else { continue };
+                        let Some(hit) = body.face_line_hit(*face, p + n * depth, n)? else { continue };
                         ((hit - p).dot(n) - depth).abs() < depth * 0.01 && body.face_normal_at(*face, hit)?.is_some_and(|up| up.dot(n) > 0.999)
                     }
                     _ => false,
