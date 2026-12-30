@@ -74,8 +74,10 @@ pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
     if !all_clearance && let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind {
         opts.clearance = false;
         opts.clearance_diameter = None;
+        opts.clearance_follows = None;
         opts.head = 0;
         opts.head_filled = None;
+        opts.recess_record = None;
     }
     d.editing = None;
     d.inputs.clear();
@@ -105,8 +107,21 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
     let Some(opened) = d.extra.get(OPENED) else { return Ok(edited) };
     let edited = hole_params(&edited)?;
     let (Some(opened), Some(edited)) = (opened.as_object(), edited.as_object()) else { return Err("the hole's fields are not a map".into()) };
-    let changed: Vec<(&String, Option<&Value>)> =
-        opened.keys().chain(edited.keys()).filter(|key| opened.get(*key) != edited.get(*key)).map(|key| (key, edited.get(key))).collect();
+    // A bolt the first hole follows as a text parameter is sent written out once a screw head is
+    // chosen (#36051): that is no new bolt size, and each hole keeps its own (below).
+    let written_out = match &d.kind {
+        crate::dialogs::Kind::Hole { opts, .. } => opts.clearance_follows.as_ref().is_some_and(|(given, size)| {
+            opened.get("clearance").and_then(Value::as_str) == Some(given.as_str())
+                && edited.get("clearance").and_then(Value::as_str) == Some(size.as_str())
+        }),
+        _ => false,
+    };
+    let changed: Vec<(&String, Option<&Value>)> = opened
+        .keys()
+        .chain(edited.keys())
+        .filter(|key| opened.get(*key) != edited.get(*key) && !(written_out && key.as_str() == "clearance"))
+        .map(|key| (key, edited.get(key)))
+        .collect();
     let ids: Vec<u64> = d
         .extra
         .get(FOLDER)
@@ -149,6 +164,25 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         };
         if params.get("head").and_then(Value::as_str).is_some_and(|head| !fits(head)) {
             params.remove("head");
+        }
+        // A head sizes its recess for the bolt as it is now (#36051): a hole that follows a text
+        // parameter takes the size it comes to, written out, as the dialog sends it for one hole.
+        if params.contains_key("head")
+            && let Some(bolt) = params.get("clearance").and_then(Value::as_str)
+            && !solidcraft_engine::doc::hole_clearance::is_written_size(bolt)
+        {
+            let doc = &app.session.doc;
+            let now = doc
+                .hole_bolt_size(bolt, &doc.param_values().0)
+                .ok()
+                .and_then(|now| solidcraft_engine::doc::hole_clearance::clearance_size_name(&now));
+            let now = now.ok_or_else(|| format!("`{bolt}` comes to no bolt size from M1.6 to M64, so no screw head can size the recess"))?;
+            params.insert("clearance".into(), json!(now));
+        }
+        // A modelled thread sets its own wall and takes no allowance, as the dialog leaves it out
+        // for one such hole: the folder's allowance goes to the others.
+        if params.get("modeled").and_then(Value::as_bool) == Some(true) && params.contains_key("thread") {
+            params.remove("allowance");
         }
         out.push((cmd, redefine));
     }

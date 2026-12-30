@@ -160,9 +160,10 @@ impl From<&HiddenBody> for HiddenBodyParam {
 }
 
 impl SnapshotParams {
-    pub fn settings(&self) -> ViewSettings {
+    /// The view's settings, looking along `view`: what its `view` names in the design.
+    pub fn settings(&self, view: ViewDirection) -> ViewSettings {
         ViewSettings {
-            view: self.view.0,
+            view,
             scale: self.scale.map(|s| s.0),
             visual_style: self.visual_style.0,
             reference_style: self.reference_style.0,
@@ -176,10 +177,35 @@ impl SnapshotParams {
 // Each parameter type below reads as the type it wraps, so the contract accepts exactly what the
 // view's settings do; it is there for its schema.
 
-/// Which way the view looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
-#[serde(transparent)]
-pub struct ViewParam(pub ViewDirection);
+/// Which way the view looks: a direction of its own, or the one a named view of the design has.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewParam {
+    Toward(ViewDirection),
+    /// The name of one of the design's named views, as `view.save` keeps them.
+    Saved(String),
+}
+
+impl Default for ViewParam {
+    fn default() -> Self {
+        ViewParam::Toward(ViewDirection::default())
+    }
+}
+
+impl<'de> Deserialize<'de> for ViewParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ViewParam, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Saved {
+            saved: String,
+        }
+        let value = Value::deserialize(d)?;
+        if let Ok(Saved { saved }) = Saved::deserialize(&value) {
+            return Ok(ViewParam::Saved(saved));
+        }
+        let direction = ViewDirection::deserialize(value).map_err(|e| serde::de::Error::custom(format!("{e}, or {{saved: a named view's name}}")))?;
+        Ok(ViewParam::Toward(direction))
+    }
+}
 
 impl JsonSchema for ViewParam {
     fn schema_name() -> Cow<'static, str> {
@@ -189,10 +215,11 @@ impl JsonSchema for ViewParam {
         let names: Vec<Value> = NamedView::ALL.iter().filter_map(|v| serde_json::to_value(v).ok()).chain([json!("iso")]).collect();
         let vector = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         json_schema!({
-            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given).",
+            "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given); or {saved}: the way the design's named view of that name looks now, without its zoom or perspective.",
             "anyOf": [
                 {"type": "string", "enum": names},
-                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false}
+                {"type": "object", "properties": {"direction": vector, "up": vector, "origin": vector}, "required": ["direction", "up"], "additionalProperties": false},
+                {"type": "object", "properties": {"saved": {"type": "string"}}, "required": ["saved"], "additionalProperties": false}
             ]
         })
     }
@@ -690,6 +717,11 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
+    /// Resolve once: a full section view's cutting line turned about its middle to lie horizontal or
+    /// vertical on the sheet, or moved across itself through its parent's centre, saving only `line`.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "LineAlignment")]
+    pub line_align: Option<LineAlignment>,
     /// Hatch thin faces in this section view instead of painting them solid. Not available for offset sections.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -754,6 +786,10 @@ pub struct LabelSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub show_letter: Option<bool>,
+    /// A section view's only: its cutting line on its parent, arrows and letters with it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub show_cutting_line: Option<bool>,
     /// Its scale, shown when it isn't its sheet's.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -777,6 +813,9 @@ pub struct LabelResult {
     pub scale_words: String,
     pub name: String,
     pub show_letter: bool,
+    /// Whether its cutting line is drawn on its parent; left out for a view that isn't a section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cutting_line: Option<bool>,
     pub show_scale: bool,
     pub shown: bool,
     /// From the view's centre; none: above the view.
@@ -1333,6 +1372,18 @@ pub struct FlatParams {
     pub align: Option<FlatAlignment>,
 }
 
+/// Where `drawing.view.edit`'s `line_align` puts a full section view's cutting line (#33230).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LineAlignment {
+    /// Horizontal on the sheet, turned about its middle.
+    Horizontal,
+    /// Vertical on the sheet, turned about its middle.
+    Vertical,
+    /// Through its parent view's centre, in the direction it has.
+    ParentCentre,
+}
+
 /// A flat view's resolve-once alignment. No flat reference is saved.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -1696,7 +1747,8 @@ pub struct ExtentsResult {
     /// placeholder's.
     pub status: &'static str,
     /// `display_mesh`, `flat_pattern` or `cut_faces`; with a placeholder, why: `past_walk_limit`,
-    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut` or `no_cut_faces`.
+    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut`, `no_cut_faces`
+    /// or `tessellation_failed`.
     pub provenance: &'static str,
 }
 

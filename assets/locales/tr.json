@@ -6854,7 +6854,6 @@
   "sketch_text.italic": "İtalik",
   "sketch_text.loading_fonts": "Yüklü yazı tipleri aranıyor…",
   "sketch_text.new_line_hint": "Shift+Enter yeni bir satır başlatır; Enter metni bitirir.",
-  "sketch_text.no_bold": "Yerleşik yazı tipinin kalın biçimi yok: yüklü bir yazı tipi seçin",
   "sketch_text.on_path": "Metin eğrisini izler: konumunu eğri belirler",
   "sketch_text.path_clear": "Metni eğriden ayır",
   "sketch_text.path_hint": "Metnin izleyeceği eskiz eğrisi: önce buraya, ardından eğriye tıklayın",

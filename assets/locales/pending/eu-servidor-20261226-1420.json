@@ -1,0 +1,29 @@
+{
+  "eu": {
+    "cmd.annotation.zone": "Ikuskatu tolerantzia-eremua",
+    "cmd.form.prototype.cage_check": "Egiaztatu Form kaiola",
+    "cut_face.name": "Ebaki-aurpegia",
+    "cut_face.no_model_face": "Hau ebakiduraren ebaki-aurpegia da, ez gorputzaren aurpegia. Hautatu gorputzaren beraren aurpegi bat.",
+    "cut_face.of_body": "{body} gorputzaren ebaki-aurpegia",
+    "diagnostic.edge_between_faces": "{first} eta {second} elkartzen diren ertza",
+    "diagnostic.edge_deleted_source": "ezabatutako eginbide baten ertza",
+    "diagnostic.edge_face_base": "{feature} eginbidearen oinarri-aurpegia",
+    "diagnostic.edge_face_bottom": "{feature} eginbidearen beheko aurpegia",
+    "diagnostic.edge_face_end": "{feature} eginbidearen amaierako aurpegia",
+    "diagnostic.edge_face_side": "{feature} eginbidearen alboko aurpegia",
+    "diagnostic.edge_face_start": "{feature} eginbidearen hasierako aurpegia",
+    "diagnostic.edge_face_top": "{feature} eginbidearen goiko aurpegia",
+    "diagnostic.edge_made_by": "{features} eginbideek egindako ertza",
+    "diagnostic.edge_picked": "hautatutako ertz bat",
+    "forms.cage_check.free_edges": "Ertz askeak: {count}, ertz irekiak: {rims}",
+    "forms.cage_check.help": "Markatzen du kaiola non den irregularra, hau da, azala non izan ohi den uhindua: izar-puntuak, lau ertz ez diren kopuru batean elkartzen diren lekuak (hiru baino gehiago ertz irekian); lau alde ez dituzten aurpegiak; Form fintzen bada, T-puntuak, hau da, ertz bat aurpegi baten alboan amaitzen den lekuak; eta ertz askeak, hau da, ertz irekiak. Markak zure edizioei jarraitzen die. Hautatu botoiak mota bereko guztiak hautatzen ditu.",
+    "forms.cage_check.hide": "Ezkutatu kaiola-egiaztapena",
+    "forms.cage_check.n_gons": "Lau alde ez dituzten aurpegiak: {count}",
+    "forms.cage_check.select": "Hautatu",
+    "forms.cage_check.star_points": "Izar-puntuak: {count}",
+    "forms.cage_check.t_points": "T-puntuak: {count}",
+    "status.selected.cut_face_one": "{count} ebaki-aurpegi",
+    "status.selected.cut_face_other": "{count} ebaki-aurpegi",
+    "ui.named_selection_skipped": "{name}: gordetako elementuak ez dira hautatu, ezin baitira diseinuan aurkitu: {count}."
+  }
+}
