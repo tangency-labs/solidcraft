@@ -5020,6 +5020,7 @@ fn hostile_params_never_panic() {
         "terminator",
         "text",
         "thickness",
+        "thread_symbols",
         "through",
         "through_all",
         "tip_corner",

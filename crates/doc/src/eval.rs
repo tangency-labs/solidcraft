@@ -5932,6 +5932,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(places) = copy_places::kept_apart(doc, vals, f) {
         ("copy places", places).hash(&mut h);
     }
+    // A modelled thread only listed, for a view that draws it as a symbol, is another result.
+    if doc.threads_as_symbols && matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }) {
+        "threads-as-symbols".hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
@@ -40811,7 +40815,7 @@ fn hole_threads(
     // pattern makes. Every spot is planned on the uncut model first; a spot that cannot be
     // planned, or tools that meet, leave the spots to the one-by-one loop below.
     let collecting = collect.is_some();
-    if *modeled && (collecting || spots.len() > 1) {
+    if *modeled && !doc.threads_as_symbols && (collecting || spots.len() > 1) {
         let mut own = TapBatch::default();
         let into: &mut TapBatch = match collect {
             Some(caller) => caller,
@@ -40845,6 +40849,9 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls, reach, leaves).and_then(|t| match t {
+            Tapped::Cut(on) if doc.threads_as_symbols => {
+                on.iter().try_for_each(|o| thread::list_as_symbol(st, o, (crate::thread_forms::ThreadTip::None, None, None), false).map(|_| ()))
+            }
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
                 thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;
@@ -40895,7 +40902,7 @@ fn hole_threads_copies(
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
     let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
-    if modeled && axes.len() > 1 {
+    if modeled && !doc.threads_as_symbols && axes.len() > 1 {
         let mut batch = TapBatch::default();
         for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
             if let Some((_, d)) = on.first() {
