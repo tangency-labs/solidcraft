@@ -27,7 +27,7 @@ const END: Blocks = &[&["ui.show", "ui.hide", "ui.delete"]];
 
 const SELECT: Blocks = &[
     &["select.set", "select.same_look"],
-    &["select.boundary", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
+    &["select.boundary", "select.tangent_faces", "select.region", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
     &["select.invert", "ui.clear"],
     &["named_selection.save"],
 ];
