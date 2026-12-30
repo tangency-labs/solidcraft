@@ -3020,9 +3020,20 @@ fn component_level(
     let start_open = rows_start_open(app);
     let searching = app.tree.search.on();
     let at = parent_path.unwrap_or(&[]);
+    // The last row but for the dragged ones, which take no drop: nothing else of the level comes after it, so
+    // it takes a drop after it as well (#44529).
+    let dragged = egui::DragAndDrop::payload::<Dragged>(rows.ui().ctx());
+    let stays = |row: &cache::ComponentRow| {
+        dragged.as_ref().is_none_or(|d| {
+            !d.ids.contains(&match row {
+                cache::ComponentRow::Placement(path) => node_id(&occurrence_key(path)),
+                cache::ComponentRow::Group(g) => node_id(&g.key),
+            })
+        })
+    };
+    let end = level.iter().rposition(stays);
     for (i, row) in level.iter().enumerate() {
-        // Nothing of the level comes after it, so it takes a drop after it as well (#44529).
-        let last = i + 1 == level.len();
+        let last = end == Some(i);
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
                 occurrence_rows(app, rows, parent_comp, child_path, depth, holder, last, top, acts, cache);

@@ -1076,9 +1076,16 @@ fn dragging_an_occurrence_row_onto_the_bottom_of_the_last_sibling_puts_it_last()
     assert!(row(&format!("{holder_at}/{f}")).y < row(&format!("{holder_at}/{d}")).y, "the rows follow the saved order");
     let parent = |h: &Harness, id: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == id).unwrap().parent;
     assert!([d, e, f].iter().all(|id| parent(&h, *id) == holder) && [a, b].iter().all(|id| parent(&h, *id) == 0), "none moved into another");
+    // With the last row among the dragged ones, the last row that stays takes them after it.
+    let c = add(&mut h, 0, "C");
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![a] }, Sel::Occurrence { path: vec![c] }]})).unwrap();
+    h.settle();
+    drag(&mut h, &a.to_string(), &b.to_string());
+    assert_eq!(h.app.session.doc.browser_order["0/components"], entries(&[holder_at, b, a, c]));
+    assert!([a, b, c].iter().all(|id| parent(&h, *id) == 0), "none moved into another");
     // Not the last one: its bottom still takes the placement in.
-    drag(&mut h, &b.to_string(), &a.to_string());
-    assert_ne!(parent(&h, b), 0);
+    drag(&mut h, &holder_at.to_string(), &b.to_string());
+    assert_ne!(parent(&h, holder_at), 0);
 }
 
 #[test]
