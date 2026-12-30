@@ -311,7 +311,7 @@ fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) ->
     let then = |f: u32| {
         let f = f as usize;
         let info = faces.info.get(f)?;
-        info.edge_former.as_deref().or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+        info.edge_former.as_deref().or(info.lent.as_deref()).or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
     };
     let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
     let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
@@ -4905,8 +4905,8 @@ impl<'a> FaceNameLookup<'a> {
             }
 
             if let Some(info) = names.info.get(i) {
-                if let Some(former) = info.former.as_deref() {
-                    push_unique(by_exact.entry(Cow::Borrowed(former)).or_default(), i);
+                for then in info.former.iter().chain(&info.lent) {
+                    push_unique(by_exact.entry(Cow::Borrowed(then.as_str())).or_default(), i);
                 }
                 for synonym in &info.synonyms {
                     push_unique(by_exact.entry(Cow::Borrowed(synonym.as_str())).or_default(), i);

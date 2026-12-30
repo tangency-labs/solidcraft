@@ -23761,18 +23761,15 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
     id
 }
 
-fn twin_names(doc: &Document, body: &str) -> Vec<String> {
-    let m = cold_model(doc);
-    let st = m.state();
-    st.body(body).map(|b| (*crate::naming::face_names(b)).clone()).unwrap_or_default()
-}
-
-/// The names builds before gave the faces of `body` where they are not its names now, by face: each
-/// face's former name and its former name for edges.
-fn twin_formers(doc: &Document, body: &str) -> Vec<(Option<String>, Option<String>)> {
-    let m = cold_model(doc);
-    let st = m.state();
-    st.body(body).map(|b| crate::naming::names(b).info.iter().map(|i| (i.former.clone(), i.edge_former.clone())).collect()).unwrap_or_default()
+/// What the faces of each body of `model` answer to besides their names, by body and face: the
+/// names builds before gave a face (its former name, its former name for edges, and the name another
+/// body lent it, `history_names::FaceInfo`).
+fn twin_formers(model: &Model) -> Vec<(String, Vec<[Option<String>; 3]>)> {
+    let st = model.state();
+    let formers = |b: &ModelBody| -> Vec<[Option<String>; 3]> {
+        crate::naming::names(b).info.iter().map(|i| [i.former.clone(), i.edge_former.clone(), i.lent.clone()]).collect()
+    };
+    st.bodies.iter().map(|b| (b.name.clone(), formers(b))).collect()
 }
 
 fn twin_edge(doc: &Document, p: Vec3) -> String {
@@ -23906,17 +23903,28 @@ fn twin_notes(model: &Model) -> TwinNotes {
 struct TwinFresh {
     notes: TwinNotes,
     snapshot: EvalSnapshot,
+    formers: Vec<(String, Vec<[Option<String>; 3]>)>,
 }
 
 impl TwinFresh {
     fn of(d: &Document) -> TwinFresh {
         let cold = cold_model(d);
-        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold), formers: twin_formers(&cold) }
     }
 
     /// The face names of the body `body`.
     fn names(&self, body: &str) -> &[String] {
         self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// What the faces of the body `body` answer to besides their names ([`twin_formers`]).
+    fn formers(&self, body: &str) -> &[[Option<String>; 3]] {
+        self.formers.iter().find(|b| b.0 == body).map(|b| b.1.as_slice()).unwrap_or_default()
+    }
+
+    /// `model`'s faces answer to what the fresh evaluation's do besides their names.
+    fn same_formers(&self, label: &str, model: &Model) {
+        assert_eq!(twin_formers(model), self.formers, "{label}: the kept model's former names differ from a fresh evaluation's");
     }
 
     /// `model` is the one the fresh evaluation made, notes and errors included.
@@ -23949,17 +23957,19 @@ fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_chang
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
+    let bare = TwinFresh::of(&bare);
     assert!(!start.names("Screw").is_empty(), "the screw has named faces");
-    assert_eq!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name none of the thread's faces");
+    assert_eq!(start.names("Screw"), bare.names("Screw"), "the twins name none of the thread's faces");
     assert_eq!(start.names("Screw"), swapped.names("Screw"), "nor does their order");
-    let formers = twin_formers(&g.doc, "Screw");
-    assert_ne!(formers, twin_formers(&bare, "Screw"), "the twins give the thread's faces former names");
-    assert_ne!(formers, twin_formers(&swapped_doc, "Screw"), "the order of the twins is what gives them");
+    assert_ne!(start.formers("Screw"), bare.formers("Screw"), "the twins give the thread's faces former names");
+    assert_ne!(start.formers("Screw"), swapped.formers("Screw"), "the order of the twins is what gives them");
 
+    // Each model kept answers to the former names a fresh evaluation gives, too.
     let mut model = Model::new();
     let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
         model.evaluate(d);
         fresh.same(label, model);
+        fresh.same_formers(label, model);
     };
     step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));

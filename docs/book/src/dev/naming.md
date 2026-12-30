@@ -105,8 +105,9 @@ Where the feature's history names its other faces, such a face is named after th
 on of the bodies the feature made it from (the body it changes, its targets and tools), never
 after another body that stands in the same place: a body built the same way as another there
 would take that body's names, and lose the references on them when that body is deleted. Builds
-before named it after any body it lay on, so it also answers to the name it had then, as a former
-name, while that body is there: a reference a design saved then holds still finds it.
+before named it after any body it lay on, so it also answers to the name it had then while that
+body is there (`FaceInfo::lent`), and so do a blend of one of its edges and a shell's inner wall
+over it, written with that name: a reference a design saved then holds still finds its face.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean.

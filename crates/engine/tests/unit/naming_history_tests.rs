@@ -1107,34 +1107,65 @@ fn a_body_built_where_another_stands_names_its_faces_after_its_own_features() {
 
 /// #44164: `twin-rim-chamfer-0.76.0.sc`, saved by SolidCraft 0.76.0, is `Twin` and `Part` of the test
 /// above in the same place, with a 0.3 chamfer on the outer top edge of `Part`'s rim, picked on its
-/// four straight pieces (the points of the issue's steps); it runs on round the arcs between them.
-/// 0.76.0 named fourteen faces of `Part`'s rim after `Twin`'s sweep (`F4`), and the chamfer holds two
-/// such names. Built again, those faces are named after `Part`'s own sweep (`F8`), and answer to the
-/// names they had while `Twin` is there: the chamfer finds its edges, and `Part` is as it was saved.
+/// four straight pieces (the points of the issue's steps), and a 0.2 one on its inner top edge, picked
+/// on its straight piece along -x; each runs on round the arcs. `Copy` is that inner chamfer's face
+/// along -x, copied (Offset Surface at 0). 0.76.0 named fourteen faces of `Part`'s rim after `Twin`'s
+/// sweep (`F4`), and the steps hold such names: the outer chamfer two by their numbers
+/// (`F4:face:23`), the inner one a role `Twin`'s sweep gave (`F4:end#1`), the copy its chamfer's face
+/// by that edge (`F10:blend(F4:end#1|F4:face:27)`). Built again, those faces are named after
+/// `Part`'s own sweep (`F8`), and they, and the chamfer's faces made of them, answer to the names
+/// they had while `Twin` is there: every step finds what it was saved with.
 #[test]
-fn a_chamfer_saved_on_faces_named_after_another_body_keeps_its_edges() {
+fn steps_saved_on_faces_named_after_another_body_keep_their_faces() {
+    // `Part`: the block's plan A0 = 40 x 30 - (4 - π) 3² (corners of radius 3), 10 high, and the
+    // rim's band 1 mm above it, A0 - A1 with A1 = 38 x 28 - (4 - π) 2² (the outline drawn 1 mm in),
+    // less each chamfer's triangle along the straight 2 (34 + 24) mm and, by Pappus, round the four
+    // quarter arcs at its centre's distance from theirs: 0.3 x 0.3 / 2 at 3 - 0.1 for the outer top
+    // edge, 0.2 x 0.2 / 2 at 2 + 0.2 / 3 for the inner one.
+    // 10 A0 + (A0 - A1) - 0.045 (116 + 2π 2.9) - 0.02 (116 + 2π (2 + 0.2 / 3)) = 12045.8316414 mm³.
+    const PART_MM3: f64 = 12045.831641415747;
+    // `Copy`: the inner chamfer's face along the straight -x side, 0.2 √2 wide and 30 - 2 x 3 long.
+    const COPY_MM2: f64 = 6.788225099390857;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/twin-rim-chamfer-0.76.0.sc");
     let mut s = crate::session();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    let chamfer = s.doc.features.iter().find(|f| f.name == "Part chamfer").unwrap().edge_names.clone();
-    assert_eq!(chamfer.iter().filter(|n| n.starts_with("F4:")).count(), 2, "{chamfer:?}");
-    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
-    let saved = volume(&mut s);
+    let saved = |s: &Session, step: &str| s.doc.features.iter().find(|f| f.name == step).unwrap().clone();
+    let outer = saved(&s, "Part chamfer").edge_names;
+    assert_eq!(outer.iter().filter(|n| n.starts_with("F4:")).count(), 2, "{outer:?}");
+    assert_eq!(saved(&s, "Inner chamfer").edge_names, ["F4:end#1|F4:face:27"]);
+    assert_eq!(saved(&s, "Copied").face_names, ["F10:blend(F4:end#1|F4:face:27)"]);
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Part", "Copy"]}));
+        (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][1]["area_mm2"].as_f64().unwrap())
+    };
+    let as_saved = measured(&mut s);
     run(&mut s, "timeline.compute_all", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let twin = id(&s, "Twin rim");
     let rebuilt = names(&s, "Part");
     assert!(rebuilt.iter().all(|(n, _)| made_by(n).iter().all(|f| *f > twin)), "{rebuilt:?}");
-    let now = volume(&mut s);
-    // `Part`: the block's plan A0 (40 x 30, corners of radius 3) 10 high, and the rim's band 1 mm
-    // above it, A0 less the outline drawn 1 mm in (A1: 38 x 28, corners of radius 2), less the
-    // chamfer's 0.3 x 0.3 / 2 triangle, its centre 0.1 in from the side, along the straight
-    // 2 (34 + 24) mm and, by Pappus, round the four quarter arcs at 3 - 0.1 from their centres.
-    let pi = std::f64::consts::PI;
-    let (a0, a1) = (1200.0 - 9.0 * (4.0 - pi), 38.0 * 28.0 - 4.0 * (4.0 - pi));
-    let want = 10.0 * a0 + (a0 - a1) - 0.045 * (2.0 * (34.0 + 24.0) + 2.0 * pi * 2.9);
-    for (when, got) in [("as saved", saved), ("built again", now)] {
-        assert!((got - want).abs() < 1e-9 * want, "{when}: {got} mm³ against {want} mm³");
+    for (when, (part, copy)) in [("as saved", as_saved), ("built again", measured(&mut s))] {
+        assert!((part - PART_MM3).abs() < 1e-9 * PART_MM3, "{when}: Part is {part} mm³");
+        assert!((copy - COPY_MM2).abs() < 1e-9 * COPY_MM2, "{when}: Copy is {copy} mm²");
+    }
+}
+
+/// #44164: a Coil, `Body1`, patterned twice along x as new bodies. Its wire is a face no role names
+/// (`F1:face:0`), so each copy's is named from geometry: after the face of the Coil it is a copy of,
+/// moved back, with the copy's place in the pattern (`F1:face:0@F2.1`), as every face of a copy is.
+/// The Coil is what the copies were made from, though they were not cut from it nor joined to it.
+#[test]
+fn copies_of_a_coil_are_named_after_its_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.coil", json!({"diameter": 10, "revolutions": 2, "height": 10, "section_size": 1, "name": "Coil"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Coil"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
+    let coil = names(&s, "Body1");
+    assert!(coil.iter().any(|(_, exact)| !exact), "a face of the Coil is named from geometry: {coil:?}");
+    let row = id(&s, "Row");
+    for (k, copy) in ["Body2", "Body3"].into_iter().enumerate() {
+        let want: Vec<String> = coil.iter().map(|(n, _)| format!("{n}@F{row}.{}", k + 1)).collect();
+        let got: Vec<String> = names(&s, copy).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(got, want, "{copy}");
     }
 }
 

@@ -309,7 +309,8 @@ impl Lineage {
     /// The bodies of the model before the feature that the body this is the lineage of was made
     /// from, by name, through every stage, and `own`, that body's own name: a face no role names is
     /// named after the faces of these it lies on, never after another body that stands in the same
-    /// place (`history_names::derive`).
+    /// place (`history_names::derive`). A copy of a body a feature built (a pattern of a Coil) is
+    /// named after that body, moved back.
     pub(crate) fn bodies_before<'a>(&'a self, own: &'a str) -> std::collections::BTreeSet<&'a str> {
         let mut found = std::collections::BTreeSet::from([own]);
         let mut open = vec![self];
@@ -322,8 +323,11 @@ impl Lineage {
                     Operand::Historical(body) => {
                         found.insert(body.name.as_str());
                     }
+                    Operand::CopiedTool { source: Some(name), .. } => {
+                        found.insert(name.as_str());
+                    }
                     Operand::Stage(stage) => open.push(&stage.lineage),
-                    Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {}
+                    Operand::Made(_) | Operand::CopiedTool { source: None, .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {}
                 }
             }
         }
