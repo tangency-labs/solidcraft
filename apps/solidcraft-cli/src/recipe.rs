@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 
 fn plane_param(pl: &Value) -> Value {
     let r = pl.get("ref").and_then(Value::as_str).unwrap_or("");
-    let origin_zero = pl.get("origin").and_then(Value::as_array).is_none_or(|o| o.iter().all(|x| x.as_f64().is_some_and(|x| x.abs() < 1e-12)));
+    let origin_zero = match pl.get("origin") {
+        None | Some(Value::Null) => true,
+        Some(origin) => origin.as_array().is_some_and(|o| o.iter().all(|x| x.as_f64().is_some_and(|x| x.abs() < 1e-12))),
+    };
     let std = match r.to_ascii_uppercase().as_str() {
         "XY" => Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
         "XZ" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
@@ -84,7 +87,7 @@ fn sketch_cmds(f: &Value, out: &mut Vec<Value>) -> Result<(), String> {
             // A 3D helix fit: the sweep along it becomes a coil (see `helix_path`).
             Some("fitted_spline") if e.get("fit_points").and_then(Value::as_array).is_some_and(|a| a.iter().any(|p| p.get(2).is_some())) => {
                 for p in e.get("fit_points").and_then(Value::as_array).into_iter().flatten() {
-                    numbers3(f, "fit_points", Some(p))?;
+                    numbers3(f, "fit_points", Some(p))?.ok_or_else(|| bad(f, "fit_points", "three numbers"))?;
                 }
             }
             Some(other) => return Err(format!("recipe: sketch entity type `{other}` is not supported yet")),
