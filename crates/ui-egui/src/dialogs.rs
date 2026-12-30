@@ -1413,6 +1413,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // The faces that have a draft angle everywhere or nowhere, so gave no curve.
+        let offset = offset.or_else(|| (id == crate::dialogs_draft_curve::COMMAND).then(|| crate::dialogs_draft_curve::status(&reply)).flatten());
         // A feature kept in its failed state (Allow acceptance of failed features, #34504).
         let failed = reply.get("error").and_then(Value::as_str).map(str::to_owned);
         // What an edit has to say of its feature: an older loft that follows its rails from now on.
@@ -10417,6 +10419,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
+        (Kind::Surface(crate::dialogs_surface::Surf::DraftCurve(o)), _) => o.link = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (

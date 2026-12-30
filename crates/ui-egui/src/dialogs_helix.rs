@@ -154,7 +154,7 @@ fn value(app: &SolveApp, label: &str, text: &str, kind: ValueKind) -> Result<f64
 /// plain number of degrees (`33.3000000001 deg`, as the dialog shows a stored angle) is sent as
 /// typed, every digit kept. Any other expression is sent as the shortest decimal whose radians
 /// are the ones it evaluated to: `30 deg + 0 deg` gives 30, not 29.999999999999996.
-fn degrees(text: &str, radians: f64) -> f64 {
+pub(crate) fn degrees(text: &str, radians: f64) -> f64 {
     let typed = text.trim().strip_suffix("deg").or_else(|| text.trim().strip_suffix('°')).and_then(|n| n.trim().parse::<f64>().ok());
     if let Some(d) = typed.filter(|d| d.is_finite() && d.to_radians() == radians) {
         return d;

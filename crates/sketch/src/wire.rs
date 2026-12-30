@@ -41,6 +41,7 @@ impl WireSpace {
                 | LinkSource::Intersection { .. }
                 | LinkSource::Iso { .. }
                 | LinkSource::Helix { .. }
+                | LinkSource::DraftCurve { .. }
                 | LinkSource::FaceOffset { .. },
             ) => Self::Component,
             _ => Self::World,

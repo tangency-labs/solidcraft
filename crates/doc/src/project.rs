@@ -276,6 +276,9 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// Places near which a [`LinkSource::DraftCurve`] may miss a curve, because the kernel could not
+    /// prove that there is none. Computed metadata only.
+    pub unclear: Vec<Vec3>,
 }
 
 impl Default for Resolved {
@@ -294,6 +297,7 @@ impl Default for Resolved {
             scan_fit: false,
             closed_control_spline: false,
             cut_at_edge: false,
+            unclear: Vec::new(),
         }
     }
 }
@@ -460,6 +464,7 @@ enum CacheQuery {
     Body,
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: String },
+    DraftCurve { faces: Vec<[u64; 3]>, pull: [u64; 3], angle: u64 },
     Spun { origin: [u64; 3], dir: [u64; 3] },
     Intersection { a: CachedSide, b: CachedSide },
     NamedEdge { index: usize, near: [u64; 3] },
@@ -476,6 +481,7 @@ enum CacheQueryRef<'a> {
     Body,
     Vertex { at: [u64; 3] },
     Iso { at: [u64; 3], dir: &'a str },
+    DraftCurve { faces: Vec<[u64; 3]>, pull: [u64; 3], angle: u64 },
     Spun { origin: [u64; 3], dir: [u64; 3] },
     Intersection { a: CachedSide, b: CachedSide },
     NamedEdge { index: usize, near: [u64; 3] },
@@ -493,6 +499,9 @@ impl CacheQuery {
             (Self::Body, CacheQueryRef::Body) => true,
             (Self::Vertex { at }, CacheQueryRef::Vertex { at: q_at }) => at == q_at,
             (Self::Iso { at, dir }, CacheQueryRef::Iso { at: q_at, dir: q_dir }) => at == q_at && dir.as_str() == *q_dir,
+            (Self::DraftCurve { faces, pull, angle }, CacheQueryRef::DraftCurve { faces: q_faces, pull: q_pull, angle: q_angle }) => {
+                faces == q_faces && pull == q_pull && angle == q_angle
+            }
             (Self::Spun { origin, dir }, CacheQueryRef::Spun { origin: q_origin, dir: q_dir }) => origin == q_origin && dir == q_dir,
             (Self::Intersection { a, b }, CacheQueryRef::Intersection { a: q_a, b: q_b }) => a == q_a && b == q_b,
             (Self::NamedEdge { index, near }, CacheQueryRef::NamedEdge { index: q_index, near: q_near }) => index == q_index && near == q_near,
@@ -573,6 +582,12 @@ impl CacheQueryRef<'_> {
                 face.hash(state);
                 by_name.hash(state);
             }
+            Self::DraftCurve { faces, pull, angle } => {
+                12u8.hash(state);
+                faces.hash(state);
+                pull.hash(state);
+                angle.hash(state);
+            }
         }
     }
 
@@ -583,6 +598,7 @@ impl CacheQueryRef<'_> {
             Self::Body => CacheQuery::Body,
             Self::Vertex { at } => CacheQuery::Vertex { at: *at },
             Self::Iso { at, dir } => CacheQuery::Iso { at: *at, dir: (*dir).to_string() },
+            Self::DraftCurve { faces, pull, angle } => CacheQuery::DraftCurve { faces: faces.clone(), pull: *pull, angle: *angle },
             Self::Spun { origin, dir } => CacheQuery::Spun { origin: *origin, dir: *dir },
             Self::Intersection { a, b } => CacheQuery::Intersection { a: *a, b: *b },
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
@@ -961,6 +977,10 @@ fn cache_lookup<'a>(
         LinkSource::Body { body } => (st.body(body)?, None, CacheQueryRef::Body),
         LinkSource::Vertex { body, at } => (st.body(body)?, None, CacheQueryRef::Vertex { at: vec3_bits(*at) }),
         LinkSource::Iso { body, at, dir } => (st.body(body)?, None, CacheQueryRef::Iso { at: vec3_bits(*at), dir: dir.as_str() }),
+        LinkSource::DraftCurve { body, faces, pull, angle } => {
+            let faces = faces.iter().map(|at| vec3_bits(*at)).collect();
+            (st.body(body)?, None, CacheQueryRef::DraftCurve { faces, pull: vec3_bits(*pull), angle: angle.to_bits() })
+        }
         LinkSource::Spun { body, origin, dir } => (st.body(body)?, None, CacheQueryRef::Spun { origin: vec3_bits(*origin), dir: vec3_bits(*dir) }),
         // An intersection with a sketch curve (#11048) changes with that sketch, not with body identity.
         LinkSource::Intersection { a, b } => {
@@ -1098,6 +1118,7 @@ fn resolve_uncached(
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
     let mut cut_at_edge = false;
+    let mut unclear = Vec::new();
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1470,6 +1491,17 @@ fn resolve_uncached(
             (wires, exact) = joined_wires(vec![(made.curve, made.interval)], size * 1e-6)?;
             Vec::new()
         }
+        LinkSource::DraftCurve { .. } => {
+            let found = draft_curve(st, src)?;
+            unclear = found.unclear;
+            source = found.source;
+            for wire in found.wires {
+                let (w, e) = joined_wires(wire, found.size * 1e-6)?;
+                wires.extend(w);
+                exact.extend(e);
+            }
+            Vec::new()
+        }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
@@ -1568,6 +1600,7 @@ fn resolve_uncached(
         scan_fit: used_scan_fit,
         closed_control_spline: used_closed_control_spline,
         cut_at_edge,
+        unclear,
     })
 }
 
@@ -2417,6 +2450,107 @@ pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f
     let (curve, interval) = crate::kernel::helix_curve(&placement)?;
     let found = LinkSource::Helix { body: target.name.clone(), at: q, helix: helix.clone() };
     Ok((found, size, placement, WireCurve { curve, interval }))
+}
+
+/// The curves of a [`LinkSource::DraftCurve`] ([`draft_curve`]).
+#[derive(Clone, Debug)]
+pub struct DraftCurveFound {
+    /// The source as found again: each face's point moved onto it, the body named.
+    pub source: LinkSource,
+    /// The size of the faces' body.
+    pub size: f64,
+    /// The curves, each the pieces that go on into one another.
+    pub wires: Vec<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>>,
+    /// What the face of each point of the source has, and its index on the body `source` names.
+    pub faces: Vec<(crate::kernel::FaceDraft, usize)>,
+    /// Places near which a curve may be missing.
+    pub unclear: Vec<Vec3>,
+}
+
+/// The largest distance (mm) of a fitted [`LinkSource::DraftCurve`] from the exact curve.
+const DRAFT_CURVE_TOLERANCE: f64 = 1e-5;
+
+/// The curves a [`LinkSource::DraftCurve`] gives in `st` ([`crate::kernel::draft_curves`]). The faces
+/// are picked exactly (the B-rep face nearest each point); two points on one face are that face
+/// once.
+///
+/// # Errors
+/// [`DocError::Invalid`] for no face, a face that is gone, faces of a mesh body, no curve on any of
+/// the faces (saying what each has), and the kernel's refusals.
+pub fn draft_curve(st: &ModelState, src: &LinkSource) -> Result<DraftCurveFound> {
+    use crate::kernel::FaceDraft;
+    let LinkSource::DraftCurve { body, faces, pull, angle } = src else {
+        return Err(DocError::Invalid("not a draft angle curve".into()));
+    };
+    let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let first = faces.first().ok_or_else(|| DocError::Invalid("a draft angle curve needs at least one face".into()))?;
+    // The named body, or the solid or surface body nearest the first point.
+    let mut best: Option<(f64, &crate::ModelBody)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
+        if let Some((d, _)) = b.body.nearest_face(*first)
+            && best.is_none_or(|(bd, _)| d < bd)
+        {
+            best = Some((d, b));
+        }
+    }
+    let (_, target) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
+            DocError::Invalid("a draft angle curve needs faces of a solid or surface body, not a mesh".into())
+        } else {
+            lost("the face")
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    let mut indices: Vec<usize> = Vec::new();
+    let mut picked = Vec::with_capacity(faces.len());
+    let mut moved = Vec::with_capacity(faces.len());
+    for at in faces {
+        let (_, face) = target.body.nearest_face(*at).filter(|(d, _)| *d <= size * 0.25).ok_or_else(|| lost("a face"))?;
+        moved.push(target.body.point_lies_on_face(face, *at, size * 0.25)?.unwrap_or(*at));
+        picked.push(indices.iter().position(|f| *f == face).unwrap_or(indices.len()));
+        if !indices.contains(&face) {
+            indices.push(face);
+        }
+    }
+    let tolerance = DRAFT_CURVE_TOLERANCE.min(size * 1e-6);
+    let found = crate::kernel::draft_curves(&target.body, &indices, *pull, angle.to_radians(), tolerance)?;
+    let faces: Vec<(FaceDraft, usize)> = picked.iter().filter_map(|i| Some((*found.faces.get(*i)?, *indices.get(*i)?))).collect();
+    let unclear: Vec<Vec3> = found.unclear.iter().map(|(_, p)| *p).collect();
+    if found.wires.is_empty() {
+        let names = crate::naming::face_names(target);
+        let named = |i: usize| indices.get(i).and_then(|f| names.get(*f)).cloned().unwrap_or_default();
+        let said = |state: FaceDraft, does: &str, do_: &str| {
+            let on: Vec<String> = found.faces.iter().enumerate().filter(|(_, f)| **f == state).map(|(i, _)| named(i)).collect();
+            (!on.is_empty()).then(|| format!("{} {}", few(&on), if on.len() == 1 { does } else { do_ }))
+        };
+        let mut why: Vec<String> = [
+            said(FaceDraft::Everywhere, "has this angle everywhere", "have this angle everywhere"),
+            said(FaceDraft::Nowhere, "doesn't reach this angle", "don't reach this angle"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !unclear.is_empty() {
+            why.push(format!("a curve may be near {}, which could not be decided", places(&unclear)));
+        }
+        return Err(DocError::Invalid(format!("no draft angle curve at {angle}°: {}", why.join("; "))));
+    }
+    let source = LinkSource::DraftCurve { body: target.name.clone(), faces: moved, pull: *pull, angle: *angle };
+    Ok(DraftCurveFound { source, size, wires: found.wires, faces, unclear })
+}
+
+/// `points` for a message ([`few`]).
+fn places(points: &[Vec3]) -> String {
+    few(&points.iter().map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).collect::<Vec<_>>())
+}
+
+/// The first three of `names` for a message, and how many more there are.
+fn few(names: &[String]) -> String {
+    let said = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    match names.len().checked_sub(3) {
+        Some(more) if more > 0 => format!("{said} and {more} more"),
+        _ => said,
+    }
 }
 
 /// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline
@@ -3848,6 +3982,7 @@ pub fn resolve_face_indices(
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         closed_control_spline: false,
         cut_at_edge: false,
+        unclear: Vec::new(),
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -4772,6 +4907,13 @@ pub(crate) fn refresh_sketch_links_with(
                             warn.push(format!(
                                 "projected {} stops at the face's edge, short of the curve's end",
                                 l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
+                        }
+                        if !r.unclear.is_empty() {
+                            warn.push(format!(
+                                "{} may miss a curve near {}",
+                                l.source.describe_with(&|id| doc.feature_label(id)),
+                                places(&r.unclear)
                             ));
                         }
                         if let Some(m) = &motion {

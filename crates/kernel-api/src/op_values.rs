@@ -57,6 +57,32 @@ pub struct MeetingEdge {
     pub on_own_edge: bool,
 }
 
+/// What a face has of the draft angle asked for (`draft_curves`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceDraft {
+    /// Curves along which it has the angle.
+    Curves,
+    /// The angle all over: a flat wall, a cone.
+    Everywhere,
+    /// The angle nowhere.
+    Nowhere,
+    /// No curve found, and a place that could not be told ([`DraftCurves::unclear`]).
+    Unclear,
+}
+
+/// The curves on faces along which they have one draft angle to a pull (`draft_curves`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DraftCurves {
+    /// The curves, each the pieces that go on into one another end to end, over the faces' edges
+    /// too: record curves on their intervals.
+    pub wires: Vec<Vec<(brep::Curve, [f64; 2])>>,
+    /// What each face has, in the order asked.
+    pub faces: Vec<FaceDraft>,
+    /// Points near which more of a curve may be that the kernel could not prove absent, each with
+    /// its face's place in the order asked.
+    pub unclear: Vec<(usize, Vec3)>,
+}
+
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {

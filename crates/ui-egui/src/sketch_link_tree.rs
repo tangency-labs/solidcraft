@@ -108,6 +108,14 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
                 tr!(app, "ui.sketch_link_source.helix", body = &name(body))
             }
         }
+        LinkSource::DraftCurve { body, angle, .. } => {
+            let angle = format!("{angle}");
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.draft_curve_named", angle = &angle)
+            } else {
+                tr!(app, "ui.sketch_link_source.draft_curve", angle = &angle, body = &name(body))
+            }
+        }
         LinkSource::FaceOffset { body, distance, .. } => {
             let distance = format!("{distance}");
             if body.is_empty() {

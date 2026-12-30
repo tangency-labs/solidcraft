@@ -99,6 +99,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes the folder and the file names as parameters",
         })
     },
+    crate::dialogs_draft_curve::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",

@@ -77,6 +77,8 @@ mod curve_offset_on_surface;
 mod curve_tube;
 #[path = "../curved_sliver_coincidence.rs"]
 mod curved_sliver_coincidence;
+#[path = "../draft_curve.rs"]
+mod draft_curve;
 #[path = "../edge_as_curve_sections.rs"]
 mod edge_as_curve_sections;
 #[path = "../edge_match.rs"]

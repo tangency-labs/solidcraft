@@ -40,8 +40,8 @@ fn find(k: &Kernel, b: &mut Brep, pull: Vec3, degrees: f64) -> Isoclines {
     let faces = faces(b);
     let request = Request {
         faces: &faces,
-        pull: pull.unitize().unwrap(),
-        sine: degrees.to_radians().sin(),
+        pull,
+        angle: degrees.to_radians(),
         tol: TOL,
     };
     let found = isoclines(k, b, &request).unwrap();
@@ -569,10 +569,10 @@ fn a_request_that_means_nothing_is_refused() {
     let k = &mut Kernel::default();
     let mut b = create_sphere(k, v(0.0, 0.0, 0.0), 10.0).unwrap();
     let faces = faces(&b);
-    for (pull, sine, tol) in [
-        (v(0.0, 0.0, 2.0), 0.0, TOL),
+    for (pull, angle, tol) in [
+        (v(0.0, 0.0, 0.0), 0.0, TOL),
         (v(0.0, 0.0, f64::NAN), 0.0, TOL),
-        (v(0.0, 0.0, 1.0), 1.0, TOL),
+        (v(0.0, 0.0, 1.0), PI / 2.0, TOL),
         (v(0.0, 0.0, 1.0), f64::NAN, TOL),
         (v(0.0, 0.0, 1.0), 0.0, 0.0),
         (v(0.0, 0.0, 1.0), 0.0, f64::INFINITY),
@@ -580,12 +580,81 @@ fn a_request_that_means_nothing_is_refused() {
         let request = Request {
             faces: &faces,
             pull,
-            sine,
+            angle,
             tol,
         };
         assert!(matches!(
             isoclines(k, &mut b, &request),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+}
+
+/// Four lines that meet in one point go on straight, and a square of four closes, whichever way
+/// round its sides are.
+#[test]
+fn curves_that_meet_are_one_wire() {
+    let line = |a: [f64; 2], b: [f64; 2]| Shape::Line {
+        start: v(a[0], a[1], 0.0),
+        end: v(b[0], b[1], 0.0),
+    };
+    let cross = [
+        line([0.0, 0.0], [1.0, 0.0]),
+        line([0.0, 1.0], [0.0, 0.0]),
+        line([0.0, 0.0], [0.0, -1.0]),
+        line([0.0, 0.0], [-1.0, 0.0]),
+    ];
+    let of = |s: &[Shape]| shape::wires(&s.iter().collect::<Vec<_>>(), 1e-6);
+    assert_eq!(
+        of(&cross),
+        [vec![(0, false), (3, true)], vec![(1, true), (2, true)]]
+    );
+    let square = [
+        line([0.0, 0.0], [1.0, 0.0]),
+        line([1.0, 1.0], [1.0, 0.0]),
+        line([1.0, 1.0], [0.0, 1.0]),
+        line([0.0, 0.0], [0.0, 1.0]),
+        line([5.0, 0.0], [6.0, 0.0]),
+    ];
+    let wires = of(&square);
+    assert_eq!(wires.len(), 2);
+    assert_eq!(wires[1], [(4, true)]);
+    assert_eq!(wires[0].len(), 4);
+    for (k, &(i, forward)) in wires[0].iter().enumerate() {
+        let (j, onward) = wires[0][(k + 1) % 4];
+        let end = square[i].ends()[usize::from(forward)];
+        assert_eq!(end, square[j].ends()[usize::from(!onward)]);
+    }
+}
+
+/// Turned round, a curve has the same points the other way.
+#[test]
+fn a_curve_turned_round_is_the_same_curve() {
+    let line = Shape::Line {
+        start: v(0.0, 0.0, 0.0),
+        end: v(1.0, 2.0, 3.0),
+    };
+    let arc = Shape::Arc {
+        centre: v(1.0, 0.0, 0.0),
+        normal: v(0.0, 0.0, 1.0),
+        start: v(3.0, 0.0, 0.0),
+        sweep: 2.0,
+    };
+    let spline = Shape::Spline(Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0],
+        points: [0.0, 1.0, 2.0, 4.0, 5.0, 7.0]
+            .map(|x| v(x, x * x, 1.0))
+            .to_vec(),
+        closed: false,
+    });
+    for shape in [line, arc, spline] {
+        let turned = shape.reversed();
+        assert!((turned.length() - shape.length()).abs() < 1e-12);
+        for i in 0..=10 {
+            let p = turned.at(f64::from(i) / 10.0);
+            assert!(shape.distance(p) < 1e-9, "{shape:?} {i}");
+        }
+        assert!(turned.ends()[0].distance(shape.ends()[1]) < 1e-12);
+        assert!(turned.ends()[1].distance(shape.ends()[0]) < 1e-12);
     }
 }

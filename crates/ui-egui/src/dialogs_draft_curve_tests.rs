@@ -1,0 +1,180 @@
+//! The Draft Angle Curve dialog: it opens from the SKETCH tab's command with Z as the pull
+//! direction, builds the parameters `sketch.draft_curve` takes, says what is missing, shows the
+//! faces without a curve in the status line, and reopens on a curve with its stored values, OK
+//! changing that link in place.
+
+use cad_values::Vec3;
+use serde_json::{Value, json};
+use solidcraft_engine::Sel;
+use solidcraft_engine::sketch::LinkSource;
+
+use super::*;
+use crate::dialogs::{Kind, apply_commands};
+use crate::dialogs_surface::Surf;
+use crate::scenario::Harness;
+
+/// A ball of radius 10 about the origin, a 40 x 40 x 10 block beside it, and an XY sketch being
+/// edited.
+fn ball() -> Harness {
+    let mut h = Harness::new();
+    let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    run(&mut h, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut h, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    h.settle();
+    h
+}
+
+fn opts_mut(h: &mut Harness) -> &mut DraftCurveOpts {
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Surface(Surf::DraftCurve(o))) => o,
+        _ => panic!("not the Draft Angle Curve dialog"),
+    }
+}
+
+fn face(h: &Harness, body: &str, p: Vec3) -> Sel {
+    crate::dialogs::face_sel_on(&h.app.session, Some(body), p).unwrap()
+}
+
+fn pick(h: &mut Harness, input: usize, sels: Vec<Sel>) {
+    h.app.dialog.as_mut().unwrap().inputs[input].items = sels;
+}
+
+fn refusal(h: &Harness) -> String {
+    apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err()
+}
+
+fn sent(h: &Harness) -> Value {
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(cmd, COMMAND);
+    p
+}
+
+/// The links of the sketch being edited, as stored.
+fn links(h: &Harness) -> Vec<(String, LinkSource)> {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    sk.links.iter().map(|l| (l.id.clone(), l.source.clone())).collect()
+}
+
+fn ok(h: &mut Harness) {
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+}
+
+fn is_z(v: &Value, z: f64) -> bool {
+    v[0].as_f64() == Some(0.0) && v[1].as_f64() == Some(0.0) && v[2].as_f64() == Some(z)
+}
+
+#[test]
+fn the_dialog_makes_the_curve_and_edit_changes_it_in_place() {
+    let mut h = ball();
+    h.app.start(COMMAND);
+    h.settle();
+    assert_eq!(*opts_mut(&mut h), DraftCurveOpts::default());
+    assert_eq!(refusal(&h), tr("ui.draft_curve_pick_faces").to_string());
+    let on_ball = face(&h, "Ball", Vec3::new(10.0, 0.0, 0.0));
+    pick(&mut h, PICKED_FACES, vec![on_ball]);
+    // Along Z and 0 degrees without another pick or value.
+    let p = sent(&h);
+    assert_eq!((&p["body"], &p["angle"]), (&json!("Ball"), &json!(0.0)));
+    assert!(is_z(&p["pull"], 1.0) && p.get("link").is_none(), "{p}");
+    opts_mut(&mut h).angle = "30 deg".into();
+    ok(&mut h);
+    let made = links(&h);
+    let [(link, LinkSource::DraftCurve { body, faces, pull, angle })] = made.as_slice() else { panic!("{made:?}") };
+    assert_eq!((body.as_str(), faces.len(), *pull, *angle), ("Ball", 1, Vec3::Z, 30.0));
+    let shown = h.app.status.as_ref().map(|(s, ..)| s.clone()).unwrap_or_default();
+    assert_eq!(shown, solidcraft_ui_text::format("ui.draft_curve_done", &[("count", "1")]));
+
+    // The curve's context menu reopens the dialog with what the link holds.
+    let sid = h.app.session.active_sketch.unwrap();
+    let wire = h.app.session.model.state().sketch(sid).unwrap().sketch.wires[0].id.clone();
+    h.app.session.selection = vec![Sel::SketchCurve { id: wire.clone(), sketch: None }];
+    assert_eq!(selected(&h.app).as_deref(), Some(link.as_str()));
+    let menu: Vec<String> = crate::context_menu::entries(&h.app, &crate::context_menu::Target::Viewport).into_iter().map(|i| i.id).collect();
+    assert!(menu.iter().any(|id| id == "ui.editDraftCurve"), "{menu:?}");
+    assert!(edit(&mut h.app, link));
+    h.settle();
+    let o = opts_mut(&mut h);
+    assert_eq!((o.flip, o.pull, o.link.as_deref()), (false, None, Some(link.as_str())));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[PICKED_FACES].items.len(), 1);
+    // Pulled the other way: the circle under the middle.
+    opts_mut(&mut h).flip = true;
+    ok(&mut h);
+    let now = links(&h);
+    assert_eq!(now.len(), 1, "an edit, not another curve");
+    assert!(matches!(&now[0], (l, LinkSource::DraftCurve { pull, angle, .. }) if l == link && *pull == -Vec3::Z && *angle == 30.0), "{now:?}");
+    let st = h.app.session.model.state();
+    let w = &st.sketch(sid).unwrap().sketch.wires[0];
+    assert_eq!(w.id, wire);
+    // The kernel's points lie on the circle z = -5 to its fit, 1e-5.
+    assert!(w.polyline(1e-2).iter().all(|q| (q.z + 5.0).abs() < 1e-4));
+    drop(st);
+    // Reopened, the flipped axis is Z with Flip on again.
+    assert!(edit(&mut h.app, link));
+    assert_eq!((opts_mut(&mut h).flip, opts_mut(&mut h).pull), (true, None));
+}
+
+/// The pull direction from a flat face, square to it, and from an edge, along it; a stored direction
+/// that is no axis stays when another value is edited.
+#[test]
+fn the_pull_direction_is_picked() {
+    let mut h = ball();
+    h.app.start(COMMAND);
+    h.settle();
+    let on_ball = face(&h, "Ball", Vec3::new(10.0, 0.0, 0.0));
+    let on_block = face(&h, "Block", Vec3::new(50.0, 20.0, 5.0));
+    pick(&mut h, PICKED_FACES, vec![on_ball.clone()]);
+    pick(&mut h, PULL, vec![on_block.clone()]);
+    let pull = sent(&h)["pull"].clone();
+    assert!((pull[0].as_f64().unwrap() + 1.0).abs() < 1e-12, "out of the face x = 50: {pull}");
+    pick(&mut h, PULL, Vec::new());
+    assert_eq!(refusal(&h), tr("ui.draft_curve_pick_pull").to_string());
+    // Faces of two bodies are refused.
+    pick(&mut h, PICKED_FACES, vec![on_ball, on_block]);
+    assert_eq!(refusal(&h), tr("ui.draft_curve_one_body").to_string());
+    let stored = LinkSource::DraftCurve { body: "Ball".into(), faces: vec![Vec3::new(10.0, 0.0, 0.0)], pull: Vec3::new(1.0, 0.0, 1.0), angle: 12.5 };
+    let (o, ins) = for_link(&h.app, "l", &stored).unwrap();
+    assert!(ins[PULL].items.is_empty());
+    let (_, p) = command(&h.app, &o, &ins).unwrap();
+    assert_eq!((&p["pull"], &p["angle"], &p["link"]), (&json!([1.0, 0.0, 1.0]), &json!(12.5), &json!("l")));
+}
+
+/// A refusal keeps the dialog open with the reason and the sketch as it was: a flat top never has
+/// the angle 0 to its own normal.
+#[test]
+fn a_refusal_shows_in_the_dialog() {
+    let mut h = ball();
+    h.app.start(COMMAND);
+    h.settle();
+    let top = face(&h, "Block", Vec3::new(70.0, 20.0, 10.0));
+    pick(&mut h, PICKED_FACES, vec![top]);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_some(), "the dialog stays");
+    assert_eq!(links(&h), []);
+    let said = format!("{:?} {:?}", h.app.preview.error, h.app.status);
+    assert!(said.contains("doesn't reach this angle"), "{said}");
+}
+
+#[test]
+fn the_status_line_names_the_faces_without_a_curve() {
+    let named = |n: &[&str]| -> Vec<Value> { n.iter().map(|n| json!({"at": [0, 0, 0], "name": n})).collect() };
+    let reply = json!({
+        "wires": ["w1", "w2"],
+        "everywhere": named(&["a", "b", "c", "d", "e"]),
+        "nowhere": named(&["top"]),
+        "unclear": [[1, 2, 3]],
+    });
+    use solidcraft_ui_text::format;
+    let more = format("ui.draft_curve_more", &[("names", "a, b, c"), ("count", "2")]);
+    let want = [
+        format("ui.draft_curve_done", &[("count", "2")]),
+        format("ui.draft_curve_everywhere", &[("faces", &more)]),
+        format("ui.draft_curve_nowhere", &[("faces", "top")]),
+        format("ui.draft_curve_unclear", &[("count", "1")]),
+    ];
+    assert_eq!(status(&reply), Some(want.join(". ")));
+    assert_eq!(status(&json!({"link": "l"})), None);
+}

@@ -160,6 +160,77 @@ impl Shape {
         }
     }
 
+    /// An arc's centre with the unit vectors to its start and a quarter turn on, and its radius.
+    #[must_use]
+    pub fn frame(&self) -> Option<([Vec3; 3], f64)> {
+        let Self::Arc {
+            centre,
+            normal,
+            start,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let (radius, x) = (*start - *centre).length_and_unit()?;
+        Some(([*centre, x, normal.cross(x)], radius))
+    }
+
+    /// The same curve gone through the other way.
+    #[must_use]
+    pub fn reversed(&self) -> Self {
+        match self {
+            Self::Line { start, end } => Self::Line {
+                start: *end,
+                end: *start,
+            },
+            Self::Arc {
+                centre,
+                normal,
+                sweep,
+                ..
+            } => Self::Arc {
+                centre: *centre,
+                normal: *normal * -1.0,
+                start: self.at(1.0),
+                sweep: *sweep,
+            },
+            Self::Spline(s) => {
+                let sum = s
+                    .knots
+                    .first()
+                    .zip(s.knots.last())
+                    .map_or(0.0, |(a, b)| a + b);
+                Self::Spline(Spline {
+                    knots: s.knots.iter().rev().map(|k| sum - k).collect(),
+                    points: s.points.iter().rev().copied().collect(),
+                    closed: s.closed,
+                })
+            }
+        }
+    }
+
+    /// The unit direction it leaves its end (0 or 1) in, going away from the curve.
+    fn way_out(&self, end: usize) -> Option<Vec3> {
+        let (from, to) = match self {
+            Self::Line { start, end } => (*start, *end),
+            Self::Arc { centre, normal, .. } => {
+                let p = self.at(if end == 0 { 0.0 } else { 1.0 });
+                (Vec3::ZERO, normal.cross(p - *centre))
+            }
+            Self::Spline(s) => {
+                let n = s.points.len();
+                let (i, j) = if end == 0 {
+                    (0, 1)
+                } else {
+                    (n.checked_sub(2)?, n.checked_sub(1)?)
+                };
+                (*s.points.get(i)?, *s.points.get(j)?)
+            }
+        };
+        unit(to - from).map(|d| if end == 0 { d * -1.0 } else { d })
+    }
+
     /// Its length.
     #[must_use]
     pub fn length(&self) -> f64 {
@@ -925,6 +996,56 @@ pub(super) fn meet(parts: &mut [(usize, Part)], tol: f64) {
             }
         }
     }
+}
+
+/// The curves that go on into one another where their ends are within `near`, each with whether it
+/// is gone through forward ([`super::Isoclines::wires`]).
+pub(super) fn wires(shapes: &[&Shape], near: f64) -> Vec<Vec<(usize, bool)>> {
+    let mut ends = Vec::new();
+    for (i, s) in shapes.iter().enumerate().filter(|(_, s)| !s.is_closed()) {
+        for (e, p) in s.ends().into_iter().enumerate() {
+            ends.push((i, e, p, s.way_out(e)));
+        }
+    }
+    // the pairs that meet, the straightest first
+    let mut pairs = Vec::new();
+    for (n, a) in ends.iter().enumerate() {
+        for b in ends.iter().skip(n + 1) {
+            if a.0 != b.0 && a.2.distance(b.2) <= near {
+                // -1 where one goes straight on into the other
+                let turn = a.3.zip(b.3).map_or(1.0, |(s, t)| s.dot(t));
+                pairs.push((turn, (a.0, a.1), (b.0, b.1)));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut next = std::collections::BTreeMap::new();
+    for (_, a, b) in pairs {
+        if !next.contains_key(&a) && !next.contains_key(&b) {
+            next.insert(a, b);
+            next.insert(b, a);
+        }
+    }
+    let mut left: std::collections::BTreeSet<usize> = (0..shapes.len()).collect();
+    let mut out = Vec::new();
+    // from the free ends first, then round the closed ones
+    let free = (ends.iter().map(|e| (e.0, e.1))).filter(|e| !next.contains_key(e));
+    for (first, end) in free.chain((0..shapes.len()).map(|i| (i, 0))) {
+        let mut wire = Vec::new();
+        let (mut i, mut e) = (first, end);
+        while left.remove(&i) {
+            wire.push((i, e == 0));
+            let Some(&(j, f)) = next.get(&(i, 1 - e)) else {
+                break;
+            };
+            (i, e) = (j, f);
+        }
+        if !wire.is_empty() {
+            out.push(wire);
+        }
+    }
+    out.sort_by_key(|w| w.iter().map(|(i, _)| *i).min());
+    out
 }
 
 impl Piece {

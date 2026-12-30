@@ -3579,7 +3579,7 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
 /// an iso curve), is refused: its sweep would not be the curve's.
-fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+pub(crate) fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
     let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
         ss.sketch.wires.iter().collect()
     } else {
@@ -9107,6 +9107,7 @@ impl PlacementReads {
             | L::Vertex { body, .. }
             | L::Iso { body, .. }
             | L::Helix { body, .. }
+            | L::DraftCurve { body, .. }
             | L::Spun { body, .. } => self.body(doc, st, body),
             L::FeatureBodies { feature } => {
                 if let Some(st) = st {
@@ -9738,6 +9739,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         | L::Vertex { body: b, .. }
         | L::Iso { body: b, .. }
         | L::Helix { body: b, .. }
+        | L::DraftCurve { body: b, .. }
         | L::Spun { body: b, .. } => body(b, read),
         L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
             read.sketches.push(*sketch);

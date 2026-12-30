@@ -67,6 +67,7 @@ pub mod develop;
 pub mod dome;
 #[cfg(test)]
 mod dome_tests;
+pub mod draft_curve;
 pub mod dxf;
 pub mod edge_contacts;
 pub(crate) mod edge_convexity;

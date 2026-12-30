@@ -167,6 +167,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::dialogs_offset_curve::edit(app, link);
             }
         }
+        "ui.editDraftCurve" => {
+            if let Some(link) = p.get("link").and_then(Value::as_str) {
+                crate::dialogs_draft_curve::edit(app, link);
+            }
+        }
         "ui.editHelix" => {
             if let Some(link) = p.get("link").and_then(Value::as_str) {
                 crate::dialogs_helix::edit(app, link);

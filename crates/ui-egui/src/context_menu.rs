@@ -3405,6 +3405,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let Some(link) = crate::dialogs_offset_curve::selected(app) {
         v.push(act("ui.editOffsetCurve", "Edit Offset Curve", "surface_offset_curve").with(json!({ "link": link })));
     }
+    if let Some(link) = crate::dialogs_draft_curve::selected(app) {
+        v.push(act("ui.editDraftCurve", "ui.edit_draft_curve", "draft_curve").with(json!({ "link": link })));
+    }
     // A helix is a link of the sketch too: its dialog reopens with the link's values.
     if let Some(link) = crate::dialogs_helix::selected(app) {
         v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));

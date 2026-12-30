@@ -281,6 +281,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.crosshairs",
     "sketch.cut",
     "sketch.dimension",
+    "sketch.draft_curve",
     "sketch.edit",
     "sketch.ellipse",
     "sketch.equation_curve",

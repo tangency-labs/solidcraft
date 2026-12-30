@@ -109,6 +109,7 @@ dome	false
 dots	false
 draft	false
 draft_analysis	false
+draft_curve	false
 drag_active	false
 drag_assembly	false
 drag_joint	false

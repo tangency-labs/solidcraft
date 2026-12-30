@@ -243,6 +243,10 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<PickedSide>,
     },
+    /// The curves along which the faces through `faces` have the draft angle `angle` (degrees) to
+    /// the direction `pull`: 0 on a wall along the pull, more where a face looks along it, less
+    /// where it hangs over. 3D curves, one for each run of them, over the edges between the faces.
+    DraftCurve { body: String, faces: Vec<Vec3>, pull: Vec3, angle: f64 },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
     /// Text: baseline start `at` (sketch coordinates), capital height and angle (radians), in
@@ -357,6 +361,7 @@ impl LinkSource {
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::Helix { body, .. } => of_body("helix", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
+            LinkSource::DraftCurve { body, angle, .. } => of_body(&format!("draft angle curve at {angle}°"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
     }
@@ -371,6 +376,7 @@ impl LinkSource {
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
             | LinkSource::Helix { body, .. }
+            | LinkSource::DraftCurve { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
             LinkSource::Intersection { a, b } => {

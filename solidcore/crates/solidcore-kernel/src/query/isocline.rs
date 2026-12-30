@@ -14,7 +14,7 @@
 //!    measured between all its knots.
 //!
 //! Ends that meet on an edge two faces share are made one point, and a curve that runs along
-//! such an edge, found on both, is given once.
+//! such an edge, found on both, is given once. Curves that go on into one another so are one wire.
 //!
 //! Upstream: none (not in SMLib).
 
@@ -26,7 +26,7 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Vec3};
+use crate::math::{det, Point2, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::topology::brep::p3::with_nurb;
@@ -42,10 +42,10 @@ const OP: &str = "query::isocline::isoclines";
 pub struct Request<'a> {
     /// Each face with its use whose normal points out.
     pub faces: &'a [(FaceId, FaceuseId)],
-    /// The pull, a unit vector.
+    /// The pull, of any length above 0.
     pub pull: Vec3,
-    /// The sine of the angle, more than -1 and less than 1.
-    pub sine: f64,
+    /// The angle in radians, between a right angle down and up.
+    pub angle: f64,
     /// The largest distance of a spline from the exact curve.
     pub tol: f64,
 }
@@ -78,6 +78,10 @@ pub struct Curve {
 pub struct Isoclines {
     /// The curves, in the order of the faces.
     pub curves: Vec<Curve>,
+    /// The curves that go on into one another, end to end: indices into [`Isoclines::curves`],
+    /// each with whether the curve is gone through forward. Every curve is in one of them. Where
+    /// more than two ends meet, as where curves cross on an edge, those go on that run straight on.
+    pub wires: Vec<Vec<(usize, bool)>>,
     /// What each face has, in [`Request::faces`]' order.
     pub faces: Vec<OnFace>,
     /// Points, with the face's index, near which more of a curve may be: the search could not
@@ -90,18 +94,19 @@ pub struct Isoclines {
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a pull that is no unit vector, a sine not between -1 and 1, a
+/// [`SolidError::InvalidInput`] for a pull without a direction, an angle of a right angle or more, a
 /// tolerance not above 0, or a surface without a normal; [`SolidError::Unsupported`] for a
 /// surface with no spline form; a cancelled call; those of the trims' construction and
 /// classification.
 pub fn isoclines(k: &Kernel, b: &mut Brep, request: &Request<'_>) -> Result<Isoclines> {
     let bad = |why| Err(SolidError::invalid_input(OP, why));
-    if !((request.pull.length() - 1.0).abs() < 1e-9) {
-        return bad("the pull is no unit vector");
-    }
-    if !(request.sine.abs() < 1.0) {
+    let Some(pull) = unit(request.pull) else {
+        return bad("the pull has no direction");
+    };
+    if !(request.angle.abs() < std::f64::consts::FRAC_PI_2) {
         return bad("the angle is not between -90 and 90 degrees");
     }
+    let (sine, _) = det::sin_cos(request.angle);
     if !(request.tol > 0.0 && request.tol.is_finite()) {
         return bad("the tolerance is not above zero");
     }
@@ -109,7 +114,7 @@ pub fn isoclines(k: &Kernel, b: &mut Brep, request: &Request<'_>) -> Result<Isoc
     let mut parts = Vec::new();
     for (i, &(f, fu)) in request.faces.iter().enumerate() {
         k.check_cancelled(OP)?;
-        let found = on_face(k, b, f, fu, request)?;
+        let found = on_face(k, b, (f, fu), (pull, sine), request.tol)?;
         let any = !found.parts.is_empty();
         parts.extend(found.parts.into_iter().map(|p| (i, p)));
         out.faces.push(if any {
@@ -140,7 +145,15 @@ pub fn isoclines(k: &Kernel, b: &mut Brep, request: &Request<'_>) -> Result<Isoc
             });
         }
     }
+    let shapes: Vec<&Shape> = out.curves.iter().map(|c| &c.shape).collect();
+    out.wires = shape::wires(&shapes, 10.0 * request.tol);
     Ok(out)
+}
+
+fn unit(v: Vec3) -> Option<Vec3> {
+    v.length_and_unit()
+        .map(|(_, u)| u)
+        .filter(|u| u.dot(*u).is_finite())
 }
 
 struct Found {
@@ -152,9 +165,9 @@ struct Found {
 fn on_face(
     k: &Kernel,
     b: &mut Brep,
-    f: FaceId,
-    fu: FaceuseId,
-    request: &Request<'_>,
+    (f, fu): (FaceId, FaceuseId),
+    (pull, sine): (Vec3, f64),
+    tol: f64,
 ) -> Result<Found> {
     let sign = match b.faceuse(fu)? {
         u if u.face != Some(f) => return Err(SolidError::invalid_input(OP, "another face's use")),
@@ -186,7 +199,7 @@ fn on_face(
             reason: "a surface with no spline form",
         })?;
     let rect = off_the_seams(net, rect);
-    let field = field::Field::new(net, rect, request.pull * sign, request.sine)?;
+    let field = field::Field::new(net, rect, pull * sign, sine)?;
     let mut found = Found {
         parts: Vec::new(),
         everywhere: field.everywhere(),
@@ -197,9 +210,9 @@ fn on_face(
     }
     let mut arcs = Vec::new();
     for part in field.parts(rect) {
-        let got = search::curves(k, &field, part, 0.1 * request.tol)?;
+        let got = search::curves(k, &field, part, 0.1 * tol)?;
         for chain in &got.chains {
-            let Some(sides) = shape::Traced::new(&field, chain, 0.1 * request.tol) else {
+            let Some(sides) = shape::Traced::new(&field, chain, 0.1 * tol) else {
                 found.unclear.extend(
                     (chain.pieces.first())
                         .and_then(|(p, _)| field.here(p.ends[0], p.ends[1]))
@@ -209,7 +222,7 @@ fn on_face(
             };
             for traced in &sides {
                 let intervals = if trimmed {
-                    on_the_face(k, b, f, traced.uv_curve(&field)?, request.tol)?
+                    on_the_face(k, b, f, traced.uv_curve(&field)?, tol)?
                 } else {
                     vec![traced.range()]
                 };
@@ -220,16 +233,16 @@ fn on_face(
         }
         for uv in got.unclear {
             let own = field.own(uv, uv);
-            if field.is_everywhere_at(uv) || (trimmed && !is_on_face(k, b, f, own, request.tol)?) {
+            if field.is_everywhere_at(uv) || (trimmed && !is_on_face(k, b, f, own, tol)?) {
                 continue;
             }
             found.unclear.extend(field.here(uv, uv).map(|h| h.point));
         }
     }
-    found.parts = shape::joined(arcs, request.tol);
+    found.parts = shape::joined(arcs, tol);
     let mut unsure = Vec::new();
     found.parts.retain_mut(|p| {
-        let made = p.make(&field, request.tol);
+        let made = p.make(&field, tol);
         if !made {
             unsure.push(p.first());
         }
