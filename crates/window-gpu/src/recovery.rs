@@ -357,8 +357,8 @@ mod tests {
             eprintln!("no graphics adapter: skipped");
             return;
         };
-        // Room for the renderer's first vertex buffer (20 KiB) and for what the frame below needs,
-        // not for the doubled buffer it asks for.
+        // Room for the renderer's first buffers (20 KiB of vertices, 12 KiB of indices) and for what
+        // the frames below need, not for the doubled buffers they ask for.
         let limits = wgpu::Limits { max_buffer_size: 30_000, ..wgpu::Limits::downlevel_defaults() };
         let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
         let (device, queue) = match pollster::block_on(adapter.request_device(&descriptor)) {
@@ -372,16 +372,18 @@ mod tests {
         let lost = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&lost);
         device.set_device_lost_callback(move |_, _| seen.store(true, Ordering::Release));
-        let mut renderer = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
         let mut mesh = Mesh::default();
         mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
         let frame = |rects: usize| vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh.clone()) }; rects];
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
         let reset = DeviceReset::default();
-        let mut upload = |primitives: Vec<ClippedPrimitive>| {
+        let made = || egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let upload_with = |renderer: &mut egui_wgpu::Renderer, primitives: Vec<ClippedPrimitive>| {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen, &reset).is_some()
+            crate::painter::upload_buffers(renderer, &device, &queue, &mut encoder, &primitives, &screen, &reset).is_some()
         };
+        let mut renderer = made();
+        let mut upload = |primitives| upload_with(&mut renderer, primitives);
         assert!(upload(frame(4)), "a small frame uploads");
         let callback = egui_wgpu::Callback::new_paint_callback(Rect::EVERYTHING, Panics);
         assert!(!upload(vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Callback(callback) }]));
@@ -393,6 +395,20 @@ mod tests {
         assert!(reset.take_unusable(), "the app is told, so it asks for a new device");
         assert!(!upload(frame(4)), "the small frame fails from then on");
         assert!(reset.clone().take_unusable() && !reset.take_unusable(), "told again, and once each time");
+        // The index buffer, with the same four corners throughout. 5,000 indices are 20,000 bytes, for
+        // which the first 12,288 are doubled to 24,576; 6,300 are 25,200 bytes, for which 49,152 are
+        // asked. A later frame that needs less than half of those fails as well.
+        let mut renderer = made();
+        let mut upload = |indices: usize| {
+            let mesh = Mesh { indices: mesh.indices.iter().copied().cycle().take(indices).collect(), ..mesh.clone() };
+            upload_with(&mut renderer, vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) }])
+        };
+        assert!(upload(5_000), "a buffer that can grow does");
+        assert!(!reset.unusable(), "and nothing is reported");
+        assert!(!upload(6_300), "the larger index buffer is refused");
+        assert!(reset.take_unusable(), "the app is told");
+        assert!(!upload(6_000), "a frame that would have fitted before fails from then on");
+        assert!(reset.take_unusable(), "told again");
         assert!(!lost.load(Ordering::Acquire), "wgpu doesn't count it as lost");
         eprintln!("ran on {:?}", adapter.get_info().name);
     }
