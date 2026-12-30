@@ -135,12 +135,12 @@ crates/doc/src/eval.rs:parallel_tapped_wall dot=4
 crates/doc/src/eval.rs:path_station normalized=1
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot=1,normalized=1
 crates/doc/src/eval.rs:replay_planned normalized=2
-crates/doc/src/eval.rs:resolve_edges cross=1
 crates/doc/src/eval.rs:revolve_axis dot=2
 crates/doc/src/eval.rs:revolve_extent_for_handle cross=2,dot=10,normalized=2
 crates/doc/src/eval.rs:rotate_vec components=1,cross=1,dot=1
 crates/doc/src/eval.rs:rotation components=21,normalized=1
 crates/doc/src/eval.rs:runs_along cross=1,dot=1,normalized=1
+crates/doc/src/eval.rs:runs_as_held cross=1
 crates/doc/src/eval.rs:same_extrude_from_face dot=2,normalized=1
 crates/doc/src/eval.rs:scale_keeps_thread components=3
 crates/doc/src/eval.rs:seg_at cross=1,normalized=4
@@ -384,7 +384,6 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_copied_fold component
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::add_path_flange dot=4
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::clear_of_neighbours dot=5,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::copied cross=1,dot=5
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_near components=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
@@ -417,6 +416,7 @@ crates/doc/src/sheet_surface_features.rs:nearest dot=5
 crates/doc/src/sheet_surface_features.rs:notches_across cross=1,dot=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:outline_corners cross=1,dot=1
 crates/doc/src/sheet_surface_features.rs:part_rip dot=3,normalized=1
+crates/doc/src/sheet_surface_features.rs:pick_in_chart components=1
 crates/doc/src/sheet_surface_features.rs:reach_from dot=1
 crates/doc/src/sheet_surface_features.rs:reaches dot=1
 crates/doc/src/sheet_surface_features.rs:runs_along cross=1,dot=1
@@ -508,7 +508,6 @@ crates/engine/src/cmd/canvas_sketch.rs:simplify_closed components=8,sqrt=1
 crates/engine/src/cmd/clearance.rs:clearance triangles=3
 crates/engine/src/cmd/clipboard_foreign.rs:onto_plane dot=2
 crates/engine/src/cmd/clipboard_foreign.rs:reframe_wires dot=1
-crates/engine/src/cmd/compare.rs:compare_bodies triangles=3
 crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1
@@ -539,7 +538,7 @@ crates/engine/src/cmd/face.rs:face_groups dot=1
 crates/engine/src/cmd/face.rs:face_is_planar dot=1
 crates/engine/src/cmd/face.rs:sketch_of_face dot=1
 crates/engine/src/cmd/face.rs:sketch_of_faces dot=1
-crates/engine/src/cmd/features.rs:Session::mirror_meets cross=2,dot=1,normalized=2
+crates/engine/src/cmd/features.rs:Session::mirror_contact cross=2,dot=1,normalized=2
 crates/engine/src/cmd/features.rs:auto_operation_in dot=2
 crates/engine/src/cmd/features.rs:axis_dir_form normalized=1
 crates/engine/src/cmd/features.rs:axis_line_exprs normalized=1
@@ -579,7 +578,7 @@ crates/engine/src/cmd/measure_sel.rs:sketch_wire cross=1,dot=2,normalized=3
 crates/engine/src/cmd/measure_shape.rs:bulge dot=1,normalized=2
 crates/engine/src/cmd/measure_shape.rs:coverage cross=1,dot=3
 crates/engine/src/cmd/measure_shape.rs:cylinder dot=1
-crates/engine/src/cmd/measure_shape.rs:from_round dot=11,normalized=1
+crates/engine/src/cmd/measure_shape.rs:from_round dot=7,normalized=1
 crates/engine/src/cmd/measure_shape.rs:line_line dot=4
 crates/engine/src/cmd/measure_shape.rs:parallel cross=1
 crates/engine/src/cmd/measure_shape.rs:plane_plane components=1,cross=2,dot=4
@@ -610,7 +609,6 @@ crates/engine/src/cmd/print_face.rs:turn_down components=1,cross=4,dot=1
 crates/engine/src/cmd/render.rs:scene triangles=1
 crates/engine/src/cmd/render/staging.rs:backdrop components=2
 crates/engine/src/cmd/render/transmission.rs:certify_box triangles=2
-crates/engine/src/cmd/section.rs:change dot=1
 crates/engine/src/cmd/section.rs:plane normalized=1
 crates/engine/src/cmd/sheet.rs:bend_note normalized=1
 crates/engine/src/cmd/silhouette.rs:outline dot=5,triangles=2
@@ -1300,11 +1298,11 @@ crates/geom/src/bvh.rs:farthest_along components=2
 crates/geom/src/bvh.rs:nearest_along components=2
 crates/geom/src/compare.rs:TriangleTree::nearest closest_on_triangle=1
 crates/geom/src/compare.rs:TriangleTree::new triangles=3
-crates/geom/src/compare.rs:deviate triangles=2
+crates/geom/src/compare.rs:entering cross=1
 crates/geom/src/compare.rs:for_each_sample cross=1
 crates/geom/src/compare.rs:pieces_estimate cross=1
-crates/geom/src/compare.rs:region_volume cross=1
 crates/geom/src/compare.rs:spacing_for triangles=1
+crates/geom/src/compare.rs:triangle_chunks triangles=1
 crates/geom/src/drawing_arrange.rs:Line::of components=2
 crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
@@ -2122,7 +2120,6 @@ crates/ui-egui/src/canvas.rs:nearest_on_polyline dot=2
 crates/ui-egui/src/canvas.rs:offset_plane_quad cross=2,normalized=1
 crates/ui-egui/src/canvas.rs:past_arrow normalized=1
 crates/ui-egui/src/canvas.rs:pick_number_rects normalized=1
-crates/ui-egui/src/canvas.rs:poly_mid normalized=1
 crates/ui-egui/src/canvas.rs:radius_spline_handles components=1,distance=1,dot=3
 crates/ui-egui/src/canvas.rs:revolve_axis normalized=1
 crates/ui-egui/src/canvas.rs:rotation_handle dot=4
@@ -2512,7 +2509,6 @@ crates/ui-egui/src/viewport.rs:seg_dist distance=1,dot=1
 crates/ui-egui/src/viewport.rs:shadow_radii components=2
 crates/ui-egui/src/viewport.rs:show_view components=1,distance=3,tangent_chain=1
 crates/ui-egui/src/viewport.rs:signed_axis_view dot=1
-crates/ui-egui/src/viewport.rs:turn_axis dot=1
 crates/ui-egui/src/viewport.rs:warm_shared_tris triangles=1
 crates/ui-egui/src/viewport_layout.rs:centre_host_camera components=1
 crates/ui-egui/src/viewport_layout.rs:fit_bounds_sized components=1,dot=3
