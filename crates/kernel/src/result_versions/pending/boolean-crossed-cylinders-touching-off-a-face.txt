@@ -1,0 +1,1 @@
+boolean: two faces' cylinder walls whose axes cross and that overlap a hair, within the zone tolerance, where the point they touch at lies just off one face, touch at that face's nearest point instead of a micrometre-sized loop, so a hole along a pocket wall whose round starts a hair off the wall's direction cuts where the merge failed (#43006)

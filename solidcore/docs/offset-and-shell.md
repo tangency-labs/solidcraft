@@ -734,11 +734,23 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   offset are no corner, nor is the place where the extension of another neighbour stops, one on
   the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
   `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
-  touch, by the distance times the sine of the slope, and the end is found as anywhere else.
+  touch, by the distance times the sine of the slope. Where they carry it to none, the curve ends
+  at the touch nearest the old vertex's drop onto it, which lies the distance times the tangent of
+  the slope along the curve from the drop; past 45 degrees the end is found as anywhere else
+  (`touch_at_vertex`; `a_post_barely_proud_of_a_side_under_a_sloping_top_shells`, in the same
+  tests). Where the neighbour's stretches hold none, it is looked for beside the places the solve
+  gives: one crossing of a dip alone, or where the curve comes near the offset without reaching it
+  (`touch_beside`). A neighbour
+  one of the edge's own faces runs into smoothly at the vertex is not looked at there
+  (`runs_on_smoothly`): two lofts tangent at the end of the crease between them have offsets that
+  part there too, and the corner is where the three offsets meet
+  (`hood_corner_thickened_out_is_a_checked_solid_of_its_volume`,
+  `solidcore/tests/issue_1502_thicken_rim_halves.rs`).
   A dip the curve solve gives only as its two crossings holds such a touch too, as deep as the
   tolerance and no deeper. The merge of the offset faces keeps to the same corner: where two
   edges share an end within the tolerance and their bend brings them across each other further
-  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`;
+  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`, which
+  takes ends their vertices hold together for shared too, as fitted curves give them;
   `a_post_that_parts_a_blocks_top_shells_with_one_part_open`, in the same tests).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
@@ -1227,14 +1239,15 @@ the direction of the move, as the offset surface would move it, by `(√2 − 1)
 surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
 moves `(1 / sin(α/2) − 1) d`.
 
-A flat face moved straight out with a slot or a notch through the fillet in its inside corner
+A flat face moved straight out or in with a slot or a notch through the fillet in its inside corner
 (solidcraft#38382) moves as one with the pieces of fillet beside it (`offset_faces/slide.rs`): the
 removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
 topology stays, the edges and vertices of those faces move with them, and the walls between them and
 the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
-space swept; anything else there leaves the move to the local operation, as before. Near is read off
-boxes along x, y and z, and where those overlap off boxes along the move and the flat's longest
-straight edge, so a part that is turned takes its cut fillets along as an upright one does.
+space swept, which is then empty for a move out and all material for a move in; anything else there
+leaves the move to the local operation, as before. Near is read off boxes along x, y and z, and
+where those overlap off boxes along the move and the flat's longest straight edge, so a part that is
+turned takes its cut fillets along as an upright one does.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
@@ -1281,8 +1294,23 @@ The part as modelled, the move made before the hole was drilled, is built instea
 taken off, the hole filled (its mouth capped with the plane, the cap run into it), the faces
 moved and the rounds put back, and the hole drilled again along its own wall from its floor up
 past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cylinder wall about
-an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
-that failing too, the first refusal stands.
+an axis along the plane's normal, one flat floor), none of whose own faces moves (drilled again it
+would stand as it was, `a_blind_hole_moved_with_its_plate_is_not_drilled_again_as_it_was`), and only
+after the move as it stands refuses; that failing too, the first refusal stands.
+
+**A hole the moved faces fill.** Faces moved out by d fill every hole and pocket among them that is
+no wider than 2d: the walls meet, and a bore of radius r ≤ d has no offset surface. The local
+operation keeps every face, so it refuses. The hole is taken off first and the faces that are left
+are moved (`offset/filled_holes.rs`, `fill_narrow_holes`); an outside shell of a plate with a screw
+hole narrower than twice its wall is built so. With B the body, H the hole and Bd the body grown by
+d, (B ∪ H)d = Bd where every point of H is within d of the hole's sides and H leaves the body only
+through its mouths. That is proved, not measured on the result: the hole is the faces reached
+across edges that are not convex, it opens only through inner loops of parallel planes and lies on
+the body's side of each, and it is either round about their normal with no vertex further than d
+from the axis, or between two planes square to them no more than 2d apart. All its faces move, and
+so does a face it opens on. A bore through a counterbore's floor goes first, then the counterbore.
+Only after the move as it stands refuses; anything not proved leaves that refusal
+(`a_hole_narrower_than_twice_the_move_is_filled`).
 
 **A round that a hole cuts through** (tangency-labs/solidcraft#41611). A hole near a rounded corner
 can open the round from side to side, or take the whole line where it touches the moved face. No
