@@ -1001,6 +1001,8 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
         run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
+        let closed = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0]["closed"] == true;
+        assert!(closed, "the cut result must be closed, mirrored: {use_mirror}");
         valid_volume(&mut s, "Disc")
     };
 
