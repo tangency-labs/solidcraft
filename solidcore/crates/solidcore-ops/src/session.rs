@@ -296,13 +296,19 @@ pub fn tries_sizes() -> bool {
 /// than the point's own tolerance (solidcore's `Kernel::rays_as_asked`): a second try of a face's
 /// move on a body of several solids that lie on each other (tangency-labs/solidcraft#44810).
 pub fn with_rays_as_asked<R>(f: impl FnOnce() -> R) -> R {
+    asking_rays(true, f)
+}
+
+/// Runs `f` with [`with_rays_as_asked`]'s setting `on` or off for this thread's calls: work handed to
+/// another thread runs under its caller's ([`rays_as_asked`]).
+pub fn asking_rays<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             RAYS_AS_ASKED.with(|t| t.set(self.0));
         }
     }
-    let _restore = Restore(RAYS_AS_ASKED.with(|t| t.replace(true)));
+    let _restore = Restore(RAYS_AS_ASKED.with(|t| t.replace(on)));
     f()
 }
 
@@ -1439,7 +1445,7 @@ fn most_idle() -> usize {
 
 /// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
 /// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
-/// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
+/// "Certify geometry", its rays ([`rays_as_asked`]), its fuel and its stop token). On one item, in the browser build (no
 /// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
 /// the system refuses a thread, the items run here in turn. On an error the items not yet
 /// started are skipped and the first error in the items' order is returned.
@@ -1477,7 +1483,7 @@ where
     let outputs: Vec<Mutex<Option<Result<R>>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let (fixes, certify) = (current_fixes(), certifies());
+    let (fixes, certify, rays) = (current_fixes(), certifies(), rays_as_asked());
     let (contacts, grazes) = (CONTACTS.with(|c| c.borrow().clone()), grazes());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
@@ -1506,9 +1512,11 @@ where
                 with_readings(ContactReadings::default().with_meetings(meetings), || {
                     reading_contacts(contacts.clone(), || {
                         holding_grazes(grazes.clone(), || {
-                            crate::fuel::within(fuel, || match &token {
-                                Some(t) => crate::cancel::within(t, run_loop),
-                                None => run_loop(),
+                            asking_rays(rays, || {
+                                crate::fuel::within(fuel, || match &token {
+                                    Some(t) => crate::cancel::within(t, run_loop),
+                                    None => run_loop(),
+                                });
                             });
                         });
                     });
@@ -1648,6 +1656,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
+        let rays = k.rays_as_asked;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
@@ -1698,6 +1707,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
+                    wk.rays_as_asked = rays;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]

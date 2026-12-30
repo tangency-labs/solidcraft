@@ -2056,3 +2056,36 @@ fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
     assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
     assert!(!again());
 }
+
+/// The narrow rays of a face's second try reach the helpers its work is shared with, and a helper
+/// kernel that ran so keeps nothing of it for the next call (tangency-labs/solidcraft#44810).
+#[test]
+fn helpers_ask_with_the_callers_rays_and_keep_nothing_of_it() {
+    if most_idle() < 2 {
+        return;
+    }
+    // Two items that wait for each other: one of them always runs on a helper.
+    let both = std::sync::Barrier::new(2);
+    let mut k = fresh();
+    for on in [true, false, true, false] {
+        k.rays_as_asked = on;
+        let on_kernels = run_parallel(&mut k, vec![(), ()], |k, ()| {
+            both.wait();
+            Ok((std::thread::current().id(), k.rays_as_asked))
+        })
+        .unwrap();
+        assert_ne!(on_kernels[0].0, on_kernels[1].0);
+        assert_eq!(on_kernels.iter().map(|x| x.1).collect::<Vec<_>>(), [on, on]);
+
+        let on_threads = asking_rays(on, || {
+            map_parallel(vec![(), ()], |()| {
+                both.wait();
+                Ok((std::thread::current().id(), rays_as_asked()))
+            })
+        })
+        .unwrap();
+        assert_ne!(on_threads[0].0, on_threads[1].0);
+        assert_eq!(on_threads.iter().map(|x| x.1).collect::<Vec<_>>(), [on, on]);
+    }
+    assert!(!rays_as_asked());
+}

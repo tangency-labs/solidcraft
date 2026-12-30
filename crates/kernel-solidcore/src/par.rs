@@ -86,7 +86,8 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
-    // (`crate::rigor::second_try`), and inside its certified-retry scope
+    // (`crate::rigor::second_try`), with rays as narrow as the caller asks
+    // (`solidcore_ops::session::rays_as_asked`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
     let kernels = thread_kernels();
@@ -98,6 +99,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let rigor = crate::rigor::rigor();
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
+    let rays = solidcore_ops::session::rays_as_asked();
     let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
         let (r, w) = kernels.within(|| {
@@ -108,7 +110,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                             solidcraft_smlib::trace::scoped(traced.clone(), || {
                                 solidcraft_smlib::stop::scoped(stop.clone(), || {
                                     crate::validation::within(scope.clone(), || {
-                                        crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+                                        crate::rigor::second_try(second, || {
+                                            solidcore_ops::session::asking_rays(rays, || guard("parallel item", || Ok(f(item))).ok())
+                                        })
                                     })
                                 })
                             })
@@ -360,6 +364,18 @@ mod tests {
         let seen = || map_on_threads(&items, 4, |_| is_second_try());
         assert!(second_try(true, seen).iter().all(|r| *r == Some(true)));
         assert!(!is_second_try());
+        assert!(seen().iter().all(|r| *r == Some(false)));
+    }
+
+    /// A face's move tried again with narrow rays hands that to its worker threads, and a worker
+    /// thread keeps nothing of it (#44810).
+    #[test]
+    fn map_on_threads_carries_the_narrow_rays() {
+        use solidcore_ops::session::{rays_as_asked, with_rays_as_asked};
+        let items: Vec<u32> = (0..64).collect();
+        let seen = || map_on_threads(&items, 4, |_| rays_as_asked());
+        assert!(with_rays_as_asked(seen).iter().all(|r| *r == Some(true)));
+        assert!(!rays_as_asked());
         assert!(seen().iter().all(|r| *r == Some(false)));
     }
 
