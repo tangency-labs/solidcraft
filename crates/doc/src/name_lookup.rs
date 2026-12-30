@@ -5576,7 +5576,9 @@ pub(crate) fn faces_at_saved_point(body: &ModelBody, p: Vec3) -> Vec<(usize, Vec
 /// first's name. An edit that parts the two faces again (a taper on one of them) leaves the name on
 /// the first's piece, and the pick on the second's. The name still decides which face the
 /// reference is. This only finds where the pick went, so that the reference can say so. The face
-/// under the pick is decided exactly, on the trimmed faces ([`solidcraft_kernel::Body::face_at_point`]).
+/// under the pick is the one holding it within the body's own tolerance, decided exactly on the
+/// trimmed faces ([`solidcraft_kernel::Body::face_at_point`]): a face that moved off the point holds
+/// it no more.
 /// A face of the feature that made a found face is never it: a piece of the same face, or a face
 /// of the same feature that an edit moved under the pick, is no sign of a join parted again.
 pub(crate) fn face_at_pick_instead(body: &ModelBody, found: &[usize], p: Vec3) -> Option<usize> {
@@ -5601,7 +5603,10 @@ pub(crate) fn face_at_pick_instead(body: &ModelBody, found: &[usize], p: Vec3) -
 /// As [`face_at_pick_instead`] for faces: an edge along two features' coplanar faces that a join
 /// made one is named after the first feature's faces. When an edit parts those faces again, the
 /// name finds the first's piece of the edge, and a pick on the second's part lies on the other piece.
-/// Whether the pick lies on an edge is decided on the exact curves ([`exact_edge_through`]).
+/// The edge under the pick is the one a pick there finds ([`exact_edge_through`]), and it must hold
+/// the pick within the body's own tolerance ([`on_tolerance`]), measured on its exact curve: a pick
+/// reaches farther, and an edge that moved off the point by less than that holds it no more than
+/// the named one does.
 pub(crate) fn edge_at_pick_instead(b: &ModelBody, found: usize, near: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
@@ -5611,6 +5616,10 @@ pub(crate) fn edge_at_pick_instead(b: &ModelBody, found: usize, near: Vec3) -> O
         return None;
     }
     let edge = exact_edge_through(b, near).filter(|&edge| edge != found)?;
+    let holds = solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d <= on_tolerance(b));
+    if !holds {
+        return None;
+    }
     let names = face_names(b);
     let makers = |edge: usize| -> Option<std::collections::BTreeSet<u64>> {
         lookup.faces_of(edge)?.into_iter().map(|face| names.get(face as usize).and_then(|name| crate::persistent_name::made_by(name))).collect()

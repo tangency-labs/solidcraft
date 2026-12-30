@@ -1164,7 +1164,8 @@ fn a_projected_edge_keeps_its_curve_where_a_cut_put_a_vertex_on_it() {
 /// part lie on the block's pieces now, which no name of the slab's finds: its corner edge from
 /// `z` = 3 to 24 at `x` = `y` = 0, between its sides drawn by the lines `l1` and `l4`, and its
 /// front side, drawn by `l1` (feature 4). Each of those references says so. The pick on the slab's
-/// part still lies on the slab's piece: that one says nothing.
+/// part still lies on the slab's piece: that one says nothing. With the block moved off the picks
+/// as well, by less than a pick reaches, no piece holds them, and nothing is said.
 #[test]
 fn a_reference_picked_on_a_join_an_edit_parts_again_says_where_its_pick_lies() {
     let point = |id: &str, x: f64, y: f64| serde_json::json!({"fixed": false, "id": id, "pos": [x, y]});
@@ -1288,6 +1289,21 @@ fn a_reference_picked_on_a_join_an_edit_parts_again_says_where_its_pick_lies() {
     let Some(LinkGeom::Line(a, b)) = solved.sketch.curve_link_geom(*curve) else { panic!("not a line") };
     let (low, high) = (a.y.min(b.y), a.y.max(b.y));
     assert!(low.abs() < 1e-6 && (high - 3.).abs() < 1e-6, "{a:?} {b:?}");
+
+    // The block moved by 0.01 along x and along y as well (its sketch's plane): its corner is then
+    // 0.01 × √2 ≈ 0.014 from the pick, nearer than a pick reaches (2e-3 of the body's box diagonal,
+    // about 0.087) but off the point, and its front side is 0.01 off it. Nothing holds the pick
+    // any more, as when the block's piece leans off it: nothing is said.
+    let Some(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane }, .. }) = doc.feature_mut(3).map(|f| &mut f.kind) else {
+        panic!("the block's sketch")
+    };
+    *plane = Plane::new(Vec3::new(0.01, 0.01, 3.), Vec3::X, Vec3::Y).unwrap();
+    model.evaluate(&doc);
+    for id in [beside, on_face] {
+        let result = model.result(id).unwrap();
+        let told = result.warning.clone().unwrap_or_default();
+        assert!(result.error.is_none() && !told.contains("is no longer where it was picked"), "{result:?}");
+    }
 }
 
 /// #22522: the pieces of a split edge are read as one curve only where they are one: end to end
