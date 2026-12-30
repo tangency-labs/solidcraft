@@ -24,6 +24,14 @@ fn cut_end(s: &mut Session, x: f64) {
     run(s, "solid.box", json!({"corner": [x, -60, -60], "length": 200, "width": 160, "height": 120, "operation": "cut"}));
 }
 
+/// The end cut off by an Extrude square through the sheet, which goes straight into its outline.
+fn extrude_end(s: &mut Session, x: f64) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "End"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [x, -60], "p1": [200, 100]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "End", "distance": 60, "symmetric": true, "operation": "cut"}));
+}
+
 fn other_side(s: &mut Session) {
     run(s, "sheet.flange", json!({"type": "edge", "edges": [[20, 40, 2.5]], "height": 8}));
 }
@@ -128,37 +136,40 @@ fn a_flange_after_a_cut_past_a_corner_beside_a_bend_stops_at_the_cut() {
 
 /// The end cut off within the set-back of the first flange, or where its bend ends, then a flange on the new
 /// end. Set back from the corners, it runs from corner to corner less its set-backs. Along the whole end, it
-/// makes the part that a sheet drawn with that end makes, with the same corner beside the first (#42857).
+/// makes the part that a sheet drawn with that end makes, with the same corner beside the first (#42857). The
+/// end is cut off by a box, read off the body, and by an Extrude, which goes straight into the outline.
 #[test]
 fn a_flange_on_an_end_cut_within_a_set_back_starts_from_the_corner() {
     for (t, setback, off) in [(1.0, 1.0, 0.5), (2.5, 2.5, 1.25), (2.5, 2.0, 0.5), (1.0, 1.0, 1.0), (2.5, 2.5, 2.5), (2.5, 1.25, 1.25)] {
         let x = 60.0 - off;
         let end = |back: f64| json!({"type": "edge", "edges": [[x, 20, t]], "height": 10, "start_setback": back, "end_setback": back});
-        let cut = || {
-            let mut s = sheet_of(t, setback);
-            cut_end(&mut s, x);
-            s
-        };
-        let what = format!("{t} thick, set back {setback}, cut at {x}");
-        let mut s = cut();
-        let before = size(&mut s)[0];
-        let back = 3.0 * t;
-        run(&mut s, "sheet.flange", end(back));
-        // It adds its section over its length, less the reliefs beside it: `t` wide and 2.5 `t` deep.
-        let want = (40.0 - 2.0 * back) * flange_section(t) - 2.0 * t * 2.5 * t * t;
-        let adds = size(&mut s)[0] - before;
-        assert!((adds - want).abs() < 1e-6 * before, "{what}: adds {adds}, not {want}");
+        for (tool, cut_off) in [("box", cut_end as fn(&mut Session, f64)), ("extrude", extrude_end)] {
+            let cut = || {
+                let mut s = sheet_of(t, setback);
+                cut_off(&mut s, x);
+                s
+            };
+            let what = format!("{t} thick, set back {setback}, cut at {x} by {tool}");
+            let mut s = cut();
+            let before = size(&mut s)[0];
+            let back = 3.0 * t;
+            run(&mut s, "sheet.flange", end(back));
+            // It adds its section over its length, less the reliefs beside it: `t` wide and 2.5 `t` deep.
+            let want = (40.0 - 2.0 * back) * flange_section(t) - 2.0 * t * 2.5 * t * t;
+            let adds = size(&mut s)[0] - before;
+            assert!((adds - want).abs() < 1e-6 * before, "{what}: adds {adds}, not {want}");
 
-        let mut s = cut();
-        run(&mut s, "sheet.flange", end(0.0));
-        let mut drawn = Session::default();
-        base(&mut drawn, t, x);
-        let first = json!({"type": "edge", "edges": [[20, 0, t]], "height": 10, "start_setback": setback, "end_setback": setback - off});
-        run(&mut drawn, "sheet.flange", first);
-        run(&mut drawn, "sheet.flange", end(0.0));
-        let (got, want) = (size(&mut s), size(&mut drawn));
-        assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - x).abs() < 1e-6, "{what}, along the end: {got:?}, not {want:?}");
-        assert_eq!(counts(&mut s), counts(&mut drawn), "{what}, along the end");
+            let mut s = cut();
+            run(&mut s, "sheet.flange", end(0.0));
+            let mut drawn = Session::default();
+            base(&mut drawn, t, x);
+            let first = json!({"type": "edge", "edges": [[20, 0, t]], "height": 10, "start_setback": setback, "end_setback": setback - off});
+            run(&mut drawn, "sheet.flange", first);
+            run(&mut drawn, "sheet.flange", end(0.0));
+            let (got, want) = (size(&mut s), size(&mut drawn));
+            assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - x).abs() < 1e-6, "{what}, along the end: {got:?}, not {want:?}");
+            assert_eq!(counts(&mut s), counts(&mut drawn), "{what}, along the end");
+        }
     }
 }
 
