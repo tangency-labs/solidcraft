@@ -1064,7 +1064,7 @@ fn name_joint_value(s: &mut Session, p: &Value) -> Result<Value> {
     let dofs = j.kind.dofs();
     let index = match p.get("value") {
         None | Some(Value::Null) => 0,
-        Some(v) => super::joints::value_index(j, v, cmd)?,
+        Some(v) => super::joints::index_of_value(j, v, cmd)?,
     };
     if dofs.get(index).is_none() {
         return Err(bad(cmd, format!("joint `{}` has no value {index}; its values are {}", j.name, dofs.join(", "))));

@@ -3764,12 +3764,6 @@ pub struct SetJointZeroParams {
     pub quiet: Option<bool>,
 }
 
-impl<'de> Deserialize<'de> for JointValue {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        JointValue::read(&Value::deserialize(d)?).map_err(D::Error::custom)
-    }
-}
-
 /// What `joint.set_zero` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SetJointZeroResult {

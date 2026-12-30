@@ -6,7 +6,7 @@ use serde_json::Value;
 use solidcraft_doc::expr;
 use solidcraft_doc::joints;
 
-use super::{active_joint_values, joint_id, reply, resolve, solve_report, value, value_index};
+use super::{active_joint_values, index_of_value, joint_id, reply, resolve, solve_report, value};
 use crate::params::bad;
 use crate::schema::TypedContract;
 use crate::schema::joints::{SetJointZeroParams, SetJointZeroResult, ValueUnit, ZeroShiftedResult};
@@ -24,7 +24,7 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     let dofs = j.kind.dofs();
     let index = match p.get("value").filter(|v| !v.is_null()) {
-        Some(v) => value_index(j, v, cmd)?,
+        Some(v) => index_of_value(j, v, cmd)?,
         None if dofs.len() > 1 => {
             return Err(bad(cmd, format!("joint `{}` has more than one value: give `value`, one of {}", j.name, dofs.join(", "))));
         }

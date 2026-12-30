@@ -4761,7 +4761,7 @@ fn whole_index(p: &Value, key: &str, cmd: &str) -> Result<usize> {
 
 /// Which value of `j` the parameter `value` names: its name (`distance`, `angle`) or its index,
 /// which may be past the joint's last.
-pub(super) fn value_index(j: &Joint, v: &Value, cmd: &str) -> Result<usize> {
+pub(super) fn index_of_value(j: &Joint, v: &Value, cmd: &str) -> Result<usize> {
     let dofs = j.kind.dofs();
     let whole = || bad(cmd, "`value` must be a name or a whole number, 0 or more");
     match v {
