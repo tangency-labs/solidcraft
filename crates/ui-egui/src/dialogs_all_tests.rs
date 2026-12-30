@@ -3839,7 +3839,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     h.app.session.selection = vec![Sel::Face { body: target.clone(), index, point }];
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
-    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false };
+    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false, from_pull: false };
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
     let (command, params) = &commands[0];
@@ -3873,6 +3873,41 @@ fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
     *tangent = true;
     let fields = super::tool_definitions::fields(&mut d).unwrap();
     assert_eq!(fields.iter().find(|field| field.id == "angle").unwrap().help, None);
+}
+
+/// A draft an earlier build on scx saved measures its angle from the pull direction (behaviour decision 262), and its
+/// window says that instead; a draft made since, and a new one, add to the wall's slope. The window sends the same
+/// values for both, and OK keeps the angle as it was meant: 3° from the pull on a wall leaning 5°, 20 x 20 x 20.
+#[test]
+fn an_earlier_drafts_angle_says_it_is_measured_from_the_pull() {
+    let tip = |d: &mut Dialog| super::tool_definitions::fields(d).unwrap().iter().find(|field| field.id == "angle").unwrap().help.map(str::to_string);
+    for (from_pull, words, degrees) in [(false, "Added to the wall's own slope.", 8.0_f64), (true, "Measured from the pull direction.", 3.0)] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"})).unwrap();
+        for angle in [5, 3] {
+            h.app.run("solid.draft", json!({"faces": [[20, 10, 0.1]], "angle": angle, "neutral": "XY"})).unwrap();
+        }
+        let mut file: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["from_pull"] = json!(from_pull);
+        h.app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let mut d = h.app.dialog.take().unwrap();
+        assert_eq!(tip(&mut d).as_deref(), Some(words));
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert!(commands.iter().all(|(_, params)| !params.to_string().contains("from_pull")), "{commands:?}");
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (command, params) in &commands {
+            h.app.run(command, params.clone()).unwrap();
+        }
+        let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 8000.0 - 4000.0 * solidcraft_math::det::DetMath::det_tan(degrees.to_radians());
+        assert!((volume - want).abs() < 1e-6, "from the pull {from_pull}: {volume}, not {want}");
+        let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
+        *tangent = true;
+        assert_eq!(tip(&mut d), None);
+        assert_eq!(tip(&mut Dialog::for_command(&h.app, "solid.draft").unwrap()).as_deref(), Some("Added to the wall's own slope."));
+    }
 }
 
 #[test]
@@ -7788,6 +7823,54 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
+
+/// Behaviour decision 249 (scx D204): on a closed sheet that records no inside the wall goes the way the faces look, so
+/// Reverse Normal turns the side over and a positive thickness can mean inward. The arrow shows the side before OK:
+/// away from the tube's middle circle exactly where the wall that OK builds is the one outside, 2 pi^2 40 (7^2 - 5^2)
+/// for a tube of radius 5 round a circle of 40, and not 2 pi^2 40 (5^2 - 3^2).
+#[test]
+fn thickens_arrow_on_a_closed_tube_shows_the_side_the_wall_goes_to() {
+    use crate::dialogs_surface::Surf;
+    use std::f64::consts::PI;
+    let mut sides = Vec::new();
+    for turned in [false, true] {
+        let mut h = Harness::new();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 40})),
+            ("sketch.finish", json!({})),
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"})),
+            ("sketch.circle.center", json!({"center": [40, 0], "radius": 5})),
+            ("sketch.finish", json!({})),
+            ("surface.sweep", json!({"sketch": "Ring", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "Tube"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        if turned {
+            h.app.run("surface.reverse_normal", json!({"body": "Tube"})).unwrap();
+        }
+        h.app.session.selection = vec![Sel::Body { name: "Tube".into() }];
+        let mut thicken = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+        if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+            *thickness = "2".into();
+        }
+        let arrows = crate::canvas::normal_arrows(&h.app, &thicken);
+        assert!(!arrows.is_empty());
+        let outward = |&(at, n): &(Vec3, Vec3)| {
+            let round = (at.x * at.x + at.y * at.y).sqrt();
+            let middle = Vec3::new(at.x * 40.0 / round, at.y * 40.0 / round, 0.0);
+            (at - middle).dot(n) > 0.0
+        };
+        let out = outward(&arrows[0]);
+        assert!(arrows.iter().all(|a| outward(a) == out), "{arrows:?}");
+        h.app.run("surface.thicken", json!({"bodies": ["Tube"], "thickness": 2, "operation": "new_body", "body_name": "Wall"})).unwrap();
+        let built = h.app.run("inspect.measure", json!({"bodies": ["Wall"]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let expected = 2.0 * PI * PI * 40.0 * if out { 24.0 } else { 16.0 };
+        assert!((built - expected).abs() < expected * 1e-6, "turned {turned}, the arrow points out {out}: {built} not {expected}");
+        sides.push(out);
+    }
+    assert_ne!(sides[0], sides[1], "Reverse Normal turns the side over");
 }
 
 /// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the

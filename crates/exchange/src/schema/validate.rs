@@ -33,9 +33,14 @@ fn body(b: &Body) -> Result {
     }
     for (i, e) in b.edges.iter().enumerate() {
         check(e.index.index() == i, || format!("edge {i} says it is edge {}", e.index))?;
-        check(e.bounds.faces().all(|f| f.index() < nf), || format!("edge `{}`: a face it bounds is out of range", e.name))?;
+        check(e.faces().all(|f| f.index() < nf), || format!("edge `{}`: a face it bounds is out of range", e.name))?;
         if let Bounds::Between(a, c) = e.bounds {
             check(a != c, || format!("edge `{}` is between face {a} and itself (a seam)", e.name))?;
+        }
+        if !e.also.is_empty() {
+            check(matches!(e.bounds, Bounds::Between(..)), || format!("edge `{}`: a seam that bounds further faces", e.name))?;
+            let mut seen = BTreeSet::new();
+            check(e.faces().all(|f| seen.insert(f.index())), || format!("edge `{}` names a face twice", e.name))?;
         }
         check(e.ends.iter().flatten().all(|v| v.index() < nv), || format!("edge `{}`: an end is out of range", e.name))?;
         check(e.path.iter().all(|v| v.index() < np), || format!("edge `{}`: a path vertex is out of range", e.name))?;

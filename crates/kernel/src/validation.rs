@@ -910,11 +910,13 @@ fn verdict(what: &str, check: Result<Verdict>) -> Result<()> {
         // Where the check failed the body, as the refusal's place (decision 86).
         Verdict::Refused(detail, site) => {
             log::warn!("{what}: {REFUSES_RESULT} {detail}");
-            let place = site.as_ref().and_then(|s| s.point).map(|p| format!(", the first near {}", crate::text::point_text(p))).unwrap_or_default();
-            let refusal = KernelError::Failed(format!("{what}: {REFUSES_RESULT} {}{place}", in_words(&detail)));
+            let said = format!("{what}: {REFUSES_RESULT} {}", in_words(&detail));
             Err(match site {
-                Some(site) => refusal.at(*site),
-                None => refusal,
+                Some(site) => match site.point {
+                    Some(p) => KernelError::Failed(format!("{said}, the first near {}", crate::text::point_text(p))).at(*site),
+                    None => KernelError::Failed(said).at(*site),
+                },
+                None => KernelError::Failed(said),
             })
         }
     }

@@ -87,8 +87,13 @@ pub struct Edge {
     pub index: EdgeIndex,
     #[serde(default)]
     pub name: EdgeName,
-    /// The faces it bounds.
+    /// The faces it bounds: where more than two meet, two of them, the others in `also`.
     pub bounds: Bounds,
+    /// The further faces it bounds, where more than two meet: solids joined as one body that touch
+    /// along it, a solid that touches itself there, or sheets joined on it. Empty, and left out of
+    /// the JSON, for any other edge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<FaceIndex>,
     #[serde(default)]
     pub curve: Curve,
     /// The corners at its start and end (the same one for a closed edge).
@@ -296,7 +301,7 @@ impl Body {
 
     /// The edges that bound `face`.
     pub fn edges_of(&self, face: FaceIndex) -> impl Iterator<Item = &Edge> + '_ {
-        self.edges.iter().filter(move |e| e.bounds.contains(face))
+        self.edges.iter().filter(move |e| e.faces().any(|f| f == face))
     }
 
     /// The edges that end at `vertex`.
@@ -306,6 +311,11 @@ impl Body {
 }
 
 impl Edge {
+    /// Every face it bounds, each once.
+    pub fn faces(&self) -> impl Iterator<Item = FaceIndex> + '_ {
+        self.bounds.faces().chain(self.also.iter().copied())
+    }
+
     /// The positions along the edge, start to end.
     pub fn points<'a>(&'a self, body: &'a Body) -> impl Iterator<Item = Point> + 'a {
         self.path.iter().filter_map(move |v| body.position(*v))

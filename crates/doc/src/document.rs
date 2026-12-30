@@ -1785,9 +1785,9 @@ pub enum FeatureKind {
         #[serde(default = "FilletEnd::missing", skip_serializing_if = "FilletEnd::is_unsaid")]
         curved_end: FilletEnd,
         /// How the round ends at the end of a picked edge past which the part goes on (scx PF9234,
-        /// behaviour decision 206): `as_before` (what a new fillet gets for now, and what one saved
-        /// without the field reads as), `square` (it stops there) or `run_on` (straight on along the
-        /// edge). Always written, so that no later default changes a saved design
+        /// behaviour decisions 206 and 216): `stop_at_wall` (a new fillet's: it stops where a wall ends
+        /// the edge), `as_before` (what one saved without the field reads as), `square` (it stops there)
+        /// or `run_on` (it goes on past it). Always written, so that no later default changes a saved design
         /// (`format/pending/blend-ends.rs`).
         #[serde(default = "crate::BlendEnd::missing")]
         ends: crate::BlendEnd,
@@ -1852,9 +1852,9 @@ pub enum FeatureKind {
         #[serde(default = "FilletOverflow::chamfer_missing", skip_serializing_if = "FilletOverflow::is_roll_past")]
         overflow: FilletOverflow,
         /// How the bevel ends at the end of a picked edge past which the part goes on (scx PF9234,
-        /// behaviour decision 206): `as_before` (what a new chamfer gets for now, and what one saved
-        /// without the field reads as), `square` (it stops there) or `run_on` (straight on along the
-        /// edge). Always written, so that no later default changes a saved design
+        /// behaviour decisions 206 and 216): `stop_at_wall` (a new chamfer's: it stops where a wall ends
+        /// the edge), `as_before` (what one saved without the field reads as), `square` (it stops there)
+        /// or `run_on` (it goes on past it). Always written, so that no later default changes a saved design
         /// (`format/pending/blend-ends.rs`).
         #[serde(default = "crate::BlendEnd::missing")]
         ends: crate::BlendEnd,
@@ -2582,6 +2582,12 @@ pub enum FeatureKind {
         /// Find the reflect lines on the picked rounds and fill out to the plane.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tangent: bool,
+        /// The angle is measured from the pull direction, not added to the lean a face has already
+        /// (behaviour decision 262), and 0 stands the face upright: set on each draft of a design
+        /// last saved by a build on scx that meant it so (`format/pending/draft-from-pull.rs`), so it
+        /// keeps its shape. A new draft has none. A tangent draft doesn't read it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_pull: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },

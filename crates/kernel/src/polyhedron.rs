@@ -209,10 +209,17 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
 /// lean in (positive angle) going along `pull` (scx's draft). The lines `b`'s faces were split
 /// along on purpose stay on the result, as a shell's do.
-pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+pub fn draft(
+    b: &Body,
+    faces: &[Vec3],
+    neutral: &solidcraft_values::Plane,
+    pull: Vec3,
+    angle: f64,
+    from: crate::offset_backend::DraftFrom,
+) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
+    Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle, from)?.inherit_split_lines(&[b]))
 }
 
 /// [`draft`] of the faces given by their numbers in `b`'s face order (Parting Draft), handed to
@@ -223,7 +230,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcraft_values::Plane, pull:
 pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    crate::offset_backend::draft_of(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
+    crate::offset_backend::draft_of(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle, crate::offset_backend::DraftFrom::Face)
 }
 
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several

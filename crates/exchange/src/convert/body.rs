@@ -91,15 +91,23 @@ pub(crate) fn body(doc: &Document, b: &ModelBody, tolerance: Tolerance, mass: bo
                 let [a, z] = if flipped { [z, a] } else { [a, z] };
                 [VertexIndex(index32(a)), VertexIndex(index32(z))]
             });
-            let bounds = match edge_faces.get(i).map(Vec::as_slice) {
-                Some(&[a, c]) if a != c => Bounds::Between(FaceIndex(a), FaceIndex(c)),
-                Some(&[a, ..]) => Bounds::Seam(FaceIndex(a)),
-                _ => return Err(Error::Invalid(format!("body {}: edge {i} bounds no face", b.name))),
+            // Each face once: a kernel may name one again for each time the edge is used.
+            let mut beside: Vec<u32> = Vec::new();
+            for f in edge_faces.get(i).into_iter().flatten() {
+                if !beside.contains(f) {
+                    beside.push(*f);
+                }
+            }
+            let (bounds, also) = match beside.as_slice() {
+                &[a] => (Bounds::Seam(FaceIndex(a)), Vec::new()),
+                &[a, c, ref more @ ..] => (Bounds::Between(FaceIndex(a), FaceIndex(c)), more.iter().copied().map(FaceIndex).collect()),
+                [] => return Err(Error::Invalid(format!("body {}: edge {i} bounds no face", b.name))),
             };
             Ok(Edge {
                 index: EdgeIndex(index32(i)),
                 name: EdgeName(edge_names.get(i).cloned().unwrap_or_default()),
                 bounds,
+                also,
                 curve: curve(&b.body, brep.is_some(), i),
                 ends,
                 path,

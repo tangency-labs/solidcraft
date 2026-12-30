@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.draft.angle_from_pull_tip": "Measured from the pull direction."
+  },
+  "ar": {
+    "ui.draft.angle_from_pull_tip": "تُقاس من اتجاه السحب."
+  },
+  "de": {
+    "ui.draft.angle_from_pull_tip": "Wird von der Entformungsrichtung aus gemessen."
+  },
+  "he": {
+    "ui.draft.angle_from_pull_tip": "נמדדת מכיוון המשיכה."
+  },
+  "ja": {
+    "ui.draft.angle_from_pull_tip": "抜き方向から測ります。"
+  },
+  "ko": {
+    "ui.draft.angle_from_pull_tip": "빼기 방향을 기준으로 측정합니다."
+  },
+  "vi": {
+    "ui.draft.angle_from_pull_tip": "Được đo từ hướng kéo."
+  },
+  "zh": {
+    "ui.draft.angle_from_pull_tip": "从拔模方向开始测量。"
+  }
+}

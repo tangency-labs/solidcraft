@@ -19,14 +19,19 @@ pub enum BlendEnd {
     AsBefore,
     /// It stops at the end of the picked edge.
     Square,
-    /// It goes straight on along the edge until the stock it is in ends.
+    /// It goes on past the end: straight along the edge until the stock it is in ends, or over an
+    /// opening that widens behind the wall there, to the wall behind it.
     RunOn,
+    /// It stops where a wall ends the edge, and ends as [`Self::AsBefore`] where the part goes on
+    /// smoothly past it (behaviour decision 216). What nobody chose: the window shows Stop or Run On,
+    /// by what is built.
+    StopAtWall,
 }
 
 impl BlendEnd {
-    /// What a new Fillet or Chamfer gets. The one place that says so: when Stop becomes the default,
-    /// this becomes [`BlendEnd::Square`], and [`BlendEnd::missing`] stays.
-    pub const NEW: BlendEnd = BlendEnd::AsBefore;
+    /// What a new Fillet or Chamfer gets. The one place that says so; what a saved one without the
+    /// word reads as is [`BlendEnd::missing`].
+    pub const NEW: BlendEnd = BlendEnd::StopAtWall;
 
     /// What a feature saved without the field reads as, for serde: it rebuilds as it was. Every save
     /// writes the word, so that no later default changes a saved design.
@@ -40,12 +45,13 @@ impl BlendEnd {
             BlendEnd::AsBefore => "as_before",
             BlendEnd::Square => "square",
             BlendEnd::RunOn => "run_on",
+            BlendEnd::StopAtWall => "stop_at_wall",
         }
     }
 
     /// The end of [`Self::word`].
     pub fn from_word(word: &str) -> Option<Self> {
-        [BlendEnd::AsBefore, BlendEnd::Square, BlendEnd::RunOn].into_iter().find(|e| e.word() == word)
+        [BlendEnd::AsBefore, BlendEnd::Square, BlendEnd::RunOn, BlendEnd::StopAtWall].into_iter().find(|e| e.word() == word)
     }
 
     /// The kernel's style.
@@ -54,6 +60,7 @@ impl BlendEnd {
             BlendEnd::AsBefore => kernel::EndStyle::AsBefore,
             BlendEnd::Square => kernel::EndStyle::Square,
             BlendEnd::RunOn => kernel::EndStyle::RunOn,
+            BlendEnd::StopAtWall => kernel::EndStyle::StopAtWall,
         }
     }
 
@@ -62,6 +69,7 @@ impl BlendEnd {
             kernel::EndStyle::AsBefore => BlendEnd::AsBefore,
             kernel::EndStyle::Square => BlendEnd::Square,
             kernel::EndStyle::RunOn => BlendEnd::RunOn,
+            kernel::EndStyle::StopAtWall => BlendEnd::StopAtWall,
         }
     }
 }

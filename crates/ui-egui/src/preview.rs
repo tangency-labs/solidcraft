@@ -1959,7 +1959,7 @@ pub(crate) fn blend_ends(
     let ends = p.model.offered_blend_ends(&p.doc, id, size)?;
     let Some(frame) = feature_frame(&s.placed_document(), &p.doc, id) else { return Some(ends) };
     let shown =
-        ends.into_iter().map(|e| solidcraft_engine::kernel::OfferedEnd { at: apply_point(&frame, e.at), along: apply_vector(&frame, e.along) });
+        ends.into_iter().map(|e| solidcraft_engine::kernel::OfferedEnd { at: apply_point(&frame, e.at), along: apply_vector(&frame, e.along), ..e });
     Some(shown.collect())
 }
 

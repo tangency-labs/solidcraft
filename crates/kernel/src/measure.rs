@@ -284,7 +284,8 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 ///   surface bounded by the same edges, and its other faces making up whole shells of their own,
 ///   `after`'s boundary is `before`'s with those shells added: closed voids the cut left, nothing
 ///   else. What it took is then their volume, enclosed on their faces alone
-///   (`scx_mass::enclose_shell`) to a width far below a hundredth of a mm³, its middle taken.
+///   (`scx_mass::enclose_shell`) to a width far below a hundredth of a mm³, or for a large void
+///   to [`MASS_ACCURACY`] of its volume (see [`void_width`]), its middle taken.
 /// - **Otherwise** both bodies' volumes, through one face memo (`scx_mass`'s, keyed by each face's
 ///   bits): `after`'s faces the cut kept are read from `before`'s, the same bits as integrating
 ///   them again, so the difference is [`measure_mass`]'s. A body's kept mass is used as it is,
@@ -332,9 +333,19 @@ pub fn cut_taken_volume(before: &Body, after: &Body) -> Result<f64> {
     Ok(was - now)
 }
 
-/// Widest enclosure of a new void's volume [`cut_taken_volume`] takes the middle of (mm³): the
-/// warning shows hundredths.
+/// Widest enclosure of a small new void's volume [`cut_taken_volume`] takes the middle of (mm³):
+/// the warning shows hundredths.
 const VOID_WIDTH: f64 = 1e-6;
+
+/// The width a void's enclosure is refined to, from a first enclosure `e` of it: [`VOID_WIDTH`],
+/// or [`MASS_ACCURACY`] of the most the void can hold where that is wider. A fixed width is below
+/// what a double reaches on a void a few hundred mm across (about 1e-13 of its volume): the
+/// enclosure then ran to its cell cap, about 5 s, gave up, and both bodies were measured anyway,
+/// each to [`MASS_ACCURACY`] of its own volume, no finer than this.
+fn void_width(e: &scx_mass::VolumeEnclosure) -> f64 {
+    let most = e.lo.abs().max(e.hi.abs());
+    if most.is_finite() { VOID_WIDTH.max(MASS_ACCURACY * most) } else { VOID_WIDTH }
+}
 
 /// [`cut_taken_volume`]'s volume of the voids `after` adds to `before`, when its history proves
 /// that is all the cut changed; `None` when it does not, or an enclosure does not settle.
@@ -389,8 +400,11 @@ fn new_voids_volume(before: &Body, after: &Body) -> Option<f64> {
         }
         let stop = crate::scx::call_stop();
         let mut budget = scx_num::budget::Budget::new(MASS_WORK);
-        let e = scx_mass::enclose_shell(a, shell.id(), VOID_WIDTH, &mut budget, &stop).ok()?;
-        if e.settle != scx_mass::Settle::Reached || !(e.lo.is_finite() && e.hi.is_finite()) || e.width() > VOID_WIDTH {
+        // A first coarse enclosure gives the void's size, then the width that size allows.
+        let rough = scx_mass::enclose_shell(a, shell.id(), f64::MAX, &mut budget, &stop).ok()?;
+        let width = void_width(&rough);
+        let e = if rough.width() <= width { rough } else { scx_mass::enclose_shell(a, shell.id(), width, &mut budget, &stop).ok()? };
+        if e.settle != scx_mass::Settle::Reached || !(e.lo.is_finite() && e.hi.is_finite()) || e.width() > width {
             return None;
         }
         total += (0.5 * (e.lo + e.hi)).abs();
@@ -1347,6 +1361,23 @@ mod tests {
         assert!((taken - (192.0 + 2.0 * 2.0 * 10.0)).abs() < 1e-6, "{taken}");
         let (was, now) = (block(), boolean(&block(), &tools, BoolOp::Cut).unwrap().unwrap());
         assert_eq!(taken.to_bits(), (measure_mass(&was).unwrap().volume - measure_mass(&now).unwrap().volume).to_bits());
+    }
+
+    /// A large closed void is measured on its own faces too: a cube 4 m on a side less a ball of
+    /// radius 1 m in its middle. Enclosed to a fixed 1e-6 mm³, finer than a double reaches on a
+    /// void this size, the enclosure ran to its cell cap (about 5 s) and both bodies' masses were
+    /// measured after all; to [`MASS_ACCURACY`] of the void's volume it settles at once.
+    #[test]
+    fn a_large_voids_taken_volume_is_measured_on_the_void() {
+        let r = 1000.0;
+        let before = crate::box_solid(Vec3::ZERO, Vec3::new(4.0 * r, 4.0 * r, 4.0 * r)).unwrap();
+        let ball = crate::sphere(Vec3::new(2.0 * r, 2.0 * r, 2.0 * r), r).unwrap();
+        let after = boolean(&before, &ball, BoolOp::Cut).unwrap().unwrap();
+        assert!(after.shell_count() > before.shell_count(), "the cut leaves a void");
+        let taken = cut_taken_volume(&before, &after).unwrap();
+        let ball = 4.0 / 3.0 * std::f64::consts::PI * r * r * r;
+        assert!((taken - ball).abs() <= 1e-8 * ball, "{taken} against {ball}");
+        assert!(!before.has_cached_mass() && !after.has_cached_mass(), "measured on the void alone");
     }
 
     /// Whether a face's normals turn past an angle, through the adapter (#35612): the loft of

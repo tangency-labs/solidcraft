@@ -146,6 +146,13 @@ pub(crate) fn refused_on(b: Option<&Body>, op: &str, wall: Option<f64>, e: Offse
             let (said, at) = topology_words(b, cause);
             KernelError::Failed(format!("not supported yet: {op}: {said}")).at(at)
         }
+        // Without a cause that scx can tell: the first of the faces it names.
+        OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { ref faces, cause: None, .. }) if !faces.is_empty() => {
+            let named = faces.first().copied();
+            let said = named.map(|f| face_named(b, f)).unwrap_or_default();
+            KernelError::Failed(format!("not supported yet: {op}: {said} and the faces beside it no longer meet as they did"))
+                .at(named.map(|f| on_face(b, f)).unwrap_or_default())
+        }
         // A round that stops square at another (scx PF9234), and rounds that meet in one point: which
         // face it is, in plain words.
         OffsetError::Unsupported(why @ OffsetUnsupported::Blend { face, .. }) => {
@@ -924,6 +931,12 @@ fn transform_numbered(b: &Body, chosen: usize, by: FaceTurn) -> Result<Body> {
         }
         leaves_no_solid(NAME, &e).unwrap_or_else(|| KernelError::Failed(format!("{NAME}: {e}")))
     };
+    // A strip too narrow to build comes first: it says what to do, whichever way scx met it.
+    let refused = |e: scx_local::LocalError, motion: scx_local::Motion| {
+        let moved = || Some((face, brep.face(face)?.surface().transformed(&motion.rigid()?).ok()?.0));
+        narrow_strip(b, &e, || moved().map(|m| vec![m]))
+            .map_or_else(|| refused(e), |(said, at)| KernelError::Invalid(format!("{NAME}: {said}")).at(at))
+    };
     let at_plate = match at_plate {
         crate::AtPlate::CutIn => scx_local::AtPlate::CutIn,
         crate::AtPlate::Stop => scx_local::AtPlate::Stop,
@@ -937,7 +950,7 @@ fn transform_numbered(b: &Body, chosen: usize, by: FaceTurn) -> Result<Body> {
         (true, false) => scx_local::Motion::Rotate { point: at, axis: axis()?, angle },
         (false, _) => scx_local::Motion::Translate(by),
     };
-    let done = with_cx(|cx| scx_local::move_faces_with(brep, &[face], motion, at_plate, cx).map_err(refused))?;
+    let done = with_cx(|cx| scx_local::move_faces_with(brep, &[face], motion, at_plate, cx).map_err(|e| refused(e, motion)))?;
     // A motion that leaves the face where it was (a plane slid along itself, a face turned
     // about its own axis) changes nothing: the body as it was, with identity history.
     if done.changes.is_empty() {
@@ -1023,9 +1036,31 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 }
 
 /// [`crate::draft`] on scx: the faces under the points `at` tilted by `angle` about their lines
-/// on `neutral`, leaning in going along `pull`; the faces around them extended or trimmed.
-pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    draft_of(b, Draft::At(at), neutral, pull, angle)
+/// on `neutral`, leaning in going along `pull`, the angle measured from `from`; the faces around
+/// them extended or trimmed.
+pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64, from: DraftFrom) -> Result<Body> {
+    draft_of(b, Draft::At(at), neutral, pull, angle, from)
+}
+
+/// What a draft's angle is measured from (behaviour decision 262). It differs only for a face that
+/// leans already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftFrom {
+    /// Where the face stands, as solidcore turns it: the angle is added to its lean. 0 is refused.
+    #[default]
+    Face,
+    /// The pull direction: the face leans by the angle, wherever it stood, and 0 stands it upright
+    /// (behaviour decision 95). Only for drafts saved by the port's own builds that meant it so.
+    Pull,
+}
+
+impl DraftFrom {
+    fn ops(self, angle: f64) -> scx_local::DraftAngle {
+        match self {
+            Self::Pull => scx_local::DraftAngle::FromPull(angle),
+            Self::Face => scx_local::DraftAngle::FromFace(angle),
+        }
+    }
 }
 
 /// Which faces [`draft`] tilts.
@@ -1039,13 +1074,17 @@ pub(crate) enum Draft<'a> {
 }
 
 /// [`draft`] of the faces `faces` names.
-pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    // A draft of 0° sets each picked face upright, parallel to the pull about its trace on the
-    // neutral plane (scx PF5888, behaviour decision 95): a face already upright is left as it
-    // is, a tilted one is straightened and said so ([`straightened`]). Main refuses 0°. The
-    // largest angle taken is a right angle less 0.001 rad (89.9427°) either way.
-    if !angle.is_finite() || angle.abs() >= MAX_DRAFT {
-        return Err(KernelError::Invalid(DRAFT_RANGE.into()));
+pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64, from: DraftFrom) -> Result<Body> {
+    // Measured from the pull, 0° sets each picked face upright, parallel to the pull about its trace on
+    // the neutral plane (scx PF5888, behaviour decision 95): one already upright is left as it is, a
+    // tilted one is straightened and said so ([`straightened`]). Added to the face's lean it tilts
+    // nothing, and is refused as on solidcore. The largest angle taken is a right angle less
+    // 0.001 rad (89.9427°) either way.
+    let past = !angle.is_finite() || angle.abs() >= MAX_DRAFT;
+    match from {
+        DraftFrom::Face if past || angle == 0.0 => return Err(KernelError::Invalid(DRAFT_ANGLES.into())),
+        DraftFrom::Pull if past => return Err(KernelError::Invalid(DRAFT_RANGE.into())),
+        _ => {}
     }
     let pull = vector([pull.x, pull.y, pull.z]).normalized().ok_or_else(|| KernelError::Invalid("pull direction".into()))?;
     let (x, y) = (neutral.x, neutral.y);
@@ -1075,10 +1114,14 @@ pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::
     // scx_offset's draft carries the blends on the drafted faces (made again on the drafted
     // faces' new edges); with none beside them it is scx_local's draft, to the bit (PF2679).
     let done = with_cx(|cx| {
-        scx_offset::draft_faces(b.scx()?, &chosen, &plane, pull, angle, cx).map_err(|e| match e {
+        scx_offset::draft_faces(b.scx()?, &chosen, &plane, pull, from.ops(angle), cx).map_err(|e| match e {
             OffsetError::Local(e) => {
                 let place = moved_place(b, &chosen, &e);
-                draft_refused(b, e).at(place)
+                let drafted = || scx_local::draft_surfaces(b.scx().ok()?, &chosen, &plane, pull, from.ops(angle)).ok();
+                match narrow_strip(b, &e, drafted) {
+                    Some((said, at)) => KernelError::Invalid(format!("draft: {said}")).at(at.or(place)),
+                    None => draft_refused(b, e).at(place),
+                }
             }
             e => refused_on(Some(b), "draft", None, e),
         })
@@ -1098,7 +1141,9 @@ pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::
 
 /// The largest draft angle taken, either way: a right angle less 0.001 rad (about 89.9427°).
 const MAX_DRAFT: f64 = std::f64::consts::FRAC_PI_2 - 1e-3;
-/// The refusal of a draft angle past [`MAX_DRAFT`], with the bound as it is.
+/// The refusal of an angle no draft takes, in solidcore's words.
+const DRAFT_ANGLES: &str = "draft angle must be between −90° and 90°, and not 0°";
+/// The refusal of an angle measured from the pull past [`MAX_DRAFT`], with the bound as it is.
 pub(crate) const DRAFT_RANGE: &str = "draft angle must be less than about 89.9427° either way (a right angle less 0.001 rad)";
 
 /// Each face of `b` a draft of 0° stood upright (scx's `DraftStraightened` warning, PF5888,
@@ -1178,6 +1223,53 @@ fn moved_place(b: &Body, moved: &[FaceId], e: &scx_local::LocalError) -> crate::
     crate::failure::location::Placed { cause: cause.filter(|_| face.is_some()), ..site.into() }
 }
 
+/// Words for scx's refusal `e` to move or draft flat faces of `b` onto `onto`, where such a face
+/// passes or falls short of the end of a wall beside it by once to twice the resolution, so that a
+/// strip that narrow would be left (scx PF11477, behaviour decision 264): how wide it is, where, and
+/// what to do. scx names the edge that finds no end but not the strip, so its width is measured here
+/// as scx decides it: from the wall's end, across the flat face it stands on, to the line where the
+/// moved face meets that one. `None` for any other refusal, and where no such strip is found.
+fn narrow_strip(b: &Body, e: &scx_local::LocalError, onto: impl FnOnce() -> Option<Vec<(FaceId, scx_surface::Surface)>>) -> Option<(String, Placed)> {
+    use scx_local::{LocalCause, LocalError, LocalRefusal};
+    use scx_surface::Surface;
+    if !matches!(e, LocalError::Refused(LocalRefusal::Replace(_)) | LocalError::Unsupported(LocalCause::Replace(_) | LocalCause::Move(_))) {
+        return None;
+    }
+    let brep = b.scx().ok()?;
+    let zone = brep.resolution().zone().mm();
+    let narrow = zone * (1.0 - 1e-6)..=2.0 * zone * (1.0 + 1e-6);
+    let tol = scx_algo::geom::datum::Tolerances::of_model(brep.resolution(), scx_num::units::Length::from_mm(scx_num::tol::MODEL_SIZE_ESTIMATE));
+    let mut least: Option<(f64, scx_num::vector3d::Point3)> = None;
+    for (moved, new) in onto()? {
+        let Surface::Plane(new) = new else { continue };
+        for corner in brep.face(moved)?.uses().map(|u| u.start()) {
+            for wall in corner.edges().filter(|w| w.fins().all(|f| f.face != moved)) {
+                let end = if wall.start().id() == corner.id() { wall.end() } else { wall.start() };
+                for ground in end.edges().flat_map(|x| x.fins()).map(|f| f.face).filter(|g| *g != moved && wall.fins().all(|f| f.face != *g)) {
+                    let Some(Surface::Plane(ground)) = brep.face(ground).map(|f| f.surface()) else { continue };
+                    let Ok(meet) = scx_algo::geom::datum::planes_meet(new.frame(), ground.frame(), &tol) else { continue };
+                    let Some((wide, _)) = scx_num::line::line_point_distance(meet.origin, *meet.direction, end.point()) else { continue };
+                    if narrow.contains(&wide) && least.is_none_or(|(w, _)| wide < w) {
+                        least = Some((wide, end.point()));
+                    }
+                }
+            }
+        }
+    }
+    let (wide, at) = least?;
+    let mm = crate::blend::trimmed_mm;
+    Some(place(
+        format!(
+            "a strip only {} mm wide would be left at ({}, {}, {}), too narrow to build. Move the face by a little more or a little less, so that the strip is gone or wider; if one way is refused too, the other may build",
+            mm(wide),
+            mm(at.x),
+            mm(at.y),
+            mm(at.z)
+        ),
+        Site::at([at.x, at.y, at.z]),
+    ))
+}
+
 /// The faces of `b` that scx's gap that does not close (PF7212) is at, by index (the two beside an
 /// edge; none for a vertex, where three or more meet), and the cause it is: main's `LoopGap` where
 /// the moved faces have no edge or corner in common.
@@ -1235,10 +1327,45 @@ fn topology_words(b: Option<&Body>, cause: scx_offset::TopologyCause) -> (String
             ),
             Site { face: b.and_then(|b| b.face_index(f)), body: b.cloned(), ..Default::default() }.into(),
         )),
-        T::LoopCrossesItself { face } => Some((format!("the outline of {} would cross itself", face_named(b, face)), Placed::default())),
+        T::LoopCrossesItself { face } => Some((format!("the outline of {} would cross itself", face_named(b, face)), on_face(b, face))),
+        T::MayPass { face, passed } => Some((
+            format!("{} would pass {}, which would be left where it is: move both, or move it less far", face_named(b, face), face_named(b, passed)),
+            on_face(b, face),
+        )),
+        T::EdgesMeet { edges } => {
+            let on = edges.iter().flatten().next().copied();
+            let middle = on.and_then(|e| scx_bodyq::edge_middle(b?.scx().ok()?, e));
+            let edge = b.and_then(|b| b.edge_index(on?));
+            let point = middle.map(|p| Vec3::new(p.x, p.y, p.z));
+            let what = on.map(|e| format!(" at {}", edge_between(b, e))).unwrap_or_default();
+            Some((
+                format!("two edges would come to lie on each other{what}, with nothing left between them: use a slightly larger or smaller distance"),
+                Site { point, edge, body: b.cloned(), ..Default::default() }.into(),
+            ))
+        }
+        T::ShellsMeet { on } => {
+            let at = on.iter().flatten().find_map(|e| if let scx_brep::Entity::Face(f) = e { Some(*f) } else { None });
+            let what = at.map(|f| format!(" at {}", face_named(b, f))).unwrap_or_default();
+            Some((
+                format!("a hollow would just touch another wall of the body{what}: use a slightly larger or smaller distance"),
+                at.map(|f| on_face(b, f)).unwrap_or_default(),
+            ))
+        }
+        T::CornerUndecided { face } => Some((
+            format!(
+                "it can't be told whether {} rounds a corner or cuts through it after the change: use a slightly larger or smaller distance",
+                face_named(b, face)
+            ),
+            on_face(b, face),
+        )),
         _ => None,
     };
     said.unwrap_or_else(|| ("the moved faces no longer meet as they did".into(), Placed::default()))
+}
+
+/// The place of the face `face` of `b`; none where `b` has no such face.
+fn on_face(b: Option<&Body>, face: FaceId) -> Placed {
+    Site { face: b.and_then(|b| b.face_index(face)), body: b.cloned(), ..Default::default() }.into()
 }
 
 /// The edge `edge` of `b` by the faces beside it, their numbers counted from 1 (behaviour

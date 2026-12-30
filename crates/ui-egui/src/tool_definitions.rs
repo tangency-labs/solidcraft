@@ -83,10 +83,15 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
             Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
         ],
-        Kind::Draft { angle, tangent } => {
-            // A tangent draft measures the angle from the pull direction, not from the wall.
+        Kind::Draft { angle, tangent, from_pull } => {
+            // A tangent draft measures the angle from the pull direction, not from the wall. So does one an
+            // earlier build saved so (behaviour decision 262), which has no other sign of it.
             let field = Field::expr("angle", "Angle", angle, "");
-            let field = if *tangent { field } else { field.with_help(tr!("ui.draft.angle_tip")) };
+            let field = match (*tangent, *from_pull) {
+                (true, _) => field,
+                (false, true) => field.with_help(tr!("ui.draft.angle_from_pull_tip")),
+                (false, false) => field.with_help(tr!("ui.draft.angle_tip")),
+            };
             vec![field, Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip"))]
         }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],

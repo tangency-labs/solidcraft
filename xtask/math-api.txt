@@ -671,11 +671,13 @@ crates/geom/src/revision.rs:RevisionRow::field seeded 2026-12-18 (c13)
 crates/geom/src/revision.rs:Tag seeded 2026-12-18 (c13)
 crates/geom/src/revision.rs:TagText seeded 2026-12-18 (c13)
 crates/geom/src/revision.rs:table seeded 2026-12-18 (c13)
+crates/geom/src/ring.rs:FootGluing scx has no equivalent: PF12674
 crates/geom/src/ring.rs:RING_LENGTH_SAMPLES scx has no equivalent: PF7491
 crates/geom/src/ring.rs:RING_SNAP_SHARE scx has no equivalent: PF7491
 crates/geom/src/ring.rs:RingEdge scx has no equivalent: PF7491
 crates/geom/src/ring.rs:RingEdge::domain scx has no equivalent: PF7491
 crates/geom/src/ring.rs:RingPiece scx has no equivalent: PF7491
+crates/geom/src/ring.rs:foot_gluing scx has no equivalent: PF12674
 crates/geom/src/ring.rs:ring_sides scx has no equivalent: PF7491
 crates/geom/src/section.rs:CurveAccuracy seeded 2026-12-18 (c13)
 crates/geom/src/section.rs:CurveUse seeded 2026-12-18 (c13)
@@ -1074,6 +1076,7 @@ crates/math/src/det.rs:sinh seeded 2026-12-18 (c13)
 crates/math/src/det.rs:sqrt seeded 2026-12-18 (c13)
 crates/math/src/det.rs:tan seeded 2026-12-18 (c13)
 crates/math/src/det.rs:tanh seeded 2026-12-18 (c13)
+crates/math/src/det/as_main.rs:rounding_as_main app-only, no scx row: issue #42580 (scx ruling, 2026-12-30): the order of sketch regions of equal area copies main's rounding; nothing is built with it (APP-196, decision 258)
 crates/math/src/dimension.rs:behind seeded 2026-12-18 (c13)
 crates/math/src/dimension.rs:handle_end seeded 2026-12-18 (c13)
 crates/math/src/dimension.rs:nearest_within seeded 2026-12-18 (c13)
@@ -1218,6 +1221,7 @@ crates/math/src/loop_lines.rs:same_way seeded 2026-12-18 (c13)
 crates/math/src/loop_lines.rs:shared_sides scx has no equivalent: PF7808
 crates/math/src/loop_lines.rs:stood_off_as scx has no equivalent: PF10918
 crates/math/src/loop_lines.rs:straight_runs seeded 2026-12-18 (c13)
+crates/math/src/loop_lines.rs:uncut_stretches scx has no equivalent: PF12675
 crates/math/src/mass.rs:MeshMassProperties seeded 2026-12-18 (c13)
 crates/math/src/mass.rs:area_and_signed_volume6 scx has no equivalent: PF10448
 crates/math/src/mass.rs:closed_mesh_mass_properties seeded 2026-12-18 (c13)
@@ -1346,6 +1350,7 @@ crates/math/src/rigid.rs:Rigid3 seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::IDENTITY seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::angle_to seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::axis_placement scx has no equivalent: PF11209
+crates/math/src/rigid.rs:Rigid3::farthest_off scx has no equivalent: PF12676
 crates/math/src/rigid.rs:Rigid3::frame seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::inverse seeded 2026-12-18 (c13)
 crates/math/src/rigid.rs:Rigid3::matrix scx has no equivalent: PF11209
@@ -1433,6 +1438,7 @@ crates/math/src/sketch.rs:seg_with_end_at seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:segs_may_meet app-only, no scx row: #34245 is app-only (scx ruling, 2026-12-23): a quick test before curves are intersected
 crates/math/src/sketch.rs:segs_reach seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:side_lines scx has no equivalent: PF10643
+crates/math/src/sketch.rs:sine_onto_segment scx has no equivalent: PF12677
 crates/math/src/sketch.rs:slid_along seeded 2026-12-18 (c13)
 crates/math/src/sketch.rs:turns_in_within scx has no equivalent: PF7808
 crates/math/src/sketch.rs:width_across seeded 2026-12-18 (c13)

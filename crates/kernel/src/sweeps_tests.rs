@@ -2443,3 +2443,54 @@ fn a_loft_through_three_squares_closes_at_a_point() {
     let e = loft(15.0).map(|b| b.face_count()).unwrap_err().to_string();
     assert!(e.contains("the point must lie past the last section"), "{e}");
 }
+
+/// A sweep refused for a piece of its path says which one, counted from 1, and where (behaviour
+/// decision 264). A rod of radius 1 goes 20 down, 30 along, three quarters round a circle of radius
+/// 10 and down through its second piece at (-10, 0, 0): the fourth piece meets the second there, and
+/// the place it is said to be at is in both rods.
+#[test]
+fn a_sweep_that_runs_into_itself_says_which_pieces_meet_and_where() {
+    use crate::PathSeg;
+    let v = Vec3::new;
+    let plane = Plane { origin: v(-30.0, 20.0, 0.0), x: Vec3::X, y: Vec3::Z };
+    let rod = region(Loop2::circle(Vec2::new(0.0, 0.0), 1.0));
+    let path = [
+        PathSeg::Line { a: v(-30.0, 20.0, 0.0), b: v(-30.0, 0.0, 0.0) },
+        PathSeg::Line { a: v(-30.0, 0.0, 0.0), b: Vec3::ZERO },
+        PathSeg::Arc { a: Vec3::ZERO, center: v(0.0, 10.0, 0.0), axis: Vec3::Z, angle: 1.5 * PI },
+        PathSeg::Line { a: v(-10.0, 10.0, 0.0), b: v(-10.0, -20.0, 0.0) },
+    ];
+    let e = sweeps::sweep(&plane, &pieces_of(&rod), &path, false).unwrap_err();
+    let said = e.to_string();
+    assert!(said.contains("the sweep runs into itself: piece 4 of the path meets piece 2 at ("), "{said}");
+    let at = e.location().and_then(|l| l.point).unwrap_or_else(|| panic!("no place: {said}"));
+    let [x, y, z] = at;
+    assert!(y * y + z * z <= 1.0 + 1e-6 && (x + 10.0) * (x + 10.0) + z * z <= 1.0 + 1e-6, "{at:?}");
+}
+
+/// scx counts a path's pieces from 0 and gives parts of the whole; the user reads them from 1 and in
+/// percent. A refusal that is no piece's keeps scx's own words.
+#[test]
+fn a_refused_piece_of_a_path_is_counted_from_one() {
+    use scx_make::{MakeError, Refusal as R, Unsupported as U};
+    for (refusal, words) in [
+        (
+            R::TightArc { piece: 1, radius: 5.0, reach: 6.0 },
+            "in piece 2 of the path the radius is 5 mm and the profile reaches 6 mm towards the inside",
+        ),
+        (R::MitresMeet { piece: 0 }, "piece 1 of the path is too short for the corners at its two ends"),
+        (
+            R::ShortPiece { piece: 2, length: 0.000_01 },
+            "piece 3 of the path is too short to sweep: it carries a corner of the profile only 0.00001 mm along",
+        ),
+        (R::ArcTurn { piece: 0, angle: TAU }, "the arc in piece 1 of the path turns by 360°"),
+        (R::MeetsItself { first: 0.125, second: 0.8 }, "the path comes back near itself at 12.5% and 80% of its length"),
+        (R::PiecesUndecided { first: 0, second: 4 }, "pieces 1 and 5 of the path come so near each other"),
+    ] {
+        let said = sweeps::path_refused(&MakeError::Refused(refusal)).unwrap().to_string();
+        assert!(said.contains(words), "{said}");
+    }
+    let helix = sweeps::path_refused(&MakeError::Unsupported(U::HelixPiece { piece: 1 })).unwrap().to_string();
+    assert!(helix.contains("not supported yet: piece 2 of the path is a helix"), "{helix}");
+    assert!(sweeps::path_refused(&MakeError::Refused(R::ClosedTurned { off: 1.0 })).is_none());
+}

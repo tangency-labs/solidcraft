@@ -23204,6 +23204,11 @@ fn chamfers_meet_scope(kind: &FeatureKind) -> Option<kernel::ChamfersMeetScope> 
     Some(kernel::chamfers_meet_scope(if *one_plane { kernel::ChamfersMeet::OnePlane } else { kernel::ChamfersMeet::Ridge }))
 }
 
+/// What a Draft's angle is measured from ([`FeatureKind::Draft::from_pull`], behaviour decision 262).
+const fn draft_measured_from(from_pull: bool) -> kernel::DraftFrom {
+    if from_pull { kernel::DraftFrom::Pull } else { kernel::DraftFrom::Face }
+}
+
 /// Held while the rounds of `kind` are built: they end on a curved face that stops at the wall as the
 /// Fillet says ([`FeatureKind::Fillet::curved_end`], behaviour decision 182). `None` for any other
 /// feature, whose rounds follow the face.
@@ -39030,7 +39035,7 @@ fn replay_planned(
                     *p = *q;
                 }
             }
-            if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } = &found.kind {
+            if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, from_pull, body } = &found.kind {
                 let a = val(vals, angle, Kind::Angle)?;
                 let pl = doc.resolve_plane_in(vals, neutral, 0, src.component, Some(st))?;
                 let picked: Vec<Vec3> = crate::plain(faces);
@@ -39052,7 +39057,7 @@ fn replay_planned(
                     let nb = if *tangent {
                         crate::tangent_draft::draft(&mb, &moved, &neutral, pull, a)?
                     } else {
-                        Traced::step(kernel::draft(&mb.body, &moved, &neutral, pull, a)?, &[&mb.traced()])
+                        Traced::step(kernel::draft_from(&mb.body, &moved, &neutral, pull, a, draft_measured_from(*from_pull))?, &[&mb.traced()])
                     };
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(nb);
@@ -44222,7 +44227,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } => {
+        FeatureKind::Draft { faces, angle, neutral, pull, tangent, from_pull, body } => {
             let a = val(vals, angle, Kind::Angle)?;
             let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
@@ -44231,7 +44236,7 @@ fn eval_feature_kind(
                 crate::tangent_draft::draft(&mb, &crate::plain(faces), &pl, pull.0, a)?
             } else {
                 // A face the kernel refuses is listed by the dialog and lit in the view.
-                let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
+                let drafted = kernel::draft_from(&mb.body, &crate::plain(faces), &pl, pull.0, a, draft_measured_from(*from_pull)).map_err(|e| {
                     let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
                     crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
                 })?;
@@ -45749,7 +45754,11 @@ fn eval_feature_kind(
             // at the next build (decision 206).
             if end_rules.asks_a_style() {
                 let what = if matches!(f.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "fillet" };
-                st.blend_ends.insert(f.id, crate::blend_ends::settled(f, what, &built_ends, suppressed_count + unnamed_lost > 0));
+                let ends = crate::blend_ends::settled(f, what, &built_ends, suppressed_count + unnamed_lost > 0);
+                // A new feature whose ends all go by its own rule has none to save.
+                if !(ends.is_empty() && end_rules.at.is_empty()) {
+                    st.blend_ends.insert(f.id, ends);
+                }
             }
             if reduced {
                 st.fitted.insert(f.id, fitted);

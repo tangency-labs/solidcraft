@@ -691,10 +691,16 @@ pub fn transform_face_at(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis
 }
 
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
-/// lean in (positive angle) going along `pull`.
+/// lean in (positive angle) going along `pull`. The angle is added to the lean a face has.
 pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    draft_from(b, faces, neutral, pull, angle, crate::DraftFrom::Face)
+}
+
+/// [`draft`] with its angle measured from `from` (behaviour decision 262). Another kernel measures it
+/// its own way.
+pub fn draft_from(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64, from: crate::DraftFrom) -> Result<Body> {
     if held_by_scx(b) {
-        return checked("draft", crate::polyhedron::draft(b, faces, neutral, pull, angle));
+        return checked("draft", crate::polyhedron::draft(b, faces, neutral, pull, angle, from));
     }
     checked("draft", held_one(b, OpKind::Draft, |k, o| k.draft(o.h, faces, neutral, pull, angle)))
 }

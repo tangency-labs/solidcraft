@@ -2276,7 +2276,7 @@ mod scx_offset_ops {
         let b = cube();
         let side = Vec3::new(40.0, 15.0, 10.0);
         let deg = std::f64::consts::PI / 180.0;
-        let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
+        let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap();
         // The side leans in 20 tan 5 deg at the top: a wedge of 20 x 20 tan 5 deg / 2 x 30 comes off.
         let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).det_tan() * 30.0;
         assert!((volume(&r) - (24000.0 - wedge)).abs() < 1e-3, "{}", volume(&r));
@@ -2288,13 +2288,15 @@ mod scx_offset_ops {
         // A round wall along the pull leans in the same way: the rod drafts to a frustum, radius
         // 5 at the neutral plane and 5 - 10 tan 5 deg at the top. The top isn't parallel to the pull.
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
-        let frustum = offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
+        let frustum =
+            offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap();
         let top = 5.0 - 10.0 * (5.0 * deg).det_tan();
         let exact = std::f64::consts::PI * 10.0 * (25.0 + 5.0 * top + top * top) / 3.0;
         assert!((volume(&frustum) - exact).abs() < 1e-3, "{} vs {exact}", volume(&frustum));
         // The top lies across the pull: no tilt about a line on the neutral plane keeps it a
         // draft, so it is refused as the input's (scx's `PlaneAcrossPull`), not as a gap.
-        let e = offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap_err();
+        let e =
+            offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap_err();
         assert!(matches!(e, crate::KernelError::Invalid(_)) && e.to_string().contains("does not hold the pull"), "{e:?}");
     }
 
@@ -2335,7 +2337,8 @@ mod scx_offset_ops {
         // (w - y) tan 10° above z = 1.
         let deg = std::f64::consts::PI / 180.0;
         let neutral = Plane { origin: Vec3::new(0.0, w, 0.0), x: Vec3::X, y: Vec3::Z };
-        let drafted = offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg).unwrap_or_else(|e| panic!("{e}"));
+        let drafted =
+            offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg, offset_backend::DraftFrom::Face).unwrap_or_else(|e| panic!("{e}"));
         let exact = area + solidcraft_math::det::tan(10.0 * deg) * moment;
         assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
 
@@ -2355,7 +2358,9 @@ mod scx_offset_ops {
     #[test]
     fn draft_cylinder_closing_below_top_is_refused_with_reason() {
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 100.0).unwrap();
-        let e = offset_backend::draft(&rod, &[Vec3::new(10.0, 0.0, 50.0)], &Plane::XY, Vec3::Z, 6.0_f64.to_radians()).unwrap_err();
+        let e =
+            offset_backend::draft(&rod, &[Vec3::new(10.0, 0.0, 50.0)], &Plane::XY, Vec3::Z, 6.0_f64.to_radians(), offset_backend::DraftFrom::Face)
+                .unwrap_err();
         // Test change (port): the refusal carries its face (decision 86), so its kind is read under it.
         assert!(matches!(e.peeled(), crate::KernelError::Invalid(_)), "{e}");
         let text = e.to_string();
@@ -2429,6 +2434,25 @@ mod scx_offset_ops {
         });
         let said = crate::offset_backend::refused("offset faces", None, parted).to_string();
         assert!(said.contains("not supported yet: offset faces: the outline of a face would cross itself"), "{said}");
+        // Each other cause has words and a place of its own, and so has a refusal without one
+        // (behaviour decision 264).
+        use scx_offset::TopologyCause as T;
+        let other = b.face_id(g).unwrap();
+        for (cause, words, on_edge) in [
+            (Some(T::MayPass { face, passed: other }), format!("{named} would pass face {}", g + 1), false),
+            (Some(T::EdgesMeet { edges: [None, Some(edge)] }), format!("two edges would come to lie on each other at {between}"), true),
+            (Some(T::ShellsMeet { on: [None, Some(scx_brep::Entity::Face(face))] }), format!("another wall of the body at {named}"), false),
+            (Some(T::CornerUndecided { face }), format!("whether {named} rounds a corner or cuts through it"), false),
+            (None, format!("{named} and the faces beside it no longer meet as they did"), false),
+        ] {
+            let e = scx_offset::OffsetError::Unsupported(scx_offset::OffsetUnsupported::TopologyChanges { faces: vec![face], cause });
+            let e = crate::offset_backend::refused_on(Some(&b), "offset faces", None, e);
+            let said = e.to_string();
+            assert!(said.contains(&words), "{said}");
+            let at = e.location().unwrap_or_else(|| panic!("no place: {said}"));
+            let index = if on_edge { at.edge.and_then(|e| e.index) } else { at.face.and_then(|f| f.index) };
+            assert_eq!(index, Some(if on_edge { 0 } else { f }), "{said}");
+        }
     }
 
     /// A round that can't follow an offset is refused in plain words with the number of the face they mean
@@ -2497,4 +2521,29 @@ fn a_face_moved_past_the_far_side_is_refused_unless_another_lump_is_left() {
     assert!(e.contains("nothing of the body would be left"), "{e}");
     let other = crate::scx::ops::offset::offset_faces(&kernel, rod.scx_held().unwrap(), &[end], -20.0).unwrap();
     assert!(other.is_err_and(|e| format!("{e:?}").contains("nothing of the body would be left")));
+}
+
+/// A 10 mm cube on a plate that runs on past it at x = 10 and is as wide as it is: the cube's top, turned about its
+/// edge at x = 0 until it meets the plate 0.000015 mm short of the cube's end, or 0.00001 mm past
+/// it, would leave a strip too narrow to build (scx PF11477, behaviour decision 264). The refusal says how
+/// wide it is, where, and what to do. Turned to pass the end 0.001 mm out it builds: 28 x 10 x 4 for the plate, and
+/// above it 10 mm wide the height 10 - 10 x / 10.001 from x 0 to 10.
+#[test]
+fn a_top_that_leaves_a_strip_too_narrow_says_how_wide_and_what_to_do() {
+    let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let plate = crate::box_solid(Vec3::new(-8.0, 0.0, -4.0), Vec3::new(20.0, 10.0, 0.0)).unwrap();
+    let b = crate::boolean(&plate, &cube, crate::BoolOp::Union).unwrap().unwrap();
+    let (top, hinge) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 10.0));
+    let turned = |short: f64| crate::transform_face(&b, top, Vec3::ZERO, hinge, Vec3::Y, (10.0 / (10.0 - short)).det_atan());
+    for (short, wide) in [(0.000_015, "0.000015"), (-0.000_01, "0.00001")] {
+        let e = turned(short).map(|b| b.face_count()).unwrap_err();
+        let said = e.to_string();
+        assert!(said.contains(&format!("a strip only {wide} mm wide would be left at (10, ")), "{short}: {said}");
+        assert!(said.contains("Move the face by a little more or a little less"), "{short}: {said}");
+        let [x, y, z] = e.location().and_then(|l| l.point).unwrap_or_else(|| panic!("no place: {said}"));
+        assert!((x - 10.0).abs() < 1e-9 && z.abs() < 1e-9 && (y.abs() < 1e-9 || (y - 10.0).abs() < 1e-9), "({x}, {y}, {z})");
+    }
+    let built = crate::measure(&turned(-0.001).unwrap()).unwrap().volume;
+    let want = 28.0 * 10.0 * 4.0 + 10.0 * (100.0 - 500.0 / 10.001);
+    assert!((built - want).abs() < 1e-6, "{built} for {want}");
 }

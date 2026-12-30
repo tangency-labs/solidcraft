@@ -657,8 +657,13 @@ pub fn read(s: &str) -> Result<Document> {
     }
     // Whether its Midsurfaces' saved pairs say which way their sheets face (decision 121).
     let unsaid = !DESIGN.written_with(header.version, header.applied.as_deref(), "midsurface-saved-pair-order");
+    // Whether its ribs' drafts may have been measured from a pull across their sides (decision 262).
+    let ribs_from_pull = DESIGN.predates_change(header.version, header.applied.as_deref(), "draft-from-pull");
     let noted = |mut d: Document| {
         d.midsurface_facing_unsaid = unsaid;
+        if ribs_from_pull {
+            note_ribs_drafted_across(&mut d, s);
+        }
         d
     };
     let parsed_drawings = header.drawings.map(parse_raw_drawings);
@@ -735,6 +740,53 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_as_saved(&mut d, version, applied.as_deref());
     Ok(noted(d))
+}
+
+/// Tell of each rib or web of `d`, read from `text`, whose draft the builds on scx before behaviour decision 262
+/// measured from a pull across its sides: it adds to the lean the sides have from that pull now, another shape. A rib
+/// has no mark that keeps the old one, and a file without its saved bodies has nothing to compare. Along the pull both
+/// are the same, and nothing is said where the sketch is on an origin plane and tells so.
+fn note_ribs_drafted_across(d: &mut Document, text: &str) {
+    use crate::kernel::directions_parallel;
+    use solidcraft_geom::Vec3Geom as _;
+    use solidcraft_values::Vec3;
+    // A lean of a millionth of a radian moves a side a metre long by a thousandth of a millimetre.
+    let same = crate::kernel::dimension_snap::PARALLEL;
+    let normal_of = |sketch: u64| match &d.feature(sketch)?.kind {
+        crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name }, .. } => match name.as_str() {
+            "XY" => Some(Vec3::Z),
+            "XZ" => Some(Vec3::Y),
+            "YZ" => Some(Vec3::X),
+            _ => None,
+        },
+        _ => None,
+    };
+    let across = |f: &crate::Feature| {
+        let crate::FeatureKind::Rib { sketch, draft: Some(angle), pull: Some(pull), normal, growth, .. } = &f.kind else { return false };
+        if angle.trim().trim_end_matches("deg").trim().parse::<f64>().is_ok_and(|a| a == 0.0) {
+            return false;
+        }
+        match growth {
+            Some(crate::RibGrowth::Vector { dir }) => !directions_parallel(pull.0, dir.0, same),
+            Some(crate::RibGrowth::Reference { .. }) => true,
+            None if *normal => normal_of(sketch.0).is_none_or(|n| !directions_parallel(pull.0, n, same)),
+            None => normal_of(sketch.0).is_none_or(|n| !crate::kernel::axis_geom::is_square_to(pull.0, n, same * pull.0.len())),
+        }
+    };
+    let told: Vec<String> = d
+        .features
+        .iter()
+        .filter(|f| across(f))
+        .map(|f| {
+            format!(
+                "{}: its draft adds to the lean its sides have from the pull direction, where the test build that saved this design measured it from the pull direction. Its shape may have changed: check it",
+                f.name
+            )
+        })
+        .collect();
+    if !told.is_empty() && crate::former_names::saved_on_scx(text) {
+        d.load_warnings.extend(told);
+    }
 }
 
 /// Whether a design's or a drawing's text may hold a name an earlier opening left waiting, which
@@ -4906,12 +4958,13 @@ mod tests {
         // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        // Test change: the port has six of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
+        // Test change: the port has seven of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
         // feature by feature; it opens such a design in `former_names::tests::a_large_design_has_its_net_edits_on_a_loft_told`.
         // `chamfer-one-plane` opens one in
-        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`. The two that follow former numbers open such a
-        // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the fifth
-        // leaves every design past format 88, so any the last release saved, before it builds any of it. The sixth, for designs
+        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`, and `draft-from-pull` in
+        // `former_names::tests::a_large_design_has_its_drafts_marked_by_who_saved_it`. The two that follow former numbers open such a
+        // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the sixth
+        // leaves every design past format 88, so any the last release saved, before it builds any of it. The seventh, for designs
         // test builds on scx saved, opens one in `former_names::tests::a_large_design_has_its_picks_by_place_followed`.
         // They are pending here, so they come after all of main's: since 0.74.0 `pattern-combine-names` is in format 103.
         assert_eq!(
@@ -4920,6 +4973,7 @@ mod tests {
                 "patch-3d-loop-arc-names",
                 "pattern-combine-names",
                 "chamfer-one-plane",
+                "draft-from-pull",
                 "edit-and-rebuild-loft-net",
                 "exact-piece-numbers",
                 "pole-edge-numbers",

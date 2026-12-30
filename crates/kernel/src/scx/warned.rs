@@ -116,6 +116,20 @@ fn numbered(on: Option<&Body>, f: FaceId, sites: &mut Vec<Site>) -> String {
     }
 }
 
+/// The end `v` of the edge `entity` in words ([`corner`]), its site with that edge: the one a warning on a
+/// blend's end is shown on.
+fn end_place(on: Option<&Body>, entity: Entity, v: VertexId, sites: &mut Vec<Site>) -> String {
+    let had = sites.len();
+    let place = corner(on, v, sites);
+    if let (Entity::Edge(e), Some(b), Some(site)) = (entity, on, sites.get_mut(had))
+        && let Some(i) = b.edge_index(e)
+    {
+        site.edge = Some(i);
+        site.body = Some(b.clone());
+    }
+    place
+}
+
 /// The edge of the body taken that `entity` is, in words by its middle, kept in `sites` with the edge.
 fn edge_place(on: Option<&Body>, entity: Entity, sites: &mut Vec<Site>) -> String {
     let Entity::Edge(e) = entity else { return "its edge".to_string() };
@@ -139,13 +153,17 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
         }
         WarningKind::BlendRanPastEnd { end, by } => {
             let by = by.map_or_else(String::new, |by| format!(" by {} mm", trimmed_mm(by.mm())));
-            format!("the {what} runs on past the end of its edge at {}{by}, to the wall that stands there", corner(on, end, sites))
+            let place = end_place(on, w.entity, end, sites);
+            format!("the {what} runs on past the end of its edge at {place}{by}, over the opening, to the wall behind it")
         }
-        // The part of the face behind the wall stays as it was (scx PF11166, D193).
+        // The part of the face behind the wall keeps its sharp edge (scx PF11166, D193, decision 216).
         WarningKind::BlendStoppedAtEnd { end, face: f, by } => {
-            let place = corner(on, end, sites);
+            let place = end_place(on, w.entity, end, sites);
             let goes_on = by.map_or_else(|| "may go on past it".to_string(), |by| format!("goes on {} mm past it", trimmed_mm(by.mm())));
-            format!("the {what} stops at the end of its edge at {place}: {} {goes_on} behind the wall there, and that part stays as it was", numbered(on, f, sites))
+            format!(
+                "the {what} stops at the end of its edge at {place}: {} {goes_on} behind the wall there, and that part keeps its sharp edge. If you blend several edges here, the result can depend on their order",
+                numbered(on, f, sites)
+            )
         }
         WarningKind::RailEndMoved { on: p, .. } => {
             format!("the {what}: a tip thinner than the model's resolution was left out at {}", at(p, sites))
@@ -265,7 +283,7 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
         // An end that has no choice beside one that has is not named (decision 206).
         WarningKind::RunOnChangedNothing => {
             let place = edge_place(on, w.entity, sites);
-            format!("the {what}: Run On changed nothing at {place}: the part goes on past no end of the picked edges, so the shape is the same without it")
+            format!("the {what}: Run On changed nothing at {place}: there is no end of the picked edges that it can run on past, so the shape is the same without it")
         }
         // The rib of a sheet lower than the wall on the floor it stands on (scx PF7243): the solid is right.
         WarningKind::PartInsideWall { reach } => format!(

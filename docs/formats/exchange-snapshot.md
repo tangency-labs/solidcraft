@@ -165,7 +165,8 @@ objects (`{"type": "cylinder", …}`), each with an `other` for kinds the reader
   `other`.
 - **Edges.** In the body's edge order: named after the faces they bound (`~k` when several share
   them), with those faces (`bounds`: `{"between": [a, b]}`, or `{"seam": a}` where a closed
-  surface meets itself), the exact `curve` (`line` with `start` and `end`, for an edge the record holds as a line;
+  surface meets itself; where more than two faces meet, as where solids kept as one body touch
+  along it, `between` has two of them and `also` the others: `"also": [c, d]`), the exact `curve` (`line` with `start` and `end`, for an edge the record holds as a line;
   `circle` with `center`, `axis`, `radius` and the `angle` it runs counter-clockwise about the
   axis; `other`, a B-spline among them, even a straight one),
   the corners at its `ends`, and its `path`: the mesh vertices along it from start to end, the

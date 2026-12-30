@@ -233,7 +233,7 @@ pub(crate) fn draft(
     pull: Vec3,
     angle: f64,
 ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-    if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
+    if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Some(Err(unported(Gap::RefusalWords, format!("draft by {angle} rad, which solidcore refuses"))));
     }
     Some((|| {
@@ -249,7 +249,7 @@ pub(crate) fn draft(
         )
         .ok_or_else(|| BackendError::Invalid("draft: the neutral plane".into()))?;
         let plane = scx_surface::Plane::new(frame);
-        let done = with_cx(|cx| scx_offset::draft_faces(&b.body, &chosen, &plane, pull, angle, cx))
+        let done = with_cx(|cx| scx_offset::draft_faces(&b.body, &chosen, &plane, pull, scx_local::DraftAngle::FromFace(angle), cx))
             .map_err(|e| scx_refused("draft (draft_faces)", e.kind(), &e))?;
         crate::scx::warned::say_all("draft", Some(&b.as_body()), &done.report.warnings);
         made(done.body, &done.changes, &[b])

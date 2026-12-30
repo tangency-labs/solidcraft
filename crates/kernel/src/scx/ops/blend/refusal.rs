@@ -288,8 +288,8 @@ fn sorted(brep: Option<&scx_brep::Brep>, what: &str, scale: bool, e: &InsertErro
         // The rule asked for an end (scx PF9234, decision 206): the end's place goes with the refusal.
         InsertError::EndStyle { why, .. } => Refusal::Refused(format!("the {what} can't end as asked there: {} ({})", end_words(why), why.code())),
         InsertError::RunOn { why, .. } => Refusal::Refused(format!(
-            "the {what} can't run on past the end of this edge: {}; choose Stop at Edge's End there ({})",
-            run_on_words(*why),
+            "the {what} can't run on past the end of this edge: {}choose Stop at Edge's End there ({})",
+            run_on_words(what, *why),
             why.code()
         )),
         InsertError::Unrolled { why: scx_blend::RollWhy::FarEdge { .. }, .. } => Refusal::Refused(format!(
@@ -328,21 +328,31 @@ fn end_words(why: &scx_blend::EndAtWhy) -> String {
         EndAtWhy::Closed => "the edge runs round in a loop, so it has no end".into(),
         EndAtWhy::NotAnEnd => "another picked edge goes on from that point, so nothing ends there".into(),
         EndAtWhy::NoChoice(NoChoice::EndsOnFace) => {
-            "Run On would change nothing, as the part does not go on past the end: leave that end at Automatic or Stop at Edge's End".into()
+            "Run On would change nothing, as the part does not go on past the end: leave that end at Stop at Edge's End".into()
         }
         EndAtWhy::NoChoice(NoChoice::SheetEdge) => "Run On would change nothing, as the surface ends there".into(),
+        EndAtWhy::NoChoice(NoChoice::EndsOnWall) => "Run On would change nothing, as a wall ends the edge there".into(),
+        EndAtWhy::NoChoice(NoChoice::NotFollowed) => "the opening widens behind the wall there, and Run On can't follow it with this blend: choose Stop at Edge's End there. Run On takes one constant size on an edge without a seam at its end".into(),
+        EndAtWhy::NoChoice(NoChoice::BehindUnread) => "what is behind the wall there could not be read, so Run On can't be used: choose Stop at Edge's End there".into(),
         EndAtWhy::Unread(cause) => format!("what is past the end could not be read ({})", without_row_codes(&cause.to_string())),
         EndAtWhy::RuleBefore(_) => {
-            "it is set to Automatic, whose shape there neither Stop at Edge's End nor Run On gives, while another end is set to one of them: set this end too, or leave all of them at Automatic".into()
+            "it is set to Automatic, whose shape there neither Stop at Edge's End nor Run On gives, while another end is set to one of them: set this end too".into()
         }
         other => without_row_codes(&other.to_string()),
     }
 }
 
-/// Why a blend can't run on past an end, in the user's words.
-fn run_on_words(why: scx_blend::RunOnWhy) -> String {
+/// Why a `what` can't run on past an end, in the user's words, up to the advice to stop there: with what
+/// else helps, where something does.
+fn run_on_words(what: &str, why: scx_blend::RunOnWhy) -> String {
     use scx_blend::RunOnWhy;
-    match why {
+    let instead = match why {
+        RunOnWhy::NotCut => format!("give each picked edge a {what} of its own, or "),
+        RunOnWhy::OverOpening => format!("make a {what} of its own for each of the two, or "),
+        RunOnWhy::TakesOtherEnd => "give every end the same setting, or ".into(),
+        _ => String::new(),
+    };
+    let reason = match why {
         RunOnWhy::NotStraight => "that takes a straight edge between two flat faces".into(),
         RunOnWhy::Unbacked => "this inside edge is filled, and past its end the part does not stand behind the fill on both sides".into(),
         RunOnWhy::Section => "that takes a chamfer or a round of one constant radius, small enough for the faces there".into(),
@@ -352,8 +362,11 @@ fn run_on_words(why: scx_blend::RunOnWhy) -> String {
         RunOnWhy::MeetsWall => "a wall or a boss stands in its way".into(),
         RunOnWhy::NoOuterSide => "the part widens there, with no outer side for the cut to end at".into(),
         RunOnWhy::NotCut => "the cut past the end could not be made".into(),
+        RunOnWhy::OverOpening => format!("one end would follow an opening and another go straight on, and one {what} can't do both"),
+        RunOnWhy::TakesOtherEnd => "running on at another end would change the cut there".into(),
         other => without_row_codes(&other.to_string()),
-    }
+    };
+    format!("{reason}; {instead}")
 }
 
 /// The refusal of a blend on an edge where three faces or more meet: scx's own refusal names
@@ -505,6 +518,9 @@ mod tests {
             (EndAtWhy::NotAnEnd, "nothing ends there"),
             (EndAtWhy::NoChoice(NoChoice::EndsOnFace), "does not go on past the end"),
             (EndAtWhy::NoChoice(NoChoice::SheetEdge), "the surface ends there"),
+            (EndAtWhy::NoChoice(NoChoice::EndsOnWall), "a wall ends the edge"),
+            (EndAtWhy::NoChoice(NoChoice::NotFollowed), "choose Stop at Edge's End there"),
+            (EndAtWhy::NoChoice(NoChoice::BehindUnread), "behind the wall there could not be read"),
             (EndAtWhy::Unread(Box::new(unread)), "could not be read"),
             (EndAtWhy::RuleBefore(OldRule::NoEquivalent { nearest: EndStyle::Square }), "set this end too"),
         ] {
@@ -522,7 +538,9 @@ mod tests {
             (RunOnWhy::NotFlat, "read as flat"),
             (RunOnWhy::MeetsWall, "a wall or a boss"),
             (RunOnWhy::NoOuterSide, "no outer side"),
-            (RunOnWhy::NotCut, "could not be made"),
+            (RunOnWhy::NotCut, "give each picked edge a fillet of its own, or choose"),
+            (RunOnWhy::OverOpening, "make a fillet of its own for each of the two, or choose"),
+            (RunOnWhy::TakesOtherEnd, "give every end the same setting, or choose"),
         ] {
             let e = InsertError::RunOn { edge, vertex, why };
             let Refusal::Refused(words) = sort("fillet", false, &e) else { panic!("{why:?}") };

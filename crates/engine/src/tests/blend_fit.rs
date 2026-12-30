@@ -5279,7 +5279,7 @@ fn a_blend_stops_at_its_edges_end_or_runs_on_as_asked() {
                 for (a, b) in now.iter().zip(&saved) {
                     assert!((a.0 - b.0).abs() < 1e-9 && (a.1, a.2) == (b.1, b.2), "{what}: {now:?}, not {saved:?}");
                 }
-                let word = format!("\"ends\": \"{}\"", ends.unwrap_or("as_before"));
+                let word = format!("\"ends\": \"{}\"", ends.unwrap_or("stop_at_wall"));
                 assert!(s.doc.to_json().contains(&word), "{what}: {word} is written");
             };
             same(&s, &what);
@@ -5434,7 +5434,7 @@ fn an_end_that_cant_be_as_asked_says_why() {
     let said = made["warning"].as_str().unwrap_or_default();
     assert!(said.contains("has no end at (20.000, 10.000, 0.000)"), "{made}");
     let e = ask(&mut plate_turned_in_at_both_ends(), json!({"ends": "stop"})).unwrap_err();
-    assert!(e.contains("unknown ends `stop` (as_before, square or run_on)"), "{e}");
+    assert!(e.contains("unknown ends `stop` (stop_at_wall, as_before, square or run_on)"), "{e}");
     let e = ask(&mut plate_turned_in_at_both_ends(), json!({"end_styles": [{"end": "square"}]})).unwrap_err();
     assert!(e.contains("each end style needs `vertex`"), "{e}");
 }
@@ -5483,6 +5483,225 @@ fn a_blend_runs_on_into_a_part_that_gets_wider() {
         let got = before - volume(&mut s);
         assert!((got - stops).abs() < 1e-6, "{command}: {got}, not {stops}");
         assert!(saved_ends(&s).is_empty(), "{command}: {:?}", saved_ends(&s));
+    }
+}
+
+/// `blend-run-on-at-a-step-0.77.0-scx-0.4.0.sc`, saved by a build on scx 0.4.0 (`solidcraft-cli run --save`): the
+/// part above twice, Whole and One (100 further along x), the edge of its narrow part chamfered 2, set to Run On for
+/// all ends and for the end at the step alone. Each ran on into the wider part: 10 x 2 x 2 / 2 along the edge and
+/// 10 x 7 x 7 / 2 past the step. scx 0.5.0 stops at the step (PF12622). The bodies stay as saved and the design says
+/// so; a rebuild says which end can't run on and keeps the setting, through an edit too (behaviour decision 216).
+#[test]
+fn a_run_on_at_a_step_saved_by_an_earlier_build_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-run-on-at-a-step-0.77.0-scx-0.4.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let of = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (ran, stopped) = (10_000.0 - 20.0 - 245.0, 10_000.0 - 20.0);
+    let run_on = |s: &Session, name: &str| {
+        let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        let (all, at) = solidcraft_doc::blend_ends_of(&f.kind).unwrap();
+        let step = at.iter().find(|e| (e.vertex.0.y - 10.0).abs() < 1e-6);
+        assert_eq!(step.map(|e| e.end.word()), Some("run_on"), "{name}: {at:?}");
+        assert_eq!((all.word() == "run_on", step.unwrap().picked), if name == "Whole Edge" { (true, false) } else { (false, true) }, "{name}");
+    };
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    for (body, name) in [("Whole", "Whole Edge"), ("One", "One End")] {
+        assert!((of(&mut s, body) - ran).abs() < 1e-6, "{body} is kept as saved");
+        run_on(&s, name);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    for distance in [2.0, 3.0] {
+        for (body, name, x) in [("Whole", "Whole Edge", "0.000"), ("One", "One End", "100.000")] {
+            if distance == 3.0 {
+                run(&mut s, "timeline.edit", json!({"feature": name, "set": {"distance": "3"}}));
+            }
+            let got = of(&mut s, body);
+            assert!((got - (stopped + 20.0 - 5.0 * distance * distance)).abs() < 1e-6, "{body} {distance}: {got}");
+            let said = said_by(&s, name);
+            let end = format!("the end at ({x}, 10.000, 20.000) is set to Run On, but this version can't run on");
+            assert!(said.contains(&end) && said.contains("the setting is kept"), "{name} {distance}: {said}");
+            run_on(&s, name);
+        }
+    }
+}
+
+/// A wall 3 thick (x 0 to 3) with an opening 30 high whose front, 1 thick, is open from y -15 to 15 and which
+/// goes on behind it to y 20: the front edge of its ceiling, (0, y, 30), ends at a wall at both ends, and behind
+/// the one at y 15 the opening widens by 5.
+fn wall_whose_opening_widens() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -80, -15], "length": 3, "width": 160, "height": 60, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "O"}));
+    let outline = [[-1, -15], [4, -15], [4, 20], [1, 20], [1, 15], [-1, 15], [-1, -15]];
+    run(&mut s, "sketch.line", json!({"points": outline}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "O", "distance": 30, "operation": "cut", "name": "Opening"}));
+    let whole = volume(&mut s);
+    assert!((whole - (28800.0 - (30.0 + 2.0 * 35.0) * 30.0)).abs() < 1e-6, "{whole}");
+    s
+}
+
+/// What a chamfer or a round of `d` takes off that edge: its height over the ceiling at the depth x, `d - x` or
+/// `c - sqrt(d^2 - (d - x)^2)`, over the 30 mm of the opening, and with `on` over the 5 mm more from x 1 on. Past
+/// the wall's thickness the round rests on the ceiling's far edge: `c` is `sqrt(d^2 - (d - 3)^2)` there, and `d`
+/// where it fits.
+fn off_the_opening(round: bool, d: f64, on: bool) -> f64 {
+    let end = d.min(3.0);
+    // the integral of the height from x to `end`
+    let from = |x: f64| {
+        if !round {
+            return (d - x) * (d - x) / 2.0 - (d - end) * (d - end) / 2.0;
+        }
+        let c = if d > 3.0 { (d * d - (d - 3.0) * (d - 3.0)).sqrt() } else { d };
+        let under = |w: f64| (w * (d * d - w * w).max(0.0).sqrt() + d * d * (w / d).det_asin()) / 2.0;
+        c * (end - x) - (under(d - x) - under(d - end))
+    };
+    30.0 * from(0.0) + if on { 5.0 * from(1.0) } else { 0.0 }
+}
+
+fn said_by(s: &Session, name: &str) -> String {
+    s.model.results.iter().find(|r| r.name == name).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// Where a wall ends the edge and the opening widens behind it, a new blend stops on the wall's front at every
+/// size, `run_on` follows the opening to the wall behind, and either says so with how far (behaviour decision
+/// 216). `as_before`, which a design without the word reads as, stops where the blend fits on the front and goes
+/// on where it doesn't, as it did.
+#[test]
+fn a_blend_over_an_opening_that_widens_stops_or_runs_on() {
+    let edge = json!([[0, 0, 30]]);
+    // the figures by hand: 30 x 3.125, with 5 x 1.125 more; 30 x 4.8, with 5 x 2.2 more
+    for (d, on, want) in [(2.5, false, 93.75), (2.5, true, 99.375), (3.1, false, 144.0), (3.1, true, 155.0)] {
+        assert!((off_the_opening(false, d, on) - want).abs() < 1e-9, "{d} {on}");
+    }
+    for (command, size, name) in [("solid.chamfer", "distance", "Chamfer1"), ("solid.fillet", "radius", "Fillet1")] {
+        let round = command == "solid.fillet";
+        for d in [2.5, 3.1] {
+            for (ends, on, word) in [
+                (None, false, "stop_at_wall"),
+                (Some("stop_at_wall"), false, "stop_at_wall"),
+                (Some("square"), false, "square"),
+                (Some("run_on"), true, "run_on"),
+                (Some("as_before"), d > 3.0, "as_before"),
+            ] {
+                let what = format!("{command} {d} {ends:?}");
+                let mut s = wall_whose_opening_widens();
+                let whole = volume(&mut s);
+                let mut p = json!({"edges": edge});
+                p[size] = json!(d);
+                if let Some(ends) = ends {
+                    p["ends"] = json!(ends);
+                }
+                run(&mut s, command, p);
+                let check = |s: &mut Session, when: &str| {
+                    let (got, want) = (whole - volume(s), off_the_opening(round, d, on));
+                    assert!((got - want).abs() < 1e-5, "{what}, {when}: {got}, not {want}");
+                    let said = said_by(s, name);
+                    if word == "run_on" {
+                        assert!(said.contains("runs on past the end of its edge at (0.000, 15.000, 30.000) by 5 mm"), "{what}, {when}: {said}");
+                    } else if word == "as_before" {
+                        assert!(!said.contains("stops at the end"), "{what}, {when}: {said}");
+                    } else if !round {
+                        let stops = ["stops at the end of its edge at (0.000, 15.000, 30.000)", "goes on 5 mm past it", "keeps its sharp edge"];
+                        assert!(stops.iter().all(|x| said.contains(x)), "{what}, {when}: {said}");
+                    }
+                    assert!(!said.contains("(0.000, -15.000, 30.000)"), "the other end has nothing to say: {what}, {when}: {said}");
+                    assert!(s.doc.to_json().contains(&format!("\"ends\": \"{word}\"")), "{what}, {when}");
+                };
+                check(&mut s, "made");
+                let first = said_by(&s, name);
+                // none is lost where the result is taken from before: opened again, and after another feature
+                let mut opened = reopened(&s);
+                check(&mut opened, "opened again");
+                for s in [&mut s, &mut opened] {
+                    run(s, "solid.box", json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "C"}));
+                    run(s, "solid.box", json!({"corner": [60, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "D"}));
+                    assert_eq!(said_by(s, name), first, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A design saved before the choice builds bit for bit as it did where an opening widens, at a size that fits on
+/// the front and at one that doesn't, and its blend picked onto another edge goes by the blend's own word, not by a
+/// new one's (behaviour decision 216).
+#[test]
+fn a_blend_saved_before_the_choice_keeps_its_rule_over_an_opening_that_widens() {
+    for d in [2.5, 3.1] {
+        let made = |ends: &str| {
+            let mut s = wall_whose_opening_widens();
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, 0, 30]], "distance": d, "ends": ends}));
+            s
+        };
+        let before = volume(&mut made("as_before"));
+        let mut file: serde_json::Value = serde_json::from_str(&made("run_on").doc.to_json()).unwrap();
+        without_ends(&mut file);
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        assert_eq!(volume(&mut old).to_bits(), before.to_bits(), "{d}");
+        assert!(old.doc.to_json().contains("\"ends\": \"as_before\""), "{d}");
+
+        // the sill's front edge ends beside the same two walls: added where the blend fits, and in the ceiling
+        // edge's place where it doesn't (both at once don't build there by that rule)
+        let picks = if d > 3.0 { json!([[0, 0, 0]]) } else { json!([[0, 0, 30], [0, 0, 0]]) };
+        let edges = picks.as_array().unwrap().len() as f64;
+        let whole = volume(&mut wall_whose_opening_widens());
+        let params = json!({"edges": picks, "distance": d});
+        run(&mut old, "timeline.redefine", json!({"feature": "Chamfer1", "command": "solid.chamfer", "params": params}));
+        let got = whole - volume(&mut old);
+        let want = edges * off_the_opening(false, d, d > 3.0);
+        assert!((got - want).abs() < 1e-5, "{d}: {got}, not {want}");
+        assert!(old.doc.to_json().contains("\"ends\": \"as_before\""), "{d}");
+    }
+}
+
+/// A new blend is what it was before Stop became its rule wherever nothing widens behind a wall: at the end of a
+/// box's edge, at a step to a wider part, at the corners of a pocket, and where its edge's smooth neighbour isn't
+/// picked, which it still runs on beside (behaviour decision 216).
+#[test]
+fn a_new_blend_ends_as_before_where_no_opening_widens() {
+    let block = |s: &mut Session, corner: [i32; 3], size: [i32; 3], operation: &str| {
+        let [length, width, height] = size;
+        run(s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation}));
+    };
+    for shape in ["box", "step", "pocket", "rounded upright"] {
+        let part = || {
+            let mut s = Session::default();
+            match shape {
+                "step" => {
+                    block(&mut s, [0, 0, 0], [20, 10, 20], "new_body");
+                    block(&mut s, [-5, 10, 0], [30, 10, 20], "join");
+                }
+                "pocket" => {
+                    block(&mut s, [0, -10, 0], [40, 40, 20], "new_body");
+                    block(&mut s, [5, 0, 10], [20, 20, 10], "cut");
+                }
+                _ => block(&mut s, [0, 0, 0], [10, 15, 20], "new_body"),
+            }
+            if shape == "rounded upright" {
+                run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 5}));
+            }
+            s
+        };
+        let edge = if shape == "pocket" { [5, 10, 20] } else { [0, 5, 20] };
+        for (command, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+            let made = |ends: Option<&str>| {
+                let mut s = part();
+                let mut p = json!({"edges": [edge], "tangent_chain": false});
+                p[size] = json!(2);
+                if let Some(ends) = ends {
+                    p["ends"] = json!(ends);
+                }
+                let warning = run(&mut s, command, p)["warning"].clone();
+                let faces = s.model.state().bodies[0].body.face_count();
+                (volume(&mut s), faces, warning, saved_ends(&s).len())
+            };
+            let (new, before) = (made(None), made(Some("as_before")));
+            assert!((new.0 - before.0).abs() < 1e-9, "{shape}, {command}: {new:?}, before {before:?}");
+            assert_eq!((new.1, &new.2, new.3), (before.1, &before.2, before.3), "{shape}, {command}");
+        }
     }
 }
 

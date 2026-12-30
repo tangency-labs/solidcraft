@@ -212,6 +212,94 @@ pub(crate) fn fold_words(fold: &scx_paths::Fold) -> (String, Placed) {
     )
 }
 
+/// scx's refusal of a sweep for a piece of its path, or two that run into each other, in the user's
+/// words (behaviour decision 264): scx numbers the pieces from 0 along the path as it was given, the
+/// user reads them from 1 (decision 98). It carries the place where scx gives one. `None` for a
+/// refusal that is no piece's.
+pub(crate) fn path_refused(e: &scx_make::MakeError) -> Option<solidcraft_kernel_api::BackendError> {
+    use scx_make::{MakeError, Refusal as R, Unsupported as U};
+    use solidcraft_kernel_api::BackendError;
+    let mm = crate::blend::trimmed_mm;
+    let shown = solidcraft_values::numbering::shown;
+    let percent = |fraction: f64| crate::blend::trimmed_mm((fraction * 1000.0).round() / 10.0);
+    let invalid = |said: String| Some(BackendError::Invalid(said));
+    match e {
+        MakeError::Refused(refusal) => match *refusal {
+            R::TightArc { piece, radius, reach } => invalid(format!(
+                "the profile reaches too far into a bend in the path: in piece {} of the path the radius is {} mm and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+                shown(piece),
+                mm(radius),
+                mm(reach)
+            )),
+            R::MitresMeet { piece } => invalid(format!(
+                "piece {} of the path is too short for the corners at its two ends: the profile's walls would fold there. Make that piece longer or the profile narrower",
+                shown(piece)
+            )),
+            R::ShortPiece { piece, length } => invalid(format!(
+                "piece {} of the path is too short to sweep: it carries a corner of the profile only {} mm along. Make that piece longer, or leave it out",
+                shown(piece),
+                mm(length)
+            )),
+            R::ArcTurn { piece, angle } => invalid(format!(
+                "the arc in piece {} of the path turns by {}°, a whole turn or nearly one, so the sweep would run into itself: shorten the arc",
+                shown(piece),
+                mm(angle.to_degrees())
+            )),
+            R::HelixStations { piece, .. } => {
+                invalid(format!("the helix in piece {} of the path has too many turns for one sweep: use fewer turns, or sweep it in parts", shown(piece)))
+            }
+            R::HelixPrecision { piece } => invalid(format!(
+                "the helix in piece {} of the path is too small beside the rest of the path to be swept with it: sweep it on its own",
+                shown(piece)
+            )),
+            R::MeetsItself { first, second } => invalid(format!(
+                "the sweep may run into itself: the path comes back near itself at {}% and {}% of its length. Lead the path farther from itself there, or make the profile smaller",
+                percent(first),
+                percent(second)
+            )),
+            R::PiecesMeet { first, second, at } => Some(
+                BackendError::Invalid(format!(
+                    "the sweep runs into itself: piece {} of the path meets piece {} at ({}, {}, {}). Lead the path farther from itself there, or make the profile smaller",
+                    shown(second),
+                    shown(first),
+                    mm(at.x),
+                    mm(at.y),
+                    mm(at.z)
+                ))
+                .at(Site::at([at.x, at.y, at.z]).into()),
+            ),
+            R::PiecesUndecided { first, second } => invalid(format!(
+                "pieces {} and {} of the path come so near each other that it can't be told whether the sweep runs into itself there. Lead them farther apart, or make the profile smaller",
+                shown(first),
+                shown(second)
+            )),
+            _ => None,
+        },
+        MakeError::Unsupported(unsupported) => {
+            let said = match *unsupported {
+                U::WallsBesideAxis { piece, reach, .. } => format!(
+                    "the profile reaches {} mm past the middle of the bend in piece {} of the path, and the walls on either side of the bend lie on each other there: widen the bend or make the profile narrower",
+                    mm(reach),
+                    shown(piece)
+                ),
+                U::HelixPiece { piece } => format!("piece {} of the path is a helix, which can't be swept together with the rest of this path", shown(piece)),
+                U::EndsWallLost { piece } => {
+                    format!("the ends of the sweep lie against each other, and the wall along piece {} of the path is lost where they join", shown(piece))
+                }
+                U::CornerWallLost { piece } => {
+                    format!("the wall along piece {} of the path is lost at a corner beside an arc: make the corner round, or the profile narrower", shown(piece))
+                }
+                U::CornerOnArc { corner } | U::CornerCurved { corner } => {
+                    format!("corner {} of the path is beside an arc, and the sweep's walls can't be joined there: make the corner round", shown(corner))
+                }
+                _ => return None,
+            };
+            Some(BackendError::Failed(format!("not supported yet: {said}")))
+        }
+        _ => None,
+    }
+}
+
 /// `body`, `what` made from no operands, with the history scx gave it as the body's own
 /// ([`Body::history`]), checked over no operands (a history that does not hold is refused),
 /// and the body checked as the evaluation's validation mode says ([`crate::validation`]).
