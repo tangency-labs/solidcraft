@@ -235,6 +235,9 @@ jobs:
       # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
+      # A pull request that changes scx's adapter or the kernel interface: its test build has the
+      # CLI's `kernel-scx` feature on.
+      kernel_scx: ${{ steps.paths.outputs.kernel_scx }}
       doctests: ${{ steps.paths.outputs.doctests }}
       # Cargo.lock or a Cargo.toml changed (pull requests and merge groups): Dependency advisories.
       deps: ${{ steps.paths.outputs.deps }}
@@ -670,6 +673,7 @@ jobs:
             select_packages "$RUNNER_TEMP/ci-paths"
             if [ "$full" = true ] || [ -n "$packages" ]; then native=true; fi
             select_own_tests "$RUNNER_TEMP/ci-paths"
+            if grep -qzE '^crates/kernel-(scx|api)/' "$RUNNER_TEMP/ci-paths"; then kernel_scx=true; fi
           fi
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
@@ -872,8 +876,8 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then
             test_full=false
             test_packages=$own_tests
-            case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
-              " false false false false") test_nothing=true ;;
+            case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false} ${kernel_scx:-false}" in
+              " false false false false false") test_nothing=true ;;
             esac
           fi
           {
@@ -892,6 +896,7 @@ jobs:
             echo "naming_corpus=${naming_corpus:-false}"
             echo "naming_designs=${naming_designs:-}"
             echo "step_export=${step_export:-false}"
+            echo "kernel_scx=${kernel_scx:-false}"
             echo "doctests=$doctests"
             echo "deps=$deps"
             echo "wasm=$wasm"
@@ -1499,6 +1504,7 @@ jobs:
           NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
           STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
           EXTRA: ${{ needs.changes.outputs.test_extra }}
+          KERNEL_SCX: ${{ needs.changes.outputs.kernel_scx }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1543,6 +1549,7 @@ jobs:
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
             if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
+            if [ "$KERNEL_SCX" = true ]; then pkgs+=(solidcraft-cli); fi
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
@@ -1562,6 +1569,13 @@ jobs:
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
           if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
+          # The few lines of the CLI behind its `kernel-scx` feature, off in every build we ship, compile
+          # only here: the same build with the feature on, so only the CLI and the app compile again, and
+          # the CLI's tests that name scx. Clippy checks the build without the feature.
+          if [ "$KERNEL_SCX" = true ]; then
+            scope+=(--features solidcraft-cli/kernel-scx)
+            base="($base) | (package(=solidcraft-cli) & test(/scx/))"
+          fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
