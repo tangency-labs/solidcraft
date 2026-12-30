@@ -2,7 +2,7 @@
 
 use cad_geom::mesh_holes::{FlatFill, Hole};
 use serde_json::{Value, json};
-use solidcraft_doc::expr::Kind;
+use solidcraft_doc::expr::{Expr, Kind};
 use solidcraft_doc::mesh_fill::{MAX_EDGES, Outcome, Plan, Wanted, plan, why_open};
 use solidcraft_doc::{FeatureKind, Mat, apply_point, mat_inverse};
 use solidcraft_kernel::Body;
@@ -14,7 +14,7 @@ use super::{
 use crate::schema::mesh::{MeshHoleFilled, MeshHoleLeft};
 use crate::{
     Result, Session,
-    params::{bad, expr},
+    params::{bad, req_expr},
 };
 
 /// The most holes a reply lists of each kind; the counts are of all.
@@ -58,15 +58,27 @@ pub(super) fn mesh_named(s: &Session, given: &str, cmd: &str) -> Result<(Body, S
 /// # Errors
 /// No such mesh body, or one the active component can't add to.
 pub fn mesh_to_fill(s: &Session, body: &str) -> Result<(Body, Mat)> {
-    mesh_named(s, body, "mesh.fill_holes").map(|(mesh, _, _, frame)| (mesh, frame))
+    mesh_named(s, body, "mesh.fill_holes").map(|(mesh, _, _, frame)| (mesh, placed_as(s, body).unwrap_or(frame)))
+}
+
+/// Where the placed copy of a body that is named `given` stands. A component can be in the design
+/// several times.
+fn placed_as(s: &Session, given: &str) -> Option<Mat> {
+    s.body_frames().iter().find(|(world, ..)| world == given).map(|(_, _, frame)| *frame)
+}
+
+/// The tolerance asked for, 0.1 mm when none is.
+pub(super) fn tolerance(p: &Value, cmd: &str) -> Result<Expr> {
+    if p.get("tolerance").is_none_or(Value::is_null) { Ok("0.1 mm".into()) } else { req_expr(cmd, p, "tolerance") }
 }
 
 pub(super) fn fill_holes(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "mesh.fill_holes";
     let given = target(s, p, cmd)?;
     let (mesh, body, owner, frame) = mesh_named(s, &given, cmd)?;
+    let frame = placed_as(s, &given).unwrap_or(frame);
     let holes = named(p, &frame).map_err(|why| bad(cmd, why))?;
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.1 mm".into());
+    let tolerance = tolerance(p, cmd)?;
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     let max_edges = match p.get("max_edges").filter(|v| !v.is_null()) {
         None => MAX_EDGES,
@@ -87,7 +99,8 @@ pub(super) fn fill_holes(s: &mut Session, p: &Value) -> Result<Value> {
     // What the feature closed is worked out once more for the reply: the design keeps no report.
     let tolerance = built_length(s, &tolerance)?;
     let plan = plan(&mesh, &Wanted { holes: holes.as_deref(), tolerance, max_edges })?;
-    report(&mut result, &plan, &frame, tolerance);
+    // A session may keep a step that failed: then nothing is closed.
+    report(&mut result, &plan, &frame, tolerance, !name.is_empty());
     result["closed"] = s.model.state().body(&name).is_some_and(|b| b.body.is_closed_mesh()).into();
     result["body"] = name.into();
     Ok(result)
@@ -109,12 +122,12 @@ fn named(p: &Value, frame: &Mat) -> std::result::Result<Option<Vec<[f64; 3]>>, S
         .map(Some)
 }
 
-fn report(result: &mut Value, plan: &Plan, frame: &Mat, tolerance: f64) {
+fn report(result: &mut Value, plan: &Plan, frame: &Mat, tolerance: f64, made: bool) {
     let (mut filled, mut left) = (Vec::new(), Vec::new());
     let (mut filled_count, mut left_count) = (0usize, 0usize);
     for (hole, outcome) in &plan.holes {
         match (outcome, why_open(outcome, tolerance)) {
-            (Outcome::Filled(fill), _) => {
+            (Outcome::Filled(fill), _) if made => {
                 filled_count += 1;
                 if filled.len() < LISTED {
                     filled.push(closed_hole(frame, hole, fill));
@@ -123,7 +136,11 @@ fn report(result: &mut Value, plan: &Plan, frame: &Mat, tolerance: f64) {
             (_, why) => {
                 left_count += 1;
                 if left.len() < LISTED {
-                    left.push(MeshHoleLeft { at: apply_point(frame, hole.center).into(), edges: hole.edges, reason: why.unwrap_or_default() });
+                    left.push(MeshHoleLeft {
+                        at: apply_point(frame, hole.center).into(),
+                        edges: hole.edges,
+                        reason: why.unwrap_or_else(|| "was not closed: the step failed".into()),
+                    });
                 }
             }
         }

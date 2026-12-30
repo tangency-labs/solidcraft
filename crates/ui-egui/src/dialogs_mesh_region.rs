@@ -16,6 +16,7 @@ use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::dialogs_mesh_fill::EndsSearch;
 use crate::selection::{BODIES, SelInput};
 use crate::tool_form::Field;
 use crate::viewport::Proj;
@@ -37,6 +38,8 @@ struct Survey {
     of: (u64, String, String),
     tolerance: f64,
     search: Arc<Search>,
+    /// Ends the search when the window closes.
+    _ends: Arc<EndsSearch>,
 }
 
 #[derive(Debug, Default)]
@@ -115,7 +118,8 @@ fn search(app: &SolveApp, bodies: Option<(String, String)>, form: &mut RegionFor
     stop(form);
     let region = solidcraft_engine::mesh_region(&app.session, &of.1, &of.2).map_err(|e| e.to_string())?;
     let search = Arc::new(Search::default());
-    form.survey = Some(Survey { of, tolerance, search: search.clone() });
+    let ends = Arc::new(EndsSearch(search.progress.clone()));
+    form.survey = Some(Survey { of, tolerance, search: search.clone(), _ends: ends });
     let look = Arc::new(move |search: &Search| {
         let found = progress::watch(search.progress.clone(), || survey(&region, tolerance));
         *search.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(found));

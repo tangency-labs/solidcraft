@@ -307,6 +307,48 @@ fn an_island_in_a_hole_and_a_wall_through_it_are_in_the_way() {
 }
 
 #[test]
+fn a_triangle_across_a_hole_or_over_it_is_in_the_way_and_one_beside_it_is_not() {
+    // The hole is [8, 12] x [8, 12] at z = 20. Each triangle stands for a part of the mesh there.
+    let with = |corners: [[f64; 3]; 3]| {
+        let mut s = cube(square);
+        let found = s.holes().remove(0);
+        let [a, b, c] = corners.map(|p| s.corner(p));
+        // Both ways round, so that it has no open edges of its own.
+        s.triangles.extend([[a, b, c], [c, b, a]]);
+        let hole = [s.holes().iter().position(|h| h.rim == found.rim).unwrap()];
+        let fill = fill_flat(
+            &s.points,
+            &s.triangles,
+            (&s.holes(), &hole),
+            0.1,
+            ears,
+            || false,
+        );
+        fill.unwrap().remove(0).map(|fill| fill.area)
+    };
+    // It cuts the plane from (5, 10) to (15, 10).
+    let across = with([[0.5, 10.0, 15.0], [19.5, 10.0, 15.0], [10.0, 10.0, 25.0]]);
+    assert_eq!(across, Err(NoFill::InTheWay));
+    let over = with([[1.0, 1.0, 20.0], [31.0, 1.0, 20.0], [1.0, 31.0, 20.0]]);
+    assert_eq!(over, Err(NoFill::InTheWay));
+    // Level with the hole and across a corner of it, no corner or whole side in it.
+    let clipped = with([[7.0, 9.5, 20.0], [9.5, 7.0, 20.0], [7.0, 7.0, 20.0]]);
+    assert_eq!(clipped, Err(NoFill::InTheWay));
+    // From a corner of the rim through the hole and out on the far side.
+    let from_rim = with([[8.0, 8.0, 20.0], [15.0, 15.0, 15.0], [15.0, 15.0, 25.0]]);
+    assert_eq!(from_rim, Err(NoFill::InTheWay));
+    // Along a side of the rim, upright and level, and off a corner.
+    for beside in [
+        [[5.0, 8.0, 15.0], [15.0, 8.0, 15.0], [10.0, 8.0, 25.0]],
+        [[5.0, 8.0, 20.0], [15.0, 8.0, 20.0], [10.0, 5.0, 20.0]],
+        [[7.0, 9.0, 20.0], [9.0, 7.0, 20.0], [7.0, 7.0, 20.0]],
+        [[8.0, 8.0, 20.0], [5.0, 5.0, 15.0], [5.0, 5.0, 25.0]],
+    ] {
+        assert!((with(beside).unwrap() - 16.0).abs() < 1e-12, "{beside:?}");
+    }
+}
+
+#[test]
 fn the_border_of_a_flat_sheet_is_no_hole_to_close() {
     for cells in [1, 2, 5] {
         let mut s = Shape::default();

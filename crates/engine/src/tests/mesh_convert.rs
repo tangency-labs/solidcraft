@@ -3933,6 +3933,68 @@ fn holes_of_a_moved_mesh_are_named_where_they_stand() {
     }
 }
 
+/// A design that keeps failed steps keeps this one: of two holes named, one is 1 mm off flat, so
+/// neither is closed, and the reply says of both that they are open.
+#[test]
+fn a_fill_kept_though_it_failed_closed_nothing() {
+    let mut s = cube_with_openings(1., true);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": "Mesh", "holes": [{"at": [10, 10, 0]}, {"at": [10, 10, 20]}]}));
+    assert!(reply["error"].as_str().unwrap().contains("away from flat"), "{reply}");
+    assert_eq!((&reply["body"], &reply["closed"]), (&json!(""), &json!(false)));
+    assert_eq!((&reply["filled"], &reply["filled_count"], &reply["left_open_count"]), (&json!([]), &json!(0), &json!(2)));
+}
+
+/// The side that splits a warped polygon of an OBJ is marked, so that it isn't drawn as an edge;
+/// the copy keeps the mark.
+#[test]
+fn a_filled_copy_keeps_the_marks_on_the_sides_that_split_polygons() {
+    let path = std::env::temp_dir().join(format!("solidcraft-fill-marks-{}.obj", std::process::id()));
+    // A cube without its top's middle, its front a polygon of four corners.
+    let ring = "f 5 6 10 9\nf 6 7 11 10\nf 7 8 12 11\nf 8 5 9 12\n";
+    let sides = "f 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\nf 4 3 2 1\n";
+    let corners = "v 0 0 0\nv 20 0 0\nv 20 20 0\nv 0 20 0\nv 0 0 20\nv 20 0 20\nv 20 20 20\nv 0 20 20\nv 8 8 20\nv 12 8 20\nv 12 12 20\nv 8 12 20\n";
+    std::fs::write(&path, format!("{corners}{sides}{ring}")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan", "units": "mm"}));
+    std::fs::remove_file(path).unwrap();
+    let scan = s.model.state().bodies[0].name.clone();
+    let reply = run(&mut s, "mesh.fill_holes", json!({"body": scan}));
+    assert_eq!(reply["closed"], true);
+    let state = s.model.state();
+    let marks = |name: &str| state.body(name).unwrap().body.fan_diagonals().unwrap_or_default().to_vec();
+    assert_eq!(marks(&scan).len(), 9, "one for each polygon");
+    assert_eq!(marks(reply["body"].as_str().unwrap()), marks(&scan));
+}
+
+/// A component that is in the design twice, its second copy 20 mm higher: the middle of the
+/// second one's lower opening is that of the first one's upper opening.
+#[test]
+fn a_hole_of_a_second_copy_is_named_where_that_copy_stands() {
+    let path = std::env::temp_dir().join(format!("solidcraft-fill-copies-{}.stl", std::process::id()));
+    run(&mut cube_with_openings(0., true), "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    let component = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}))["component"].as_u64().unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.doc_mut().add_occurrence(component, 0, solidcraft_doc::rigid(Vec3::new(0., 0., 20.), Vec3::ZERO, Vec3::Z, 0.)).unwrap();
+    s.refresh();
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let low = json!([{"at": [10., 10., 20.]}]);
+    for (name, z) in [(&names[1], 0.), (&names[0], 20.)] {
+        let reply = run(&mut s, "mesh.fill_holes", json!({"body": name, "holes": low}));
+        let at: [f64; 3] = serde_json::from_value(reply["filled"][0]["at"].clone()).unwrap();
+        assert!(Vec3::from(at).dist(Vec3::new(10., 10., 20.)) < 1e-4, "{at:?}");
+        let copy = reply["body"].as_str().unwrap();
+        let state = s.model.state();
+        // The opening that is left, in the mesh's own coordinates, is the other one.
+        let (positions, triangles) = state.body(copy).unwrap().body.triangle_mesh().unwrap();
+        let left = cad_geom::mesh_holes::holes(positions, triangles, || false).unwrap();
+        assert!(left.len() == 1 && (left[0].center.z - (20. - z)).abs() < 1e-4, "{name}: {left:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 #[test]
 fn filling_holes_rejects_wrong_requests_and_leaves_the_design() {
     let mut s = cube_with_openings(0., false);
@@ -3952,6 +4014,8 @@ fn filling_holes_rejects_wrong_requests_and_leaves_the_design() {
         (json!({"body": "Mesh", "max_edges": 3}), "more edges than the limit"),
         (json!({"body": "Mesh", "tolerance": "-1 mm"}), "tolerance"),
         (json!({"body": "Mesh", "tolerance": "nonsense"}), "tolerance"),
+        (json!({"body": "Mesh", "tolerance": true}), "`tolerance` must be a number or an expression"),
+        (json!({"body": "Mesh", "tolerance": ""}), "`tolerance` must be a number or an expression"),
     ] {
         let refused = s.execute("mesh.fill_holes", &params).unwrap_err().to_string();
         assert!(refused.contains(why), "{params}: {refused}");
@@ -3978,6 +4042,46 @@ fn block_with_a_pad() -> Session {
 /// A box body from `corner`, named `name`.
 fn tool_box(s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]) {
     run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}));
+}
+
+/// The marks on the sides that split an OBJ's polygons: of the block's 14, the pad's walls and top
+/// take 5 along; the others stay, though the corners get new numbers.
+#[test]
+fn a_cleaned_copy_keeps_the_marks_on_the_sides_that_split_polygons() {
+    let path = std::env::temp_dir().join(format!("solidcraft-region-marks-{}.obj", std::process::id()));
+    let square = |x: [i32; 2], y: [i32; 2], z: i32| format!("v {0} {2} {z}\nv {1} {2} {z}\nv {1} {3} {z}\nv {0} {3} {z}\n", x[0], x[1], y[0], y[1]);
+    // The pad's top first, so that the corners that stay move up.
+    let mut text = [square([17, 23], [9, 15], 12), square([17, 23], [9, 15], 10), square([0, 40], [0, 24], 10), square([0, 40], [0, 24], 0)].concat();
+    text += "f 1 2 3 4\nf 16 15 14 13\n";
+    for (upper, lower) in [(1, 5), (5, 9), (9, 13)] {
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            text += &format!("f {} {} {} {}\n", lower + i, lower + j, upper + j, upper + i);
+        }
+    }
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan", "units": "mm"}));
+    std::fs::remove_file(path).unwrap();
+    let scan = s.model.state().bodies[0].name.clone();
+    tool_box(&mut s, "Region", [16., 8., 10.5], [8., 8., 4.]);
+    let reply = run(&mut s, "mesh.remove_region", json!({"body": scan, "inside": "Region"}));
+    assert_eq!(reply["closed"], true);
+    let state = s.model.state();
+    // Each mark by the places of its two ends.
+    let marks = |name: &str| {
+        let body = &state.body(name).unwrap().body;
+        let (positions, _) = body.triangle_mesh().unwrap();
+        let place = |i: u32| <[f64; 3]>::from(positions[i as usize]);
+        let mut marks: Vec<_> = body.fan_diagonals().unwrap_or_default().iter().map(|[a, b]| [place(*a), place(*b)]).collect();
+        marks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        marks
+    };
+    let mut before = marks(&scan);
+    assert_eq!(before.len(), 14, "one for each polygon");
+    before.retain(|mark| mark.iter().all(|p| p[2] < 12.));
+    assert_eq!(marks(reply["body"].as_str().unwrap()), before);
+    assert_eq!(before.len(), 9);
 }
 
 /// #14357: an 8 x 8 x 4 mm box round the pad, 0.5 mm above the block's top, takes the pad's top

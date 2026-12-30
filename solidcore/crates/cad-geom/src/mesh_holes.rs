@@ -266,6 +266,8 @@ struct Work {
     round: f64,
     // The mesh's own edges across the rim.
     chords: HashSet<(u32, u32)>,
+    // A point in the hole.
+    within: Option<[f64; 2]>,
     blocked: bool,
 }
 
@@ -281,7 +283,10 @@ impl Work {
 
     // Whether the fill lies over a point: inside the rim and outside every island.
     fn holds(&self, p: Vec3) -> bool {
-        let p = seen_along(self.plane.normal)(p);
+        self.holds_flat(seen_along(self.plane.normal)(p))
+    }
+
+    fn holds_flat(&self, p: [f64; 2]) -> bool {
         let mut rings = self.rings.iter();
         rings.next().is_some_and(|rim| rim.contains(p)) && !rings.any(|island| island.contains(p))
     }
@@ -323,41 +328,114 @@ impl Work {
         let mut blocked = self.rim.len() == 3 && triangle.iter().all(|&v| place(v).is_some());
         let near = if beside { self.round } else { self.near };
         let height = |p: Vec3| (p - self.plane.origin).dot(self.plane.normal);
+        // Flat against the plane, its sides count; else the line it cuts the plane in.
+        let level = points.iter().all(|&p| height(p).abs() <= near);
+        let mut cut: Vec<Vec3> = Vec::new();
         for ((v, w), (p, q)) in corners(triangle).into_iter().zip([(a, b), (b, c), (c, a)]) {
             match (place(v), place(w)) {
                 (None, other) => {
                     let (h, k) = (height(p), height(q));
                     blocked |= h.abs() <= near && self.holds(p);
                     if other.is_none() && (h > 0.0) != (k > 0.0) && h != k {
-                        blocked |= self.holds(p + (q - p) * (h / (h - k)));
+                        let through = p + (q - p) * (h / (h - k));
+                        blocked |= self.holds(through);
+                        cut.push(through);
                     }
+                    blocked |= level && self.enters(p, q);
                 }
                 (Some(i), Some(j)) => {
                     if !self.neighbours(i, j) {
                         self.chords.insert((v.min(w), v.max(w)));
                         // Farther in than rounding, for a chord along a straight run.
                         let middle = (p + q) * 0.5;
-                        blocked |= self.holds(middle) && self.inward(middle);
+                        blocked |= self.holds(middle) && self.inward(middle, self.round);
                     }
                 }
-                (Some(_), None) => {}
+                (Some(_), None) => blocked |= level && self.enters(p, q),
             }
         }
-        self.blocked |= blocked;
+        if let ([one], Some(on_rim)) = (
+            &cut[..],
+            points
+                .iter()
+                .zip(triangle)
+                .find(|(_, v)| place(*v).is_some()),
+        ) {
+            cut = vec![*one, *on_rim.0];
+        }
+        if let [from, to] = cut[..] {
+            blocked |= !level && self.enters(from, to);
+        }
+        self.blocked |= blocked || level && self.lies_over(points);
     }
 
-    // Whether a point is off the sides of the rim by more than rounding.
-    fn inward(&self, p: Vec3) -> bool {
+    // Whether a line between two points of the plane runs through the hole, though it may begin and
+    // end outside: by more than the rim is off its plane, so that triangles that only touch the
+    // rim, or overlap it by the noise of a scan, are none.
+    fn enters(&self, from: Vec3, to: Vec3) -> bool {
+        let flat = seen_along(self.plane.normal);
+        let ([px, py], [qx, qy]) = (flat(from), flat(to));
+        let (dx, dy) = (qx - px, qy - py);
+        let mut stops = vec![0.0, 1.0];
+        for (&[ax, ay], &[bx, by]) in self.rings.iter().flat_map(Ring::edges) {
+            let (a, b) = (
+                dx * (ay - py) - dy * (ax - px),
+                dx * (by - py) - dy * (bx - px),
+            );
+            if (a > 0.0) != (b > 0.0) {
+                let part = a / (a - b);
+                let (x, y) = (ax + (bx - ax) * part, ay + (by - ay) * part);
+                let along = ((x - px) * dx + (y - py) * dy) / (dx * dx + dy * dy);
+                if along > 0.0 && along < 1.0 {
+                    stops.push(along);
+                }
+            }
+        }
+        stops.sort_by(f64::total_cmp);
+        stops.iter().zip(stops.iter().skip(1)).any(|(a, b)| {
+            let middle = from + (to - from) * ((a + b) * 0.5);
+            self.holds(middle) && self.inward(middle, self.near)
+        })
+    }
+
+    // Whether a triangle in the plane whose sides stay out of the hole covers it.
+    fn lies_over(&self, points: [Vec3; 3]) -> bool {
+        let flat = seen_along(self.plane.normal);
+        let cover = Ring::new(points.into_iter().map(flat).collect());
+        self.within.is_some_and(|p| cover.contains(p))
+    }
+
+    // A point in the hole, just off the middle of one of its sides.
+    fn find_within(&mut self) {
+        let step = 4.0 * self.near;
+        self.within = self
+            .rings
+            .iter()
+            .flat_map(Ring::edges)
+            .find_map(|(&[ax, ay], &[bx, by])| {
+                let (ux, uy) = (bx - ax, by - ay);
+                let long = (ux * ux + uy * uy).sqrt();
+                // The rim runs counter-clockwise: the hole is on its left.
+                let p = [
+                    (ax + bx) * 0.5 - uy / long * step,
+                    (ay + by) * 0.5 + ux / long * step,
+                ];
+                self.holds_flat(p).then_some(p)
+            });
+    }
+
+    // Whether a point is off the sides of the rim by more than `by`.
+    fn inward(&self, p: Vec3, by: f64) -> bool {
         let [x, y] = seen_along(self.plane.normal)(p);
         self.rings
             .iter()
             .flat_map(Ring::edges)
-            .all(|(&[ax, ay], &[bx, by])| {
-                let (ux, uy) = (bx - ax, by - ay);
+            .all(|(&[ax, ay], &[bx, to_y])| {
+                let (ux, uy) = (bx - ax, to_y - ay);
                 let along = ((x - ax) * ux + (y - ay) * uy) / (ux * ux + uy * uy);
                 let along = along.clamp(0.0, 1.0);
                 let (dx, dy) = (x - ax - along * ux, y - ay - along * uy);
-                dx * dx + dy * dy > self.round * self.round
+                dx * dx + dy * dy > by * by
             })
     }
 }
@@ -507,7 +585,7 @@ fn start(positions: &[Vec3], group: &[&Hole], tolerance: f64) -> Result<Work, No
         return Err(NoFill::Off(plane.off));
     }
     let grown = Vec3::new(1.0, 1.0, 1.0) * (plane.off + round);
-    Ok(Work {
+    let mut work = Work {
         rim,
         ends,
         rings,
@@ -517,8 +595,11 @@ fn start(positions: &[Vec3], group: &[&Hole], tolerance: f64) -> Result<Work, No
         round,
         plane,
         chords: HashSet::new(),
+        within: None,
         blocked: false,
-    })
+    };
+    work.find_within();
+    Ok(work)
 }
 
 // How many slices along x the holes are sorted into, so that a triangle meets only those near it.

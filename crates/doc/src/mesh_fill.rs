@@ -180,7 +180,9 @@ pub(crate) fn evaluate(
             }
         }
     }
-    let mut filled = kernel::mesh_body_with_normals(positions, &all, &normals)?.with_color(source.body.color());
+    // The corners keep their numbers, so the marks on the sides that split a polygon still hold.
+    let diagonals = source.body.fan_diagonals().unwrap_or_default();
+    let mut filled = kernel::mesh_body_with_fan_diagonals(positions, &all, &normals, diagonals)?.with_color(source.body.color());
     if wanted.holes.is_none() {
         let open = plan.holes.iter().filter(|(_, outcome)| !matches!(outcome, Outcome::Filled(_)));
         let whys: Vec<String> = open

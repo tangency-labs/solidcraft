@@ -10,12 +10,9 @@ use solidcraft_kernel::Body;
 use super::{
     features::{add_feature, built_length, check_expr},
     mesh::target,
-    mesh_fill::{closed_holes, mesh_named},
+    mesh_fill::{closed_holes, mesh_named, tolerance},
 };
-use crate::{
-    Result, Session,
-    params::{bad, expr},
-};
+use crate::{Result, Session, params::bad};
 
 const CMD: &str = "mesh.remove_region";
 
@@ -69,7 +66,7 @@ pub(super) fn remove_region(s: &mut Session, p: &Value) -> Result<Value> {
     let inside = p.get("inside").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
     let inside = inside.ok_or_else(|| bad(CMD, "inside must name the body that takes up the region, such as a box"))?;
     let (region, body, inside, owner) = read(s, &given, inside)?;
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.1 mm".into());
+    let tolerance = tolerance(p, CMD)?;
     check_expr(s, &tolerance, Kind::Length, CMD, "tolerance")?;
     // The step edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);

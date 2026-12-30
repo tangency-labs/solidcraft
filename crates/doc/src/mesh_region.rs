@@ -3,6 +3,7 @@
 //! out by `cad_geom::mesh_region` and `cad_geom::mesh_holes`; here are the two bodies, what is
 //! refused and the new body.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cad_geom::mesh_holes::{self, FlatFill, Hole};
@@ -129,6 +130,19 @@ pub fn tool_to_mesh(doc: &Document, tool: &ModelBody, mesh: &ModelBody) -> Resul
     Ok(crate::mat_mul(&inverse, &doc.body_frame_at(tool, &[])?))
 }
 
+// The marks on the sides that split polygons, `(old, new)` being the same triangles by their old and
+// new corners. A side on the rim of an opening splits nothing any more.
+fn kept_diagonals(marks: &[[u32; 2]], plan: &Plan, (old, new): (&[[u32; 3]], &[[u32; 3]])) -> Vec<[u32; 2]> {
+    if marks.is_empty() {
+        return Vec::new();
+    }
+    let number: HashMap<u32, u32> = old.iter().flatten().copied().zip(new.iter().flatten().copied()).collect();
+    let rims = plan.filled.iter().flat_map(|(hole, _)| hole.rim.iter().zip(hole.rim.iter().cycle().skip(1)));
+    let open: HashSet<(u32, u32)> = rims.map(|(&a, &b)| (a.min(b), a.max(b))).collect();
+    let kept = marks.iter().filter(|[a, b]| !open.contains(&(*a.min(b), *a.max(b))));
+    kept.filter_map(|[a, b]| Some([*number.get(a)?, *number.get(b)?])).collect()
+}
+
 /// Adds the copy of the mesh body `body` without what lies in the body `inside` to `st`.
 pub(crate) fn evaluate(doc: &Document, f: &Feature, st: &mut ModelState, body: &BodyName, inside: &BodyName, tolerance: f64) -> Result<()> {
     let find = |name: &BodyName| st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")));
@@ -152,8 +166,9 @@ pub(crate) fn evaluate(doc: &Document, f: &Feature, st: &mut ModelState, body: &
             }
         }
     }
-    let (positions, all) = mesh_region::compact(positions, &all);
-    let mut cleaned = kernel::mesh_body_with_normals(&positions, &all, &normals)?.with_color(source.body.color());
+    let (positions, compacted) = mesh_region::compact(positions, &all);
+    let diagonals = kept_diagonals(source.body.fan_diagonals().unwrap_or_default(), &plan, (&all, &compacted));
+    let mut cleaned = kernel::mesh_body_with_fan_diagonals(&positions, &compacted, &normals, &diagonals)?.with_color(source.body.color());
     // A stored placement for the new body takes precedence, as for a reduced copy.
     let name = crate::eval::copy_body_name(st, f, 0, &copy_name(body));
     let offset = doc.model_body_offset(&source).copied().filter(|_| !doc.body_offsets.contains_key(&name));

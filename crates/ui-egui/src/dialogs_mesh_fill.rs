@@ -53,6 +53,18 @@ struct Survey {
     of: (u64, String),
     tolerance: f64,
     search: Arc<Search>,
+    /// Ends the search when the window closes: the thread that looks doesn't hold it.
+    _ends: Arc<EndsSearch>,
+}
+
+/// Cancels a search when the last copy of its window goes.
+#[derive(Debug)]
+pub(crate) struct EndsSearch(pub(crate) Arc<progress::Progress>);
+
+impl Drop for EndsSearch {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[derive(Debug, Default)]
@@ -114,6 +126,12 @@ fn closes(form: &FillForm, row: &Row) -> bool {
     row.closable() && if form.mode == 0 { max_edges(form).is_ok_and(|most| row.edges <= most) } else { form.picked.contains(&row.index) }
 }
 
+/// Why a hole that won't be closed stays open. The search sets no limit on the edges.
+fn open_as(form: &FillForm, row: &Row) -> Outcome {
+    let over = form.mode == 0 && row.closable() && max_edges(form).is_ok_and(|most| row.edges > most);
+    if over { Outcome::TooLong } else { row.outcome.clone() }
+}
+
 /// What OK runs.
 pub(crate) fn command(d: &Dialog, form: &FillForm) -> Result<(&'static str, Value), String> {
     let body = body(d).ok_or_else(|| tr!("mesh_fill.err_body").to_owned())?;
@@ -164,6 +182,9 @@ fn search(app: &SolveApp, name: Option<&str>, form: &mut FillForm) -> Result<(),
         }
     };
     let Some(name) = name else {
+        // The holes picked are those of the mesh that was there.
+        form.picked.clear();
+        form.hovered = None;
         stop(form);
         return Ok(());
     };
@@ -179,7 +200,8 @@ fn search(app: &SolveApp, name: Option<&str>, form: &mut FillForm) -> Result<(),
     stop(form);
     let (mesh, frame) = solidcraft_engine::mesh_to_fill(&app.session, name).map_err(|e| e.to_string())?;
     let search = Arc::new(Search::default());
-    form.survey = Some(Survey { of, tolerance, search: search.clone() });
+    let ends = Arc::new(EndsSearch(search.progress.clone()));
+    form.survey = Some(Survey { of, tolerance, search: search.clone(), _ends: ends });
     let look = move |search: &Search| {
         let found = progress::watch(search.progress.clone(), || survey(&mesh, &frame, tolerance));
         *search.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(found));
@@ -206,7 +228,8 @@ fn why(app: &SolveApp, outcome: &Outcome) -> String {
         Outcome::Refused(NoFill::NoArea) => tr!("mesh_fill.crack").to_owned(),
         Outcome::Refused(NoFill::InTheWay) => tr!("mesh_fill.in_the_way").to_owned(),
         Outcome::Refused(NoFill::Crossed) => tr!("mesh_fill.crossed").to_owned(),
-        Outcome::Filled(_) | Outcome::NotAsked | Outcome::TooLong => tr!("mesh_fill.stays_open").to_owned(),
+        Outcome::TooLong => tr!("mesh_fill.too_long").to_owned(),
+        Outcome::Filled(_) | Outcome::NotAsked => tr!("mesh_fill.stays_open").to_owned(),
     }
 }
 
@@ -244,7 +267,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         .map(|(i, row)| {
             let size = crate::prefs::show_mm(app, row.size, 1);
             // Those that will be closed are lit up in the list, as in the view.
-            let value = if closes(form, row) { String::new() } else { why(app, &row.outcome) };
+            let value = if closes(form, row) { String::new() } else { why(app, &open_as(form, row)) };
             let name = tr!("mesh_fill.hole", number = &(i + 1).to_string(), edges = &row.edges.to_string(), size = &size);
             Readout {
                 key: format!("hole_{}", i + 1),
@@ -475,6 +498,45 @@ mod tests {
         assert!(listed(&h).iter().all(|row| row.1));
         press(&mut h, "dialog:ok");
         assert!(h.app.session.model.state().body("Scan Filled").unwrap().body.is_closed_mesh());
+    }
+
+    #[test]
+    fn a_hole_over_the_edge_limit_says_so_and_one_left_open_by_a_click_does_not() {
+        let mut h = scan(0.);
+        let said = |h: &Harness| {
+            let form = form(h);
+            let found = form.survey.as_ref().unwrap().search.found().unwrap();
+            why(&h.app, &open_as(form, &found.as_ref().as_ref().unwrap()[0]))
+        };
+        let Kind::MeshFillHoles(form) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Fill Holes window is open") };
+        form.max_edges = "3".into();
+        h.frames(2);
+        assert!(listed(&h).iter().all(|row| !row.1), "both have four edges");
+        assert_eq!(said(&h), tr!("mesh_fill.too_long"));
+        let mut h = scan(0.);
+        press(&mut h, "dialog:list:hole_1");
+        assert_eq!(said(&h), tr!("mesh_fill.stays_open"));
+    }
+
+    #[test]
+    fn without_a_mesh_the_picks_go_and_a_closed_window_ends_its_search() {
+        let mut h = scan(0.);
+        press(&mut h, "dialog:list:hole_1");
+        assert_eq!(form(&h).picked.len(), 1);
+        let progress = form(&h).survey.as_ref().unwrap().search.progress.clone();
+        let copy = h.app.dialog.clone().unwrap();
+        drop(copy);
+        assert!(!progress.is_cancelled(), "a copy of the window that goes ends nothing");
+        let mesh = h.app.dialog.as_mut().unwrap().inputs[0].items.pop().unwrap();
+        h.frames(2);
+        assert!(form(&h).survey.is_none() && form(&h).picked.is_empty());
+        h.app.dialog.as_mut().unwrap().inputs[0].items.push(mesh);
+        h.frames(2);
+        assert_eq!(form(&h).mode, 1);
+        assert!(listed(&h).iter().all(|row| !row.1), "nothing is picked for the mesh that comes next");
+        let progress = form(&h).survey.as_ref().unwrap().search.progress.clone();
+        h.app.dialog = None;
+        assert!(progress.is_cancelled());
     }
 
     #[test]
