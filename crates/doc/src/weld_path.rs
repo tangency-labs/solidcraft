@@ -211,6 +211,31 @@ mod tests {
     use super::*;
     use solidcraft_kernel::PathSeg;
 
+    /// A bead along a run of many pieces is one solid of few faces, square or with shaped ends. In
+    /// a design on a kernel that cannot take it, that kernel's refusal is what the user reads: no
+    /// bead of solidcore's is put in its place.
+    #[test]
+    fn a_bead_the_design_s_kernel_does_not_take_is_refused_in_its_words() {
+        use crate::weld_float::{FloatRefusal, FloatSection, float_weld_ended};
+        use solidcraft_kernel::held_kernel::WorkKernel;
+        use solidcraft_kernel::{Contour, FillOptions, KernelError, bead::End};
+        // A half turn of radius 50 in 40 pieces.
+        let step = std::f64::consts::PI / 40.0;
+        let turned = |k: i32| step * f64::from(k);
+        let at = |k| Vec3::new(50.0 * turned(k).det_cos(), 50.0 * turned(k).det_sin(), 0.0);
+        let arc = |k: i32| PathSeg::Arc { a: at(k), center: Vec3::new(0.0, 0.0, 0.0), axis: Vec3::new(0.0, 0.0, 1.0), angle: step };
+        let path: Vec<PathSeg> = (0..40).map(arc).collect();
+        let section = FloatSection::Fillet { legs: [6.0; 2], angle: std::f64::consts::FRAC_PI_2, flip_side: false, flip_up: false };
+        let flat = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        for (ends, faces) in [([End::Square; 2], 5), ([End::Taper; 2], 11)] {
+            let bead = || float_weld_ended(&path, [0.0, 0.0, 1.0], &section, &flat, ends);
+            assert_eq!(bead().unwrap().welds.iter().map(solidcraft_kernel::Body::face_count).collect::<Vec<_>>(), [faces], "{ends:?}");
+            let refused = probe.run(bead).unwrap_err();
+            assert!(matches!(refused, FloatRefusal::Kernel(KernelError::Refused { .. })), "{ends:?}: {refused}");
+        }
+    }
+
     /// A sketch's 3D curves, drawn end to end: a line, an arc that leaves it tangent in a plane
     /// across the sketch's, a spline and a control point spline. A weld's path takes them as the arc
     /// and the splines they are, not their chords; Tangent Chain from the line or the arc takes both

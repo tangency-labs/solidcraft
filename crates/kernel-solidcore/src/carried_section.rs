@@ -119,6 +119,28 @@ fn straight([from, to]: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
 /// [`KernelError::Failed`] for a record that does not check.
 pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Body>> {
     let _span = solidcraft_profile::span("kernel", "sweep_smooth");
+    smooth_record(plane, region, path, tolerance, ends)?.map(Body::from_record).transpose()
+}
+
+/// [`sweep_smooth`]'s solid written in the neutral model for another kernel to hold: the same
+/// faces, with no body of this kernel made.
+///
+/// # Errors
+/// As [`sweep_smooth`]'s.
+pub fn sweep_smooth_neutral(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    tolerance: f64,
+    ends: [PathEnd; 2],
+) -> Result<Option<solidcraft_kernel_api::NeutralBody>> {
+    let _span = solidcraft_profile::span("kernel", "sweep_smooth_neutral");
+    let record = smooth_record(plane, region, path, tolerance, ends)?;
+    record.map(|b| crate::neutral::write::record_to_neutral(&b, std::collections::HashSet::new())).transpose()
+}
+
+/// The record of [`sweep_smooth`]'s solid.
+fn smooth_record(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Brep>> {
     let outer = region.outer.ccw();
     let Some(sides) = outer.segs.iter().map(Side::of).collect::<Option<Vec<Side>>>() else { return Ok(None) };
     if !region.holes.is_empty() || sides.len() < 2 {
@@ -127,8 +149,7 @@ pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance
     // each side's start and middle: an arc reaches further than its ends
     let points: Vec<Vec2> = outer.segs.iter().flat_map(|s| [s.start(), s.point_at(0.5)]).collect();
     let Some(along) = stations(path, plane.x, plane.y, &points, tolerance, ends) else { return Ok(None) };
-    let record = record(&sides, &along.stretches, along.closed)?;
-    Body::from_record(record).map(Some)
+    record(&sides, &along.stretches, along.closed).map(Some)
 }
 
 /// The record of `sides` along `stretches`, each through its stations.

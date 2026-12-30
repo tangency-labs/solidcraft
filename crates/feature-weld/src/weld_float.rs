@@ -705,7 +705,7 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
         let (start, along) = station(&path, 0.0)?;
         let [t, n] = affine::orthonormal_axes(along.into(), up)?;
         let plane = Plane { origin: start, x: left_of(t.into(), n.into())?, y: n.into() };
-        if let Ok(Some(weld)) = sweep_smooth(&plane, &fill.region, &path, SMOOTH_TOL, ends.map(smooth)) {
+        if let Some(weld) = swept_smooth(&plane, &fill.region, &path, ends.map(smooth))? {
             return Ok(FloatWeld { welds: vec![weld], fill, notes: Vec::new() });
         }
     }
@@ -1077,6 +1077,17 @@ fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
     Ok((out, from))
 }
 
+/// [`sweep_smooth`] within [`SMOOTH_TOL`]. What solidcore refuses is `None`, for its sweep piece by
+/// piece is the same weld with more faces; stopped work stops, and in a design that runs on another
+/// kernel that kernel's refusal is the user's to read.
+fn swept_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    let elsewhere = solidcraft_kernel::held_kernel::held_to().is_some_and(|work| work.name() != solidcraft_kernel::api::route::SOLIDCORE);
+    match sweep_smooth(plane, region, path, SMOOTH_TOL, ends) {
+        Err(e) if elsewhere || matches!(e, KernelError::Stopped(_)) => Err(e.into()),
+        made => Ok(made.ok().flatten()),
+    }
+}
+
 /// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane: a
 /// run of many, a spline's fitted arcs, as one smooth solid of few faces ([`sweep_smooth`]); else, or
 /// where it cannot be swept so, its exact sweep ([`exact_bodies`]).
@@ -1085,7 +1096,7 @@ fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
         && let Some((_, plane)) = run.first()
     {
         let pieces: Vec<PathSeg> = run.iter().map(|(piece, _)| *piece).collect();
-        if let Ok(Some(body)) = sweep_smooth(plane, region, &pieces, SMOOTH_TOL, [PathEnd::Square; 2]) {
+        if let Some(body) = swept_smooth(plane, region, &pieces, [PathEnd::Square; 2])? {
             return Ok(vec![body]);
         }
     }

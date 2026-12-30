@@ -46,7 +46,12 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
     if body.is_mesh() {
         return Err(refused("a mesh body has no faces on surfaces"));
     }
-    let b = body.record();
+    record_to_neutral(body.record(), body.unchecked_faces().into_iter().collect())
+}
+
+/// The record `b` in the neutral model, its faces and edges by their indices, with no body made of
+/// it. `unproved`: the faces built without proving their nets.
+pub(crate) fn record_to_neutral(b: &Brep, unproved: HashSet<usize>) -> Result<NeutralBody> {
     let mut w = Writer {
         b,
         model: model::Model {
@@ -68,7 +73,7 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
         vertices: vec![false; b.vertices.len()],
         edges: vec![None; b.edges.len()],
         faces: vec![false; b.faces.len()],
-        unproved: body.unchecked_faces().into_iter().collect(),
+        unproved,
         not_kept: Vec::new(),
     };
     let layout = faces_layout(b)?;

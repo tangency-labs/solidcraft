@@ -206,6 +206,30 @@ pub(crate) fn offer<T>(
     asked(what, ask, false)
 }
 
+/// The body `written` describes in the neutral model, made from nothing and handed to the kernel
+/// asked for operation `what` to hold: the way for a body whose faces are worked out without any
+/// kernel. `None` as [`ask`]'s: no kernel is asked, or solidcore stands in for it. `Ok(None)` where
+/// `written` gives no body.
+#[cfg(feature = "solidcore")]
+pub(crate) fn hand_over(
+    what: &str,
+    written: impl FnOnce() -> crate::Result<Option<solidcraft_kernel_api::NeutralBody>>,
+) -> Option<crate::Result<Option<crate::Body>>> {
+    solidcraft_kernel_api::asked::active_for(what)?;
+    let given = match written() {
+        Ok(Some(given)) => given,
+        Ok(None) => return Some(Ok(None)),
+        Err(e) => return Some(Err(e)),
+    };
+    let made = ask(what, |k| k.from_neutral(&given))?;
+    Some(made.and_then(|made| {
+        for lost in &made.not_kept {
+            log::warn!("{what}: handed over without {lost}");
+        }
+        solidcraft_kernel_solidcore::adopt::made_from_nothing(made.body).map(Some)
+    }))
+}
+
 /// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
 /// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
 /// the run's fallback policy: a miss is a cache miss, and the design replays.

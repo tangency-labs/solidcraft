@@ -68,7 +68,7 @@ use solidcraft_kernel_solidcore::{
     fillet_g2_with_g2_corners, fillet_max, fillet_max_each, fillet_max_why, foot_blend_body, half_space_body_sized_with, half_space_part_with,
     half_space_with, heal_curve_cusps, heal_tolerance_defects, loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined,
     loft_sheet_with_rails_legacy_sides, loft_with_rails_joined, match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned,
-    patch_edges_with, point_path, ruled_surface, sew_touching, sweep_path, sweep_path_with, trim, tspline_sheet,
+    patch_edges_with, point_path, ruled_surface, sew_touching, sweep_path, sweep_path_with, sweep_smooth_neutral, trim, tspline_sheet,
 };
 /// Bodies through the exact exchange and back, for measuring it (the CLI's `exact_corpus` example).
 #[cfg(feature = "solidcore")]

@@ -74,7 +74,7 @@ mod prove;
 mod read;
 mod rebuild;
 mod starts;
-mod write;
+pub(crate) mod write;
 
 pub use read::from_neutral;
 pub use write::to_neutral;

@@ -709,8 +709,13 @@ pub fn solid_from_faces(solid: &solidcraft_kernel_api::faces::Solid) -> Result<B
     solidcraft_kernel_solidcore::solid_from_faces(solid)
 }
 
-/// [`solidcraft_kernel_solidcore::sweep_smooth`]: a body made from nothing, as [`sew`].
+/// [`solidcraft_kernel_solidcore::sweep_smooth`]. Its few faces are worked out with no kernel, so
+/// another kernel asked for sweeps is handed them to hold, in the neutral model.
 pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    let written = || solidcraft_kernel_solidcore::sweep_smooth_neutral(plane, region, path, tolerance, ends);
+    if let Some(made) = crate::held_kernel::hand_over(OpKind::Sweep.name(), written) {
+        return made;
+    }
     crate::held_kernel::only_solidcore(&[], OpKind::Sweep.name())?;
     solidcraft_kernel_solidcore::sweep_smooth(plane, region, path, tolerance, ends)
 }
