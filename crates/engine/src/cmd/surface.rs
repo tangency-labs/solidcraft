@@ -11791,7 +11791,7 @@ mod tests {
     /// is saved as before.
     #[test]
     fn a_saved_model_says_that_its_faces_have_distances_of_their_own() {
-        let whole = "solidcraft-model-cache/10";
+        let whole = "solidcraft-model-cache/12";
         let own = format!("{whole}+own-distances");
         for (distance, format) in [(json!([2, 4]), own.as_str()), (json!(2), whole)] {
             let mut s = Session::default();
