@@ -19,7 +19,7 @@
 //! solidcraft-cli snapshot <script.json|design> [--in design|part.step] --out shot.png [--width W] [--height H] [--view iso|front|top|…|NAME | --camera JSON] [--no-grid] [--no-axes] [--threads] [--transparent] [--labels bodies] [--quality LEVEL] [--supersample 1|2]
 //!                                                             [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli thumbnail <design.sc> --out picture.png      the preview picture saved in the design, without opening it
-//! solidcraft-cli exec [--in design.sc|part.step] [--save FILE] <command> [json-params] run one command on an empty design or --in
+//! solidcraft-cli exec [--in design.sc|part.step] [--save FILE [--no-cache | --embed-cache]] <command> [json-params] run one command on an empty design or --in
 //! solidcraft-cli commands [FILTER] [--schemas]              the command registry as JSON, with --schemas each command's JSON Schemas
 //! solidcraft-cli recipe <recipe.json>                         translate an oracle recipe to a script
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
@@ -118,7 +118,7 @@ const USAGE_THUMBNAIL: &str = "  solidcraft-cli thumbnail <design.sc> --out pict
 /// `render`'s lines in the usage.
 const USAGE_RENDER: &str = "  solidcraft-cli render <script.json|design> --out image.png [--setup NAME] [--width W] [--height H] [--transparent] [--overwrite] [--timeout SECONDS]\n      [--progressive] [--samples N] [--max-depth N] [--seed N] [--exposure EV] [--lighting FILE.json] [--environment FILE.json] [--tone-map reinhard|aces_fitted] [--legacy-memory-admission]\n      --legacy-memory-admission skips available-RAM checks; fixed shared/host budgets and allocation limits still apply.\n";
 /// `exec`'s lines in the usage.
-const USAGE_EXEC: &str = "  solidcraft-cli exec [--in design.sc|part.step] [--save FILE] <command> [json-params]\n      (runs one command on an empty design or on --in; --save writes the resulting design and keeps\n       the evaluated model on this computer unless the design specifies a location)\n";
+const USAGE_EXEC: &str = "  solidcraft-cli exec [--in design.sc|part.step] [--save FILE [--no-cache | --embed-cache]] <command> [json-params]\n      (runs one command on an empty design or on --in; --save writes the resulting design and keeps\n       the evaluated model on this computer unless the design specifies a location. For one save,\n       --embed-cache includes it in the file and --no-cache keeps it on this computer)\n";
 /// `commands`'s lines in the usage.
 const USAGE_COMMANDS: &str = "  solidcraft-cli commands [FILTER] [--schemas] | --id COMMAND\n      (the command registry as JSON; FILTER keeps the commands whose id contains it, in any case, e.g. `commands config`;\n       --schemas adds each command's input and output JSON Schemas (`input`, `output`; null for a command without one yet),\n         for generating bindings: the output depends only on the build, so the same build always prints the same bytes;\n       --id COMMAND prints that one command's documentation and its input and output schemas, as MCP's describe_command does)\n";
 /// `recipe`'s lines in the usage.
@@ -1371,6 +1371,26 @@ pub(crate) fn print_line(text: &str) -> Result<(), String> {
     }
 }
 
+/// Resolve either CLI save override before running any commands.
+fn save_location(command: &str, args: &[String]) -> Result<&'static str, String> {
+    let no_cache = args.iter().any(|a| a == "--no-cache");
+    let embed_cache = args.iter().any(|a| a == "--embed-cache");
+    if no_cache && embed_cache {
+        return Err(format!("{command}: choose only one of --no-cache and --embed-cache"));
+    }
+    if (no_cache || embed_cache) && flag(args, "--save").is_none() {
+        let option = if no_cache { "--no-cache" } else { "--embed-cache" };
+        return Err(format!("{command}: {option} needs --save FILE"));
+    }
+    Ok(if embed_cache {
+        "file"
+    } else if no_cache {
+        "local"
+    } else {
+        "auto"
+    })
+}
+
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let json_out = json_out(args)?;
     // Before the option check, so a bare `--param-check` gets the words `mcp` uses.
@@ -1408,15 +1428,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         ],
         true,
     )?;
-    let no_cache = args.iter().any(|a| a == "--no-cache");
-    let embed_cache = args.iter().any(|a| a == "--embed-cache");
-    if no_cache && embed_cache {
-        return Err("run: choose only one of --no-cache and --embed-cache".into());
-    }
-    if (no_cache || embed_cache) && flag(args, "--save").is_none() {
-        let option = if no_cache { "--no-cache" } else { "--embed-cache" };
-        return Err(format!("run: {option} needs --save FILE"));
-    }
+    let location = save_location("run", args)?;
     if let Some(file) = json_out {
         not_a_design("--json-out", file)?;
     }
@@ -1562,13 +1574,6 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     if let Some(p) = flag(args, "--save") {
         warn_if_open_elsewhere(p);
-        let location = if embed_cache {
-            "file"
-        } else if no_cache {
-            "local"
-        } else {
-            "auto"
-        };
         let reply = s.execute("file.save_as", &json!({"path": p, "cache_location": location})).map_err(|e| e.to_string())?;
         print_file_warnings(p, &reply);
     }
@@ -2623,9 +2628,9 @@ fn ico(images: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Parse `exec [--in FILE] [--save FILE] <command> [json-params]` (flags may appear before or after the command).
+/// Parse `exec [--in FILE] [--save FILE [--no-cache | --embed-cache]] <command> [json-params]` (flags may appear before or after the command).
 fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str, Option<&str>), String> {
-    known_args("exec", args, &["--in", "--save"], &[], true)?;
+    known_args("exec", args, &["--in", "--save"], &["--no-cache", "--embed-cache"], true)?;
     let mut input = None;
     let mut save = None;
     let mut positionals = Vec::new();
@@ -2640,6 +2645,7 @@ fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str,
                 save = args.get(i + 1).map(String::as_str);
                 i += 2;
             }
+            "--no-cache" | "--embed-cache" => i += 1,
             other => {
                 positionals.push(other);
                 i += 1;
@@ -2658,6 +2664,7 @@ fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str,
 fn cmd_exec(args: &[String]) -> Result<(), String> {
     install_renderer();
     let (input, save, id, raw_params) = parse_exec_args(args)?;
+    let location = save_location("exec", args)?;
     let p: Value = match raw_params {
         Some(t) => serde_json::from_str(t).map_err(|e| format!("params: {e}"))?,
         None => json!({}),
@@ -2676,7 +2683,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     if let Some(path) = save {
         settle_import_checks(&mut s);
         warn_if_open_elsewhere(path);
-        let reply = s.execute("file.save_as", &json!({"path": path, "cache_location": "auto"})).map_err(|e| e.to_string())?;
+        let reply = s.execute("file.save_as", &json!({"path": path, "cache_location": location})).map_err(|e| e.to_string())?;
         print_file_warnings(path, &reply);
     }
     print_line(&pretty(&v))

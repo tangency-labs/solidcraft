@@ -596,8 +596,10 @@ from the timeline. **Local cache (MiB)** sets the desktop store's size, initiall
 To reclaim the space, use **Clear** beside **Reuse imports I've opened before** in
 **Preferences → Design**. This also clears the import cache. Your design files are unchanged.
 
-For one save with `solidcraft-cli run script.json --save part.sc`, add `--embed-cache`
-to include the model in the file or `--no-cache` to keep the model locally.
+With `solidcraft-cli run` or `solidcraft-cli exec`, add `--embed-cache` to `--save part.sc`
+to include the model in the file or `--no-cache` to keep it locally for one save.
+Browser saves keep the model in the file because the desktop cache is unavailable.
+The design keeps its location choice for the next desktop save.
 The raw `file.save` and `file.save_as` commands still embed the model for existing scripts
 unless the design says otherwise. Use `"cache_location": "auto"` to follow the design
 and otherwise keep the model locally. Use `"local"` or `"file"` to override the design.

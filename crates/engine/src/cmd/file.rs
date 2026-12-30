@@ -3224,7 +3224,15 @@ impl OpenedEvaluation {
             Some(key) if doc.metadata.cache_location() == Some("local") => (key, None),
             other => (path_key(content, path), other),
         };
-        let found = cache.read_design_with_model(&key).or_else(|| cache.read_design_with_model(fallback.as_deref()?));
+        // A previous build's path-specific entry must not hide a current local save
+        // from another checkout. A stale model is only useful if neither is current.
+        let found = match cache.read_design_with_model(&key) {
+            current @ Some((_, true, _)) => current,
+            first => match fallback.as_deref().and_then(|other| cache.read_design_with_model(other)) {
+                current @ Some((_, true, _)) => current,
+                other => first.or(other),
+            },
+        };
         let (model, current) = match found {
             Some((model, _, _)) if super::kept_body::holds_both(doc, &model) => (None, false),
             Some((model, true, checked)) => {
@@ -3930,7 +3938,9 @@ fn save_cache(s: &Session, p: &Value) -> Result<SaveCache> {
     Ok(match bool_(p, "cache") {
         Some(false) => SaveCache::Omit,
         Some(true) => SaveCache::File,
-        None if location == Some("local") => SaveCache::Local,
+        // A host writes the container itself and cannot seed the desktop store.
+        // Keep the design's choice in its metadata for the next native save.
+        None if location == Some("local") && !cfg!(target_arch = "wasm32") && !host_saving(s) => SaveCache::Local,
         None => SaveCache::File,
     })
 }
@@ -12493,6 +12503,32 @@ Shape { geometry Box { size 2 2 2 } }",
         changed.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(changed.model.recomputed > 0, "an edit cannot use the earlier model");
         assert_eq!(volumes(&changed), volumes(&s));
+    }
+
+    #[test]
+    fn a_local_save_wins_over_a_stale_model_at_the_opened_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portable.sc");
+        let name = path.to_str().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 17, "width": 29, "height": 53})).unwrap();
+        s.execute("file.save_as", &json!({"path": path, "cache_location": "local"})).unwrap();
+        wait_for_kept_designs();
+        let file = read_design(&mut Session::default(), name, false, true).unwrap().0;
+        let content = file.content.as_deref().unwrap();
+        let key = path_key(content, name);
+        let cache = design_cache().unwrap();
+        let (saved, current) = cache.read_design(&portable_key(content, &file.doc).unwrap()).unwrap();
+        assert!(current);
+        cache.write(&key, &file.doc, &saved, &json!({})).unwrap();
+        let entry =
+            std::env::temp_dir().join(format!("solidcraft-test-imports-{}", std::process::id())).join(OPENED_DESIGNS).join(format!("{key}.sc"));
+        std::fs::write(&entry, by_another_build(&std::fs::read(&entry).unwrap())).unwrap();
+        assert!(!cache.read_design(&key).unwrap().1);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        assert_eq!(volumes(&opened), volumes(&s));
     }
 
     #[test]

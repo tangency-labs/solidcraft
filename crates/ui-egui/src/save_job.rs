@@ -481,10 +481,16 @@ pub(crate) fn apply_model_location(params: &mut Value, design: &Session, preferr
     if given.get("cache").and_then(Value::as_bool).is_some() {
         return false;
     }
-    if let Some(location) = given.get("cache_location").and_then(Value::as_str).or_else(|| design.doc.metadata.cache_location()) {
-        return location == "local";
-    }
+    // Host saves embed the model even for a design that prefers local storage.
     let Some(location) = preferred else { return false };
+    match given.get("cache_location").and_then(Value::as_str) {
+        Some("auto") => return design.doc.metadata.cache_location() != Some("file"),
+        Some(explicit) => return explicit == "local",
+        None => {}
+    }
+    if let Some(choice) = design.doc.metadata.cache_location() {
+        return choice == "local";
+    }
     given.insert("cache_location".into(), Value::from(location));
     location == "local"
 }
@@ -1540,13 +1546,20 @@ mod tests {
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.frames(2);
         let writes = browser_writes(&mut h.app);
-        let with_preview = h.dir.join("With meshes.sc");
-        let without_preview = h.dir.join("Plain.sc");
-        for (params, expected) in [(json!({"path": with_preview}), true), (json!({"path": without_preview, "preview": false}), false)] {
+        for (params, expected, embedded, choice) in [
+            (json!({"path": h.dir.join("Default.sc")}), true, true, None),
+            (json!({"path": h.dir.join("With meshes.sc")}), true, true, Some("local")),
+            (json!({"path": h.dir.join("Plain.sc"), "preview": false}), false, true, Some("local")),
+            (json!({"path": h.dir.join("No cache.sc"), "cache": false, "preview": false}), false, false, Some("local")),
+        ] {
+            if let Some(location) = choice {
+                h.app.run("document.metadata.set", json!({"key":"cache_location", "value":location})).unwrap();
+            }
             assert!(super::start(&mut h.app, "file.save_as", params));
             let (_, bytes, done) = writes.borrow_mut().pop().unwrap();
             let reader = solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap();
-            assert!(reader.has_model_cache(), "a browser host keeps the model in the file");
+            assert_eq!(reader.has_model_cache(), embedded, "a browser host embeds the model unless explicitly omitted");
+            assert_eq!(reader.read_document().unwrap().metadata.cache_location(), choice);
             let entry = b"cache/preview.bin";
             assert_eq!(bytes.windows(entry.len()).any(|name| name == entry), expected);
             done.send(Ok(())).unwrap();

@@ -665,6 +665,9 @@ impl eframe::App for App {
         for handle in agent_waits {
             let _ = handle.join();
         }
+        // The last save may have queued a local model even after it wrote the design.
+        // Finish it before a restart or exit can interrupt the cache writer.
+        solidcraft_engine::wait_for_kept_designs();
         // The background programs quitting ended, so that an update can replace the
         // installation (update::at_quit): gone before the next start begins.
         if let Some(handle) = solidcraft_ui_egui::update::at_quit::take_ending(&mut self.solve) {

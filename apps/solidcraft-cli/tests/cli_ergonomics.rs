@@ -632,7 +632,7 @@ fn exec_supports_optional_in_and_save() {
         cli()
             .args(["exec", "--in"])
             .arg(&base)
-            .arg("--save")
+            .args(["--embed-cache", "--save"])
             .arg(&two)
             .args(["solid.box", r#"{"length":5,"width":3,"height":4,"corner":[10,0,0]}"#])
             .output()
@@ -640,6 +640,17 @@ fn exec_supports_optional_in_and_save() {
     );
     assert!(added.is_object(), "{added}");
     assert!(two.is_file());
+
+    assert!(solidcraft_engine::io::DesignContainerReader::new(std::fs::File::open(&two).unwrap()).unwrap().has_model_cache());
+    for (options, reason) in [
+        (&["--no-cache"][..], "exec: --no-cache needs --save"),
+        (&["--no-cache", "--embed-cache", "--save", "unused.sc"][..], "exec: choose only one"),
+    ] {
+        let refused = cli().current_dir(&dir.0).arg("exec").args(options).arg("file.new").output().unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(reason));
+        assert!(!dir.0.join("unused.sc").exists());
+    }
 
     let measured_two = json_output(cli().args(["exec", "inspect.measure", "--in"]).arg(&two).output().unwrap());
     assert_eq!(measured_two["body_count"], 2, "{measured_two}");
