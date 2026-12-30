@@ -1367,6 +1367,17 @@ built after they refused (past a square one, a plate chamfered by more than its 
 refused). A chamfer alone is not built this way. Test: `blend_chamfer_corner.rs`
 `a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s`.
 
+A chamfer of a straight convex edge that ends on a flat face leaning back over it, where that face
+stops at an inside corner within the chamfer, goes on past the corner to the face behind it. The
+executives end it on the leaning face's plane carried on into the part, and left the wedge between
+that plane and the face behind. What the chamfer takes is laid out before they run
+(`blend::run_out::plan_chamfers_to_end_faces`): the part's material between its flat and the edge,
+where only flat faces at the edge's two ends close it, it goes no further than the edge does, and
+nothing stands on it. Their result stands unless it still holds some of that; then the chamfers are
+cut as those flats. Where the face behind the corner runs on past the edge's end within the chamfer,
+the executives' result stands. Test: `blend_chamfer_corner.rs`
+`a_chamfer_past_a_leaning_end_face_takes_the_wedge_behind_it`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far

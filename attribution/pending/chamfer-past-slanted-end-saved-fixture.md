@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-past-slanted-end-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a slanted face at one corner and a chamfer wider than it, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |

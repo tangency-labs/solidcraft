@@ -150,6 +150,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod past_end_face;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -5208,9 +5209,55 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     }
 }
 
-/// [`blend_impl`], each path it tries recorded ([`crate::attempts`]).
+/// [`blend_impl_built`], and for a chamfer nothing left behind a face at an edge's end
+/// ([`past_end_face`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_tried(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    let build = |body: &Body, order: Option<&crate::Order>| {
+        blend_impl_built(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    };
+    if kind != Blend::Chamfer
+        || corners != Corners::Filled
+        || !setbacks.is_empty()
+        || any_swept(options.turn, edge_turns)
+        || !(sizes.len() == 1 || sizes.len() == edges.len())
+        || !sizes.iter().all(|&s| size_ok(s))
+    {
+        // (what is no valid argument the ordinary way refuses)
+        return build(body, order);
+    }
+    let each: Vec<ChamferSize> = (0..edges.len())
+        .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
+        .map(|d| ChamferSize::Distances([d, d]))
+        .collect();
+    let asked = past_end_face::Asked {
+        body,
+        order,
+        edges,
+        along: None,
+        sizes: &each,
+        contract: options.contract,
+        judge: options.judge,
+        mitred: options.chamfer_corner == ChamferCorner::Mitre,
+    };
+    past_end_face::completed(asked, build)
+}
+
+/// [`blend_impl`], each path it tries recorded ([`crate::attempts`]).
+#[allow(clippy::too_many_arguments)]
+fn blend_impl_built(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -16112,9 +16159,46 @@ fn chamfer_sides_impl(
     }
 }
 
-/// [`chamfer_sides_impl`], in the try its traces end by.
+/// [`chamfer_sides_built`], and nothing left behind a face at an edge's end ([`past_end_face`]).
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_tried(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    let build = |body: &Body, order: Option<&crate::Order>| {
+        chamfer_sides_built(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    };
+    if in_turn == InTurn::Yes || !sides_ok(edges, along, distance, second) {
+        return build(body, order);
+    }
+    let each = vec![side_size(distance, second); edges.len()];
+    let asked = past_end_face::Asked {
+        body,
+        order,
+        edges,
+        along: Some(along),
+        sizes: &each,
+        contract,
+        judge: None,
+        mitred: true,
+    };
+    past_end_face::completed(asked, |body, order| {
+        build(body, order).map(|()| Blended::default())
+    })
+    .map(|_| ())
+}
+
+/// [`chamfer_sides_impl`], in the try its traces end by.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_built(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],

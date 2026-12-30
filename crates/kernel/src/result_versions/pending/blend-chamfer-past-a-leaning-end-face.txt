@@ -1,0 +1,1 @@
+blend: a chamfer wider than the slanted face its edge ends on takes the material behind that face too, where it left a wedge of it with no message (#43998)

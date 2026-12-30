@@ -85,6 +85,11 @@ use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 mod leaning;
 pub use leaning::{leaning_columns, stands_leaning, LeaningColumn};
+mod to_end_faces;
+pub use to_end_faces::{
+    ends_on_a_leaning_face, leaves_behind, plan_chamfers_to_end_faces, ChamferPiece,
+    ChamferToEndFaces,
+};
 
 /// The blend a run-out carries on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

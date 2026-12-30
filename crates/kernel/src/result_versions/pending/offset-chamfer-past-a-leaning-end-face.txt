@@ -1,0 +1,1 @@
+offset: a chamfer put back after a face move, wider than the slanted face its edge ends on, takes the material behind that face too, where it left a wedge of it (#43998)

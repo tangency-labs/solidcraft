@@ -89,7 +89,7 @@ pub(super) fn at_the_size_asked(
         }
     }
     // on a copy, so that one result is installed, once, on the body the cuts were planned on
-    let (made, order, now) = copied(asked)?;
+    let (made, order, now) = copied(asked.body, asked.order)?;
     if now != seen {
         return Err(Error::ChangedMeanwhile);
     }
@@ -134,7 +134,7 @@ pub(super) fn at_the_size_asked(
 }
 
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.
-fn or_none<T>(tried: Result<Option<T>>) -> Result<Option<T>> {
+pub(super) fn or_none<T>(tried: Result<Option<T>>) -> Result<Option<T>> {
     match tried {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => Ok(None),
@@ -142,14 +142,17 @@ fn or_none<T>(tried: Result<Option<T>>) -> Result<Option<T>> {
     }
 }
 
-/// A copy of the body `asked` is of, its order there, and how often the body had been opened to
-/// change when the copy was taken.
-fn copied(asked: Asked<'_>) -> Result<(Body, Option<crate::Order>, u64)> {
-    if let Some(o) = asked.order {
-        let (copy, mapped, seen) = asked.body.copy_counted_with_order(o)?;
+/// A copy of `body`, `order` there, and how often the body had been opened to change when the copy
+/// was taken.
+pub(super) fn copied(
+    body: &Body,
+    order: Option<&crate::Order>,
+) -> Result<(Body, Option<crate::Order>, u64)> {
+    if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         Ok((copy, Some(mapped), seen))
     } else {
-        let (copy, seen) = asked.body.copy_counted()?;
+        let (copy, seen) = body.copy_counted()?;
         Ok((copy, None, seen))
     }
 }
@@ -174,7 +177,7 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
     if !candidate {
         return Ok(None);
     }
-    let (snapshot, order, seen) = copied(asked)?;
+    let (snapshot, order, seen) = copied(asked.body, asked.order)?;
     let laid_out = with_body("chamfer_at_size", &snapshot, |k, b| {
         let list = order
             .as_ref()
