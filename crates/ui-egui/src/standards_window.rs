@@ -1311,6 +1311,7 @@ mod tests {
         choose(&mut h, "Automatic");
         assert!(h.app.standards_window.as_ref().unwrap().proposal.is_none());
         // Its first drawing and its first weld would take ISO with the choice; these have it already.
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         h.app.run("drawing.create", json!({"name": "Bracket"})).unwrap();
         h.app.run("drawing.close", json!({})).unwrap();
         h.app.run("weld.standard", json!({"standard": "iso2553_2019_a"})).unwrap();
@@ -1347,7 +1348,7 @@ mod tests {
         let mut h = iso_design();
         h.app.run("document.standards", json!({"standard": "asme"})).unwrap();
         let path = h.dir.join("chosen.sc");
-        h.app.run("doc.save", json!({"path": path})).unwrap();
+        h.app.run("file.save", json!({"path": path})).unwrap();
         let mut seen = Vec::new();
         for (units, welds) in [("mm", "iso2553_2019_a"), ("in", "iso2553_2019_b")] {
             let mut other = Harness::new();
