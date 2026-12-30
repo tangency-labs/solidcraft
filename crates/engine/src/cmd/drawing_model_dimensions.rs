@@ -590,17 +590,16 @@ fn sketch_measure(
     }
 }
 
-/// How dimension `constraint` of the design's own sketch `sketch` shows on a view looking along
-/// `basis`, as the model is now, with its tolerance: each measure this command would try for it
-/// there, in turn, that measures what it defines ([`measures_sketched`]); none when it wouldn't
-/// bring it in.
-pub(super) fn shown_as(s: &Session, sketch: u64, constraint: &str, basis: &Plane) -> Vec<DimensionKind> {
+/// How dimension `constraint` of the design's own sketch `sketch` shows on `view`, as the model is
+/// now, with its tolerance: each measure this command would try for it there, in turn, that measures
+/// what it defines ([`measures_sketched`]); none when it wouldn't bring it in.
+pub(super) fn shown_as(s: &Session, sketch: u64, constraint: &str, view: &DrawnView) -> Vec<DimensionKind> {
     if s.doc.feature(sketch).is_none_or(|f| f.component != 0) {
         return Vec::new();
     }
     let state = s.model.state();
     let found = state.sketch(sketch).and_then(|ss| ss.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| (ss, c)));
-    let mut next = found.and_then(|(ss, c)| sketch_measure(s, &state, ss, c, basis).ok());
+    let mut next = found.and_then(|(ss, c)| sketch_measure(s, &state, ss, c, view).ok());
     let mut kinds = Vec::new();
     while let Some(measure) = next {
         kinds.push(measure.kind);
