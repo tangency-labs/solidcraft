@@ -2069,6 +2069,39 @@ fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).ok_or_else(|| DocError::Unknown(format!("occurrence {occ}")))
 }
 
+impl Document {
+    /// Can a different occurrence move without changing any of these solved origins?
+    /// This checks the frame on each part. The caller must also keep the parts' own
+    /// placements and the model geometry fixed.
+    pub fn joint_origins_are_local(&self, st: &ModelState) -> bool {
+        let owners = LazyCell::new(|| self.occurrences.iter().map(|o| (o.id, o.component)).chain([(0, 0)]).collect::<HashMap<_, _>>());
+        let groups = LazyCell::new(|| bodies_by_component(self, st));
+        let bodies = |comp| groups.get(&comp).into_iter().flatten().copied();
+        let mut checked = HashSet::new();
+        self.assembly.joints.iter().flat_map(|j| [&j.a, &j.b]).all(|o| {
+            if !o.inside.is_empty() {
+                return false;
+            }
+            match &o.snap {
+                Snap::Point { .. } | Snap::Frame { .. } | Snap::Edge { .. } => true,
+                Snap::SketchPoint { x, .. } => !matches!(x, Some(XRef::Face { .. })) && !o.snap.helper_alignment(),
+                Snap::FaceCenter { face: None, x: None | Some(XRef::Dir(_)), .. }
+                | Snap::CircleCenter { face: None, x: None | Some(XRef::Dir(_)), .. } => true,
+                Snap::FaceCenter { .. } | Snap::CircleCenter { .. } => {
+                    // A named face (including an alignment face) can be found on another
+                    // part. Only a hit under the component's own bodies rules that out.
+                    // A missing, evicted or whole-model entry cannot prove independence.
+                    let Some(&comp) = owners.get(&o.occurrence) else { return false };
+                    !checked.insert((comp, format!("{:?}", o.snap)))
+                        || local_origin_key(self, comp, o, &bodies)
+                            .is_some_and(|(key, kept)| matches!(st.origin_frames.get(&key, &kept), Some(Ok(_))))
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
 /// A snap's pick point moved onto its named face of `component` (an error when the face is gone:
 /// a joint must not quietly attach elsewhere).
 fn named_pick(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: Option<&str>) -> Result<Vec3> {
@@ -2378,11 +2411,19 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+    local_origin_key(doc, component_of(doc, o.part()).ok()?, o, bodies_for)
+}
+
+fn local_origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    comp: u64,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
-    let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
     for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();

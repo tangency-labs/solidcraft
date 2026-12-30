@@ -370,6 +370,19 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
 }
 
+/// How far the triad's handles go to be in reach: nowhere while `centre` shows in the view, else
+/// to the place in `room` (the view free of panels) nearest to it, the arrows clear of its edge.
+pub(crate) fn way_into_view(proj: &Proj, centre: Vec3, room: egui::Rect) -> Vec3 {
+    let at = proj.to_screen(centre).filter(|p| p.is_finite());
+    if at.is_some_and(|p| proj.rect.contains(p)) {
+        return Vec3::ZERO;
+    }
+    let inner = room.shrink2((room.size() * 0.5).min(egui::Vec2::splat(LEN_PX as f32)));
+    let goal = at.map_or(room.center(), |p| p.max(inner.min).min(inner.max));
+    let view = proj.ray(proj.rect.center()).1;
+    on_plane(proj, goal, proj.cam.target, view).map_or(Vec3::ZERO, |q| q - centre)
+}
+
 /// The region the triad's handles occupy on screen: where a press takes one of them. A value
 /// box over it takes the press before the gizmo sees it (#6608).
 pub fn handles_region(proj: &Proj, t: &Triad) -> Option<egui::Rect> {
