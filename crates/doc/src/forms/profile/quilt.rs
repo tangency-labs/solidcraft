@@ -695,20 +695,21 @@ pub(in crate::forms) fn rim_parameter(source: &RecEdge<'_>, value: f64, interval
     (alternative.is_finite() && (alternative == interval[0] || alternative == interval[1])).then_some(alternative)
 }
 
-/// Coordinate on an already identified linear pcurve over the edge's `interval`. This never
+/// Coordinate on an already identified pcurve over the edge's `interval`: on a linear one the
+/// projection onto it, which may lie past an end, on any other the nearest inside. This never
 /// chooses an edge.
 fn edge_parameter(curve: Option<&scx_curve::Curve2>, [low, high]: [f64; 2], point: [f64; 2]) -> Result<f64> {
-    let curve = curve.ok_or_else(|| unsupported("requires linear chart pcurves"))?;
+    let curve = curve.ok_or_else(|| unsupported("requires chart pcurves"))?;
     let linear = match curve {
         scx_curve::Curve2::Line(_) => true,
         scx_curve::Curve2::Nurbs(n) => n.degree() == 1 && n.points().len() == 2,
         _ => false,
     };
-    if !linear {
-        return Err(unsupported("requires degree-one two-point chart pcurves"));
-    }
     if !low.is_finite() || !high.is_finite() || low >= high {
         return Err(unsupported("invalid pcurve interval"));
+    }
+    if !linear {
+        return nearest_parameter(curve, [low, high], point);
     }
     let (a, b) = (curve.point(low), curve.point(high));
     let [dx, dy] = [b.x - a.x, b.y - a.y];
@@ -724,4 +725,35 @@ fn edge_parameter(curve: Option<&scx_curve::Curve2>, [low, high]: [f64; 2], poin
     } else {
         low + fraction * (high - low)
     })
+}
+
+/// The parameter in `[low, high]` where `curve` comes nearest to `point`: the best of evenly
+/// spaced ones, then Newton's steps on the slope of the squared distance.
+fn nearest_parameter(curve: &scx_curve::Curve2, [low, high]: [f64; 2], point: [f64; 2]) -> Result<f64> {
+    const SPANS: u32 = 64;
+    const STEPS: u32 = 16;
+    let away = |t: f64| {
+        let p = curve.point(t);
+        let [dx, dy] = [p.x - point[0], p.y - point[1]];
+        dx * dx + dy * dy
+    };
+    let at = |i: u32| if i == SPANS { high } else { low + (high - low) * f64::from(i) / f64::from(SPANS) };
+    let seed = (0..=SPANS).map(at).min_by(|a, b| away(*a).total_cmp(&away(*b))).ok_or_else(|| unsupported("invalid pcurve interval"))?;
+    if !away(seed).is_finite() {
+        return Err(unsupported("pcurve does not evaluate"));
+    }
+    let mut best = seed;
+    for _ in 0..STEPS {
+        let jet = curve.jet::<2>(best, scx_nurbs::Approach::Above);
+        let [d1, d2] = jet.d;
+        let [dx, dy] = [jet.point.x - point[0], jet.point.y - point[1]];
+        let (slope, bend) = (dx * d1.x + dy * d1.y, d1.x * d1.x + d1.y * d1.y + dx * d2.x + dy * d2.y);
+        let next = (best - slope / bend).clamp(low, high);
+        if !next.is_finite() || next == best {
+            break;
+        }
+        best = next;
+    }
+    // At the foot itself the distance is flat and only rounding is left in it.
+    Ok(if away(best) <= away(seed) * (1.0 + 1e-9) { best } else { seed })
 }
