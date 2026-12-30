@@ -3783,7 +3783,8 @@ pub struct SetJointZeroResult {
     pub shift: f64,
     pub unit: ValueUnit,
     /// The features that read the value under its name: they rebuild with the new number, so they
-    /// may change shape. Empty when the value has no name or no feature reads it.
+    /// may change shape, and parts joined to them move with it. Empty when the value has no name or
+    /// no feature reads it.
     pub rebuilds: Vec<super::parameters::DrivenFeature>,
     /// What saved the value beside the joint itself, and was shifted with it.
     pub shifted: ZeroShiftedResult,

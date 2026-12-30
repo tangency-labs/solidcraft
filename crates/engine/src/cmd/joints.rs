@@ -190,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&zero::SET_ZERO_CONTRACT)
         .output(output_schema_for::<crate::schema::joints::SetJointZeroResult>)
         .params(
-            "joint: id or name; value?: the value's name on the joint (distance, angle) or its index (may be left out when the joint has one value); to?: the number the position it stands at now gets, in mm or degrees, or an expression worked out once (default 0) → was, now, shift, unit, rebuilds: [{id, name}] (the features that read the value under its name and rebuild with the new number, so they may change shape), shifted: {motion_links, captured_positions, motion_studies, traces, drawing_views}. No jointed part moves: the joint's offset or angle takes up the difference, and its limits, typed expressions, captured positions, motion links, studies and drawing views shift with the value, so its reach stays where it is. For revolute, slider, cylindrical, pin_slot and planar joints; refused, with what to do instead, for a rigid or ball joint, a relation, an assembly constraint, a suppressed joint, a linked design's joint, and a value whose name places another part",
+            "joint: id or name; value?: the value's name on the joint (distance, angle) or its index (may be left out when the joint has one value); to?: the number the position it stands at now gets, in mm or degrees, or an expression worked out once (default 0) → was, now, shift, unit, rebuilds: [{id, name}] (the features that read the value under its name and rebuild with the new number, so they may change shape), shifted: {motion_links, captured_positions, motion_studies, traces, drawing_views}. No jointed part moves: the joint's offset or angle takes up the difference, and its limits, typed expressions, captured positions, motion links, studies and drawing views shift with the value, so its reach stays where it is. A part joined to a feature in rebuilds can still move with its new shape. For revolute, slider, cylindrical, pin_slot and planar joints; refused, with what to do instead, for a rigid or ball joint, a relation, an assembly constraint, a suppressed joint, a linked design's joint, and a value whose name places another part",
         ),
     CommandSpec::new("joint.dynamics", "Joint Dynamics", crate::checked!("joint.dynamics", dynamics))
         .icon("joint")
@@ -6330,11 +6330,11 @@ mod point_x_tests;
 #[path = "joints_reach_tests.rs"]
 mod reach_tests;
 #[cfg(test)]
-#[path = "joints_zero_tests.rs"]
-mod zero_tests;
-#[cfg(test)]
 #[path = "joints_relations_tests.rs"]
 mod relations_tests;
+#[cfg(test)]
+#[path = "joints_zero_tests.rs"]
+mod zero_tests;
 /// Capture Position: every moving joint keeps its current values (as the solver places them) as
 /// its captured position. Returns how many joints were captured.
 pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {

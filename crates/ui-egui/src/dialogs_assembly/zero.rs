@@ -52,7 +52,7 @@ pub(super) type Asked = (u64, usize, Option<Vec<String>>);
 
 /// The button that opens the window from Edit Joint and Drive Joints.
 pub(super) fn button<'a>(id: &'a str, target: &'a str, clicked: &'a mut bool) -> Field<'a> {
-    Field::action(id, tr!("ui.set_zero_here"), true, clicked).target(target).with_help(tr!("joint.zero_hint"))
+    Field::action(id, tr!("ui.set_zero_here"), true, clicked).target(target).with_help(tr!("joint.zero_hint_rebuilds"))
 }
 
 /// Zero as the value's field shows it.
@@ -103,7 +103,11 @@ pub(super) fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut ZeroForm) -
         let was = f.index;
         host.show([Field::choice("zero_value", tr!("joint.zero_value"), &mut f.index, &refs)]);
         if f.index != was {
-            f.to = nothing(app, &j, f.index);
+            // A number typed already stays, unless its unit may be one the other value can't have.
+            let fits = f.to.trim().parse::<f64>().is_ok() || j.kind.is_angle(was) == j.kind.is_angle(f.index);
+            if !fits || f.to == nothing(app, &j, was) {
+                f.to = nothing(app, &j, f.index);
+            }
         }
     }
     if let Some(why) = solidcraft_engine::cmd::zero_problem(&app.session, f.joint, f.index) {
@@ -115,9 +119,15 @@ pub(super) fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut ZeroForm) -
         &key,
         Control::FocusedExpression { id: "sc_zero_value", label: tr!("joint.zero_to"), value: &mut f.to, select_all: &mut f.focus },
     )]);
-    host.show([Field::hint("zero_hint", tr!("joint.zero_hint"))]);
-    if let Some(line) = rebuilds(app, f) {
-        host.show([Field::warning("zero_rebuilds", &line)]);
+    // A part joined to a feature that rebuilds can move with its new shape.
+    match rebuilds(app, f) {
+        Some(line) => {
+            host.show([Field::hint("zero_hint", tr!("joint.zero_hint_rebuilds"))]);
+            host.show([Field::warning("zero_rebuilds", &line)]);
+        }
+        None => {
+            host.show([Field::hint("zero_hint", tr!("joint.zero_hint"))]);
+        }
     }
     // From Drive Joints: where the part stopped short of the values typed there.
     if f.drive.is_some()

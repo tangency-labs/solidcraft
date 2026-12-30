@@ -8223,8 +8223,9 @@ fn set_zero_names_the_features_that_will_rebuild_before_ok() {
     let id = slider_rail(&mut h.app);
     h.app.dialog = set_zero(&h.app, id, 0, None);
     h.settle();
-    let text = text_in_dialog(&h).join(" ");
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
     assert!(text.contains("This position is") && !text.contains("will rebuild"), "{text}");
+    assert!(text.contains("No part moves"), "{text}");
     h.app.dialog = None;
 
     h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "travel"})).unwrap();
@@ -8235,6 +8236,8 @@ fn set_zero_names_the_features_that_will_rebuild_before_ok() {
     h.settle();
     let text = text_in_dialog(&h).join(" ").replace('\n', " ");
     assert!(text.contains("will rebuild") && text.contains(&feature), "{feature}: {text}");
+    // A part joined to that feature can move, so the window doesn't say that none does.
+    assert!(text.contains("move parts joined to them") && !text.contains("No part moves"), "{text}");
 }
 
 /// Scroll the open dialog down until `handle` is in view, as a user does in a form longer than the
