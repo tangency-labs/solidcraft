@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use cad_geom::turning_point::orthonormalize;
+
 use super::{ACCEPT, Block, Hold, Layout, State, block_residuals, build_blocks, columns, initial_x, layout, local_system, max_abs, points_on_curves};
 use crate::linalg::{Mat, Reduced, solve as lin_solve, symmetric_eigen};
 use crate::model::Sketch;
@@ -109,34 +111,6 @@ impl SecondOrderLocks {
     fn empty(null_basis: Vec<Vec<f64>>) -> Self {
         Self { locked_rank: 0, locking_blocks: Vec::new(), remaining_null: null_basis }
     }
-}
-
-/// Orthonormalize `vecs` (each of length `dim`) via twice-iterated modified Gram–Schmidt,
-/// dropping vectors whose remaining norm is below `1e-10`.
-fn orthonormalize(vecs: &[Vec<f64>], dim: usize) -> Vec<Vec<f64>> {
-    let mut out: Vec<Vec<f64>> = Vec::new();
-    for v in vecs {
-        if v.len() != dim || v.iter().any(|x| !x.is_finite()) {
-            continue;
-        }
-        let mut w = v.clone();
-        for _ in 0..2 {
-            for q in &out {
-                let d = dot(q, &w);
-                for (wi, qi) in w.iter_mut().zip(q) {
-                    *wi -= d * qi;
-                }
-            }
-        }
-        let n = dot(&w, &w).sqrt();
-        if n.is_finite() && n > 1e-10 {
-            for wi in &mut w {
-                *wi /= n;
-            }
-            out.push(w);
-        }
-    }
-    out
 }
 
 /// Second-order isolation analysis for a solved component's Jacobian `j` (`j.rows × vars.len()`).

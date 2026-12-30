@@ -419,12 +419,16 @@ impl Reduced {
     }
 }
 
-/// Cyclic Jacobi eigendecomposition of a small symmetric `n × n` matrix (`n <= 32`).
+/// The largest matrix [`symmetric_eigen`] takes.
+pub const MAX_EIGEN: usize = 32;
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric `n × n` matrix (`n <= MAX_EIGEN`).
 /// Returns `(eigenvalues, eigenvectors)` with column `j` of `eigenvectors` matching
-/// `eigenvalues[j]`, or `None` when the matrix is non-square, larger than 32, or non-finite.
+/// `eigenvalues[j]`, or `None` when the matrix is non-square, larger than [`MAX_EIGEN`], or
+/// non-finite.
 pub fn symmetric_eigen(a: &Mat) -> Option<(Vec<f64>, Mat)> {
     let n = a.rows;
-    if a.cols != n || n > 32 || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
+    if a.cols != n || n > MAX_EIGEN || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut m = a.clone();

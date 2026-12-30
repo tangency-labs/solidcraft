@@ -7649,6 +7649,168 @@ fn a_radius_dimension_on_an_exact_half_circle_drives_the_sketch() {
     assert!(sk.points[c].pos.y.abs() > 1e-6, "the centre stayed on the chord: {:?}", sk.points[c].pos);
 }
 
+/// Two fixed points 24 apart, `a` at (-12, 0) and `b` at (12, 0), and a point `p` at (0, 0)
+/// dimensioned from both (in the order `order` gives) with `d`, solved, then both distances
+/// edited to `to`: the sketch as the edit leaves it, its report, and `p`.
+fn midway_between_two_points(d: f64, to: f64, order: [usize; 2]) -> (Sketch, SolveReport, usize) {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let ends = [sk.add_point(v(-12.0, 0.0), None).unwrap(), sk.add_point(v(12.0, 0.0), None).unwrap()];
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    for e in ends {
+        sk.add_constraint(Fix { p: e }, None).unwrap();
+    }
+    for k in order {
+        sk.add_constraint(Distance { p: ends[k], q: p, value: d }, None).unwrap();
+    }
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let old = sk.driving_values();
+    for c in &mut sk.constraints {
+        if let Distance { value, .. } = &mut c.kind {
+            *value = to;
+        }
+    }
+    let rep = solve_after_value_edit(&mut sk, &old);
+    (sk, rep, p)
+}
+
+/// #44755: at 12 from both points, `p` is where the two circles of radius 12 touch, the one
+/// place it can be. Edited to `d` > 12, it has two, (0, ±√(d² − 144)), and no first-order move
+/// takes it towards either: as `p` moves along the line between the points one distance grows by
+/// what the other loses, and as it moves across it both grow, but only to second order (the
+/// rows of both are horizontal). The solver steps across, up (where nothing tells the two apart,
+/// a point goes up: see `turn_off`), whatever the order of the dimensions:
+/// (0, √(12.001² − 144)) = (0, 0.15492256), and at 13 (0, 5). The distances are held to the
+/// solve's tolerance, and there they grow by y/d for each unit `p` rises: its height is held to
+/// the tolerance times d/y (8e-8 at 12.001). Edited below 12, `p` has no place: the edit is
+/// refused, and `p` stays where it was.
+#[test]
+fn a_point_where_two_distances_touch_moves_off_their_line_when_both_grow() {
+    for order in [[0, 1], [1, 0]] {
+        for (to, y) in [(12.001_f64, (12.001_f64 * 12.001 - 144.0).sqrt()), (13.0, 5.0)] {
+            let (sk, rep, p) = midway_between_two_points(12.0, to, order);
+            assert!(rep.ok(), "{to}, {order:?}: {rep:?}");
+            let at = sk.points[p].pos;
+            let held = SOLVE_TOLERANCE * to / y;
+            assert!(at.x.abs() < SOLVE_TOLERANCE && (at.y - y).abs() < held, "{to}, {order:?}: {at:?}, not (0, {y})");
+        }
+        let (sk, rep, p) = midway_between_two_points(12.0, 11.999, order);
+        assert!(!rep.ok(), "{order:?}: {rep:?}");
+        assert_eq!(sk.points[p].pos, v(0.0, 0.0), "{order:?}");
+    }
+}
+
+/// Two circles of radius 12 about fixed centres (-12, 0) and (12, 0) touch at the origin, and a
+/// point on both is there. With the first radius edited to 12.5, they cross at
+/// x = (12.5² − 12²) / 48, y = ±√(12.5² − (x + 12)²) (the second circle's equation taken from
+/// the first's). The point moves along the line of centres to where it is as far inside one
+/// circle as outside the other, and no first-order move brings it nearer both there; it steps
+/// off the line, up. At 11.5 the circles do not meet: refused.
+#[test]
+fn a_point_where_two_circles_touch_moves_to_where_they_cross_when_one_grows() {
+    use ConstraintKind::*;
+    for (to, solves) in [(12.5_f64, true), (11.5, false)] {
+        let mut sk = Sketch::new();
+        let circles = [sk.add_circle(v(-12.0, 0.0), 12.0, None, None).unwrap(), sk.add_circle(v(12.0, 0.0), 12.0, None, None).unwrap()];
+        let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+        for c in circles {
+            let CurveKind::Circle { c: centre, .. } = sk.curves[c].kind else { panic!("a circle") };
+            sk.add_constraint(Fix { p: centre }, None).unwrap();
+            sk.add_constraint(Radius { c, value: 12.0 }, None).unwrap();
+            sk.add_constraint(PointOnCurve { p, c }, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        if let Some(Radius { value, .. }) = sk.constraints.iter_mut().map(|c| &mut c.kind).find(|k| matches!(k, Radius { .. })) {
+            *value = to;
+        }
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let at = sk.points[p].pos;
+        if solves {
+            let x = (to * to - 144.0) / 48.0;
+            let y = (to * to - (x + 12.0) * (x + 12.0)).sqrt();
+            assert!(rep.ok(), "{to}: {rep:?}");
+            assert!((at.x - x).abs() < 1e-9 && (at.y - y).abs() < 1e-9, "{to}: {at:?}, not ({x}, {y})");
+        } else {
+            assert!(!rep.ok(), "{to}: {rep:?}");
+            assert_eq!(at, v(0.0, 0.0), "{to}");
+        }
+    }
+}
+
+/// A line along y = 0 with both ends fixed touches the circle of radius 12 about the fixed
+/// centre (0, 12) at the origin, and a point on both is there. With the radius edited to 13 they
+/// cross at (±5, 0), as 5² + 12² = 13²: the point slides along the line, which is level, to the
+/// right. At 11 they do not meet: refused.
+#[test]
+fn a_point_where_a_line_touches_a_circle_slides_to_where_they_cross_when_it_grows() {
+    use ConstraintKind::*;
+    for (to, solves) in [(13.0, true), (11.0, false)] {
+        let mut sk = Sketch::new();
+        let l = sk.add_line(v(-30.0, 0.0), v(30.0, 0.0), None, None, None).unwrap();
+        let (s, e) = sk.curves[l].kind.ends().unwrap();
+        let c = sk.add_circle(v(0.0, 12.0), 12.0, None, None).unwrap();
+        let CurveKind::Circle { c: centre, .. } = sk.curves[c].kind else { panic!("a circle") };
+        let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+        for q in [s, e, centre] {
+            sk.add_constraint(Fix { p: q }, None).unwrap();
+        }
+        sk.add_constraint(Radius { c, value: 12.0 }, None).unwrap();
+        sk.add_constraint(PointOnCurve { p, c: l }, None).unwrap();
+        sk.add_constraint(PointOnCurve { p, c }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        for k in &mut sk.constraints {
+            if let Radius { value, .. } = &mut k.kind {
+                *value = to;
+            }
+        }
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let at = sk.points[p].pos;
+        if solves {
+            assert!(rep.ok(), "{to}: {rep:?}");
+            assert!((at.x - 5.0).abs() < 1e-9 && at.y.abs() < 1e-9, "{to}: {at:?}");
+        } else {
+            assert!(!rep.ok(), "{to}: {rep:?}");
+            assert_eq!(at, v(0.0, 0.0), "{to}");
+        }
+    }
+}
+
+/// The point between the two fixed points with a third, free point hanging off it 30 along the
+/// line, dimensioned 30 from it. With both distances to the fixed points edited to 13 the point
+/// goes to (0, 5) (see above), and the free point keeps its distance from it. Of the moves that
+/// take the point off the line, the solver takes the shortest, which leaves the free point where
+/// it is: it then moves about as far as the point's rise takes their distance off 30,
+/// √(30² + 5²) − 30 = 0.41, and not the 5 it would rise with the point.
+#[test]
+fn a_point_stepping_off_where_two_distances_touch_leaves_what_hangs_off_it() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let ends = [sk.add_point(v(-12.0, 0.0), None).unwrap(), sk.add_point(v(12.0, 0.0), None).unwrap()];
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let hanging = sk.add_point(v(30.0, 0.0), None).unwrap();
+    let mut edited = Vec::new();
+    for e in ends {
+        sk.add_constraint(Fix { p: e }, None).unwrap();
+        sk.add_constraint(Distance { p: e, q: p, value: 12.0 }, None).unwrap();
+        edited.push(sk.constraints.len() - 1);
+    }
+    sk.add_constraint(Distance { p, q: hanging, value: 30.0 }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    for k in edited {
+        sk.constraints[k].kind.set_value(13.0);
+    }
+    let rep = solve_after_value_edit(&mut sk, &old);
+    assert!(rep.ok(), "{rep:?}");
+    let (at, off) = (sk.points[p].pos, sk.points[hanging].pos);
+    assert!(at.x.abs() < 1e-9 && (at.y - 5.0).abs() < 1e-9, "{at:?}");
+    assert!((at.dist(off) - 30.0).abs() < 1e-9, "{at:?} {off:?}");
+    assert!(off.dist(v(30.0, 0.0)) < 1.0, "the hanging point swung round to {off:?}");
+}
+
 // Every editor spline representation must keep the loader's handle invariant, including
 // deleting the third of six tangent lines from the reported layout (#24089).
 #[test]

@@ -5,8 +5,11 @@
 //! comparable scale). The system is split into connected components and each is solved with a
 //! damped Gauss–Newton (Levenberg–Marquardt) iteration on a dense Jacobian built from local
 //! central differences. Small steps from the current positions are preferred, so
-//! under-constrained sketches move as little as possible. Afterwards the rank of the Jacobian
-//! gives the remaining degrees of freedom and which points are fully determined.
+//! under-constrained sketches move as little as possible. Where no damped step lowers the
+//! residuals but they fall to second order along the Jacobian's null space (a turning point: a
+//! point where two distances only just meet, edited longer), the iteration steps along it
+//! (`turn_off`). Afterwards the rank of the Jacobian gives the remaining degrees of freedom and
+//! which points are fully determined.
 //!
 //! Unknowns the constraints pin down one after another from the constants (a point at the
 //! crossing of two loci on known points, see [`pinned`]) are eliminated exactly, without
@@ -15,6 +18,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::touch::{Partner, piece_reach, turning_gap};
+use cad_geom::turning_point;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -22,7 +26,7 @@ use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
 use crate::dims::LinearAxis;
-use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
+use crate::linalg::{MAX_EIGEN, Mat, Reduced, solve as lin_solve, solve_unless, symmetric_eigen};
 use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
 use crate::profiling::{self, Decision, Phase, StopReason};
@@ -49,6 +53,9 @@ mod redundancy;
 pub use redundancy::{CONSISTENT, constraint_residual, determined_by, kind_residual};
 
 const MAX_ITERS: usize = 500;
+/// The damping LM starts with, and starts again with from the step off a turning point
+/// ([`turn_off`]).
+const START_DAMPING: f64 = 1e-3;
 /// Components of at least this many unknowns solve LM's steps with the sparse factorisation
 /// ([`Pattern`]); smaller ones with the dense elimination, which costs little at their size.
 const SPARSE_MIN_VARS: usize = 64;
@@ -2469,7 +2476,7 @@ fn lm_compute(
     // A large component's steps are solved on the sparse structure of its normal equations
     // (see `sparse`): the unknowns each block reads are where the matrix can have entries.
     let mut sparse = (n >= SPARSE_MIN_VARS).then(|| SparseSystem::new(blocks, col, n));
-    let mut lambda = 1e-3;
+    let mut lambda = START_DAMPING;
     let (mut r, _, _) = system(sk, lay, blocks, x, false);
     let mut f = norm2(&r);
     #[cfg(feature = "solver-profiling")]
@@ -2645,6 +2652,14 @@ fn lm_compute(
             }
         }
         if !improved {
+            // A turning point of residuals the solve does not accept: the iteration goes on from
+            // the step off it, as from a start.
+            if let Some((rt, ft)) = turn_off(sk, lay, blocks, vars, x, col, &r, f, &mut budget, evaluation_work) {
+                r = rt;
+                f = ft;
+                lambda = START_DAMPING;
+                continue;
+            }
             #[cfg(feature = "solver-profiling")]
             profiling::finish_run(run, StopReason::NoImprovement, max_abs(&r));
             return Some((it, max_abs(&r)));
@@ -2653,6 +2668,126 @@ fn lm_compute(
     #[cfg(feature = "solver-profiling")]
     profiling::finish_run(run, StopReason::IterationLimit, max_abs(&r));
     Some((max_iters, max_abs(&r)))
+}
+
+/// The step off a turning point of the residuals ([`cad_geom::turning_point`]): no damped step
+/// lowered the sum of squares `f` of the residuals `r` at `x`, and one of them is [`ACCEPT`] or
+/// more, so the solve would refuse them. Where the Jacobian at `x` has a null space along which
+/// the residuals bend so that their sum of squares falls, the step goes along the direction of it
+/// where the sum falls fastest, as far as the residuals' second-order model along it says, halved
+/// until it lowers the sum of squares or is lost in the rounding of the coordinates. Of the two
+/// ways along that direction, which mirror each other to that order, it takes the one in which
+/// the points go up, or right where they move less than half as much up as across
+/// ([`turning_point::direction`]). The directions are those that move the variables the
+/// unaccepted rows read, each the shortest move for what it does to them, so that what the
+/// constraints leave free moves as little as it can.
+///
+/// A sketch edited from where its constraints only just hold starts at such a point: a point
+/// midway between two fixed points, at half their spacing from both, has no first-order move
+/// that lengthens both distances. Returns the residuals and their sum of squares at the step,
+/// with `x` moved there; `None`, with `x` as it was, where the residuals bend no such way (the
+/// sum of squares is least there: the constraints conflict), where the component has more
+/// variables than the rank analysis takes ([`redundancy::MAX_REDUNDANCY_VARS`]) or more
+/// directions than the eigen solve takes ([`MAX_EIGEN`]), or once `budget` runs out.
+fn turn_off(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut [f64],
+    col: &[usize],
+    r: &[f64],
+    f: f64,
+    budget: &mut Option<&mut Budget>,
+    evaluation_work: usize,
+) -> Option<(Vec<f64>, f64)> {
+    let n = vars.len();
+    let worst = max_abs(r);
+    if !(worst >= ACCEPT && worst.is_finite()) || n > redundancy::MAX_REDUNDANCY_VARS {
+        return None;
+    }
+    let jacobian_work =
+        n.saturating_mul(n).saturating_mul(r.len()).saturating_add(evaluation_work.saturating_mul(n.saturating_mul(2).saturating_add(1)));
+    if !within_budget(budget, jacobian_work) {
+        return None;
+    }
+    let (_, j, owner) = local_system(sk, lay, blocks, x, col, n);
+    // The rank analysis' pivot tolerance.
+    let null = Reduced::of(&j, 1e-7).null_basis();
+    if null.is_empty() {
+        return None;
+    }
+    // The columns of the variables the rows the solve does not accept read.
+    let mut moved = vec![false; n];
+    for (row, value) in r.iter().enumerate() {
+        if value.abs() < ACCEPT {
+            continue;
+        }
+        let Some((_, read)) = owner.get(row).and_then(|bi| blocks.get(*bi)) else { continue };
+        for c in read.iter().filter_map(|v| col.get(*v)) {
+            if let Some(m) = moved.get_mut(*c) {
+                *m = true;
+            }
+        }
+    }
+    let directions = turning_point::moving(&null, &moved);
+    if directions.is_empty() || directions.len() > MAX_EIGEN {
+        return None;
+    }
+    let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
+    let h = turning_point::difference_step(size);
+    let mut saved = Vec::new();
+    // The residuals a step `t` along `d` from `x`, which is put back as it was.
+    let mut at = |x: &mut [f64], d: &[f64], t: f64| -> Option<Vec<f64>> {
+        if !within_budget(budget, evaluation_work) {
+            return None;
+        }
+        let step: Vec<f64> = d.iter().map(|v| v * t).collect();
+        take_step(x, vars, &step, &mut saved);
+        let (rt, _, _) = system(sk, lay, blocks, x, false);
+        put_back(x, vars, &saved);
+        Some(rt)
+    };
+    let mut second = |x: &mut [f64], d: &[f64]| -> Option<Vec<f64>> {
+        let ahead = at(x, d, h)?;
+        let behind = at(x, d, -h)?;
+        Some(turning_point::second_differences(r, &ahead, &behind, h))
+    };
+    let form = turning_point::bend_form(&directions, &mut |d| second(x, d).map(|q| turning_point::bend(r, &q)))?;
+    let k = directions.len();
+    let mut m = Mat::zeros(k, k);
+    for (a, row) in form.iter().enumerate() {
+        for (b, value) in row.iter().enumerate() {
+            m.set(a, b, *value);
+        }
+    }
+    let (values, vectors) = symmetric_eigen(&m)?;
+    let (lowest, _) = values.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
+    let weights: Vec<f64> = (0..k).map(|a| vectors.get(a, lowest)).collect();
+    // Of the two ways, a point goes up, or right where it moves less than half as much up as
+    // across: the columns of the points' y coordinates are read first.
+    let ys: Vec<usize> = vars.iter().enumerate().filter(|(_, v)| lay.is_point(**v) && **v & 1 == 1).map(|(c, _)| c).collect();
+    let e = turning_point::direction(&directions, &weights, &ys)?;
+    let q = second(x, &e)?;
+    let t = turning_point::curved_step(r, &q, turning_point::bend_rounding(r, size, h))?;
+    let mut step: Vec<f64> = e.iter().map(|v| v * t).collect();
+    let mut saved = Vec::new();
+    while max_abs(&step) > f64::EPSILON * size {
+        if !within_budget(budget, evaluation_work) {
+            return None;
+        }
+        take_step(x, vars, &step, &mut saved);
+        let (rt, _, _) = system(sk, lay, blocks, x, false);
+        let ft = norm2(&rt);
+        if ft.is_finite() && ft < f {
+            return Some((rt, ft));
+        }
+        put_back(x, vars, &saved);
+        for s in &mut step {
+            *s *= 0.5;
+        }
+    }
+    None
 }
 
 /// Whether the work this solve runs for was cancelled ([`crate::cancel`]).
