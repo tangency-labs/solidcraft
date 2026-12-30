@@ -278,6 +278,73 @@ fn a_transform_moves_the_sphere() {
         .is_err());
 }
 
+/// The reflection in the plane through `at` with the unit normal `n`, as
+/// `transform_matrix` takes it: the images of x, y and z, then the translation.
+fn reflection(at: Vec3, n: Vec3) -> [[f64; 4]; 4] {
+    let image = |v: Vec3| v - n * (2.0 * v.dot(n));
+    let (x, y, z) = (image(Vec3::X), image(Vec3::Y), image(Vec3::Z));
+    let t = n * (2.0 * at.dot(n));
+    [
+        [x.x, x.y, x.z, 0.0],
+        [y.x, y.y, y.z, 0.0],
+        [z.x, z.y, z.z, 0.0],
+        [t.x, t.y, t.z, 1.0],
+    ]
+}
+
+/// solidcraft#39662: the eight balls of a box rounded all round stay ball patches in its mirror
+/// image, each on the reflected sphere, where they came back as bare B-splines, their sphere
+/// forgotten: in planes square to an axis, in one at an angle to all three, and twice over.
+/// Each patch's offset is then exact and ends at the ball's centre, whichever way its normal
+/// points after the reflection, and the body's volume is the rounded box's.
+#[test]
+fn a_reflected_box_keeps_its_balls_on_their_reflected_spheres() {
+    use solidcore::topology::brep::mirror::transform_matrix;
+    let slanted = Vec3::new(1.0, 2.0, 3.0).unitize().unwrap();
+    let at = Vec3::new(-7.0, 11.0, 4.0);
+    for normals in [
+        vec![Vec3::X],
+        vec![Vec3::Y],
+        vec![Vec3::Z],
+        vec![slanted],
+        vec![slanted, Vec3::X],
+    ] {
+        let mut k = all_fixes();
+        let mut part = rounded_box(&mut k);
+        // where each ball's centre goes, by the reflections themselves
+        let mut want: Vec<Point3> = ball_patches(&part).iter().map(BallPatch::centre).collect();
+        assert_eq!(want.len(), 8);
+        for &n in &normals {
+            transform_matrix(&mut k, &mut part, &reflection(at, n), true).unwrap();
+            for c in &mut want {
+                let from = *c - at;
+                *c = at + from - n * (2.0 * from.dot(n));
+            }
+        }
+        let balls = ball_patches(&part);
+        assert_eq!(balls.len(), 8, "{normals:?}");
+        for p in &balls {
+            let c = p.centre();
+            assert!(
+                want.iter().any(|w| w.distance(c) <= 1e-10),
+                "{normals:?}: {c:?}"
+            );
+            assert!((p.radius() - BOX_R).abs() <= 1e-14, "{}", p.radius());
+            assert!(BallPatch::is_on_sphere(p.net(), c, p.radius(), ON_SPHERE_REL_TOL).unwrap());
+            // one way round the offset shrinks the ball and ends at its centre, the other grows it
+            let s = Surface::from(p.copy());
+            let shrinks = |d: f64| s.offset_collapses(&k, d, 1e-6).unwrap();
+            assert_ne!(shrinks(BOX_R), shrinks(-BOX_R), "{normals:?}");
+            let inward = if shrinks(BOX_R) { 0.5 } else { -0.5 };
+            let off = s.create_offset_surface(&k, inward, 1e-6).unwrap().unwrap();
+            assert!((patch(&off).radius() - (BOX_R - 0.5)).abs() <= 1e-14);
+            assert!(off_sphere(&k, &off, c, BOX_R - 0.5) <= 1e-11);
+        }
+        let (got, v) = (volume(&k, &mut part), rounded_volume(BOX, BOX_R));
+        assert!((got - v).abs() <= 1e-9 * v, "{normals:?}: {got} {v}");
+    }
+}
+
 /// The record round-trips bit for bit (binary; ASCII to its precision), and a hostile
 /// radius or centre is refused.
 #[test]
