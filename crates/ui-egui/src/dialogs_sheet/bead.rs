@@ -89,11 +89,15 @@ impl Form {
         }
         // Keep the authored expressions. An omitted radius, end or margin follows the sheet
         // rule or depth on later edits instead of freezing today's evaluated number.
+        let doc = &app.session.doc;
+        let values = std::cell::OnceCell::new();
         let length = |text: &str, label: &str, zero: bool| {
-            crate::length_input::eval(&app.session.doc, text, ValueKind::Length)
-                .ok()
-                .filter(|n| n.is_finite() && (*n > 0.0 || (zero && *n == 0.0)))
-                .ok_or_else(|| tr!(app, "ui.bead.invalid", field = label))
+            let value = if solidcraft_engine::doc::expr::is_literal(text) {
+                doc.eval(text, ValueKind::Length)
+            } else {
+                solidcraft_engine::doc::Document::eval_as_features(values.get_or_init(|| doc.evaluation_values()), text, ValueKind::Length)
+            };
+            value.ok().filter(|n| n.is_finite() && (*n > 0.0 || (zero && *n == 0.0))).ok_or_else(|| tr!(app, "ui.bead.invalid", field = label))
         };
         let width = length(&self.width, tr!(app, "Width"), false)?;
         length(&self.depth, tr!(app, "ui.depth"), false)?;
@@ -105,7 +109,7 @@ impl Form {
             }
             p["crown_width"] = json!(self.crown_width);
         } else if !self.angle.trim().is_empty() {
-            if !crate::length_input::eval(&app.session.doc, &self.angle, ValueKind::Angle).is_ok_and(|v| v > 0.0 && v < std::f64::consts::FRAC_PI_2) {
+            if !doc.eval(&self.angle, ValueKind::Angle).is_ok_and(|v| v > 0.0 && v < std::f64::consts::FRAC_PI_2) {
                 return Err(tr!(app, "ui.bead.angle_range").into());
             }
             p["angle"] = json!(self.angle);
@@ -133,7 +137,7 @@ pub(crate) fn lines(s: &Session, id: u64) -> Vec<Sel> {
         .curves
         .iter()
         .zip(solidcraft_engine::view::sketch_curves_visible(&ss.sketch))
-        .filter(|(c, shown)| *shown && !c.infinite && matches!(c.kind, CurveKind::Line { .. }))
+        .filter(|(c, shown)| *shown && c.link.is_none() && !c.infinite && matches!(c.kind, CurveKind::Line { .. }))
         .map(|(c, _)| crate::selection::curve_pick(&c.id, id, s.active_sketch))
         .collect()
 }

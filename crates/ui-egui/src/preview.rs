@@ -1998,6 +1998,11 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    // A timeline edit omits the feature warning from its reply. Keep the line-specific
+    // clearance note visible while editing the bead as well as when creating it.
+    if b.warning.is_none() && cmds.iter().any(|(id, params)| id == "timeline.redefine" && params["command"] == "sheet.bead") {
+        b.warning = features().find_map(|id| p.model.result(id)?.warning.clone());
+    }
     let sealed =
         |p: &solidcraft_engine::Preview| p.model.sealed_by_cut(&p.doc, p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
     b.sealed = if all_copies.is_some() && features().any(|id| solidcraft_engine::doc::Model::may_seal(&p.doc, id)) {

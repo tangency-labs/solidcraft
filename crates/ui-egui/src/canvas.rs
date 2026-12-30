@@ -2157,6 +2157,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         smart.manual_dir = true;
         *auto_op = false;
     }
+    if reverse && let Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) = &mut d.kind {
+        form.flip = !form.flip;
+    }
     // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
     if dot_drawn
         && !reverse
