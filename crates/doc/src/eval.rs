@@ -5994,6 +5994,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // faces no body: they rebuild once.
         "rib-symmetric-open-side-32930".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Rib { normal: true, depth: None, .. }) {
+        // And ribs along the sketch normal predating #44750, which grew half their thickness on a
+        // side where the line only touches a body: they rebuild once.
+        "rib-touched-side-44750".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Dogbone { edges, .. } if !edges.is_empty()) {
         // Saved dogbones on picked edges predating #32693 could sit on an edge beside the one
         // picked (a pick at an edge's end, the body's box as it was): they rebuild once. A

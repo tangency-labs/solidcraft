@@ -1274,14 +1274,19 @@ impl<'a> RibBodyProbe<'a> {
     }
 
     fn contains(&self, q: Vec3) -> Result<bool> {
+        Ok(self.classify(q)? != kernel::PointClass::Outside)
+    }
+
+    fn classify(&self, q: Vec3) -> Result<kernel::PointClass> {
         if !self.fallback.get() {
             match self.exact.borrow_mut().classify_point(q) {
-                Ok(class) => return Ok(matches!(class, kernel::PointClass::Inside | kernel::PointClass::OnBoundary)),
+                Ok(class) => return Ok(class),
                 Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
                 Err(_) => self.fallback.set(true),
             }
         }
-        Ok(self.inside.get_or_init(|| self.mesh.inside_index()).contains(q))
+        let inside = self.inside.get_or_init(|| self.mesh.inside_index()).contains(q);
+        Ok(if inside { kernel::PointClass::Inside } else { kernel::PointClass::Outside })
     }
 
     /// Whether `q` is in the material as the body's own classification says, a point that can't be
@@ -1352,6 +1357,20 @@ fn told_inside(cuts: &[RibCut], probe: usize, s: f64) -> Option<bool> {
         (None | Some(Some(false)), Some(Some(true))) | (Some(Some(false)), None) => Some(false),
         _ => None,
     }
+}
+
+/// Whether `q` is only on a face of one of the bodies, not in their material. Where two bodies touch
+/// it is between them, in the material.
+fn rib_on_face(probes: &[RibBodyProbe<'_>], q: Vec3) -> Result<bool> {
+    let mut on = 0usize;
+    for probe in probes {
+        match probe.classify(q)? {
+            kernel::PointClass::Inside => return Ok(false),
+            kernel::PointClass::OnBoundary => on += 1,
+            kernel::PointClass::Outside => {}
+        }
+    }
+    Ok(on == 1)
 }
 
 fn rib_inside(probes: &[RibBodyProbe<'_>], q: Vec3) -> Result<bool> {
@@ -2007,7 +2026,16 @@ fn rib_tool_normal(
         let dir = normal * sign;
         let mut out = Vec::new();
         for q in &along {
-            let entry = rib_entry(&probes, *q, dir, limit, tol)?;
+            // Where a curve lies on the side of a body it only runs along that face: what it goes
+            // into comes after it (#44750).
+            let mut from = 0.0;
+            let entry = loop {
+                let entry = rib_entry(&probes, *q + dir * from, dir, limit, tol)?.map(|(h, out_d)| (from + h, from + out_d));
+                match entry {
+                    Some((h, out_d)) if depth.is_none() && h <= from + tol && rib_on_face(&probes, *q + dir * (0.5 * (h + out_d)))? => from = out_d,
+                    _ => break entry,
+                }
+            };
             if let Some((h, out_d)) = entry.filter(|(h, _)| *h <= limit) {
                 out.push((*q, h, out_d));
             }
@@ -2018,6 +2046,10 @@ fn rib_tool_normal(
     // of `reached` and on into its material at most half way through it, so the wall does not
     // come out beyond a plate thinner than the overlap (#16874).
     let run = |reached: &[(Vec3, f64, f64)]| -> Option<f64> {
+        // A body that only some of the curves touch or start in (an end at a post) is no face to
+        // run to: with nothing farther on there is none on that side (#44750).
+        let faces = reached.iter().any(|(_, far, _)| *far > tol) || reached.len() == along.len();
+        let reached = if faces { reached } else { &[] };
         match depth {
             Some(d) => Some(d),
             None => reached.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(_, far, out)| far + (t * 0.5).max(step).min(0.5 * (out - far))),
@@ -2028,8 +2060,10 @@ fn rib_tool_normal(
     let (a, b, probes, grew) = if symmetric {
         // Both sides of the sketch plane, each to its own next face; one that meets none gets
         // no wall unless a depth is given.
-        let (h_front, h_back) = (run(&front).or((!back.is_empty()).then_some(0.0)), run(&back).or((!front.is_empty()).then_some(0.0)));
-        let (Some(h_front), Some(h_back)) = (h_front, h_back) else { return Err(no_body()) };
+        let (h_front, h_back) = match (run(&front), run(&back)) {
+            (None, None) => return Err(no_body()),
+            (h_front, h_back) => (h_front.unwrap_or(0.0), h_back.unwrap_or(0.0)),
+        };
         let probes: Vec<Vec3> = if depth.is_none() {
             let side = |reached: &[(Vec3, f64, f64)], sign: f64| -> Vec<Vec3> {
                 reached.iter().filter(|(_, h_in, _)| *h_in > tol).map(|(q, h_in, _)| *q + normal * (sign * 0.5 * h_in)).collect()

@@ -2506,6 +2506,146 @@ fn rib_symmetric_with_one_open_side_is_the_one_sided_wall() {
     assert_eq!(kernel_counts(&mut again), (11, 27));
 }
 
+/// A 60 x 40 x 5 plate, a 5 wide post up to z = 30 at each x of `posts`, `more` joined to them, and
+/// the sketch `R` at z = 15 with `curve`, its plane facing down with `down`.
+fn plate_with_posts(posts: &[f64], more: &[Value], curve: (&str, Value), down: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+    for x in posts {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 25, "corner": [x, 0, 5], "operation": "join"}));
+    }
+    for block in more {
+        run(&mut s, "solid.box", block.clone());
+    }
+    let plane = json!({"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": [0, if down { -1 } else { 1 }, 0]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "R"}));
+    run(&mut s, curve.0, curve.1);
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A symmetric wall along the sketch normal whose line touches the side of a post, or starts inside
+/// it, meets nothing above the sketch there: it grew half its thickness that way, up to z = 17
+/// (#44750). It is 4 thick from the sketch at z = 15 down to the plate at z = 5: 40 per mm of line,
+/// and with each side drafted by 2 degrees 40 + 100 tan(2 deg). The half circle of radius 10 leaves
+/// the post square to it. Of a wall along the post's side half is in the post. Under a shelf at z = 25 the wall fills all 20 mm between; under one over
+/// its last 20 mm alone it runs on 2 mm past the shelf's underside beside it, as it did.
+#[test]
+fn a_symmetric_wall_along_the_normal_grows_past_the_sketch_only_to_a_real_face() {
+    let line = |from: f64, to: f64| ("sketch.line", json!({"points": [[from, 0], [to, 0]], "ids": ["l1"]}));
+    let arc = ("sketch.arc.center_point", json!({"center": [5, 0], "start": [5, -10], "end": [5, 10]}));
+    let shelf = |x: f64| json!({"length": 60.0 - x, "width": 40, "height": 5, "corner": [x, 0, 25], "operation": "join"});
+    let sloped = 40.0 * (40.0 + 100.0 * 2.0_f64.to_radians().det_tan());
+    let half_turn = std::f64::consts::PI * 10.0 * 40.0;
+    let (one, two) = ([0.0].as_slice(), [0.0, 55.0].as_slice());
+    let mut wrong = Vec::new();
+    for (what, posts, more, curve, params, expected, top) in [
+        ("starts at the post", one, vec![], line(5.0, 45.0), json!({}), 1600.0, 15.0),
+        ("ends at the post", one, vec![], line(45.0, 5.0), json!({}), 1600.0, 15.0),
+        ("starts in the post", one, vec![], line(3.0, 45.0), json!({}), 1600.0, 15.0),
+        ("between two posts", two, vec![], line(5.0, 55.0), json!({}), 2000.0, 15.0),
+        ("along the post", one, vec![], ("sketch.line", json!({"points": [[5, -15], [5, 15]], "ids": ["l1"]})), json!({}), 600.0, 15.0),
+        ("half circle", one, vec![], arc, json!({"curves": ["a1"]}), half_turn, 15.0),
+        ("drafted", one, vec![], line(5.0, 45.0), json!({"draft": "2 deg"}), sloped, 15.0),
+        ("under a shelf", one, vec![shelf(5.0)], line(5.0, 45.0), json!({}), 3200.0, 25.0),
+        ("under a short shelf", one, vec![shelf(25.0)], line(5.0, 45.0), json!({}), 3360.0, 27.0),
+    ] {
+        for command in ["solid.rib", "solid.web"] {
+            for down in [false, true] {
+                let mut s = plate_with_posts(posts, &more, curve.clone(), down);
+                let mut p = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "symmetric": true, "operation": "new", "body_name": "Wall"});
+                for (key, value) in params.as_object().unwrap() {
+                    p[key] = value.clone();
+                }
+                run(&mut s, command, p);
+                let made = |s: &Session| {
+                    let state = s.model.state();
+                    let body = &state.bodies.last().unwrap().body;
+                    assert!(state.bodies.len() == 2 && body.validity().is_empty(), "{what} {command} {down}");
+                    let z = body.exact_bounds().unwrap();
+                    (solidcraft_kernel::measure(body).unwrap().volume, z.min.z, z.max.z)
+                };
+                for (volume, low, high) in [made(&s), made(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()))] {
+                    if rel(volume, expected) > 1e-7 || (low - 5.0).abs() > 1e-7 || (high - top).abs() > 1e-7 {
+                        wrong.push(format!("{what} {command} {down}: {volume} from {low} to {high}, not {expected} up to {top}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Joined, the wall that starts at the post adds its 40 x 4 x 10 to the plate and post (17000). A
+/// second line on the free side of the plate makes a second wall of a Web, as large.
+#[test]
+fn a_symmetric_wall_along_the_normal_joins_beside_a_post() {
+    for (command, ids, walls) in [("solid.rib", json!(["l1"]), 1.0), ("solid.web", json!(["l1", "l2"]), 2.0)] {
+        let mut s = plate_with_posts(&[0.0], &[], ("sketch.line", json!({"points": [[5, -10], [45, -10]], "ids": ["l1"]})), false);
+        run(&mut s, "sketch.edit", json!({"sketch": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[45, 10], [5, 10]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, command, json!({"sketch": "R", "curves": ids, "thickness": 4, "direction": "normal", "symmetric": true}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{command}");
+        assert!(rel(volume(&mut s), 17000.0 + walls * 1600.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+/// A 40 x 40 x 60 block (96000) with a 36 x 38 x 30 slot from z = 30 up, open at y = 0 (54960). From a
+/// line across the slot at z = 40 there is only the slot's floor to run to, 10 below: with nothing
+/// above, a wall 3 thick up to there was half its thickness high (55122, #44750). It is refused as it
+/// is where the line ends short of the slot's sides, unless it has a depth. On both sides of the
+/// sketch it runs to the floor alone.
+#[test]
+fn a_wall_along_the_normal_with_no_face_ahead_is_refused_where_its_line_touches_a_body() {
+    let slot = |[from, to]: [f64; 2]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 60, "corner": [0, 0, 0], "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"length": 36, "width": 38, "height": 40, "corner": [2, 0, 30], "operation": "cut"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[from, 20], [to, 20]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 3, "direction": "normal"});
+    for command in ["solid.rib", "solid.web"] {
+        for line in [[2.0, 38.0], [1.0, 39.0], [2.0, 30.0], [2.5, 37.5]] {
+            let mut s = slot(line);
+            let before = s.doc.to_json();
+            let mut up = wall.clone();
+            up["flip"] = json!(true);
+            let made = s.execute(command, &up).map(|_| volume(&mut s));
+            let e = made.expect_err("a wall with nothing above it").to_string();
+            assert!(e.contains("do not face a body along the sketch normal"), "{command} {line:?}: {e}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+        for (more, height) in [(json!({}), 10.0), (json!({"symmetric": true}), 10.0), (json!({"flip": true, "depth": 4}), 4.0)] {
+            let mut s = slot([2.0, 38.0]);
+            let mut p = wall.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            run(&mut s, command, p);
+            let expected = 54960.0 + 36.0 * 3.0 * height;
+            assert!(rel(volume(&mut s), expected) < 1e-7, "{command} {more}: {}, not {expected}", volume(&mut s));
+        }
+    }
+}
+
+/// `rib-symmetric-beside-a-post-0.77.0.sc` was saved by a 0.77.0 build from before #44750 with the
+/// wall of [`a_symmetric_wall_along_the_normal_joins_beside_a_post`], still up to z = 17: 1920
+/// on the 17000 of the plate and post. Opened now, the rebuild says it came out differently, keeps
+/// it as saved, and Undo shows the wall end at the sketch.
+#[test]
+fn a_symmetric_wall_beside_a_post_saved_by_0_77_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-beside-a-post-0.77.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!(rel(volume(&mut opened), 18920.0) < 1e-7, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(volume(&mut opened), 18600.0) < 1e-7, "{}", volume(&mut opened));
+}
+
 /// `rib-symmetric-open-side-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
 /// symmetric rib above, its wall's free side 152 sliver faces (#32930). The rebuild makes that
 /// side one face of the same shape, so the body is shown as rebuilt with nothing said, and an
