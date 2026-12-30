@@ -543,7 +543,9 @@ fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, linea
         let now = b.body.planar_face(fi)?;
         Some(now.origin == before.origin && now.x == before.x && now.y == before.y)
     };
-    for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| stayed(*fi) != Some(true)) {
+    // Then one of such solids could come out turned over, and none of its flat faces kept its name.
+    let told_apart = lineage.sewn_as_one.is_some();
+    for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| told_apart || stayed(*fi) != Some(true)) {
         let then = stitched_then(o, lineage.sewn_as_one.as_ref().map(|places| places.as_slice()), fi).unwrap_or(Some(fi));
         // Geometry found nothing under it either, and numbered it by its place now.
         if n.name == named_by(fi) {
