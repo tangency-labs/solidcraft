@@ -1556,27 +1556,31 @@ fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
     let measured = geometry.gaps_within(&s, f64::INFINITY, &mut work).unwrap();
     assert_eq!(measured.len(), 1);
     assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
-    let m = &measured[0];
-    let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
-        ("A:1", "B:1") => m.at,
-        ("B:1", "A:1") => (m.at.1, m.at.0),
-        names => panic!("unexpected pair {names:?}"),
+    // The gap is between a point on each sphere, not on its triangles.
+    let on_the_spheres = |m: &super::Gap| {
+        let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
+            ("A:1", "B:1") => m.at,
+            ("B:1", "A:1") => (m.at.1, m.at.0),
+            names => panic!("unexpected pair {names:?}"),
+        };
+        assert!((a.dist(b) - m.mm).abs() <= 1e-8, "{a:?} to {b:?}: {}", m.mm);
+        assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
+        assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
     };
-    assert!((a.dist(b) - gap).abs() <= margin);
-    assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
-    assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
+    on_the_spheres(&measured[0]);
     let below = geometry.gaps_within(&s, gap - margin, &mut work).unwrap();
     assert!(below.is_empty(), "the gap is outside the lower cutoff");
     let above = geometry.gaps_within(&s, gap + margin, &mut work).unwrap();
     assert_eq!(above.len(), 1, "the gap is inside the upper cutoff");
 
-    // Settling for the wider tolerance at once, the gap is still between the solids: the bodies'
-    // triangles were 0.02 mm further apart.
+    // Settling for the wider tolerance at once, the gap is as near as it states and still between
+    // the solids.
     let mut work = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
     let settled = geometry.gaps_within(&s, gap + 1.0, &mut work).unwrap();
     assert_eq!(settled.len(), 1);
     let error = (settled[0].mm - gap).abs();
-    assert!(error <= margin && error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    assert!(error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    on_the_spheres(&settled[0]);
     assert!(geometry.gaps_within(&s, gap - 1.0, &mut work).unwrap().is_empty());
 }
 
