@@ -2818,7 +2818,10 @@ mod tests {
     #[test]
     fn an_imported_part_failing_only_curve_warnings_is_cut_on_every_side() {
         let text = include_str!("../../../tests/step-regressions/curve_warnings_block.step");
-        let part = crate::step_import(text).unwrap().bodies.remove(0).body;
+        // An import bridges the near-kink now (#12457), so the block is read as it was written.
+        let healed = crate::step_import(text).unwrap().bodies.remove(0).body;
+        assert_eq!(failing_check(&healed).unwrap(), Checked::Passed);
+        let part = crate::step_import_unchecked(text).unwrap().bodies.remove(0).body;
         let had = failing_check(&part).unwrap().into_failure().expect("the block fails SMLib's check");
         assert!(had.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "only warnings: {had}");
         assert_eq!(had.tests.len(), 5, "{had}");

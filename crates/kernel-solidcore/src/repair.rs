@@ -2220,6 +2220,127 @@ mod tests {
         assert_eq!(crate::validation::failing_check(&healed_3d).unwrap(), crate::validation::Checked::Passed);
     }
 
+    /// A block of 48 x 10 x 5 mm, wavy on its front, whose front top edge runs `back` mm back and
+    /// forth `at` mm along it, its trims with it, and lies `off` mm behind its wall. `at` its end
+    /// it only bends sharply sideways there.
+    fn wavy_block_with_a_hook(at: f64, back: f64, off: f64) -> Body {
+        use solidcore_record::brep::{Curve, Curve2, Loop};
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        // (half waves of 4 mm, the third of them cut up into eight of 0.5 mm)
+        let starts = (0..3).map(|i| 4.0 * f64::from(i)).chain((1..8).map(|i| 8.0 + 0.5 * f64::from(i))).chain((3..=12).map(|i| 4.0 * f64::from(i)));
+        let starts: Vec<f64> = starts.collect();
+        let mut up = 1.0;
+        let mut segs: Vec<Seg2> = Vec::new();
+        for w in starts.windows(2) {
+            let (x, d) = (w[0], (w[1] - w[0]) / 3.0);
+            let y = 0.12 * up * d;
+            up = -up;
+            segs.push(Seg2::Cubic { p0: Vec2::new(x, 0.0), p1: Vec2::new(x + d, y), p2: Vec2::new(x + 2.0 * d, y), p3: Vec2::new(w[1], 0.0) });
+        }
+        for (a, b) in [((48.0, 0.0), (48.0, 10.0)), ((48.0, 10.0), (0.0, 10.0)), ((0.0, 10.0), (0.0, 0.0))] {
+            segs.push(Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) });
+        }
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let waves = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+        let block = crate::build::extrude_whole_sides(&Plane::XY, &[region], 0.0, 5.0, &waves).unwrap().remove(0);
+
+        let mut rec = block.record().clone();
+        rec.tolerance = 1e-4;
+        rec.vertices.iter_mut().for_each(|v| v.tolerance = 2e-2);
+        rec.edges.iter_mut().for_each(|e| e.tolerance = 1e-2);
+        let rim = rec
+            .edges
+            .iter()
+            .position(|e| matches!(&e.curve, Curve::Spline { points, .. } if points.len() > 10 && points[0][2] > 4.0))
+            .expect("the wavy top edge");
+        let [t0, t1] = rec.edges[rim].interval;
+        let per_mm = (t1 - t0) / 48.0;
+        let mid = t0 + at * per_mm;
+        let w = 1e-3 * per_mm;
+        // The same curve with a Bézier stretch of two spans at `mid`, whose second and second last
+        // points are then drawn past each other.
+        let hook = |mut knots: Vec<f64>, mut points: Vec<Vec<f64>>| {
+            if points.len() == 2 {
+                let (a, b) = (points[0].clone(), points[1].clone());
+                points = (0..4).map(|i| a.iter().zip(&b).map(|(a, b)| a + (b - a) * f64::from(i) / 3.0).collect()).collect();
+                knots = [knots[0]; 4].into_iter().chain([knots[3]; 4]).collect();
+            }
+            let at_end = at == 48.0;
+            let cuts = if at_end { vec![t1 - 20.0 * w; 3] } else { vec![mid - w, mid - w, mid - w, mid, mid + w, mid + w, mid + w] };
+            for t in cuts {
+                let k = knots.iter().rposition(|&x| x <= t).unwrap();
+                let mut next = points[..=k - 3].to_vec();
+                for i in k - 2..=k {
+                    let a = (t - knots[i]) / (knots[i + 3] - knots[i]);
+                    next.push(points[i - 1].iter().zip(&points[i]).map(|(p, q)| p + a * (q - p)).collect());
+                }
+                next.extend_from_slice(&points[k..]);
+                points = next;
+                knots.insert(k + 1, t);
+            }
+            if at_end {
+                // (at the end of the edge: the last but one point `back` mm before the last)
+                let n = points.len();
+                let end = points[n - 1].clone();
+                // (a third of the last span)
+                let arm = 0.02 / 3.0;
+                for (p, e) in points[n - 2].iter_mut().zip(&end) {
+                    *p = e + (*p - e) * back / arm;
+                }
+                return (knots, points);
+            }
+            let first = knots.iter().position(|&x| x == mid - w).unwrap() - 1;
+            let step: Vec<f64> = points[first].iter().zip(&points[first + 4]).map(|(a, b)| (b - a) * back / (2.0 * w / per_mm)).collect();
+            for (i, s) in step.iter().enumerate() {
+                points[first + 1][i] += s;
+                points[first + 3][i] -= s;
+            }
+            (knots, points)
+        };
+        let Curve::Spline { knots, points } = rec.edges[rim].curve.clone() else { unreachable!() };
+        let (knots, points) = hook(knots, points.iter().map(|p| p.to_vec()).collect());
+        let mut points = points;
+        if at == 48.0 {
+            let n = points.len();
+            points[n - 2][1] += 2.0 * back;
+        }
+        rec.edges[rim].curve = Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1] + off, p[2]]).collect() };
+        for oe in
+            rec.faces.iter_mut().flat_map(|f| &mut f.loops).filter_map(|l| if let Loop::Edges { edges } = l { Some(edges) } else { None }).flatten()
+        {
+            if oe.edge as usize == rim {
+                let Curve2::Spline { knots, points } = (*oe.pcurve).clone() else { panic!("a spline trim") };
+                let (knots, points) = hook(knots, points.iter().map(|p| p.to_vec()).collect());
+                oe.pcurve = Curve2::Spline { knots, points: points.iter().map(|p| [p[0], p[1]]).collect() }.into();
+            }
+        }
+        Body::from_record(rec).unwrap()
+    }
+
+    /// An edge of an imported part may run back a few hundredths of a millimetre on itself, or bend
+    /// as sharply at its very end, and lie more than half its tolerance off its faces (#12457).
+    /// Only that stretch is replaced: the edge's other waves are too fine for a new trim.
+    #[test]
+    fn repair_bridges_a_stretch_of_a_wavy_edge_and_of_its_trims() {
+        // (the block less the one half wave the others leave over: the mean of its Bézier's heights
+        // 0, 0.16, 0.16 and 0 over 4 mm)
+        let volume = 5.0 * (48.0 * 10.0 - 0.08 * 4.0);
+        for (at, back, off) in
+            [(30.0, 0.02, 0.0), (26.0, 0.006, 0.0026), (26.0, 0.006, -0.0026), (38.0, 0.004, 0.0028), (48.0, 1e-4, 0.0), (48.0, 3e-4, 0.0)]
+        {
+            let bad = wavy_block_with_a_hook(at, back, off);
+            let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("Test #14 fails before repair");
+            assert!(before.tests.iter().any(|t| t.number == Some(14)), "{at} {back} {off}: {before:?}");
+            let (healed, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+            assert!(report.cusp_healed.is_some(), "{at} {back} {off}: {report:?}");
+            assert_eq!(report.largest_edge_tolerance[0], report.largest_edge_tolerance[1]);
+            assert!(report.closed && report.modelling);
+            assert_eq!(crate::validation::failing_check(&healed).unwrap(), crate::validation::Checked::Passed);
+            let got = measure(&healed).unwrap().volume;
+            assert!((got - volume).abs() < 1e-6, "{at} {back} {off}: {got} for {volume}");
+        }
+    }
+
     #[test]
     fn repairs_off_vertex_curve_endpoints_near_other_topology_and_stale_trims() {
         // 1. Notched block with a 0.004 mm slot so vertex tolerance growth reaches the far wall,

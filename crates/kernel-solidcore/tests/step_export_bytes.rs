@@ -220,6 +220,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// the edge's tolerance stays the file's 2e-5 mm. Worked out from the exported text alone,
 /// at 20,001 equal parameters, the circle was up to 9.68e-5 mm from its face with 65 points and is
 /// up to 9.66e-6 mm from it with 201 (4.14e-2 mm with the row's plain straight line).
+///
+/// `curve_warnings_block.step` moves with #12457: the import now bridges the 0.26 mm of its spline
+/// edge that run back on themselves, and the same stretch of the edge's two trims, where it left
+/// them as they were. Measured from the two exported texts, the edge is the same curve outside
+/// parameters 0.8558 to 0.8858 and within 2.1e-5 mm of it there (its tolerance is 0.005 mm); the
+/// volume is 345.5909378529 before and after.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -290,7 +296,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cone_band_rims_same_winding.step", "965316f7dce060a6"),
     ("tests/step-regressions/cone_band_split_rim_same_winding.step", "9d5e70fcd44060ad"),
     ("tests/step-regressions/cr_edgetol_0001.step", "e3406ee40ccdfb19"),
-    ("tests/step-regressions/curve_warnings_block.step", "e65e43577abb23f6"),
+    ("tests/step-regressions/curve_warnings_block.step", "1825ef806d09d7c7"),
     ("tests/step-regressions/cylinder_rim_off_its_wall.step", "74b91fde399c92f0"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "bd0afd6201326154"),
     ("tests/step-regressions/cylinder_spline_rims.step", "09f9eb96001ac8bb"),
