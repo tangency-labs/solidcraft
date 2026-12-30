@@ -1832,7 +1832,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet", "ui.rib_top"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1877,6 +1877,62 @@ fn rib_root_fillet_is_left_out_for_a_new_body() {
         draw_form(&mut h, &mut d, "solid.rib");
         let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
         assert_eq!(p.get("fillet").and_then(Value::as_str), sent);
+    }
+}
+
+/// #36671: a new rib or web has a sharp top and sends neither option. The radius shows, and is
+/// sent, only with Radius chosen, also for a wall kept as a body of its own, and is needed there.
+#[test]
+fn rib_top_edges_start_sharp_and_send_the_choice() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        for (choice, separate, radius, full) in
+            [(0, false, None, None), (1, false, Some("1 mm"), None), (1, true, Some("1 mm"), None), (2, false, None, Some(true))]
+        {
+            let Kind::Rib { new_body, top, top_radius, .. } = &mut d.kind else { panic!("a rib or web") };
+            if choice == 0 {
+                assert_eq!(*top, 0, "{command} starts sharp");
+            }
+            (*new_body, *top, *top_radius) = (separate, choice, "1 mm".into());
+            draw_form(&mut h, &mut d, command);
+            let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+            assert_eq!(p.get("top_radius").and_then(Value::as_str), radius, "{command} {choice}");
+            assert_eq!(p.get("top_full_round").and_then(Value::as_bool), full, "{command} {choice}");
+            let shown = super::tool_definitions::fields(&mut d).unwrap().iter().any(|f| f.id == "top_radius");
+            assert_eq!(shown, choice == 1, "{command} {choice}");
+        }
+        let Kind::Rib { top, top_radius, .. } = &mut d.kind else { panic!("a rib or web") };
+        (*top, *top_radius) = (1, " ".into());
+        assert_eq!(apply_commands(&h.app, &d).unwrap_err(), tr!("ui.rib_top_radius_needed"));
+    }
+}
+
+/// #36671: a saved top reopens with its choice and value, and Sharp takes it off again.
+#[test]
+fn rib_top_edges_reopen_with_their_choice_and_can_be_cleared() {
+    for command in ["solid.rib", "solid.web"] {
+        for (round, choice) in [(json!({"top_radius": "0.5 mm"}), 1), (json!({"top_full_round": true}), 2)] {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+            h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal"});
+            wall.as_object_mut().unwrap().extend(round.as_object().unwrap().clone());
+            let made = h.app.run(command, wall).unwrap();
+            h.app.edit_feature(made["feature"].as_u64().unwrap());
+            h.frames(4);
+            let kept = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().last().unwrap().1["params"].clone();
+            for (key, value) in round.as_object().unwrap() {
+                assert_eq!(&kept[key], value, "{command}");
+            }
+            let Kind::Rib { top, top_radius, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a rib or web") };
+            assert_eq!((*top, top_radius.as_str()), (choice, "0.5 mm"), "{command}");
+            *top = 0;
+            let sharp = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().last().unwrap().1["params"].clone();
+            assert!(sharp.get("top_radius").is_none() && sharp.get("top_full_round").is_none(), "{command}");
+        }
     }
 }
 

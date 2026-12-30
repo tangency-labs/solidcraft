@@ -962,20 +962,17 @@ fn directed_rib(
     draft.wall(body, &profile, &wall.plane, wall.draft_section(), false, ends)
 }
 
-/// The faces of `body`, a wall between `planes` ([`WallFaces`]): of its six flat faces, each is the
-/// one that faces the way a plane does.
+/// The faces of `body`, a wall between `planes` ([`WallFaces`]), told by the way they face.
 fn directed_wall_faces(body: &Body, planes: &cad_geom::plane_geom::WallPlanes) -> Result<WallFaces> {
     use cad_geom::plane_geom::WallFace;
     let mut faces = WallFaces::default();
-    let normals = (0..body.face_count()).map(|face| body.face_plane_normal(face)).collect::<kernel::Result<Vec<_>>>()?;
-    for (what, [_, out]) in &planes.planes {
-        let toward = |n: &Option<kernel::api::UnitNormal>| n.map_or(f64::NEG_INFINITY, |n| Vec3::from(n.value).dot(*out));
-        let Some((face, _)) = normals.iter().enumerate().max_by(|a, b| toward(a.1).total_cmp(&toward(b.1))) else { continue };
-        match what {
-            WallFace::Below | WallFace::Above => faces.sides.push(face),
-            WallFace::Start => faces.ends[0].push(face),
-            WallFace::Far => faces.ends[1].push(face),
-            WallFace::End => {}
+    for face in 0..body.face_count() {
+        let Some(out) = body.face_plane_normal(face)? else { continue };
+        match planes.facing(out.value.into()) {
+            Some(WallFace::Below | WallFace::Above) => faces.sides.push(face),
+            Some(WallFace::Start) => faces.ends[0].push(face),
+            Some(WallFace::Far) => faces.ends[1].push(face),
+            Some(WallFace::End) | None => {}
         }
     }
     Ok(faces)
@@ -1498,10 +1495,12 @@ impl RibTop<'_> {
         use kernel::TopEdgeLie;
         let unknown = || DocError::Invalid("could not identify the top edges of the rib".into());
         let lineage = tool.lineage.as_ref().ok_or_else(unknown)?;
-        // The faces of the wall now that come from `faces` as it was built, and their roles.
+        // The faces of the wall now that come from `faces` as it was built, and their roles. The
+        // wall is the first operand made; the rounds of its other end are another.
+        let first = lineage.operands.iter().position(|o| matches!(o.as_ref(), crate::lineage::Operand::Made(_)));
         let built = |face: usize| {
             lineage.history.faces.get(face).into_iter().flat_map(|f| &f.origins).filter_map(|o| match *o {
-                FaceOrigin::Face { operand, face } => match lineage.operands.get(operand).map(AsRef::as_ref) {
+                FaceOrigin::Face { operand, face } if Some(operand) == first => match lineage.operands.get(operand).map(AsRef::as_ref) {
                     Some(crate::lineage::Operand::Made(roles)) => Some((face, roles.get(face))),
                     _ => None,
                 },

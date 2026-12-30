@@ -111,6 +111,19 @@ pub struct WallPlanes {
     pub planes: [(WallFace, [Vec3; 2]); 6],
 }
 
+impl WallPlanes {
+    /// What the flat face of the undrafted wall with the unit normal `out`, away from the wall, is:
+    /// the plane that faces most nearly the same way. `None` for a normal that is no direction.
+    #[must_use]
+    pub fn facing(&self, out: Vec3) -> Option<WallFace> {
+        let toward = self.planes.iter().map(|(face, [_, n])| (n.dot(out), *face));
+        toward
+            .filter(|(toward, _)| toward.is_finite())
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, face)| face)
+    }
+}
+
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
 // `new` makes a plane, or none from degenerate axes.
@@ -1704,6 +1717,10 @@ mod tests {
                 [16_000_000, 0, 0, 16_000_000]
             ]
         );
+        for (face, [_, out]) in &on.planes {
+            assert_eq!(on.facing(*out), Some(*face));
+        }
+        assert_eq!(on.facing(Vec3::new(f64::NAN, 0.0, 1.0)), None);
     }
 }
 

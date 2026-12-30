@@ -2391,7 +2391,8 @@ fn rib_top_round_says_why_a_covered_top_cannot_have_one() {
         s
     };
     let wall = |key: &str, value: Value| {
-        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "normal", "participants": ["*"]});
+        let mut wall =
+            json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": "custom", "growth": [0, 0, -1], "depth": 10, "participants": ["*"]});
         wall[key] = value;
         wall
     };
@@ -2498,6 +2499,36 @@ fn an_inclined_rib_has_its_top_rounded() {
             let (got, expected) = (volume(&mut s), 8500.0 - 20.0 * 2.0 * off(r));
             assert!(rel(got, expected) < 1e-8, "{command} r = {r}: {got} vs {expected}");
         }
+    }
+}
+
+/// #36671: a round is named by the wall's end, curve and side, so what is made on it stays on it
+/// when the wall changes, and each round of a web and of its copies has a name of its own.
+#[test]
+fn rib_top_rounds_keep_their_names_when_the_wall_changes() {
+    for in_plane in [false, true] {
+        let mut s = plate_under_a_line(in_plane);
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "4 mm"}));
+        let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": "wide", "top_radius": 1, "name": "Wall"});
+        if !in_plane {
+            wall["direction"] = json!("normal");
+        }
+        run(&mut s, "solid.rib", wall);
+        run(&mut s, "solid.mirror", json!({"features": ["Wall"], "plane": {"origin": [0, 26, 0], "normal": [0, 1, 0]}, "name": "Copy"}));
+        // Halfway round each round, on the side of smaller and of larger y, then on the copy's.
+        let names = |s: &Session, wide: f64| -> Vec<String> {
+            let (state, d) = (s.model.state(), 1.0 - 0.5_f64.sqrt());
+            let y = [20.0 - wide / 2.0 + d, 20.0 + wide / 2.0 - d];
+            let name = |y| solidcraft_doc::naming::face_name_at_body(state.body("Plate").unwrap(), Vec3::new(30.0, y, 15.0 - d)).unwrap();
+            [y[0], y[1], 52.0 - y[0], 52.0 - y[1]].into_iter().map(name).collect()
+        };
+        let made = names(&s, 4.0);
+        assert!(made.iter().all(|name| name.contains("round:near:")), "{made:?}");
+        assert!((1..made.len()).all(|i| !made[..i].contains(&made[i])), "{made:?}");
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": "6 mm"}));
+        assert_eq!(names(&s, 6.0), made);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(names(&reopened, 6.0), made);
     }
 }
 
