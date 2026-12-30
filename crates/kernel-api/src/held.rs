@@ -1540,6 +1540,34 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The curves `from` moved `distance` (over 0) along face `face` of `body` (an id in its topology),
+    /// every point along the straightest path on the face square to its curve, within `tolerance` mm
+    /// of the true offset, and cut at the face's boundary. From the face's edge nearest a point the
+    /// offset goes into the face, and `toward` and `flip` say nothing. From curves lying on the face
+    /// it goes to the side `toward` of each, or with `flip` to the other one.
+    ///
+    /// **Left and right are seen with the face's front up**, here and in the answer: its normal out
+    /// of the material, or on a sheet the side Reverse Normal turns. Not the surface's own normal,
+    /// which can run either way behind the same face.
+    ///
+    /// The pieces are in the source's order, each a line, circle, ellipse, polyline or spline, never
+    /// a [`solidcore_record::brep::Curve::SurfaceIntersection`], on its interval. An offset that
+    /// lies off the face everywhere, or misses the tolerance, is an error. `None`: the router runs
+    /// solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn offset_on_face(
+        &self,
+        _body: &dyn HeldBody,
+        _face: u64,
+        _from: crate::op_values::OffsetFrom<'_>,
+        _distance: f64,
+        _toward: crate::op_values::OffsetToward,
+        _tolerance: f64,
+        _flip: bool,
+    ) -> Option<Result<crate::op_values::FaceOffset, BackendError>> {
+        None
+    }
+
     /// The faces `faces` of `body` (ids in its topology, each once) copied out as one surface body,
     /// each onto its surface's offset by its own distance along its outward normal, as
     /// [`HeldKernel::offset_surface`], but moved as one sheet: across a sharp edge they share, each

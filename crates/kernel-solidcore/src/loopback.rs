@@ -696,6 +696,24 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::surfaces::offset_faces_as_stitched(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
     }
 
+    fn offset_on_face(
+        &self,
+        body: &dyn HeldBody,
+        face: u64,
+        from: crate::OffsetFrom<'_>,
+        distance: f64,
+        toward: solidcraft_kernel_api::op_values::OffsetToward,
+        tolerance: f64,
+        flip: bool,
+    ) -> Option<Result<crate::FaceOffset, BackendError>> {
+        let (own, face) = (Self::own(body)?, usize::try_from(face).ok()?);
+        // solidcore sees the sides with its surface's normal up. The router turns them by the same
+        // reading of the face, so what a sketch saves means the same with and without the loopback.
+        let turned = own.face_sense(face) == Some(false);
+        let made = crate::offset_on_face_to(own, face, from, distance, toward.seen(turned), tolerance, flip);
+        Some(made.map(|made| crate::FaceOffset { side: made.side.map(|side| side.seen(turned)), ..made }).map_err(BackendError::from))
+    }
+
     fn offset_surface_joined(
         &self,
         body: &dyn HeldBody,

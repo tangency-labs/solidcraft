@@ -5,8 +5,8 @@
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
 //! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
 //! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ([`lofted`]), what runs
-//! To Next, Surface Offset, Fair and Match ask the kernel for the whole of it. Nothing asks a kernel
-//! for the others yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
+//! To Next, Surface Offset, Fair, Match and an offset along a face ask the kernel for the whole of it. Nothing
+//! asks a kernel for the others yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
 //! but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
 //! leaves them.
@@ -663,15 +663,19 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
 }
 
 /// [`solidcraft_kernel_solidcore::offset_on_face`], marking the OffsetFaces operation's family used.
+/// [`offset_on_face_to`] with a point and no flip.
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
     let _ = which(OpKind::OffsetFaces);
-    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
-    solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
+    offset_on_face_to(body, face, from, distance, toward, tolerance, false)
 }
 
 /// [`solidcraft_kernel_solidcore::offset_on_face_to`], the form a linked sketch uses. It marks no
-/// family, as before: a sketch's curves are no feature's result.
+/// family, as before: a sketch's curves are no feature's result. Asked first of the kernel holding
+/// the body; else solidcore's.
+///
+/// A side is left or right here as the normal of the face's surface shows it in the kernel that holds
+/// the body, as sketches save it. The kernel is asked for it as the face's front shows it.
 pub fn offset_on_face_to(
     body: &Body,
     face: usize,
@@ -681,8 +685,18 @@ pub fn offset_on_face_to(
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
-    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
-    solidcraft_kernel_solidcore::offset_on_face_to(body, face, from, distance, toward, tolerance, flip)
+    let (what, toward) = (OpKind::OffsetFaces.name(), toward.into());
+    let check = || solidcraft_kernel_solidcore::checks::offset_on_face(body.face_count(), face, from, distance, tolerance, flip);
+    let turned = || body.face_sense(face) == Some(false);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let id = adopt::face_ids(body, k.backend().0, &[face])?.first().copied()?;
+        k.offset_on_face(*held.first()?, id, from, distance, toward.seen(turned()), tolerance, flip)
+    };
+    let adopt = |made: FaceOffset| Ok(FaceOffset { side: made.side.map(|side| side.seen(turned())), ..made });
+    if let Some(made) = crate::surface_ops::held_as(&[body], what, check, ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(what, || solidcraft_kernel_solidcore::offset_on_face_to(body, face, from, distance, toward, tolerance, flip))
 }
 
 /// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
