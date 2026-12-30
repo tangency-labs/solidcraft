@@ -108,7 +108,7 @@ pub fn from_frame(origin: Vec2, dir: Vec2, local: Vec2) -> Vec2 {
 /// along the baseline and local y across it.
 #[must_use]
 pub fn turned_point(origin: Vec2, angle: f64, local: Vec2) -> Vec2 {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = crate::det::sin_cos(angle);
     from_frame(origin, Vec2::new(cos, sin), local)
 }
 
