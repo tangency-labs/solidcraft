@@ -6,17 +6,20 @@
 //!   others are listed);
 //! - a geometric tolerance: a feature control frame of its characteristic on its first face or
 //!   edge (the others are listed), with its zone, Ⓜ or Ⓛ and its datums in order;
+//! - a position, coaxiality or concentricity whose faces are the whole wall of one round hole or
+//!   boss: that frame on its axis, as one added by hand (#36549);
 //! - a size that establishes a datum: that datum, on the size's face.
 //!
 //! Each goes on the component of the body it is on (RFC 0025, 12.1: a part's datums mean that part),
 //! on one new annotation plane of that component square to its front view, its box beside the point
 //! its leader ends at. Not brought in yet, each listed with why: dimensions (they are plane
-//! dimensions on projected model edges), spherical zones, and frames on a datum that did not come
-//! in or is on another component.
+//! dimensions on projected model edges), spherical zones, a position or coaxiality on several holes
+//! or on part of one, and frames on a datum that did not come in or is on another component.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, annotated_face};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, annotated_faces};
+use solidcraft_doc::drawing::gdt::axis_takes;
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_doc::{Document, ModelBody, PlaneRef};
@@ -25,6 +28,7 @@ use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zon
 use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
 
+use super::drawing_dimension::status_words;
 use super::standard_of;
 use crate::schema::insert_step::PmiRead;
 use crate::{EngineError, Result, Session};
@@ -88,6 +92,8 @@ fn component_words(s: &Session, id: u64) -> String {
 struct On {
     component: u64,
     controls: ModelControls,
+    /// The wall of the hole or boss whose axis a frame controls, which `controls` has a face of.
+    wall: Option<Vec<ModelFace>>,
     at: [f64; 2],
 }
 
@@ -172,6 +178,27 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
             }
         }
     };
+    // The wall of the one hole or boss a tolerance on its axis is on: all of `items` are its faces.
+    let wall = |items: &[&PmiItem]| -> std::result::Result<Vec<ModelFace>, String> {
+        let mut faces = Vec::new();
+        let mut of_bodies = BTreeSet::new();
+        for item in items {
+            let PmiItem::Face(f) = item else { return Err("it is on an edge, a vertex or a centre, not on the faces of a hole or boss".into()) };
+            of_bodies.insert(f.body);
+            faces.push(f.face);
+        }
+        let body = match of_bodies.into_iter().collect::<Vec<_>>().as_slice() {
+            [body] => *body,
+            several => return Err(format!("it is on faces of {} bodies, not on one hole or boss", several.len())),
+        };
+        let name = bodies.get(body).and_then(Option::as_ref).ok_or("its body did not come in")?;
+        let at = state.bodies.iter().position(|b| b.feature == feature && &b.name == name);
+        let at = at.ok_or_else(|| format!("body `{name}` is not in the model"))?;
+        s.doc.round_wall_of_faces(&s.model, at, &faces).map_err(|status| {
+            let (word, why, _) = status_words(status);
+            why.unwrap_or_else(|| format!("its hole or boss is {word}"))
+        })
+    };
     let mut boxes: BTreeMap<u64, Vec<[f64; 2]>> = BTreeMap::new();
     // Beside its leader's end, above any box already there on its component's plane.
     let mut spot = |component: u64, near: [f64; 2]| -> [f64; 2] {
@@ -193,7 +220,9 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
                 .push(format!("datum {label}: it is on its first face or edge; {} more of its faces or edges were not brought in", items.len() - 1));
         }
         match controls(first) {
-            Ok((component, controls, near)) => new_datums.push((*id, *label, On { component, controls, at: spot(component, near) })),
+            Ok((component, controls, near)) => {
+                new_datums.push((*id, *label, On { component, controls, wall: None, at: spot(component, near) }));
+            }
             Err(why) => out.not_read.push(format!("datum {label}: {why}")),
         }
     }
@@ -206,11 +235,18 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         }
         let items = built_items(&t.items, bodies);
         let Some(first) = items.first() else { continue };
-        if items.len() > 1 {
+        let wall = match axis_takes(characteristic(t.kind)).then(|| wall(&items)).transpose() {
+            Ok(wall) => wall,
+            Err(why) => {
+                out.not_read.push(format!("{what}: {why}"));
+                continue;
+            }
+        };
+        if wall.is_none() && items.len() > 1 {
             out.not_read.push(format!("{what}: it is on its first face or edge; {} more of its faces or edges were not brought in", items.len() - 1));
         }
         match controls(first) {
-            Ok((component, controls, near)) => new_frames.push((t, named, On { component, controls, at: spot(component, near) })),
+            Ok((component, controls, near)) => new_frames.push((t, named, On { component, controls, wall, at: spot(component, near) })),
             Err(why) => out.not_read.push(format!("{what}: {why}")),
         }
     }
@@ -269,8 +305,8 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
             projected_height_mm: None,
         };
         let standard = standard_of(s, component);
-        let added = plane_for(s, &mut planes, component, on)
-            .and_then(|plane| add_frame(s, plane, standard, (on_body.controls, on_body.at, characteristic(t.kind), zone, datums)));
+        let added =
+            plane_for(s, &mut planes, component, on).and_then(|plane| add_frame(s, plane, standard, on_body, (characteristic(t.kind), zone, datums)));
         match added {
             Ok(()) => out.tolerances += 1,
             Err(e) => out.not_read.push(format!("tolerance `{}`: {e}", t.name)),
@@ -295,15 +331,27 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
 pub(in crate::cmd) fn settle_step_pmi(s: &mut Session, feature: u64) {
     let state = s.model.state();
     let mut annotations = s.doc.annotations.clone();
+    let groups = annotations.groups.clone();
     let mut moved = false;
     for plane in &mut annotations.planes {
         let all = plane.datums.iter_mut().map(|d| &mut d.controls).chain(plane.frames.iter_mut().map(|f| &mut f.controls));
         for controls in all {
-            let ModelControls::Face { face, at } = controls else { continue };
+            let (face, at, whole) = match controls {
+                ModelControls::Face { face, at } => (&*face, at, false),
+                ModelControls::Group { id, at, .. } => {
+                    let wall = groups.iter().find(|g| g.id == *id).and_then(|g| g.members.first());
+                    let Some(face) = wall.and_then(|m| m.faces.first()) else { continue };
+                    (face, at, true)
+                }
+                _ => continue,
+            };
             let Some(b) = state.bodies.iter().find(|b| b.feature == feature && face.origin_feature == feature && b.name == face.body) else {
                 continue;
             };
-            if let Some(spot) = annotated_face(b, &face.name).and_then(|f| face_spot(b, f)) {
+            // Any piece of a whole wall is on it; a face alone is the one its name finds.
+            let found = annotated_faces(b, &face.name).0;
+            let one = found.first().filter(|_| whole || found.len() == 1);
+            if let Some(spot) = one.and_then(|f| face_spot(b, *f)) {
                 *at = in_design(&s.doc, b, spot.point);
                 moved = true;
             }
@@ -358,22 +406,30 @@ fn add_datum(s: &mut Session, plane: u64, component: u64, letters: &str, on: On)
     Ok(())
 }
 
-type FrameParts = (ModelControls, [f64; 2], Characteristic, Zone, Vec<DatumReference>);
+type FrameParts = (Characteristic, Zone, Vec<DatumReference>);
 
 fn add_frame(
     s: &mut Session,
     plane: u64,
     standard: solidcraft_geom::gdt::Standard,
-    (controls, at, characteristic, zone, datums): FrameParts,
+    on: On,
+    (characteristic, zone, datums): FrameParts,
 ) -> Result<()> {
+    let On { component, controls, wall, at } = on;
     let id = s.doc.next_item_id()?;
+    // As `annotation.frame.add`: a hole or boss the design hasn't yet gets the id after the frame's.
+    let group = id.checked_add(1).ok_or_else(|| EngineError::Other("too many items in the design".into()))?;
+    let mut probe = s.doc.annotations.clone();
+    let controls = match (wall, controls) {
+        (Some(faces), ModelControls::Face { at, .. }) => probe.axis_of((component, group), faces, at),
+        (_, controls) => controls,
+    };
     let frame =
         ModelFrame { id, controls, at, characteristic, zone, datums, zones: None, composite_of: None, filters: Vec::new(), checks: Vec::new() };
     frame.frame(standard).validate().map_err(|e| EngineError::Other(e.0.to_string()))?;
-    let mut probe = s.doc.annotations.clone();
     probe.plane_mut(plane).ok_or_else(|| EngineError::Other("the plane is gone".into()))?.frames.push(frame);
     probe.validate().map_err(|e| EngineError::Other(e.to_string()))?;
-    s.doc_mut().allocate_id()?;
+    s.doc_mut().allocate_ids(1 + usize::from(probe.group(group).is_some()))?;
     s.doc_mut().annotations = probe;
     Ok(())
 }

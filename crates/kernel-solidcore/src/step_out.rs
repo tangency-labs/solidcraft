@@ -551,11 +551,35 @@ mod tests {
         sources.iter().position(|s| matches!(s.as_ref(), Some(crate::FaceSource::Box { axis: a, high: h, .. }) if *a == axis && *h == high)).unwrap()
     }
 
-    /// The PMI the round-trip test and the sample file write on a 40 × 30 × 10 block: datum A on
-    /// the bottom, datum B on the left end; flatness on A, perpendicularity of the right end to A,
-    /// Ø position Ⓜ of the top to A and B Ⓜ, and circular runout of the front to A.
+    /// The sample's 40 × 30 × 10 block, with a Ø10 hole through it, upright at its middle.
+    fn sample_block() -> Body {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let drill = crate::cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 20.0).unwrap();
+        crate::boolean(&block, &drill, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// The sample block's flat face square to `axis` at its low or high end.
+    fn sample_face(body: &Body, axis: usize, high: bool) -> usize {
+        let on = |face: &usize| match crate::face_surface(body, *face) {
+            Some(crate::FaceSurface::Plane { point, normal }) => {
+                let (point, normal) = ([point.x, point.y, point.z], normal.vec());
+                [normal.x, normal.y, normal.z][axis].abs() > 0.5 && (point[axis] > 1.0) == high
+            }
+            _ => false,
+        };
+        (0..body.face_count()).find(on).unwrap()
+    }
+
+    /// The wall of the sample block's hole.
+    fn sample_wall(body: &Body) -> usize {
+        (0..body.face_count()).find(|face| matches!(crate::face_surface(body, *face), Some(crate::FaceSurface::Cylinder { .. }))).unwrap()
+    }
+
+    /// The PMI the round-trip test and the sample file write on the sample block: datum A on the
+    /// bottom, datum B on the left end; flatness on A, perpendicularity of the right end to A, Ø
+    /// position Ⓜ of the hole to A and B Ⓜ, and circular runout of the front to A.
     fn sample_pmi(body: &Body) -> StepPmi {
-        let face = |axis, high| PmiItem::Face(PmiFace { body: 0, face: box_face(body, axis, high) });
+        let face = |axis, high| PmiItem::Face(PmiFace { body: 0, face: sample_face(body, axis, high) });
         let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
         let tolerance = |kind, name: &str, value_mm, zone, material, datums, faces| PmiTolerance {
             kind,
@@ -578,7 +602,7 @@ mod tests {
                     PmiZone::Diameter,
                     Some(PmiMaterial::Maximum),
                     vec![to("A", None), to("B", Some(PmiMaterial::Maximum))],
-                    vec![face(2, true)],
+                    vec![PmiItem::Face(PmiFace { body: 0, face: sample_wall(body) })],
                 ),
                 tolerance(PmiToleranceKind::CircularRunout, "F4", 0.02, PmiZone::Width, None, vec![to("A", None)], vec![face(1, false)]),
             ],
@@ -587,7 +611,7 @@ mod tests {
     }
 
     fn sample_export() -> (Body, StepExport) {
-        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let body = sample_block();
         let header = StepHeader { file_name: "pmi-block.step".into(), ..Default::default() };
         let pmi = sample_pmi(&body);
         let written =
@@ -643,8 +667,8 @@ mod tests {
         let ids = &written.face_ids[0];
         let features = named("DATUM_FEATURE");
         assert_eq!(features.iter().map(|(_, e)| e.params()[0].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
-        assert_eq!(usage_face(features[0].0), [ids[box_face(&body, 2, false)]]);
-        assert_eq!(usage_face(features[1].0), [ids[box_face(&body, 0, false)]]);
+        assert_eq!(usage_face(features[0].0), [ids[sample_face(&body, 2, false)]]);
+        assert_eq!(usage_face(features[1].0), [ids[sample_face(&body, 0, false)]]);
         // Each usage names the B-rep representation that holds its face.
         for (_, u) in named("GEOMETRIC_ITEM_SPECIFIC_USAGE") {
             let rep = ex.get(u.params()[3].as_ref_id().unwrap()).unwrap();
@@ -681,7 +705,7 @@ mod tests {
         };
         assert_eq!(tolerances.iter().map(|e| value(e)).collect::<Vec<_>>(), [0.05, 0.1, 0.2, 0.02]);
         let toleranced = |e: &p21::Entity| usage_face(gt(e)[3].as_ref_id().unwrap());
-        assert_eq!(toleranced(tolerances[2]), [ids[box_face(&body, 2, true)]]);
+        assert_eq!(toleranced(tolerances[2]), [ids[sample_wall(&body)]]);
         let position = tolerances[2];
         assert_eq!(
             position.record("GEOMETRIC_TOLERANCE_WITH_MODIFIERS").unwrap()[0].as_list().unwrap()[0].as_enum(),
@@ -703,15 +727,15 @@ mod tests {
             )])
         );
         assert_eq!(tolerances[0].params().len(), 4, "flatness has no datum system");
-        assert_eq!(toleranced(tolerances[0]), [ids[box_face(&body, 2, false)]]);
+        assert_eq!(toleranced(tolerances[0]), [ids[sample_face(&body, 2, false)]]);
         // Only the Ø position has a zone form.
         let zones = named("TOLERANCE_ZONE");
         assert_eq!(zones.len(), 1);
         assert_eq!(ex.get(zones[0].1.params()[5].as_ref_id().unwrap()).unwrap().params()[0].as_str(), Some("cylindrical or circular"));
-        // The geometry reads back as before.
+        // The geometry reads back as before: 40 × 30 × 10 less the hole's π × 5² × 10.
         let read = crate::step_import(text).unwrap();
         assert_eq!(read.bodies.len(), 1);
-        assert!((crate::measure(&read.bodies[0].body).unwrap().volume - 12_000.0).abs() < 1e-6);
+        assert!((crate::measure(&read.bodies[0].body).unwrap().volume - (12_000.0 - 250.0 * std::f64::consts::PI)).abs() < 1e-6);
     }
 
     /// A 40 × 30 × 10 block and a Ø10 × 10 pin beside it, and the dimensions the dimension tests
@@ -1308,7 +1332,7 @@ mod tests {
     /// A record the writer cannot write as given refuses the whole export.
     #[test]
     fn pmi_that_cannot_be_written_refuses_the_export() {
-        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let body = sample_block();
         let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
         let try_with = |edit: &dyn Fn(&mut StepPmi)| {
             let mut pmi = sample_pmi(&body);

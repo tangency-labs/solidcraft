@@ -10280,15 +10280,15 @@ Shape { geometry Box { size 2 2 2 } }",
         for file in ["fresh.step", "reused.step"] {
             let mut s = Session::default();
             let opened = s.execute("doc.open", &json!({"path": sample, "pmi": true})).unwrap();
-            assert_eq!((opened["pmi"]["datums"].as_u64(), opened["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{opened}");
-            assert_eq!(opened["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "the position tolerance is listed: {opened}");
+            assert_eq!((opened["pmi"]["datums"].as_u64(), opened["pmi"]["tolerances"].as_u64()), (Some(2), Some(4)), "{opened}");
+            assert!(opened["pmi"].get("not_read").is_none(), "the position tolerance is in too: {opened}");
             assert!(s.doc.annotations.has_pmi());
             let out = dir.join(file);
             let path = out.to_string_lossy();
             let refused = s.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap_err().to_string();
             assert!(refused.contains("supply bodies") && !out.exists(), "{refused}");
             let wrote = s.execute("file.export_step", &json!({"path": path, "pmi": true, "visible_only": true})).unwrap();
-            assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{wrote}");
+            assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(2), Some(4)), "{wrote}");
         }
         let mut s = Session::default();
         let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();

@@ -2451,6 +2451,33 @@ impl Document {
         Lookup::new(self, model).whole_round_wall(faces)
     }
 
+    /// The wall of the one whole round hole or boss whose faces `faces` of body `body` are, both by
+    /// index: all its faces, in any order, and no other face. Its faces as [`Document::round_wall`]
+    /// names them, else why they are not one.
+    pub fn round_wall_of_faces(&self, model: &Model, body: usize, faces: &[usize]) -> std::result::Result<Vec<ModelFace>, Status> {
+        let mut lookup = Lookup::new(self, model);
+        let features = lookup.round_features(body)?.map_err(Status::Unmeasurable)?;
+        let on: Vec<&RoundFeature> = features.iter().filter(|f| f.faces.iter().any(|i| faces.contains(i))).collect();
+        let not = |why: String| Err(Status::Unmeasurable(why));
+        let one = match on.as_slice() {
+            [one] => *one,
+            [] => return not("it is on no whole round hole or boss, whose axis it would control".into()),
+            several => return not(format!("it is on {} holes or bosses, not on one", several.len())),
+        };
+        let others = faces.iter().filter(|i| !one.faces.contains(i)).count();
+        if others > 0 {
+            return not(format!("it is on a hole or boss and on {others} more of the body's faces"));
+        }
+        let named = one.faces.iter().filter(|i| faces.contains(i)).count();
+        if named < one.faces.len() {
+            return not(format!("it is on {named} of the {} faces of its hole or boss, not on the whole of it", one.faces.len()));
+        }
+        let first = one.faces.first().and_then(|index| Some((lookup.state.bodies.get(body)?.name.clone(), *index)));
+        let (body, index) = first.ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let face = self.face_reference(model, &EdgePick::Index { body, index }, &[]).map_err(|e| Status::Unmeasurable(e.to_string()))?;
+        self.round_wall(model, Reference::Face(&face))
+    }
+
     /// Where each member of `group` stands with the model now, in its order: a member whose axis is
     /// asked for is still one whole round hole or boss; one whose surface is, all its faces are found.
     pub fn group_members(&self, model: &Model, group: &ModelGroup, of: GroupOf) -> Vec<Status> {

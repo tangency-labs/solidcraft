@@ -4379,7 +4379,7 @@ fn a_packed_step_file_brings_its_pmi() {
             (made(&s), reply["pmi"].clone())
         };
         let expected = import(&plain);
-        assert_eq!((expected.1["datums"].as_u64(), expected.1["tolerances"].as_u64()), (Some(2), Some(3)), "{}", expected.1);
+        assert_eq!((expected.1["datums"].as_u64(), expected.1["tolerances"].as_u64()), (Some(2), Some(4)), "{}", expected.1);
         for path in packed_files(&dir, text) {
             assert!(import(&path) == expected, "{command} {path}");
         }

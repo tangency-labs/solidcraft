@@ -4366,9 +4366,11 @@ fn listed_on(s: &mut Session, component: &Value, kind: &str) -> Vec<Value> {
     run(s, "annotation.list", json!({"component": component, "kind": kind}))["items"].as_array().unwrap().clone()
 }
 
-/// The point a datum or frame's leader ends at on its face.
+/// The point a datum or frame's leader ends at, on its face or on the wall of the hole whose axis it is on.
 fn leader_end(item: &Value) -> [f64; 3] {
-    serde_json::from_value(item["record"]["controls"]["face"]["at"].clone()).unwrap()
+    let controls = &item["record"]["controls"];
+    let on = if controls["group"].is_object() { &controls["group"] } else { &controls["face"] };
+    serde_json::from_value(on["at"].clone()).unwrap()
 }
 
 fn assert_near<const N: usize>(got: [f64; N], want: [f64; N], what: &Value) {
@@ -4397,15 +4399,17 @@ fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
     assert_eq!(run(&mut s, "annotation.list", json!({"component": 0}))["items"], json!([]));
     let of_first = [listed_on(&mut s, &first["component"], "datum"), listed_on(&mut s, &first["component"], "frame")].concat();
     for reply in [&first, &moved, &turned] {
-        // The sample's A and B, its flatness, perpendicularity and runout; its position is on a size.
-        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
-        assert_eq!(reply["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "only the position is listed: {reply}");
+        // The sample's A and B, its flatness, perpendicularity, position and runout.
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(4)), "{reply}");
+        assert!(reply["pmi"].get("not_read").is_none(), "nothing is left out: {reply}");
         assert!(reply["pmi"].get("planes").is_none(), "one component, one plane: {reply}");
         let datums = listed_on(&mut s, &reply["component"], "datum");
         let frames = listed_on(&mut s, &reply["component"], "frame");
         assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), ["A", "B"], "{datums:?}");
-        // A is named by the perpendicularity and the runout, the last two of the file's frames.
-        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+        // A is named by all of the file's frames but the first, the flatness.
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"], frames[3]["id"]]), "{datums:?}");
+        // The position is on the axis of the part's own hole.
+        assert_eq!((frames[2]["text"].as_str(), group_of(&frames[2]).1.as_str()), (Some("⌖ | ⌀0.2Ⓜ | A | BⓂ"), "axis"), "{frames:?}");
         let all = [datums, frames].concat();
         assert_eq!(all.len(), of_first.len());
         for (item, same) in all.iter().zip(&of_first) {
@@ -4439,10 +4443,10 @@ fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
     let text = std::fs::read_to_string(sample).unwrap();
     let untied: String = text.split_inclusive('\n').filter(|l| !l.contains("=SHAPE_ASPECT_RELATIONSHIP(")).collect();
-    // The tolerances name a second A, #9216, in place of the feature's #216.
-    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    // The tolerances name a second A, #9216, in place of the feature's #272.
+    let own = "#272=DATUM('A','',#17,.F.,'A');";
     assert!(text.contains(own) && !text.contains("#9216"));
-    let second = text.replace(".F.,#216,", ".F.,#9216,").replace(own, &format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');"));
+    let second = text.replace(".F.,#272,", ".F.,#9216,").replace(own, &format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');"));
     let path = std::env::temp_dir().join(format!("solidcraft-pmi-letters-{}.step", std::process::id()));
     let mut s = Session::default();
     let replies = [&untied, &untied, &second, &second].map(|text| {
@@ -4452,21 +4456,21 @@ fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(findings_but_no_axis(&mut s), Vec::<Value>::new());
     for reply in &replies {
-        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(4)), "{reply}");
         let (datums, frames) = (listed_on(&mut s, &reply["component"], "datum"), listed_on(&mut s, &reply["component"], "frame"));
-        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"], frames[3]["id"]]), "{datums:?}");
     }
 }
 
 /// The sample block with a second `DATUM` A, #9216, that its tolerances F2, F3 and F4 name in place
-/// of the sample's own #216, and with `records`.
+/// of the sample's own #272, and with `records`.
 fn sample_with_a_second_datum_a(records: &[&str]) -> String {
     let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
     let text = std::fs::read_to_string(sample).unwrap();
-    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    let own = "#272=DATUM('A','',#17,.F.,'A');";
     assert!(text.contains(own) && !text.contains("#921"));
     let second = format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');\n{}", records.join("\n"));
-    text.replace(".F.,#216,", ".F.,#9216,").replace(own, &second)
+    text.replace(".F.,#272,", ".F.,#9216,").replace(own, &second)
 }
 
 /// `text` inserted with its PMI as component `Block` of a new design, whose annotations have no
@@ -4524,32 +4528,146 @@ fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
 fn a_datum_a_step_file_writes_twice_on_one_face_is_one_datum() {
     let feature = "#9214=DATUM_FEATURE('A','',#17,.T.);";
     let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
-    // The sample's own A is on face #208, and #201 is the face of its F2.
-    let twice = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#208);", tied]);
-    let elsewhere = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#201);", tied]);
-    let two_of_one = sample_with_a_second_datum_a(&["#9217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#9216);"]);
+    // The sample's own A is on face #250, and #222 is the face of its F2.
+    let twice = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#267,#250);", tied]);
+    let elsewhere = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#267,#222);", tied]);
+    let two_of_one = sample_with_a_second_datum_a(&["#9217=SHAPE_ASPECT_RELATIONSHIP('','',#270,#9216);"]);
     // One A, tied to its feature the other way round.
     let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
     let text = std::fs::read_to_string(sample).unwrap();
-    let other_way = text.replace("'',#214,#216)", "'',#216,#214)");
+    let other_way = text.replace("'',#270,#272)", "'',#272,#270)");
     assert_ne!(other_way, text);
     let already = "datum A: component `Block` has a datum A already";
     let missing = ["F2", "F3", "F4"].map(|name| format!("tolerance `{name}`: its datum A did not come in"));
     for (text, listed_datum) in [(&twice, true), (&two_of_one, true), (&other_way, false)] {
         let (mut s, pmi) = pmi_of(text, "datum-twice");
-        // As the sample itself: A and B, and F1, F2 and F4; F3 is on a size.
-        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(3)), "{pmi}");
-        let not_read = pmi["not_read"].as_array().unwrap();
-        assert_eq!((not_read.len(), not_read.contains(&json!(already))), (1 + usize::from(listed_datum), listed_datum), "{pmi}");
+        // As the sample itself: A and B, and F1 to F4.
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(4)), "{pmi}");
+        assert_eq!(pmi.get("not_read"), listed_datum.then(|| json!([already])).as_ref(), "{pmi}");
         let items = run(&mut s, "annotation.list", json!({}))["items"].as_array().unwrap().clone();
         let of_kind = |kind: &str| items.iter().filter(|i| i["kind"] == kind).collect::<Vec<_>>();
         let (datums, frames) = (of_kind("datum"), of_kind("frame"));
-        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"], frames[3]["id"]]), "{datums:?}");
     }
     let (_, pmi) = pmi_of(&elsewhere, "datum-elsewhere");
     assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(1)), "{pmi}");
     let not_read = pmi["not_read"].as_array().unwrap();
     assert!(not_read.len() == 4 && not_read.contains(&json!(already)) && missing.iter().all(|m| not_read.contains(&json!(m))), "{pmi}");
+}
+
+/// #36549: position and coaxiality of a STEP file come in on the axis of the hole or boss whose wall
+/// they are on, as ones added by hand: the whole wall in one group, also when it is several faces,
+/// which a hand-added one on the same hole shares. Cylindricity stays on the surface. Exported
+/// again, they are on the same faces. Before, each was listed as not read.
+#[test]
+fn step_insert_with_pmi_puts_a_position_on_the_axis_of_its_hole_or_boss() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "base": [25, 15, 5], "axis": "Z", "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 3}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 5], "direction": [0, 0, -1], "diameter": 8, "depth": 5}));
+    run(&mut s, "solid.split_face", json!({"faces": [[40, 19, 2.5]], "plane": {"origin": [40, 15, 0], "normal": [0, 1, 0]}}));
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    let walls = [[13.0, 10.0, 3.5], [40.0, 19.0, 2.5], [30.0, 15.0, 8.0]];
+    for (at, characteristic) in walls.iter().zip(["position", "position", "concentricity"]) {
+        run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": at}), characteristic, true));
+    }
+    run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": walls[0]}), "cylindricity", false));
+    let (wrote, _, text) = pmi_written(&mut s, json!({}));
+    assert_eq!((wrote["tolerances"].as_u64(), wrote.get("not_written")), (Some(4), None), "{wrote}");
+
+    let (mut t, pmi) = pmi_of(&text, "axis");
+    assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64(), pmi.get("not_read")), (Some(1), Some(4), None), "{pmi}");
+    let frames = run(&mut t, "annotation.list", json!({"kind": "frame"}))["items"].as_array().unwrap().clone();
+    let texts: Vec<_> = frames.iter().map(|f| (f["text"].as_str().unwrap(), f["status"].as_str().unwrap())).collect();
+    assert_eq!(texts, [("⌖ | ⌀0.1 | A", "ok"), ("⌖ | ⌀0.1 | A", "ok"), ("◎ | ⌀0.1 | A", "ok"), ("⌭ | 0.1", "ok")]);
+    assert!(frames[3].get("group").is_none(), "cylindricity is of the surface: {}", frames[3]);
+    assert_eq!(t.doc.annotations.groups.len(), 3);
+    let split = cylinder_faces(&t, [40.0, 15.0], 4.0);
+    assert!(split > 1, "the wall comes in as several faces");
+    for ((frame, centre), (radius, faces)) in frames.iter().zip([[10.0, 10.0], [40.0, 15.0], [25.0, 15.0]]).zip([(3.0, 1), (4.0, split), (5.0, 1)]) {
+        let (id, of, members, status) = group_of(frame);
+        assert_eq!((of.as_str(), members.len(), status), ("axis", 1, vec!["ok".to_owned()]), "{frame}");
+        let wall = &t.doc.annotations.group(id).unwrap().members[0].faces;
+        let state = t.model.state();
+        let found: std::collections::BTreeSet<usize> =
+            wall.iter().flat_map(|f| solidcraft_doc::annotations::annotated_faces(&state.bodies[0], &f.name).0).collect();
+        assert_eq!(found.len(), faces, "the whole wall: {frame}");
+        let [x, y, _] = leader_end(frame);
+        assert!(((x - centre[0]).hypot(y - centre[1]) - radius).abs() < 1e-9, "its leader ends on the wall: {frame}");
+    }
+    // One added by hand on that wall is on the same axis.
+    let on = frames[1]["plane"].as_u64().unwrap();
+    let by_hand = run(&mut t, "annotation.frame.add", on_model(on, &json!({"face": walls[1]}), "position", true));
+    assert_eq!((group_of(&by_hand), t.doc.annotations.groups.len()), (group_of(&frames[1]), 3), "{by_hand}");
+    run(&mut t, "edit.undo", json!({}));
+    assert_eq!(run(&mut reopened(&t), "annotation.list", json!({})), run(&mut t, "annotation.list", json!({})));
+    let (rewrote, _, again) = pmi_written(&mut t, json!({"visible_only": true}));
+    assert_eq!((rewrote["tolerances"].as_u64(), rewrote.get("not_written")), (Some(4), None), "{rewrote}");
+    let radii =
+        |text: &str| position_faces(text).iter().map(|f| f.iter().map(|(_, r)| (r * 1e9).round() / 1e9).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert_eq!((radii(&text), radii(&again)), (vec![vec![3.0], vec![4.0; split]], vec![vec![3.0], vec![4.0; split]]));
+    // The insert is one undo step, with its groups.
+    run(&mut t, "edit.undo", json!({}));
+    assert!(t.doc.annotations.is_empty());
+}
+
+/// A position tolerance of a STEP file that isn't on exactly one whole round hole or boss is listed
+/// with why: put on one hole of two, or on a hole the file names half of, it would ask for something
+/// else. The order the file names the faces in does not matter.
+#[test]
+fn a_step_position_not_on_exactly_one_whole_hole_is_listed_with_why() {
+    use solidcraft_kernel::api::record::step::p21;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5]], "radius": 2, "body": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6, "depth": 5}));
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 5], "direction": [0, 0, -1], "diameter": 8, "depth": 5}));
+    run(&mut s, "solid.split_face", json!({"faces": [[40, 19, 2.5]], "plane": {"origin": [40, 15, 0], "normal": [0, 1, 0]}}));
+    let plane = front_plane(&mut s);
+    datum_on(&mut s, plane, [20.0, 2.0, 0.0]);
+    run(&mut s, "annotation.frame.add", on_model(plane, &json!({"face": [13, 10, 2.5]}), "position", true));
+    let (_, _, text) = pmi_written(&mut s, json!({}));
+    let file = p21::parse(&text).unwrap();
+    // The file's faces by the radius of their cylinder, 0 for a flat one.
+    let faces = |radius: f64| -> Vec<u64> {
+        let of = |e: &p21::Entity| {
+            let surface = file.get(e.params()[2].as_ref_id().unwrap()).unwrap();
+            if surface.name() == "PLANE" { 0.0 } else { surface.params()[2].as_f64().unwrap() }
+        };
+        file.entities.iter().filter(|(_, e)| e.name() == "ADVANCED_FACE" && (of(e) - radius).abs() < 1e-9).map(|(id, _)| *id).collect()
+    };
+    let (hole, split, fillet, flat) = (faces(3.0), faces(4.0), faces(2.0), faces(0.0)[0]);
+    assert_eq!((hole.len(), fillet.len()), (1, 1));
+    assert!(split.len() > 1);
+    let edge = *file.entities.iter().find(|(_, e)| e.name() == "EDGE_CURVE").unwrap().0;
+    let usage = text.lines().find(|l| l.contains("GEOMETRIC_ITEM_SPECIFIC_USAGE(") && l.ends_with(&format!(",#{});", hole[0]))).unwrap();
+    let (head, _) = usage.split_once('=').unwrap();
+    let (body, _) = usage[head.len()..].rsplit_once(',').unwrap();
+    let on = |items: &[u64]| {
+        let lines: Vec<String> = (90_000..).zip(items).map(|(id, item)| format!("#{id}{body},#{item});")).collect();
+        pmi_of(&text.replace(usage, &lines.join("\n")), "not-one-hole")
+    };
+    let both: Vec<u64> = split.iter().chain(&hole).copied().collect();
+    let part = format!("it is on 1 of the {} faces of its hole or boss, not on the whole of it", split.len());
+    for (what, items, why) in [
+        ("a flat face", vec![flat], "it is on no whole round hole or boss"),
+        ("a fillet", fillet, "it is on no whole round hole or boss"),
+        ("two holes", both, "it is on 2 holes or bosses, not on one"),
+        ("part of a wall", vec![split[0]], part.as_str()),
+        ("a hole and a flat face", vec![hole[0], flat], "it is on a hole or boss and on 1 more of the body's faces"),
+        ("an edge", vec![edge], "not on the faces of a hole or boss"),
+    ] {
+        let (s, pmi) = on(&items);
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(1), Some(0)), "{what}: {pmi}");
+        let [line] = pmi["not_read"].as_array().unwrap().as_slice() else { panic!("{what}: {pmi}") };
+        assert!(line.as_str().is_some_and(|l| l.starts_with("tolerance `") && l.contains(why)), "{what}: {line}");
+        assert!(s.doc.annotations.groups.is_empty(), "{what}");
+    }
+    let backwards: Vec<u64> = split.iter().rev().copied().collect();
+    let (s, pmi) = on(&backwards);
+    assert_eq!((pmi["tolerances"].as_u64(), pmi.get("not_read"), s.doc.annotations.groups.len()), (Some(1), None, 1), "{pmi}");
 }
 
 /// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the

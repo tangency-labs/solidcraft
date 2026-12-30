@@ -48,7 +48,7 @@ Datum letters belong to a component, so two components can each have a datum A. 
 
 The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
 
-[samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a ⌀ position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
+[samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with a ⌀10 mm hole through it, datums A and B, flatness, perpendicularity, a ⌀ position Ⓜ on the hole and circular runout, as the writer writes it today (a test keeps it current).
 
 ## Reading it back
 
@@ -63,6 +63,7 @@ What comes in:
 | `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`); the same letters again on that face or edge are the same datum |
 | `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
 | A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+| A position, coaxiality or concentricity tolerance on all the cylinder faces of one whole round hole or boss, and on nothing else | that frame on the axis of the hole or boss, as one added by hand on its wall. On several holes, on part of one, on other faces or on an edge it is listed in `not_read`, with which of these it is |
 
 A tolerance comes in as the file has it or not at all: without one of its conditions it would ask for something else. When a frame holds a condition SolidCraft can't keep yet, the frame is left out, and its line in `not_read` gives its name and the condition:
 

@@ -453,6 +453,16 @@ impl Annotations {
         })
     }
 
+    /// The axis of the one hole or boss whose wall is `faces`, in component `component`, its leader
+    /// ending at `at`: that of the group which has it, or of a new one with id `id`.
+    pub fn axis_of(&mut self, (component, id): (u64, u64), faces: Vec<ModelFace>, at: Vec3) -> ModelControls {
+        let group = self.group_of(component, &faces).map(|g| g.id).unwrap_or_else(|| {
+            self.groups.push(ModelGroup { id, component, members: vec![GroupMember { id: 1, faces }], size: None });
+            id
+        });
+        ModelControls::Group { id: group, of: GroupOf::Axis, at }
+    }
+
     /// The groups a frame or a datum feature is on.
     fn groups_used(&self) -> BTreeSet<u64> {
         let on = |p: &AnnotationPlane| {
@@ -847,11 +857,7 @@ impl Document {
                     _ => None,
                 };
                 let Some(at) = at else { return controls };
-                let group = annotations.group_of(component, &faces).map(|g| g.id).unwrap_or_else(|| {
-                    annotations.groups.push(ModelGroup { id, component, members: vec![GroupMember { id: 1, faces }], size: None });
-                    id
-                });
-                ModelControls::Group { id: group, of: GroupOf::Axis, at }
+                annotations.axis_of((component, id), faces, at)
             }
             _ => controls,
         }
