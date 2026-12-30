@@ -626,3 +626,153 @@ fn edit_feature_of_a_reversed_axis_shows_reverse_direction() {
     assert!(h.app.dialog.is_none(), "OK closes the editor");
     assert_eq!(h.app.session.doc.feature(spine).unwrap().kind, saved, "an unchanged OK keeps the axis as saved");
 }
+
+/// #42266: a double-click on a plane's facing arrow in the view is the Reverse normal tick: the
+/// tick, the arrow and OK follow it, a second one turns it back, and the offset plane built on
+/// the plane goes to the other side.
+#[test]
+fn double_clicking_a_planes_arrow_reverses_it_as_reverse_normal_does() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"Datum","offset":10,"name":"Upper"})).unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let arrow_z = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        crate::canvas::normal_arrows(&h.app, d).iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>()
+    };
+    assert_eq!(arrow_z(&h), [1]);
+    assert!(crate::scenario::handle_at("reverse_arrow").is_some(), "the arrow is in the view");
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().reverse, "Reverse normal is ticked");
+    assert_eq!(arrow_z(&h), [-1], "the arrow turns over");
+    // A pause between double-clicks, as a person makes: four clicks in a row are no two doubles.
+    h.frames(40);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "a second double-click unticks it");
+    assert_eq!(arrow_z(&h), [1]);
+    h.frames(40);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().reverse);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    assert_eq!(h.app.session.doc.feature(datum).unwrap().id, datum, "the same feature");
+    assert!(plane_of(&h, "Datum").normal().dist(Vec3::new(0.0, 0.0, -1.0)) < 1e-9, "{:?}", plane_of(&h, "Datum"));
+    assert!((plane_of(&h, "Upper").origin.z + 5.0).abs() < 1e-6, "the offset plane goes below: {:?}", plane_of(&h, "Upper"));
+}
+
+/// #42266: with a second view tiled beside the first, both views draw the plane's facing arrow,
+/// each as a widget of its own: a double-click on the focused view's arrow reverses the plane
+/// once, and a second one turns it back. Sharing one widget, both arrows took the double-click
+/// and their two reversals cancelled out.
+#[test]
+fn a_double_click_on_a_planes_arrow_reverses_it_once_with_views_side_by_side() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("tab.view.open", json!({"kind": "model"})).unwrap();
+    crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide);
+    h.settle();
+    assert_eq!(h.app.viewport.cards.len(), 1, "the other view is a card beside the focused one");
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    assert!(crate::scenario::handle_at("reverse_arrow").is_some(), "the arrow is in the focused view");
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().reverse, "one double-click reverses the plane once");
+    h.frames(40);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "a second one turns it back");
+}
+
+/// #42266: a single click on the facing arrow neither reverses the plane nor picks what lies
+/// behind it. Pointing at the arrow, and only there, gives a pointing hand.
+#[test]
+fn a_single_click_on_a_planes_arrow_neither_reverses_nor_picks_and_pointing_shows_a_hand() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let inputs = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let before = inputs(&h);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}})).unwrap();
+    h.frames(30);
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "one click does not reverse");
+    assert_eq!(inputs(&h), before, "nor picks what is behind the arrow");
+    h.step(&json!({"move": [5, 5]})).unwrap();
+    h.frames(3);
+    assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand, "no hand away from the arrow");
+    h.step(&json!({"move": {"handle": "reverse_arrow"}})).unwrap();
+    h.frames(6);
+    assert_eq!(h.output.cursor_icon, egui::CursorIcon::PointingHand, "a pointing hand on the arrow");
+}
+
+/// #42266: Offset Plane's Distance arrow still drags beside the facing arrow, and dragging it
+/// does not reverse the plane.
+#[test]
+fn the_offset_planes_distance_arrow_still_drags_beside_its_facing_arrow() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let offset = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::OffsetPlane { offset } => offset.clone(),
+        other => panic!("{other:?}"),
+    };
+    let before = offset(&h);
+    let (Some(tip), Some(facing)) = (crate::scenario::handle_at("arrow"), crate::scenario::handle_at("reverse_arrow")) else {
+        panic!("both arrows: {:?} {:?}", crate::scenario::handle_at("arrow"), crate::scenario::handle_at("reverse_arrow"));
+    };
+    assert!(tip.distance(facing) > 20.0, "the two arrows stand apart: {tip:?} {facing:?}");
+    h.step(&json!({"drag": [[tip.x, tip.y], [tip.x, tip.y - 60.0]], "steps": 6})).unwrap();
+    h.frames(4);
+    assert_ne!(offset(&h), before, "the Distance arrow drags");
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "and does not reverse the plane");
+}
+
+/// #42266: a double-click on an axis's arrow, at the head of its preview line, is the Reverse
+/// direction tick, and OK saves the axis reversed.
+#[test]
+fn double_clicking_an_axiss_arrow_reverses_it_as_reverse_direction_does() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let spine = h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,0,20]},"name":"Spine"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.edit_feature(spine);
+    h.settle();
+    h.frames(30);
+    previewed(&mut h);
+    let arrow_z = |h: &mut crate::scenario::Harness| {
+        let d = h.app.dialog.take().unwrap();
+        let arrows = crate::canvas::normal_arrows(&h.app, &d);
+        h.app.dialog = Some(d);
+        arrows.iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>()
+    };
+    assert_eq!(arrow_z(&mut h), [1]);
+    h.step(&json!({"click": {"handle": "reverse_arrow"}, "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().unwrap().reverse, "Reverse direction is ticked");
+    previewed(&mut h);
+    assert_eq!(arrow_z(&mut h), [-1], "the preview's arrow points the other way");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    let kind = &h.app.session.doc.feature(spine).unwrap().kind;
+    assert!(matches!(kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { reverse: true, .. }), "{kind:?}");
+}
