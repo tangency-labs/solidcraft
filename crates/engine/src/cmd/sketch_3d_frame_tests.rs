@@ -4147,7 +4147,7 @@ fn a_3d_spline_takes_turns_and_resets_its_tangent_handles() {
     assert!(line.fit[1].x.abs() < 1e-6 && line.fit[1].y.abs() < 1e-6 && line.fit[1].z.abs() > 1.0, "{:?}", line.fit);
     assert_eq!(held.fit, plain.fit, "a constraint on a handle turns it and leaves the points");
     let leaves = held.pts[1] - held.pts[0];
-    assert!(leaves.x.hypot(leaves.y) < 0.1 * leaves.z.abs(), "the curve leaves the plane squarely: {leaves:?}");
+    assert!(leaves.x.det_hypot(leaves.y) < 0.1 * leaves.z.abs(), "the curve leaves the plane squarely: {leaves:?}");
 
     run(&mut s, "sketch.spline.reset_handles", json!({"curve":spline}));
     assert_eq!(stored_wire(&s, sketch, &spline), plain, "the spline through its points is back");
