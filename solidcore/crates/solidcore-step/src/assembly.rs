@@ -518,6 +518,9 @@ pub struct Assembly<'t> {
     /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
     /// read as the segment between the vertices, as a line edge is.
     pub(crate) straight_splines_between_vertices: usize,
+    /// Straight B-spline edges that turn back on their line, read as the segment between their
+    /// vertices.
+    pub(crate) straight_splines_turned_back: usize,
     /// Splines that stop short of a vertex, carried on straight to it: each one's EDGE_CURVE and
     /// the gap closed (mm).
     pub(crate) carried: Vec<(u64, f64)>,
@@ -603,6 +606,7 @@ impl<'t> Assembly<'t> {
             sense_mismatches: 0,
             lines_between_vertices: 0,
             straight_splines_between_vertices: 0,
+            straight_splines_turned_back: 0,
             carried: Vec::new(),
             curves_rebuilt: 0,
             chords_rounded: Vec::new(),
@@ -1757,6 +1761,12 @@ impl<'t> Assembly<'t> {
                 self.straight_splines_between_vertices
             ));
         }
+        if self.straight_splines_turned_back > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges that turn back on themselves read as the segment between their vertices",
+                self.straight_splines_turned_back
+            ));
+        }
         notes.extend(crate::topology::carried_note(&self.carried));
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
@@ -1820,6 +1830,12 @@ impl<'t> Assembly<'t> {
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
                 self.tol
             ));
+        }
+        // A closed spline has an outside as a sphere does. Settle it before making faces
+        // ahead: completing it adds a seam edge and can reuse a boundary's pole vertex.
+        let spline_outsides = self.complete_spline_outsides(&shells)?;
+        if spline_outsides > 0 {
+            notes.push(format!("{spline_outsides} faces on closed spline surfaces given their outside seams"));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());

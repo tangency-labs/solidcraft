@@ -860,9 +860,7 @@ fn lines_on(s: &Session, d: &Drawing, answer: &SheetView, sheet: u64, view: u64,
     let prefer_hidden = pick == LineFor::Dimension && entry.view.cut.is_none();
     let hidden = if prefer_hidden {
         // A dashed model stroke has one continuous path, including its gaps.
-        let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
-        let dashed = pickable.filter(|(_, item)| matches!(item, Item::Stroke { pattern: Some(_), .. }));
-        nearest_indexed_stroke(dashed, point, band_mm)
+        owners.nearest_matching(&group.items, point, band_mm, |item| matches!(item, Item::Stroke { pattern: Some(_), .. }))
     } else {
         None
     };
@@ -2028,12 +2026,19 @@ impl Owners {
     /// The tree only rules out runs of strokes. Measure the remaining pieces exactly as in a
     /// scan, resolving ties by paint order even when the tree visits a later run first.
     fn nearest(&self, items: &[Item], point: Vec2, band: f64) -> Option<(usize, f64)> {
+        self.nearest_matching(items, point, band, |_| true)
+    }
+
+    /// A dashed stroke is still pickable across a gap. The same boxes and paint-order
+    /// tie break apply when a dimension prefers hidden edges.
+    fn nearest_matching(&self, items: &[Item], point: Vec2, band: f64, accept: impl Fn(&Item) -> bool) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
         self.pick_runs(items, point, band, |first, count| {
             let Some(rest) = items.get(first..) else { return };
             let pickable = rest.iter().take(count).enumerate().filter_map(|(i, item)| {
                 let at = first + i;
-                self.items.get(at)?.as_ref().map(|_| (at, item))
+                self.items.get(at)?.as_ref()?;
+                accept(item).then_some((at, item))
             });
             if let Some((at, d)) = nearest_indexed_stroke(pickable, point, band)
                 && best.is_none_or(|(before, near)| d < near || (d == near && at > before))
@@ -2215,6 +2220,7 @@ impl Annotation {
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    show_units: bool,
     /// The second unit its dimensions' lengths show (#22084).
     alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
@@ -2232,6 +2238,7 @@ impl Lettering {
         Lettering {
             units: units.to_string(),
             length_format: d.length_format,
+            show_units: d.show_units,
             alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
             language: d.language.clone(),
