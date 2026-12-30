@@ -4,10 +4,12 @@
 //! points or an existing plane/planar face), a secondary direction (2 points or an axis/edge),
 //! and an explicit origin (projected onto the primary plane), then preview the rigid (`det = +1`)
 //! alignment with 3D source/target axis triads and RMS/max absolute fit residuals before applying
-//! in one undo step. Or it aligns by pairs of matching points ([`crate::dialogs_scan_pairs`]).
+//! in one undo step. Or it aligns by pairs of matching points ([`crate::dialogs_scan_pairs`]), or
+//! by the closest fit to a scan nearby ([`crate::dialogs_scan_fit`]).
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -34,6 +36,22 @@ const PLANE_PICKS: crate::selection::Accept = CLOUD_POINTS | VERTICES | PLANES |
 const DIR_PICKS: crate::selection::Accept = CLOUD_POINTS | VERTICES | AXES | EDGES | CONSTRUCTION_POINTS | POINTS | SNAP_POINTS;
 const ORIGIN_PICKS: crate::selection::Accept = CLOUD_POINTS | VERTICES | ORIGIN | CONSTRUCTION_POINTS | POINTS | SNAP_POINTS;
 
+/// How the window aligns, in the order it offers them.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Method {
+    /// By a plane, a direction and an origin.
+    #[default]
+    Datums,
+    /// By pairs of matching points (#14354).
+    Pairs,
+    /// By the closest fit to a mesh or cloud nearby (#14355).
+    Fit,
+}
+
+impl Method {
+    const ALL: [Method; 3] = [Method::Datums, Method::Pairs, Method::Fit];
+}
+
 /// Dialog state for `scan.align`.
 #[derive(Clone, Debug)]
 pub struct ScanAlignForm {
@@ -47,12 +65,14 @@ pub struct ScanAlignForm {
     pub flip_direction: bool,
     /// Occurrences selected in mesh mode, retained when a point cloud is active.
     mesh_draft: Option<SelInput>,
-    /// Align by pairs of matching points instead of plane, direction and origin (#14354).
-    pub by_pairs: bool,
+    /// How to align.
+    pub method: Method,
     /// The pairs picked so far.
     pub(crate) pairs: crate::dialogs_scan_pairs::PairDraft,
-    /// The pick boxes of the way to align that is not chosen, with their picks.
-    pub(crate) other_inputs: Vec<SelInput>,
+    /// What is typed for the closest fit.
+    pub(crate) fit: crate::dialogs_scan_fit::FitDraft,
+    /// The pick boxes of the ways to align that are not chosen, with their picks.
+    pub(crate) stowed: BTreeMap<Method, Vec<SelInput>>,
     /// Cached non-mutating preview result keyed by `(doc_revision, input_hash)`.
     pub cached: Option<(u64, Result<ScanAlignResult, String>)>,
 }
@@ -83,14 +103,14 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
     }
 }
 
-/// Align the other way, with the picks made for it before.
-fn switch_method(d: &mut Dialog) {
+/// Align another way, with the picks made for it before.
+fn switch_method(d: &mut Dialog, method: Method) {
     let first = usize::from(has_mesh_input(d));
     let Kind::ScanAlign(form) = &mut d.kind else { return };
     let shown = d.inputs.split_off(first.min(d.inputs.len()));
-    d.inputs.append(&mut form.other_inputs);
-    form.other_inputs = shown;
-    form.by_pairs = !form.by_pairs;
+    d.inputs.extend(form.stowed.remove(&method).unwrap_or_default());
+    form.stowed.insert(form.method, shown);
+    form.method = method;
     d.active = d.inputs.iter().position(|i| i.items.is_empty()).unwrap_or(d.inputs.len().saturating_sub(1));
     d.error = None;
     d.pick_refused = None;
@@ -132,9 +152,10 @@ fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
         flip_normal: false,
         flip_direction: false,
         mesh_draft: None,
-        by_pairs: false,
+        method: Method::Datums,
         pairs: Default::default(),
-        other_inputs: crate::dialogs_scan_pairs::inputs(),
+        fit: Default::default(),
+        stowed: BTreeMap::from([(Method::Pairs, crate::dialogs_scan_pairs::inputs()), (Method::Fit, crate::dialogs_scan_fit::inputs())]),
         cached: None,
     };
     let mut inputs = Vec::with_capacity(4);
@@ -208,9 +229,16 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
         }
         p["paths"] = json!(paths);
     }
-    if form.by_pairs {
-        crate::dialogs_scan_pairs::params(app, d, form, &mut p)?;
-        return Ok(p);
+    match form.method {
+        Method::Datums => {}
+        Method::Pairs => {
+            crate::dialogs_scan_pairs::params(app, d, form, &mut p)?;
+            return Ok(p);
+        }
+        Method::Fit => {
+            crate::dialogs_scan_fit::params(app, d, form, &mut p)?;
+            return Ok(p);
+        }
     }
 
     p["flip_normal"] = json!(form.flip_normal);
@@ -281,20 +309,33 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
 
 /// Command tuple for OK / occurrence live preview.
 pub(crate) fn command(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Result<(&'static str, Value), String> {
+    if form.method == Method::Fit {
+        // A search is never begun by OK or a preview: they take what Fit found.
+        let key = cache_key(app, d, form);
+        let sol = match form.cached.as_ref().filter(|(cached, _)| *cached == key) {
+            Some((_, found)) => found.clone()?,
+            None => evaluate_preview(app, d, form)?,
+        };
+        if let Some(why) = crate::dialogs_scan_fit::no_place(&sol) {
+            return Err(why);
+        }
+    }
     let p = build_params(app, d, form, false)?;
     Ok(("scan.align", p))
 }
 
-fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
+pub(crate) fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
     let mut h = DefaultHasher::new();
     app.session.revision.hash(&mut h);
     form.target_cloud.hash(&mut h);
     form.target_frame.hash(&mut h);
     form.flip_normal.hash(&mut h);
     form.flip_direction.hash(&mut h);
-    form.by_pairs.hash(&mut h);
-    if form.by_pairs {
-        crate::dialogs_scan_pairs::key(d, &form.pairs).hash(&mut h);
+    form.method.hash(&mut h);
+    match form.method {
+        Method::Datums => {}
+        Method::Pairs => crate::dialogs_scan_pairs::key(d, &form.pairs).hash(&mut h),
+        Method::Fit => crate::dialogs_scan_fit::key(&form.fit).hash(&mut h),
     }
     for inp in &d.inputs {
         inp.items.len().hash(&mut h);
@@ -308,7 +349,19 @@ fn cache_key(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> u64 {
 /// Compute (or return cached) non-mutating alignment preview solution.
 fn evaluate_preview(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Result<ScanAlignResult, String> {
     let params = build_params(app, d, form, true)?;
+    if form.method == Method::Fit {
+        return crate::dialogs_scan_fit::found(app, &params);
+    }
     solidcraft_engine::preview_scan_align(&app.session, &params).map_err(|e| e.to_string())
+}
+
+/// Whether the view shows the scan where it is, because a place on it is being picked.
+pub(crate) fn shows_in_place(d: &Dialog, form: &ScanAlignForm) -> bool {
+    match form.method {
+        Method::Datums => false,
+        Method::Pairs => crate::dialogs_scan_pairs::picking(d, form),
+        Method::Fit => crate::dialogs_scan_fit::picking(d),
+    }
 }
 
 /// Live preview composed placement matrix for a point cloud while the `ScanAlign` dialog is open,
@@ -316,7 +369,7 @@ fn evaluate_preview(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Result<
 pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: ObjectId) -> Option<Mat> {
     let d = app.dialog.as_ref()?;
     let Kind::ScanAlign(form) = &d.kind else { return None };
-    if form.target_cloud != Some(cloud_id) || crate::dialogs_scan_pairs::picking(d, form) {
+    if form.target_cloud != Some(cloud_id) || shows_in_place(d, form) {
         return None;
     }
     let key = cache_key(app, d, form);
@@ -329,6 +382,10 @@ pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: ObjectId) -> Opt
         owned_res = evaluate_preview(app, d, form);
         owned_res.as_ref().ok()?
     };
+    // A search that found no single place leaves the scan where it is.
+    if crate::dialogs_scan_fit::no_place(sol).is_some() {
+        return None;
+    }
     sol.composed_transform
 }
 
@@ -367,19 +424,25 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         switched_cloud = Some(form_box.target_cloud.is_some());
     }
 
-    // 2. How to align: a datum frame, or pairs of matching points.
-    let mut method = usize::from(form_box.by_pairs);
+    // 2. How to align: a datum frame, pairs of matching points, or the closest fit.
+    let mut method = Method::ALL.iter().position(|m| *m == form_box.method).unwrap_or(0);
     host.show([Field::choice(
         "scan_align_method",
         tr!("scan_align.method_label"),
         &mut method,
-        &[tr!("scan_align.method_datums"), tr!("scan_align.method_pairs")],
+        &[tr!("scan_align.method_datums"), tr!("scan_align.method_pairs"), tr!("scan_align.method_fit")],
     )
-    .reveals(&[crate::dialogs_scan_pairs::SCAN_POINT, crate::dialogs_scan_pairs::FIXED_POINT])
+    .reveals(&[
+        crate::dialogs_scan_pairs::SCAN_POINT,
+        crate::dialogs_scan_pairs::FIXED_POINT,
+        crate::dialogs_scan_fit::REFERENCE,
+        crate::dialogs_scan_fit::NEAR,
+        crate::dialogs_scan_fit::NOT_NEAR,
+    ])
     .with_help(tr!("scan_align.method_tip"))]);
-    let switched_method = (method == 1) != form_box.by_pairs;
+    let switched_method = Method::ALL.get(method).copied().filter(|m| *m != form_box.method);
 
-    if !form_box.by_pairs {
+    if form_box.method == Method::Datums {
         datum_fields(host, app, form_box);
     }
 
@@ -388,8 +451,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
         sync_inputs(d, has_cloud);
         crate::dialogs_scan_pairs::forget(d);
     }
-    if switched_method {
-        switch_method(d);
+    if let Some(method) = switched_method {
+        switch_method(d, method);
         host.request_repaint();
         return;
     }
@@ -398,12 +461,14 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
         host.show([Field::warning("shared_warning", tr!("scan_align.shared_warning"))]);
     }
-    if form_box.by_pairs {
-        crate::dialogs_scan_pairs::fields(host, app, d);
-        return;
+    match form_box.method {
+        Method::Datums => {
+            refresh_preview(app, d);
+            datum_outcome(host, app, d);
+        }
+        Method::Pairs => crate::dialogs_scan_pairs::fields(host, app, d),
+        Method::Fit => crate::dialogs_scan_fit::fields(host, app, d),
     }
-    refresh_preview(app, d);
-    datum_outcome(host, app, d);
 }
 
 /// Work out the preview again when anything it hangs on changed.
@@ -511,15 +576,34 @@ fn draw_pair(painter: &egui::Painter, proj: &Proj, mark: &crate::dialogs_scan_pa
     }
 }
 
+/// Mark a place to go by or to leave out: a dot, and how far round it the scan counts or not.
+fn draw_place(painter: &egui::Painter, proj: &Proj, mark: &crate::dialogs_scan_fit::Mark, t: &Tokens) {
+    let color = if mark.left_out { t.warning } else { t.accent };
+    let (right, _, _) = proj.cam.basis();
+    let on_screen = |p: Vec3| proj.to_screen(p).filter(|p| p.x.is_finite() && p.y.is_finite());
+    let (Some(at), Some(rim)) = (on_screen(mark.at), on_screen(mark.at + right * mark.radius)) else { return };
+    painter.circle(at, 3.5, color, Stroke::new(1.25, t.text));
+    painter.circle(at, (rim - at).length(), color.gamma_multiply(0.12), Stroke::new(1.5, color));
+}
+
 /// Draw 3D datum triads (source and target frames) and off-plane origin projection on the canvas.
 pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
     let Kind::ScanAlign(form) = &d.kind else { return };
     let t = Tokens::get();
-    if form.by_pairs {
-        for mark in crate::dialogs_scan_pairs::marks(app, d, form) {
-            draw_pair(painter, proj, &mark, &t);
+    match form.method {
+        Method::Datums => {}
+        Method::Pairs => {
+            for mark in crate::dialogs_scan_pairs::marks(app, d, form) {
+                draw_pair(painter, proj, &mark, &t);
+            }
+            return;
         }
-        return;
+        Method::Fit => {
+            for mark in crate::dialogs_scan_fit::marks(app, d, form) {
+                draw_place(painter, proj, &mark, &t);
+            }
+            return;
+        }
     }
     let Some((_, Ok(sol))) = form.cached.as_ref() else { return };
     let (Some(source), Some(target), Some(origin)) = (&sol.source_frame, &sol.target_frame, &sol.origin) else { return };
@@ -760,7 +844,7 @@ end_header
 
         h.app.start("scan.align");
         h.frames(2);
-        switch_method(h.app.dialog.as_mut().unwrap());
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Pairs);
         h.frames(3);
         let click = |h: &mut Harness, p: [f64; 3]| {
             h.step(&json!({"click": {"world": p}})).unwrap();
@@ -836,7 +920,7 @@ end_header
         let body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
         h.app.start("scan.align");
         h.frames(2);
-        switch_method(h.app.dialog.as_mut().unwrap());
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Pairs);
         h.frames(2);
         for (index, at) in [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 24.0, 0.0]].into_iter().enumerate() {
             let point = h.app.session.doc.point_clouds[0].world_point(index).unwrap();
@@ -871,7 +955,7 @@ end_header
         let (cloud, dir) = insert_tilted_cloud(&mut h);
         let (fixed, other_dir) = insert_tilted_cloud(&mut h);
         h.app.dialog = Some(start_for_cloud(&h.app.session, cloud));
-        switch_method(h.app.dialog.as_mut().unwrap());
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Pairs);
         h.frames(2);
         let turned = json!({"cloud": fixed, "matrix": [0, -1, 0, 60, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]});
         h.app.run("pointcloud.edit", turned).unwrap();
@@ -916,7 +1000,7 @@ end_header
         let s = &h.app.session;
         let mut d = build_dialog(None);
         d.inputs[0].items = vec![Sel::Occurrence { path: vec![first, child] }];
-        switch_method(&mut d);
+        switch_method(&mut d, Method::Pairs);
         let corner_of = |path: &[u64]| {
             let world = crate::open_meshing::session_world(s);
             let on = |b: &&solidcraft_engine::doc::ModelBody| crate::dialogs::body_placement_path(s, &b.name).unwrap_or_default() == path;
@@ -932,6 +1016,193 @@ end_header
         let (scan, fixed) = (crate::dialogs_scan_pairs::SCAN_POINT, crate::dialogs_scan_pairs::FIXED_POINT);
         assert_eq!([&here, &copy, &stays].map(|x| refused(scan, x)), [None, Some("scan_align.err_not_on_scan"), Some("scan_align.err_not_on_scan")]);
         assert_eq!([&here, &copy, &stays].map(|x| refused(fixed, x)), [Some("scan_align.err_on_scan"), Some("scan_align.err_on_scan"), None]);
+    }
+
+    /// Two boxes on each other as a mesh, and a scan of them that lies 1.2° and up to 2 mm off.
+    /// The mesh's name, the scan and where its first and last points belong.
+    fn insert_part_and_scan(h: &mut Harness) -> (String, ObjectId, [Vec3; 2]) {
+        let mut stl = String::from("solid part\n");
+        let mut home = Vec::new();
+        for [lo, hi] in [[[0.0, 0.0, 0.0], [60.0, 40.0, 12.0]], [[0.0, 0.0, 12.0], [20.0, 30.0, 20.0]]] {
+            let (a, b) = (arr_vec(lo), arr_vec(hi));
+            let (x, y, z) = (Vec3::new(b.x - a.x, 0.0, 0.0), Vec3::new(0.0, b.y - a.y, 0.0), Vec3::new(0.0, 0.0, b.z - a.z));
+            for [at, u, v] in [[a, x, y], [a, y, z], [a, z, x], [b, -x, -y], [b, -y, -z], [b, -z, -x]] {
+                for t in [[at, at + u, at + u + v], [at, at + u + v, at + v]] {
+                    let rows: String = t.iter().map(|p| format!("vertex {} {} {}\n", p.x, p.y, p.z)).collect();
+                    stl += &format!("facet normal 0 0 0\nouter loop\n{rows}endloop\nendfacet\n");
+                }
+                for k in 0..100 {
+                    home.push(at + u * (((k / 10) as f64 + 0.45) / 10.0) + v * (((k % 10) as f64 + 0.55) / 10.0));
+                }
+            }
+        }
+        let dir = unique_tmp_dir("fit");
+        std::fs::write(dir.join("part.stl"), stl + "endsolid part\n").unwrap();
+        let (sin, cos) = 1.2_f64.to_radians().sin_cos();
+        let rows: String = home.iter().map(|p| format!("{} {} {}\n", p.x * cos - p.y * sin + 1.1, p.x * sin + p.y * cos - 0.6, p.z + 0.8)).collect();
+        let head = "property float x\nproperty float y\nproperty float z\nend_header\n";
+        std::fs::write(dir.join("scan.ply"), format!("ply\nformat ascii 1.0\nelement vertex {}\n{head}{rows}", home.len())).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": dir.join("part.stl").to_string_lossy(), "units": "mm"})).unwrap();
+        let ins = h.app.run("pointcloud.insert", json!({"path": dir.join("scan.ply").to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let mesh = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
+        (mesh, ObjectId::from_json(&ins["cloud"]).unwrap(), [home[0], home[home.len() - 1]])
+    }
+
+    fn press(h: &mut Harness, name: &str) {
+        h.step(&json!({"click": {"handle": name}})).unwrap();
+        h.frames(2);
+    }
+
+    fn fit_state(h: &Harness) -> &ScanAlignForm {
+        let Kind::ScanAlign(form) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected ScanAlign") };
+        form
+    }
+
+    /// Frames until the search beside the window has ended.
+    fn wait_for_fit(h: &mut Harness) {
+        for _ in 0..2000 {
+            h.frames(1);
+            if h.app.scan_fitting.is_none() && !fit_state(h).fit.running {
+                h.frames(2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the search did not end");
+    }
+
+    fn pick(h: &mut Harness, label: &str, sel: Sel) {
+        let mut d = h.app.dialog.take().unwrap();
+        d.active = d.inputs.iter().position(|i| i.label == label).unwrap();
+        d.pick(&h.app.session, sel);
+        h.app.dialog = Some(d);
+        h.frames(2);
+    }
+
+    /// #14355: a scan near its place is fitted to a mesh once Fit is pressed. Nothing moves before
+    /// OK, OK is one step, and a search that finds no single place can't be applied.
+    #[test]
+    fn a_scan_is_fitted_to_a_mesh_when_asked_and_moves_on_ok() {
+        let mut h = Harness::new();
+        let (mesh, cloud, home) = insert_part_and_scan(&mut h);
+        let before = h.app.session.doc.clone();
+        h.app.start("scan.align");
+        h.frames(2);
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Fit);
+        h.frames(2);
+        let answer = |h: &Harness| fit_state(h).cached.as_ref().unwrap().1.clone();
+        assert_eq!(answer(&h).unwrap_err(), tr!("scan_align.err_need_reference"));
+        // The scan lies on the mesh, right under the pointer: the click goes through it.
+        h.app.cam.target = Vec3::new(30.0, 20.0, 0.0);
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        h.app.cam.distance = 160.0;
+        let on_scan = h.app.session.doc.point_clouds[0].world_point(344).unwrap();
+        // What a click on the mesh needs is made beside the window.
+        for _ in 0..200 {
+            h.step(&json!({"click": {"world": [on_scan.x, on_scan.y, on_scan.z]}})).unwrap();
+            h.frames(2);
+            if !h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, [Sel::Body { name: mesh }], "refused: {:?}", d.pick_refused);
+        assert_eq!(answer(&h).unwrap_err(), tr!("scan_align.fit_press"), "it waits to be asked");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err() && preview_cloud_transform(&h.app, cloud).is_none());
+
+        press(&mut h, "scan_align_fit_start");
+        wait_for_fit(&mut h);
+        let sol = answer(&h).unwrap();
+        let info = sol.refine.as_ref().unwrap();
+        assert!(info.before.rms_mm > 0.5 && info.after.rms_mm < 1e-3, "{info:?}");
+        assert!(preview_cloud_transform(&h.app, cloud).is_some(), "the scan shows in its new place");
+        assert_eq!(h.app.session.doc, before, "nothing moves before OK");
+
+        // Other settings ask for a new search; the old ones find their answer again.
+        let set = |h: &mut Harness, text: &str| {
+            let Kind::ScanAlign(form) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected ScanAlign") };
+            form.fit.set_distance(text);
+            h.frames(2);
+        };
+        set(&mut h, "0.05 mm");
+        assert_eq!(answer(&h).unwrap_err(), tr!("scan_align.fit_press"));
+        press(&mut h, "scan_align_fit_start");
+        wait_for_fit(&mut h);
+        let sol = answer(&h).unwrap();
+        assert!(crate::dialogs_scan_fit::no_place(&sol).is_some(), "almost nothing lies so near: {:?}", sol.refine);
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err() && preview_cloud_transform(&h.app, cloud).is_none());
+
+        set(&mut h, "");
+        press(&mut h, "scan_align_fit_start");
+        wait_for_fit(&mut h);
+        let undo = h.app.session.undo.len();
+        let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!((cmds.len(), cmds[0].0.as_str()), (1, "scan.align"));
+        h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let scan = &h.app.session.doc.point_clouds[0];
+        for (i, at) in [(0, home[0]), (scan.points.len() - 1, home[1])] {
+            let got = scan.world_point(i).unwrap();
+            assert!(got.dist(at) < 2e-3, "{got:?} instead of {at:?}");
+        }
+    }
+
+    /// #14355: Stop, a change or another way to align calls a search off, and what it would have
+    /// found is not taken. A solid, or the scan itself, is no reference.
+    #[test]
+    fn a_fit_called_off_leaves_no_answer_and_a_solid_is_no_reference() {
+        let mut h = Harness::new();
+        let (mesh, cloud, _) = insert_part_and_scan(&mut h);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0]})).unwrap();
+        let solid = crate::open_meshing::session_world(&h.app.session).bodies.iter().find(|b| b.name != mesh).unwrap().name.clone();
+        h.app.start("scan.align");
+        h.frames(2);
+        if fit_state(&h).target_cloud.is_none() {
+            let Kind::ScanAlign(form) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected ScanAlign") };
+            form.target_cloud = Some(cloud);
+        }
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Fit);
+        h.frames(2);
+        let refused = |h: &Harness, sel: &Sel| {
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.active_input().unwrap().label, crate::dialogs_scan_fit::REFERENCE);
+            crate::dialogs_scan_pairs::refused(&h.app.session, d, fit_state(h), sel)
+        };
+        let own = Sel::PointCloudPoint { cloud, index: 0, point: h.app.session.doc.point_clouds[0].world_point(0).unwrap() };
+        assert_eq!(refused(&h, &Sel::Body { name: solid }), Some("scan_align.err_solid"));
+        assert_eq!(refused(&h, &own), Some("scan_align.err_on_scan"));
+        assert_eq!(refused(&h, &Sel::Body { name: mesh.clone() }), None);
+
+        pick(&mut h, crate::dialogs_scan_fit::REFERENCE, Sel::Body { name: mesh });
+        let ask = |h: &mut Harness, what: crate::dialogs_scan_fit::Ask| {
+            let Kind::ScanAlign(form) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected ScanAlign") };
+            form.fit.ask = Some(what);
+            let ctx = egui::Context::default();
+            crate::dialogs_scan_fit::tick(&mut h.app, &ctx);
+        };
+        let before = h.app.session.doc.clone();
+        ask(&mut h, crate::dialogs_scan_fit::Ask::Start);
+        assert!(h.app.scan_fitting.is_some());
+        ask(&mut h, crate::dialogs_scan_fit::Ask::Stop);
+        assert!(h.app.scan_fitting.is_none(), "stopped");
+        h.frames(3);
+        assert_eq!(fit_state(&h).cached.as_ref().unwrap().1.clone().unwrap_err(), tr!("scan_align.fit_press"));
+
+        ask(&mut h, crate::dialogs_scan_fit::Ask::Start);
+        assert!(h.app.scan_fitting.is_some());
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Pairs);
+        h.frames(1);
+        assert!(h.app.scan_fitting.is_none(), "another way to align");
+        switch_method(h.app.dialog.as_mut().unwrap(), Method::Fit);
+        h.frames(2);
+        ask(&mut h, crate::dialogs_scan_fit::Ask::Start);
+        h.app.dialog = None;
+        h.frames(1);
+        assert!(h.app.scan_fitting.is_none(), "closed");
+        assert_eq!(h.app.session.doc, before);
     }
 
     /// #32184: every pick of the dialog, for a cloud or for mesh parts, says on hover what it
@@ -952,8 +1223,11 @@ end_header
         explained(&meshes);
         explained(&build_dialog(Some(ObjectId::numbered(1))));
         let mut by_pairs = build_dialog(Some(ObjectId::numbered(1)));
-        switch_method(&mut by_pairs);
+        switch_method(&mut by_pairs, Method::Pairs);
         assert_eq!(by_pairs.inputs.len(), 2);
+        explained(&by_pairs);
+        switch_method(&mut by_pairs, Method::Fit);
+        assert_eq!(by_pairs.inputs.len(), 3);
         explained(&by_pairs);
         sync_inputs(&mut meshes, true);
         sync_inputs(&mut meshes, false);

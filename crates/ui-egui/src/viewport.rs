@@ -9130,7 +9130,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut best_cloud = Near::new(all);
     let cloud_max = if through || wireframe { None } else { hidden_from.map(|t| t + slack) };
     for raw_cloud in solidcraft_engine::view::shown_point_clouds(s) {
-        if raw_cloud.is_empty() {
+        if raw_cloud.is_empty() || crate::dialogs_scan_fit::lets_through(app, raw_cloud.id) {
             continue;
         }
         let index = app.viewport.cloud_pick_index.of(raw_cloud.points.values());

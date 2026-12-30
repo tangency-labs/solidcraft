@@ -271,6 +271,61 @@ The command takes the same pairs, in mm:
 It answers with `rms_mm`, `max_mm`, each pair's `distance_mm` and `rms_without_mm`, the numbers of
 the pairs to `check` (here 3, which is 1 mm off), and the move.
 
+### By the closest fit
+
+**Align By** › **Closest fit** moves a scan that is already near its place closer to a mesh or
+another point cloud. Bring it near first, with Move, a plane, or pairs of points. Then pick what to
+**Fit to** and press **Fit**; clicks go through the scan to what lies under it. The window goes on
+working meanwhile; **Stop**, closing the window or changing anything calls the search off. The scan
+is shown in its new place, and nothing moves until OK.
+
+Each step takes samples of the scan, pairs each one with the nearest place on the reference, and
+turns and shifts the scan so that the squared distances of the pairs are least. This repeats until
+the scan hardly moves. It is never resized or mirrored.
+
+**Options** hold two settings that seldom need a change:
+
+- **Largest distance** is how far away a pair may be (5% of the scan's size unless set). It should
+  be larger than the scan is off now, and smaller than the distance to things that don't belong.
+- **Farthest left out** is the share of the samples that each step ignores because they are
+  farthest away (10% unless set): noise, dents, or areas that only one of the two shows.
+
+**Use only near** and **Leave out near** keep to places on the scan, or keep a fixture or the
+table out. **Radius** says how far round each place counts; the view shows it.
+
+The window says how well the scan fits before and after, over the same samples. A sample with no
+reference near it counts as the largest distance, so losing samples never looks like a better fit.
+It also says why the search ended:
+
+- **Settled:** another step would hardly move the scan.
+- **Still moving:** it reached the most steps allowed. Choose OK and fit again from there.
+- **Too few samples near the reference** (less than 10%), or **the scan can slide or turn** along
+  it, like one flat side on another: nothing is moved.
+
+Limits to know:
+
+- This is the best fit *near where the scan was*. It doesn't look for a better one elsewhere, so a
+  scan that starts far off, or half a turn round, settles in a wrong place with a small distance.
+- The best fit over the whole scan can move a plane or point you aligned before.
+- Against a mesh, places between its corners count. Against a cloud only its points do, so the
+  place found is about as good as part of the distance between them.
+- A solid can't be the reference here, because its display mesh would only be close to its exact
+  faces. Align to a solid by a plane or by pairs of points.
+
+The command does the same without a window, in mm:
+
+```json
+{"command": "scan.align", "params": {"cloud": "scan", "preview": true, "refine": {
+  "mesh": "Housing", "max_distance": 3, "leave_out": 0.15,
+  "not_near": [[62, 20, 7]], "radius": 15, "samples": 20000, "max_steps": 200}}}
+```
+
+It answers with `refine`: `stopped` (`settled`, `step_limit`, `little_overlap` or `undetermined`),
+`steps`, `samples`, how many were `used`, and `matched`, `rms_mm` and `median_mm` `before` and
+`after`. Without `preview` it moves the scan in one step, and refuses with the reason when no place
+was found. The same input always gives the same answer. The scan is sampled at every n-th point, or
+evenly over a mesh, 5,000 samples unless set; its own points are never changed.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of

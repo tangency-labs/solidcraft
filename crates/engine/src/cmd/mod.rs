@@ -420,6 +420,7 @@ mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
 pub(crate) mod scan_align;
+pub(crate) mod scan_refine;
 mod script;
 mod section;
 mod selection;

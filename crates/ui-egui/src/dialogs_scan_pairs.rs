@@ -20,7 +20,7 @@ use solidcraft_ui_intent::form::Readout;
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_scan_align::{ScanAlignForm, occurrence_paths, sel_point};
+use crate::dialogs_scan_align::{Method, ScanAlignForm, occurrence_paths, sel_point};
 use crate::selection::{Accept, CLOUD_POINTS, CONSTRUCTION_POINTS, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
 use crate::tool_form::{Accessory, Control, Field};
 
@@ -150,7 +150,7 @@ fn pairs(d: &Dialog, draft: &PairDraft) -> Vec<Pair> {
 /// Whether the pair in the boxes still lacks a point, or its point on the scan is asked for again:
 /// the view then shows the scan where it is.
 pub(crate) fn picking(d: &Dialog, form: &ScanAlignForm) -> bool {
-    form.by_pairs && boxes(d).is_some_and(|at| d.active == at || d.inputs.iter().skip(at).take(2).any(|i| i.items.is_empty()))
+    form.method == Method::Pairs && boxes(d).is_some_and(|at| d.active == at || d.inputs.iter().skip(at).take(2).any(|i| i.items.is_empty()))
 }
 
 /// Whether `sel` lies on what the window moves: on the scan picked for it, or `anywhere` that goes
@@ -159,7 +159,7 @@ pub(crate) fn picking(d: &Dialog, form: &ScanAlignForm) -> bool {
 fn moves(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel, anywhere: bool) -> bool {
     match (form.target_cloud, sel) {
         (Some(target), Sel::PointCloudPoint { cloud, .. }) => target == *cloud,
-        (None, Sel::Vertex { body, .. }) if !body.is_empty() => {
+        (None, Sel::Vertex { body, .. } | Sel::Body { name: body }) if !body.is_empty() => {
             let targets = occurrence_paths(s, d.inputs.first().map_or(&[], |i| i.items.as_slice()));
             let path = crate::dialogs::body_placement_path(s, body).unwrap_or_default();
             targets.iter().any(|target| if anywhere { target.last().is_some_and(|id| path.contains(id)) } else { path.starts_with(target) })
@@ -170,14 +170,14 @@ fn moves(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel, anywhere: boo
 
 /// Why a click gives the active box nothing. The notes stay while Tolerance has the keyboard, as it
 /// has from the start.
-pub(crate) const REFUSALS: [&str; 2] = ["scan_align.err_not_on_scan", "scan_align.err_on_scan"];
+pub(crate) const REFUSALS: [&str; 3] = ["scan_align.err_not_on_scan", "scan_align.err_on_scan", "scan_align.err_solid"];
 
 /// Whether a click may give the active box `sel`: the scan's point lies on the scan that moves,
 /// the other point does not. If not, why, as a message id.
 pub(crate) fn refused(s: &Session, d: &Dialog, form: &ScanAlignForm, sel: &Sel) -> Option<&'static str> {
     let label = d.active_input()?.label;
     if label != SCAN_POINT && label != FIXED_POINT {
-        return None;
+        return crate::dialogs_scan_fit::refused(s, label, sel, |anywhere| moves(s, d, form, sel, anywhere));
     }
     let scan = label == SCAN_POINT;
     match (scan, moves(s, d, form, sel, !scan)) {
@@ -420,10 +420,15 @@ fn outcome(host: &mut impl ToolBody, sol: &ScanAlignResult, shown: &dyn Fn(f64) 
     if sol.pairs.len() == ENOUGH {
         host.show([Field::hint("scan_align.three", tr!("scan_align.pairs_three"))]);
     }
+    host.show([Field::hint("scan_align.motion", &motion(sol, shown))]);
+}
+
+/// How the scan moves.
+pub(crate) fn motion(sol: &ScanAlignResult, shown: &dyn Fn(f64) -> String) -> String {
     let [_, _, _, [x, y, z, _]] = sol.world_transform;
     let by = [x, y, z].map(shown).join(", ");
     let turn = format!("{:.3}°", sol.turn_deg.unwrap_or_default());
-    host.show([Field::hint("scan_align.motion", &tr!("scan_align.motion", names = &sol.moved_names.join(", "), turn = &turn, by = &by))]);
+    tr!("scan_align.motion", names = &sol.moved_names.join(", "), turn = &turn, by = &by)
 }
 
 /// A pair as the view marks it.
@@ -467,9 +472,9 @@ pub(crate) fn marks(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Vec<Mar
 pub(crate) fn forget(d: &mut Dialog) {
     let Kind::ScanAlign(form) = &mut d.kind else { return };
     form.pairs = PairDraft { tolerance: std::mem::take(&mut form.pairs.tolerance), ..PairDraft::default() };
-    if !form.by_pairs {
-        form.other_inputs = inputs();
-        return;
+    if form.method == Method::Pairs {
+        open(d, 0);
+    } else {
+        form.stowed.insert(Method::Pairs, inputs());
     }
-    open(d, 0);
 }

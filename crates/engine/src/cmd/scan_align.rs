@@ -2,7 +2,8 @@
 //! occurrence(s) by defining a primary plane, an in-plane secondary direction, and a projected
 //! origin, mapping that right-handed frame rigidly (`det = +1`) onto the model origin or a
 //! chosen target frame. Or by pairs of matching points on the scan and a fixed reference
-//! (#14354), which are brought as near to each other as one rigid move can.
+//! (#14354), which are brought as near to each other as one rigid move can. Or by fitting a scan
+//! that already lies near its place closer to a fixed mesh or cloud ([`super::scan_refine`], #14355).
 //!
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
 //! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`;
@@ -41,7 +42,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .output(output_schema_for::<ScanAlignResult>)
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
-     then either pairs: [{scan: [x,y,z], fixed: [x,y,z]}, ...] (three or more places picked on the scan and on a reference that stays; moves the scan rigidly so that all pairs fit best) or plane, direction and origin. \
+     then one of: refine: {mesh: body name | cloud: id or name (what the scan is fitted to; it stays), max_distance?: mm (default 5% of the scan's size), \
+     leave_out?: 0 to 0.9 (default 0.1, the share of the samples farthest away that each step leaves out), samples? (default 5000), max_steps? (default 100), \
+     near?: [[x,y,z], ...], not_near?: [[x,y,z], ...], radius?: mm (go only by the scan near these places, or not by it)} (moves a scan that already lies near its place closer to a measured reference; \
+     a local search, no proof of the right place); pairs: [{scan: [x,y,z], fixed: [x,y,z]}, ...] (three or more places picked on the scan and on a reference that stays; moves the scan rigidly so that all pairs fit best); or plane, direction and origin. \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
      direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (the average of the points; points spread evenly round a hole or ring give its middle) (projected onto primary plane); \
@@ -49,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6; with pairs 0.1, how far a pair may stay apart); \
      preview?: bool (compute fit residuals and transform without modifying the document); \
      capture?: bool (occurrences, default true); move_grounded?: bool (occurrences, default false) \
-     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, or with pairs: pairs (distance_mm, rms_without_mm, distance_without_mm), rms_mm, max_mm, tolerance_mm, turn_deg, within_tolerance, check (numbers of the pairs to look at again, from 1), note; world_transform, world_matrix, determinant, orthogonality_error",
+     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, or with pairs: pairs (distance_mm, rms_without_mm, distance_without_mm), rms_mm, max_mm, tolerance_mm, turn_deg, within_tolerance, check (numbers of the pairs to look at again, from 1), note, or with refine: refine (stopped: settled | step_limit | little_overlap | undetermined, steps, samples, used, before and after: matched, rms_mm, median_mm), turn_deg, note; world_transform, world_matrix, determinant, orthogonality_error",
 )];
 
 fn opt_bool(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
@@ -325,7 +329,7 @@ fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec
 }
 
 /// A rigid move by itself, before it is known what it moves.
-fn moved_by(world_move: Mat, determinant: f64, orthogonality_error: f64) -> ScanAlignResult {
+pub(super) fn moved_by(world_move: Mat, determinant: f64, orthogonality_error: f64) -> ScanAlignResult {
     ScanAlignResult {
         preview: false,
         target_kind: String::new(),
@@ -346,6 +350,7 @@ fn moved_by(world_move: Mat, determinant: f64, orthogonality_error: f64) -> Scan
         turn_deg: None,
         within_tolerance: None,
         check: None,
+        refine: None,
         note: None,
         world_transform: world_move,
         world_matrix: matrix_rows_4x4(&world_move),
@@ -359,7 +364,7 @@ fn moved_by(world_move: Mat, determinant: f64, orthogonality_error: f64) -> Scan
 
 /// The move that puts the plane, direction and origin of the scan on the target frame.
 fn solve_datums(s: &Session, p: &Value, flip_normal: bool, flip_direction: bool, tol: f64, cmd: &str) -> Result<ScanAlignResult> {
-    let given = |key: &str| p.get(key).filter(|v| !v.is_null()).ok_or_else(|| bad(cmd, format!("`{key}` is required (or give `pairs`)")));
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null()).ok_or_else(|| bad(cmd, format!("`{key}` is required (or give `pairs` or `refine`)")));
     let resolved_plane = resolve_plane(s, given("plane")?, cmd)?;
     let direction = resolve_direction(s, given("direction")?, cmd)?;
     let raw_origin = parse_origin(given("origin")?, cmd)?;
@@ -391,10 +396,15 @@ fn solve_datums(s: &Session, p: &Value, flip_normal: bool, flip_direction: bool,
     })
 }
 
+/// A parameter of the datum frame, or one of `more`, that was given too.
+pub(super) fn given_beside(p: &Value, more: &[&'static str]) -> Option<&'static str> {
+    let datum = ["plane", "direction", "origin", "target", "flip_normal", "flip_direction"];
+    datum.iter().chain(more).copied().find(|k| p.get(*k).is_some_and(|v| !v.is_null() && *v != Value::Bool(false)))
+}
+
 /// The move that puts the scan's points of `pairs` as near as they go to the reference's (#14354).
 fn solve_pairs(p: &Value, pairs: &Value, tol: f64, cmd: &str) -> Result<ScanAlignResult> {
-    let datum = ["plane", "direction", "origin", "target", "flip_normal", "flip_direction"];
-    if let Some(key) = datum.into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))) {
+    if let Some(key) = given_beside(p, &[]) {
         return Err(bad(cmd, format!("give `pairs` or `{key}`, not both: the pairs alone place the scan")));
     }
     let list = pairs.as_array().ok_or_else(|| bad(cmd, "`pairs` must be a list of {scan: [x, y, z], fixed: [x, y, z]}"))?;
@@ -437,11 +447,23 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
         return Err(bad(cmd, "give `cloud` or `occurrence`/`occurrences`/`path`/`paths`"));
     }
 
+    let preview = preview_override.unwrap_or(opt_bool(p, "preview", false, cmd)?);
+    let refined = p.get("refine").filter(|v| !v.is_null());
+    if refined.is_some() {
+        // What can't be moved is refused before the search, not after it.
+        check_movable(s, p)?;
+    }
+    let solved = match refined {
+        Some(_) => super::scan_refine::solve(s, p, preview)?,
+        None => solve(s, p, cmd)?,
+    };
+    place(s, p, solved, preview)
+}
+
+/// The rigid move that the datum frame or the pairs ask for.
+fn solve(s: &Session, p: &Value, cmd: &str) -> Result<ScanAlignResult> {
     let flip_normal = opt_bool(p, "flip_normal", false, cmd)?;
     let flip_direction = opt_bool(p, "flip_direction", false, cmd)?;
-    let preview = preview_override.unwrap_or(opt_bool(p, "preview", false, cmd)?);
-    let capture = opt_bool(p, "capture", true, cmd)?;
-    let move_grounded = opt_bool(p, "move_grounded", false, cmd)?;
     let given_pairs = p.get("pairs").filter(|v| !v.is_null());
     let tol = match p.get("tolerance") {
         None | Some(Value::Null) => given_pairs.map_or(DEFAULT_TOL, |_| DEFAULT_PAIR_TOL),
@@ -451,10 +473,18 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
             .ok_or_else(|| bad(cmd, "`tolerance` must be a finite number in (0, 1000] mm"))?,
     };
 
-    let solved = match given_pairs {
-        Some(pairs) => solve_pairs(p, pairs, tol, cmd)?,
-        None => solve_datums(s, p, flip_normal, flip_direction, tol, cmd)?,
-    };
+    match given_pairs {
+        Some(pairs) => solve_pairs(p, pairs, tol, cmd),
+        None => solve_datums(s, p, flip_normal, flip_direction, tol, cmd),
+    }
+}
+
+/// The new placement of what `p` names after the move of `solved`.
+fn place(s: &Session, p: &Value, solved: ScanAlignResult, preview: bool) -> Result<(AlignPlan, ScanAlignResult)> {
+    let cmd = "scan.align";
+    let has_cloud = p.get("cloud").is_some_and(|v| !v.is_null());
+    let capture = opt_bool(p, "capture", true, cmd)?;
+    let move_grounded = opt_bool(p, "move_grounded", false, cmd)?;
     // What both kinds of target report alike.
     let solved = ScanAlignResult { preview, ..solved };
     let world_move: Mat = solved.world_transform;
@@ -528,6 +558,11 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
     let result =
         ScanAlignResult { target_kind: "occurrences".into(), occurrences: moved, paths, moved_names, shared, pending: Some(!capture), ..solved };
     Ok((AlignPlan::Occurrences { updates, capture, world_move }, result))
+}
+
+/// Whether `p` names something that `scan.align` can move, whatever the move.
+pub(super) fn check_movable(s: &Session, p: &Value) -> Result<()> {
+    place(s, p, moved_by(IDENTITY, 1.0, 0.0), true).map(|_| ())
 }
 
 fn align(s: &mut Session, p: &Value) -> Result<Value> {

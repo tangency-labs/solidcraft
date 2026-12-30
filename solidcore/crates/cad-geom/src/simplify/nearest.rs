@@ -14,20 +14,20 @@ const LEAF: usize = 4;
 
 /// An axis-aligned box.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Aabb3 {
+pub(crate) struct Aabb3 {
     pub(super) min: Vec3,
     pub(super) max: Vec3,
 }
 
 impl Aabb3 {
-    pub(super) const EMPTY: Aabb3 = Aabb3 {
+    pub(crate) const EMPTY: Aabb3 = Aabb3 {
         min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
         max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
     };
     fn is_empty(&self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
     }
-    pub(super) fn add(&mut self, p: Vec3) {
+    pub(crate) fn add(&mut self, p: Vec3) {
         if p.is_finite() {
             self.min = self.min.min(p);
             self.max = self.max.max(p);
@@ -45,8 +45,17 @@ impl Aabb3 {
             max: self.max.max(o.max),
         }
     }
+
+    /// The distance from `p` to the farthest corner.
+    pub(crate) fn farthest(self, p: Vec3) -> f64 {
+        crate::vector::box_far_distance(
+            [self.min.x, self.min.y, self.min.z],
+            [self.max.x, self.max.y, self.max.z],
+            [p.x, p.y, p.z],
+        )
+    }
     /// How far `p` lies outside the box (0 inside).
-    pub(super) fn gap(&self, p: Vec3) -> f64 {
+    pub(crate) fn gap(&self, p: Vec3) -> f64 {
         let d = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
         Vec3::new(
             d(p.x, self.min.x, self.max.x),
@@ -82,14 +91,14 @@ struct Node {
 
 /// A hierarchy over boxes; items are the boxes' indices.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
 
 impl Bvh {
     /// The hierarchy over `boxes` (empty boxes are left out).
-    pub(super) fn new(boxes: &[Aabb3]) -> Bvh {
+    pub(crate) fn new(boxes: &[Aabb3]) -> Bvh {
         let mut order: Vec<u32> = (0..boxes.len().min(u32::MAX as usize))
             .filter(|&i| boxes.get(i).is_some_and(|b| !b.is_empty() && finite(b)))
             // Proven: i < u32::MAX, the range being cut there.
@@ -170,7 +179,7 @@ impl Bvh {
     }
 
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
-    pub(super) fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
+    pub(crate) fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
         let mut stack = vec![0usize];
         while let Some(n) = stack.pop() {
             let Some(node) = self.nodes.get(n) else {

@@ -12263,7 +12263,7 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
         return Ok(Vec::new());
     }
-    if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some() || crate::dialogs_scan_pairs::picking(d, f)) {
+    if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some() || crate::dialogs_scan_align::shows_in_place(d, f)) {
         // A scan whose pair is being picked shows where it is.
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());

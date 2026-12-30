@@ -122,6 +122,7 @@ pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
 pub mod rigid_match;
+pub mod rigid_refine;
 pub mod ring;
 pub mod rolling_circle;
 pub mod round_step;
