@@ -833,7 +833,7 @@ fn a_ring_of_two_over_more_than_half_a_turn_follows_its_count() {
             "solid.pattern.circular",
             json!({"features": ["Drill"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": "n", "angle": angle}),
         );
-        let (text, _) = written(&mut s, "two");
+        let (text, _) = written(&mut s, "ring of two");
         assert_eq!(text.matches("n = 2;").count(), 1, "{text}");
         let hole = |bodies: &[Holds], degrees: f64| {
             let (s, c) = degrees.to_radians().det_sin_cos();
@@ -1098,6 +1098,32 @@ fn a_sketch_follows_its_dimensions_or_stays_numbers() {
     run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
     let (text, _) = written(&mut s, "slope");
     assert!(text.contains("[0, 0], [40, 0], [40, 23.094010768]"), "{text}");
+}
+
+/// The bore of a ring is as large as a circle beside it by a constraint: it follows that circle's
+/// dimension, though the ring's outer circle has the same middle, and the outer one its own.
+#[test]
+fn a_bore_follows_the_circle_it_is_equal_to_inside_its_ring() {
+    let mut s = crate::session();
+    for (name, value) in [("bore", "12 mm"), ("ring", "24 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (center, diameter) in [([20, 20], 24), ([20, 20], 12), ([-20, 20], 12)] {
+        run(&mut s, "sketch.circle.center", json!({"center": center, "diameter": diameter}));
+    }
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c2", "b": "c3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "ring"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c3"], "value": "bore"}));
+    for circle in ["c1.center", "c3.center"] {
+        for way in ["horizontal", "vertical"] {
+            run(&mut s, "sketch.dimension", json!({"entities": [circle, "origin"], "type": way, "value": 20}));
+        }
+    }
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    let (text, reply) = written(&mut s, "ring and pin");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    follows(&mut s, &text, &[("bore", "12", "16"), ("ring", "24", "30")]);
 }
 
 /// Through All goes on through the plate when the sketch's plane moves by a parameter: down from a

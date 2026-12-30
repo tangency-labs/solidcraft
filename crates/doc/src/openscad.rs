@@ -117,6 +117,13 @@ impl Places {
         }
     }
 
+    /// The radius of the circle this large about `middle`, where it follows a dimension: another
+    /// circle may have the same middle.
+    fn radius(&self, middle: Vec2, r: f64) -> Option<Scad> {
+        let about = self.points.iter().filter(|(q, _)| csg::same_spot(*q, middle, 1e-9));
+        about.map(|(_, [.., says])| self.says(says)).find(|says| says.follows() && (says.value() - r).abs() < 1e-7)
+    }
+
     /// A rectangle's low corner and sides, while its corners stay square to each other whatever the
     /// dimensions are.
     fn rectangle(&self, ring: &[Vec2], low: Vec2) -> Option<[[Scad; 2]; 2]> {
@@ -990,7 +997,7 @@ impl Writer<'_> {
         if let Some((c, r)) = whole_circle(l) {
             // A circle as large as another by a constraint has no dimension of its own.
             let own = self.radius(vals, ss, c, r);
-            let equal = places.at(c).map(|[.., r]| places.says(r)).filter(|says| !own.follows() && says.follows() && (says.value() - r).abs() < 1e-7);
+            let equal = if own.follows() { None } else { places.radius(c, r) };
             let (c, r) = (places.point(c), equal.unwrap_or(own));
             return Outline { code: format!("{}circle(r = {r});", moved_flat(&c)), ring, circle: Some((c, r)) };
         }
