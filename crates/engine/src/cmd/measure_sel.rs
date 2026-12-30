@@ -1492,8 +1492,26 @@ pub(super) fn measure_items(
             b.shape = segment_beside(b, a).unwrap_or(b.shape);
         }
     }
-    let mut out =
-        MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
+    // Keep the integrated area (including holes) on the face that supplied the
+    // moments, even when a reference edge was picked first.
+    let moments = |face: &mut Item, along: Option<Vec3>| {
+        let (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) = (&face.exact, face.shape) else { return None };
+        let (moments, area) = super::measure_moments::of_face(st.body(body)?, faces, along)?;
+        face.json["area_mm2"] = json!(area);
+        face.on_mesh.area = false;
+        Some(moments)
+    };
+    let area_moments = match described.as_mut_slice() {
+        _ if !area_moments => None,
+        [face] => moments(face, None),
+        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
+        _ => None,
+    };
+    let mut out = MeasuredItems {
+        items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(),
+        area_moments,
+        ..MeasuredItems::default()
+    };
     if described.len() > 1 {
         match super::measure_loop::area(st, &sels) {
             Some(Ok(area_mm2)) => {
@@ -1513,16 +1531,6 @@ pub(super) fn measure_items(
         }
     }
     let mut on_mesh = OnMesh::default();
-    let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
-        (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(st.body(body)?, faces, along),
-        _ => None,
-    };
-    out.area_moments = match described.as_slice() {
-        _ if !area_moments => None,
-        [face] => moments(face, None),
-        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
-        _ => None,
-    };
     if let [one] = described.as_slice() {
         on_mesh = one.on_mesh;
         let copy = |k: &str| one.json.get(k).cloned();

@@ -638,6 +638,7 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     h.app.preferences.length_decimals = 2;
     h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
     h.app.run("solid.hole", json!({"position": [10, 5, 5], "diameter": 4})).unwrap();
+    h.app.run("material.assign", json!({"bodies":["Plate"], "material":"Steel"})).unwrap();
     let face = |h: &Harness, x: f64, y: f64, z: f64| {
         let point = cad_values::Vec3::new(x, y, z);
         let st = crate::open_meshing::session_world(&h.app.session);
@@ -655,12 +656,73 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
+    assert!(text.iter().any(|s| s.contains("Steel") && s.contains("7850 kg/m³")), "{text:?}");
+    assert!(text.iter().any(|s| s.contains("1.471354 kg/m")), "{text:?}");
+    let Kind::Measure { density, labels, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    assert!(labels.section_axes);
+    *density = "-1".into();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(!text.iter().any(|s| s.contains("1.471354 kg/m")), "invalid override must not use steel");
+    assert!(text.iter().any(|s| s.contains("1654.10 mm⁴")));
     let wall = face(&h, 12.0, 5.0, 2.5);
     let mut d = h.app.dialog.take().unwrap();
     d.inputs[0].items = vec![wall];
     h.app.dialog = Some(d);
     h.frames(3);
     assert!(crate::scenario::rect_of(HEADER).is_none(), "a hole's wall isn't flat");
+}
+
+/// #44717: the face supplies both area and material, even in a second placement
+/// and with a straight edge setting the axes. Two faces still measure a distance.
+#[test]
+fn measure_section_mass_follows_the_placed_face_in_either_pick_order() {
+    use cad_values::Vec3;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name":"Part", "activate":true})).unwrap();
+    h.app.run("solid.box", json!({"length":20, "width":10, "height":5, "body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,5,5], "diameter":4})).unwrap();
+    h.app.run("material.assign", json!({"bodies":["Plate"], "material":"Steel"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.copy", json!({"component":"Part", "translate":[40,0,0]})).unwrap();
+    // The reference has no assigned material of its own.
+    h.app.run("solid.box", json!({"length":5, "width":10, "height":5, "corner":[30,0,0], "operation":"new_body", "body_name":"Guide"})).unwrap();
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let second = world.bodies.iter().find(|b| b.definition_name() == "Plate" && b.name != "Plate").unwrap();
+    let top = crate::dialogs::face_sel_shown_on(&h.app.session, &second.name, Vec3::new(43., 3., 5.)).unwrap();
+    let bottom = crate::dialogs::face_sel_shown_on(&h.app.session, &second.name, Vec3::new(43., 3., 0.)).unwrap();
+    let edge = crate::dialogs::edge_sel_shown_on(&h.app.session, "Guide", Vec3::new(30., 5., 5.)).unwrap();
+    h.app.session.selection = vec![top.clone()];
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:section:Second moments of area"}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("Steel") && s.contains("7850 kg/m³")), "{text:?}");
+    assert!(text.iter().any(|s| s.contains("1.471354 kg/m")), "{text:?}");
+
+    for items in [vec![top.clone(), edge.clone()], vec![edge, top.clone()]] {
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Measure { density, .. } = &mut d.kind else { panic!() };
+        *density = "1000".into();
+        d.inputs[0].items = items;
+        h.frames(3);
+        let text = painted_text(&mut h);
+        assert!(text.iter().any(|s| s.contains("0.187434 kg/m")), "{text:?}");
+        let Kind::Measure { density, labels, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        assert!(labels.section_axes);
+        density.clear();
+        h.frames(3);
+        let text = painted_text(&mut h);
+        assert!(text.iter().any(|s| s.contains("1.471354 kg/m")), "{text:?}");
+    }
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![top, bottom];
+    h.frames(3);
+    assert!((result(&h)["distance_mm"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+    assert!(result(&h).get("area_moments").is_none());
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("kg/m")));
 }
 
 /// Snap points (#5912): hovering each hole's rim wakes its centre, and clicking the
@@ -1446,4 +1508,41 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
+}
+
+#[test]
+fn section_properties_measure_follows_the_selected_region_and_keeps_history() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 6;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Plate"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[10,5],"radius":2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Plate").unwrap().id;
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let regions = &state.sketch(sketch).unwrap().profiles;
+    let ring = regions.iter().position(|p| !p.region.holes.is_empty()).unwrap();
+    let hole = regions.iter().position(|p| p.region.holes.is_empty()).unwrap();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len());
+    h.app.session.selection = vec![Sel::Profile { sketch, index: ring }];
+    h.app.start("inspect.measure");
+    h.frames(3);
+    assert!((result(&h)["items"][0]["area_mm2"].as_f64().unwrap() - 187.433629).abs() < 1e-6);
+    h.step(&json!({"click":{"handle":"dialog:section:Section properties"}})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Measure { density, .. } = &mut d.kind else { panic!() };
+    *density = "7850".into();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("1.471354 kg/m")), "{text:?}");
+    assert!(!text.iter().any(|s| s.contains("mm⁴")), "{text:?}");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: hole }];
+    h.frames(3);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("0.098646 kg/m")), "{text:?}");
+    assert!(!text.iter().any(|s| s.contains("1.471354 kg/m")));
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+    assert!(h.app.session.model.state().bodies.is_empty());
 }

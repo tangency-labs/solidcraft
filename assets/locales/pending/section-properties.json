@@ -1,0 +1,101 @@
+{
+  "ar": {
+    "section_properties.axes": "محورا X وY يمران بالمركز الهندسي. تُقاس إحداثياته من مركز الإطار المحيط بالمقطع.",
+    "section_properties.density": "كثافة يدوية (kg/m³)",
+    "section_properties.invalid_density": "أدخل كثافة أكبر من 0 ولا تتجاوز 1 000 000 kg/m³.",
+    "section_properties.invalid_profile": "تحقق من أبعاد المقطع.",
+    "section_properties.mass": "الكتلة لكل وحدة طول",
+    "section_properties.no_mass": "الكتلة لكل وحدة طول غير متاحة.",
+    "section_properties.no_moments": "لا يتوفر المركز الهندسي ولا عزوم المساحة الثانية لهذه المنطقة.",
+    "section_properties.product": "Ixy = ∫ x·y dA حول المركز الهندسي. عكس محور واحد يغيّر الإشارة.",
+    "section_properties.select": "اختر منطقة مغلقة واحدة. أغلق أي فجوة في الرسم أولاً.",
+    "section_properties.title": "خصائص المقطع"
+  },
+  "de": {
+    "section_properties.axes": "X und Y verlaufen durch den Schwerpunkt. Seine Koordinaten beziehen sich auf die Mitte des umschließenden Rechtecks.",
+    "section_properties.density": "Manuelle Dichte (kg/m³)",
+    "section_properties.invalid_density": "Eine Dichte über 0 bis maximal 1 000 000 kg/m³ eingeben.",
+    "section_properties.invalid_profile": "Profilmaße prüfen.",
+    "section_properties.mass": "Masse pro Länge",
+    "section_properties.no_mass": "Masse pro Länge nicht verfügbar.",
+    "section_properties.no_moments": "Für diesen Bereich sind Schwerpunkt und Flächenträgheitsmomente nicht verfügbar.",
+    "section_properties.product": "Ixy = ∫ x·y dA um den Schwerpunkt. Die Umkehr einer Achse wechselt das Vorzeichen.",
+    "section_properties.select": "Einen geschlossenen Bereich wählen. Lücken zuerst in der Skizze schließen.",
+    "section_properties.title": "Querschnittswerte"
+  },
+  "en": {
+    "section_properties.axes": "X and Y pass through the centroid. Its coordinates are relative to the center of the profile bounds.",
+    "section_properties.density": "Manual density (kg/m³)",
+    "section_properties.invalid_density": "Enter a density above 0 and at most 1 000 000 kg/m³.",
+    "section_properties.invalid_profile": "Check the profile dimensions.",
+    "section_properties.mass": "Mass per unit length",
+    "section_properties.no_mass": "Mass per unit length unavailable.",
+    "section_properties.no_moments": "Centroid and second moments of area are unavailable for this region.",
+    "section_properties.product": "Ixy = ∫ x·y dA about the centroid. Reversing one axis changes the sign.",
+    "section_properties.select": "Select one closed region. Close any gaps in the sketch first.",
+    "section_properties.title": "Section properties"
+  },
+  "en-GB": {
+    "section_properties.axes": "X and Y pass through the centroid. Its coordinates are relative to the centre of the profile bounds."
+  },
+  "he": {
+    "section_properties.axes": "הצירים X ו־Y עוברים דרך מרכז השטח. הקואורדינטות שלו נמדדות ממרכז המלבן החוסם.",
+    "section_properties.density": "צפיפות ידנית (kg/m³)",
+    "section_properties.invalid_density": "יש להזין צפיפות גדולה מאפס ועד 1 000 000 kg/m³.",
+    "section_properties.invalid_profile": "יש לבדוק את מידות החתך.",
+    "section_properties.mass": "מסה ליחידת אורך",
+    "section_properties.no_mass": "אין נתון מסה ליחידת אורך.",
+    "section_properties.no_moments": "מרכז השטח ומומנטי השטח מסדר שני אינם זמינים עבור אזור זה.",
+    "section_properties.product": "Ixy = ∫ x·y dA ביחס למרכז השטח. היפוך ציר אחד משנה את הסימן.",
+    "section_properties.select": "יש לבחור אזור סגור אחד. תחילה יש לסגור פערים בסקיצה.",
+    "section_properties.title": "תכונות חתך"
+  },
+  "ja": {
+    "section_properties.axes": "X 軸と Y 軸は図心を通ります。図心の座標は断面の外接矩形の中心が基準です。",
+    "section_properties.density": "密度の手入力 (kg/m³)",
+    "section_properties.invalid_density": "密度は 0 より大きく 1 000 000 kg/m³ 以下にしてください。",
+    "section_properties.invalid_profile": "断面の寸法を確認してください。",
+    "section_properties.mass": "単位長さ当たりの質量",
+    "section_properties.no_mass": "単位長さ当たりの質量は算出できません。",
+    "section_properties.no_moments": "この領域の図心と断面二次モーメントは取得できません。",
+    "section_properties.product": "図心を基準に Ixy = ∫ x·y dA。片方の軸を反転すると符号が変わります。",
+    "section_properties.select": "閉じた領域を 1 つ選択してください。隙間があれば先にスケッチで閉じてください。",
+    "section_properties.title": "断面特性"
+  },
+  "ko": {
+    "section_properties.axes": "X축과 Y축은 도심을 지납니다. 도심 좌표의 기준은 단면 경계 상자의 중심입니다.",
+    "section_properties.density": "직접 입력한 밀도 (kg/m³)",
+    "section_properties.invalid_density": "밀도는 0 초과 1 000 000 kg/m³ 이하로 입력하세요.",
+    "section_properties.invalid_profile": "단면 치수를 확인하세요.",
+    "section_properties.mass": "단위 길이당 질량",
+    "section_properties.no_mass": "단위 길이당 질량을 계산할 수 없습니다.",
+    "section_properties.no_moments": "이 영역의 도심과 단면 2차 모멘트를 구할 수 없습니다.",
+    "section_properties.product": "도심 기준 Ixy = ∫ x·y dA. 한 축을 반전하면 부호가 바뀝니다.",
+    "section_properties.select": "닫힌 영역 하나를 선택하세요. 틈이 있으면 먼저 스케치에서 닫으세요.",
+    "section_properties.title": "단면 특성"
+  },
+  "vi": {
+    "section_properties.axes": "Trục X và Y đi qua trọng tâm. Tọa độ trọng tâm tính từ tâm hình chữ nhật bao tiết diện.",
+    "section_properties.density": "Khối lượng riêng nhập tay (kg/m³)",
+    "section_properties.invalid_density": "Nhập khối lượng riêng lớn hơn 0 và không quá 1 000 000 kg/m³.",
+    "section_properties.invalid_profile": "Kiểm tra kích thước tiết diện.",
+    "section_properties.mass": "Khối lượng trên đơn vị chiều dài",
+    "section_properties.no_mass": "Chưa có khối lượng trên đơn vị chiều dài.",
+    "section_properties.no_moments": "Không có trọng tâm và mô men quán tính diện tích cho vùng này.",
+    "section_properties.product": "Ixy = ∫ x·y dA theo các trục qua trọng tâm. Đảo một trục sẽ đổi dấu.",
+    "section_properties.select": "Chọn một vùng kín. Trước tiên hãy khép các khe hở trong phác thảo.",
+    "section_properties.title": "Đặc tính tiết diện"
+  },
+  "zh": {
+    "section_properties.axes": "X 轴和 Y 轴经过形心。形心坐标以截面包围框的中心为原点。",
+    "section_properties.density": "手动输入密度 (kg/m³)",
+    "section_properties.invalid_density": "请输入大于 0 且不超过 1 000 000 kg/m³ 的密度。",
+    "section_properties.invalid_profile": "请检查截面尺寸。",
+    "section_properties.mass": "单位长度质量",
+    "section_properties.no_mass": "无法计算单位长度质量。",
+    "section_properties.no_moments": "无法获取此区域的形心和截面二次矩。",
+    "section_properties.product": "以形心为基准，Ixy = ∫ x·y dA。反转其中一个轴会使符号改变。",
+    "section_properties.select": "请选择一个闭合区域。如有间隙，请先在草图中将其闭合。",
+    "section_properties.title": "截面特性"
+  }
+}

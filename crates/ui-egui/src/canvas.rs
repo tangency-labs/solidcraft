@@ -791,6 +791,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             labels.grab = None;
         }
         if let Some(r) = result {
+            if labels.section_axes {
+                let moments = &r["area_moments"];
+                let point = |key: &str| serde_json::from_value::<[f64; 3]>(moments.get(key)?.clone()).ok().map(|[x, y, z]| Vec3::new(x, y, z));
+                if let (Some(c), Some(x), Some(y)) = (point("centroid"), point("x_axis"), point("y_axis")) {
+                    let step = app.cam.half_height() * 0.01;
+                    section_axes(painter, proj, c, [c + x * step, c + y * step]);
+                }
+            }
             measure_line(app, ui, painter, proj, r, *show, labels, *dual_units);
             app.dialog = Some(d);
             return;
@@ -4284,6 +4292,8 @@ pub struct MeasureLabels {
     /// The offset the pointer is on in the panel (X, Y or Z as 0, 1, 2): the view then draws
     /// only that one of the three.
     pub(crate) hovered_axis: Option<usize>,
+    /// Show the measured axes only while their disclosure is open.
+    pub(crate) section_axes: bool,
 }
 
 impl MeasureLabels {
@@ -5574,6 +5584,24 @@ fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
         }
         arrow(painter, a, a + (b - a) * (48.0 / pixels), ink);
     }
+}
+
+/// Positive directions of the two axes used for Ixx, Iyy and Ixy. These
+/// annotations share the normal arrows' scale and take no pointer input.
+pub(crate) fn section_axes(painter: &egui::Painter, proj: &Proj, centroid: Vec3, tips: [Vec3; 2]) {
+    let Some(c) = proj.to_screen(centroid).filter(|p| p.is_finite()) else { return };
+    let t = Tokens::get();
+    for (tip, name, ink) in [(tips[0], "X", t.axis_x), (tips[1], "Y", t.axis_y)] {
+        let Some(p) = proj.to_screen(tip) else { continue };
+        let len = (p - c).length();
+        if !len.is_finite() || len < 1e-3 {
+            continue;
+        }
+        let dir = (p - c) / len;
+        arrow(painter, c, c + dir * 48.0, ink);
+        painter.text(c + dir * (48.0 + t.font_label), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(t.font_label), ink);
+    }
+    measure_end(painter, c);
 }
 
 fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {

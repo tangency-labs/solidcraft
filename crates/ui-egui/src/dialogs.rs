@@ -660,6 +660,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
+                /// Optional density for this measurement only, in kg/m³.
+                density: String,
                 /// Show signed offsets along the axes of the part that owns both faces.
                 part_axes: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
@@ -2104,6 +2106,7 @@ impl Dialog {
             ),
             "inspect.measure" => Dialog::new(
                 Kind::Measure {
+                    density: String::new(),
                     dual_units: false,
                     part_axes: false,
                     spacing: false,
