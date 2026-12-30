@@ -23,12 +23,33 @@ const ADAPTER: &str = "crates/kernel-solidcore/src";
 const ROUTER: &str = "crates/kernel/src";
 const ADAPTER_IDENT: &str = "solidcraft_kernel_solidcore";
 
+/// Why the readers of a file may pass: no kernel is asked to read one yet.
+const READS: &str = "solidcore reads every file; a design on another kernel refuses the body where it would come in";
+
 /// The makers the router may pass on as they are: the path the app would call them by, and why.
 pub const ALLOWED: &[(&str, &str)] = &[
+    ("curves3d_on_faces", "curves with no body, for a split the router runs"),
+    ("curves3d_tool", "curves with no body, for a split the router runs"),
     ("encoded_identity", "a body's weak identity, which holds no body"),
+    ("exact::body_from_exact", "measures the exact exchange: the CLI's `exact_corpus` example"),
+    ("iges_import", READS),
+    ("loopback::hold", "solidcore again behind the interface, in builds with its feature only"),
     ("mesh_body_with_fan_diagonals", "a mesh is no kernel's body: every design takes one in"),
     ("mesh_body_with_normals", "a mesh is no kernel's body: every design takes one in"),
     ("place_matrix", "asks the kernel that holds the body itself, as `transform_matrix`"),
+    ("records_from_bodies", READS),
+    ("records_import", READS),
+    ("records_import_shared", READS),
+    ("records_import_shared_with_workers", READS),
+    ("records_noted", READS),
+    ("step_import", READS),
+    ("step_import_of_design", READS),
+    ("step_import_selection_shared", READS),
+    ("step_import_selection_shared_mode", READS),
+    ("step_import_shared", READS),
+    ("step_import_shared_with_workers", READS),
+    ("step_import_shared_with_workers_mode", READS),
+    ("step_import_unchecked", READS),
     ("transform_matrix", "asks the kernel that holds the body itself"),
 ];
 
@@ -112,18 +133,20 @@ fn leaves(tree: &syn::UseTree, at: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The types that hold a body: `Body` itself, and each struct or enum with a field that names one.
+/// The types that hold a body: `Body` itself, each struct or enum with a field that names one, and
+/// each alias of a type that names one (`type StepImport = import::StepImport<Body>`).
 fn holders(adapter: &[Module]) -> BTreeSet<String> {
     let mut found = BTreeSet::from(["Body".to_owned()]);
     loop {
         let before = found.len();
         for item in adapter.iter().flat_map(|m| &m.items) {
-            let (ident, fields) = match item {
-                syn::Item::Struct(s) => (&s.ident, s.fields.iter().collect::<Vec<_>>()),
-                syn::Item::Enum(e) => (&e.ident, e.variants.iter().flat_map(|v| v.fields.iter()).collect()),
+            let (ident, types) = match item {
+                syn::Item::Struct(s) => (&s.ident, s.fields.iter().map(|f| &f.ty).collect::<Vec<_>>()),
+                syn::Item::Enum(e) => (&e.ident, e.variants.iter().flat_map(|v| v.fields.iter().map(|f| &f.ty)).collect()),
+                syn::Item::Type(t) => (&t.ident, vec![&*t.ty]),
                 _ => continue,
             };
-            if fields.iter().any(|f| names_type(&f.ty, &found)) {
+            if types.iter().any(|ty| names_type(ty, &found)) {
                 found.insert(ident.to_string());
             }
         }
@@ -306,18 +329,19 @@ mod tests {
     }
 
     /// Seen: a maker re-exported at the adapter's root, one that gives a struct holding a body, one
-    /// in a public module, and one the router names itself. Not seen: a question, a private
+    /// that gives an alias of a type of the interface made with a body, one in a public module, and one the router names itself. Not seen: a question, a private
     /// function, a test's, a maker the router has a facade for and one it names without `pub`.
     #[test]
     fn a_maker_past_the_router_is_found() {
         let adapter = src(&[
             (
                 "lib.rs",
-                "mod sew; pub use sew::{sew, area, Sewn, sewn as made, guarded, hidden}; pub mod prism; #[cfg(test)] mod sew_tests; pub struct Body;",
+                "mod sew; pub use sew::{sew, area, Sewn, sewn as made, read, guarded, hidden}; pub mod prism; #[cfg(test)] mod sew_tests; pub struct Body;",
             ),
             (
                 "sew.rs",
                 "pub struct Sewn { pub body: Option<Body> } pub fn sew() -> Result<Body> {} pub fn sewn() -> Sewn {} pub fn area(b: &Body) -> f64 {}
+                 pub type Read = api::Read<Body>; pub fn read() -> Result<Read> {}
                  pub fn guarded() -> Vec<Body> {} pub fn hidden() -> Body {} fn private() -> Body {}",
             ),
             ("sew_tests.rs", "pub fn block() -> Body {}"),
@@ -330,9 +354,9 @@ mod tests {
             ("named.rs", "pub use solidcraft_kernel_solidcore::sew;"),
         ]);
         let found = passed_on(&modules(&router).unwrap(), &adapter_of(&modules(&adapter).unwrap()));
-        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["made", "named::sew", "prism::prism", "sew"]);
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), ["made", "named::sew", "prism::prism", "read", "sew"]);
         let why = "a reason";
-        let all = [("made", why), ("named::sew", why), ("prism::prism", why), ("sew", why)];
+        let all = [("made", why), ("named::sew", why), ("prism::prism", why), ("read", why), ("sew", why)];
         assert!(check_with(&adapter, &router, &all).unwrap().is_empty());
         let new = check_with(&adapter, &router, &all[1..]).unwrap();
         assert!(new.len() == 1 && new[0].contains("solidcraft_kernel::made makes a body"), "{new:?}");

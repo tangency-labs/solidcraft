@@ -1657,8 +1657,8 @@ mod tests {
 
     /// The makers that were called past the router are held to the rule as well: in the probe's work
     /// they refuse its own cube, or make nothing from nothing, and take solidcore's cube. A
-    /// rectangle 1 by 2 turned about its side is a cylinder of 2 pi in solidcore's work and nothing
-    /// in the probe's.
+    /// rectangle 1 by 2 turned about its side is a cylinder of 2 pi in solidcore's work; in the
+    /// probe's the probe is asked, which cannot revolve, so there is none.
     #[test]
     fn makers_once_called_past_the_router_are_held_to_the_rule_too() {
         use crate::bead::{self, BeadFace, End, OutsideCorners};
@@ -1676,9 +1676,19 @@ mod tests {
         let shelled = |b: &Body| shell_outward(b, &[v(5.0, 5.0, 10.0)], 1.0).map(drop);
         let parts = |b: &Body| crate::rounded_parts(b, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)).map(drop);
         let seams = |b: &Body| crate::seam_ends_set_apart(b).map(drop);
+        let largest = |b: &Body| crate::chamfer_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, None).map(drop);
+        let largest_sides =
+            |b: &Body| crate::chamfer_sides_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, crate::ChamferSide::Distance(20.0), true).map(drop);
         let rod = || crate::revolve_about_axis(Vec3::ZERO, v(0.0, 0.0, 1.0), &[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]]);
-        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 5] =
-            [("weld", &weld), ("weld_among", &among), ("shell_outward", &shelled), ("rounded_parts", &parts), ("seam_ends_set_apart", &seams)];
+        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 7] = [
+            ("weld", &weld),
+            ("weld_among", &among),
+            ("shell_outward", &shelled),
+            ("rounded_parts", &parts),
+            ("seam_ends_set_apart", &seams),
+            ("chamfer_max_why", &largest),
+            ("chamfer_sides_max_why", &largest_sides),
+        ];
         probe.run(|| {
             for (name, maker) in makers {
                 assert!(refused(&maker(&probes).unwrap_err()), "{name} takes the probe's cube");
@@ -1686,6 +1696,7 @@ mod tests {
             }
             assert!(refused(&crate::sew(&[]).unwrap_err()));
             assert!(refused(&crate::bridge(&[], &[], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2]).unwrap_err()));
+            // The probe is asked to turn it, and it turns nothing.
             assert!(rod().is_empty());
         });
         let rod = rod();
