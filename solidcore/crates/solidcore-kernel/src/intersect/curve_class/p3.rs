@@ -117,6 +117,7 @@
 //!   case this file needs (an explicit tolerance).
 
 use crate::curve::curve::p2::{Curve, CurveKind, CurvePieces};
+use crate::curve::ellipse::Ellipse;
 use crate::error::{ignore_status, EntityRef, Result, SolidError};
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::extent1d::Extent1d;
@@ -3505,7 +3506,8 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 ///
 /// The ends are looked at first, since a `rho` of a curve on a surface can take thousands of
 /// times as long: [`Apart::EndsPast`] when the two pieces' starts, or their ends, are certainly
-/// farther than `past` from each other ([`points_past`]). With `below`, for a caller that only
+/// farther than `past` from each other ([`points_past`]), or so near it that no cut can bring the
+/// bound down to `past` ([`ends_rule_out`]). With `below`, for a caller that only
 /// asks whether the bound is below it, no `rho` is worked out once the rest of the sum has
 /// reached `below` ([`Apart::NotBelow`]): each part is at least 0 and a rounded sum of such
 /// parts is at least each of them, so the bound would have reached it too.
@@ -3547,6 +3549,9 @@ fn pieces_apart_bound(
     } else {
         gap_b
     };
+    if ends_rule_out(ends, past) {
+        return Ok(Apart::EndsPast);
+    }
     // (a NaN has not reached it)
     let reached = |part: f64| below.is_some_and(|below| part >= below);
     if reached(ends) {
@@ -3578,6 +3583,21 @@ fn pieces_apart_bound(
     Ok(Apart::Within((rho_c + ends + rho_e) * (1.0 + gamma(3))))
 }
 
+/// Whether the paired ends' part `ends` of the bound of [`pieces_apart_bound`] keeps it past
+/// `limit` however the pieces are cut.
+///
+/// A cut preserves each paired end in one child. Its contribution to the bound
+/// cannot shrink below `ends` except for rounding. A surface chord or line
+/// evaluates that end identically. A split spline may move it by at most
+/// `2 sqrt(3) e` between splits (`CrvPieces` uses the same coordinate error
+/// `e` throughout). Its child's `rho` includes at least `4 e` at that control
+/// point, covering this movement and the change in the scale term of
+/// `segment_distance_bound`. Allow γ32 for both norms and the rounded sums.
+/// This rules out a *certificate*, not geometric proximity.
+fn ends_rule_out(ends: f64, limit: f64) -> bool {
+    ends.is_normal() && ends * (1.0 - gamma(32)) > limit
+}
+
 /// What [`pieces_apart_bound`] finds of two pieces.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Apart {
@@ -3585,7 +3605,8 @@ enum Apart {
     Within(f64),
     /// The bound is not below the distance asked about.
     NotBelow,
-    /// Two paired ends of the pieces are certainly farther apart than `past`.
+    /// Two paired ends of the pieces are certainly farther apart than `past`, or their part of
+    /// the bound alone stays past it however the pieces are cut.
     EndsPast,
     /// A piece has no enclosure.
     Unenclosed,
@@ -3641,7 +3662,7 @@ pub(crate) fn curve_runs_along(
         (curve, interval),
         (other, other_interval),
         tol,
-        CoplanarCircles::prepare,
+        |curve, other, tol| CoplanarCircles::prepare(k, curve, other, tol),
     )
 }
 
@@ -3665,7 +3686,7 @@ pub(crate) fn curve_runs_along_strictly(
         (other, other_interval),
         tol,
         |curve, other, tol| {
-            CoplanarCircles::prepare(curve, other, tol).map(|pair| CoplanarCircles {
+            CoplanarCircles::prepare(k, curve, other, tol).map(|pair| CoplanarCircles {
                 allowance: 0.0,
                 ..pair
             })
@@ -3765,11 +3786,20 @@ fn coordinate_resolution(m: f64) -> Option<f64> {
     (ulp.is_normal() && (ulp * 2.0).is_finite()).then_some(ulp * SQRT_3)
 }
 
-/// A circle the curve is: an ellipse whose two radii are one finite, positive double, with its
+/// A circle the curve is: an ellipse whose two radii are one finite, positive double, or a
+/// rational quadratic B-spline that is a circle ([`Ellipse::is_nurb_curve_circle`]), with its
 /// centre and the two axis vectors of its plane, all finite.
-fn circle_of(curve: &Curve) -> Option<(Point3, f64, Vec3, Vec3)> {
-    let CurveKind::Ellipse(e) = curve.kind() else {
-        return None;
+fn circle_of(k: &Kernel, curve: &Curve) -> Option<(Point3, f64, Vec3, Vec3)> {
+    let circle;
+    let e = match curve.kind() {
+        CurveKind::Ellipse(e) => e,
+        CurveKind::BSpline(_) => {
+            circle = Ellipse::is_nurb_curve_circle(k, curve, None)
+                .ok()
+                .flatten()?;
+            &circle
+        }
+        _ => return None,
     };
     let r = e.x_radius();
     let p = e.position();
@@ -4045,14 +4075,35 @@ struct CircleNurbSegments {
 
 impl CircleNurbSegments {
     /// Validates clamping, weights, knot multiplicities, and exact control-point planarity once
-    /// per circle curve.
-    fn prepare(curve: &Curve, (c, r): (Point3, f64), (px, py): (Vec3, Vec3)) -> Option<Self> {
+    /// per circle curve: an ellipse, or a rational quadratic B-spline that is a circle
+    /// ([`Ellipse::is_nurb_curve_circle`]).
+    fn prepare(
+        k: &Kernel,
+        curve: &Curve,
+        (c, r): (Point3, f64),
+        (px, py): (Vec3, Vec3),
+    ) -> Option<Self> {
+        match curve.kind() {
+            CurveKind::Ellipse(e) => {
+                Self::prepare_from_nurb(e.base().nurb_ref().ok()?, (c, r), (px, py))
+            }
+            CurveKind::BSpline(_) => {
+                let e = Ellipse::is_nurb_curve_circle(k, curve, None)
+                    .ok()
+                    .flatten()?;
+                Self::prepare_from_nurb(e.base().nurb_ref().ok()?, (c, r), (px, py))
+            }
+            _ => None,
+        }
+    }
+
+    fn prepare_from_nurb(
+        nurb: &crate::nurbs::crv_basic::Curve,
+        (c, r): (Point3, f64),
+        (px, py): (Vec3, Vec3),
+    ) -> Option<Self> {
         use crate::geom::expansion::{add_scaled_into, det3, is_zero, product, sub_into};
         use crate::nurbs::math::{NOW, NOZ};
-        let nurb = match curve.kind() {
-            CurveKind::Ellipse(e) => e.base().nurb_ref().ok()?,
-            _ => return None,
-        };
         let (knots, cpts) = (nurb.knots(), nurb.cpts());
         let n = cpts.len();
         let at = |i: usize| knots.get(i).copied();
@@ -4276,7 +4327,7 @@ fn radial_deviation(
     (px, py): (Vec3, Vec3),
     [lo, hi]: [f64; 2],
 ) -> Option<(f64, f64)> {
-    let mut prepared = CircleNurbSegments::prepare(curve, (c, r), (px, py))?;
+    let mut prepared = CircleNurbSegments::prepare(&Kernel::default(), curve, (c, r), (px, py))?;
     prepared.radial_deviation([lo, hi])
 }
 
@@ -4364,10 +4415,10 @@ struct CoplanarCircles {
 }
 
 impl CoplanarCircles {
-    fn prepare(curve: &Curve, other: &Curve, tol: f64) -> Option<Self> {
+    fn prepare(k: &Kernel, curve: &Curve, other: &Curve, tol: f64) -> Option<Self> {
         use crate::geom::expansion::{add_mul_into, cross, det3, is_zero, sub};
-        let (a0, ra, xa, ya) = circle_of(curve)?;
-        let (e0, re, xe, ye) = circle_of(other)?;
+        let (a0, ra, xa, ya) = circle_of(k, curve)?;
+        let (e0, re, xe, ye) = circle_of(k, other)?;
         if !(tol > 0.0 && tol.is_finite()) {
             return None;
         }
@@ -4381,8 +4432,8 @@ impl CoplanarCircles {
         if !(spans && in_plane(xa) && in_plane(ya) && offset_in_plane) {
             return None;
         }
-        let a_segs = CircleNurbSegments::prepare(curve, (a0, ra), (xe, ye))?;
-        let e_segs = CircleNurbSegments::prepare(other, (e0, re), (xe, ye))?;
+        let a_segs = CircleNurbSegments::prepare(k, curve, (a0, ra), (xe, ye))?;
+        let e_segs = CircleNurbSegments::prepare(k, other, (e0, re), (xe, ye))?;
         let size = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
         let allowance = coordinate_resolution(next_up(size(a0) + ra).max(next_up(size(e0) + re)))?;
         let concentric = a0 == e0;
@@ -4479,31 +4530,39 @@ impl CoplanarCircles {
         let rho_lo = if self.concentric {
             s_lo
         } else {
-            let Some(pd) = self.frame.polar(self.a0, self.e0) else {
-                return false;
-            };
-            let mut widest = 0.0_f64;
-            for &(p, slack) in &hp {
-                let Some(polar) = self.frame.polar(p, self.a0) else {
-                    return false;
-                };
-                if polar.radius.partial_cmp(&(4.0 * slack)) != Some(core::cmp::Ordering::Greater) {
-                    return false;
+            // How near the other centre a point of the first circle can come, when the
+            // centres are far enough apart to measure their direction.
+            let tight = (|| {
+                let pd = self.frame.polar(self.a0, self.e0)?;
+                let mut widest = 0.0_f64;
+                for &(p, slack) in &hp {
+                    let polar = self.frame.polar(p, self.a0)?;
+                    if polar.radius.partial_cmp(&(4.0 * slack))
+                        != Some(core::cmp::Ordering::Greater)
+                    {
+                        return None;
+                    }
+                    let e = polar.angle_err + 2.0 * slack / polar.radius + pd.angle_err;
+                    let gamma = wrap_angle(polar.angle - pd.angle).abs() + e + 16.0 * ROUNDOFF;
+                    if gamma.partial_cmp(&FRAC_PI_2) != Some(core::cmp::Ordering::Less) {
+                        return None;
+                    }
+                    widest = widest.max(gamma);
                 }
-                let e = polar.angle_err + 2.0 * slack / polar.radius + pd.angle_err;
-                let gamma = wrap_angle(polar.angle - pd.angle).abs() + e + 16.0 * ROUNDOFF;
-                if gamma.partial_cmp(&FRAC_PI_2) != Some(core::cmp::Ordering::Less) {
-                    return false;
-                }
-                widest = widest.max(gamma);
-            }
-            let Some(cos_lo) = cos_lower(widest) else {
-                return false;
-            };
-            let d_lo = self.offset_len * (1.0 - 4.0 * ROUNDOFF);
-            let sq =
-                (d_lo * d_lo + s_lo * s_lo + 2.0 * s_lo * d_lo * cos_lo) * (1.0 - 8.0 * ROUNDOFF);
-            sq.sqrt() * (1.0 - 4.0 * ROUNDOFF)
+                let cos_lo = cos_lower(widest)?;
+                let d_lo = self.offset_len * (1.0 - 4.0 * ROUNDOFF);
+                let sq = (d_lo * d_lo + s_lo * s_lo + 2.0 * s_lo * d_lo * cos_lo)
+                    * (1.0 - 8.0 * ROUNDOFF);
+                Some(sq.sqrt() * (1.0 - 4.0 * ROUNDOFF))
+            })();
+            tight.unwrap_or_else(|| {
+                // The triangle inequality: a point at least `s_lo` from the first centre is at
+                // least `s_lo - |a0 - e0|` from the second, in any direction. This is all that
+                // can be said when the centres are too close to measure an angle between them
+                // (a circle recognized from its rational NURB has its centre to rounding).
+                let d_hi = self.offset_len * (1.0 + 8.0 * ROUNDOFF);
+                (s_lo - d_hi) * (1.0 - 8.0 * ROUNDOFF)
+            })
         };
         let rho_hi = (self.offset_len + self.ra + out_a) * (1.0 + 8.0 * ROUNDOFF);
         let re_hi = (self.re + out_e) * (1.0 + 2.0 * ROUNDOFF);
@@ -4528,13 +4587,14 @@ impl CoplanarCircles {
 
 #[cfg(test)]
 fn circle_arcs_within(
+    k: &Kernel,
     curve: &Curve,
     piece: &Extent1d,
     other: &Curve,
     [s0, s1]: [f64; 2],
     tol: f64,
 ) -> bool {
-    let Some(mut pair) = CoplanarCircles::prepare(curve, other, tol) else {
+    let Some(mut pair) = CoplanarCircles::prepare(k, curve, other, tol) else {
         return false;
     };
     pair.arcs_within(curve, piece, other, [s0, s1], tol)
@@ -6764,6 +6824,64 @@ mod tests {
         );
     }
 
+    /// At the seam of a ring, two parallel pieces can be just inside the band,
+    /// but closer to its limit than the rounding allowance on their ends.
+    #[test]
+    fn a_seam_at_the_rounding_limit_does_not_exhaust_the_subdivision_budget() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let p = Point3::new;
+        let patch = BSplineSurface::create_bilinear_surface(
+            p(0.0, 0.0, 48.0276),
+            p(1.0, 0.0, 48.0276),
+            p(0.0, 1.0, 48.0276),
+            p(1.0, 1.0, 48.0276),
+        )
+        .expect("patch");
+        // Two copies of y = x(1-x), traversed in opposite directions.
+        let arc = |x, z, dim| {
+            let points = vec![
+                CPoint::new(x, 0.0, z, NOW),
+                CPoint::new(0.5, 0.5, z, NOW),
+                CPoint::new(1.0 - x, 0.0, z, NOW),
+            ];
+            let spline = NurbCurve::new(points, 2, vec![0., 0., 0., 1., 1., 1.]).expect("arc");
+            Curve::from(BSplineCurve::from_nurb(spline, dim, false))
+        };
+        let uv = arc(0.0, 0.0, 2);
+        let seam = Curve::from(CrvOnSurf::new(&k, uv, patch.into(), None, 3).expect("seam"));
+        let edge = arc(1.0, 48.02758, 3);
+        // Each arc bows 1e-6 from its chord. The wider band admits both
+        // bows, but even a zero bow cannot prove the narrow one.
+        let ivl = Extent1d::from_min_max(0.499, 0.501);
+        let tol = 2.0e-5;
+        // A single enclosure may itself bisect the trim. Neither query
+        // needs to enclose a child of this pair.
+        let chord = piece_chord(&k, &Pieces::of(&seam), &ivl)
+            .expect("chord")
+            .expect("enclosed");
+        piece_tube(&k, &seam, &ivl, &chord, tol)
+            .expect("tube")
+            .expect("enclosed");
+        let one = k.work_counters.trim_bisection_pieces();
+        let gap = |band| run_along_gap_bound_up_to(&k, &seam, &ivl, &edge, &ivl, band, band);
+        assert_eq!(gap(tol).expect("seam check"), Some(f64::INFINITY));
+        assert!(!curve_runs_along(&k, &seam, &ivl, &edge, &ivl, tol).expect("run"));
+        let pieces = k.work_counters.trim_bisection_pieces() - one;
+        assert!(
+            one > 0 && pieces <= 2 * one,
+            "{pieces} pieces, {one} per enclosure"
+        );
+        let bound = gap(2.0 * tol).expect("wider band").expect("bound");
+        assert!(bound > tol && bound < 2.0 * tol);
+        assert!(curve_runs_along(&k, &seam, &ivl, &edge, &ivl, 2.0 * tol).expect("run"));
+    }
+
     /// A curve on the bilinear patch `(u, v, u v)` that starts and ends on the patch's side
     /// along x, a line, and that side. In between it bows off the side: its `v` over `u` in
     /// `[0, 1]` is a quintic Bézier that rises to `bow` at the middle, where the curve is
@@ -7032,6 +7150,7 @@ mod tests {
         .expect("a circle's NURB is bounded");
         assert!(outward >= 1.9e-9, "the bulge is counted: {outward:e}");
         assert!(!circle_arcs_within(
+            &k,
             &boss,
             &piece,
             &edge,
@@ -7077,6 +7196,7 @@ mod tests {
         assert!((mid.z - h).abs() < 1e-12, "the NURB is lifted: {mid:?}");
         assert!(radial_deviation(&boss, (Point3::ZERO, r), (x, y), [0.001, 0.003]).is_none());
         assert!(!circle_arcs_within(
+            &k,
             &boss,
             &piece,
             &edge,
@@ -7504,5 +7624,111 @@ mod tests {
             );
             assert_eq!(b.at(0).expect("i0").start.uv_param(), Point2::new(0.3, 0.4));
         }
+    }
+
+    /// #43348: SMLib's imprint of a tube on a box gives the trimmed bottom rim as a rational
+    /// quadratic NURB circle (here a 271.17 degree arc of radius 28 about (10, 0, 0)). It lies
+    /// on the tube's full circle edge, and the closed-form circle check must prove it rather
+    /// than giving up at the piece limit.
+    #[test]
+    fn a_rational_circle_bspline_piece_runs_along_its_circle() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::math::Point3;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let pw = vec![
+            CPoint::new(
+                25.607268382781623,
+                16.726597665151886,
+                0.0,
+                0.8535756127593874,
+            ),
+            CPoint::new(18.538934718086075, 23.848983364366, 0.0, 0.8517494058702144),
+            CPoint::new(10.0, 28.0, 0.0, 1.0),
+            CPoint::new(-12.727922061357857, 19.79898987322333, 0.0, s),
+            CPoint::new(-18.0, 0.0, 0.0, 1.0),
+            CPoint::new(-12.727922061357857, -19.79898987322333, 0.0, s),
+            CPoint::new(10.0, -28.0, 0.0, 1.0),
+            CPoint::new(
+                18.538934718086075,
+                -23.848983364366,
+                0.0,
+                0.8517494058702144,
+            ),
+            CPoint::new(
+                25.607268382781626,
+                -16.726597665151893,
+                0.0,
+                0.8535756127593875,
+            ),
+        ];
+        let knots = vec![
+            21.720253289585404,
+            21.720253289585404,
+            21.720253289585404,
+            43.98229715025711,
+            43.98229715025711,
+            87.96459430051422,
+            87.96459430051422,
+            131.94689145077132,
+            131.94689145077132,
+            154.208935311443,
+            154.208935311443,
+            154.208935311443,
+        ];
+        let nurb = NurbCurve::new(pw, 2, knots).expect("nurb");
+        let curve = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+        let circle_pw = vec![
+            CPoint::new(38.0, 0.0, 0.0, 1.0),
+            CPoint::new(38.0 * s, 28.0 * s, 0.0, s),
+            CPoint::new(10.0, 28.0, 0.0, 1.0),
+            CPoint::new(-18.0 * s, 28.0 * s, 0.0, s),
+            CPoint::new(-18.0, 0.0, 0.0, 1.0),
+            CPoint::new(-18.0 * s, -28.0 * s, 0.0, s),
+            CPoint::new(10.0, -28.0, 0.0, 1.0),
+            CPoint::new(38.0 * s, -28.0 * s, 0.0, s),
+            CPoint::new(38.0, 0.0, 0.0, 1.0),
+        ];
+        let circle_knots = vec![
+            0.0,
+            0.0,
+            0.0,
+            43.98229715025711,
+            43.98229715025711,
+            87.96459430051422,
+            87.96459430051422,
+            131.94689145077132,
+            131.94689145077132,
+            175.92918860102841,
+            175.92918860102841,
+            175.92918860102841,
+        ];
+        let circle_nurb = NurbCurve::new(circle_pw, 2, circle_knots).expect("circle nurb");
+        let circle_base = BSplineCurve::from_nurb(circle_nurb, 3, false);
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Point3::new(10.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent1d::from_raw(0.0, 360.0),
+                28.0,
+                &EllipseOptions {
+                    nurb: Some(&circle_base),
+                    ..EllipseOptions::default()
+                },
+            )
+            .expect("circle"),
+        );
+        assert!(Ellipse::is_nurb_curve_circle(&k, &curve, None)
+            .expect("circles")
+            .is_some());
+        assert!(CoplanarCircles::prepare(&k, &curve, &circle, 2.0e-4).is_some());
+        let iv = Extent1d::from_min_max(21.720253289585404, 154.208935311443);
+        assert!(curve_runs_along(&k, &curve, &iv, &circle, &iv, 2.0e-4).expect("run"));
     }
 }
