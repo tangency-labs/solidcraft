@@ -1343,6 +1343,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::LivingHinge { .. }
         | FeatureKind::SolidSweep { .. }
         | FeatureKind::TabSlot { .. }
+        | FeatureKind::ReliefGroove { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
         | FeatureKind::SheetJog { .. }

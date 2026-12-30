@@ -3519,6 +3519,49 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relief_tab_roots: Option<bool>,
     },
+    /// A relief groove turned into a shaft where it meets a shoulder (#36469), in form E, F, G or H of
+    /// ISO 18388 (`crate::relief_groove`): cut with a sharp corner that is then rounded, at the picked edge between
+    /// the shaft's round face and the shoulder's face. The size is the one named, or with none the one the shaft's
+    /// diameter takes, chosen again at every rebuild (`crate::relief_groove_sizes`). Every number given stays a
+    /// parameter. The edge is found again by its lasting name (the feature's `edge_names`), as a fillet's are.
+    ReliefGroove {
+        /// A point on the edge between the shaft's round face and the shoulder's flat face.
+        edge: Position,
+        /// The body the edge is on, where several could hold it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+        /// The form.
+        #[serde(default)]
+        form: crate::relief_groove::GrooveForm,
+        /// The table's column the size is chosen from when none is named.
+        #[serde(default)]
+        load: crate::relief_groove::GrooveLoad,
+        /// The standard the sizes come from, with its edition.
+        #[serde(default)]
+        standard: crate::relief_groove::GrooveStandard,
+        /// The name the groove's designation starts with.
+        #[serde(default)]
+        designation: crate::relief_groove::GrooveDesignation,
+        /// The size by name (`0.8x0.3`). None: the size the diameter takes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+        /// The radius of the groove's round, where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Radius")]
+        radius: Option<Expr>,
+        /// The depth of the groove under the shaft's round face, where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Depth")]
+        depth: Option<Expr>,
+        /// The width of the groove along the shaft (forms E and F), where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Width")]
+        width: Option<Expr>,
+        /// The depth the groove cuts into the shoulder's face (forms F, G and H), where it is not the size's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Face depth")]
+        face_depth: Option<Expr>,
+    },
     /// A spline on a shaft, in a bore, or both (#17693): tooth spaces cut into the picked round faces, or, with
     /// no face picked, a new splined shaft and hub at the origin. The teeth come from the kernel's tooth outlines
     /// (`solidcraft_feature_shaft_spline::route`), so every number here is one of their inputs and stays a parameter.
@@ -7154,6 +7197,7 @@ impl FeatureKind {
             FeatureKind::CellGrid { .. } => "CellGridFeature",
             FeatureKind::LivingHinge { .. } => "LivingHingeFeature",
             FeatureKind::TabSlot { .. } => "TabSlotFeature",
+            FeatureKind::ReliefGroove { .. } => "ReliefGrooveFeature",
             FeatureKind::ShaftSpline { .. } => "ShaftSplineFeature",
             FeatureKind::Rib { web: false, .. } => "RibFeature",
             FeatureKind::Rib { .. } => "WebFeature",
@@ -7256,6 +7300,7 @@ impl FeatureKind {
             FeatureKind::CellGrid { .. } => "cell_grid",
             FeatureKind::LivingHinge { .. } => "living_hinge",
             FeatureKind::TabSlot { .. } => "tab_slot",
+            FeatureKind::ReliefGroove { .. } => "relief_groove",
             FeatureKind::ShaftSpline { .. } => "shaft_spline",
             FeatureKind::SheetBase { .. } => "sheet_base",
             FeatureKind::SheetContour { .. } => "sheet_contour",
@@ -7398,6 +7443,7 @@ impl FeatureKind {
             "LivingHingeFeature" => "living_hinge",
             "SolidSweepFeature" => "solid_sweep",
             "TabSlotFeature" => "tab_slot",
+            "ReliefGrooveFeature" => "relief_groove",
             "ShaftSplineFeature" => "shaft_spline",
             "RibFeature" | "WebFeature" => "rib",
             "ReplaceFaceFeature" => "replace_face",
@@ -7533,6 +7579,7 @@ impl FeatureKind {
             FeatureKind::CellGrid { .. } => DefaultFeatureKind::CellGrid,
             FeatureKind::LivingHinge { .. } => DefaultFeatureKind::LivingHinge,
             FeatureKind::TabSlot { .. } => DefaultFeatureKind::TabSlot,
+            FeatureKind::ReliefGroove { .. } => DefaultFeatureKind::ReliefGroove,
             FeatureKind::ShaftSpline { .. } => DefaultFeatureKind::ShaftSpline,
             FeatureKind::Rib { web: false, .. } => DefaultFeatureKind::Rib,
             FeatureKind::Rib { .. } => DefaultFeatureKind::Web,
@@ -7806,6 +7853,7 @@ define_default_feature_kinds!(
     LivingHinge => ("LivingHinge", "feature_name.LivingHinge", Some("cmd.solid_living_hinge")),
     SolidSweep => ("SolidSweep", "feature_name.SolidSweep", Some("cmd.solid_solid_sweep")),
     TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
+    ReliefGroove => ("Relief Groove", "feature_name.Relief Groove", Some("cmd.relief_groove.insert")),
     ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
     Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),
     Web => ("Web", "feature_name.Web", Some("cmd.solid_web")),

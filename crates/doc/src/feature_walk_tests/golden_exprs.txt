@@ -323,6 +323,13 @@ thread_with_clearance
     Chamfer depth = thread.chamfer_depth (Length)
     Clearance = thread.clearance (Length)
   expressions: thread.length, thread.chamfer_angle, thread.chamfer_depth, thread.clearance
+relief_groove
+  inputs:
+    Radius = relief_groove.radius (Length)
+    Depth = relief_groove.depth (Length)
+    Width = relief_groove.width (Length)
+    Face depth = relief_groove.face_depth (Length)
+  expressions: relief_groove.radius, relief_groove.depth, relief_groove.width, relief_groove.face_depth
 shaft_spline
   inputs:
     Teeth = shaft_spline.teeth (Unitless)

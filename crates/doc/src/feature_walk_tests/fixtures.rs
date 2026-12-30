@@ -221,6 +221,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "chamfer_depth": "thread.chamfer_depth", "clearance": "thread.clearance"}),
         ),
         (
+            "relief_groove",
+            json!({"type": "relief_groove", "edge": o, "form": "F", "size": "0.8x0.3", "radius": "relief_groove.radius",
+                "depth": "relief_groove.depth", "width": "relief_groove.width", "face_depth": "relief_groove.face_depth"}),
+        ),
+        (
             "shaft_spline",
             json!({"type": "shaft_spline", "shaft": o, "shaft_start": o, "bore": o, "bore_start": o, "form": "involute",
                 "teeth": "shaft_spline.teeth", "length": "shaft_spline.length",
@@ -569,6 +574,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         "sheet_fold" | "sheet_jog" => json!({"sketch": 7, "body": "B"}),
         "patch" => json!({"sketch": 8, "body": "B"}),
         "dogbone" => json!({"body": "B"}),
+        "relief_groove" => json!({"body": "B"}),
         _ => json!({}),
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

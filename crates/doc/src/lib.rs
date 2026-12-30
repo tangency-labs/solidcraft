@@ -384,6 +384,7 @@ pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
+pub use eval::relief_groove_seat_at;
 pub use eval::resent_edge_path_names;
 pub use eval::resolve_sketch_pattern_rows;
 pub use eval::revolve_axis_profiles;
