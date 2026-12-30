@@ -272,7 +272,7 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
 /// `b` keeps.
 ///
 /// # Errors
-/// A stop.
+/// What `alone` refuses, or a stop.
 fn passing_or_alone(name: &str, b: &Body, sb: &Brep, moved: Body, alone: crate::swept_face::Alone<'_>) -> Result<Body> {
     if b.material_region_count() < 2 || crate::validation::step() != crate::validation::Step::Defer {
         return Ok(moved);
@@ -1014,6 +1014,9 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
     let alone = || {
+        if !crate::swept_face::tells_the_solid(NAME, b, &picked.input, at)? {
+            return Ok(None);
+        }
         crate::swept_face::each_solid_alone(b, &picked.input, |solid, own| Ok(offset_faces_numbered(solid, own, distance)?.map(|(moved, _)| moved)))
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
@@ -1098,6 +1101,9 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
     let alone = || {
+        if !crate::swept_face::tells_the_solid(NAME, b, &[chosen], &[at])? {
+            return Ok(None);
+        }
         crate::swept_face::each_solid_alone(b, &[chosen], |solid, own| match solid.face_within(at, tolerance)? {
             Some(face) if own == [face] => transform_face(solid, at, translate, origin, axis, angle).map(Some),
             _ => Ok(None),

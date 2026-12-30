@@ -466,6 +466,38 @@ pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], alo
     Err(KernelError::Invalid(format!("{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it")))
 }
 
+/// Whether the points `at` that picked the faces `faces` tell which solid of `body` is meant, asked
+/// before a face is moved on its own solid alone ([`each_solid_alone`]): that moves one solid's face
+/// and leaves the other's where it is. `false` where it cannot be told. No points: the faces were
+/// given by their numbers, and are meant.
+///
+/// # Errors
+/// A second face lies on a picked one at the point, facing it (#39345), or a stop.
+pub(crate) fn tells_the_solid(op: &str, body: &Body, faces: &[usize], at: &[Vec3]) -> Result<bool> {
+    for &p in at {
+        let Some(there) = unless_stopped(body.faces_within(p, crate::offset_backend::exact_pick_reach(body)))? else { return Ok(false) };
+        if there.len() < 2 {
+            continue;
+        }
+        let mut normals = Vec::with_capacity(there.len());
+        for (f, _) in there {
+            let normal = match body.planar_face(f) {
+                Some(plane) => Some(plane.normal()),
+                None => unless_stopped(normals_at(body, &[(f, p)]))?.and_then(|n| n.into_iter().next().flatten()),
+            };
+            let Some(normal) = normal else { return Ok(false) };
+            normals.push((faces.contains(&f), normal));
+        }
+        let facing = |n: Vec3| normals.iter().any(|&(picked, m)| !picked && n.dot(m) < -0.999);
+        if normals.iter().any(|&(picked, n)| picked && facing(n)) {
+            return Err(KernelError::Invalid(format!(
+                "{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it, or split the body into its solids, move the face, then join them again"
+            )));
+        }
+    }
+    Ok(true)
+}
+
 /// What [`trimmed`] finds.
 enum Swept {
     /// The kernel's result is the body the move means.
