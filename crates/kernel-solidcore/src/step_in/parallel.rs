@@ -1200,7 +1200,10 @@ fn joined_by_edges(ex: &Exchange, (item, units, all): (u64, Units, &[u64]), piec
     let ours = |note: &String| !note.contains(solidcore_step::topology::LEFT_OUT_ON_PURPOSE) && !note.contains(solidcore_step::topology::CARRIED_ON);
     let mut notes: Vec<Note> = said.into_iter().filter(ours).map(Note::Repaired).collect();
     if let Some(why) = super::checks::check_fails(&part.body)? {
-        notes.push(Note::NeedsRepair(format!("{} faces joined by the file's edges need repair before they can be modelled: {why}", piece.len())));
+        notes.push(Note::NeedsRepair(format!(
+            "a piece of {} faces joined by the file's edges needs repair before it can be modelled: {why}",
+            piece.len()
+        )));
     }
     Ok(Some((part, notes)))
 }

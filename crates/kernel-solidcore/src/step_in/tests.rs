@@ -6920,22 +6920,29 @@ fn a_shell_damaged_in_several_places_is_sewn_piece_by_piece() {
     }
 }
 
-/// Three cubes that meet two by two along three edges, two of them without a wall, where the file has
-/// two edges on each of those lines. The sewing takes the two for one and refuses the piece, and all
-/// its faces were loose where the solid is damaged elsewhere, here in a box beside it (#43736). They
-/// are joined by the file's edges.
-#[test]
-fn a_piece_with_edges_on_each_other_is_joined_by_the_files_edges() {
+/// Three cubes that meet two by two along three edges, two of them without a wall, and the faces that
+/// use the second of the two edges the file has on each of those lines
+/// ([`flat_solid_with_edges_apart`]).
+fn cubes_with_edges_on_each_other() -> (Vec<Flat>, Vec<(usize, [[i32; 3]; 2])>) {
     let cube = |[x, y, z]: [i32; 3], missing: Option<usize>| {
         let walls = BOX_FLATS.map(|(corners, n)| (corners.map(|[a, b, c]| [x + a / 4, y + b / 3, z + c / 2]).to_vec(), n));
         walls.into_iter().enumerate().filter(move |(k, _)| Some(*k) != missing).map(|(_, wall)| wall)
     };
     // The second has no wall to the first's side (y = 10), the third none above.
-    let mut flats: Vec<Flat> = cube([10, 0, 0], None).chain(cube([10, 10, 10], Some(2))).chain(cube([20, 10, 0], Some(1))).collect();
+    let flats = cube([10, 0, 0], None).chain(cube([10, 10, 10], Some(2))).chain(cube([20, 10, 0], Some(1))).collect();
+    let corner = [20, 10, 10];
+    let apart = vec![(1, [[10, 10, 10], corner]), (5, [[20, 10, 0], corner]), (14, [[20, 10, 0], corner]), (10, [corner, [20, 20, 10]])];
+    (flats, apart)
+}
+
+/// Of the three cubes of [`cubes_with_edges_on_each_other`] the sewing takes the two edges on a line for
+/// one and refuses the piece, and all its faces were loose where the solid is damaged elsewhere, here
+/// in a box beside it (#43736). They are joined by the file's edges.
+#[test]
+fn a_piece_with_edges_on_each_other_is_joined_by_the_files_edges() {
+    let (mut flats, apart) = cubes_with_edges_on_each_other();
     let cubes = flats.len();
     flats.extend(flats_with_a_face_twice(100));
-    let corner = [20, 10, 10];
-    let apart = [(1, [[10, 10, 10], corner]), (5, [[20, 10, 0], corner]), (14, [[20, 10, 0], corner]), (10, [corner, [20, 20, 10]])];
     let (solid, ids) = flat_solid_with_edges_apart(&flats, &apart);
     for workers in [1, 8] {
         let imp = step_import_with_workers(&box_file(&solid), workers).unwrap_or_else(|e| panic!("{e}"));
@@ -6959,6 +6966,26 @@ fn a_piece_with_edges_on_each_other_is_joined_by_the_files_edges() {
         let area = f64::from(16 * 100 + 2 * (40 * 30 + 40 * 20 + 30 * 20) - 30 * 20 + 40 * 20);
         assert!(rel(measure(&open.body).unwrap().area, area) < 1e-9, "{}", measure(&open.body).unwrap().area);
     }
+}
+
+/// A piece joined by the file's edges that SMLib's check fails, here for a face whose outline runs back
+/// along itself, comes in with a warning that it needs repair: the import checks no part that came in
+/// as surfaces, and nothing said so (#43736).
+#[test]
+fn a_piece_joined_by_the_files_edges_that_fails_the_check_needs_repair() {
+    let (mut flats, apart) = cubes_with_edges_on_each_other();
+    // On the free edge of the second cube, up from it and back down along its own side.
+    let outline = [[10, 20], [20, 20], [20, 40], [16, 40], [16, 30], [20, 30], [20, 50], [10, 50]];
+    flats.push((outline.map(|[x, z]| [x, 10, z]).to_vec(), [0, -1, 0]));
+    flats.extend(flats_with_a_face_twice(100));
+    let (solid, ids) = flat_solid_with_edges_apart(&flats, &apart);
+    let imp = step_import(&box_file(&solid)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((imp.bodies.len(), imp.bodies[0].body.face_count()), (1, 23), "{:?}", imp.warnings);
+    let loose = format!("; faces joined to no other: 1 of 23 (#{})", ids[22]);
+    assert!(imp.warnings.iter().any(|w| w.contains(&loose)), "{:?}", imp.warnings);
+    assert!(matches!(crate::validation::failing_check(&imp.bodies[0].body), Ok(crate::validation::Checked::Failed(_))));
+    let said = "a piece of 17 faces joined by the file's edges needs repair before it can be modelled: SMLib's check fails it";
+    assert_eq!(imp.warnings.iter().filter(|w| w.contains(said)).count(), 1, "{:?}", imp.warnings);
 }
 
 /// Where the other faces close without those that cannot be sewn, they are the solid (#43736).
