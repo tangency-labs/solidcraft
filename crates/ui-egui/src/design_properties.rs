@@ -21,7 +21,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
+use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, BOM_QUANTITY, CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
@@ -40,7 +40,7 @@ pub struct DesignProperties {
     pub target: Target,
     /// Each edited field's text when the window opened: the design properties in
     /// `keys(Owner::Design)` order, or a component's part properties in
-    /// [`crate::bom_panel::edit_keys`] order.
+    /// [`part_keys`] order.
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
@@ -103,7 +103,7 @@ impl DesignProperties {
     /// `component.metadata.set` takes them (empty text removes the key, and so does no level).
     pub fn changes(&self) -> Map<String, Value> {
         if self.edits_component() {
-            return crate::bom_panel::edit_keys()
+            return part_keys()
                 .zip(self.opened.iter().zip(&self.fields))
                 .filter(|(_, (was, now))| was != now)
                 .map(|(key, (_, now))| (key.to_string(), Value::String(now.clone())))
@@ -131,12 +131,16 @@ pub fn open(app: &mut SolveApp) {
     app.design_properties = Some(DesignProperties::new(app));
 }
 
-/// Open a component's own part properties: its part number, description, revision, material and
-/// finish, the fields its Bill of Materials row edits (#39114).
+/// A quantity belongs to one definition, never to all the members of a grouped BOM row.
+fn part_keys() -> impl Iterator<Item = &'static str> {
+    crate::bom_panel::edit_keys().chain([BOM_QUANTITY])
+}
+
+/// Open a component's own part properties, including its quantity expression.
 pub fn open_component(app: &mut SolveApp, id: u64) {
     let Some(component) = app.session.doc.components.iter().find(|c| c.id == id) else { return };
     let name = component.name.clone();
-    let opened: Vec<String> = crate::bom_panel::edit_keys().map(|key| component.metadata.text(key).unwrap_or_default().to_string()).collect();
+    let opened: Vec<String> = part_keys().map(|key| component.metadata.text(key).unwrap_or_default().to_string()).collect();
     app.design_properties = Some(DesignProperties {
         target: Target::Component { id, name },
         fields: opened.clone(),
@@ -257,10 +261,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
         if component {
-            for (i, key) in crate::bom_panel::edit_keys().enumerate() {
+            for (i, key) in part_keys().enumerate() {
                 let label = crate::bom_panel::field_label(key);
                 let Some(field) = d.fields.get_mut(i) else { continue };
-                if key == FINISH {
+                if key == BOM_QUANTITY {
+                    let linked = matches!(&d.target, Target::Component { id, .. } if app.session.doc.link_keeping_component(*id).is_some());
+                    if linked {
+                        // The source owns the expression. Never evaluate an unresolved link against local parameters.
+                        let value = if field.is_empty() { tr!("bom.amount.default") } else { field.as_str() };
+                        ui_kit::value_row(ui, tr!("bom.amount.per_placement"), value);
+                        ui_kit::text(ui, tr!("bom.amount.linked"), ui_kit::Text::Note("quantity-linked"));
+                        continue;
+                    }
+                    ui_kit::row(ui, tr!("bom.amount.per_placement"), |ui| ui_kit::scrollable_text_field(ui, field, ""));
+                    match crate::bom_panel::quantity_preview(&app.session.doc, field) {
+                        Ok(value) => {
+                            ui_kit::value_row(ui, tr!("ui.quantity"), &value);
+                        }
+                        Err(reason) => {
+                            ui_kit::text(ui, &reason, ui_kit::Text::Report("quantity-error", true));
+                        }
+                    }
+                    ui_kit::text(ui, tr!("bom.amount.hint"), ui_kit::Text::Note("quantity-hint"));
+                } else if key == FINISH {
                     ui_kit::row(ui, label, |ui| {
                         crate::finish_field::editor(ui, "part_properties", field, &mut app.preferences.own_finishes, ui_kit::scrollable_text_field)
                     });
@@ -1629,7 +1652,7 @@ mod tests {
         let d = h.app.design_properties.as_ref().expect("the menu opens the window");
         assert!(d.edits_component());
         assert_eq!(d.target, super::Target::Component { id, name: "Plate".into() });
-        assert_eq!(d.opened, ["PL-100", "Plate, 3 mm", "B", "304, 2 mm", "Brushed"], "the fields of its Bill of Materials row, in its order");
+        assert_eq!(d.opened, ["PL-100", "Plate, 3 mm", "B", "304, 2 mm", "Brushed", ""], "the BOM fields, then the expression");
 
         h.frames(2);
         for label in ["Part number", "Description", "Revision", "Material", "Finish"] {
@@ -1650,6 +1673,61 @@ mod tests {
         assert!(h.widget(tr!("ui.design_properties.whole_design")).is_some());
         let hint = tr!("ui.design_properties.active_component", name = "Plate");
         assert!(h.widget(&hint).is_some(), "the design window names the active component's own properties: {hint}");
+    }
+
+    #[test]
+    fn part_quantity_of_a_linked_child_belongs_to_the_source() {
+        let mut h = Harness::new();
+        let unit = h.dir.join("Unit.sc");
+        let mut source = solidcraft_engine_app::session();
+        source.execute("parameters.add", &json!({"name":"span","expression":"75 mm"})).unwrap();
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        source.execute("component.create", &json!({"name":"Cord","virtual":true,"bom_quantity":"2 * span"})).unwrap();
+        source.execute("file.save", &json!({"path":unit})).unwrap();
+        h.app.run("parameters.add", json!({"name":"span","expression":"100 mm"})).unwrap();
+        h.app.run("component.insert_design", json!({"path":unit,"structure":true})).unwrap();
+        let id = h.app.session.doc.find_component("Cord").unwrap();
+        super::open_component(&mut h.app, id);
+        h.frames(3);
+        assert!(h.widget(tr!("bom.amount.linked")).is_some());
+        let d = h.app.design_properties.as_ref().unwrap();
+        assert_eq!(d.fields.last().unwrap(), "150 mm");
+        assert!(d.changes().is_empty());
+    }
+
+    #[test]
+    fn part_quantity_edits_only_the_expression_and_can_be_cleared() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"span", "expression":"75", "unit":"mm"})).unwrap();
+        h.app.run("component.create", json!({"name":"Cord", "virtual":true, "bom_quantity":"span"})).unwrap();
+        let id = h.app.session.doc.find_component("Cord").unwrap();
+        super::open_component(&mut h.app, id);
+        let mut d = h.app.design_properties.take().unwrap();
+        let i = super::part_keys().position(|k| k == "bom_quantity").unwrap();
+        assert_eq!(d.fields[i], "span");
+        let before = h.app.session.undo.len();
+        for bad in ["missing_span", "span * span", "90 deg"] {
+            d.fields[i] = bad.into();
+            let reason = crate::bom_panel::quantity_preview(&h.app.session.doc, bad).unwrap_err();
+            assert!(!reason.is_empty());
+            if bad == "missing_span" {
+                assert!(reason.contains(bad), "{reason}");
+            }
+            assert!(!super::apply(&mut h.app, &mut d));
+            assert_eq!(h.app.session.undo.len(), before);
+        }
+        d.fields[i] = "2 * span".into();
+        assert_eq!(crate::bom_panel::quantity_preview(&h.app.session.doc, &d.fields[i]).unwrap(), "150 mm");
+        assert_eq!(json!(d.changes()), json!({"bom_quantity":"2 * span"}));
+        assert!(super::apply(&mut h.app, &mut d));
+        super::open_component(&mut h.app, id);
+        let mut d = h.app.design_properties.take().unwrap();
+        assert_eq!(d.fields[i], "2 * span");
+        d.fields[i].clear();
+        assert!(super::apply(&mut h.app, &mut d));
+        let part = h.app.session.execute("component.metadata", &json!({"component":id})).unwrap();
+        assert!(part["bom_quantity"].is_null());
+        assert_eq!(part["virtual"], true);
     }
 
     /// The window lists a material and a finish, so a single-part design can carry them; OK sets them

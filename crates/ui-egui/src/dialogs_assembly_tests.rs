@@ -2516,10 +2516,44 @@ fn new_component_window(picked: &[&str], name: &str, activate: bool) -> (SolveAp
     app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
     app.start("component.create");
     let mut d = app.dialog.take().unwrap();
-    let Kind::Assembly(Asm::NewComponent { name: typed, activate: active }) = &mut d.kind else { panic!("expected New Component") };
+    let Kind::Assembly(Asm::NewComponent { name: typed, activate: active, .. }) = &mut d.kind else { panic!("expected New Component") };
     *typed = name.into();
     *active = activate;
     (app, d)
+}
+
+#[test]
+fn virtual_item_ignores_preselected_bodies_and_activation() {
+    let (mut app, mut d) = new_component_window(&["Body1"], "Cord", true);
+    app.run("parameters.add", json!({"name":"span", "expression":"75", "unit":"mm"})).unwrap();
+    let Kind::Assembly(Asm::NewComponent { virtual_item, quantity, .. }) = &mut d.kind else { panic!("expected New Component") };
+    *virtual_item = true;
+    *quantity = "2 * span".into();
+    let before = app.session.undo.len();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.undo.len(), before + 1);
+    assert_eq!(app.session.active_component, 0);
+    assert_eq!(occurrence_of_body(&app.session, "Body1"), Some(0));
+    let part = app.session.execute("component.metadata", &json!({"component":"Cord"})).unwrap();
+    assert_eq!(part["virtual"], true);
+    assert_eq!(part["bom_quantity"], "2 * span");
+}
+
+#[test]
+fn virtual_item_toggle_removes_the_body_picker_and_restores_the_default_options() {
+    let mut h = crate::scenario::Harness::new();
+    h.step(&json!({"start":"component.create"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":tr!("bom.virtual.item")})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().unwrap().inputs.is_empty());
+    assert!(h.widget(tr!("bom.amount.per_placement")).is_some());
+    assert!(h.widget("Activate").is_none());
+    h.step(&json!({"widget":tr!("bom.virtual.item")})).unwrap();
+    h.frames(3);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert_eq!(dialog.inputs.len(), 1);
+    assert!(matches!(dialog.kind, Kind::Assembly(Asm::NewComponent { virtual_item: false, activate: true, .. })));
 }
 
 /// New Component with bodies picked makes ONE component with the typed name, moves the bodies

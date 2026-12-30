@@ -160,6 +160,8 @@ pub enum Asm {
     },
     NewComponent {
         name: String,
+        virtual_item: bool,
+        quantity: String,
         activate: bool,
     },
     Joint(Box<JointForm>),
@@ -629,7 +631,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (asm, inputs) = match id {
         "component.from_bodies" => (Asm::FromBodies { history: false }, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
         "component.create" => (
-            Asm::NewComponent { name: String::new(), activate: true },
+            Asm::NewComponent { name: String::new(), activate: true, virtual_item: false, quantity: String::new() },
             vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
         ),
         "joint.create" => {
@@ -2272,11 +2274,31 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 *active = 0;
             }
         }
-        Asm::NewComponent { name, activate } => {
+        Asm::NewComponent { name, activate, virtual_item, quantity } => {
             enter |= host.show([
                 Field::text("name", "Name", name, solidcraft_ui_text::tr_label("Component1")),
-                Field::section("component_options", "Options", true, vec![Field::toggle("activate", "Activate", activate)]),
+                Field::toggle("virtual", tr!("bom.virtual.item"), virtual_item),
             ]);
+            if *virtual_item {
+                inputs.clear();
+                *active = 0;
+                host.show([Field::hint("virtual_hint", tr!("bom.virtual.hint"))]);
+                enter |= host.show([Field::text("bom_quantity", tr!("bom.amount.per_placement"), quantity, "")]);
+                match crate::bom_panel::quantity_preview(&app.session.doc, quantity) {
+                    Ok(value) => {
+                        host.show([Field::value("amount", tr!("ui.quantity"), &value)]);
+                    }
+                    Err(reason) => {
+                        host.show([Field::warning("quantity_error", &reason)]);
+                    }
+                }
+                host.show([Field::hint("quantity_hint", tr!("bom.amount.hint"))]);
+            } else {
+                if inputs.is_empty() {
+                    inputs.push(SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true));
+                }
+                host.show([Field::section("component_options", "Options", true, vec![Field::toggle("activate", "Activate", activate)])]);
+            }
         }
         Asm::Joint(f) => {
             let picked = sel_items(inputs, 0);
@@ -4222,15 +4244,23 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             }
             cmd("component.from_bodies", p)
         }
-        Asm::NewComponent { name, activate } => {
+        Asm::NewComponent { name, activate, virtual_item, quantity } => {
+            let mut p = json!({ "activate": *activate && !*virtual_item });
+            if !name.trim().is_empty() {
+                p["name"] = json!(name.trim());
+            }
+            // Even preselected bodies from the frame before the toggle stay where they were.
+            if *virtual_item {
+                p["virtual"] = json!(true);
+                if !quantity.is_empty() {
+                    p["bom_quantity"] = json!(quantity);
+                }
+                return Ok(cmd("component.create", p));
+            }
             let picked = sel_items(inputs, 0);
             let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), picked);
             if !picked.is_empty() && bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
-            }
-            let mut p = json!({ "activate": activate });
-            if !name.trim().is_empty() {
-                p["name"] = json!(name.trim());
             }
             let mut out = cmd("component.create", p);
             // `run_new_component` sends the moves with the id the create returned (#21840).
