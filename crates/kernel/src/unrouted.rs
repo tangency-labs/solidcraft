@@ -81,11 +81,27 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     )
 }
 
-/// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used.
+/// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used. Made by
+/// the kernel that holds the bodies of the picked edges.
 pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&section_bodies(sections), OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
+    let op = OpKind::Loft;
+    let _ = which(op);
+    if let Some(operands) = crate::held_kernel::holds_all(&section_bodies(sections), op.name()) {
+        let operands = operands?;
+        let ask = |k: &dyn HeldKernel| {
+            // The bodies of the picked edges in the sections' order, as `section_bodies` has them.
+            let mut bodies = operands.iter();
+            let held = sections.iter().map(|section| match section {
+                ClosedLoftSection::Edges { edges, .. } => bodies.next().map(|body| ClosedLoftSection::Edges { body: body.held(), edges }),
+                ClosedLoftSection::Curves { section, chords } => Some(ClosedLoftSection::Curves { section, chords }),
+            });
+            k.closed_loft(&held.collect::<Option<Vec<_>>>()?, orders, crown, samples)
+        };
+        if let Some(made) = crate::held_kernel::ask(op.name(), ask) {
+            return made.and_then(|(body, corners)| Ok((adopt::made_from_nothing(body)?, corners)));
+        }
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples))
 }
 
 /// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
@@ -1087,6 +1103,63 @@ mod tests {
             assert!(want.history().is_some(), "{what}: solidcore names its faces");
             assert_eq!(got.history(), want.history(), "{what}");
         }
+    }
+
+    /// The loft from the rim of one round body to the rim of another, 20 mm further up, and from
+    /// that rim to a square drawn in space; each with whether a section has a corner.
+    fn closed_lofts(cans: &[Body; 2]) -> Result<[(Body, bool); 2]> {
+        use solidcraft_kernel_api::{PointPath, PointPiece};
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let corners = [v(20.0, 20.0, 30.0), v(-20.0, 20.0, 30.0), v(-20.0, -20.0, 30.0), v(20.0, -20.0, 30.0), v(20.0, 20.0, 30.0)];
+        let square = SpaceLoftSection::Space(PointPath { pieces: corners.windows(2).map(|side| PointPiece::Polyline(side.to_vec())).collect() });
+        let (top, bottom) = ([v(0.0, -10.0, 10.0)], [v(0.0, -10.0, 30.0)]);
+        let first = || ClosedLoftSection::Edges { body: &cans[0], edges: &top };
+        let loft = |last| closed_loft(&[first(), last], [Continuity::G0; 2], [0.0; 2], 41);
+        Ok([loft(ClosedLoftSection::Edges { body: &cans[1], edges: &bottom })?, loft(ClosedLoftSection::Curves { section: &square, chords: &[] })?])
+    }
+
+    /// Two round bodies of radius 10 mm, one from 0 to 10 mm up and one from 30 to 40 mm.
+    fn cans() -> [Body; 2] {
+        let v = |z: f64| solidcraft_kernel_api::record::Vec3::new(0.0, 0.0, z);
+        [0.0, 30.0].map(|z| crate::cylinder(v(z), v(1.0), 10.0, 10.0).expect("a round body"))
+    }
+
+    /// On solidcore the closed loft between two rims is the round wall between them, 400 pi mm2
+    /// (through 41 stations of each rim, so not to the last digit), without a corner; a square
+    /// has corners.
+    #[test]
+    fn closed_lofts_give_solidcores_shapes() {
+        let [(wall, round), (_, square)] = closed_lofts(&cans()).expect("closed lofts");
+        let want = 400.0 * std::f64::consts::PI;
+        let area = crate::measure::measure_mass(&wall).expect("measured").area;
+        assert!((area - want).abs() < 1e-4 * want, "{area}, by hand {want}");
+        assert_eq!((wall.face_count(), round, square), (1, false, true));
+        assert!(wall.held_body().is_none(), "solidcore's own");
+    }
+
+    /// In work on another kernel the kernel that holds the bodies makes the closed lofts of their
+    /// edges and holds them, as solidcore makes them. Bodies of two kernels are refused.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn closed_lofts_run_on_the_kernel_that_holds_the_bodies() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let own = cans();
+        let want = closed_lofts(&own).expect("solidcore's");
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| {
+            let held = cans();
+            for ((got, corner), (want, want_corner)) in closed_lofts(&held).expect("the loopback's").iter().zip(&want) {
+                assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the kernel of the bodies holds it");
+                let area = |b: &Body| crate::measure::measure_mass(b).expect("measured").area;
+                assert!((area(got) - area(want)).abs() < 1e-9 * area(want));
+                assert_eq!((got.face_count(), got.edge_count(), corner), (want.face_count(), want.edge_count(), want_corner));
+                assert_eq!((got.history(), want.history()), (None, None), "names no faces");
+            }
+            let [first, _] = held;
+            let [_, second] = own.clone();
+            assert!(matches!(closed_lofts(&[first, second]), Err(crate::KernelError::Refused { .. })), "bodies of two kernels");
+            let solidcores = closed_lofts(&own).expect("solidcore's bodies stay with it");
+            assert!(solidcores.iter().all(|(b, _)| b.held_body().is_none()));
+        });
     }
 
     /// A kernel that takes none of the lofts: work on it is refused each, and solidcore makes none.

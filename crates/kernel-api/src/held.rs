@@ -997,7 +997,7 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 
 /// A section of [`HeldKernel::closed_loft`]: edges of a body the kernel holds, picked by points on
 /// them, or sketch curves.
-pub type HeldClosedLoftSection<'a> = crate::op_values::ClosedLoftSection<'a, dyn HeldBody + 'a>;
+pub type HeldClosedLoftSection<'a> = crate::op_values::ClosedLoftSection<'a, dyn HeldBody>;
 
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
 /// composition root can hand the router a kernel whose types the router never names: the way a
@@ -1759,8 +1759,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// have no face: they are left straight towards the middle of the next section), `crown` (-0.9
     /// to 3) how fast it leaves each. `samples` is the least number of stations to
     /// read along a section: a kernel may take more, or loft the sections' own curves, and may give
-    /// the surface as one face or as several. Held by this kernel. `None`: the router runs
-    /// solidcore's.
+    /// the surface as one face or as several. Held by this kernel, without a history. `None`:
+    /// the router runs solidcore's.
     fn closed_loft(
         &self,
         _sections: &[HeldClosedLoftSection<'_>],
