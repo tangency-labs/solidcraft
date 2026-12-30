@@ -1573,14 +1573,19 @@ mod tests {
         assert_eq!(notes, vec![]);
         out.push(("edges", Some(100.0), 1, made));
 
-        let (made, from) = sew_touching_traced(&touching_cubes()).expect("a solid");
+        // Where the two cubes touch, each has an edge of its own: 36, not 35.
+        let given = self_touching();
+        let (made, from) = sew_touching_traced(&given).expect("a solid");
+        assert_eq!(made.edge_count(), 36);
         let from = from.expect("which face each was made from");
-        let normals: Vec<Vec3> = (0..made.face_count()).map(|f| made.planar_face(f).expect("a flat face").normal()).collect();
-        assert!(from.iter().zip(&normals).all(|(&k, n)| cube_normal(k).dot(*n) > 0.99), "{from:?}, {normals:?}");
-        let mut each = from.clone();
+        for (f, &k) in from.iter().enumerate() {
+            let (plane, (at, normal)) = (made.planar_face(f).expect("a flat face"), plane_of(&given[k]));
+            assert!(plane.normal().dot(normal) > 0.99 && (plane.origin - at).dot(normal).abs() < 1e-9, "face {f} from {k}");
+        }
+        let mut each = from;
         each.sort_unstable();
-        assert_eq!(each, (0..12).collect::<Vec<_>>(), "each face once");
-        out.push(("sewn", Some(2000.0), 12, made));
+        assert_eq!(each, (0..17).collect::<Vec<_>>(), "each face once");
+        out.push(("sewn", Some(6000.0), 17, made));
         out
     }
 
@@ -1619,27 +1624,46 @@ mod tests {
         b.edge_faces_and_points().iter().map(|(_, points)| middle(points)).collect()
     }
 
-    /// The outward normal of side `k` of a cube, and of side `k - 6` of the next.
+    /// The outward normal of side `k` of a cube.
     fn cube_normal(k: usize) -> Vec3 {
         let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
-        let axis = |a: usize| if k % 6 / 2 == a { sign } else { 0.0 };
+        let axis = |a: usize| if k / 2 == a { sign } else { 0.0 };
         solidcraft_kernel_api::record::Vec3::new(axis(0), axis(1), axis(2))
     }
 
-    /// The faces of two cubes of side 10 that touch along the edge at x 10, y 10.
-    fn touching_cubes() -> Vec<FaceSpec> {
-        let face = |k: usize| {
-            let n = cube_normal(k);
-            let at = if k < 6 { 0.0 } else { 10.0 };
-            let middle = solidcraft_kernel_api::record::Vec3::new(at + 5.0, at + 5.0, 5.0) + n * 5.0;
-            // Counter-clockwise from outside: `a` then `n` x `a`.
-            let a = solidcraft_kernel_api::record::Vec3::new(n.y.abs(), n.z.abs(), n.x.abs());
-            let b = n.cross(a);
-            let corners = [a * -5.0 - b * 5.0, a * 5.0 - b * 5.0, a * 5.0 + b * 5.0, b * 5.0 - a * 5.0].map(|c| middle + c);
-            let outline = (0..4).map(|i| EdgeSpec::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+    /// The faces of a 20 x 20 x 10 block with a cube of side 10 on each of two opposite quarters: one
+    /// solid, 6000 mm3, whose cubes touch along the edge above its middle.
+    fn self_touching() -> Vec<FaceSpec> {
+        // Each outline counter-clockwise from outside; the block's sides meet a cube over half their top.
+        let mut outlines = vec![
+            vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0], [20.0, 20.0, 0.0], [20.0, 0.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, 0.0, 10.0]],
+            vec![[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [20.0, 20.0, 10.0], [20.0, 10.0, 10.0], [20.0, 0.0, 10.0]],
+            vec![[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0, 20.0, 10.0], [10.0, 20.0, 10.0], [20.0, 20.0, 10.0]],
+            vec![[0.0, 20.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 10.0, 10.0], [0.0, 20.0, 10.0]],
+            vec![[10.0, 0.0, 10.0], [20.0, 0.0, 10.0], [20.0, 10.0, 10.0], [10.0, 10.0, 10.0]],
+            vec![[0.0, 10.0, 10.0], [10.0, 10.0, 10.0], [10.0, 20.0, 10.0], [0.0, 20.0, 10.0]],
+        ];
+        for o in [0.0, 10.0] {
+            let ring = [[o, o], [o + 10.0, o], [o + 10.0, o + 10.0], [o, o + 10.0]];
+            for k in 0..4 {
+                let ([ax, ay], [bx, by]) = (ring[k], ring[(k + 1) % 4]);
+                outlines.push(vec![[ax, ay, 10.0], [bx, by, 10.0], [bx, by, 20.0], [ax, ay, 20.0]]);
+            }
+            outlines.push(ring.map(|[x, y]| [x, y, 20.0]).to_vec());
+        }
+        let face = |points: Vec<[f64; 3]>| {
+            let at = |i: usize| Vec3::from(points[i % points.len()]);
+            let outline = (0..points.len()).map(|i| EdgeSpec::Line { a: at(i), b: at(i + 1) }).collect();
             FaceSpec { loops: vec![outline], surface: SurfSpec::Plane, probe: None }
         };
-        (0..12).map(face).collect()
+        outlines.into_iter().map(face).collect()
+    }
+
+    /// A corner of a flat face with straight edges, and its outward normal.
+    fn plane_of(face: &FaceSpec) -> (Vec3, Vec3) {
+        let [EdgeSpec::Line { a, b }, EdgeSpec::Line { b: c, .. }, ..] = face.loops[0].as_slice() else { panic!("two lines") };
+        (*a, (*b - *a).cross(*c - *b).normalized().expect("a direction"))
     }
 
     /// Volume of a solid, area of a sheet.
@@ -1709,7 +1733,7 @@ mod tests {
                 ("crown", crown_loop_sheet(&boxed, 0.2, &[]).map(drop)),
                 ("boundaries", boundary_patch(&[], 0.0, 5).map(drop)),
                 ("surface", boundary_surface(&[], &[]).map(drop)),
-                ("sewn", sew_touching_traced(&touching_cubes()).map(drop)),
+                ("sewn", sew_touching_traced(&self_touching()).map(drop)),
             ] {
                 assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{what}: {refused:?}");
             }
@@ -1734,7 +1758,7 @@ mod tests {
             fn backend(&self) -> solidcraft_kernel_api::BackendId {
                 ProbeKernel.backend()
             }
-            fn sew_touching(&self, _: &[FaceSpec]) -> Option<std::result::Result<HeldSewn, BackendError>> {
+            fn sew_touching(&self, given: &[FaceSpec]) -> Option<std::result::Result<HeldSewn, BackendError>> {
                 let body = std::sync::Arc::new(ProbeBox::new([0.0; 3], [10.0; 3])?);
                 let topology = body.topology()?.ok()?;
                 let side = |id: u64| {
@@ -1745,13 +1769,13 @@ mod tests {
                 let mut from = topology.faces.iter().map(|f| Some((f.id, side(f.id)?))).collect::<Option<Vec<_>>>()?;
                 match self.lapse {
                     1 => drop(from.pop()),
-                    2 => from[0].1 = 12,
+                    2 => from[0].1 = given.len(),
                     _ => {}
                 }
                 Some(Ok(HeldSewn { body, from: (self.lapse != 3).then_some(from) }))
             }
         }
-        let sewn = |lapse| crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Sews { lapse })).run(|| sew_touching_traced(&touching_cubes()));
+        let sewn = |lapse| crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Sews { lapse })).run(|| sew_touching_traced(&self_touching()));
         let (body, from) = sewn(0).expect("a solid");
         let from = from.expect("which face each was made from");
         assert_eq!(from.len(), 6);
