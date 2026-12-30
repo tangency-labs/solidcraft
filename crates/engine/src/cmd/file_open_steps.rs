@@ -77,7 +77,12 @@ impl OpenSteps {
         let Some(kernel) = for_designs() else { return Self::start_on(p, validation, RunsOn::default()) };
         let known = p.get("path").and_then(Value::as_str).and_then(solidcraft_io::read_kept_on_solidcore);
         if let Some(instead) = known.and_then(|known| known.of_kernel(&kernel)) {
-            return Self::start_on(p, validation, RunsOn::solidcore_instead(instead));
+            let mut steps = Self::start_on(p, validation, RunsOn::solidcore_instead(instead))?;
+            if let Some(steps) = &mut steps {
+                let named = steps.doc.runs_on.naming_the_steps_of(&steps.doc);
+                Arc::make_mut(&mut steps.doc).runs_on = named;
+            }
+            return Ok(steps);
         }
         let mut steps = Self::start_on(p, validation, RunsOn::only(kernel.clone()))?;
         if let Some(steps) = &mut steps {

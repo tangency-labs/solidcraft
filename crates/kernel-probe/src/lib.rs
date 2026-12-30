@@ -589,6 +589,10 @@ impl HeldKernel for ProbeKernel {
         BackendId(NAME)
     }
 
+    fn version(&self) -> Option<String> {
+        Some(VERSION.to_owned())
+    }
+
     fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         let Primitive::Box { a, b } = p else { return None };
         let (min, max) = ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)]);

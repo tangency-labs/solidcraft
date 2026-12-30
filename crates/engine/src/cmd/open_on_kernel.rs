@@ -48,7 +48,11 @@ pub(super) fn on_its_kernel<T: Built, E, S: Borrow<SavedModel>>(
     let run = |on: RunsOn, open: &mut dyn FnMut(RunsOn) -> Result<T, E>| on.clone().run(|| open(on));
     let Some(kernel) = for_designs() else { return run(RunsOn::default(), &mut open) };
     if let Some(instead) = known().and_then(|known| known.of_kernel(&kernel)) {
-        return run(RunsOn::solidcore_instead(instead), &mut open);
+        let mut here = run(RunsOn::solidcore_instead(instead), &mut open)?;
+        let design = here.design();
+        let named = design.doc.runs_on.naming_the_steps_of(&design.doc);
+        design.opened_on(named);
+        return Ok(here);
     }
     let mut there = run(RunsOn::only(kernel.clone()), &mut open)?;
     let design = there.design();

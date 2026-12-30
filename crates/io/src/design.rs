@@ -1753,7 +1753,7 @@ pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
 /// What the document of a design says of the kernel that can't build it.
 #[derive(serde::Deserialize)]
 struct KernelKept {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "solidcraft_doc::kernel_stamp::KeptOnSolidcore::if_readable")]
     kept_on_solidcore: Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore>,
 }
 

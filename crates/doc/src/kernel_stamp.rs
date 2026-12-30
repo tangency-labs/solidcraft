@@ -39,58 +39,90 @@ pub struct InsteadOf {
 }
 
 /// A step a kernel can't build, or a body it gives another shape.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub feature: u64,
     pub name: String,
-    /// The kernel's refusal, or how the shape differs.
+    /// The kernel's refusal, or how the shape differs. Empty where an earlier opening found it
+    /// ([`InsteadOf::known`]).
     pub why: String,
 }
 
 /// What a design saves of the kernel that can't build it ([`InsteadOf`],
 /// `format/pending/kept-on-solidcore.rs`), so that opening it again does not try that kernel first.
+/// The reasons are not saved: they are in the words of the program that found them, and can name a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptOnSolidcore {
     pub kernel: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_version: Option<String>,
+    pub kernel_version: String,
     pub app_version: String,
+    /// The features of [`InsteadOf::steps`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<Finding>,
+    pub steps: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bodies: Vec<Finding>,
+    pub bodies: Vec<KeptBody>,
+}
+
+/// A body of [`InsteadOf::bodies`], with the feature that makes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptBody {
+    pub feature: u64,
+    pub name: String,
 }
 
 impl KeptOnSolidcore {
     /// What a save of `doc` records of the kernel it does not run on. A step or body whose feature is
     /// deleted or suppressed by now is left out; where none is left there is nothing to record, and the
-    /// next opening tries the kernel. A design that runs on the program's kernel, as in a build that
-    /// names none for designs, keeps what it was opened with.
+    /// next opening tries the kernel. Nothing is recorded of a kernel that gives no version: a later one
+    /// could not be told from it. A design that runs on the program's kernel, as in a build that names
+    /// none for designs, keeps what it was opened with.
     #[must_use]
     pub fn of(doc: &crate::Document) -> Option<KeptOnSolidcore> {
-        if doc.runs_on.name().is_none() {
-            return doc.kept_on_solidcore.clone();
-        }
-        let of = doc.runs_on.instead_of()?;
-        let there = |found: &&Finding| doc.feature(found.feature).is_some_and(|f| !f.suppressed);
-        let still = |all: &[Finding]| all.iter().filter(there).cloned().collect::<Vec<_>>();
-        let (steps, bodies) = (still(&of.steps), still(&of.bodies));
-        (!steps.is_empty() || !bodies.is_empty()).then(|| KeptOnSolidcore {
-            kernel: of.kernel.to_owned(),
-            kernel_version: of.version.clone(),
-            app_version: APP_VERSION.to_owned(),
-            steps,
-            bodies,
-        })
+        let mut kept = match (doc.runs_on.name(), doc.runs_on.instead_of()) {
+            (None, _) => doc.kept_on_solidcore.clone()?,
+            (Some(_), of) => {
+                let of = of?;
+                KeptOnSolidcore {
+                    kernel: of.kernel.to_owned(),
+                    kernel_version: of.version.clone()?,
+                    app_version: APP_VERSION.to_owned(),
+                    steps: of.steps.iter().map(|step| step.feature).collect(),
+                    bodies: of.bodies.iter().map(|body| KeptBody { feature: body.feature, name: body.name.clone() }).collect(),
+                }
+            }
+        };
+        let there = |feature: u64| doc.feature(feature).is_some_and(|f| !f.suppressed);
+        kept.steps.retain(|step| there(*step));
+        kept.bodies.retain(|body| there(body.feature));
+        (!kept.steps.is_empty() || !kept.bodies.is_empty()).then_some(kept)
     }
 
     /// What this says of `kernel`, for a design to open on solidcore at once; `None` where it says
     /// nothing of it: it is of another kernel, or of another version of it or of the program, which may
-    /// build the design.
+    /// build the design. The steps have no name yet ([`RunsOn::naming_the_steps_of`]).
     #[must_use]
     pub fn of_kernel(self, kernel: &WorkKernel) -> Option<InsteadOf> {
-        let same = self.kernel == kernel.name() && self.kernel_version == kernel.version() && self.app_version == APP_VERSION;
-        same.then(|| InsteadOf { kernel: kernel.name(), version: self.kernel_version, known: true, steps: self.steps, bodies: self.bodies })
+        let version = kernel.version().filter(|version| *version == self.kernel_version)?;
+        if self.kernel != kernel.name() || self.app_version != APP_VERSION {
+            return None;
+        }
+        let finding = |feature, name| Finding { feature, name, why: String::new() };
+        Some(InsteadOf {
+            kernel: kernel.name(),
+            version: Some(version),
+            known: true,
+            steps: self.steps.into_iter().map(|step| finding(step, String::new())).collect(),
+            bodies: self.bodies.into_iter().map(|body| finding(body.feature, body.name)).collect(),
+        })
+    }
+
+    /// Read from a design. It only saves a try, so one of a shape this build does not know is no reason
+    /// to refuse the design: it is left out.
+    ///
+    /// # Errors
+    /// What the design's own text is refused for.
+    pub fn if_readable<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<KeptOnSolidcore>, D::Error> {
+        Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
     }
 }
 
@@ -121,6 +153,17 @@ impl RunsOn {
     #[must_use]
     pub fn instead_of(&self) -> Option<&InsteadOf> {
         self.1.as_deref()
+    }
+
+    /// This, with the steps an earlier opening found named as they are in `doc`, just opened.
+    #[must_use]
+    pub fn naming_the_steps_of(&self, doc: &crate::Document) -> RunsOn {
+        let Some(of) = self.instead_of().filter(|of| of.known) else { return self.clone() };
+        let mut of = of.clone();
+        for step in &mut of.steps {
+            step.name = doc.feature(step.feature).map(|f| f.name.clone()).unwrap_or_default();
+        }
+        RunsOn(self.0.clone(), Some(Arc::new(of)))
     }
 
     /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
