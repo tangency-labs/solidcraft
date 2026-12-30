@@ -47,6 +47,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.compare",
+            reason: "compares two saved reports a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.set",
             reason: "takes both parts and the decision as parameters",
         })
@@ -113,8 +119,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "drawing.sketch.line_weight",
             reason: "takes the sketch, its curves and the line as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
         })
     },
     || {
@@ -125,8 +143,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "drawing.dimension.compare",
-            reason: "compares the dimensions given with the model and changes nothing",
+            command: "sketch.snap.hold",
+            reason: "it holds the snap of the sketch tool that is already out",
         })
     },
 ];
