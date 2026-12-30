@@ -9280,6 +9280,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::dialogs_cell_grid::sync_direction(app, &mut d);
+    crate::dialogs_gusset::suggest(app, &mut d);
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
@@ -9562,6 +9563,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 d.sync_input_chains(&app.session);
                 // An Enter in this frame applies the mode just chosen with its direction.
                 crate::dialogs_cell_grid::sync_direction(app, d);
+                crate::dialogs_gusset::suggest(app, d);
                 if cell_enter {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
@@ -10261,6 +10263,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
+        // Sizes suggested for the old faces don't come back, typed ones do.
+        (Kind::Gusset(g), Kind::Gusset(_)) => g.start_over(),
         (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
             // A remembered auto-suggestion belonged to the old face: the new face gets its own,
             // and its side, whose classes the Class row offers. An authored designation stays.
