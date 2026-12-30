@@ -453,14 +453,17 @@ fn tight_corner_display_mesh_near_apex_has_no_slivers_or_flipped_normals() {
     let len = |v: Vec3| dot(v, v).sqrt();
 
     let pi = std::f64::consts::PI;
+    // what the r = 2 ball's surface takes at one corner, by Simpson's rule (`ball_corner` in
+    // solidcore-ops's blend tests)
+    let corner = 40.141_618_558_653_96;
     let concave_want = 14_000.0
         + 2.0 * 10.0 * (1.0 - 0.25 * pi) * 4.0
         + 20.0 * (1.0 - 0.25 * pi) * 25.0
-        + 2.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * pi) * 4.0);
+        + 2.0 * corner;
     let convex_want = 16_000.0
         - 4.0 * 20.0 * (1.0 - 0.25 * pi) * 4.0
         - (120.0 - 40.0) * (1.0 - 0.25 * pi) * 25.0
-        - 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * pi) * 4.0);
+        - 4.0 * corner;
 
     for (label, body, expected_tc_count, apex_normal, want_vol) in [
         (
@@ -503,7 +506,7 @@ fn tight_corner_display_mesh_near_apex_has_no_slivers_or_flipped_normals() {
                 matches!(
                     &f.surface,
                     Surface::RationalSpline { homogeneous, .. }
-                        if homogeneous.len() == 3 && homogeneous[0].len() == 3
+                        if homogeneous.len() == 9 && homogeneous[0].len() == 3
                 )
                 .then_some(i as u32)
             })
@@ -535,7 +538,7 @@ fn tight_corner_display_mesh_near_apex_has_no_slivers_or_flipped_normals() {
                 fplan.poles
             );
 
-            // Identify which boundary of the 3x3 TightCorner net is the collapsed apex P.
+            // Identify which boundary of the 9x3 TightCorner net is the collapsed apex P.
             let apex_pt = match &rec.faces[face_idx as usize].surface {
                 Surface::RationalSpline { homogeneous, .. } => {
                     let dehom = |h: [f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
@@ -545,11 +548,11 @@ fn tight_corner_display_mesh_near_apex_has_no_slivers_or_flipped_normals() {
                     };
                     let sides = [
                         (
-                            collapsed(homogeneous[0][0], homogeneous[1][0], homogeneous[2][0]),
+                            collapsed(homogeneous[0][0], homogeneous[4][0], homogeneous[8][0]),
                             dehom(homogeneous[0][0]),
                         ),
                         (
-                            collapsed(homogeneous[0][2], homogeneous[1][2], homogeneous[2][2]),
+                            collapsed(homogeneous[0][2], homogeneous[4][2], homogeneous[8][2]),
                             dehom(homogeneous[0][2]),
                         ),
                         (
@@ -557,8 +560,8 @@ fn tight_corner_display_mesh_near_apex_has_no_slivers_or_flipped_normals() {
                             dehom(homogeneous[0][0]),
                         ),
                         (
-                            collapsed(homogeneous[2][0], homogeneous[2][1], homogeneous[2][2]),
-                            dehom(homogeneous[2][0]),
+                            collapsed(homogeneous[8][0], homogeneous[8][1], homogeneous[8][2]),
+                            dehom(homogeneous[8][0]),
                         ),
                     ];
                     let found: Vec<Vec3> =

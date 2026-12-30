@@ -1,1 +1,0 @@
-split: a crossing line that runs along the edge of a surface goes on past a start point there, where it could end at the point and leave the rest out (#33340)

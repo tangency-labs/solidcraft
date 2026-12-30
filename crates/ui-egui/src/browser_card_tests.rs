@@ -313,6 +313,60 @@ fn a_component_renamed_to_a_taken_name_takes_the_next_number() {
     assert_eq!(name_of(&h, a), "Base");
 }
 
+/// A placement with a name of its own, as an import gives it, shows that name in its row: F2, a
+/// slow second click and the menu's Rename edit it, and the menu's Rename Component the part's.
+/// A placement named after its component still renames the component (#33891).
+#[test]
+fn renaming_a_placement_edits_the_name_its_row_shows() {
+    use crate::context_menu::{RenameWhat, Target};
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+    let component = made["component"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let first = h.app.session.doc.occurrences.iter().find(|o| o.component == component).map(|o| o.id).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component": component, "translate": [20,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.rename", json!({"occurrence": second, "name": "Left plate"})).unwrap();
+    let names = |h: &Harness| {
+        let doc = &h.app.session.doc;
+        let of = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap();
+        (doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap(), of(first), of(second))
+    };
+    let select = |h: &mut Harness, id: u64| {
+        h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![id] }]})).unwrap();
+        h.settle();
+    };
+    select(&mut h, second);
+    h.step(&json!({"key": "F2"})).unwrap();
+    let begun = h.app.menu.rename.clone().expect("F2 begins a rename");
+    assert_eq!((begun.what, begun.text.as_str()), (RenameWhat::Occurrence(second), "Left plate"));
+    h.step(&json!({"text": "Right plate"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(names(&h), ("Plate".into(), "Plate:1".into(), "Right plate".into()));
+
+    select(&mut h, first);
+    h.step(&json!({"key": "F2"})).unwrap();
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::Component(component)));
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    h.app.run("select.set", json!({"items": []})).unwrap();
+    h.settle();
+    let row = format!("row:occurrence:{second}");
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click": {"handle": row}})).unwrap();
+    h.frames(30);
+    let inline = h.app.menu.rename.clone().expect("a slow second click begins a rename");
+    assert!(inline.inline && inline.what == RenameWhat::Occurrence(second), "{inline:?}");
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    for (id, want) in [(first, vec![json!({"component": component})]), (second, vec![json!({"occurrence": second}), json!({"component": component})])]
+    {
+        let menu = crate::context_menu::entries(&h.app, &Target::Occurrence { path: vec![id] });
+        let found: Vec<Value> = menu.into_iter().filter(|item| item.id == "ui.rename").filter_map(|item| item.params).collect();
+        assert_eq!(found, want);
+    }
+}
+
 #[test]
 fn folder_visibility_target_clears_when_the_user_moves_on() {
     for action in
@@ -1155,6 +1209,99 @@ fn ctrl_click_placement_eye_isolates_the_selected_copy() {
     assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
+/// #42537: hidden and shown again by its eye, V or the menu, a component keeps its two hidden bodies hidden.
+#[test]
+fn hiding_and_showing_a_component_keeps_its_hidden_bodies_hidden() {
+    for control in ["eye", "V", "menu"] {
+        let mut h = Harness::new();
+        h.app.preferences.browser_components_open = true;
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        for n in 1..=5 {
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"Other"})).unwrap();
+        h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"})).unwrap();
+        h.app.run("browser.visibility", json!({"items":["Body1","Body2"],"visible":false})).unwrap();
+        let before = h.app.session.visibility.clone();
+        let target = Target::Occurrence { path: vec![part] };
+        h.settle();
+        for show in [false, true] {
+            if show {
+                h.app.run("component.activate", json!({"component":0})).unwrap();
+                h.settle();
+            }
+            match control {
+                "eye" => h.step(&json!({"click":{"handle":format!("eye:occurrence:{part}")}})).unwrap(),
+                "V" => {
+                    h.app.run("select.set", json!({"items":[Sel::Occurrence {path:vec![part]}]})).unwrap();
+                    h.step(&json!({"key":"V"})).unwrap();
+                }
+                _ => {
+                    let item = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.label == "Show/Hide").unwrap();
+                    assert_eq!(item.params.as_ref().unwrap()["paths"], json!([[part]]));
+                    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+                }
+            }
+            // By hand: hidden, none of the five is drawn; shown, all but Body1 and Body2, whose
+            // own eyes stay off throughout. The body of the other component stays drawn.
+            assert_eq!(h.app.session.occurrence_hidden(&[part]), !show, "{control}");
+            for n in 1..=5 {
+                let name = format!("Body{n}");
+                assert_eq!(body_hidden(&h, &name), n <= 2, "{control}: {name}'s own eye");
+                assert_eq!(h.app.body_drawn(&name), show && n > 2, "{control}: {name} drawn");
+            }
+            assert!(h.app.body_drawn("Other body"));
+            h.settle();
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.visibility.hidden_bodies, before.hidden_bodies);
+        assert!((1..=5).all(|n| !h.app.body_drawn(&format!("Body{n}"))));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.visibility, before);
+        for n in 1..=5 {
+            assert_eq!(h.app.body_drawn(&format!("Body{n}")), n > 2);
+        }
+    }
+}
+
+/// #42537: leaving isolation puts each body's own eye back as it was.
+#[test]
+fn isolate_component_eye_and_exit_restore_the_two_hidden_body_eyes() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    for n in 1..=5 {
+        h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("component.create", json!({"name":"Other"})).unwrap();
+    h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"})).unwrap();
+    h.app.run("browser.visibility", json!({"items":["Body1","Body2"],"visible":false})).unwrap();
+    let before = h.app.session.visibility.clone();
+    h.settle();
+    h.step(&json!({"click":{"handle":format!("eye:occurrence:{part}")},"ctrl":true})).unwrap();
+    // By hand: five bodies in the isolated placement show temporarily, and Other does not.
+    assert!((1..=5).all(|n| !body_hidden(&h, &format!("Body{n}")) && h.app.body_drawn(&format!("Body{n}"))));
+    assert!(!h.app.body_drawn("Other body"));
+    let isolated = h.app.session.visibility.clone();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let exit = crate::context_menu::items(&h.app, &Target::Occurrence { path: vec![part] }).into_iter().find(|i| i.id == "ui.unisolate").unwrap();
+    crate::context_menu::run_item(&mut h.app, &exit, egui::Pos2::ZERO);
+    assert_eq!(h.app.session.visibility, before);
+    for n in 1..=5 {
+        assert_eq!(body_hidden(&h, &format!("Body{n}")), n <= 2);
+        assert_eq!(h.app.body_drawn(&format!("Body{n}")), n > 2);
+    }
+    assert!(h.app.body_drawn("Other body"));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.visibility, isolated);
+    assert!(!h.app.body_drawn("Other body"));
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.visibility, before);
+    assert!(h.app.body_drawn("Other body"));
+}
+
 /// #26012: Alt-clicking a group's eye shows everything in the group, the group inside it included.
 /// When all of it shows, the same click hides it all. Each click is one undo step, and a body
 /// outside the group keeps its state. A plain click still hides the group alone, and the group's
@@ -1516,6 +1663,12 @@ fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
         let isolate = items.iter().find(|i| i.id == "ui.isolate").map(|i| i.params.clone());
         isolate.flatten().map(|p| p["bodies"].clone())
     };
+    let moved = |scope: &str| {
+        let items = crate::browser::group_items(&h.app, group, scope);
+        items.iter().find(|i| i.id == "ui.moveBodies").and_then(|i| i.params.clone()).map(|p| p["bodies"].clone())
+    };
+    assert_eq!(moved(&format!("o:{first}")), Some(json!(["KB"])), "Move/Copy takes the first placement's body (#36443)");
+    assert_eq!(moved(&format!("o:{second}")), Some(json!([copy])), "and in the copy the copy's body");
     assert_eq!(isolated(&format!("o:{first}")), Some(json!(["KB"])), "the first placement isolates its own body");
     assert_eq!(isolated(&format!("o:{second}")), Some(json!([copy])), "the copy isolates the copy's body");
 
@@ -1822,6 +1975,36 @@ fn semantic_click(h: &mut Harness, owners: &[ContentOwner], at: Pos2, modifiers:
     semantic_frame(h, owners, vec![egui::Event::PointerMoved(at)], modifiers);
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, true, modifiers)], modifiers);
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, false, modifiers)], modifiers);
+}
+
+/// The Bodies rows at the top of the History take the arrows as the Browser's do, so a click on one
+/// keeps them from the view too, plain and with Shift.
+#[test]
+fn arrows_in_the_historys_bodies_rows_leave_the_view_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.ui.show_browser = false;
+    h.app.run("view.history_layout", json!({"dock":"left","width":260})).unwrap();
+    h.app.preferences.timeline_origin_bodies = true;
+    h.frames(4);
+    let body = semantic_at(ContentOwner::HISTORY, "One");
+    h.step(&json!({"click":[body.x, body.y]})).unwrap();
+    h.frames(2);
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowDown"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Two".into() }], "Down goes to the next body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection.len(), 2, "Shift+Down adds the third body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    // Closed, the History gives the arrows up at once, with no frame drawn in between.
+    h.app.run("view.timeline", json!({"visible": false})).unwrap();
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert!((h.app.cam.yaw - before.yaw).abs() > 0.1, "Left turns the view once the History is closed");
 }
 
 #[test]
@@ -3430,6 +3613,29 @@ fn origin_rows_pick_hidden_planes_for_create_sketch() {
     }
 }
 
+/// A double-click on an origin plane's Browser row starts the first sketch of an empty design on
+/// it, also while the Origin is hidden. In a design with a body it selects the plane (#37113).
+#[test]
+fn double_clicking_an_origin_plane_row_starts_the_first_sketch() {
+    for empty in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        if !empty {
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        }
+        h.app.set_origin_shown(false);
+        h.app.tree.expanded.insert("origin".into());
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"row:XZ"},"double":true})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.active_sketch.is_some(), empty);
+        assert!(h.app.dialog.is_none());
+        if !empty {
+            assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]);
+        }
+    }
+}
+
 /// A pointer of `source` pressed at `at`, held still for `frames` frames, then lifted.
 fn hold(h: &mut Harness, source: crate::input_sources::Source, at: Pos2, frames: usize) {
     use crate::input_sources::{Phase, PointerEvent, PointerFrame};
@@ -3519,6 +3725,40 @@ fn the_browser_menu_folds_and_opens_the_whole_tree() {
     assert!(!crate::browser::is_open(&h.app, "c0/bodies", true), "folded");
     crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
     assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
+}
+
+/// #35493: the ⋯ menu's Collapse All folds the Annotations folder, its plane and its Notes
+/// sub-folder, and the Named Selections and Exploded Views folders; Expand All opens them again.
+#[test]
+fn the_browser_menu_folds_annotations_named_selections_and_exploded_views() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "On the plane", "plane": plane})).unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Loose"})).unwrap();
+    h.app.run("named_selection.save", json!({"name": "Left side", "items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.run("explode.create", json!({"name": "Apart", "scale": 1})).unwrap();
+    h.settle();
+    let plane_key = format!("annotation_plane:{plane}");
+    let keys = ["c0/annotations", plane_key.as_str(), "c0/annotations/notes", "namedselections", "explodedviews"];
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "{key} starts open");
+    }
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(!crate::browser::is_open(&h.app, key, true), "Collapse All folds {key}");
+    }
+    crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "Expand All opens {key}");
+    }
 }
 
 #[test]
@@ -3814,4 +4054,48 @@ fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
     crate::dialogs::cancel(&mut h.app);
     h.settle();
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
+}
+
+/// #40317: F2 renames the named selection or saved section whose row was clicked last, and their
+/// menus show F2.
+#[test]
+fn f2_renames_a_clicked_named_selection_or_saved_section() {
+    use crate::context_menu::{RenameWhat, Target, items};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
+    h.app.run("named_selection.save", json!({"items":[{"type":"body","name":"One"}],"name":"Picked"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Cut"})).unwrap();
+    h.app.tree.expanded.insert("namedselections".into());
+    h.app.tree.expanded.insert("analysis".into());
+    h.settle();
+    for (row, target, what) in [
+        ("namedselection:0", Target::NamedSelection { name: "Picked".into() }, RenameWhat::Selection("Picked".into())),
+        ("saved_section:Cut", Target::SavedSection { name: "Cut".into() }, RenameWhat::SavedSection("Cut".into())),
+    ] {
+        let menu = items(&h.app, &target);
+        assert_eq!(menu.iter().find(|i| i.label == "Rename").map(|i| i.shortcut.as_str()), Some("F2"), "{row}");
+        let label = match &what {
+            RenameWhat::SavedSection(_) => "row:Cut",
+            _ => "row:Picked",
+        };
+        h.step(&json!({"click":{"handle":label}})).unwrap();
+        h.step(&json!({"key":"F2"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(what), "{row}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+    }
+    // A saved section that is not on show is still the row picked.
+    crate::browser::set_saved_section_shown(&mut h.app, "Cut", false);
+    assert!(crate::dialogs::saved_section_planes(&h.app, "Cut").is_empty());
+    h.settle();
+    // Another row first: a second click on the same one would be a double click.
+    h.step(&json!({"click":{"handle":"row:Picked"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"click":{"handle":"row:Cut"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.menu.rename.as_ref().map(|r| r.what.clone()), Some(RenameWhat::SavedSection("Cut".into())), "hidden");
 }

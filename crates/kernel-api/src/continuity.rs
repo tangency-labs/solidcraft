@@ -144,6 +144,10 @@ pub enum Construction {
     /// section (or along the walls drafted beside it). Not a bridge: a kernel may build bridges
     /// and not this skin, or the other way round.
     LoftEnds,
+    /// A T-spline Surface's side attached to a chain of another body's edges
+    /// (`surface.tspline.attach`): the side meets the chain (G0), and the faces beside it in tangent
+    /// plane (G1) or curvature (G2). A linear cage attaches at G0 only.
+    TsplineAttach,
 }
 
 impl Construction {
@@ -154,7 +158,9 @@ impl Construction {
             Construction::Match | Construction::BlendCurve | Construction::Fillet | Construction::FilletCorner | Construction::Extend => {
                 Continuity::G1
             }
-            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds => Continuity::G0,
+            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds | Construction::TsplineAttach => {
+                Continuity::G0
+            }
         }
     }
 
@@ -170,6 +176,7 @@ impl Construction {
             Construction::FilletCorner => "a fillet's corners",
             Construction::Extend => "a surface extension",
             Construction::LoftEnds => "a loft's ends",
+            Construction::TsplineAttach => "a T-spline side attached to edges",
         }
     }
 }
