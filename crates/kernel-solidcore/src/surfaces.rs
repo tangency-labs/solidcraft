@@ -3092,12 +3092,25 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
+    thicken_opposite_sides_with(body, thickness, |b, t| crate::thicken(b, t, false), |a, b| crate::boolean(a, b, crate::BoolOp::Union))
+}
+
+/// [`thicken_opposite_sides`], each half wall made by `thicken` (to one side, by a signed
+/// thickness) and the two joined by `union` (the router's, for a sheet another kernel holds: that
+/// kernel makes them). A kernel whose histories don't tell the offset faces is refused here, as
+/// solidcore is.
+pub fn thicken_opposite_sides_with(
+    body: &Body,
+    thickness: f64,
+    thicken: impl Fn(&Body, f64) -> Result<Body>,
+    union: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Body, History)> {
     use crate::history::BodyHistory as _;
 
     let half = thickness.abs() / 2.0;
-    let front = crate::thicken(body, half, false)?;
-    let back = crate::thicken(body, -half, false)?;
-    let joined = crate::boolean(&front, &back, crate::BoolOp::Union)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
+    let front = thicken(body, half)?;
+    let back = thicken(body, -half)?;
+    let joined = union(&front, &back)?.ok_or_else(|| failed("symmetric Thicken did not join the two half walls"))?;
     if joined.is_surface() || joined.shell_count() != 1 || joined.material_region_count() != 1 {
         return Err(failed("symmetric Thicken did not join the two half walls into one solid"));
     }
@@ -4440,6 +4453,14 @@ pub fn loft_sheet_square_ends(
 /// order does not tell which of several lines is theirs: all refused as invalid input, naming the
 /// reason. Stopped work is [`KernelError::Stopped`].
 pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(loft_sheet_cut_back(body, sections, keep)?, body, &[]))
+}
+
+/// [`loft_sheet_relimited`] with its history over `[body]`, not carried back to what `body` was
+/// made from.
+pub(crate) fn loft_sheet_cut_back(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
     let curves = sections.iter().map(section_curves).collect::<Result<Vec<_>>>()?;
     // A section's curves by `steps` steps along each.
     let sample = |section: usize, steps: usize| {
@@ -4456,10 +4477,7 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
     // loft runs out and back through one place) would be sewn to itself there, which is refused.
     let sew = walls.len() > 1;
     let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
-    let step = sheet_of(pieces, sew, &[body])?;
-    // A loft through sketch sections is made from no operand bodies: its history names profile
-    // segments, which the composed history keeps.
-    Ok(record::after(step, body, &[]))
+    sheet_of(pieces, sew, &[body])
 }
 
 /// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
@@ -8825,6 +8843,50 @@ mod tests {
             // takes one off at the other
             let solid = thicken(&sheet, 1.0, false).unwrap();
             assert!(rel(measure(&solid).unwrap().volume, 150.0) < 1e-9, "{what}: {}", measure(&solid).unwrap().volume);
+        }
+    }
+
+    /// A loft from a regular outline (corners 20 out) to a circle 40 above it, thickened by 1
+    /// (#41241). Beside a corner the two walls touch at the circle, and there the crossing of their
+    /// offsets turned onto its other branch: from seven sides to a circle of radius 12 or 17 the
+    /// wall was refused for that kink. The fast run still refuses it, for the certified run that
+    /// follows, which takes the rules for touching walls. The issue's own loft, from a hexagon
+    /// inwards, is built by the usual rules.
+    ///
+    /// The volumes are the walls' slabs by Steiner's formula: ended at the mirror planes through
+    /// the edges inwards, and with the wedges d^2 tan(theta / 2) along each edge outwards.
+    #[test]
+    fn a_loft_from_corners_to_a_circle_thickens() {
+        use crate::validation::{Validation, check_kept, validating};
+        for (sides, radius, t, want, fast) in
+            [(6, 15.0, -1.0, 4136.198, true), (7, 12.0, 1.0, 4021.9873 + 76.5068, false), (7, 17.0, 1.0, 4604.4210 + 68.7290, false)]
+        {
+            let what = format!("{sides} sides to {radius}, by {t}");
+            let corner = |i: usize| {
+                let a = std::f64::consts::TAU * (i % sides) as f64 / sides as f64;
+                Vec2::new(20.0 * cad_geom::det::cos(a), 20.0 * cad_geom::det::sin(a))
+            };
+            let outline = (0..sides).map(|i| Seg2::Line { a: corner(i), b: corner(i + 1) }).collect();
+            let circle = Loop2::circle_from(Vec2::ZERO, radius, 0.0).segs;
+            let joins = [vec![false; sides], (0..circle.len()).map(|i| i > 0).collect()];
+            let shape = LoftShape { homogeneous_spacing: true, steady_halves: true, ..LoftShape::default() };
+            let secs = [(Plane::XY, outline), (Plane::XY.offset(40.0), circle)];
+            let sheet = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+            let built = |rigor| {
+                crate::with_rigor(rigor, || {
+                    validating(Validation::EachFeature, || {
+                        let made = thicken(&sheet, t, false)?;
+                        check_kept(&made).map(|()| made)
+                    })
+                    .0
+                })
+            };
+            let quick = built(crate::rigor::Rigor::Fast);
+            assert_eq!(quick.is_ok(), fast, "{what}: {:?}", quick.err());
+            let solid = built(crate::rigor::Rigor::Certified).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((solid.validity(), solid.face_count()), (vec![], 4 * sides), "{what}");
+            let volume = measure(&solid).unwrap().volume;
+            assert!(rel(volume, want) < 2e-5, "{what}: {volume}");
         }
     }
 
