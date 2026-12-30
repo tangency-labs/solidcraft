@@ -717,6 +717,32 @@ impl FilletBrep {
         }
     }
 
+    /// Whether `curve` leaves `surface` by more than `tol` along its UV trim `uv`, tested at
+    /// uniform samples along their shared span. Used to catch a near-tangent `srf_srf_intersection`
+    /// fit whose B-spline bulges off its surfaces (#43959) before replacing it with
+    /// [`Self::line_on_both_fillets`].
+    fn traced_curve_off_surface(
+        k: &Kernel,
+        curve: &Curve,
+        uv: &Curve,
+        surface: &Surface,
+        tol: f64,
+    ) -> Result<bool> {
+        let span = curve.natural_interval();
+        let uv_span = uv.natural_interval();
+        for i in 0..=8u32 {
+            let frac = f64::from(i) / 8.0;
+            let p3 = curve.evaluate_point(k, span.evaluate(frac))?;
+            let q2 = uv.evaluate_point(k, uv_span.evaluate(frac))?;
+            let s3 = surface.evaluate_point(k, crate::math::Point2::new(q2.x, q2.y))?;
+            let off = p3.distance(s3);
+            if off.is_nan() || off > tol {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Not upstream (solidcraft#37076): the edge between two fillets that meet at a slight
     /// turn, where the intersector found no curve through both its ends. The fillets are
     /// tangent to one smooth face, and so to each other, where the edge starts on it. Where that
@@ -732,7 +758,7 @@ impl FilletBrep {
     /// curve.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
-    fn line_on_both_fillets(
+    pub(super) fn line_on_both_fillets(
         &self,
         k: &Kernel,
         [start, end]: [VertexId; 2],
@@ -986,6 +1012,29 @@ impl FilletBrep {
                     let surfaces = [fillet_surface1, fillet_surface2];
                     self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
                         .ok_or(err)
+                }
+                Ok(traced) => {
+                    let off = match (&traced.curve_3d, &traced.uv_curve1, &traced.uv_curve2) {
+                        (Some(c), Some(u1), Some(u2)) => {
+                            Self::traced_curve_off_surface(k, c, u1, fillet_surface1, approx_tol)?
+                                || Self::traced_curve_off_surface(
+                                    k,
+                                    c,
+                                    u2,
+                                    fillet_surface2,
+                                    approx_tol,
+                                )?
+                        }
+                        _ => false,
+                    };
+                    if off {
+                        let surfaces = [fillet_surface1, fillet_surface2];
+                        Ok(self
+                            .line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
+                            .unwrap_or(traced))
+                    } else {
+                        Ok(traced)
+                    }
                 }
                 traced => traced,
             };

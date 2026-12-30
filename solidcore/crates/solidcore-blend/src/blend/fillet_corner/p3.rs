@@ -2753,6 +2753,46 @@ impl FilletCorner {
                 continue;
             }
 
+            // Across a smooth or near-tangent side seam between equal-size rounds whose rail
+            // landings sit only a few tolerances apart along the seam (for example, where a
+            // slanted tangent wall seam and a vertical chamfer seam offset the ball's contact
+            // along a curved corner by O(dx^2 / 2R), #43959), the two rounds' surfaces meet
+            // tangentially within second-order sagitta O(dist^2 / 2r) << approx_tol_3d and have
+            // no transverse side-cut crossing on either face. Keep the vertex unsplit at the
+            // rail landing nearer the corner vertex, which lies on the narrower round's boundary
+            // and strictly inside the wider round's domain within O(dist^2 / 2r), so
+            // `calc_edge_fillet_int_fillet` proves the shared section on both rounds.
+            if step1 == step2
+                && side_edge1 == side_edge2
+                && dist < 2.5 * self.approx_tol_3d
+                && check_tangential_edgeuse_at_parameter(
+                    k,
+                    target,
+                    side_eu_for_1,
+                    edge_param1,
+                    2.0,
+                )?
+            {
+                let vert_pnt = target
+                    .vertex(
+                        self.vertex
+                            .ok_or_else(|| invalid(OP_TOPO, "m_cpVertex is NULL"))?,
+                    )?
+                    .point;
+                let (near_param, near_pnt) =
+                    if pnt1.distance_squared(vert_pnt) <= pnt2.distance_squared(vert_pnt) {
+                        (edge_param1, pnt1)
+                    } else {
+                        (edge_param2, pnt2)
+                    };
+                set_vertex_point(pseudo, adjust_vert, near_pnt)?;
+                pseudo
+                    .fillet_vertex_mut(adjust_vert)?
+                    .set_original_t_param(near_param);
+                ii += 1;
+                continue;
+            }
+
             // The fork's (WR-644, tangency-labs/smlib@2223108): two rounds mitred at the
             // common face's concave corner whose rails meet the side edge at two places.
             // The larger round cut by the side face, and the smaller round's rail, run on

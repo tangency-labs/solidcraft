@@ -1243,6 +1243,49 @@ fn shares_a_face_with_another(
     Ok(false)
 }
 
+/// Whether an open chain `on_chain` (indices into `edges`) joins two non-planar edges that are
+/// not pieces of the same whole edge (`super::fit_size::whole_edge`). Where a curved edge meets
+/// only planar edges (for example, a drafted box's rounded corner between two straight sides,
+/// #43959), each planar strip keeps its constant offsets and the curved strip's stationwise
+/// radius matches them smoothly at the join. Where two distinct curved edges meet, a piece's
+/// run-on past their shared vertex measures against its own curved faces (#34345).
+///
+/// # Errors
+///
+/// Those of the topology reads and `whole_edge`.
+fn curved_edges_meet_on_chain(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+    between_planes: &[bool],
+) -> Result<bool> {
+    let curved: Vec<EdgeId> = on_chain
+        .iter()
+        .filter(|&&i| !between_planes.get(i).copied().unwrap_or(false))
+        .filter_map(|&i| edges.get(i).copied())
+        .collect();
+    if curved.len() <= 1 {
+        return Ok(false);
+    }
+    for (pos, &one) in curved.iter().enumerate() {
+        let mut whole: Option<Vec<EdgeId>> = None;
+        for &other in curved.iter().skip(pos + 1) {
+            if !meet_at_a_vertex(b, one, other)? {
+                continue;
+            }
+            let pieces = match &whole {
+                Some(p) => p,
+                None => whole.insert(super::fit_size::whole_edge(k, b, one)?.0),
+            };
+            if !pieces.contains(&other) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether both faces of edge `id` are of a kind a chamfer held station by station is built
 /// between (`LinearCrossSectionFsg::definition_surface`'s supports: planes, B-splines,
 /// revolved and extruded surfaces, cones, spheres and tori). A face with no surface is not.
@@ -2201,7 +2244,10 @@ impl FilletSession<'_> {
         let chains = chains_among(k, target, edges, TANGENCY)?;
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
-        // chain keeps its middles, as before (its narrowest is a separate change)
+        // chain keeps its middles, as before (its narrowest is a separate change). Closed
+        // chains with planar edges (such as a drafted box's four rounded corners) are still
+        // closed chains for station-by-station setbacks below (#43959).
+        let mut closed_chain = vec![false; edges.len()];
         let mut closed_unanchored = vec![false; edges.len()];
         for index in 0..edges.len() {
             let size = value(OP_ALONG, sizes, index)?;
@@ -2226,6 +2272,11 @@ impl FilletSession<'_> {
             let closed = ends
                 .iter()
                 .all(|v| v.is_some() && ends.iter().filter(|w| *w == v).count() == 2);
+            if closed && !knife.get(index).copied().unwrap_or(false) {
+                if let Some(slot) = closed_chain.get_mut(index) {
+                    *slot = true;
+                }
+            }
             if anchored || !closed || knife.get(index).copied().unwrap_or(false) {
                 continue;
             }
@@ -2373,13 +2424,12 @@ impl FilletSession<'_> {
                             )
                         })
                     }),
-                    // a distance and an angle, between planes whose wedges ask for different
-                    // offsets: both held at every station of the edges between them (#37076),
-                    // where the angle fits every edge. The offset on the distance's face may be
-                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    // a distance and an angle, where the wedge varies along the chain (#37076,
+                    // #43959): both held at every station of the curved edges, where the angle
+                    // fits every edge. The offset on the distance's face may be 0 or negative
+                    // (`HeldAngle`: an angle at or below a wall's lean)
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
-                            && conflicting_planes
                             && !super::open_chains_one_offset()
                             && on_chain.iter().all(|&other| {
                                 wedges.get(other).copied().is_some_and(|w| {
@@ -2433,7 +2483,7 @@ impl FilletSession<'_> {
             // measured wedges agree though the wedge varies along an edge (a slanted rim of one
             // closed edge, or of two mirror-image arcs, #36151): its widest wedge is compared
             // too, as its ends and middle can all lie where it is narrowest.
-            let closed = closed_unanchored.get(index).copied().unwrap_or(false);
+            let closed = closed_chain.get(index).copied().unwrap_or(false);
             if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
                 let tol = 0.5 * target.tolerance();
                 let mut low = [f64::INFINITY; 2];
@@ -2454,26 +2504,27 @@ impl FilletSession<'_> {
                 if shares_a_face_with_another(k, target, edges, &on_chain, sizes, &wedges)? {
                     runs_out = true;
                 }
-                // COMPROMISE (T-7073): a chain of more than one edge keeps its one offset, as
-                // before. Where its pieces join, a piece's run-on past its own edge lies beside
-                // the next edge but still holds its setback against its own faces, so the band
-                // there is not the size asked (#34345): 18823's slot wall chained into a round
-                // and a groove removed 0.2502 held so, where its setbacks held from the real
-                // edge remove about 0.32 to 0.36 (the case's derivation) and main's one offset
-                // 0.4438. A single open edge is held, and so is a closed chain, as one whose
-                // edges' measured wedges differ is above. So is one edge in pieces, split where
-                // its curve is (a slanted rim at its highest point, #37799) or where a surface
-                // beside it is (a cylinder's seam ends on it, #36895): each piece's run-on lies
-                // on the next one's own surfaces, and holds its setback there.
+                // COMPROMISE (T-7073): an open chain where two distinct curved edges meet keeps
+                // its one offset, as before. Where two curved pieces join, a piece's run-on past
+                // its own edge lies beside the next curved edge but still holds its setback
+                // against its own faces, so the band there is not the size asked (#34345):
+                // 18823's slot wall chained into a round and a groove removed 0.2502 held so,
+                // where its setbacks held from the real edge remove about 0.32 to 0.36 (the
+                // case's derivation) and main's one offset 0.4438. A single open edge is held,
+                // a closed chain (with or without planar edges) is held, a chain whose curved
+                // corners only meet planar edges is held (#43959: at each planar-to-curved
+                // tangent join, the local normals approach the planar strip's and both give the
+                // same radius and end chord), and one curved edge split at a curve or surface
+                // seam (#37799, #36895) is held because its pieces share `whole_edge`.
                 if on_chain.len() > 1 && !closed {
-                    let mut whole = Vec::new();
-                    if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
-                        whole = super::fit_size::whole_edge(k, target, id)?.0;
-                    }
                     runs_out = runs_out
-                        || !on_chain
-                            .iter()
-                            .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
+                        || curved_edges_meet_on_chain(
+                            k,
+                            target,
+                            edges,
+                            &on_chain,
+                            &between_planes,
+                        )?;
                 }
                 for &other in &on_chain {
                     if runs_out {

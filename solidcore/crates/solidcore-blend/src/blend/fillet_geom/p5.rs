@@ -1417,7 +1417,7 @@ impl FilletBrep {
             return super::tangent_end_rib::split_mitre(k, [s1, s2], points, second, tol);
         }
         let mut direction = q - p;
-        srf_srf_intersection(
+        let traced = srf_srf_intersection(
             k,
             self,
             Some(start),
@@ -1430,7 +1430,24 @@ impl FilletBrep {
             pair.angle_tol,
             true,
             None,
-        )
+        );
+        match traced {
+            Err(err)
+                if matches!(
+                    err.blend_failure(),
+                    Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                ) =>
+            {
+                self.line_on_both_fillets(k, [start, end], [s1, s2], tol)?
+                    .map(|c| SrfSrfCurves {
+                        curve_3d: c.curve_3d,
+                        uv_curve1: c.uv_curve1,
+                        uv_curve2: c.uv_curve2,
+                    })
+                    .ok_or(err)
+            }
+            other => other,
+        }
     }
 
     /// `SmFilletVertex::CalcFilletIntFillet`: the vertex at the end of the

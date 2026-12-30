@@ -26451,14 +26451,14 @@ fn chamfered_drafted_tray(draft: f64) -> (Body, Vec<usize>) {
 /// The body before: 18 faces, 40 edges, 24 vertices. Each round adds its face and its two
 /// rails in place of its edge (8 faces, 8 edges). Without the draft each joint is a Join: its
 /// vertex becomes the two ends of one section edge (8 edges, 8 vertices), 26 faces, 56 edges
-/// and 32 vertices. With the draft each joint is a Turn. The straight run's rail on
-/// the chamfer meets the mitre within the seam's zone: the two chamfer rails and the
-/// mitre end at that seam. On the wall the mitre ends inside the upright round, so
-/// a side cut joins it to the wall seam. Each old joint becomes three vertices with
-/// two edges between them (26 faces, 64 edges, 40 vertices). Check all eight four-way
-/// vertices against the straight runs below. The rounds between the planes are
-/// exact cylinders; those round the corners are exact tori without the draft and carry their
-/// round's definition with it.
+/// and 32 vertices. With the draft, the stationwise chamfer (#43959) eliminates the 1.1 degree
+/// crease that forced eight split side cuts before (26 faces, 64 edges, 40 vertices), leaving
+/// only a 0.088 degree twist at the top edge that crosses 0 degrees at the r = 1 rail: every
+/// joint closes cleanly on a single shared section edge (26 faces, 56 edges, 32 vertices).
+/// The rounds between the planes are exact cylinders; those round the corners are exact tori
+/// without the draft and B-spline skins with it (the stationwise chamfer's curved corner faces
+/// now carry their own procedural-blend definition, `order = 0`, which `definition_enclosable`
+/// does not enclose for a second-order round definition).
 ///
 /// Without the draft the volume removed is exact: the straight runs (two of 80, two of 50)
 /// each take the round's section, r^2 (tan(a/2) - a/2) with the faces' normals a = 45
@@ -26497,17 +26497,13 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             let made = blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
                 .unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
-            let counts = if draft == 0.0 {
-                [26, 56, 32]
-            } else {
-                [26, 64, 40]
-            };
-            assert_eq!(body.counts().unwrap(), counts, "{case}");
+            assert_eq!(body.counts().unwrap(), [26, 56, 32], "{case}");
             assert_eq!(made.made.len(), 8, "{case}");
             // each round on a straight run, between two planes, is its exact cylinder (a
             // cone's kind); one round an R10 corner without the draft is its exact torus (a
-            // surface of revolution), with it a round between the chamfer's curved piece and
-            // the upright cone, which carries its definition
+            // surface of revolution), with it a B-spline skin between the upright cone and the
+            // stationwise chamfer's curved procedural-blend face (whose order-0 stationwise
+            // definition `definition_enclosable` does not enclose for a nested round definition)
             let (_, brep) = kernel_copy(&body);
             let faces = brep.face_list();
             let round_faces: Vec<_> = made.made.iter().map(|&f| faces[f]).collect();
@@ -26532,7 +26528,7 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             let corners = if draft == 0.0 {
                 "surface-of-revolution"
             } else {
-                "definition"
+                "b-spline"
             };
             let mut want = vec!["cone"; 4];
             want.extend([corners; 4]);
@@ -26560,12 +26556,16 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
                 for (u, v) in [(along, across), (across, along)] {
                     for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                         let p = Vec3::new(sx * (50.0 + u), sy * (35.0 + v), z);
+                        // At an unsplit smooth-seam join, the straight and corner rails land
+                        // O(dx^2 / 2R) (~2.1e-5 at r = 0.5, within approx_tol_3d = 4 * tol)
+                        // apart on the vertical chamfer seam, so the merged vertex sits within
+                        // 4 * tol of the straight-run crossing `p`.
                         let corner = brep
                             .vertex_list()
                             .iter()
                             .copied()
                             .find(|&id| {
-                                brep.vertex(id).unwrap().point.distance(p) <= brep.tolerance()
+                                brep.vertex(id).unwrap().point.distance(p) <= 4.0 * brep.tolerance()
                             })
                             .unwrap_or_else(|| panic!("{case}: missing chamfer joint at {p:?}"));
                         let edges =
@@ -51636,6 +51636,11 @@ fn assert_closed_edge_loop(part: &Body, members: &[usize], ctx: &str) {
 fn issue_36057_round_on_chamfer_top_edge_of_drafted_tray() {
     use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
+    // Reference volumes reflect the exact stationwise corner chamfer (#43959): on outward-drafted
+    // trays (draft > 0), the prior single-offset chamfer was narrower than asked at all four
+    // rounded corners (e.g. 1.971 mm vs 2.000 mm at 2 deg), leaving extra volume (+0.93589 mm^3
+    // for R=5 C=2, +1.17232 mm^3 for R=6 C=2, +1.73556 mm^3 for R=6 C=2.5, +0.61774 mm^3 for
+    // R=8 C=1.19, +0.13555 mm^3 for R=4 C=0.8).
     for (half_x, half_y, height, draft_deg, upright_r, chamfer_d, round_r, expected_vol) in [
         (
             50.0_f64,
@@ -51645,16 +51650,16 @@ fn issue_36057_round_on_chamfer_top_edge_of_drafted_tray() {
             5.0_f64,
             2.0_f64,
             0.2_f64,
-            Some(69_727.277_86_f64),
+            Some(69_726.341_97_f64),
         ),
-        (50.0, 35.0, 10.0, 2.0, 5.0, 2.0, 0.3, Some(69_726.945_72)),
-        (50.0, 35.0, 10.0, 2.0, 6.0, 2.0, 0.3, Some(69_636.347_16)),
-        (50.0, 35.0, 10.0, 2.0, 6.0, 2.5, 0.2, Some(69_274.187_77)),
-        (50.0, 35.0, 10.0, 2.0, 6.0, 2.5, 0.3, Some(69_273.857_33)),
+        (50.0, 35.0, 10.0, 2.0, 5.0, 2.0, 0.3, Some(69_726.009_82)),
+        (50.0, 35.0, 10.0, 2.0, 6.0, 2.0, 0.3, Some(69_635.174_82)),
+        (50.0, 35.0, 10.0, 2.0, 6.0, 2.5, 0.2, Some(69_272.452_21)),
+        (50.0, 35.0, 10.0, 2.0, 6.0, 2.5, 0.3, Some(69_272.121_77)),
         (50.0, 35.0, 10.0, 1.5, 5.0, 2.0, 0.3, None),
         // PR #37330 review regressions that build directly at solidcore-ops level:
-        (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, Some(69_817.180_787)),
-        (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, Some(18_307.532_863)),
+        (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, Some(69_816.563_02)),
+        (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, Some(18_307.397_29)),
     ] {
         let profile = [
             Curve::Line {
@@ -51832,7 +51837,8 @@ fn issue_36057_round_on_chamfer_top_edge_of_drafted_tray() {
         )
         .unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        assert!((volume(&b) - 17_205.617_522).abs() < 0.01);
+        // #43959: stationwise top chamfer removes 0.19957 mm^3 more at the 4 drafted corners.
+        assert!((volume(&b) - 17_205.417_900).abs() < 0.01);
     }
     {
         let (n, apothem, height, draft_deg, upright_r, chamfer_d, round_r) =
@@ -51906,7 +51912,8 @@ fn issue_36057_round_on_chamfer_top_edge_of_drafted_tray() {
         both.extend(low_chain);
         blend(&b, Blend::Round, &both, &[round_r], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        assert!((volume(&b) - 89_924.623_893).abs() < 0.01);
+        // #43959: inward draft (-2 deg) previously over-cut the 5 corners by 0.12121 mm^3.
+        assert!((volume(&b) - 89_924.744_915).abs() < 0.01);
     }
 }
 
@@ -54676,6 +54683,260 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
                     "{case}: {added}, want {want}"
                 );
             }
+        }
+    }
+}
+
+/// Issue #43959: chamfering the bottom edge of a drafted box around a rounded vertical corner
+/// must hold the requested setback at every station around the corner (instead of carrying the
+/// straight wall's single constant rolling-ball radius around the corner, which made the chamfer
+/// too wide for inward draft and too narrow for outward draft).
+///
+/// Reproduces the exact 60 x 40 x 20 mm drafted box with one R5 vertical corner fillet and a
+/// 2 mm equal-distance bottom chamfer along the 3-edge tangent chain across all seven tapers
+/// (-10, -5, -2, 0, +2, +5, +10 degrees), checking midpoint corner width (= 2.000 mm), bottom
+/// face area symmetry and accuracy, removed volume, and `CheckLevel::All` validity.
+#[test]
+fn issue_43959_drafted_box_rounded_corner_chamfer_holds_setback_across_tapers() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let corners = [
+        [-30.0, -20.0, 0.0],
+        [30.0, -20.0, 0.0],
+        [30.0, 20.0, 0.0],
+        [-30.0, 20.0, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+
+    // (ui_taper_deg, issue_bottom_area_mm2, issue_vol_removed_mm3)
+    // Negative UI taper = walls leaning inward (positive extrude draft angle).
+    let cases = [
+        (-10.0_f64, 2202.195_f64, 189.732_f64),
+        (-5.0, 2202.101, 192.405),
+        (-2.0, 2202.074, 193.308),
+        (0.0, 2202.069, 193.614),
+        (2.0, 2202.074, 193.680),
+        (5.0, 2202.101, 193.330),
+        (10.0, 2202.195, 191.548),
+    ];
+    let mut areas = Vec::new();
+    for (ui_taper_deg, ref_area, ref_vol) in cases {
+        let extrude_draft = -ui_taper_deg.to_radians();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            extrude_draft,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let shift = 10.0 * extrude_draft.tan();
+        let upright = nearest_edge(&b, [30.0 - shift, 20.0 - shift, 10.0]);
+        blend(&b, Blend::Round, &[upright], &[5.0], &[], Corners::Filled).unwrap();
+
+        let long_bottom = nearest_edge(&b, [0.0, 20.0, 0.0]);
+        let chain = tangent_chain(&b, None, &[long_bottom], &[], 5.0_f64.to_radians())
+            .unwrap()
+            .members;
+        assert_eq!(
+            chain.len(),
+            3,
+            "taper {ui_taper_deg}: expected 3-edge chain"
+        );
+
+        let (k0, brep0) = kernel_copy(&b);
+        let corner_edge_idx = *chain
+            .iter()
+            .find(|&&ei| {
+                let eid = brep0.edge_list()[ei];
+                let faces = edge::faces(&brep0, eid, None).unwrap();
+                faces.iter().any(|&f| {
+                    let s = brep0.face(f).unwrap().surface.as_ref().unwrap();
+                    surface_kind_name(s) != "plane"
+                })
+            })
+            .unwrap();
+        let corner_eid = brep0.edge_list()[corner_edge_idx];
+        let curve0 = edge::evaluation_curve(&brep0, corner_eid).unwrap().unwrap();
+        let mid0 = curve0
+            .evaluate_point(&k0, brep0.edge(corner_eid).unwrap().interval.evaluate(0.5))
+            .unwrap();
+
+        let vol_before = volume(&b);
+        blend(&b, Blend::Chamfer, &chain, &[2.0], &[], Corners::Filled).unwrap();
+        let chk = b.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "taper {ui_taper_deg}: {}", chk.text);
+        let vol_removed = vol_before - volume(&b);
+
+        let order = b.own_order();
+        let (k1, brep1) = kernel_copy(&b);
+        let bottom_face = (0..brep1.face_list().len())
+            .find(|&fi| {
+                let fid = brep1.face_list()[fi];
+                let s = brep1.face(fid).unwrap().surface.as_ref().unwrap();
+                if let SurfaceKind::Plane(p) = s.kind() {
+                    let (o, n, _) = p.is_planar();
+                    o.z.abs() < 1e-6 && n.z.abs() > 0.999
+                } else {
+                    false
+                }
+            })
+            .unwrap();
+        let bottom_area = b.face_area(&order, bottom_face, 1e-9).unwrap();
+
+        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let bottom_edges: Vec<usize> = (0..samples.len())
+            .filter(|&i| samples[i].iter().all(|p| p[2].abs() < 1e-6))
+            .collect();
+        let width_at_mid = bottom_edges
+            .iter()
+            .map(|&i| {
+                edge_closest_point(&k1, &brep1, brep1.edge_list()[i], mid0)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min);
+
+        assert!(
+            (width_at_mid - 2.0).abs() < 1e-4,
+            "taper {ui_taper_deg}: corner midpoint width {width_at_mid:.6} != 2.000"
+        );
+        assert!(
+            (bottom_area - ref_area).abs() < 0.05,
+            "taper {ui_taper_deg}: bottom area {bottom_area:.6} vs {ref_area:.3}"
+        );
+        assert!(
+            (vol_removed - ref_vol).abs() < 0.05,
+            "taper {ui_taper_deg}: removed vol {vol_removed:.6} vs {ref_vol:.3}"
+        );
+        areas.push((ui_taper_deg, bottom_area));
+    }
+    // Equal-and-opposite tapers must yield identical bottom face areas.
+    for i in 0..3 {
+        let (t_neg, a_neg) = areas[i];
+        let (t_pos, a_pos) = areas[areas.len() - 1 - i];
+        assert!(
+            (a_neg - a_pos).abs() < 1e-4,
+            "taper {t_neg} area {a_neg:.6} != taper {t_pos} area {a_pos:.6}"
+        );
+    }
+}
+
+/// Issue #43959: closed 4-corner foot loop of a drafted box with equal distances, unequal two
+/// distances, and distance-angle chamfers holds the requested bottom setback around every rounded
+/// vertical corner and builds a valid solid.
+#[test]
+fn issue_43959_drafted_box_four_corner_closed_and_asymmetric_chamfers() {
+    use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let profile = [
+        Curve::Line {
+            start: [-30.0, -20.0, 0.0],
+            end: [30.0, -20.0, 0.0],
+        },
+        Curve::Line {
+            start: [30.0, -20.0, 0.0],
+            end: [30.0, 20.0, 0.0],
+        },
+        Curve::Line {
+            start: [30.0, 20.0, 0.0],
+            end: [-30.0, 20.0, 0.0],
+        },
+        Curve::Line {
+            start: [-30.0, 20.0, 0.0],
+            end: [-30.0, -20.0, 0.0],
+        },
+    ];
+    for ui_taper_deg in [-10.0_f64, 10.0] {
+        let extrude_draft = -ui_taper_deg.to_radians();
+        let base = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            extrude_draft,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let shift = 10.0 * extrude_draft.tan();
+        let uprights = [
+            [30.0 - shift, -20.0 + shift, 10.0],
+            [30.0 - shift, 20.0 - shift, 10.0],
+            [-30.0 + shift, 20.0 - shift, 10.0],
+            [-30.0 + shift, -20.0 + shift, 10.0],
+        ]
+        .map(|p| nearest_edge(&base, p));
+        blend(&base, Blend::Round, &uprights, &[5.0], &[], Corners::Filled).unwrap();
+
+        let seed = nearest_edge(&base, [0.0, -20.0, 0.0]);
+        let chain = tangent_chain(&base, None, &[seed], &[], 5.0_f64.to_radians())
+            .unwrap()
+            .members;
+        assert_eq!(
+            chain.len(),
+            8,
+            "taper {ui_taper_deg}: expected closed 8-edge loop"
+        );
+
+        let (k0, brep0) = kernel_copy(&base);
+        let corner_eid = chain
+            .iter()
+            .map(|&ei| brep0.edge_list()[ei])
+            .find(|&eid| {
+                edge::faces(&brep0, eid, None).unwrap().iter().any(|&f| {
+                    surface_kind_name(brep0.face(f).unwrap().surface.as_ref().unwrap()) != "plane"
+                })
+            })
+            .unwrap();
+        let c0 = edge::evaluation_curve(&brep0, corner_eid).unwrap().unwrap();
+        let mid0 = c0
+            .evaluate_point(&k0, brep0.edge(corner_eid).unwrap().interval.evaluate(0.5))
+            .unwrap();
+
+        for (label, d1, second, want_bottom) in [
+            ("equal(2)", 2.0, ChamferSecond::Distance(2.0), 2.0),
+            ("unequal(2,1)", 2.0, ChamferSecond::Distance(1.0), 2.0),
+            ("unequal(1,2)", 1.0, ChamferSecond::Distance(2.0), 1.0),
+            (
+                "angle(2,45deg)",
+                2.0,
+                ChamferSecond::Angle(45.0_f64.to_radians()),
+                2.0,
+            ),
+        ] {
+            let b = base.copy().unwrap();
+            chamfer_sides_facing(&b, &chain, d1, second, [0.0, 0.0, -1.0])
+                .unwrap_or_else(|e| panic!("taper {ui_taper_deg} {label}: {e:?}"));
+            let chk = b.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "taper {ui_taper_deg} {label}: {}", chk.text);
+
+            let order = b.own_order();
+            let (k1, brep1) = kernel_copy(&b);
+            let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            let bottom_edges: Vec<usize> = (0..samples.len())
+                .filter(|&i| samples[i].iter().all(|p| p[2].abs() < 1e-6))
+                .collect();
+            let width_mid = bottom_edges
+                .iter()
+                .map(|&i| {
+                    edge_closest_point(&k1, &brep1, brep1.edge_list()[i], mid0)
+                        .unwrap()
+                        .closest
+                        .distance
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (width_mid - want_bottom).abs() < 1e-4,
+                "taper {ui_taper_deg} {label}: corner midpoint width {width_mid:.6} != {want_bottom}"
+            );
         }
     }
 }

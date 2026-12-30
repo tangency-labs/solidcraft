@@ -55,14 +55,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::curve::curve::Curve;
-use crate::error::EntityRef;
-use crate::error::Result;
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_normal_at_uv, whole_face_box};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1356,7 +1356,32 @@ fn foot_on(
     let Some(away) = void_faceuse(b, face)? else {
         return Ok(None);
     };
-    let n = face_normal_at_uv(k, b, face, uv, away)?.value;
+    let n = match face_normal_at_uv(k, b, face, uv, away) {
+        Ok(u) => u.value,
+        // `face_normal_at_uv` certifies an interval enclosure, which is only implemented for
+        // constant-radius circular blends between NURBS faces; fall back to the exact point
+        // normal on other procedural blends (such as stationwise chamfers, #43959).
+        Err(SolidError::Unsupported { .. }) => {
+            let sign = match b.faceuse(away)?.orientation {
+                OrientType::Same => 1.0,
+                OrientType::Opposite => -1.0,
+                OrientType::Unknown => return Ok(None),
+            };
+            let Ok(unit) = surface
+                .evaluate_normal(
+                    k,
+                    uv,
+                    crate::nurbs::knots::Side::Left,
+                    crate::nurbs::knots::Side::Left,
+                )?
+                .unitize()
+            else {
+                return Ok(None);
+            };
+            unit * sign
+        }
+        Err(e) => return Err(e),
+    };
     Ok(Some(((foot, uv), n)))
 }
 
