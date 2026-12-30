@@ -589,6 +589,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
 | another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
 | an edge its face already has, all along it and nearer than the two tolerances together (a hole's rim, or an earlier blend's rail) | beside an edge | one place or two by the coincidence rule ([booleans.md](booleans.md) §5): within the larger tolerance the rail meets the edge's vertices as it passes them and the narrow face between closes up; past it the rail does not run along the edge and the face is kept (`curve_class/refused_vertex_run.rs`). An edge looser than the rail, or one the rail starts at a vertex of, is read by the sum of the two tolerances |
+| a corner of the face it rolls on, passed by little more than the body's tolerance (the end of an earlier chamfer's flat the round is a hair wider than) | past a corner | a short edge past the corner, as for a longer piece. Where the blend is refused or built with the two vertices as one, it is worked once more at the tolerance that tells them apart, never finer than the body's own edges and vertices fit ([short_piece.rs](../crates/solidcore-blend/src/blend/short_piece.rs)) |
 
 **A consumed straight riser.** For opposite concavity rounds on a straight step, overlapping bands do not imply
 intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders.
@@ -1070,9 +1071,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   first flat's wall only past the round's contact, the other flat is the End under the whole
   round, and that wall runs on down to it as far as the line. The piece is planned from the planes
   before the rounds and joined on after them, where its middle is open air and nothing of its
-  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
-  rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
-  and so do flats whose line does not run up into the part (an end under an overhang,
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Two inside edges end
+  to end at a corner in one pick (a funnel's sloping edge and its outlet's, #43921) are rounded in
+  turns, and each turn does the same; a turn whose piece cannot be joined on is refused. Constant
+  rounds of an edge between two planes only. A round is refused where a hole in a wall or a flat
+  comes into the piece and what is missing of it lies against solid wall beside the hole; an
+  opening that breaks out over a face's own outline, or takes all that is missing, keeps the End as
+  it is, and so do flats whose line does not run up into the part (an end under an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
   `solidcore-ops/tests/blend.rs`).
 
@@ -1275,6 +1280,10 @@ was, but on a flat ledge about a coaxial wall: a post's foot round too large for
 the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
 `a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
 `a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
+Nor does it hold where the sharp edge has a vertex of the round's own edge: the face between the two
+runs out to nothing there, as a plate's slope does where its top meets a bar's round top. There too
+the margin is the tangency tolerance (#43614). Test:
+`a_foot_round_on_a_slope_that_thins_out_stays_on_the_slope`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
@@ -1408,7 +1417,9 @@ For concave overflow the added material ends flush with the continued cliff face
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
 rim tangentially where its planar support ends. Its strips share their section on the continued
 support. Where a rail crosses that rim into free space, the continued wall cuts the strip at the
-crease. The crease and the crossed rim edges bound the extension of the wall. A closed strip
+crease. Where the rim bounds a slot or pocket with straight rims and flat walls, one of them leaning, all
+its walls are continued and cut the strip together, so its ends lie on the leaning ones too (`blend.rs`
+`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). The crease and the crossed rim edges bound the extension of the wall. A closed strip
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.
@@ -1451,6 +1462,14 @@ Each cause is decided from its own geometry, before the construction that it wou
   whole once the balls reach its deepest point (`NoteFitOfPolygonsTakenWhole`'s bound). This is
   judged before the corners and the trace, whose rails would have no length. The refusal names
   that depth, open.
+- **A polygon face taken whole with a side left sharp.** A rib's two long top edges and the one at
+  its end meet in a ridge too, but the bound above asks for every side. Once every route has refused,
+  `open_limit` reads the size at which nothing is left of the face, its sharp sides kept in place,
+  and at that size (or within its fit margin below) each blend is built alone and the bodies are
+  intersected, as with all sides blended. A size above it by no more than the edges' tolerance counts
+  as the limit: a round is then built at the limit, a chamfer at the size asked for. Only where each blend's ends run out through the sides
+  beside them: past the far end of a shorter side a blend made alone may stop short, and the
+  intersection would keep what it left.
 - **A collapsed offset.** A ball as wide as a face it rolls on (a cylinder or sphere of its radius,
   with the ball inside) has its offset of that face collapsed onto the axis or centre, so its centre
   is fixed. The zone it sweeps ends in a section of the ball only where the plane through an end of

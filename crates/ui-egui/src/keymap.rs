@@ -961,13 +961,14 @@ fn key_source(app: &SolveApp, id: &str) -> Option<String> {
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
+    let heading = tr!(app, "prefs.modifier_keys");
     let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
-    if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
+    if !query.is_empty() && ![label, "preview_reselect", key, heading, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
         return;
     }
-    ui.strong(app.tr_label("Modifier Keys"));
+    ui.strong(heading);
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let combo = ui.allocate_ui(egui::vec2(160.0, ui_kit::row_height()), |ui| {
