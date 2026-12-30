@@ -4520,6 +4520,28 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     assert!(!doc.copy_material_sources_covered_by("AB_mir", &covered));
     let both = std::collections::HashSet::from(["A", "B", "AB_mir"]);
     assert!(doc.copy_material_sources_covered_by("AB_mir", &both));
+
+    // Copies whose feature is suppressed or behind the marker follow as well, and theirs too (#43214).
+    let looks = |doc: &Document| ["Seed (2)", "Seed (2) mir", "Seed (3)", "Seed moved"].map(|b| doc.appearances.bodies.get(b).cloned());
+    let mut old = None;
+    for (step, look) in [&red, &blue, &gold].into_iter().enumerate() {
+        doc.feature_mut(pat_id).unwrap().suppressed = step == 0;
+        doc.feature_mut(nested_mir).unwrap().suppressed = step == 1;
+        doc.marker = (step == 2).then_some(0);
+        doc.appearances.bodies.insert("Seed".into(), look.clone());
+        doc.propagate_copy_appearances(&[("Seed", old.clone())]);
+        old = Some(look.clone());
+        assert_eq!(looks(&doc), [old.clone(), old.clone(), Some(green.clone()), old.clone()], "step {step}");
+    }
+
+    // A body made while the pattern is off that has the name of one of its copies is no copy.
+    doc.marker = None;
+    doc.feature_mut(pat_id).unwrap().suppressed = true;
+    let other = doc.add_feature(doc.feature(joined_id).unwrap().kind.clone(), None).unwrap();
+    doc.feature_mut(other).unwrap().body_names = vec!["Seed (2)".into()];
+    doc.appearances.bodies.insert("Seed".into(), red.clone());
+    doc.propagate_copy_appearances(&[("Seed", Some(gold.clone()))]);
+    assert_eq!(looks(&doc), [Some(gold.clone()), Some(gold), Some(green), Some(red)]);
 }
 
 #[test]

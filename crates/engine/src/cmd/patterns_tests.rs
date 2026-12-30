@@ -9556,7 +9556,10 @@ fn a_mirrored_combine_follows_the_part_of_its_tool_and_target_moved_later() {
     let (one, _, _) = pockets(&mut s, "BoxB");
     assert!(rel(one, 16000.0 - 150.0) < 1e-9, "the Combine alone leaves {one}");
     let r = run(&mut s, "solid.mirror", json!({"features": ["PegCut"], "plane": "MirrorPlane"}));
-    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    // Its tool is read in a moved part's frame, where its history is not known yet, so BoxB loses
+    // its own here, and the mirror says that and nothing else (#37227).
+    let told = r["warning"].as_str().is_none_or(|w| w.starts_with("this feature can't tell where the faces of BoxB came from") && !w.contains(';'));
+    assert!(r["error"].is_null() && told, "{r}");
     let (v, _, got) = pockets(&mut s, "BoxB");
     assert!(rel(v, 15800.0) < 1e-9 && got.len() == 1 && near(got[0].1, [5.0, 7.5, 25.0]), "before the move: {v} {got:?}");
     run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [4, 0, 0]}));

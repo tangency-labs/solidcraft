@@ -1199,6 +1199,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let carry_holes = optional_flag(p, "carry_holes", true, cmd)?;
     let stitch = optional_flag(p, "stitch", true, cmd)?;
     let keep_original = optional_flag(p, "keep_original", true, cmd)?;
+    let bridge_root_fillets = optional_flag(p, "bridge_root_fillets", true, cmd)?;
     let suppress = optional_expr(p, "suppress_holes_below", cmd)?;
     if let Some(e) = &suppress {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
@@ -1211,7 +1212,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: 0.0,
         mid_tolerance: input.tolerance,
     };
-    let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
+    let analysis = mid::analyze_with(&input.body, &opts, bridge_root_fillets).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
         None => analysis.pairs.iter().filter(|x| review || x.confidence == mid::Confidence::High).cloned().collect(),
@@ -1257,6 +1258,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         stitch,
         remove_original: !keep_original,
         tolerance: input.tolerance_expr,
+        bridge_root_fillets,
         faces_one_way,
     };
     add_feature(s, p, kind)
@@ -1274,7 +1276,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
         mid_tolerance: input.tolerance,
     };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
-    let c = mid::completeness(&a, &mid::confident(&a));
+    let fjoints = mid::flat_joints(&input.body, &a)?;
+    let confident = mid::confident(&a);
+    let c = if confident.len() == a.pairs.len() {
+        mid::completeness_with_joints(&a, &confident, &fjoints)
+    } else {
+        mid::completeness_for_body(&input.body, &a, &confident)?
+    };
     let reply = MidsurfaceAnalysis {
         body: input.name,
         max_thickness: input.max,
@@ -1320,6 +1328,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|l| {
                 let (reason, gap, pairs) = match &l.reason {
                     mid::Reason::Rim { pairs } => ("rim", None, pairs.clone()),
+                    mid::Reason::RootFillet { pairs } => ("root_fillet", None, pairs.clone()),
                     mid::Reason::NotPlanar => ("not_plane_or_cylinder", None, Vec::new()),
                     mid::Reason::OutOfRange { gap } => ("out_of_range", Some(*gap), Vec::new()),
                     mid::Reason::TooThin { gap } => ("too_thin", Some(*gap), Vec::new()),
@@ -1350,7 +1359,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 MidsurfaceJoint { pairs: j.pairs.to_vec(), kind: kind.into(), centre, radius, ends: None, warning: None, why }
             })
-            .chain(mid::flat_joints(&input.body, &a)?.into_iter().map(|j| {
+            .chain(fjoints.into_iter().map(|j| {
                 let (kind, ends, warning, why) = match j.kind {
                     mid::FlatJointKind::Made { meet, ends, warning } => {
                         let kind = match meet {
@@ -1371,6 +1380,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             faces: c.faces,
             paired: c.paired.len(),
             rims: c.rims.len(),
+            bridged: c.bridged.len(),
             uncovered: c.reported.into_iter().map(|(face, why)| MidsurfaceUncovered { face, why }).collect(),
         },
         param_warnings: Vec::new(),
@@ -3493,6 +3503,109 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         one_surface(&s, "L", 2, 400.0, "undone");
         one_surface(&s, "Floor", 1, 750.0, "undone");
+    }
+
+    /// Cuts a hole of radius 1 at `at` in the sheet `Floor` (z = 0), which is kept at `keep`.
+    fn hole_in_floor(s: &mut Session, at: [f64; 2], keep: [f64; 3]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(s, "sketch.circle.center", json!({"center": at, "radius": 1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": keep}));
+    }
+
+    /// Surface Fillet and Chamfer beside a hole (#37539): a 10 x 10 wall on the edge of a 20 x 10
+    /// floor with a hole of radius 1, 4, 10 or 15 mm from the seam. Size 2 takes a 2 x 10 strip
+    /// off each: 80 of the wall and 180 - pi of the floor stay, with a quarter cylinder (10 pi)
+    /// or a bevel 2 sqrt 2 wide. With `first` the floor is as it was, 200 - pi.
+    #[test]
+    fn surface_fillet_and_chamfer_keep_a_hole_beside_the_seam() {
+        let pi = std::f64::consts::PI;
+        for (command, size, blend) in [("surface.fillet", "radius", 10.0 * pi), ("surface.chamfer", "distance", 20.0 * 2f64.sqrt())] {
+            for (x, trim) in [(15.0, "both"), (10.0, "both"), (4.0, "both"), (15.0, "first")] {
+                let case = format!("{command}, hole at {x}, {trim}");
+                let mut s = Session::default();
+                polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [0.0, 10.0]], 0.0, 10.0);
+                sheet(&mut s, "XY", "Floor", [0.0, 0.0], [20.0, 10.0]);
+                hole_in_floor(&mut s, [x, 5.0], [18.0, 1.0, 0.0]);
+                let mut p = json!({"a": {"body": "Wall", "point": [0, 5, 8]}, "b": {"body": "Floor", "point": [7, 5, 0]}, "trim": trim});
+                p[size] = json!(2);
+                run(&mut s, command, p);
+                if trim == "both" {
+                    one_surface(&s, "Wall", 3, 260.0 - pi + blend, &case);
+                } else {
+                    one_surface(&s, "Wall", 2, 80.0 + blend, &case);
+                    one_surface(&s, "Floor", 1, 200.0 - pi, &case);
+                }
+            }
+        }
+    }
+
+    /// The L of `surface_fillet_rounds_an_l_on_a_floor` kept inside, its floor with a hole at
+    /// (10, 10): inside the box round the L's two rounds, but its rim 7 mm clear of both rails, at
+    /// y = 2 and x = 18 (#37539). The areas are that test's, less the hole's pi.
+    #[test]
+    fn surface_fillet_rounds_an_l_round_a_hole_in_the_floor() {
+        let pi = std::f64::consts::PI;
+        let mut s = l_on_a_floor();
+        hole_in_floor(&mut s, [10.0, 10.0], [25.0, -3.0, 0.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [5, 5, 0]}, "radius": 2}));
+        one_surface(&s, "L", 5, 320.0 + 324.0 - pi + 2.0 * (18.0 * pi + 4.0), "L round a hole");
+    }
+
+    /// Surface Chamfer beside a hole in a curved surface (#37539): a cylinder of radius 100 about Z
+    /// from -10 to 80 degrees, 10 high, and a wall running 50 in from its edge at -10 degrees. A
+    /// chamfer of 35 reaches a chord of 35 along the cylinder, 2 asin(35 / 200) = 20.2 degrees, so
+    /// to 10.2 degrees. A hole of radius 3 (1.7 degrees each way) at 0 degrees is in the middle of
+    /// what it takes, though outside the box round the seam and the bevel, and is refused, naming
+    /// the distance that stops short of it; at 14
+    /// and at 60 degrees it is clear and stays: the area is that of the chamfer without a hole
+    /// less what the hole took off the cylinder.
+    #[test]
+    fn surface_chamfer_beside_a_hole_in_a_curved_surface() {
+        let at = |r: f64, deg: f64, z: f64| {
+            let a = deg.to_radians();
+            [r * a.det_cos(), r * a.det_sin(), z]
+        };
+        let flat = |p: [f64; 3]| [p[0], p[1]];
+        let model = |hole: Option<f64>| {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[flat(at(50.0, -10.0, 0.0)), flat(at(100.0, -10.0, 0.0))], 0.0, 10.0);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+            let (start, end, through) = (flat(at(100.0, -10.0, 0.0)), flat(at(100.0, 80.0, 0.0)), flat(at(100.0, 35.0, 0.0)));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": arc["created"]["curves"], "distance": 10, "body_name": "Round"}));
+            if let Some(deg) = hole {
+                // Drawn square to the radius at `deg`: x along the arc, y up.
+                let plane = json!({"origin": [0, 0, 0], "x_dir": at(1.0, deg + 90.0, 0.0), "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": "Hole"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 3}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.trim", json!({"body": "Round", "curves": {"sketch": "Hole"}, "keep": at(100.0, 75.0, 1.0)}));
+            }
+            s
+        };
+        let chamfer =
+            json!({"a": {"body": "Wall", "point": at(55.0, -10.0, 5.0)}, "b": {"body": "Round", "point": at(100.0, 75.0, 5.0)}, "distance": 35});
+        let mut plain = model(None);
+        let whole = area(&plain, "Round");
+        run(&mut plain, "surface.chamfer", chamfer.clone());
+        let chamfered = area(&plain, "Wall");
+        for deg in [14.0, 60.0] {
+            let mut s = model(Some(deg));
+            let lost = whole - area(&s, "Round");
+            // The disc x^2 + z^2 <= 9 on the cylinder is the integral of 1 / sqrt(1 - x^2 / 100^2),
+            // 9 pi (1 + (9 / 4) / (2 x 100^2)) and terms below 1e-6. It is a difference of two areas
+            // near 100 x pi / 2 x 10 = 1571, so it is compared to 1e-6 of that.
+            let want = 9.0 * std::f64::consts::PI * (1.0 + 9.0 / 80_000.0);
+            assert!((lost - want).abs() < 1e-6 * whole, "{deg}: {lost} vs {want}");
+            run(&mut s, "surface.chamfer", chamfer.clone());
+            one_surface(&s, "Wall", 3, chamfered - lost, &format!("hole at {deg} degrees"));
+        }
+        let e = model(Some(0.0)).execute("surface.chamfer", &chamfer).expect_err("a hole in the band").to_string();
+        // Its near edge is asin(3 / 100) before 0 degrees, a chord of 200 sin((10 - 1.7191) / 2)
+        // = 14.44 from the edge at -10 degrees.
+        assert!(e.contains("the largest distance that fits is 14.4"), "{e}");
     }
 
     /// The bodies beside `kept`, by name.
