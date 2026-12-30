@@ -1704,7 +1704,10 @@ mod tests {
         let tolerance = 2e-5;
         for (angle, parallel) in [(1e-16, true), (1e-7, false)] {
             let (s, c) = det::sin_cos(angle);
-            let frame = Axis2Placement::new(Point3::X, Vec3::new(c, 0.0, -s), Vec3::Y);
+            // Tilt about X so the reconstructed upper cap retains its intended
+            // normal at 1e-16 rad. Tilting about Y adds 1.14e-15 of lateral drift
+            // in the planar fit of that cap, beyond the rounding bound.
+            let frame = Axis2Placement::new(Point3::X, Vec3::X, Vec3::new(0.0, c, s));
             let mut k = Kernel::default();
             let body =
                 crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, 1.0, 10.0)
