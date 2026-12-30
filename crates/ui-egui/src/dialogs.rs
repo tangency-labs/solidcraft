@@ -10287,8 +10287,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *offset_start |= !start.is_empty();
         }
         (Kind::Revolve { axis, .. }, Kind::Revolve { axis: fresh, .. }) => *axis = fresh.clone(),
-        // The last box belonged to its parts, and its inputs to that window.
-        (Kind::Section { to_box, .. }, Kind::Section { to_box: fresh, .. }) => *to_box = fresh.clone(),
+        // The last box belonged to its parts, and its inputs to that window. Which plane was turned
+        // to the view belonged to that cut: a new one is turned itself.
+        (Kind::Section { to_box, placement, .. }, Kind::Section { to_box: fresh, .. }) => {
+            *to_box = fresh.clone();
+            placement.faced = None;
+        }
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
@@ -10322,8 +10326,6 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
-        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
-        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
