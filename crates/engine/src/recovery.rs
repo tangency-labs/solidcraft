@@ -401,7 +401,13 @@ pub(crate) fn restore_validating(doc: Document, draft: Option<&[u8]>, path: Opti
     restore_draft(Session::opened_at_validating(doc, None, path, validation), draft)
 }
 
-pub(crate) fn restore_draft(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
+/// The design of `session`, just opened, with the Form that was being edited, on the design's kernel.
+pub(crate) fn restore_draft(session: Session, draft: Option<&[u8]>) -> Result<Session> {
+    let runs_on = session.doc.runs_on.clone();
+    runs_on.run(|| restore_draft_there(session, draft))
+}
+
+fn restore_draft_there(mut session: Session, draft: Option<&[u8]>) -> Result<Session> {
     let base_dirty = if let Some(bytes) = draft {
         let (form, dirty) = Draft::restore(&session, bytes)?;
         session.active_component = form.authoring_component;
