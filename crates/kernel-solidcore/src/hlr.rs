@@ -27,7 +27,7 @@ impl Workers for Threads {
         let work = || kernels.within(work);
         std::thread::scope(|scope| {
             let started: Vec<_> =
-                (0..count).filter_map(|_| std::thread::Builder::new().name("solidcraft-hlr".into()).spawn_scoped(scope, &work).ok()).collect();
+                (0..count).filter_map(|_| std::thread::Builder::new().name("solidcraft-hlr".into()).spawn_scoped(scope, work).ok()).collect();
             let any = !started.is_empty();
             for worker in started {
                 // A worker that panicked lost its items, which the kernel reports as an error.
