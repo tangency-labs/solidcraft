@@ -63,7 +63,6 @@ use solidcraft_feature_sheet_metal::{
     Surface, Tail, ZoneEnds, anchor_past_outer_sharp, curve_through, develop, fold, tear_slit,
 };
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
@@ -1104,10 +1103,18 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                 out
             })
             .collect();
-        // Where a line meets the tangent line, near the end.
+        let out = (base - tangent).signum();
+        // Where a line meets the tangent line, near the end. A slanted side that runs from the
+        // anchor toward the tangent line and stops short of it (such as a small corner chamfer,
+        // #40695) is not carried on past its far end. One that runs away from the bend (a leg beside
+        // the edge) or a square step is: it says what stands beside the end (see [`SideWay`]).
         let meets = |(p, q): ((f64, f64), (f64, f64))| -> Option<f64> {
             let (ds, dy) = (q.0 - p.0, q.1 - p.1);
             if dy.abs() <= 1e-9 * (ds.abs() + dy.abs()) {
+                return None;
+            }
+            let left = ((p.1 - tangent) * out).min((q.1 - tangent) * out);
+            if ds.abs() > tol && left > tol && left < (base - tangent) * out - tol {
                 return None;
             }
             let s = p.0 + ds * (tangent - p.1) / dy;
@@ -1125,7 +1132,6 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         // Whether the side from the anchor to `to` has more of the panel past the bend's end beside
         // it: it runs away from the bend, or stops short of the tangent line where the outline's
         // next line, to `then`, runs on past the end along the anchor.
-        let out = (base - tangent).signum();
         let beside_more = |to: (f64, f64), then: Option<(f64, f64)>| {
             (to.1 - base) * out > tol
                 || (to.1 - tangent) * out > tol && then.is_some_and(|then| (then.1 - to.1).abs() <= tol && (to.0 - then.0) * inward > tol)
@@ -2101,16 +2107,16 @@ fn read_surfaces(
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
     // outline: the faces round it are the sheet's rims or its other panels.
     let loops_of = |f: usize| -> Vec<(Vec<usize>, Opening)> {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { return Vec::new() };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { return Vec::new() };
         let outer = |edges: &[usize]| {
             let first = edges.first().and_then(|e| uses.iter().find(|u| u.edge == *e)).and_then(|u| u.chart.first().copied());
             first.is_some_and(|c| region.outer.segs.iter().any(|s| s.point_at(s.closest_param(c).clamp(0.0, 1.0)).dist(c) <= tol * 100.0))
         };
-        face.loops
-            .iter()
+        loops
+            .into_iter()
             .filter_map(|l| match l {
-                Bounds::Edges { edges } => Some(edges.iter().map(|oe| oe.edge as usize).collect::<Vec<usize>>()),
-                Bounds::Vertex { .. } => None,
+                TopoLoop::Edges(edges) => Some(edges.into_iter().map(|(e, _)| e as usize).collect::<Vec<usize>>()),
+                TopoLoop::Vertex(_) => None,
             })
             .filter(|edges| !outer(edges))
             .map(|edges| {
@@ -2265,11 +2271,7 @@ fn read_surfaces(
         // inside `g`, facing the other way. Points inside, as a rounded edge's tangent line
         // lies `d` from the plate's other side without being a wall.
         let across_wall = |g: usize| -> Option<usize> {
-            const AT: [f64; 3] = [0.5, 0.25, 0.75];
-            let [[u0, u1], [v0, v1]] = q.record().faces.get(g)?.domain;
-            AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
-                let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0))?;
-                let n = q.face_normal(g, uv)?;
+            at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
                 let back = p - n * d;
                 q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| meet(n, -m)))
             })
@@ -2339,17 +2341,14 @@ fn read_surfaces(
     if let (true, Some(d)) = (recognizing && !surface, sheet) {
         // Whether another face lies about the sheet's thickness behind face `g`, facing back.
         let walled = |g: usize| -> bool {
-            const AT: [f64; 3] = [0.5, 0.25, 0.75];
-            let Some([[u0, u1], [v0, v1]]) = q.record().faces.get(g).map(|f| f.domain) else { return false };
-            AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).any(|uv| {
-                let (Some(p), Some(n)) = (q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0)), q.face_normal(g, uv)) else {
-                    return false;
-                };
+            at_points_inside(b, &q, g, (tol * 10.0, near), |p, n| {
                 let back = p - n * d;
                 q.faces_at(back, d * NEARLY)
                     .into_iter()
                     .any(|(_, h)| h != g && q.face_uv(h, back, d).and_then(|uv| q.face_normal(h, uv)).is_some_and(|m| between(n, -m) <= 2.0 * NEARLY))
+                    .then_some(())
             })
+            .is_some()
         };
         let missed = side.difference(&skipped).flat_map(|&f| edges_of(f).iter().map(move |&(e, g)| (f, e, g))).find_map(|(f, e, g)| {
             let (Ok(sf), Ok(sg)) = (shape(f), shape(g)) else { return None };
@@ -2551,11 +2550,11 @@ fn read_surfaces(
     let mut engravings: BTreeMap<usize, Vec<Engraving>> = BTreeMap::new();
     let mut reached: BTreeSet<usize> = BTreeSet::new();
     for (&f, sf) in shaped.iter().filter(|_| !engraved.is_empty()) {
-        let (Some(face), Some(Some((region, uses)))) = (q.record().faces.get(f), charts.get(f)) else { continue };
+        let (Some(loops), Some(Some((region, uses)))) = (q.face_loops(f), charts.get(f)) else { continue };
         let point = at(face_point(&q, f).unwrap_or_default());
-        for l in &face.loops {
-            let Bounds::Edges { edges } = l else { continue };
-            let edges: Vec<usize> = edges.iter().map(|oe| oe.edge as usize).collect();
+        for l in loops {
+            let TopoLoop::Edges(edges) = l else { continue };
+            let edges: Vec<usize> = edges.into_iter().map(|(e, _)| e as usize).collect();
             let beside: Vec<usize> = edges.iter().filter_map(|e| pair(*e)).flat_map(|(x, y)| [x, y]).filter(|g| *g != f).collect();
             if !beside.iter().any(|g| engraved.contains(g)) {
                 continue;
@@ -4522,13 +4521,17 @@ pub(crate) fn cylinder_chart_with_side(b: &Body, q: &Query, f: usize, tol: f64) 
 
 /// Face `f` of `b`, a cylinder, as a region in the chart of cylinder face `host` (the same axis,
 /// the same angle origin and sense, `f`'s own radius): where two coaxial faces lie round the axis
-/// compared on one chart. `None` when either is not a cylinder or a loop cannot be read.
+/// compared on one chart. Of two faces a little off coaxial, each is read about its own axis, so
+/// that the two rounds of a bend between the same two walls cover the same angles. `None` when
+/// either is not a cylinder or a loop cannot be read.
 pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol: f64) -> Option<Region2> {
-    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { radius, .. }) =
+    let (Shape::Cylinder { origin, axis, e1, e2, inward, .. }, Shape::Cylinder { origin: own, radius, .. }) =
         (Shape::of(b, q, host, false, tol).ok()?, Shape::of(b, q, f, false, tol).ok()?)
     else {
         return None;
     };
+    // The place on `f`'s own axis level with the host's origin.
+    let origin = cad_geom::lean_geom::plane_shadow(own, origin, axis);
     let shape = Shape::Cylinder { origin, axis, e1, e2, radius, inward };
     let sag = (b.size() * 1e-4).max(1e-4);
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
@@ -4576,6 +4579,59 @@ fn refused_joint_words(point: Option<&str>, faces: &[String], why: JointRefusal)
         ("can't be laid flat", "skip one of the faces beside it")
     };
     format!("{edge} {what}: {}. To convert the body, {todo}", joint_words(why))
+}
+
+/// What `found` first gives for a point of face `g` of `b` and the face's normal there, of nine points
+/// spread over the face's parameter box. `on` is how close to the face a point has to be to lie on it,
+/// and `near` how close a point of its edges is to it.
+///
+/// Another kernel's box may be far larger than the face ([`Body::face_domain`]), with few of the nine on
+/// it or none. Where they gave nothing, nine in the box of the face's own edges are tried too, then,
+/// with no point on the face yet, a finer grid there, and nine in the box of the body's record.
+fn at_points_inside<T>(b: &Body, q: &Query, g: usize, (on, near): (f64, f64), mut found: impl FnMut(Vec3, Vec3) -> Option<T>) -> Option<T> {
+    const AT: [f64; 3] = [0.5, 0.25, 0.75];
+    const FINER: u32 = 16;
+    let on_face = std::cell::Cell::new(false);
+    let mut look = |[[u0, u1], [v0, v1]]: [[f64; 2]; 2], at: &[f64]| {
+        at.iter().flat_map(|a| at.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
+            let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, on))?;
+            on_face.set(true);
+            found(p, q.face_normal(g, uv)?)
+        })
+    };
+    let first = b.face_domain(g).and_then(|domain| look(domain, &AT));
+    if first.is_some() || b.held_body().is_none() {
+        return first;
+    }
+    if let Some(domain) = edge_box(q, g, near) {
+        let second = look(domain, &AT);
+        if second.is_some() || on_face.get() {
+            return second;
+        }
+        let finer: Vec<f64> = (1..FINER).map(|i| f64::from(i) / f64::from(FINER)).collect();
+        let third = look(domain, &finer);
+        if third.is_some() {
+            return third;
+        }
+    }
+    if on_face.get() {
+        return None;
+    }
+    look(b.try_record().ok()?.faces.get(g)?.domain, &AT)
+}
+
+/// The parameter box of points along the edges of face `g`, each within `near` of it.
+fn edge_box(q: &Query, g: usize, near: f64) -> Option<[[f64; 2]; 2]> {
+    const STEPS: u32 = 8;
+    let loops = q.face_loops(g)?;
+    let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten();
+    let points = edges
+        .filter_map(|&(e, _)| Some((e as usize, q.edge_interval(e as usize)?)))
+        .flat_map(|(e, [t0, t1])| (0..=STEPS).filter_map(move |i| q.edge_at(e, t0 + (t1 - t0) * f64::from(i) / f64::from(STEPS)).map(|(p, _)| p)));
+    points.filter_map(|p| q.face_uv(g, p, near)).fold(None, |all, [u, v]| {
+        let [[u0, u1], [v0, v1]] = all.unwrap_or([[u, u], [v, v]]);
+        Some([[u0.min(u), u1.max(u)], [v0.min(v), v1.max(v)]])
+    })
 }
 
 /// A point of face `f`: halfway along the first edge of its outer loop.
@@ -4795,7 +4851,7 @@ fn most_material(among: impl Iterator<Item = (usize, Rigid3)>, area: impl Fn(usi
 
 /// How far (as a share of the sheet's reach) a panel's place may lie off the flat's plane and
 /// still lie in it: a rounding of the places, which the maker computed alike.
-const IN_FLAT: f64 = 1e-9;
+pub(crate) const IN_FLAT: f64 = 1e-9;
 
 /// What the development of `sheet` lays its flat out from (see `solidcraft_feature_sheet_metal::develop`):
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and
@@ -4961,6 +5017,37 @@ pub struct ConvertedBoundary {
     pub origins: RegionOrigins,
 }
 
+/// How the faces of a sheet a combined mirror doubled (`SurfaceSheet::doubled`) came from the
+/// two halves and where they lie on the joined body the model keeps after the mirror. A later
+/// rebuild of the sheet names its faces from this, as they were before the mirror doubled it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoin {
+    /// The mirror feature that joined the copy.
+    pub feature: u64,
+    /// Its copy instance (`1`).
+    pub instance: usize,
+    /// Each face of the doubled sheet's last build, by its face index: the source face of the
+    /// original sheet's build it was made for (`source`), whether the copy half made it (`copy`),
+    /// and its face on the joined body the model keeps (none where the join has no face for it).
+    pub faces: Vec<Option<MirrorJoinFace>>,
+    /// The names the two halves' faces had before the mirror doubled the sheet, by the same face
+    /// indices as `faces`: what a later rebuild names them from, also after the design is
+    /// reopened from its saved state (where the naming history of the source is not at hand).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<Option<crate::lineage::FaceName>>,
+}
+
+/// One face of a doubled sheet's build (see [`MirrorJoin`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoinFace {
+    /// The face's index in the original sheet's `parts` (before the mirror doubled it).
+    pub source: usize,
+    /// Whether the mirrored copy half made the face.
+    pub copy: bool,
+    /// The face's index on the joined body the model keeps after the mirror.
+    pub joined: Option<usize>,
+}
+
 /// A sheet metal body made from surfaces (#6748), as the model keeps it: its sheet of panels and
 /// joints, the master every later feature changes; where each panel lies in space, for the panels
 /// that the body's faces placed; and its flat pattern as last laid out, which
@@ -5121,6 +5208,10 @@ pub struct SurfaceSheet {
     /// reports to the model, which names its faces from it (#7990). Never a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Option<SheetFace>>,
+    /// For a sheet a combined mirror doubled, how its faces relate to the two halves and the
+    /// joined body the model keeps (see [`MirrorJoin`]). Cleared once the sheet builds again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_join: Option<MirrorJoin>,
     /// What made each panel, by the panel's key (see [`PanelMade`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipes: Vec<(String, PanelMade)>,
@@ -5624,6 +5715,7 @@ impl SurfaceSheet {
             sketch_curves: Vec::new(),
             converted_boundaries: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -5866,6 +5958,7 @@ impl SurfaceSheet {
             sketch_curves,
             converted_boundaries: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -6037,6 +6130,7 @@ impl SurfaceSheet {
         let f = |p: Vec2| Vec2::new(p.x, -p.y);
         let r = |g: &Region2| rigid_region(g, f);
         let mut out = self.clone();
+        out.mirror_join = None;
         out.regions = self.regions.iter().map(r).collect();
         out.slits = self.slits.iter().map(|[a, b]| [f(*a), f(*b)]).collect();
         for b in &mut out.bends {
@@ -6210,6 +6304,7 @@ impl SurfaceSheet {
     /// body's own engravings against.
     pub fn as_modelled(&self, own: f64, modelled: &[(usize, f64)]) -> SurfaceSheet {
         let mut out = self.clone();
+        out.mirror_join = None;
         out.sheet.thickness = own;
         for (j, r) in modelled {
             if let Some(Joint { kind: JointKind::Bend(b), .. }) = out.sheet.joints.get_mut(*j) {
@@ -6985,6 +7080,116 @@ mod tests {
         assert!(super::bend_edge_names(&state, "Gone", &points).is_empty());
     }
 
+    /// The search for modelled threads goes round a plate's wavy side, a freeform face, from its
+    /// edges. A body another kernel holds is asked for them, never for its record (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_plate_without_a_record_is_searched_for_threads() {
+        use crate::midsurface::tests::no_record;
+        let wave = [(100.0, 0.0), (104.0, 15.0), (97.0, 30.0), (103.0, 45.0), (100.0, 60.0)].map(|(x, y)| Vec2::new(x, y));
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let mut segs = vec![line((0.0, 0.0), (100.0, 0.0))];
+        segs.extend(super::curve_through(&wave));
+        segs.extend([line((100.0, 60.0), (0.0, 60.0)), line((0.0, 60.0), (0.0, 0.0))]);
+        let outline = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let plate = solidcraft_kernel::extrude(&cad_values::Plane::XY, &[outline], 0.0, 2.0).unwrap().remove(0);
+        assert!((0..plate.face_count()).any(|f| super::face_surface(&plate, f).is_none()), "no freeform side");
+        let held = no_record::hold(&plate);
+        assert!(crate::plain_threaded_holes(&plate).is_none() && crate::plain_threaded_holes(&held).is_none());
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", solidcraft_kernel::record_reads().sites);
+
+        // A plate 60 x 25 x 3 with an M4 thread cut in a hole through it. The thread is found from
+        // the edges its faces share, and its faces are the same for a body another kernel holds.
+        use crate::{Document, FeatureKind, Model, Operation, dir_expr, point_expr};
+        let mut doc = Document::new("threaded plate");
+        let plate = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "60".into(),
+            width: "25".into(),
+            height: "3".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let drill = FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(30.0, 12.5, -1.0)),
+            axis: dir_expr(Vec3::Z),
+            radius: "1.65".into(),
+            height: "5".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        let mut thread = crate::eval::cost_tests::marking(Vec3::new(31.65, 12.5, 1.5));
+        if let FeatureKind::Thread { designation, modeled, .. } = &mut thread {
+            (*designation, *modeled) = (Some("M4".into()), true);
+        }
+        for kind in [plate, drill, thread] {
+            doc.add_feature(kind, None).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let threaded = model.state().bodies[0].body.clone();
+        let held = crate::sheet_surface_shadow::tests::sampled_once::hold(&threaded, true);
+        let (own, other) = (crate::plain_threaded_holes(&threaded).unwrap(), crate::plain_threaded_holes(&held).unwrap());
+        // Six sides and one plain hole.
+        assert_eq!((own.0.face_count(), other.0.face_count()), (7, 7));
+        assert_eq!(own.1, other.1);
+    }
+
+    /// A plate 100 x 60 x 2 with a pocket 20 x 10, 0.5 deep, in its top. Recognize reads it as one
+    /// panel with a recess, and Convert keeps the pocket as an engraving where its floor and walls
+    /// are picked: both find it from the loops of the top. A body another kernel holds that has no
+    /// record to give reads the same (#42580).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_pocket_is_read_in_a_plate_without_a_record() {
+        use solidcraft_geom::Region2Geom;
+
+        use super::{ConvertRule, ReliefShape, SheetFaces};
+        use crate::midsurface::tests::no_record;
+        let solid = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(lo.into(), hi.into()).unwrap();
+        let plate = solid([0.0; 3], [100.0, 60.0, 2.0]);
+        let pocket = solid([40.0, 25.0, 1.5], [60.0, 35.0, 3.0]);
+        let part = solidcraft_kernel::boolean(&plate, &pocket, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(part.face_count(), 11);
+        let own = crate::ModelBody::new("Plate".into(), part, 1);
+        let mut held = crate::ModelBody::new("Plate".into(), no_record::hold(&own.body), 1);
+        held.names = crate::naming::NameCell::known(crate::naming::face_names(&own));
+        let rule = ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let top = [Vec3::new(10.0, 10.0, 2.0)];
+        let floor_and_walls = [(50.0, 30.0, 1.5), (40.0, 30.0, 1.75), (60.0, 30.0, 1.75), (50.0, 25.0, 1.75), (50.0, 35.0, 1.75)];
+        let engrave = floor_and_walls.map(|(x, y, z)| Vec3::new(x, y, z));
+        let here = crate::assembly::IDENTITY;
+        let read = |mb: &crate::ModelBody, faces: SheetFaces, engrave: &[Vec3]| {
+            let c = super::convert_surfaces(mb, &|_| Ok(rule), &[], faces, engrave, false, &here).unwrap();
+            (c.faces, c.sheet, c.recesses, c.thickness, c.own_thickness, c.notes)
+        };
+        let recognize = |mb: &crate::ModelBody| read(mb, SheetFaces::Sheet { face: Some(top[0]), skip: &[], keep_radii: false }, &[]);
+        let convert = |mb: &crate::ModelBody| read(mb, SheetFaces::Picked(&top), &engrave);
+
+        let (faces, _, _, _, thickness, _) = recognize(&own);
+        assert_eq!((faces.len(), thickness), (1, Some(2.0)));
+        assert_eq!(format!("{:?}", recognize(&held)), format!("{:?}", recognize(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "recognized: {:?}", solidcraft_kernel::record_reads().sites);
+
+        let (faces, _, recesses, ..) = convert(&own);
+        assert_eq!((faces.len(), recesses.len()), (1, 1));
+        assert!((recesses[0].depth - 0.5).abs() < 1e-9 && (recesses[0].region.area() - 200.0).abs() < 1e-6, "{recesses:?}");
+        assert_eq!(format!("{:?}", convert(&held)), format!("{:?}", convert(&own)));
+        assert_eq!(held.body.held_record_reads(), Some((false, 0)), "converted: {:?}", solidcraft_kernel::record_reads().sites);
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
@@ -7185,6 +7390,19 @@ mod tests {
         let near = |got: Option<(f64, SideWay)>, want: f64| got.is_some_and(|(s, way)| (s - want).abs() < 1e-9 && way == SideWay::Across);
         assert!(near(starts_at_the_cut.0, -3.0) && near(starts_at_the_cut.1, 3.0), "{starts_at_the_cut:?}");
         assert_eq!(starts_at_the_cut, cut_inside);
+
+        // A 2 mm chamfer stops short of the tangent line, on a side that goes on up or along a
+        // shoulder: it is not carried on to x = −4, which is past the sheet (#40695).
+        let chamfered = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-2.0, 60.0), (-2.0, 2.0)]);
+        let chamfered_tab = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, 2.0), (-2.0, 2.0)]);
+        assert_eq!((chamfered.0, chamfered_tab.0), (None, None));
+        // The side of a leg that runs away from the bend, and a square step short of the tangent
+        // line, still say that the plate has more beside the end (#43001).
+        let leg = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, -30.0), (0.0, -30.0)]);
+        let step = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, 2.0), (0.0, 2.0)]);
+        for (what, got) in [("leg", leg.0), ("step", step.0)] {
+            assert!(got.is_some_and(|(s, way)| s.abs() < 1e-9 && way == SideWay::BesideMore), "{what}: {got:?}");
+        }
     }
 
     /// Where a line crosses an outline is read off its curves. A disc of radius 2 round the
@@ -7445,6 +7663,115 @@ mod tests {
         let out = 0.1 / 2f64.sqrt();
         let said = read((38.546 + out, 3.954 - out), (37.485 + out, 5.015 - out)).err().unwrap();
         assert!(said.contains("the bend's round meets the face beside it at (") && said.contains("not smoothly"), "{said}");
+    }
+
+    /// A body another kernel holds, whose kernel gives this parameter box for each of its faces; all else
+    /// is read from its record.
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct Boxes(solidcraft_kernel::api::record::brep::Brep, [[f64; 2]; 2]);
+
+    #[cfg(feature = "solidcore")]
+    impl solidcraft_kernel::api::HeldBody for Boxes {
+        fn backend(&self) -> solidcraft_kernel::api::BackendId {
+            solidcraft_kernel::api::BackendId("boxes")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel::api::Exported, solidcraft_kernel::api::BackendError> {
+            Ok(solidcraft_kernel::api::Exported { record: self.0.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldTopology, solidcraft_kernel::api::BackendError>> {
+            Some(Ok(solidcraft_kernel::api::topology::of_record(&self.0)))
+        }
+        fn face_domain(&self, _: u64) -> Option<std::result::Result<[[f64; 2]; 2], solidcraft_kernel::api::BackendError>> {
+            Some(Ok(self.1))
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn boxed(body: &solidcraft_kernel::Body, domain: [[f64; 2]; 2]) -> solidcraft_kernel::Body {
+        solidcraft_kernel::Body::held(std::sync::Arc::new(Boxes(body.record().clone(), domain)))
+    }
+
+    /// [`boxed`] in a box far larger than any face here, with none of the nine points spread over it on one.
+    #[cfg(feature = "solidcore")]
+    fn far_boxes(body: &solidcraft_kernel::Body) -> solidcraft_kernel::Body {
+        boxed(body, [[-1.3e4, 3.1e4]; 2])
+    }
+
+    /// The L of [`a_wide_round_a_hair_off_its_walls_joins_them`] with its arcs 0.1 mm out: the wall behind
+    /// the face the round misses is found with a kernel whose boxes are far larger than the faces too, and
+    /// the L is refused in the same words.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_wall_behind_a_missed_round_is_found_in_a_box_far_larger_than_the_face() {
+        let out = 0.1 / 2f64.sqrt();
+        let l = section_through(&[
+            (0.0, 0.0, None),
+            (29.0, 0.0, Some((38.546 + out, 3.954 - out))),
+            (42.5, 13.5, None),
+            (42.5, 83.5, None),
+            (41.0, 83.5, None),
+            (41.0, 13.5, Some((37.485 + out, 5.015 - out))),
+            (29.0, 1.5, None),
+            (0.0, 1.5, None),
+        ]);
+        let body = solidcraft_kernel::extrude(&cad_values::Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0);
+        let held = recognized(far_boxes(&body), 1.5, 12.0).err().unwrap();
+        assert!(held.contains("the bend's round meets the face beside it at ("), "{held}");
+        assert_eq!(held, recognized(body, 1.5, 12.0).err().unwrap());
+    }
+
+    /// The points inside a face: on each of a box's six faces, and on a frame 4 wide round a window 32 by
+    /// 22, one is found for a kernel whose boxes are far larger than the faces, each on its face; from the
+    /// record's box where the edges cannot be put on the face.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_point_inside_a_face_is_found_in_a_box_far_larger_than_the_face() {
+        use solidcraft_kernel::{BoolOp, boolean, query::Query};
+        let plate = block([0.0; 3], [40.0, 30.0, 2.0]);
+        let frame = boolean(&plate, &block([4.0, 4.0, -1.0], [36.0, 26.0, 3.0]), BoolOp::Cut).unwrap().unwrap();
+        for (what, body) in [("box", &plate), ("frame", &frame)] {
+            for near in [1e-3, -1.0] {
+                let held = far_boxes(body);
+                let q = Query::of(&held);
+                for g in 0..body.face_count() {
+                    let found = super::at_points_inside(&held, &q, g, (1e-5, near), |p, _| Some(p));
+                    assert!(found.is_some_and(|p| q.face_contains(g, p, 1e-5)), "{what} {g} {near}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn block(a: [f64; 3], b: [f64; 3]) -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(cad_values::Vec3::from(a), cad_values::Vec3::from(b)).unwrap()
+    }
+
+    /// A 40 x 30 x 2 plate with a pocket 1 deep from below round (8, 6), and a box for its top with one of
+    /// the nine points on it, the middle one, over the pocket: no face lies 2 behind it. The bottom is
+    /// found 2 behind another point.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_wall_is_found_where_the_one_point_on_the_face_lies_over_a_pocket() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::{BoolOp, boolean, query::Query};
+        let plate = boolean(&block([0.0; 3], [40.0, 30.0, 2.0]), &block([5.0, 3.0, -1.0], [11.0, 9.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+        let (over, top) = (cad_values::Vec3::new(8.0, 6.0, 2.0), cad_values::Vec3::new(30.0, 20.0, 2.0));
+        let q = Query::of(&plate);
+        let g = (0..plate.face_count()).find(|&g| q.face_contains(g, top, 1e-5)).unwrap();
+        let [u, v] = q.face_uv(g, over, 1e-5).unwrap();
+        let held = boxed(&plate, [[u - 1e4, u + 1e4], [v - 1e4, v + 1e4]]);
+        let q = Query::of(&held);
+        let mut asked = Vec::new();
+        let wall = super::at_points_inside(&held, &q, g, (1e-5, 1e-3), |p, n| {
+            asked.push(p);
+            q.faces_at(p - n * 2.0, 1e-5).first().map(|&(_, h)| h)
+        });
+        assert!(asked[0].dist(over) < 1e-6, "{asked:?}");
+        assert!(asked.len() > 1 && wall.is_some_and(|h| h != g), "{asked:?} {wall:?}");
     }
 
     /// #40049 (review of #40300): how far the note says a panel moved holds for all of its outline, not
