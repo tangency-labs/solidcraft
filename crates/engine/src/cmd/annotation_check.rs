@@ -10,10 +10,14 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource, annotated_face};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::Attention;
+use solidcraft_doc::{Document, ModelState};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_sketch::ConstraintKind;
 
 use super::CommandSpec;
@@ -36,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
+    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), turned_part (a plane with dimensions that an older version put on a face of a part standing turned: they can measure wrong lengths until the plane and its dimensions are made again), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
     CommandSpec::new(COMPARE, "Compare Annotation Checks", crate::checked!("annotation.check.compare", compare))
         .icon("inspect").noundo().read_only().doc_only().contract(&COMPARE_CONTRACT).output(output_schema_for::<CoverageDiff>)
         .params("before, after: two saved coverage objects from annotation.check → {incompatible, lost_coverage, newly_evaluated, changed_findings, unknown}. Compares only the reports. Missing baseline rows are unknown. No standards certification is implied."),
@@ -71,6 +75,12 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             findings.push(on(kind, "plane", plane.id.into(), why, status_fix(kind, "plane")));
             // What is on a plane that isn't found reads as its plane does: listed once, for the plane.
             continue;
+        }
+        if plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) && measures_askew(&s.doc, &s.model.state(), plane) == Some(true) {
+            let why = "an older version put it on a face of a part that stood turned: its dimensions measure the face as if seen from another side, so their lengths can be wrong";
+            let fix =
+                "add a plane on the face again with annotation.plane.add and the dimensions on it, then delete this one with annotation.plane.delete";
+            findings.push(on(CheckKind::TurnedPart, "plane", plane.id.into(), why.into(), fix.into()));
         }
         let now = plane_now(s, plane);
         for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
@@ -176,6 +186,25 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let coverage = report.map(|r| r.finish(s, request.component)).transpose()?;
     serde_json::to_value(CheckResult { findings, counts, unchecked, coverage }).map_err(EngineError::from)
+}
+
+/// Whether `plane`, on a face, was saved by a version that didn't keep where its part stood (#43408), and that part is
+/// known to have stood turned: the saved plane lies as the face does in the design, and not as it does in the part, where
+/// the plane's dimensions are projected. A part turned about the face's normal can't be told: both lie alike. Nor can one
+/// turned again since: a plane that lies as the face does in neither can also be on a face that an edit has tilted, and
+/// a dimension along such a face is right.
+pub(super) fn measures_askew(doc: &Document, state: &ModelState, plane: &AnnotationPlane) -> Option<bool> {
+    let PlaneSource::Face { face, plane: saved, .. } = &plane.on else { return None };
+    if plane.sketch.plane_placement.is_some() {
+        return None;
+    }
+    let body = state.bodies.iter().find(|b| b.name == face.body && b.feature == face.origin_feature)?;
+    let normal = body.body.planar_face(annotated_face(body, &face.name)?)?.normal();
+    let in_design = solidcraft_doc::apply_vector(&doc.body_frame_at(body, &face.path).ok()?, normal);
+    let into_part = solidcraft_doc::mat_inverse(&doc.annotated_part_placement(plane.component, face).ok()?)?;
+    let in_part = solidcraft_doc::apply_vector(&into_part, in_design);
+    let as_saved = |way: Vec3| directions_parallel(saved.normal().into(), way.into(), PARALLEL_ANGLE);
+    Some(as_saved(in_design) && !as_saved(in_part))
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
