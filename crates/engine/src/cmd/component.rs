@@ -204,6 +204,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&properties::BODY_MASS_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
         .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; mass?: kg (one body; null takes it off): the body weighs that instead of its volume times its material's density, in all of those and the joint tools, its centre of mass its shape's and its inertia scaled with it; include or mass or both; saved in the design"),
+    CommandSpec::new("body.visual_style", "Body Visual Style", crate::checked!("body.visual_style", properties::body_visual_style))
+        .icon("style")
+        .contract(&properties::BODY_VISUAL_STYLE_CONTRACT)
+        .output(output_schema_for::<crate::schema::component::BodyVisualStyleResult>)
+        .params("body: name, or bodies: [names], style: inherit|shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → bodies, style. Saves the style on each body. Use inherit to follow the view again"),
     CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
         .icon("eye")
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
@@ -2803,7 +2808,12 @@ pub fn pin_picked_placements(s: &Session, kind: &mut FeatureKind) {
 /// before the feature when an edit picks again). Placements are the design's as shown: the
 /// uncaptured moves count, the exploded view does not.
 pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, state: &solidcraft_doc::ModelState) {
-    let FeatureKind::Extrude { extent, .. } = kind else { return };
+    // A surface extrude keeps the placements its From Object was picked at, as a solid one does.
+    let extent = match kind {
+        FeatureKind::Extrude { extent, .. } => extent,
+        FeatureKind::SurfaceExtrude { extent, .. } if extent.from.is_some() => extent,
+        _ => return,
+    };
     extent.picked_placements.clear();
     if (extent.to.is_none() && extent.from.is_none() && extent.to2.is_none()) || s.doc.occurrences.is_empty() {
         return;
@@ -2829,7 +2839,7 @@ fn repin_after_move(s: &mut Session, occurrence: u64) {
         .doc
         .features
         .iter()
-        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. }
+        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. }
             if !extent.picked_placements.is_empty() && (f.component == component || extent.picked_placements.iter().any(|p| p.component == component))))
         .map(|f| f.id)
         .collect();

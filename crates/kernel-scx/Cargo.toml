@@ -1,0 +1,15 @@
+[package]
+name = "solidcraft-kernel-scx"
+description = "scx's adapter to SolidCraft's kernel interface (work in progress: it answers no operation yet)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The kernel interface, and no other SolidCraft crate. scx's own crates join with the first
+# operation that calls them, pinned to one exact version.
+solidcraft-kernel-api = { workspace = true }

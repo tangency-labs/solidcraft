@@ -237,6 +237,29 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// A 40 × 30 × 10 plate with a 3 mm hole, through or 6 deep, grown an
+/// outside shell of 2 with no face open: the wall fills the hole, so the shell is the 44 × 34 × 14
+/// block less the plate. The through hole's was refused; the blind hole came back with no wall in
+/// it, open to the outside, and no warning.
+#[test]
+fn an_outside_shell_thicker_than_a_holes_radius_fills_the_hole() {
+    for depth in [10.0, 6.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 10.0 - depth], "radius": 1.5, "height": depth, "operation": "cut"}));
+        let want = 44.0 * 34.0 * 14.0 - volume(&s);
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2, "direction": "outside"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{depth} deep: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{depth} deep: one body");
+        assert_eq!(st.bodies[0].body.shell_count(), 2, "{depth} deep: an outer and an inner shell");
+        assert!(st.bodies[0].body.validity().is_empty(), "{depth} deep: {:?}", st.bodies[0].body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{depth} deep: volume {got}, want {want}");
+    }
+}
+
 /// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
 /// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
 /// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
@@ -523,6 +546,8 @@ fn a_wall_with_close_breaks_before_its_end_imports() {
 /// The block has 15 edges. The sides beside the chamfer, moved in by 0.82, meet 1.155 mm from its
 /// face, farther than the wall, so the cavity is a box of 12 edges, 10.36 × 15.76 × 42.46. That
 /// leaves 12 × 17.4 × 44.1 − 0.006² / 2 × 44.1 − 10.36 × 15.76 × 42.46 = 2275.48215 mm³.
+/// The chamfer itself is 0.006² / 2 × 44.1 = 0.00079 mm³, and its points are loose, so the volume
+/// is held to 0.0002: a shell that loses the chamfer is four times that off.
 #[test]
 fn a_shell_keeps_a_hairline_chamfer_of_the_part() {
     let step = include_str!("../src/tests/fixtures/shell-hairline-chamfer.step");
@@ -537,7 +562,7 @@ fn a_shell_keeps_a_hairline_chamfer_of_the_part() {
     assert_eq!(edges(&s), 27, "the shell's edges");
     let want = 12.0 * 17.4 * 44.1 - 0.006 * 0.006 / 2.0 * 44.1 - 10.36 * 15.76 * 42.46;
     let got = volume(&s);
-    assert!((got - want).abs() < 1e-5, "shell volume {got}, not {want}");
+    assert!((got - want).abs() < 2e-4, "shell volume {got}, not {want}");
 }
 
 /// `shell-close-knot-quadratic-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
@@ -1381,7 +1406,8 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 /// the lid ran on to an arc of radius `r + t`, 7486.5666 mm³, while the same end drawn as one sketch came out
 /// flush. A second rounded end is closed and grows to `π (r + t)² / 2`; with the top open there is no lid. To both
 /// sides the hollow is smaller than the rounded end: beyond it the floor is left, the lid where the top is
-/// closed, and the inner half of the side walls until it meets the end's arc.
+/// closed, and the inner half of the side walls until it meets the end's arc. The pick lies beside
+/// the hollow's rounded end there: it opens all the same (#42154).
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;

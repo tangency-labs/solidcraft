@@ -54,7 +54,8 @@ pub enum FilletOverflow {
     RollPast,
     /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
     /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
-    /// between the two crossings. Only to build again a round that was refused (#16948).
+    /// between the two crossings, or up to the point where its face closes at the end of the
+    /// picked edges. Only to build again a round that was refused (#16948).
     RideEdges,
 }
 
@@ -488,6 +489,9 @@ impl std::fmt::Display for OffsetKeptApart {
             "EndpointMismatch" => Some("an edge does not reach its corner"),
             defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
             defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            defect if defect.contains("runs on past") => {
+                Some("its offset runs through another face's offset and out past that face, so where it ends is not decided")
+            }
             defect if defect.contains("lamina convention") => Some("a corner at a free edge could not be solved"),
             _ => None,
         };
