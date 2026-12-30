@@ -1319,3 +1319,44 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
         Err(Error::ChangedMeanwhile)
     ));
 }
+
+/// #44195: a refused blend is tried once more with every end on one face, only where one of its
+/// ends lay across two faces, and never once it is cancelled.
+#[test]
+fn a_blend_refused_with_an_end_across_two_faces_is_tried_once_more_on_one() {
+    let tried = |across: bool, refusal: Error| {
+        let trim = ConcaveTrim::on();
+        trim.across_faces.set(across);
+        let mut runs = Vec::new();
+        let made = trim.or_with_ends_on_one_face(|| {
+            let on_one = trim.ends_on_one_face.get();
+            runs.push(on_one);
+            if on_one {
+                Ok(())
+            } else {
+                Err(refusal.clone())
+            }
+        });
+        (made, runs)
+    };
+    assert_eq!(
+        tried(false, Error::NoRoom),
+        (Err(Error::NoRoom), vec![false])
+    );
+    assert_eq!(tried(true, Error::NoRoom), (Ok(()), vec![false, true]));
+    assert_eq!(
+        tried(true, Error::Cancelled),
+        (Err(Error::Cancelled), vec![false])
+    );
+    // refused both times: the second refusal, the one from before such ends
+    let trim = ConcaveTrim::on();
+    trim.across_faces.set(true);
+    let made: Result<()> = trim.or_with_ends_on_one_face(|| {
+        Err(if trim.ends_on_one_face.get() {
+            Error::NoRoom
+        } else {
+            Error::NotSolid
+        })
+    });
+    assert_eq!(made, Err(Error::NoRoom));
+}

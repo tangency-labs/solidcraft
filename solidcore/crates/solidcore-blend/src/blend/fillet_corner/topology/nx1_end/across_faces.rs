@@ -20,8 +20,10 @@
 //! Which faces the end crosses is decided before anything is built, in closed form: the filleted
 //! edge is straight between two planes, so the round is a circular cylinder and its contact
 //! lines are straight ([`planar_section`]); T is a straight edge; G is a plane; H is a circular
-//! cylinder with its axis along T. S is a root of a quadratic, and so is R. Nothing is sampled,
-//! and nothing is tried after another construction failed.
+//! cylinder with its axis along T. S is a root of a quadratic, and so is R. Nothing is sampled.
+//!
+//! A blend refused with such an End is built once more by its caller with every End on its end
+//! face alone (`FilletSession::set_ends_on_one_face`): what built so before still builds.
 //!
 //! A chamfer of one size there is the plane through the same two contact lines, so all of this
 //! holds for it too, with S where T's line crosses that plane.
@@ -584,8 +586,43 @@ pub(crate) fn place_rail_end(
 
 #[cfg(test)]
 mod tests {
-    use super::{between_contacts, chord_crossing, roots};
+    use super::{between_contacts, chord_crossing, crossing_of_t, roots, Section};
+    use crate::blend::fillet_tangent_rollover::PlanarSection;
     use crate::math::Vec3;
+
+    /// S on the line x = 3, y up, z = 0, for a blend of size `r` on the upright edge at (5, 0) of a
+    /// block that fills x < 5, y > 0; its y.
+    fn split_at_three(shape: Section, r: f64, out: Vec3) -> Option<f64> {
+        let section = PlanarSection {
+            d: Vec3::Z,
+            ends: [Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 8.0)],
+            m: Vec3::new(5.0, 0.0, 4.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+            n2: [(0.0, -1.0), (1.0, 0.0)],
+            centre: (-r, r),
+        };
+        let contacts = [Vec3::new(5.0 - r, 0.0, 4.0), Vec3::new(5.0, r, 4.0)];
+        let p = Vec3::new(3.0, 0.0, 0.0);
+        crossing_of_t(&section, shape, contacts, p, out, 1e-6).map(|s| s.y)
+    }
+
+    /// The smooth edge's line leaves a round of 3 at 3 - sqrt(3^2 - 1^2) and a chamfer of 3 at 1
+    /// inside the block. It misses a blend of 2, whose contact is the smooth edge's own end, one
+    /// of 1, and any blend on its other side.
+    #[test]
+    fn the_smooth_edges_line_crosses_a_blend_once_inside_the_block() {
+        let (into, away) = (Vec3::Y, -Vec3::Y);
+        let round = split_at_three(Section::Arc, 3.0, into);
+        assert!(round.is_some_and(|y| (y - (3.0 - 8.0_f64.sqrt())).abs() < 1e-12));
+        let chamfer = split_at_three(Section::Chord, 3.0, into);
+        assert!(chamfer.is_some_and(|y| (y - 1.0).abs() < 1e-12));
+        for shape in [Section::Arc, Section::Chord] {
+            assert_eq!(split_at_three(shape, 2.0, into), None);
+            assert_eq!(split_at_three(shape, 1.0, into), None);
+            assert_eq!(split_at_three(shape, 3.0, away), None);
+        }
+    }
 
     /// The two roots come in order whichever sign the middle term has, and a double root or none
     /// is no crossing.
