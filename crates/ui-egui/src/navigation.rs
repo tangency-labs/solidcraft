@@ -929,6 +929,26 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
     input
 }
 
+/// What [`handle`] says while something drawn over the view has the pointer (the marks for the
+/// Assistant, `agent_chat::markup`): nothing under it, and the camera stays.
+pub(crate) fn still(app: &SolveApp, rect: Rect) -> CameraInput {
+    CameraInput {
+        hover: None,
+        scroll: 0.0,
+        mods: egui::Modifiers::default(),
+        middle: false,
+        secondary_down: false,
+        primary_down: false,
+        primary_pressed: false,
+        inside: false,
+        axes: axis_rect(app, rect),
+        pinch: 0.0,
+        pan: egui::Vec2::ZERO,
+        primary_nav: None,
+        mode: None,
+    }
+}
+
 /// Run `navigate` with `cam` as the camera it moves (a 2D page's: the drawing sheet, the
 /// Endplate Connector's sketch), flat and with the design camera's animation, pending fit,
 /// requested camera, free orbit and spin set aside, then give the design camera back. `cam`

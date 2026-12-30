@@ -3606,6 +3606,29 @@ fn app_bar_customize_validates_without_opening_or_changing_a_design() {
 }
 
 #[test]
+fn drawing_on_the_view_checks_its_marks_and_needs_the_app() {
+    let mut s = Session::default();
+    let before = (s.doc.to_json(), s.undo.len());
+    let mut refused = |marks: Value| s.execute("assistant.markup", &json!({"marks": marks})).unwrap_err().to_string();
+    let line = json!([[0.1, 0.2], [0.3, 0.4], [1, 0]]);
+    let right = refused(json!([{"kind": "pen", "points": line}, {"kind": "arrow", "points": [[0, 0], [0.5, 0.5]]}]));
+    assert!(right.contains("headless session"), "{right}");
+    for (marks, says) in [
+        (json!([]), "1 to 200 marks"),
+        (json!([{"kind": "pen", "points": [[0.1, 0.2]]}]), "marks[0].points: give 2 to 2000 points, not 1"),
+        (json!([{"kind": "pen", "points": [[0, 0], [1, 1]]}, {"kind": "arrow", "points": line}]), "marks[1].points: give 2 points, not 3"),
+        (json!([{"kind": "ellipse", "points": [[0.1, 0.2], [0.3, 1.2]]}]), "outside the view"),
+        (json!([{"kind": "cloud", "points": [[0.1, 0.2], [0.3, 0.2]]}]), "cloud"),
+    ] {
+        let error = refused(marks);
+        assert!(error.contains(says), "{error}");
+    }
+    assert_eq!((s.doc.to_json(), s.undo.len()), before);
+    let spec = crate::find_command("assistant.markup").unwrap();
+    assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
+}
+
+#[test]
 fn assistant_toggle_is_refused_headlessly_without_changing_the_document() {
     let mut s = Session::default();
     let before = (s.doc.to_json(), s.undo.len());

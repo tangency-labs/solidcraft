@@ -171,6 +171,9 @@ files with its own tools: it gets every file and folder by its path instead
 - The files show as chips above the text box: a picture's thumbnail, the name, and × to take the
   file off. A picture is read off the window thread, so a large one never stops the window: its
   chip shows a spinner meanwhile, and **Send** waits for it. **Send** sends files with no text.
+- **Draw on view** in the chat points at a place on the model. Draw over the 3D view with the pen,
+  or drag an arrow, a rectangle or an ellipse; the view stays still meanwhile. **OK** adds a picture
+  of the view with the marks to the message. The marks are not part of the design.
 - **Pictures** (PNG, JPEG, GIF, WebP) go to the agent as they are when they are at most 2048 px
   on the long side and 3.75 MB (a picture's base64 then stays under 5 MB, so eight still fit in a
   prompt). Otherwise they are scaled down to 2048 px and re-encoded: as PNG when that fits, as

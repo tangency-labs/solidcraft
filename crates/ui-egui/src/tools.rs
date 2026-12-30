@@ -26,6 +26,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "reads measured points a program gives it, and changes nothing",
         })
     },
+    crate::agent_chat::markup::registration,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.save_check",

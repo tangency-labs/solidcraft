@@ -14089,6 +14089,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let sketch = app.session.active_sketch;
     let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
     show_view(app, ui);
+    crate::agent_chat::markup::show(app, ui);
     if let Some(tool) = held_tool
         && app.session.active_sketch == sketch
         && app.tool.is_none()
@@ -14130,7 +14131,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
     // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
     let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
-    let resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    // Marks drawn over the view take the pointer: the view shows as it is and sees no pointer.
+    let marking = crate::agent_chat::markup::drawing(app);
+    let resp = ui.interact(if marking { Rect::NOTHING } else { rect }, ui.scope_id().with("viewport"), sense);
     // Where the primary button went down, from its own press event: egui forgets the press origin
     // with the release (a quick click can press and let go in one frame), and its origin is that
     // of whichever button went down last.
@@ -14154,8 +14157,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::occurrence_rotate::end(app);
     }
     let cam_before = app.cam;
-    let input =
-        if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
+    let input = if marking {
+        crate::navigation::still(app, rect)
+    } else if flat {
+        crate::dialogs_sheet::navigate(app, ui, rect, &resp)
+    } else {
+        crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL)
+    };
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);

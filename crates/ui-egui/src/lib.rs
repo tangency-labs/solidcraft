@@ -2629,6 +2629,9 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        if id == agent_chat::markup::COMMAND {
+            return agent_chat::markup::run(self, &params);
+        }
         // A save or a close takes the design with the part where a release still computing puts it.
         if (id.starts_with("file.") || matches!(id, "doc.open" | "document.close"))
             && !control_job::refused_export(id, &params, solidcraft_engine::io::vfs::current_scope().as_ref())
@@ -3986,6 +3989,10 @@ impl SolveApp {
             if agent_chat::shown(self) {
                 agent_chat::toggle(self);
             }
+            return;
+        }
+        if id == agent_chat::markup::COMMAND {
+            agent_chat::markup::start(self);
             return;
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
