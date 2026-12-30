@@ -165,6 +165,8 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]).
+    Direction,
     /// One point of the model ([`SelInput::point`]).
     Point,
 }
@@ -254,15 +256,21 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+    }
+
     /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
     /// what was picked, or that says it keeps the place alone.
     pub fn point(label: &'static str) -> SelInput {
         SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).

@@ -121,6 +121,18 @@ fn a_y_groove_gives_each_parts_chain_from_the_toe() {
     assert_eq!(after, before);
 }
 
+/// W203: a plain plate is told to hold a point without a cut; a point out of it, and any point of a
+/// plate with a step in it (not convex: the kernel's cut is asked), are not told so.
+#[test]
+fn a_plain_plate_holds_a_point_told_without_a_cut_w203convex() {
+    let plain = plate(&[(0.0, -8.0), (40.0, -8.0), (40.0, 0.0), (0.0, 0.0)]);
+    let stepped = plate(&[(0.0, -8.0), (40.0, -8.0), (40.0, -4.0), (20.0, -4.0), (20.0, 0.0), (0.0, 0.0)]);
+    let inside = [[1.0, -0.1, 1.0], [39.0, -7.9, 119.0]];
+    assert!(in_convex(&plain, &inside, zone()).unwrap());
+    assert!(!in_convex(&plain, &[inside[0], [41.0, -1.0, 1.0]], zone()).unwrap());
+    assert!(!in_convex(&stepped, &inside[..1], zone()).unwrap());
+}
+
 #[test]
 fn the_order_of_the_picks_changes_nothing() {
     let (parts, faces) = y_groove();

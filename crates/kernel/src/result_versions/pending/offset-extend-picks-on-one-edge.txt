@@ -1,1 +1,0 @@
-offset: Surface Extend grows an edge picked at several points once, not once more for every pick (#41769)

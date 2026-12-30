@@ -1727,6 +1727,49 @@ mod tests {
         }
     }
 
+    /// Pyramids 10 high of four and six sides at 45 degrees, their edges' tolerance 2e-4 and their
+    /// vertices' 1e-5. A ray from outside, up a side at 15 degrees to it, meets that side alone
+    /// 1e-4 below the apex: nearer an edge's end than the edge's tolerance, 2.6e-5 from the vertex.
+    /// Only the two edges of that side see the start outside; the other two or four, each run on
+    /// for ever, would have it inside. The start is outside.
+    #[test]
+    fn a_ray_beside_an_apex_is_classed_by_the_face_it_meets_k360() {
+        for sides in [4, 6] {
+            let half_turn = crate::math::PI / f64::from(sides);
+            let around = |half_turns: i32| {
+                let (sin, cos) = det::sin_cos(half_turn * f64::from(half_turns));
+                Vec3::new(cos, sin, 0.0)
+            };
+            let apex = Vec3::new(0.0, 0.0, 10.0);
+            // the middle of a base edge is 10 from the axis, as the apex is high
+            let radius = 10.0 / around(1).x;
+            let base: Vec<Point3> = (0..sides).map(|i| radius * around(2 * i)).collect();
+            let mut faces = vec![base.clone()];
+            for (i, &corner) in base.iter().enumerate() {
+                faces.push(vec![corner, base[(i + 1) % base.len()], apex]);
+            }
+            let mut k = Kernel::default();
+            let mut b = planar_polyhedron(&mut k, &faces).unwrap();
+            for e in crate::topology::brep::p1::edges(&b, None).unwrap() {
+                b.edge_mut(e).unwrap().tolerance = 2e-4;
+            }
+            for v in crate::topology::brep::p1::vertices(&b, None).unwrap() {
+                b.vertex_mut(v).unwrap().tolerance = 1e-5;
+            }
+            let normal = (around(1) + Vec3::Z).unitize().unwrap();
+            let down = (around(1) - Vec3::Z).unitize().unwrap();
+            let (sin, cos) = det::sin_cos(crate::math::PI / 12.0);
+            let back = sin * normal + cos * down;
+            let start = apex + 1e-4 * down + 5.0 * back;
+            let query = crate::query::brep::BrepQuery::of_brep(&b);
+            let hit = query
+                .ray_fire_live(&k, &mut b, start, -back, EFF_ZERO, None)
+                .unwrap();
+            let seen = &hit.intersection;
+            assert_eq!(hit.region, b.infinite_region(), "{sides} sides: {seen:?}");
+        }
+    }
+
     #[test]
     fn pyramid_ray_fire_preserves_lazy_trim_creation() {
         use crate::intersect::point_class::PointClassType;
