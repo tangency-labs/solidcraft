@@ -126,9 +126,9 @@ pub use foot_blend::FootBlends;
 pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
-    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
-    HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
-    Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldClosedLoftSection, HeldCurve, HeldCurveKind, HeldEdge, HeldFace,
+    HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldPrismEnds, HeldQueries, HeldRayPick, HeldRegion, HeldShell,
+    HeldSplitTool, HeldSurface, HeldToNextEnd, HeldTopology, HeldWall, Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,

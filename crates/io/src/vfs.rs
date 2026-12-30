@@ -1218,6 +1218,25 @@ fn local_drive_path(p: &std::path::Path) -> bool {
 /// read where it stands and none is followed, so no other server is asked. A drive letter counts as
 /// a drive of this computer, whatever is mapped to it.
 fn link_refusal(path: &std::path::Path, refusal: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    // A link that can't be read could lead anywhere.
+    along_links(path, |place| place.map_or(Some(OTHER_SHARE), &refusal))
+}
+
+/// Where a link on the way to `path`, a path on this computer, leads on Windows when that is not to
+/// a file of this computer, read as [`link_refusal`] reads links. A drive mounted in a folder is
+/// this computer's. `None` also where a link can't be read: there is no place to name.
+fn linked_place(path: &str) -> Option<Remote> {
+    let path = std::path::Path::new(path);
+    if !cfg!(windows) || !path.is_absolute() {
+        return None;
+    }
+    along_links(path, |place| Some(place.and_then(remote))).flatten()
+}
+
+/// Walk `path` one name at a time, reading each link where it stands and going on where it leads,
+/// and give each place off this computer's drives to `judge` before anything there is asked: its
+/// answer ends the walk. `None` stands for a link that can't be read, or links without an end.
+fn along_links<T>(path: &std::path::Path, judge: impl Fn(Option<&str>) -> Option<T>) -> Option<T> {
     use std::path::{Component, Prefix};
     // As many links as Windows follows in one path.
     const LINKS: usize = 63;
@@ -1235,21 +1254,20 @@ fn link_refusal(path: &std::path::Path, refusal: impl Fn(&str) -> Option<&'stati
                     Prefix::Verbatim(name) => name.to_string_lossy().to_ascii_lowercase().starts_with("volume{"),
                     _ => false,
                 };
-                if !here && let Some(why) = refusal(&way.to_string_lossy()) {
-                    return Some(why);
+                if !here && let Some(found) = judge(Some(&way.to_string_lossy())) {
+                    return Some(found);
                 }
             }
             let link = matches!(part, Component::Normal(_)) && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
             if link {
-                // One that can't be read could lead anywhere.
-                let Ok(to) = std::fs::read_link(&at) else { return Some(OTHER_SHARE) };
+                let Ok(to) = std::fs::read_link(&at) else { return judge(None) };
                 break at.parent().unwrap_or(&at).join(to).join(parts.as_path());
             }
         };
         let Ok(next) = std::path::absolute(next) else { return None };
         way = next;
     }
-    Some(OTHER_SHARE)
+    judge(None)
 }
 
 /// Why Windows would not treat `path` as a plain file on a local drive, judged by Windows rules
@@ -1411,7 +1429,7 @@ thread_local! {
 }
 
 /// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] or
-/// [`check_new_design_path`] while a scope is active) has refused on this thread so far, and on
+/// [`check_new_named_path`] while a scope is active) has refused on this thread so far, and on
 /// the worker threads it started. A caller compares the count before and after a call to tell a
 /// refused path from the call's own error.
 pub fn refused_paths() -> usize {
@@ -1480,19 +1498,28 @@ pub fn current_allowed_hosts() -> Vec<String> {
     ONCE_HOSTS.with(|h| h.borrow().clone())
 }
 
-/// The network host of a path, when it names one (`\\host\share\x` → `host`).
+/// The network host reading `path` reaches: the one it names, or the one a link on its way leads
+/// to (on Windows).
 pub fn network_host(path: &str) -> Option<String> {
-    match remote(path) {
-        Some(Remote::Network(h)) => Some(h),
-        _ => None,
+    match remote(path).or_else(|| linked_place(path))? {
+        Remote::Network(host) => Some(host),
+        Remote::Device => None,
     }
 }
 
 /// Why a path a design names may not be reached, or `None` when it may: a device path never; a
 /// network path when its host is allowed (the preferences, [`allowing_hosts`], or the host the
-/// design itself was opened from, `design`, which the user already connected to).
+/// design itself was opened from, `design`, which the user already connected to). A path on this
+/// computer follows the rule of the place a link in it leads to; under an agent's scope [`check`]
+/// judges such links, by the folders the scope opens. With no scope, a link that can't be read
+/// names no place, and its path counts as one on this computer.
 pub fn design_path_refusal(path: &str, design: Option<&str>) -> Option<Remote> {
-    let r = remote(path)?;
+    let linked = || if SCOPE.with(|s| s.borrow().is_some()) { None } else { linked_place(path) };
+    refused_place(remote(path).or_else(linked)?, design)
+}
+
+/// `place`, unless it is a host the design saved at `design` may reach.
+fn refused_place(r: Remote, design: Option<&str>) -> Option<Remote> {
     let Remote::Network(host) = &r else { return Some(r) };
     let own = design.and_then(network_host).is_some_and(|d| host_key(&d) == host_key(host));
     let once = || ONCE_HOSTS.with(|h| h.borrow().iter().any(|x| host_key(x) == host_key(host)));
@@ -1513,29 +1540,46 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
 
 /// Check a path a design names (a linked design, a font file, a point cloud's file) before anything reads it, judged
 /// from its text first: a network path whose host isn't allowed, or a device path, is refused
-/// without a filesystem call. An agent's scope ([`check`]) applies on top.
+/// without a filesystem call. An agent's scope ([`check`]) applies on top. A path in a folder the
+/// person names goes through [`check_named_path`] instead.
 pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
-    if let Some(why) = design_path_refusal(path, design) {
-        // For an agent this is a path outside what it may reach, as a refusal of its scope is.
-        if SCOPE.with(|s| s.borrow().is_some()) {
-            note_refused_path();
-        }
-        return Err(design_path_error(path, &why));
-    }
+    unless_refused(path, design_path_refusal(path, design))?;
     check(path)
 }
 
-/// [`check_design_path`] for a file or folder about to be made: judged from its text the same
+/// Whether [`check_design_path`] allows a path that is only compared with another: one it refuses
+/// is no path the agent asked for, so [`refused_paths`] does not count it.
+pub fn may_compare_design_path(path: &str, design: Option<&str>) -> bool {
+    counting_into(&Arc::default(), || check_design_path(path, design)).is_ok()
+}
+
+/// [`check_design_path`] for a path in a folder the person or caller names, such as a library's
+/// place: judged from its text and the agent's scope. A link in that folder is theirs, not a
+/// design's, so where it leads is not asked about.
+pub fn check_named_path(path: &str) -> Result<()> {
+    unless_refused(path, named_path_refusal(path))?;
+    check(path)
+}
+
+/// [`check_named_path`] for a file or folder about to be made: judged from its text the same
 /// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
-pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
-    if let Some(why) = design_path_refusal(path, design) {
-        // Counted while a scope is active, as [`check_design_path`] counts it.
-        if SCOPE.with(|s| s.borrow().is_some()) {
-            note_refused_path();
-        }
-        return Err(design_path_error(path, &why));
-    }
+pub fn check_new_named_path(path: &str) -> Result<()> {
+    unless_refused(path, named_path_refusal(path))?;
     check_new(path)
+}
+
+fn named_path_refusal(path: &str) -> Option<Remote> {
+    refused_place(remote(path)?, None)
+}
+
+/// The error for `path` when `why` refuses it. For an agent that is a path outside what it may
+/// reach, as a refusal of its scope is, so it is counted while a scope is active.
+fn unless_refused(path: &str, why: Option<Remote>) -> Result<()> {
+    let Some(why) = why else { return Ok(()) };
+    if SCOPE.with(|s| s.borrow().is_some()) {
+        note_refused_path();
+    }
+    Err(design_path_error(path, &why))
 }
 
 /// [`read`] of a path a design names ([`check_design_path`] first).
@@ -2189,8 +2233,12 @@ mod tests {
         let scope = super::PathScope::new([dir.clone()]).with_read_only(vec![dir.clone()]);
         super::scoped(Some(scope), || {
             let before = super::refused_paths();
-            assert!(super::check_new_design_path(r"\\.\pipe\part.solidcraft", None).is_err());
+            assert!(super::check_new_named_path(r"\\.\pipe\part.solidcraft").is_err());
             assert_eq!(super::refused_paths(), before + 1, "a device path");
+            assert!(
+                !super::may_compare_design_path(r"\\server\share\part.solidcraft", None) && !super::may_compare_design_path("/elsewhere/a", None)
+            );
+            assert_eq!(super::refused_paths(), before + 1, "a path only compared with another");
             assert!(super::check_not_read_only(&inside).is_err());
             assert_eq!(super::refused_paths(), before + 2, "a write into a read-only folder");
         });
@@ -2959,6 +3007,72 @@ mod tests {
         }
         assert_eq!(link_refusal(std::path::Path::new(&format!(r"{share}\a.step")), named), None);
         assert!(link_refusal(&dir.join(r"round-a\a.step"), named).is_some());
+    }
+
+    /// With no folder limit (the person's own window), a file a design names behind a link to a
+    /// share follows the rule of the place the link leads to: that server is named, allowed once
+    /// or by the design's own place, and local links stay files of this computer. A folder the
+    /// person names, such as a library's, is theirs.
+    #[cfg(windows)]
+    #[test]
+    fn a_design_path_behind_a_link_to_a_share_waits_for_that_server() {
+        use super::{Remote, allowing_hosts, check_design_path, check_named_path, design_path_is_file, design_path_refusal, network_host, same_file};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = super::long_names(temp.path());
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::write(dir.join(r"parts\a.sc"), b"a").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir("parts", dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let share = r"\\files.invalid\cad";
+        symlink_dir(share, dir.join("far")).unwrap();
+        symlink_dir("far", dir.join("to-far")).unwrap();
+        symlink_dir(r"\\?\UNC\files.invalid\cad", dir.join("far-long")).unwrap();
+        symlink_file(format!(r"{share}\a.sc"), dir.join("far.sc")).unwrap();
+        symlink_dir("round-b", dir.join("round-a")).unwrap();
+        symlink_dir("round-a", dir.join("round-b")).unwrap();
+        let text = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let own = text("host.sc");
+        for name in [r"parts\a.sc", r"near\a.sc", "missing.sc", r"missing\a.sc", r"round-a\a.sc"] {
+            assert_eq!(network_host(&text(name)), None, "{name}");
+            assert_eq!(design_path_refusal(&text(name), Some(&own)), None, "{name}");
+        }
+        assert_eq!(design_path_refusal(r"far\a.sc", None), None, "a relative path is judged where it is resolved");
+        for name in [r"far\a.sc", r"to-far\a.sc", r"far-long\a.sc", "far.sc", r"near\..\far\a.sc"] {
+            let path = text(name);
+            assert_eq!(network_host(&path).as_deref(), Some("files.invalid"), "{name}");
+            for design in [None, Some(own.as_str()), Some(r"\\other.invalid\cad\host.sc")] {
+                assert_eq!(design_path_refusal(&path, design), Some(Remote::Network("files.invalid".into())), "{name}");
+            }
+            let e = check_design_path(&path, Some(&own)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{name}");
+            assert!(e.to_string().starts_with(&path) && e.to_string().contains(r"\\files.invalid"), "{e}");
+            assert_eq!(design_path_is_file(&path, Some(&own)), None, "{name}: unknown, not missing");
+            assert!(!same_file(&path, &own), "{name}");
+            // Allowed once, or the design is opened from that server, named or behind a link.
+            allowing_hosts(&["FILES.invalid".to_string()], || assert_eq!(design_path_refusal(&path, None), None, "{name}"));
+            for design in [format!(r"{share}\host.sc"), text(r"to-far\host.sc")] {
+                assert_eq!(design_path_refusal(&path, Some(&design)), None, "{name} from {design}");
+            }
+            assert!(check_named_path(&path).is_ok(), "{name}: a folder the person named");
+        }
+        // A device stays out of reach through a link too, whatever is allowed.
+        symlink_file(r"\\.\pipe\solidcraft-test", dir.join("pipe.sc")).unwrap();
+        symlink_dir(r"\\?\GLOBALROOT\Device\Null", dir.join("device")).unwrap();
+        for name in ["pipe.sc", r"device\a.sc"] {
+            let path = text(name);
+            assert_eq!(network_host(&path), None, "{name}");
+            for design in [None, Some(own.as_str()), Some(path.as_str())] {
+                assert_eq!(design_path_refusal(&path, design), Some(Remote::Device), "{name}");
+            }
+            allowing_hosts(&["files.invalid".to_string()], || assert_eq!(design_path_refusal(&path, None), Some(Remote::Device), "{name}"));
+            assert_eq!(check_design_path(&path, Some(&own)).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{name}");
+        }
+        // The same server named straight, for a design opened through the link.
+        assert_eq!(design_path_refusal(&format!(r"{share}\a.sc"), Some(&text(r"far\host.sc"))), None);
     }
 
     /// The open design's folder counts only when it is safe (#205): strictly inside home (or the
