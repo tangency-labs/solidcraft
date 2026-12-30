@@ -1742,7 +1742,7 @@ impl Document {
     /// Give origins from older files persistent identities from the design's shared counter.
     /// Existing identities remain, and a removed origin's identity is never issued again.
     pub fn ensure_origin_ids(&mut self) -> Result<()> {
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for origin in &self.assembly.origins {
             if origin.id != 0 && !ids.insert(origin.id) {
                 return Err(DocError::Invalid(format!("duplicate joint origin id {}", origin.id)));
