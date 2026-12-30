@@ -13,12 +13,14 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
-//! frame stays shown until then ([`crate::joint_drag::Released`]).
+//! its box, which waits closed for the outcome (#29138), a feature's value changed on the model
+//! ([`crate::feature_dims`], #13480), and a part drag's release, whose last frame stays shown until
+//! then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
-//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. A paste of
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
+//! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
 //! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
@@ -31,6 +33,9 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
+/// Sets a parameter or a feature's value.
+const CHANGE: &str = "parameters.change";
+
 /// The web app's worker that evaluates history commands ahead of the page
 /// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
 #[cfg(target_arch = "wasm32")]
@@ -39,6 +44,14 @@ pub trait BrowserAheadHost {
     /// `done` (`None` when it could not answer: the page then evaluates the command itself).
     /// False when it could not be sent.
     fn submit_ahead(&self, request: Vec<u8>, done: std::sync::mpsc::Sender<Option<solidcraft_engine::Evaluated>>) -> bool;
+
+    /// Return the comparison itself. Dropping its panel cancels this job alone.
+    fn submit_pick(
+        &self,
+        request: Vec<u8>,
+        done: std::sync::mpsc::Sender<solidcraft_engine::browser_ahead::PickAnswer>,
+        progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    ) -> bool;
 }
 
 /// A command computing off the window thread.
@@ -390,7 +403,13 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id)
+    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+}
+
+/// The Auto Constrain commands: their time goes into solving the sketch, which running them again
+/// here would repeat on the window thread (#40053). They work on the sketch being edited.
+pub(crate) fn auto_constrains(id: &str) -> bool {
+    matches!(id, "sketch.auto_constrain" | "sketch.auto_constrain_from_datum" | "sketch.finish_auto_constrain")
 }
 
 impl DocJobs {
@@ -504,7 +523,12 @@ impl SolveApp {
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
         // One computed whole goes behind those asked for before it that still wait to land.
-        let behind = computes_whole(id) && self.deferred_queue.iter().any(|(queued, _, asked)| computes_whole(queued) && *asked < serial);
+        // Auto Constrain goes past one that waits for the sketch to close.
+        let behind = computes_whole(id)
+            && self
+                .deferred_queue
+                .iter()
+                .any(|(queued, _, asked)| computes_whole(queued) && *asked < serial && (self.whole_waits(id) || !self.whole_waits(queued)));
         if self.deferred.is_some() || behind {
             if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
                 self.deferred_queue.pop();
@@ -597,15 +621,26 @@ impl SolveApp {
         self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
     }
 
-    /// Whether a command computed whole waits before it lands, or starts from the queue: a file
-    /// operation runs, or the person is in a sketch or has just pressed a dialog's OK, which it
-    /// would end or make fail.
-    fn whole_waits(&self) -> bool {
-        self.file_operation_runs()
-            || self.session.active_sketch.is_some()
-            || self.session.active_sheet_sketch.is_some()
-            || self.applying.is_some()
-            || self.pending_feature_edit.is_some()
+    /// Whether `id`, a command computed whole, waits before it lands, or starts from the queue: a
+    /// file operation runs, or the person is in a sketch or has just pressed a dialog's OK, which
+    /// it would end or make fail. Auto Constrain works on that sketch and doesn't wait for it.
+    fn whole_waits(&self, id: &str) -> bool {
+        computes_whole(id)
+            && (self.file_operation_runs()
+                || (!auto_constrains(id) && (self.session.active_sketch.is_some() || self.session.active_sheet_sketch.is_some()))
+                || self.applying.is_some()
+                || self.pending_feature_edit.is_some())
+    }
+
+    /// Whether Auto Constrain computes, or waits its turn.
+    pub(crate) fn auto_constraining(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| auto_constrains(&job.command.0)) || self.deferred_queue.iter().any(|(id, _, _)| auto_constrains(id))
+    }
+
+    /// Give up an Auto Constrain that computes or waits its turn: the sketch it is for closes.
+    pub(crate) fn drop_auto_constrain(&mut self) {
+        self.deferred.take_if(|job| auto_constrains(&job.command.0));
+        self.deferred_queue.retain(|(id, _, _)| !auto_constrains(id));
     }
 
     /// Since when a command, or a delete's check, has been computing off the window thread (ms),
@@ -745,7 +780,11 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let param_changes = (id == CHANGE).then(|| params.clone());
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        if let Some(params) = param_changes {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
         self.heavy_finished(serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,
@@ -754,11 +793,37 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Whether a changed value is still computing, or waits its turn.
+    fn change_is_on_its_way(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.command.0 == CHANGE) || self.deferred_queue.iter().any(|(id, _, _)| id == CHANGE)
+    }
+
+    /// Land the values changed and not in yet, with what was asked for before them, waiting for the
+    /// rest of their evaluation: a save writes the design with them, as it did when they computed
+    /// on the window thread. During a file operation, which refuses commands, they land after it.
+    pub(crate) fn land_changes(&mut self) {
+        while self.change_is_on_its_way() && !self.file_operation_runs() {
+            let ahead = (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len());
+            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some())) {
+                Some((_, true)) => return,
+                Some((serial, false)) => self.finish_heavy(serial),
+                None => _ = self.start_next_queued(),
+            }
+            if ahead == (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len()) {
+                return;
+            }
+        }
+    }
+
     /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
     fn start_next_queued(&mut self) -> bool {
         // One computed whole waits in the queue while it could not land; the others go past it.
-        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
-        let Some(next) = next.filter(|next| self.deferred.is_none() && *next < self.deferred_queue.len()) else { return false };
+        let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
+        let Some(next) = next.filter(|_| self.deferred.is_none()) else { return false };
+        // A quick one would be refused during a file operation: it lands after.
+        if self.file_operation_runs() && self.deferred_queue.get(next).is_some_and(|(id, _, _)| id == CHANGE) {
+            return false;
+        }
         let (id, params, serial) = self.deferred_queue.remove(next);
         let param_changes = (id == "parameters.change").then(|| params.clone());
         let r = self.run_heavy_as(&id, params, serial);
@@ -782,8 +847,10 @@ impl SolveApp {
         crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
-        // written, and its part go back: it lands after, or before the save that follows.
-        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+        // written, and its part go back: it lands after, or before the save that follows. So does a
+        // changed value.
+        let waits = |job: &Deferred| job.command.0 == CHANGE || self.released.as_ref().is_some_and(|r| r.is(job.serial));
+        if self.deferred.as_ref().is_some_and(waits) && self.file_operation_runs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -793,11 +860,11 @@ impl SolveApp {
                 job.wakes(ctx);
                 return;
             }
-            let held = job.whole.is_some() && self.whole_waits();
+            let held = self.deferred.as_ref().is_some_and(|job| job.whole.is_some() && self.whole_waits(&job.command.0));
             if held {
                 // Something asked for since (Finish Sketch, an undo in the sketch) goes first, or
                 // the two would wait for each other; this one is then computed for what it leaves.
-                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| computes_whole(id)) {
+                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| self.whole_waits(id)) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
@@ -882,10 +949,8 @@ impl SolveApp {
         self.apply_off_thread = wait;
         // The queue goes on by itself, whether or not anything on screen moves
         // (#42177 review).
-        if self.deferred.is_none() && (!self.whole_waits() || self.deferred_queue.iter().any(|(id, _, _)| !computes_whole(id))) {
-            if !self.deferred_queue.is_empty() {
-                ctx.request_repaint();
-            }
+        if self.deferred.is_none() && self.deferred_queue.iter().any(|(id, _, _)| !self.whole_waits(id)) {
+            ctx.request_repaint();
         } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             if let Some(job) = &mut self.deferred {

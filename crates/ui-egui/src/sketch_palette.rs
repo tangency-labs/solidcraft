@@ -736,6 +736,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let next_is_arc = app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode);
     let next_offered = crate::sketch_line_arc::can_choose_next(app);
     let mut line_arcs_clicked = false;
+    let mut round_last = false;
     let mut chosen_next = None;
     // Whether a shape's key starts the tool listed next to it rather than the one used last
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
@@ -852,6 +853,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         line_arcs,
                         tr!(app, "ui.palette_line_arc_by_direction_tip"),
                     );
+                    if crate::sketch_line_arc::can_round(app) {
+                        let button = crate::ui_kit::button(ui, tr!(app, "ui.line_round_last"), crate::ui_kit::Button::Normal);
+                        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+                        crate::scenario::publish_handle("sketch_palette:round_last_corner", button.rect.center());
+                        round_last = button.clicked();
+                    }
                     if line_arcs {
                         let options = [app.tr_command("sketch.line", "Line"), tr!(app, "ui.arc")];
                         let mut selected = usize::from(next_is_arc);
@@ -1182,6 +1189,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
+    }
+    if round_last {
+        crate::sketch_line_arc::round_last(app);
     }
     if line_arcs_clicked {
         app.preferences.line_arc_by_direction = !line_arcs;
