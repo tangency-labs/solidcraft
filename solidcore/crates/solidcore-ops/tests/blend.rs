@@ -10855,6 +10855,69 @@ fn a_face_beside_a_round_says_where_it_ends_and_what_closes_its_holes() {
     }
 }
 
+/// The same L with a slot of flat walls through its leg that breaks through the leg's end at z = 10:
+/// a bar 2 wide from z = 8 to 12, out of the face x = 20 at its top end. Where the slot runs at an
+/// angle to that face (16.26 degrees from square, along (0.96, 0.28, 0)), two of its walls stand on the
+/// face's outer loop at that angle, and a blend kept straight over the face can be wrong beside it.
+/// Not where it runs square to the face, and never for the other face, which the slot doesn't reach.
+#[test]
+fn a_flat_wall_at_an_angle_on_a_face_s_outer_loop_is_not_straight() {
+    all_fixes();
+    let l = [
+        (0.0, 0.0),
+        (40.0, 0.0),
+        (40.0, 20.0),
+        (20.0, 20.0),
+        (20.0, 40.0),
+        (0.0, 40.0),
+    ];
+    let profile: Vec<_> = (0..l.len())
+        .map(|i| segment(l[i], l[(i + 1) % l.len()]))
+        .collect();
+    for (along, leans) in [([0.96, 0.28, 0.0], true), ([1.0, 0.0, 0.0], false)] {
+        // the bar's section, square to the way it runs: 2 across and from z = 8 to 12
+        let far = [-1.0 - 2.0 * along[1], 29.0 + 2.0 * along[0]];
+        let corners = [
+            [-1.0, 29.0, 8.0],
+            [far[0], far[1], 8.0],
+            [far[0], far[1], 12.0],
+            [-1.0, 29.0, 12.0],
+        ];
+        let side = |i: usize| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        };
+        let bar = extrude(
+            &[side(0), side(1), side(2), side(3)],
+            along,
+            24.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = solidcore_ops::boolean::boolean(
+            swept(&profile, 10.0),
+            bar,
+            solidcore_ops::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let inner = nearest_edge(&b, [20.0, 20.0, 5.0]);
+        let order = b.own_order();
+        let found = solidcore_ops::carried_faces(&b, inner, 6.0).unwrap();
+        assert_eq!(found.len(), 2);
+        for c in &found {
+            let raised = solidcore_ops::raised_ordered(&b, &order, c, inner).unwrap();
+            let wall = Vec3::new(c.along[0], c.along[1], c.along[2])
+                .cross(Vec3::new(c.across[0], c.across[1], c.across[2]))
+                .x
+                > 0.5;
+            assert_eq!(raised.not_straight, wall && leans, "{along:?}, {wall}");
+        }
+    }
+}
+
 /// The L of legs 40 and width 20, `height` high, less what lies above the plane through
 /// (`x0`, `z0`) and (`x1`, `z1`) in the side view (x across, z up), from `x0` to `x1`.
 fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body {
