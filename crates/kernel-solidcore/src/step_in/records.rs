@@ -404,8 +404,10 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut issues = Vec::new();
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
-        entry.body.require_brep("linked design body")?;
         let own_form = entry.body.held_body().and_then(|held| held.write_form()).transpose()?;
+        if own_form.is_none() {
+            entry.body.require_brep("linked design body")?;
+        }
         // One copy for the record, one for the body: two owners, and the body is checked only where
         // its own record was not ([`crate::Body::own_record_and_body`]). A body kept in its
         // kernel's own form is the one that form gives back.
