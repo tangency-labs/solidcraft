@@ -39,6 +39,8 @@ pub struct Segments<'a> {
     /// Draws each segment's symbol (painter, segment rect, index, ink) in place of its label. The
     /// labels stay the hover text, the accessible names and the handles.
     pub glyphs: Option<&'a dyn Fn(&egui::Painter, egui::Rect, usize, egui::Color32)>,
+    /// What each option does, as its hover text; an omitted one repeats its label.
+    pub help: &'a [&'a str],
 }
 
 pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Segments<'_>) -> bool {
@@ -68,6 +70,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         intrinsic,
         proportional,
         glyphs,
+        help,
     } = config;
     let accent = solidcraft_theme::TabAccent::current(ui.ctx());
     let t = Tokens::get();
@@ -251,8 +254,11 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
                 solidcraft_ui_registry::publish_target(target, visible);
             }
         }
-        let response =
-            if let Some(reason) = reason { response.backing_on_disabled_hover_text(reason) } else { response.backing_on_hover_text(*text) };
+        let response = if let Some(reason) = reason {
+            response.backing_on_disabled_hover_text(reason)
+        } else {
+            response.backing_on_hover_text(help.get(index).copied().unwrap_or(text))
+        };
         if response.clicked() && segment_enabled {
             *selected = index;
             clicked = true;

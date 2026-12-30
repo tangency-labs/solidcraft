@@ -1,0 +1,267 @@
+{
+  "en": {
+    "measure.mode": "Mode",
+    "measure.mode_items": "One or two",
+    "measure.mode_spacing": "Hole spacing",
+    "measure.mode_items_help": "Measures one item, or the distance and angle between two. A third pick starts over; Shift-click adds more edges or sketch curves, for their total length.",
+    "measure.mode_spacing_help": "Pick three or more round edges or holes with parallel axes: gives each gap, the span or bolt circle, and whether the spacing is even.",
+    "measure.mode_loop_help": "Pick every edge around an opening: gives the area inside and the perimeter. The edges must be of one body and make one closed, flat loop.",
+    "measure.dual_units_help": "Also shows every measurement in inches, or in millimeters when the design is in inches or feet.",
+    "measure.between": "Between 1 and 2",
+    "measure.together": "Together",
+    "measure.spacing_gap_angle": "Angle {from}–{to}",
+    "measure.total_area": "Total area",
+    "measure.point_to_centre": "Point to center",
+    "measure.plane_to_centre": "Plane to center"
+  },
+  "de": {
+    "measure.mode": "Modus",
+    "measure.mode_items": "Eins oder zwei",
+    "measure.mode_spacing": "Lochabstand",
+    "measure.mode_items_help": "Misst ein Element oder den Abstand und Winkel zwischen zweien. Eine dritte Auswahl beginnt neu; Umschalt-Klick nimmt weitere Kanten oder Skizzenkurven hinzu und ergibt ihre Gesamtlänge.",
+    "measure.mode_spacing_help": "Drei oder mehr runde Kanten oder Bohrungen mit parallelen Achsen wählen: ergibt jeden Abstand, die Spannweite oder den Lochkreis und ob die Abstände gleich sind.",
+    "measure.mode_loop_help": "Alle Kanten um eine Öffnung wählen: ergibt die Fläche darin und den Umfang. Die Kanten müssen zu einem Körper gehören und eine geschlossene, ebene Schleife bilden.",
+    "measure.dual_units_help": "Zeigt jedes Maß zusätzlich in Zoll an, oder in Millimetern, wenn die Konstruktion in Zoll oder Fuß ist.",
+    "measure.between": "Zwischen 1 und 2",
+    "measure.together": "Zusammen",
+    "measure.spacing_gap_angle": "Winkel {from}–{to}",
+    "measure.total_area": "Gesamtfläche",
+    "measure.point_to_centre": "Punkt zum Mittelpunkt",
+    "measure.plane_to_centre": "Ebene zum Mittelpunkt"
+  },
+  "ja": {
+    "measure.mode": "モード",
+    "measure.mode_items": "1つか2つ",
+    "measure.mode_spacing": "穴の間隔",
+    "measure.mode_items_help": "1つの項目、または2つの項目の間の距離と角度を計測します。3つ目を選択すると最初からやり直します。Shift+クリックでエッジやスケッチの曲線を追加すると、合計長さを表示します。",
+    "measure.mode_spacing_help": "軸が平行な円形エッジまたは穴を3つ以上選択します。各間隔、全長またはボルト円、間隔が均等かどうかを表示します。",
+    "measure.mode_loop_help": "開口部を囲むエッジをすべて選択すると、内側の面積と周長を表示します。エッジは1つのボディのもので、閉じた平らなループになっている必要があります。",
+    "measure.dual_units_help": "すべての測定値をインチでも表示します。デザインがインチまたはフィートの場合はミリメートルで表示します。",
+    "measure.between": "1と2の間",
+    "measure.together": "合計",
+    "measure.spacing_gap_angle": "角度 {from}–{to}",
+    "measure.total_area": "合計面積",
+    "measure.point_to_centre": "点から中心まで",
+    "measure.plane_to_centre": "平面から中心まで"
+  },
+  "ko": {
+    "measure.mode": "모드",
+    "measure.mode_items": "하나 또는 둘",
+    "measure.mode_spacing": "구멍 간격",
+    "measure.mode_items_help": "한 항목 또는 두 항목 사이의 거리와 각도를 측정합니다. 세 번째를 선택하면 새로 시작합니다. Shift+클릭으로 모서리나 스케치 곡선을 더하면 총 길이를 표시합니다.",
+    "measure.mode_spacing_help": "축이 평행한 원형 모서리나 구멍을 세 개 이상 선택하면 각 간격, 전체 길이 또는 볼트 원, 간격이 균일한지를 표시합니다.",
+    "measure.mode_loop_help": "개구부 둘레의 모서리를 모두 선택하면 안쪽 면적과 둘레를 표시합니다. 모서리는 한 바디에 속하고 닫힌 평면 루프를 이루어야 합니다.",
+    "measure.dual_units_help": "모든 측정값을 인치로도 표시합니다. 디자인이 인치나 피트이면 밀리미터로 표시합니다.",
+    "measure.between": "1과 2 사이",
+    "measure.together": "합계",
+    "measure.spacing_gap_angle": "각도 {from}–{to}",
+    "measure.total_area": "총 면적",
+    "measure.point_to_centre": "점에서 중심까지",
+    "measure.plane_to_centre": "평면에서 중심까지"
+  },
+  "zh": {
+    "measure.mode": "模式",
+    "measure.mode_items": "一个或两个",
+    "measure.mode_spacing": "孔间距",
+    "measure.mode_items_help": "测量一个项目，或两个项目之间的距离和角度。第三次选择会重新开始；按住 Shift 单击可添加更多边或草图曲线，并给出总长度。",
+    "measure.mode_spacing_help": "选择三个或更多轴线平行的圆边或孔：给出每个间距、总跨度或螺栓圆，以及间距是否均匀。",
+    "measure.mode_loop_help": "选择开口周围的所有边：给出内部面积和周长。这些边必须属于同一实体，并构成一个闭合的平面环。",
+    "measure.dual_units_help": "同时以英寸显示每个测量值；如果设计以英寸或英尺为单位，则以毫米显示。",
+    "measure.between": "1 与 2 之间",
+    "measure.together": "合计",
+    "measure.spacing_gap_angle": "角度 {from}–{to}",
+    "measure.total_area": "总面积",
+    "measure.point_to_centre": "点到圆心",
+    "measure.plane_to_centre": "平面到圆心"
+  },
+  "vi": {
+    "measure.mode": "Chế độ",
+    "measure.mode_items": "Một hoặc hai",
+    "measure.mode_spacing": "Khoảng cách lỗ",
+    "measure.mode_items_help": "Đo một đối tượng, hoặc khoảng cách và góc giữa hai đối tượng. Lần chọn thứ ba bắt đầu lại; Shift + nhấp để thêm cạnh hoặc đường cong phác thảo và xem tổng chiều dài.",
+    "measure.mode_spacing_help": "Chọn ba cạnh tròn hoặc lỗ trở lên có trục song song: cho từng khoảng cách, tổng chiều dài hoặc vòng bu lông, và khoảng cách có đều không.",
+    "measure.mode_loop_help": "Chọn mọi cạnh quanh một lỗ mở: cho diện tích bên trong và chu vi. Các cạnh phải thuộc một khối và tạo thành một vòng phẳng khép kín.",
+    "measure.dual_units_help": "Hiện thêm mọi số đo theo inch, hoặc theo milimét khi thiết kế dùng inch hay foot.",
+    "measure.between": "Giữa 1 và 2",
+    "measure.together": "Tổng cộng",
+    "measure.spacing_gap_angle": "Góc {from}–{to}",
+    "measure.total_area": "Tổng diện tích",
+    "measure.point_to_centre": "Từ điểm đến tâm",
+    "measure.plane_to_centre": "Từ mặt phẳng đến tâm"
+  },
+  "he": {
+    "measure.mode": "מצב",
+    "measure.mode_items": "אחד או שניים",
+    "measure.mode_spacing": "מרווח חורים",
+    "measure.mode_items_help": "מודד פריט אחד, או את המרחק והזווית בין שניים. בחירה שלישית מתחילה מחדש; Shift+לחיצה מוסיפה עוד קצוות או עקומות סקיצה ומציגה את האורך הכולל.",
+    "measure.mode_spacing_help": "בחרו שלושה קצוות עגולים או חורים או יותר עם צירים מקבילים: מציג כל מרווח, את האורך הכולל או מעגל הברגים, והאם המרווחים שווים.",
+    "measure.mode_loop_help": "בחרו את כל הקצוות סביב פתח: מציג את השטח שבפנים ואת ההיקף. הקצוות חייבים להיות של גוף אחד וליצור לולאה סגורה ושטוחה אחת.",
+    "measure.dual_units_help": "מציג כל מידה גם באינצ׳ים, או במילימטרים כשהתכנון באינצ׳ים או ברגל.",
+    "measure.between": "בין 1 ל-2",
+    "measure.together": "יחד",
+    "measure.spacing_gap_angle": "זווית {from}–{to}",
+    "measure.total_area": "שטח כולל",
+    "measure.point_to_centre": "מהנקודה למרכז",
+    "measure.plane_to_centre": "מהמישור למרכז"
+  },
+  "ar": {
+    "measure.mode": "الوضع",
+    "measure.mode_items": "واحد أو اثنان",
+    "measure.mode_spacing": "تباعد الثقوب",
+    "measure.mode_items_help": "يقيس عنصرًا واحدًا، أو المسافة والزاوية بين عنصرين. الاختيار الثالث يبدأ من جديد؛ والنقر مع Shift يضيف مزيدًا من الحواف أو منحنيات الرسم ويعطي طولها الإجمالي.",
+    "measure.mode_spacing_help": "اختر ثلاث حواف دائرية أو ثقوب أو أكثر ذات محاور متوازية: يعطي كل فجوة، والامتداد أو دائرة البراغي، وما إذا كان التباعد متساويًا.",
+    "measure.mode_loop_help": "اختر كل الحواف حول فتحة: يعطي المساحة بداخلها والمحيط. يجب أن تكون الحواف من جسم واحد وتشكل حلقة مسطحة مغلقة واحدة.",
+    "measure.dual_units_help": "يعرض كل قياس بالبوصة أيضًا، أو بالمليمتر عندما يكون التصميم بالبوصة أو القدم.",
+    "measure.between": "بين 1 و2",
+    "measure.together": "معًا",
+    "measure.spacing_gap_angle": "الزاوية {from}–{to}",
+    "measure.total_area": "المساحة الكلية",
+    "measure.point_to_centre": "من النقطة إلى المركز",
+    "measure.plane_to_centre": "من المستوى إلى المركز"
+  },
+  "en-GB": {
+    "measure.dual_units_help": "Also shows every measurement in inches, or in millimetres when the design is in inches or feet.",
+    "measure.point_to_centre": "Point to centre",
+    "measure.plane_to_centre": "Plane to centre"
+  },
+  "bs": {
+    "measure.total_area": "Ukupna površina"
+  },
+  "ca": {
+    "measure.total_area": "Àrea total",
+    "measure.point_to_centre": "Punt al centre",
+    "measure.plane_to_centre": "Pla al centre"
+  },
+  "cs": {
+    "measure.total_area": "Celková plocha",
+    "measure.point_to_centre": "Bod ke středu",
+    "measure.plane_to_centre": "Rovina ke středu"
+  },
+  "da": {
+    "measure.total_area": "Samlet areal",
+    "measure.point_to_centre": "Punkt til centrum",
+    "measure.plane_to_centre": "Plan til centrum"
+  },
+  "el": {
+    "measure.total_area": "Συνολικό εμβαδόν",
+    "measure.point_to_centre": "Σημείο έως το κέντρο",
+    "measure.plane_to_centre": "Επίπεδο έως το κέντρο"
+  },
+  "es": {
+    "measure.total_area": "Área total",
+    "measure.point_to_centre": "Punto al centro",
+    "measure.plane_to_centre": "Plano al centro"
+  },
+  "eu": {
+    "measure.total_area": "Azalera osoa",
+    "measure.point_to_centre": "Puntutik zentrora",
+    "measure.plane_to_centre": "Planotik zentrora"
+  },
+  "fa": {
+    "measure.total_area": "مساحت کل",
+    "measure.point_to_centre": "نقطه تا مرکز",
+    "measure.plane_to_centre": "صفحه تا مرکز"
+  },
+  "fi": {
+    "measure.total_area": "Kokonaispinta-ala",
+    "measure.point_to_centre": "Pisteestä keskipisteeseen",
+    "measure.plane_to_centre": "Tasosta keskipisteeseen"
+  },
+  "fr": {
+    "measure.total_area": "Aire totale",
+    "measure.point_to_centre": "Point vers le centre",
+    "measure.plane_to_centre": "Plan vers le centre"
+  },
+  "gl": {
+    "measure.total_area": "Área total"
+  },
+  "hi": {
+    "measure.total_area": "कुल क्षेत्रफल",
+    "measure.point_to_centre": "केंद्र तक बिंदु",
+    "measure.plane_to_centre": "केंद्र तक समतल"
+  },
+  "hr": {
+    "measure.total_area": "Ukupna površina"
+  },
+  "hu": {
+    "measure.total_area": "Teljes terület"
+  },
+  "id": {
+    "measure.total_area": "Luas total"
+  },
+  "it": {
+    "measure.total_area": "Area totale",
+    "measure.point_to_centre": "Punto al centro",
+    "measure.plane_to_centre": "Piano al centro"
+  },
+  "ka": {
+    "measure.total_area": "მთლიანი ფართობი",
+    "measure.point_to_centre": "წერტილი ცენტრამდე",
+    "measure.plane_to_centre": "სიბრტყე ცენტრამდე"
+  },
+  "lo": {
+    "measure.total_area": "ເນື້ອທີ່ລວມ"
+  },
+  "lv": {
+    "measure.total_area": "Kopējais laukums",
+    "measure.point_to_centre": "Punkts līdz centram",
+    "measure.plane_to_centre": "Plakne līdz centram"
+  },
+  "ms": {
+    "measure.total_area": "Jumlah luas"
+  },
+  "nb": {
+    "measure.total_area": "Totalt areal"
+  },
+  "nl": {
+    "measure.total_area": "Totale oppervlakte"
+  },
+  "pl": {
+    "measure.total_area": "Pole całkowite",
+    "measure.point_to_centre": "Punkt do środka",
+    "measure.plane_to_centre": "Płaszczyzna do środka"
+  },
+  "ro": {
+    "measure.total_area": "Arie totală"
+  },
+  "ru": {
+    "measure.total_area": "Общая площадь",
+    "measure.point_to_centre": "Точка до центра",
+    "measure.plane_to_centre": "Плоскость до центра"
+  },
+  "sk": {
+    "measure.total_area": "Celková plocha",
+    "measure.point_to_centre": "Vzdialenosť bodu od stredu",
+    "measure.plane_to_centre": "Vzdialenosť roviny od stredu"
+  },
+  "sr": {
+    "measure.total_area": "Укупна површина",
+    "measure.point_to_centre": "Тачка до средишта",
+    "measure.plane_to_centre": "Раван до средишта"
+  },
+  "sv": {
+    "measure.total_area": "Total area",
+    "measure.point_to_centre": "Punkt till centrum",
+    "measure.plane_to_centre": "Plan till centrum"
+  },
+  "tr": {
+    "measure.total_area": "Toplam alan",
+    "measure.point_to_centre": "Merkeze nokta",
+    "measure.plane_to_centre": "Merkeze düzlem"
+  },
+  "uk": {
+    "measure.total_area": "Загальна площа",
+    "measure.point_to_centre": "Точка до центра",
+    "measure.plane_to_centre": "Площина до центра"
+  },
+  "pt-BR": {
+    "measure.total_area": "Área total",
+    "measure.point_to_centre": "Ponto até o centro",
+    "measure.plane_to_centre": "Plano até o centro"
+  },
+  "zh-TW": {
+    "measure.total_area": "總面積",
+    "measure.point_to_centre": "點到圓心",
+    "measure.plane_to_centre": "平面到圓心"
+  }
+}

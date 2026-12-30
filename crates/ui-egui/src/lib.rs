@@ -226,6 +226,8 @@ mod material_editor;
 #[cfg(test)]
 mod patch_dialog_tests;
 
+mod measured;
+mod measurement_rows;
 #[cfg(test)]
 mod measurement_ui_tests;
 #[cfg(test)]

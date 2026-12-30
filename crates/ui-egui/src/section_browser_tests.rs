@@ -1612,7 +1612,7 @@ fn a_cut_face_is_clicked_measured_and_let_go() {
     assert!((point.y - 20.0).abs() < 1e-6, "on the plane: {point:?}");
     wait(&mut h, "its size shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
     let rows = h.app.quick_measure.lines(&h.app);
-    let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+    let size = |v: f64, power| crate::measured::Measured::mm(&h.app, v, power).shown;
     assert_eq!(rows, vec![("Area".to_string(), size(550.0, 2)), ("Perimeter".to_string(), size(94.0, 1))]);
     let sel = h.app.session.selection[0].clone();
     wait(&mut h, "it lights up", |h| crate::cut_face::lit(&h.app, &sel) != 0);
@@ -1691,7 +1691,8 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
     assert!(matches!(h.app.session.selection[..], [Sel::CutEdge { .. }]), "{:?}", h.app.session.selection);
     wait(&mut h, "its length shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
-    let length = |h: &Harness, mm: f64| h.app.quick_measure.lines(&h.app) == vec![("Length".to_string(), crate::prefs::show_mm(&h.app, mm, 1))];
+    let length =
+        |h: &Harness, mm: f64| h.app.quick_measure.lines(&h.app) == vec![("Length".to_string(), crate::measured::Measured::mm(&h.app, mm, 1).shown)];
     assert!(length(&h, 25.0), "{:?}", h.app.quick_measure.lines(&h.app));
     // Another plane that shortens it and leaves the picked place is measured too.
     h.app.run("inspect.section", json!({"plane": "XY", "at": 20, "add": true})).unwrap();
@@ -1727,7 +1728,7 @@ fn a_measured_cut_face_follows_the_sections_other_planes() {
     let mut h = block_cut_through_its_hole();
     let at_x = json!({"plane": "YZ", "at": 10, "add": true});
     let rows = |h: &Harness, area: f64, round: f64| {
-        let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+        let size = |v: f64, power| crate::measured::Measured::mm(&h.app, v, power).shown;
         vec![("Area".to_string(), size(area, 2)), ("Perimeter".to_string(), size(round, 1))]
     };
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
@@ -1835,7 +1836,7 @@ fn a_cut_face_is_measured_where_a_preview_shows_its_part() {
         h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves });
     };
     let reads = |h: &Harness, area: f64, round: f64| {
-        let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+        let size = |v: f64, power| crate::measured::Measured::mm(&h.app, v, power).shown;
         h.app.quick_measure.lines(&h.app) == [("Area".to_string(), size(area, 2)), ("Perimeter".to_string(), size(round, 1))]
     };
     h.app.run("select.set", json!({"items": [face]})).unwrap();

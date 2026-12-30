@@ -108,24 +108,43 @@ above History. It is off by default. To turn it on, open Measure (**I**), tick
 on the navigation bar, press **S** and search for **Quick Measurement**, or use
 **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
-Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
-perimeter, or a point for its position. Select two items for their distance or angle. Click the
-readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+Select an edge for its length, a circle for its diameter and radius, a face for its area and
+perimeter, or a point for its position. Select two items for their distance or angle. Select three or
+more holes for their spacing and the length of their row, or the diameter of their bolt circle. Click
+the readout to copy it. For a distance between two points or centres, the click also shows or hides
+the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
-holes measure together: the gap between each neighbouring pair in order along the row, the span,
-whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
-circle its pitch-circle diameter and the angle between holes.
+The Measure tool (**I**) does more, in three modes:
 
-To measure an open path, pick two edges or sketch curves in **Measure**, then Shift-click
-each additional line, arc or spline. **Total length** updates as you add or remove curves.
-You can also select the curves before pressing **I**. A plain click on a third curve starts
-a new measurement. Leave the spacing and enclosed area options off for an open path.
+- **One or two** measures one item, or the distance and angle between two. A third pick starts over.
+  Shift-click adds more edges or sketch curves instead: **Total length** updates as you add or remove
+  lines, arcs and splines, up to 64 of them. You can also select them before you press **I**.
+  Where one is round, choose between the distance to its centre, the least (**Min**) and the greatest
+  (**Max**): the view draws the one chosen. Between two points, or two centres, ΔX, ΔY and ΔZ say how
+  far apart they are along each axis. For two faces of a placed part, **Part axes (1 to 2)** adds those
+  offsets, and the signed ones along the part's own axes.
+- **Hole spacing** measures three or more round edges or holes together: the spacing from
+  each centre to the next in order along the row, the span, whether the spacing is even (and the one
+  that differs when a hole is left out), and for a bolt circle its diameter and the angle between holes.
+- **Loop area** gives the area and perimeter inside the edges round an opening. Pick every edge of the
+  loop; they must belong to one body and lie in one plane.
 
-With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
-and combined length, including arc lengths. The curves need not be connected. Two edges also
-show their distance or angle when available. Selecting three or more faces or sketch regions
-shows their total area.
+**Dual units** adds inches to every measurement, or millimetres in a design in inches or feet.
+**Quick measurement on selection** turns the readout in the view on or off.
+
+Measure and Quick measurement show a length to a millionth of a millimetre, whatever **Length
+decimals** in Preferences is set to, with no zeros added: `10 mm`, `1.2 mm`. A value that goes on is
+rounded and ends in "…", such as `1.414214… mm`. The copy button beside each value in Measure copies it
+as shown, or with more of its digits where it ends in "…": `1.4142135624 mm`.
+
+With Quick measurement on, Shift-click two or more edges or sketch curves to see their total
+length and count, including arc lengths. The curves need not be connected. Two edges also
+show their distance or angle when available. Edges that close a flat loop show the area inside
+and the perimeter. Selecting three or more faces or sketch regions shows their total area.
+
+Quick measurement is a short form of Measure: whatever it shows, Measure shows too for the same
+selection, by the same name. Select first and then press **I** to see the rest: the greatest distance,
+the size of each item, each gap between holes and a face's outer and inner perimeter.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round

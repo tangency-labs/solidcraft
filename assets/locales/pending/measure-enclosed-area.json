@@ -1,6 +1,6 @@
 {
   "en": {
-    "measure.enclosed_area": "Enclosed area",
+    "measure.enclosed_area": "Loop area",
     "measure.enclosed_hint": "pick every edge of a closed loop",
     "measure.enclosed_option": "Area inside several edges"
   },
@@ -10,7 +10,7 @@
     "measure.enclosed_option": "المساحة داخل عدة حواف"
   },
   "de": {
-    "measure.enclosed_area": "Eingeschlossene Fläche",
+    "measure.enclosed_area": "Schleifenfläche",
     "measure.enclosed_hint": "alle Kanten einer geschlossenen Schleife wählen",
     "measure.enclosed_option": "Fläche innerhalb mehrerer Kanten"
   },

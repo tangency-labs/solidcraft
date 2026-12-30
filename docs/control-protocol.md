@@ -1249,10 +1249,11 @@ in `definitions: [{name, expression, unit}]`; a taken or reserved name fails the
 changes nothing. `parameters.change` with `"expression": "height = 12"` renames the parameter it
 changes instead (see the parameters guide).
 
-The viewport also shows an X/Y/Z-aligned dimension chain between the endpoints of the
-currently shown distance (centre, minimum or maximum), with each world-axis distance
+Where the currently shown distance runs between two definite points (two picked points, two centres,
+or a point and a centre), or between two faces with **Part axes** on (handle `measure:part_axes`), the
+viewport also shows an X/Y/Z-aligned dimension chain between them, with each world-axis distance
 labelled separately as an absolute value (including zero).
-It uses the design's units and length precision, independently of the view or sketch plane.
+It uses the design's units, independently of the view or sketch plane.
 Preferences → Graphics → **Show X/Y/Z distances** controls these extra lines and
 labels (default on, saved between runs). Set `ui.prefs {"measure_axis_distances": false}`
 to hide them while keeping the total distance and the dialog's ΔX/ΔY/ΔZ values. These
@@ -1264,9 +1265,10 @@ A `ui.drag` from `measure:label` or one of the axis labels moves that label (scr
 while the measured items stay the same; a double-click puts it back). It picks nothing and starts
 no box selection.
 
-The Measure panel's **Spacing of several holes** option (handle `measure:spacing`, off by default)
-lets picks add up past two: three or more round edges or holes then measure as a row or a bolt
-circle (`inspect.measure`'s `spacing`). The view draws each gap between neighbouring centres with
+The Measure panel's modes are the handles `measure:items` (**One or two**, the default),
+`measure:spacing` (**Hole spacing**) and `measure:enclosed` (**Loop area**). In Hole spacing picks add
+up past two: three or more round edges or holes then measure as a row or a bolt
+circle (`inspect.measure`'s `spacing`). The view draws each spacing between neighbouring centres with
 its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row (dragged as
 `measure:label` is), and numbers each centre as the panel lists the items (`measure:item:N`).
 

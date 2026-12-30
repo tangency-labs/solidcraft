@@ -73,7 +73,9 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             Element::Section { .. }
             | Element::Reference { .. }
             | Element::Group { .. }
-            | Element::Accessory(Accessory::Scroll { .. } | Accessory::CountedSection { .. } | Accessory::Managed { .. }) => {
+            | Element::Accessory(
+                Accessory::Scroll { .. } | Accessory::Results { .. } | Accessory::CountedSection { .. } | Accessory::Managed { .. },
+            ) => {
                 slots(&id, enabled, field.children(), out)?;
                 continue;
             }
@@ -110,6 +112,7 @@ fn slots(parent: &NodeId, enabled: bool, fields: &[Field<'_>], out: &mut BTreeMa
             Element::Expression { quantity: Some(Quantity::Unitless), .. }
             | Element::Text { .. }
             | Element::Choice { .. }
+            | Element::Accessory(Accessory::Modes { .. })
             | Element::Binary { .. }
             | Element::Toggle(..)
             | Element::Numeric(Numeric::Integer(..) | Numeric::Unsigned(..))

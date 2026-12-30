@@ -1,32 +1,29 @@
 //! Quick measurement (#7000): what the selection measures, in the view's bottom right corner above
-//! History, so a simple size needs no Measure tool. One item gives the Measure tool's rows (an
-//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position); two
-//! give their distance and angle, two edges or sketch curves their total length as well (#6560);
-//! several edges or several faces their count and total length or area. A whole circle picked as
-//! the pieces of its rim is one edge.
-//! Computed off the window thread from a copy of the session ([`Session::measure_items`]) whenever
+//! History, so a simple size needs no Measure tool. It shows a few of the rows the Measure panel has
+//! for the same picks ([`measurement_rows::quick`]): one item's size; two items' distance and angle,
+//! two edges' or sketch curves' total length as well (#6560); how several holes are spaced; several other
+//! edges' or faces' count and total length or area; the area inside edges that make a closed flat loop
+//! (#37717).
+//! Computed off the window thread from a copy of the session ([`measurement_rows::measure`]) whenever
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
-//! nothing to measure. A click copies the readout; on two items' distance it also opens or closes
-//! their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
+//! nothing to measure. A click copies the readout; on the distance between two points or centres it
+//! also opens or closes their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
 //! Measure tool draws them.
 
 use crate::ui_kit::BackingTooltipExt as _;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
-use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
-
-/// Items summed into a total, at most.
-const MAX_SUMMED: usize = 200;
+use crate::measured::Measured;
+use crate::measurement_rows::{self, AXIS_OFFSETS, Row};
 
 /// What a selection and design were measured as, and the measurement once it is in.
 #[derive(Default)]
 pub struct QuickMeasure {
     /// The selection and design the measurement is for.
     key: Option<Key>,
-    job: Option<std::sync::mpsc::Receiver<Option<Value>>>,
+    job: Option<std::sync::mpsc::Receiver<Value>>,
     result: Option<Value>,
     /// The X, Y and Z distances are open (a click on the readout of a distance opens them).
     details: bool,
@@ -46,32 +43,26 @@ struct Key {
 
 impl QuickMeasure {
     /// The readout as shown: each line a label and its value.
+    #[cfg(test)]
     pub(crate) fn lines(&self, app: &SolveApp) -> Vec<(String, String)> {
+        self.rows(app).into_iter().map(|(label, value)| (label, value.shown)).collect()
+    }
+
+    /// The readout's lines: each a label and its value.
+    fn rows(&self, app: &SolveApp) -> Vec<(String, Measured)> {
         let Some(r) = &self.result else { return Vec::new() };
-        let mut rows = lines(app, r);
-        if self.details
-            && let Some((a, b)) = ends(r)
-        {
-            for (label, value) in crate::dialogs::AXIS_OFFSETS.into_iter().zip(crate::dialogs::axis_offsets(a, b)) {
-                rows.push((label.to_string(), crate::prefs::show_mm(app, value, 1)));
-            }
-        }
-        rows
+        rows(app, r, self.details)
     }
 
     /// The measurement whose X, Y and Z distances are open, for the view to draw them.
     pub(crate) fn details(&self) -> Option<&Value> {
-        self.result.as_ref().filter(|r| self.details && ends(r).is_some())
+        self.result.as_ref().filter(|r| self.details && has_offsets(r))
     }
 }
 
-/// The two ends of a measured pair's distance, as the Measure tool shows it first; none for one
-/// item or a total.
-fn ends(r: &Value) -> Option<(solidcraft_kernel::api::Vec3, solidcraft_kernel::api::Vec3)> {
-    if r["items"].as_array().is_none_or(|items| items.len() != 2) {
-        return None;
-    }
-    crate::dialogs::shown_distance(r, None).map(|(_, _, a, b)| (a, b))
+/// Does the measurement have X, Y and Z distances to open: one between two definite points?
+fn has_offsets(r: &Value) -> bool {
+    measurement_rows::quick(r, true).iter().any(Row::is_offset)
 }
 
 /// Is the readout wanted at all: the preference, a design shown, no Measure tool saying the same.
@@ -129,7 +120,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(job) = &app.quick_measure.job {
         match job.try_recv() {
             Ok(result) => {
-                app.quick_measure.result = result;
+                app.quick_measure.result = Some(result);
                 app.quick_measure.job = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
@@ -139,7 +130,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Measure the selection of `key` on a copy of the session, off the window thread.
-fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
+fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Value>> {
     let mut session = app.session.scratch();
     // A cut face is measured where the section on show cuts, on the parts where they show.
     if key.cuts.is_some() {
@@ -150,7 +141,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
     let selection = key.selection.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let measure = move || {
-        let _ = tx.send(measure(&session, &selection));
+        let _ = tx.send(measurement_rows::measure(&session, &selection));
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -161,240 +152,28 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
     Some(rx)
 }
 
-/// One or two items as the Measure tool measures them; more, their count and total length (edges
-/// and sketch curves) or area (faces and sketch regions). Two edges or sketch curves also give
-/// their total length, beside their distance and angle (#6560), and edges that make a closed flat
-/// loop the area inside (#37717). A whole circle picked as the
-/// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
-/// `None`: nothing to show.
-fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths = length_selection(selection);
-    if selection.len() <= 2 {
-        if selection.len() == 2 && lengths {
-            let edges = distinct_edges(session, selection)?;
-            if let [(only, _)] = edges.as_slice() {
-                // Both halves of one circle's rim: the circle itself.
-                let r = session.measure_items(std::slice::from_ref(*only));
-                return r.get("error").is_none().then_some(r);
-            }
-            let mut r = session.measure_items(selection);
-            if r.get("error").is_some() {
-                return None;
-            }
-            r["edges"] = json!(edges.len());
-            r["edges_length_mm"] = json!(edges.iter().map(|(_, length)| length).sum::<f64>());
-            return Some(r);
-        }
-        let r = session.measure_items(selection);
-        return r.get("error").is_none().then_some(r);
-    }
-    let areas = selection.iter().all(|s| matches!(s, Sel::Face { .. } | Sel::CutFace { .. } | Sel::Profile { .. }));
-    if !(lengths || areas) || selection.len() > MAX_SUMMED {
-        return None;
-    }
-    if lengths {
-        let mut r = length_total(session, selection)?;
-        // Edges that close a flat loop: the area inside too (#37717).
-        if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
-            r["enclosed"] = enclosed.clone();
-        }
-        return Some(r);
-    }
-    let mut total = 0.0;
-    for sel in selection {
-        let r = session.measure_items(std::slice::from_ref(sel));
-        total += r.get("items").and_then(|items| items.get(0))?["area_mm2"].as_f64()?;
-    }
-    Some(json!({"count": selection.len(), "total_area_mm2": total}))
-}
-
+/// Edges and sketch curves alone, whose lengths add up.
 pub(crate) fn length_selection(selection: &[Sel]) -> bool {
     selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
 }
 
-/// Shared with Measure: a curve (including a spline) need only be measurable on its own.
-/// A missing length invalidates the whole sum.
-pub(crate) fn length_total(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let edges = distinct_edges(session, selection)?;
-    let total = edges.iter().map(|(_, length)| length).sum::<f64>();
-    total.is_finite().then(|| json!({"count": edges.len(), "total_length_mm": total}))
-}
-
-/// The selected edges and sketch curves with their lengths, a whole circle once however many
-/// pieces of its rim were picked (a rim can be several kernel edges, and each piece measures as
-/// the whole circle). Two picks are the
-/// same circle when they are whole circles of one body with the same centre, axis and radius, as
-/// the engine measures them: exact geometry, not the display mesh.
-fn distinct_edges<'a>(session: &solidcraft_engine::Session, selection: &'a [Sel]) -> Option<Vec<(&'a Sel, f64)>> {
-    let mut circles: Vec<(Option<&str>, [f64; 3], [f64; 3], f64)> = Vec::new();
-    let mut edges = Vec::new();
-    for sel in selection {
-        let r = session.measure_items(std::slice::from_ref(sel));
-        let it = r.get("items").and_then(|items| items.get(0))?;
-        let length = it["length_mm"].as_f64().or_else(|| it["circumference"].as_f64()).or_else(|| it["arc_length"].as_f64())?;
-        if let (Some(_), Some(center), Some(axis), Some(radius)) =
-            (it["circumference"].as_f64(), triple(&it["center"]), triple(&it["axis"]), it["radius"].as_f64())
-        {
-            let body = match sel {
-                Sel::Edge { body, .. } | Sel::CutEdge { body, .. } => Some(body.as_str()),
-                _ => None,
-            };
-            let near = 1e-6 * (1.0 + radius.abs());
-            let same = |(b, c, a, r): &(Option<&str>, [f64; 3], [f64; 3], f64)| {
-                *b == body
-                    && (r - radius).abs() < near
-                    && (0..3).all(|i| (c[i] - center[i]).abs() < near)
-                    && (a[0] * axis[0] + a[1] * axis[1] + a[2] * axis[2]).abs() > 1.0 - 1e-9
-            };
-            // Only a model edge's rim is split by the kernel; a sketch circle is one curve already.
-            if body.is_some() && circles.iter().any(same) {
-                continue;
-            }
-            circles.push((body, center, axis, radius));
-        }
-        edges.push((sel, length));
-    }
-    Some(edges)
-}
-
-/// A point or direction as the engine writes it: three numbers, as a list or as `x`, `y`, `z`.
-fn triple(v: &Value) -> Option<[f64; 3]> {
-    match v {
-        Value::Array(a) if a.len() == 3 => Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?]),
-        Value::Object(o) => Some([o.get("x")?.as_f64()?, o.get("y")?.as_f64()?, o.get("z")?.as_f64()?]),
-        _ => None,
-    }
-}
-
-/// One measured item's rows, each "label  value": ⌀, R and the length of a round one (its
-/// circumference, or an arc's length and angle), a slot's sizes, a straight edge's length, a face's
-/// area and perimeter, a point's position. The Measure tool lists the same.
-pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
-    item_lines_with_units(app, it, false)
-}
-
-/// Measure can add a second unit to each dimensional item value.
-pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<String> {
-    let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
-    let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
-    if it.get("diameter").is_some() {
-        lines.push(format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])));
-        lines.push(format!("R  {}", mm(&it["radius"])));
-        if it.get("circumference").is_some() {
-            lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));
-        } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
-            lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
-        }
-    }
-    if let Some(sl) = it.get("slot") {
-        lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));
-        lines.push(format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])));
-        lines.push(format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])));
-    }
-    let round = it.get("diameter").is_some();
-    match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr!("Length"), mm(&it["length_mm"]))),
-        Some("face" | "profile") => {
-            lines.push(format!("{}  {}", tr_by_id("Area"), crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual)));
-            for (id, key) in [
-                ("measure.perimeter", "perimeter_mm"),
-                ("measure.perimeter_outer", "outer_perimeter_mm"),
-                ("measure.perimeter_inner", "inner_perimeter_mm"),
-            ] {
-                if it.get(key).is_some() {
-                    lines.push(format!("{}  {}", tr_by_id(id), mm(&it[key])));
-                }
-            }
-        }
-        Some("vertex" | "sketch_point" | "point") => {
-            let p = &it["position"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
-        }
-        Some("plane") => {
-            let p = &it["point"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
-            let n = &it["normal"];
-            lines.push(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])));
-        }
-        Some("axis") => {
-            let p = &it["origin"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
-            let d = &it["direction"];
-            lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
-        }
-        _ => {}
-    }
-    lines
-}
-
-/// The label of a pair's centre distance: from a straight edge to a circle's centre, or
-/// centre to centre.
-pub(crate) fn centre_distance_label(r: &Value) -> &'static str {
-    let is_circle = |item: &Value| item.get("round").and_then(Value::as_str) == Some("circle");
-    let is_line = |item: &Value| matches!(item.get("type").and_then(Value::as_str), Some("edge" | "sketch_curve")) && item.get("round").is_none();
-    match r["items"].as_array().map(Vec::as_slice) {
-        Some([a, b]) if (is_circle(a) && is_line(b)) || (is_circle(b) && is_line(a)) => tr!("measure.line_to_centre"),
-        _ => tr!("Centre to centre"),
-    }
-}
-
-/// Says that a pair's closest distance is approximate, and why, as the measurement gives it
-/// (`closest_exact`, `closest_note`); none for an exact one.
-pub(crate) fn approximate_note(r: &Value) -> Option<String> {
-    if r["closest_exact"].as_bool() != Some(false) {
-        return None;
-    }
-    let note = r["closest_note"].as_str().unwrap_or_default();
-    // The note starts with "approximate" itself.
-    let reason = note.strip_prefix("approximate").unwrap_or(note).trim_start_matches([',', ':', ' ']);
-    Some(if reason.is_empty() { tr!("measure.closest_approximate").to_string() } else { tr!("measure.closest_approximate_why", reason = reason) })
-}
-
-/// The readout's rows for a measurement.
-fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
-    let split = |line: String| match line.split_once("  ") {
-        Some((label, value)) => (label.to_string(), value.to_string()),
-        None => (String::new(), line),
+/// The readout's rows for a measurement: the few of the Measure panel's that [`measurement_rows::quick`]
+/// picks out, with the X, Y and Z distances when they are open (`offsets`).
+fn rows(app: &SolveApp, r: &Value, offsets: bool) -> Vec<(String, Measured)> {
+    let approximate = measurement_rows::approximate_note(r).is_some();
+    let shown = |row: Row| {
+        let value = row.value.measured(app);
+        let least = matches!(row.key, "distance" | "distance_mm");
+        (row.name, if approximate && least { value.with(|text| format!("≈ {text}")) } else { value })
     };
-    let enclosed = r["enclosed"]["area_mm2"].as_f64().map(|a| (tr!("measure.enclosed_area").to_string(), crate::prefs::show_mm(app, a, 2)));
-    if let Some(n) = r["count"].as_u64() {
-        let n = n.to_string();
-        return match (r["total_length_mm"].as_f64(), r["total_area_mm2"].as_f64()) {
-            (Some(l), _) => std::iter::once((tr!("measure.quick_edges", count = &n), crate::prefs::show_mm(app, l, 1))).chain(enclosed).collect(),
-            (_, Some(a)) => vec![(tr!("measure.quick_faces", count = &n), crate::prefs::show_mm(app, a, 2))],
-            _ => Vec::new(),
-        };
-    }
-    let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if let [one] = items {
-        return item_lines(app, one).into_iter().map(split).collect();
-    }
-    let mut rows = Vec::new();
-    // Two edges or sketch curves: their total length first, as several edges show theirs.
-    if let (Some(n), Some(l)) = (r["edges"].as_u64(), r["edges_length_mm"].as_f64()) {
-        rows.push((tr!("measure.quick_edges", count = &n.to_string()), crate::prefs::show_mm(app, l, 1)));
-    }
-    rows.extend(enclosed);
-    if let Some(d) = r["center_distance"].as_f64() {
-        rows.push((centre_distance_label(r).to_string(), crate::prefs::show_mm(app, d, 1)));
-    }
-    if let Some(d) = r["distance_mm"].as_f64() {
-        let about = if approximate_note(r).is_some() { "≈ " } else { "" };
-        rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), format!("{about}{}", crate::prefs::show_mm(app, d, 1))));
-    }
-    if let Some(a) = r["angle_deg"].as_f64() {
-        rows.push((solidcraft_ui_text::tr_label("Angle").to_string(), format!("{a:.2}°")));
-    }
-    rows
+    measurement_rows::quick(r, offsets).into_iter().map(shown).collect()
 }
 
 /// The readout in the bottom right corner of the view, above History, kept clear of `taken` (the
 /// panels and cards over the view, the navigation bar): left of one standing along the right edge,
 /// above any other. Returns where it is.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &[egui::Rect]) -> Option<egui::Rect> {
-    let rows = app.quick_measure.lines(app);
+    let rows = app.quick_measure.rows(app);
     if rows.is_empty() || !view.is_finite() || !view.is_positive() {
         return None;
     }
@@ -406,17 +185,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     // The X, Y and Z rows in the colours of their paths in the view.
     let axes = [t.axis_x, t.axis_y, t.axis_z];
     let label_color = |label: &str| {
-        crate::dialogs::AXIS_OFFSETS
-            .iter()
-            .position(|axis| *axis == label)
-            .and_then(|i| axes.get(i))
-            .map_or(t.text_dim, |c| c.lerp_to_gamma(t.text, 0.25))
+        AXIS_OFFSETS.iter().position(|axis| *axis == label).and_then(|i| axes.get(i)).map_or(t.text_dim, |c| c.lerp_to_gamma(t.text, 0.25))
     };
     let galleys: Vec<_> = rows
         .iter()
         .map(|(label, value)| {
             let color = label_color(label);
-            (painter.layout_no_wrap(label.clone(), font.clone(), color), painter.layout_no_wrap(value.clone(), font.clone(), t.text))
+            (painter.layout_no_wrap(label.clone(), font.clone(), color), painter.layout_no_wrap(value.shown.clone(), font.clone(), t.text))
         })
         .collect();
     let label_w = galleys.iter().map(|(l, _)| l.size().x).fold(0.0, f32::max);
@@ -436,9 +211,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     if !view.contains_rect(r) {
         return None;
     }
-    let pair = app.quick_measure.result.as_ref().and_then(ends).is_some();
+    let pair = app.quick_measure.result.as_ref().is_some_and(has_offsets);
     let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
-    let note = app.quick_measure.result.as_ref().and_then(approximate_note);
+    let note = app.quick_measure.result.as_ref().and_then(measurement_rows::approximate_note);
     let tip = note.map_or_else(|| tip.to_string(), |note| format!("{note}\n{tip}"));
     let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click()).backing_on_hover_text(tip);
     crate::scenario::publish_rect("measure:quick", r);
@@ -456,9 +231,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
         }
         let text = app
             .quick_measure
-            .lines(app)
+            .rows(app)
             .iter()
-            .map(|(label, value)| if label.is_empty() { value.clone() } else { format!("{label} {value}") })
+            .map(|(label, value)| format!("{label} {}", value.copied).trim_end().to_owned())
             .collect::<Vec<_>>()
             .join("\n");
         ui.ctx().copy_text(text);

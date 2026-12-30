@@ -235,6 +235,7 @@ pub use panel::WindowPage;
 pub use panel::WorkspaceOptions;
 #[cfg(any(test, feature = "test-support"))]
 pub use panel::collapsible_header;
+pub use panel::fade_cut_ends;
 #[cfg(any(test, feature = "test-support"))]
 pub use panel::header;
 pub use panel::inspector_header;
