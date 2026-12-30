@@ -8322,6 +8322,40 @@ fn blend_routes(
                     Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
+            // (not upstream, #17995) an edge between two others of the same blends so short that the
+            // corners at its ends take all of it (a small chamfer on an upright, the edges above
+            // blended by more): the blends in groups parted at corners, the bodies intersected
+            // ([`taken_whole::apart_at_short_edges`])
+            let short_edge = in_turn == InTurn::No
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && (order.is_some() || picked_ends.is_some())
+                && (refused.is_no_room()
+                    || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }));
+            if short_edge {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.apart_at_short_edges", || {
+                    let ends = picked_ends.as_ref();
+                    taken_whole::apart_at_short_edges(
+                        body, order, kind, edges, &each, options, ends,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
             let full_round = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled

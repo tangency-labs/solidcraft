@@ -69,6 +69,7 @@ pub mod rounds_run_into;
 pub mod run_on;
 pub mod run_out;
 pub mod seam_pieces;
+pub mod short_edges;
 pub mod short_piece;
 pub mod straight_wedge;
 pub mod strip_under_round;

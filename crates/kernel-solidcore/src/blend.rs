@@ -4361,6 +4361,94 @@ mod tests {
         assert!(matches!(refused, KernelError::TooLarge(_)), "{refused}");
     }
 
+    /// What blends of every top edge take off an upright prism, its section moved in by `s` having
+    /// the area `area(s)`: a round of radius `r` leaves, `r sin t` above its lower rim, the
+    /// section moved in by `r (1 - cos t)`, a chamfer the one moved in by the height above its rim.
+    fn taken_off_the_top(area: &dyn Fn(f64) -> f64, r: f64, round: bool) -> f64 {
+        let n = 20_000;
+        let slice = |i: i32| {
+            let t = (f64::from(i) + 0.5) / f64::from(n);
+            let (s, rise) = if round { (r * (1.0 - (t * PI / 2.0).det_cos()), r * (t * PI / 2.0).det_cos() * PI / 2.0) } else { (r * t, r) };
+            (area(0.0) - area(s)) * rise / f64::from(n)
+        };
+        (0..n).map(slice).sum()
+    }
+
+    /// #17995: every top edge of a 30 x 20 x 10 block with 1 mm chamfers on one upright or on all
+    /// four, blended by more than the chamfer: the ball rolls from one long edge to the next and
+    /// never touches the chamfer. The section moved in by `s` is a rectangle less a triangle of leg
+    /// `1 - (2 - sqrt 2) s` for every chamfer, until that is gone.
+    #[test]
+    fn top_edges_are_blended_by_more_than_a_small_upright_chamfer_between_them() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        let long = [Vec3::new(15.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(15.0, 20.0, 10.0), Vec3::new(30.0, 10.0, 10.0)];
+        for corners in [vec![(0.0, 0.0)], vec![(0.0, 0.0), (30.0, 0.0), (0.0, 20.0), (30.0, 20.0)]] {
+            let uprights: Vec<Vec3> = corners.iter().map(|&(x, y)| Vec3::new(x, y, 5.0)).collect();
+            let part = chamfer(&block, &uprights, 1.0).unwrap();
+            let short = corners.iter().map(|&(x, y): &(f64, f64)| Vec3::new((x - 0.5).abs(), (y - 0.5).abs(), 10.0));
+            let edges: Vec<Vec3> = long.iter().copied().chain(short).collect();
+            let area = |s: f64| {
+                let leg = (1.0 - (2.0 - 2f64.sqrt()) * s).max(0.0);
+                (30.0 - 2.0 * s) * (20.0 - 2.0 * s) - corners.len() as f64 * leg * leg / 2.0
+            };
+            let before = crate::measure(&part).unwrap().volume;
+            for size in [2.0, 5.0] {
+                for round in [true, false] {
+                    let what = format!("{} corners, {size}, round {round}", corners.len());
+                    let made =
+                        if round { fillet(&part, &edges, size) } else { chamfer(&part, &edges, size) }.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(made.validity().is_empty(), "{what}: {:?}", made.validity());
+                    let (got, want) = (before - crate::measure(&made).unwrap().volume, taken_off_the_top(&area, size, round));
+                    assert!((got - want).abs() < 1e-5 * want, "{what}: {got} against {want}");
+                }
+            }
+        }
+    }
+
+    /// #17995: a flat only 0.15 mm wide that runs on smoothly into an arc, beside a corner, every
+    /// top edge of the part rounded by more: the left edge's round meets the arc's. The section
+    /// moved in by `s` lies under the arc (its centre at x 0.15, its radius less `s`) between
+    /// `x = s`, past the flat, and the right side.
+    #[test]
+    fn top_edges_are_rounded_past_a_narrow_flat_that_runs_into_an_arc() {
+        let (flat, centre, radius, right) = (0.15, 10.0 - 80.0, 80.0, 25.0);
+        let top = |x: f64, s: f64| if x < flat { 10.0 - s } else { centre + ((radius - s).det_powi(2) - (x - flat).det_powi(2)).sqrt() };
+        let end = Vec2::new(right, top(right, 0.0));
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let (from, to) = ((end.y - centre).det_atan2(right - flat), PI / 2.0);
+        let outer = Loop2 {
+            segs: vec![
+                line(Vec2::new(0.0, 0.0), Vec2::new(right, 0.0)),
+                line(Vec2::new(right, 0.0), end),
+                Seg2::Arc { center: Vec2::new(flat, centre), radius, start: from, sweep: to - from },
+                line(Vec2::new(flat, 10.0), Vec2::new(0.0, 10.0)),
+                line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
+            ],
+        };
+        let part = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 8.0).unwrap().pop().unwrap();
+        let before = crate::measure(&part).unwrap().volume;
+        let edges = [
+            Vec3::new(10.0, 0.0, 8.0),
+            Vec3::new(right, end.y / 2.0, 8.0),
+            Vec3::new(12.0, top(12.0, 0.0), 8.0),
+            Vec3::new(flat / 2.0, 10.0, 8.0),
+            Vec3::new(0.0, 5.0, 8.0),
+        ];
+        // The area under the arc from `s` to `right - s`, above `y = s`, in strips.
+        let area = |s: f64| {
+            let (a, n) = (s.max(flat), 200);
+            let step = (right - s - a) / f64::from(n);
+            let under: f64 = (0..n).map(|i| (top(a + (f64::from(i) + 0.5) * step, s) - s) * step).sum();
+            under + (a - s) * (10.0 - 2.0 * s)
+        };
+        for r in [1.0, 2.0] {
+            let made = fillet(&part, &edges, r).unwrap_or_else(|e| panic!("{r}: {e}"));
+            assert!(made.validity().is_empty(), "{r}: {:?}", made.validity());
+            let (got, want) = (before - crate::measure(&made).unwrap().volume, taken_off_the_top(&area, r, true));
+            assert!((got - want).abs() < 2e-3 * want, "{r}: {got} against {want}");
+        }
+    }
+
     /// #39712: how loose an edge has to be before a blend's failure is put down to it. On the parts
     /// measured in a file accurate to 1e-6 mm every blend built at a gap of 3e-5 mm (an edge
     /// tolerance of 9e-5 mm at three times the gap), and chamfers failed from 7e-5 mm on (1.4e-4 mm

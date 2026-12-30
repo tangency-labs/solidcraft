@@ -41,6 +41,7 @@
 //! rounds' axes the section is `2a × (L − W + 2a)`, `a = √(r² − t²)`).
 
 use solidcore::blend::open_limit::{open_limit, OpenLimit};
+use solidcore::blend::short_edges::{groups, Size};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
@@ -297,9 +298,35 @@ fn apart(
         edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
+    let groups: Vec<Vec<usize>> = edges.iter().map(|&i| vec![i]).collect();
+    let copied = (&snapshot, copied_order.as_ref());
+    let made = built_apart(copied, kind, &groups, size, inner, InTurn::Yes)?;
+    let Some(out) = made else {
+        return Ok(None);
+    };
+    let Some(made) = finished(&out, expect, options.contract)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// `snapshot` with the blends of each of `groups` (edges through its order) built alone on a copy
+/// of it, the copies intersected; the faces they made are marked ([`mark_made`]). `None` where a
+/// group is refused or an intersection gives nothing.
+fn built_apart(
+    (snapshot, order): (&Body, Option<&crate::Order>),
+    kind: Blend,
+    groups: &[Vec<usize>],
+    size: f64,
+    options: BlendOptions,
+    in_turn: InTurn,
+) -> Result<Option<Body>> {
     let mut out: Option<Body> = None;
-    for &i in edges {
-        let (alone, mapped) = match copied_order.as_ref() {
+    for group in groups {
+        let (alone, mapped) = match order {
             Some(o) => {
                 let (copy, mapped) = snapshot.copy_with_order(o)?;
                 (copy, Some(mapped))
@@ -311,13 +338,13 @@ fn apart(
                 &alone,
                 mapped.as_ref(),
                 kind,
-                &[i],
+                group,
                 &[size],
                 &[],
                 &[],
                 Corners::Filled,
-                inner,
-                InTurn::Yes,
+                options,
+                in_turn,
                 SplitEnds::No,
             )
         });
@@ -335,11 +362,84 @@ fn apart(
             },
         });
     }
-    let Some(out) = out else {
+    Ok(out)
+}
+
+/// (#17995) The blends `kind` of one size `each` on the edges at `edges` of `body` (through
+/// `order`), refused together because one edge among them is so short that the corners at its ends
+/// take all of it: built in the groups the kernel lays out ([`groups`]), each on a copy of the part,
+/// and the copies intersected. `body` takes the result; the faces the blends made, by index in its
+/// face list. `None`, `body` untouched, where no edge is that short, the kernel lays out no groups,
+/// one of them is refused or an intersection gives nothing, or the picks no longer end where they did
+/// when the refused call began (`ends`, as [`OpenLimitAsked::ends`]).
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+pub(super) fn apart_at_short_edges(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    ends: Option<&PickedEnds>,
+) -> Result<Option<Vec<usize>>> {
+    let Some(&size) = each.first() else {
         return Ok(None);
     };
-    let made = finished(&out, expect, options.contract)?;
-    let Some(made) = made else {
+    let reach = match kind {
+        Blend::Round => Size::Radius(size),
+        Blend::Chamfer => Size::Distance(size),
+        _ => return Ok(None),
+    };
+    if edges.len() < 3 || each.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    if ends.is_some() && picked_ends(&snapshot, edges)?.as_ref() != ends {
+        return Ok(None);
+    }
+    let planned = with_body("apart_at_short_edges", &snapshot, |k, b| {
+        let edge_order = copied_order
+            .as_ref()
+            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Ok(None)),
+            }
+        }
+        let Some(planned) = groups(k, b, &picked, reach)? else {
+            return Ok(Ok(None));
+        };
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(Some((planned, expect))))
+    })??;
+    let Some((planned, expect)) = planned else {
+        return Ok(None);
+    };
+    let planned: Vec<Vec<usize>> = planned
+        .iter()
+        .map(|g| g.iter().filter_map(|&i| edges.get(i).copied()).collect())
+        .collect();
+    // the caller's judge is asked of the body it keeps ([`done`] in [`finished`])
+    let inner = BlendOptions {
+        judge: None,
+        ..options
+    };
+    let copied = (&snapshot, copied_order.as_ref());
+    let Some(out) = built_apart(copied, kind, &planned, size, inner, InTurn::No)? else {
+        return Ok(None);
+    };
+    let Some(made) = finished(&out, expect, options.contract)? else {
         return Ok(None);
     };
     if !body.take_from_unchanged(&out, seen) {
