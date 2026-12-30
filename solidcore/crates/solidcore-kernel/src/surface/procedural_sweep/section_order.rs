@@ -1619,6 +1619,10 @@ mod tests {
     fn a_flank_moved_along_the_axis_closes_the_gap_ahead_of_it() {
         let moved = |index: usize, by: f64| {
             let mut band = band();
+            // (the walls stand still otherwise: their own offset tilts the two gaps apart)
+            for flank in &mut band.flanks {
+                flank.distance.rate = Ivl::from(0.0);
+            }
             band.flanks[index].slide = Some(Affine {
                 origin: Ivl::from(0.0),
                 rate: Ivl::from(by),
