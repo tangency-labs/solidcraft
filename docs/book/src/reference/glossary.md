@@ -559,7 +559,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -750,6 +751,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
+
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
 
 ### item number
 
@@ -1581,8 +1597,9 @@ a standard size.
 
 ### standard steel size
 
-A named steel section from a published standard, such as the channel `RSC 203x89` or the hollow
-section `SHS 100x100x5`, that a frame member can be made of without typing its dimensions.
+A named steel section from a published standard, such as the channel `RSC 203x89`, the beam
+`IPE 200` or the hollow section `SHS 100x100x5`, that a frame member can be made of without typing
+its dimensions.
 
 Its frame profile carries the standard's dimensions; a taper flange channel's flanges slope by its
 flange slope.
