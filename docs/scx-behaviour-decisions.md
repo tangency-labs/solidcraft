@@ -2071,7 +2071,7 @@ Each entry says:
 - **Tests:** kernel `scx::ops::blend::tests::a_foot_chamfer_keeps_its_distance_round_a_leaning_rounded_corner`.
 
 ### 240. A sketch on a face that is told by a count stays in the plane it was saved in
-- **SolidCraft's main:** names some faces by a count of the feature's faces: a frame member's (`F2:l2:face:7`), a wedge's, a converted mesh's. Its count goes by solidcore's order of the faces.
+- **SolidCraft's main:** names some faces by a count of the feature's faces: a frame member's (`F2:l2:face:7`), a converted mesh's. Its count goes by solidcore's order of the faces.
 - **In scx:** the same faces come in another order, so the saved count is another face, or none. A sketch or plane attached to one was lost, or went to the wrong face, because an attachment was never looked for by its place.
 - **Now:** opening a design last saved on solidcore looks at the plane saved with the attachment. The attachment is on the one face that the same feature made, that lies in that plane facing the same way, and that holds the picked point. It is never the nearest one. Where no face fits, or two do, the pick stays lost with its message.
 - **Converted meshes:** the name also holds a digest of the mesh, the tolerance and solidcore's order of the faces. That digest is worked out again. Only where it is the same is the conversion the same, and the face is looked for; with another mesh or tolerance the pick stays lost.

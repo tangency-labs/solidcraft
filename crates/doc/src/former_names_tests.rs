@@ -2235,6 +2235,16 @@ fn an_edge_a_feature_moved_by_less_than_a_picks_reach_is_told_from_the_edge_befo
     assert!(bottom.starts_with(LEGACY_MARK), "there before the move: {bottom}");
 }
 
+/// The one face of the body `features` make that `at` lies on.
+fn under(features: &[Value], at: Vec3) -> usize {
+    let mut model = Model::new();
+    model.evaluate(&design(features.to_vec()));
+    let body = model.state().bodies[0].clone();
+    let on: Vec<usize> = (0..body.body.face_count()).filter(|&f| body.body.point_lies_on_face(f, at, 1e-6).unwrap().is_some()).collect();
+    assert_eq!(on.len(), 1, "{at:?} on {on:?}");
+    on[0]
+}
+
 /// The body `features` make, and a sketch attached to its face `face` with the pick `at`, after them.
 fn attached(features: &[Value], face: usize, at: Vec3) -> (Document, crate::ModelBody) {
     let mut doc = design(features.to_vec());
@@ -2268,39 +2278,45 @@ fn reattached(doc: &Document, name: &str) -> (String, std::result::Result<solidc
     (name.clone().unwrap(), built)
 }
 
-/// A sketch on a face that a count alone tells, here a wedge's: whatever count solidcore gave the
-/// face, the sketch stays in the plane it was saved in, on the face under its pick, and does not
-/// move to the face that has that count now. Where the wedge's top was split through the pick, two
-/// faces fit, and a count no face has is still lost.
+/// A sketch on a face that a count alone tells, here on the four outer sides and an end of a square
+/// tube 40 x 40 x 3, 200 long: whatever count solidcore gave the face, the sketch stays in the plane
+/// it was saved in, on the face under its pick, and does not move to the face that has that count
+/// now. Where the side was split through the pick, two faces fit, and a count no face has is still lost.
 #[test]
 fn a_sketch_on_a_counted_face_stays_in_the_plane_it_was_saved_in() {
-    let wedge = json!({"type": "wedge", "corner": [0.0, 0.0, 0.0], "length": "20", "width": "10", "height": "8",
-        "top_x_min": "5", "top_x_max": "12", "top_z_min": "2", "top_z_max": "6", "operation": "new_body"});
-    let faces = faces_of(std::slice::from_ref(&wedge));
-    for (face, (name, at)) in faces.iter().enumerate() {
-        let at = Vec3::new(at[0], at[1], at[2]);
-        let (doc, body) = attached(std::slice::from_ref(&wedge), face, at);
+    let path = json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": {
+        "points": [{"id": "origin", "fixed": true, "pos": [0.0, 0.0]}, {"id": "a", "fixed": false, "pos": [0.0, 0.0]},
+            {"id": "b", "fixed": false, "pos": [200.0, 0.0]}],
+        "curves": [{"id": "l1", "type": "line", "a": 1, "b": 2, "construction": false}], "constraints": []}});
+    let tube = json!({"type": "frame_member", "path_sketch": 1,
+        "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": "40", "height": "40", "wall": "3"}}});
+    let member = [path, tube];
+    let faces = faces_of(&member);
+    let side = [100.0, 20.0, 0.0];
+    for at in [side, [100.0, -20.0, 0.0], [100.0, 0.0, 20.0], [100.0, 0.0, -20.0], [200.0, 18.5, 0.0]] {
+        let point = Vec3::new(at[0], at[1], at[2]);
+        let face = under(&member, point);
+        let (doc, body) = attached(&member, face, point);
         let on = body.body.planar_face(face).unwrap();
-        for count in 0..9 {
-            let (now, built) = reattached(&doc, &format!("F1:face:{count}"));
-            let built = built.unwrap_or_else(|e| panic!("face {face} counted {count}: {e}"));
-            assert_eq!(now, *name, "counted {count}");
-            assert!(built.normal().dot(on.normal()) > 1.0 - 1e-12 && built.origin.dist(at) < 1e-9, "counted {count}: {built:?}");
+        for count in 0..faces.len() + 2 {
+            let (now, built) = reattached(&doc, &format!("F2:l1:face:{count}"));
+            let built = built.unwrap_or_else(|e| panic!("{at:?} counted {count}: {e}"));
+            assert_eq!(now, faces[face].0, "{at:?} counted {count}");
+            assert!(built.normal().dot(on.normal()) > 1.0 - 1e-12 && built.origin.dist(point) < 1e-9, "{at:?} counted {count}: {built:?}");
         }
     }
-    let (_, at) = faces.iter().max_by(|a, b| a.1[1].total_cmp(&b.1[1])).unwrap();
-    let split = json!({"type": "split_face", "faces": [at],
-        "plane": {"type": "custom", "plane": {"origin": at, "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}});
-    let parted = [wedge, split];
-    let pieces = faces_of(&parted);
-    assert_eq!(pieces.len(), 7, "the top in two: {pieces:?}");
-    // Attached to the whole top at the pick, with the split made before the sketch.
-    let (mut doc, _) = attached(&parted[..1], faces.iter().position(|f| f.1 == *at).unwrap(), Vec3::new(at[0], at[1], at[2]));
+    let split = json!({"type": "split_face", "faces": [side],
+        "plane": {"type": "custom", "plane": {"origin": side, "x_dir": [0.0, 1.0, 0.0], "y_dir": [0.0, 0.0, 1.0]}}});
+    let parted = [member[0].clone(), member[1].clone(), split];
+    assert_eq!(faces_of(&parted).len(), faces.len() + 1, "the side in two");
+    // Attached to the whole side at the pick, with the split made before the sketch.
+    let point = Vec3::new(side[0], side[1], side[2]);
+    let (mut doc, _) = attached(&member, under(&member, point), point);
     let on = doc.features.pop().unwrap();
-    doc.add_feature(kind(parted[1].clone()), None).unwrap();
+    doc.add_feature(kind(parted[2].clone()), None).unwrap();
     doc.add_feature(on.kind, Some("On")).unwrap();
-    let (now, built) = reattached(&doc, "F1:face:9");
-    assert!(now == "F1:face:9" && built.is_err(), "two pieces hold the pick: {now}, {built:?}");
+    let (now, built) = reattached(&doc, "F2:l1:face:30");
+    assert!(now == "F2:l1:face:30" && built.is_err(), "two pieces hold the pick: {now}, {built:?}");
 }
 
 /// A 20 x 10 x 5 mm block given as 12 triangles and made a solid by Convert Mesh. A design saved on
