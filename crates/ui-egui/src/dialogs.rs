@@ -2366,12 +2366,6 @@ impl Dialog {
         } else {
             preselection
         };
-        if matches!(d.kind, Kind::Thread { .. })
-            && preselection.iter().filter(|sel| fits(FACES, sel)).take(2).count() > 1
-            && let Some(input) = d.inputs.first_mut()
-        {
-            input.multi = true;
-        }
         // Split Face's tool takes the 3D curves selected, all of them (#22414). Curves selected in
         // the sketch the command finished hold no sketch id yet: they are all taken, and named and
         // kept to one if planar once the dialog knows that sketch (`name_finished_sketch`).
@@ -2423,6 +2417,10 @@ impl Dialog {
             let sel = as_edge.as_ref().unwrap_or(sel);
             // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
             if matches!(sel, Sel::Face { body, .. } | Sel::Edge { body, .. } if !s.body_visible(body)) {
+                continue;
+            }
+            // As a click there: no thread goes on a flat face.
+            if matches!(d.kind, Kind::Thread { .. }) && crate::dialogs_thread::flat_face(s, sel) {
                 continue;
             }
             // Align takes picked geometry as From, then To: what moves follows the From pick.
@@ -3923,6 +3921,10 @@ impl Dialog {
         }
         self.awaiting_pick = false;
         self.pick_refused = None;
+        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && crate::dialogs_thread::flat_face(s, &sel) {
+            self.pick_refused = self.inputs.first().and_then(|i| i.tip);
+            return;
+        }
         if matches!(self.kind, Kind::Section { .. }) {
             section::pick(s, self, sel);
             return;
@@ -4174,9 +4176,9 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
-    /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
-    /// add pick of another face ([`Dialog::add_thread_face`]). The face already in is regrouped
-    /// as a grouped pick takes it, with the other pieces of its surface.
+    /// The faces of a Thread saved to take one face turn grouped, so faces add up: a box with the
+    /// add key (Ctrl/Shift), or an add pick of another face ([`Dialog::add_thread_face`]). The face
+    /// already in is regrouped as a grouped pick takes it, with the other pieces of its surface.
     fn group_thread_faces(&mut self, s: &Session) {
         if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) {
             return;
@@ -4186,6 +4188,7 @@ impl Dialog {
             return;
         }
         inp.multi = true;
+        inp.tip = Some(crate::dialogs_thread::FACES_TIP);
         let mut items: Vec<Sel> = Vec::new();
         for item in std::mem::take(&mut inp.items) {
             for piece in crate::viewport::picked_selection(s, &item) {
@@ -4207,20 +4210,28 @@ impl Dialog {
         self.add_thread_face(s, sel);
     }
 
-    /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
-    /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
+    /// A pick made with the add key (Ctrl/Shift) into the faces of a Thread saved to take one face,
+    /// before it is taken: a face other than the one in adds to it, so one Thread threads both
+    /// (#29692). A new Thread's faces add up from the first click (#14689). There a plain pick
     /// replaces the face; so does an add pick of the first face or of the face already in, which
-    /// keeps a single-face thread, and a pick the input refuses changes nothing.
+    /// keeps a single-face thread, and a pick the input refuses, a flat face too, changes nothing.
     pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
-        let Some(inp) = self.inputs.first() else { return };
+        if self.adds_thread_face(s, sel) {
+            self.group_thread_faces(s);
+        }
+    }
+
+    /// Whether `sel` is another face for a Thread that holds one face: not a flat one, nor the one in.
+    fn adds_thread_face(&self, s: &Session, sel: &Sel) -> bool {
+        let Some(inp) = self.inputs.first() else { return false };
         if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
-            return;
+            return false;
+        }
+        if crate::dialogs_thread::flat_face(s, sel) {
+            return false;
         }
         let picked = crate::viewport::picked_selection(s, sel);
-        if inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p))) {
-            return;
-        }
-        self.group_thread_faces(s);
+        !inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p)))
     }
 
     /// Box selection result: replace (or add to) the active input.
@@ -4267,6 +4278,8 @@ impl Dialog {
                 crate::sketch_group_tree::whole_groups(s, in_sketch)
             }
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
+            // A box over a plate's holes takes their walls, not the plate's flat faces.
+            Kind::Thread { .. } if self.active == 0 => sels.into_iter().filter(|x| !crate::dialogs_thread::flat_face(s, x)).collect(),
             _ => sels,
         };
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
@@ -4328,7 +4341,8 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        if add {
+        // A box that brings a saved one-face Thread only the face it has leaves it as it is.
+        if add && (self.items().is_empty() || sels.iter().any(|sel| self.adds_thread_face(s, sel))) {
             self.group_thread_faces(s);
         }
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
@@ -4365,6 +4379,12 @@ impl Dialog {
             retain_profile_list_sketch(&self.kind, inp, &x);
             accepted = true;
             if !inp.multi {
+                // The one face a Thread holds, boxed again to add it, keeps the point it was picked
+                // at: that point says which end a Length is measured from.
+                let held = add && matches!(self.kind, Kind::Thread { .. }) && inp.items.iter().any(|y| selection::same_item(y, &x));
+                if held {
+                    break;
+                }
                 inp.items.clear();
                 inp.items.push(x);
                 break;

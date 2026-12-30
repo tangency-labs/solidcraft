@@ -113,11 +113,7 @@ fn shown(row: &str) -> bool {
 fn every_option_reaches_the_command() {
     let mut h = shaft();
     let untouched = params(&h);
-    assert_eq!(
-        untouched.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["faces", "single_face_selection"],
-        "default thread options stay out of the command: {untouched}"
-    );
+    assert_eq!(untouched.as_object().unwrap().keys().collect::<Vec<_>>(), ["faces"], "default thread options stay out of the command: {untouched}");
     choose_listed(&mut h, "thread.series", "thread.series.trapezoidal");
     // The Size list writes a trapezoidal size as ISO 2902 does, a space after the symbol: Tr 20x4.
     choose_listed(&mut h, "Size", "Tr 20x4");
@@ -136,7 +132,6 @@ fn every_option_reaches_the_command() {
     type_in(&mut h, "Chamfer Depth", "0.5 mm");
     let mut p = params(&h);
     p.as_object_mut().unwrap().remove("faces");
-    p.as_object_mut().unwrap().remove("single_face_selection");
     assert_eq!(
         p,
         json!({
@@ -657,37 +652,97 @@ fn patterned_shafts() -> (Harness, Vec<Sel>) {
     (h, picks)
 }
 
-/// Ordinary clicks replace the previous face when Thread starts with zero or one selected face.
+/// Every click on another face adds it to a Thread opened with no face or one, and a click on a
+/// face already in takes it out (#14689).
 #[test]
-fn ordinary_thread_face_clicks_replace_the_previous_face() {
+fn ordinary_thread_face_clicks_add_up_and_take_out() {
     let mut h = Harness::new();
     h.app.run("solid.cylinder", json!({"radius":4,"height":10,"body_name":"First"})).unwrap();
     h.app.run("solid.cylinder", json!({"base":[30,0,0],"radius":10,"height":10,"body_name":"Second"})).unwrap();
     let first = thread_face(&h.app, "First");
     let second = thread_face(&h.app, "Second");
     for selection in [vec![], vec![first.clone()]] {
-        let expected: Vec<_> = selection.first().cloned().into_iter().collect();
+        let started_empty = selection.is_empty();
         h.app.session.selection = selection;
         h.app.start("solid.thread");
-        let d = h.app.dialog.as_ref().unwrap();
-        assert!(!d.inputs[0].multi);
-        assert_eq!(d.inputs[0].items, expected);
-        for pick in [first.clone(), second.clone(), second.clone()] {
-            let Sel::Face { body, index, point } = &pick else { panic!("face") };
-            let hit = crate::viewport::Hit::Face { body: body.clone(), index: *index, point: *point };
-            crate::viewport::dialog_pick(&mut h.app, &hit, pick.clone());
-            let d = h.app.dialog.as_ref().unwrap();
-            assert!(!d.inputs[0].multi);
-            assert_eq!(d.inputs[0].items, vec![pick]);
+        if started_empty {
+            pick_in_view(&mut h, &first);
         }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(&first));
+        pick_in_view(&mut h, &second);
         let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, [first.clone(), second.clone()]);
+        assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M8"), "the size shown is the first face's");
+        let p = params(&h);
+        assert_eq!(p["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect::<Vec<_>>(), ["First", "Second"]);
+        assert!(p.get("single_face_selection").is_none());
+        pick_in_view(&mut h, &first);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, std::slice::from_ref(&second));
         assert!(matches!(&d.kind, Kind::Thread { designation, .. } if designation == "M20"));
-        let commands = apply_commands(&h.app, d).unwrap();
-        assert!(commands[0].1.get("face").is_none());
-        assert_eq!(commands[0].1["faces"][0]["body"], "Second");
-        assert_eq!(commands[0].1["single_face_selection"], true);
         crate::dialogs::cancel(&mut h.app);
     }
+}
+
+/// A click on `sel` in the view, as the open dialog takes it.
+fn pick_in_view(h: &mut Harness, sel: &Sel) {
+    let Sel::Face { body, index, point } = sel else { panic!("face") };
+    let hit = crate::viewport::Hit::Face { body: body.clone(), index: *index, point: *point };
+    crate::viewport::dialog_pick(&mut h.app, &hit, sel.clone());
+}
+
+/// #14689 as reported: four holes of a plate clicked one after the other in the open window, with
+/// a click that misses one and lands on the plate. The miss leaves a note and no face, a box over
+/// the plate brings the holes alone, and OK makes one Thread that cuts all four.
+#[test]
+fn four_holes_clicked_in_the_open_window_get_one_modelled_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":8,"body_name":"Plate"})).unwrap();
+    for (n, (x, y)) in [(10, 10), (50, 10), (50, 30), (10, 30)].into_iter().enumerate() {
+        let tool = format!("T{n}");
+        h.app.run("solid.cylinder", json!({"base":[x,y,-1],"radius":2.1,"height":10,"body_name":tool})).unwrap();
+        h.app.run("solid.combine", json!({"target":"Plate","tools":[tool],"operation":"cut"})).unwrap();
+    }
+    let all = h.app.run("model.faces", json!({"body":"Plate"})).unwrap()["faces"].as_array().unwrap().clone();
+    let faces = |round: bool| -> Vec<Sel> {
+        all.iter()
+            .filter(|f| f["cylinder"]["radius"].is_number() == round)
+            .map(|f| serde_json::from_value(json!({"type":"face","body":"Plate","index":f["index"],"point":f["point"]})).unwrap())
+            .collect()
+    };
+    let (holes, flats) = (faces(true), faces(false));
+    assert_eq!((holes.len(), flats.len()), (4, 6));
+    let before = h.app.session.doc.features.len();
+    // A flat face selected before is left out too.
+    h.app.session.selection = vec![flats[0].clone()];
+    h.app.start("solid.thread");
+    assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    for (n, hole) in holes.iter().enumerate() {
+        pick_in_view(&mut h, hole);
+        pick_in_view(&mut h, &flats[n]);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, holes[..=n]);
+        assert_eq!(d.pick_refused, Some(FACES_TIP));
+    }
+    let mut d = h.app.dialog.take().unwrap();
+    d.take_box(&h.app.session, holes.iter().chain(&flats).cloned().collect(), false);
+    assert_eq!(d.inputs[0].items, holes);
+    d.extra.insert("modeled".into(), json!(true));
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert_eq!(h.app.session.doc.features.len(), before + 1, "one Thread for all four");
+    let cut = h.app.run("model.faces", json!({"body":"Plate"})).unwrap()["faces"].as_array().unwrap().len();
+    assert!(cut >= all.len() + 4, "every hole has its groove: {cut} faces from {}", all.len());
+    // Opened again, the Thread has its four faces and still takes a click.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.inputs[0].items.len(), d.inputs[0].multi), (4, true));
+    let last = d.inputs[0].items[3].clone();
+    pick_in_view(&mut h, &last);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 3);
+    crate::dialogs::cancel(&mut h.app);
 }
 
 /// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
@@ -734,50 +789,91 @@ fn names(bodies: &[&str]) -> Vec<String> {
     bodies.iter().map(|b| b.to_string()).collect()
 }
 
-/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
-/// window, as a box with the add key does, so one Thread threads them all; a plain click still
-/// replaces the one face (#29692). An add click of the first face, or of the face already in,
-/// keeps a single-face thread.
+/// A plain click on another shaft in the view adds its face to the open Thread window, as one with
+/// Ctrl or Shift does (#29692), so one Thread threads them all; a click on a face already in takes
+/// it out, with a modifier or without (#14689).
 #[test]
-fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+fn a_click_in_the_view_adds_a_face_to_the_open_thread() {
     let mut h = three_shafts_thread();
-    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the first face, even with Ctrl");
-    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the same face stays");
-    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click replaces the face");
-    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["single_face_selection"], true);
-    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "First"]), true));
-    assert_eq!(click_shaft(&mut h, 60.0, Some("shift")), (names(&["Second", "First", "Third"]), true));
-    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
-    assert_eq!(bodies, ["Second", "First", "Third"]);
-    assert!(commands[0].1.get("single_face_selection").is_none());
-    // A face already in comes out again on an add click.
-    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), true));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["First", "Second"]), true));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("ctrl")), (names(&["First", "Second", "Third"]), true));
+    let bodies: Vec<String> = params(&h)["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap().to_string()).collect();
+    assert_eq!(bodies, ["First", "Second", "Third"]);
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["Second", "Third"]), true));
+    assert_eq!(click_shaft(&mut h, 30.0, Some("ctrl")), (names(&["Third"]), true));
+    assert_eq!(click_shaft(&mut h, 0.0, Some("shift")), (names(&["Third", "First"]), true));
     crate::dialogs::cancel(&mut h.app);
 }
 
-/// An add pick the face input refuses (an edge) leaves the one face single, so the next plain
-/// click still replaces it (#29692).
+/// A Thread saved with one face that a click replaces keeps that when it is edited: a plain click
+/// replaces the face, an add pick the input refuses (an edge) changes nothing, and an add click of
+/// another face adds it (#29692).
 #[test]
-fn a_refused_add_pick_keeps_the_thread_to_one_face() {
+fn a_thread_saved_for_one_face_is_edited_as_before() {
     let mut h = three_shafts_thread();
-    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    crate::dialogs::cancel(&mut h.app);
+    let Sel::Face { point, .. } = thread_face(&h.app, "First") else { panic!("face") };
+    let saved = json!({"faces":[{"body":"First","point":point}],"single_face_selection":true});
+    let id = h.app.run("solid.thread", saved).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
     let edge = edge_sel(&h.app.session, Vec3::new(34.0, 0.0, 10.0)).unwrap();
     let mut d = h.app.dialog.take().unwrap();
     d.add_thread_face(&h.app.session, &edge);
     h.app.dialog = Some(d);
     assert_eq!(thread_faces(&h), (names(&["First"]), false));
     assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    assert_eq!(params(&h)["params"]["single_face_selection"], true);
+    assert_eq!(click_shaft(&mut h, 60.0, Some("ctrl")), (names(&["Second", "Third"]), true));
     crate::dialogs::cancel(&mut h.app);
 }
 
-/// A face chosen with the add key from the Select Other list adds to Thread's faces, as an add
-/// click in the view does (#29692).
+/// An add click on a flat face, which no thread goes on, leaves a Thread saved for one face as it
+/// was: with that face, still one that a plain click replaces, and with the help that says so. The
+/// help changes once a second face is in.
+#[test]
+fn a_flat_face_leaves_a_thread_saved_for_one_face_alone() {
+    let mut h = three_shafts_thread();
+    crate::dialogs::cancel(&mut h.app);
+    let Sel::Face { point, .. } = thread_face(&h.app, "First") else { panic!("face") };
+    let saved = json!({"faces":[{"body":"First","point":point}],"single_face_selection":true});
+    let id = h.app.run("solid.thread", saved).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let faces = h.app.session.model.state().body("Second").unwrap().body.face_count();
+    let flat = (0..faces)
+        .map(|index| Sel::Face { body: "Second".into(), index, point: Vec3::new(30.0, 0.0, 0.0) })
+        .find(|sel| flat_face(&h.app.session, sel))
+        .expect("a shaft's end is flat");
+    let mut d = h.app.dialog.take().unwrap();
+    d.prepare_add_pick(&h.app.session, &flat);
+    d.pick(&h.app.session, flat.clone());
+    assert_eq!((d.inputs[0].tip, d.pick_refused), (Some(ONE_FACE_TIP), Some(ONE_FACE_TIP)));
+    // An add box over the face already in and a flat one brings no other face either.
+    let held = d.inputs[0].items.clone();
+    // (the box finds the face at another place, near its other end, and the pick keeps its own)
+    let boxed = held.iter().cloned().map(|sel| match sel {
+        Sel::Face { body, index, point } => Sel::Face { body, index, point: Vec3::new(point.x, point.y, if point.z > 5.0 { 1.0 } else { 9.0 }) },
+        other => other,
+    });
+    d.take_box(&h.app.session, boxed.chain([flat]).collect(), true);
+    assert_eq!(d.inputs[0].items, held, "the point of the pick");
+    assert_eq!((d.inputs[0].multi, d.inputs[0].tip, d.inputs[0].items.len()), (false, Some(ONE_FACE_TIP), held.len()));
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].tip, Some(FACES_TIP));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A face chosen from the Select Other list adds to Thread's faces, as a click in the view does.
 #[test]
 fn a_face_added_from_select_other_joins_the_threads_faces() {
     let mut h = three_shafts_thread();
-    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), true));
     h.step(&json!({"hold": {"world": [30.0, -4.0, 5.0]}})).unwrap();
     let rows = crate::select_other::describe(&h.app)["rows"].clone();
     let row =
@@ -802,10 +898,13 @@ fn a_large_shafts_automatic_size_gives_way_to_the_next_faces_but_a_typed_one_sta
         Kind::Thread { designation, suggested, .. } => (designation.clone(), suggested.clone()),
         _ => panic!("Thread"),
     };
+    // The face in is clicked out, then the other one in.
     let pick = |h: &mut Harness, sel: &Sel| {
-        let Sel::Face { body, index, point } = sel else { panic!("face") };
-        let hit = crate::viewport::Hit::Face { body: body.clone(), index: *index, point: *point };
-        crate::viewport::dialog_pick(&mut h.app, &hit, sel.clone());
+        let held = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        for face in held.iter().chain([sel]) {
+            pick_in_view(h, face);
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, std::slice::from_ref(sel));
     };
     h.app.session.selection = vec![big.clone()];
     h.app.start("solid.thread");
@@ -829,22 +928,18 @@ fn a_large_shafts_automatic_size_gives_way_to_the_next_faces_but_a_typed_one_sta
     crate::dialogs::cancel(&mut h.app);
 }
 
-/// Marquee replacement keeps one face until an explicit add enables grouped selection.
+/// A box takes every face in it, replacing those before, and one with the add key adds to them.
 #[test]
-fn thread_box_selection_keeps_one_face_until_explicit_add() {
+fn a_thread_box_takes_every_face_and_adds_with_the_add_key() {
     let (mut h, picks) = patterned_shafts();
     h.app.session.selection.clear();
-    for added in [vec![picks[1].clone()], picks[..2].to_vec()] {
+    for (first, added) in [(&picks[..1], &picks[1..2]), (&picks[..2], &picks[..2])] {
         let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.thread").unwrap();
-        d.take_box(&h.app.session, picks[..2].to_vec(), false);
-        assert!(!d.inputs[0].multi);
-        assert_eq!(d.inputs[0].items, picks[..1]);
         d.take_box(&h.app.session, picks[2..].to_vec(), false);
-        assert!(!d.inputs[0].multi);
-        assert_eq!(d.inputs[0].items, picks[2..3]);
-        d.take_box(&h.app.session, picks[..2].to_vec(), false);
-        d.take_box(&h.app.session, added, true);
-        assert!(d.inputs[0].multi);
+        assert_eq!(d.inputs[0].items, picks[2..]);
+        d.take_box(&h.app.session, first.to_vec(), false);
+        assert_eq!(d.inputs[0].items, first);
+        d.take_box(&h.app.session, added.to_vec(), true);
         assert_eq!(d.inputs[0].items, picks[..2]);
         d.pick(&h.app.session, picks[2].clone());
         assert_eq!(d.inputs[0].items, picks[..3]);
@@ -1075,7 +1170,6 @@ fn duplicate_face_picks_create_only_one_thread_command() {
     assert_eq!(commands.len(), 1);
     assert!(commands[0].1.get("face").is_none());
     assert_eq!(commands[0].1["faces"].as_array().unwrap().len(), 1);
-    assert_eq!(commands[0].1["single_face_selection"], true);
 }
 
 /// A full history still retains the state before every thread of the operation.
@@ -1203,7 +1297,7 @@ fn a_single_thread_face_keeps_the_selected_body_when_shafts_coincide() {
     h.app.edit_feature(id);
     h.frames(2);
     let d = h.app.dialog.take().unwrap();
-    assert!(!d.inputs[0].multi, "a single selected face still replaces on a click after reopening");
+    assert!(d.inputs[0].multi, "a click still adds a face after reopening");
     assert!(matches!(&d.inputs[0].items[..], [Sel::Face { body, .. }] if body == "Renamed"));
     crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
     assert_eq!(h.app.session.model.state().threads.iter().map(|thread| thread.body.as_str()).collect::<Vec<_>>(), ["Renamed"]);
@@ -1212,7 +1306,7 @@ fn a_single_thread_face_keeps_the_selected_body_when_shafts_coincide() {
     crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
     assert_eq!(h.app.session.model.state().threads.iter().map(|thread| thread.body.as_str()).collect::<Vec<_>>(), ["Renamed", "A"]);
     let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
-    assert!(d.inputs[0].multi, "explicitly adding a face switches the saved selection mode");
+    assert_eq!(d.inputs[0].items.len(), 2);
 }
 
 /// Editing an older point-only thread also retains the body of its replacement face.
