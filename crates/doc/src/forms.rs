@@ -2293,8 +2293,9 @@ mod tests {
             assert_eq!(fit.note, note);
         }
     }
-    /// A box whose top was sewn on across a gap of 0.02 mm meets its rim no nearer than that: a Form Surface on the top is
-    /// refused at 0.01 mm, with both figures, and built at a tolerance the rim holds (APP-212).
+    /// A box whose top was sewn on across a gap of 0.04 mm records that gap on its rim, half of it at least wherever the
+    /// sewn edges lie: a Form Surface on the top is refused at 0.01 mm, with both figures, and built at a tolerance the rim
+    /// holds (APP-212).
     #[test]
     fn a_surface_fit_on_a_rim_looser_than_the_tolerance_is_refused_with_both_figures() {
         use crate::kernel;
@@ -2306,8 +2307,8 @@ mod tests {
         let top = up(&body);
         let others: Vec<usize> = (0..body.face_count()).filter(|i| *i != top).collect();
         let (cup, lid) = (kernel::remove_faces(&body, &[top]).unwrap(), kernel::remove_faces(&body, &others).unwrap());
-        let lid = kernel::transform(&lid, Vec3::Z * 0.02, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        let sewn = kernel::stitch(&[&cup, &lid], 0.05).unwrap();
+        let lid = kernel::transform(&lid, Vec3::Z * 0.04, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let sewn = kernel::stitch_at_requested_tolerance(&[&cup, &lid], 0.05).unwrap();
         let loosest = (0..sewn.edge_count()).filter_map(|e| sewn.edge_tolerance(e)).fold(0.0, f64::max);
         assert!(!sewn.is_surface() && loosest > 0.01 && loosest < 0.05, "the rim must record the gap: {loosest}");
         let top = up(&sewn);
