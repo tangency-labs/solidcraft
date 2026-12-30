@@ -423,7 +423,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         let parsed = declarations(result);
         let validated = validate(parsed.clone(), runtime)?;
-        cache().store_declarations(PANEL_ABI_V2, bytes.len(), component_digest(bytes), parsed);
+        cache().store_declarations(PANEL_ABI_V2, bytes.len(), description_digest(bytes, manifest), parsed);
         Ok(validated)
     })();
     let expired = store.data().deadline.expired(store.data().now());

@@ -88,8 +88,9 @@ include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 /// user started has no call count: see [`open_file_limits`].
 const MAX_EXPORT_CALLS: u64 = 1 << 20;
 
-/// Missing optional interfaces have no authority. Only the published typed error shape
-/// can be stubbed; arbitrary imports and signatures still fail component validation.
+/// Missing optional interfaces have no authority. Only the published typed error shape can be
+/// stubbed, and a function that returns nothing, which then does nothing (`evaluate.reset`).
+/// Arbitrary imports and signatures still fail component validation.
 fn link_optional<H: PluginHost + 'static>(
     linker: &mut Linker<State<H>>,
     engine: &Engine,
@@ -124,18 +125,24 @@ fn link_optional<H: PluginHost + 'static>(
                 for (function, item) in instance.exports(engine) {
                     let ComponentItem::ComponentFunc(function_type) = item.ty else { continue };
                     let results: Vec<_> = function_type.results().collect();
-                    let [Type::Result(result)] = results.as_slice() else {
-                        return Err(wasmtime::Error::msg("optional host calls must return a typed result"));
-                    };
-                    let Some(Type::Variant(error)) = result.err() else {
-                        return Err(wasmtime::Error::msg("optional host calls must return plugin-error"));
-                    };
-                    if !error.cases().any(|case| case.name == "unsupported" && matches!(case.ty, Some(Type::String))) {
-                        return Err(wasmtime::Error::msg("optional host calls must support the unsupported error"));
+                    let answers = !results.is_empty();
+                    if answers {
+                        let [Type::Result(result)] = results.as_slice() else {
+                            return Err(wasmtime::Error::msg("optional host calls must return a typed result"));
+                        };
+                        let Some(Type::Variant(error)) = result.err() else {
+                            return Err(wasmtime::Error::msg("optional host calls must return plugin-error"));
+                        };
+                        if !error.cases().any(|case| case.name == "unsupported" && matches!(case.ty, Some(Type::String))) {
+                            return Err(wasmtime::Error::msg("optional host calls must support the unsupported error"));
+                        }
                     }
                     let reason = format!("{capability} is not supported by this app");
                     target.func_new(function, move |mut context, _, _, results| {
                         context.data_mut().check().map_err(|error| wasmtime::Error::msg(host_error(error).to_string()))?;
+                        if !answers {
+                            return Ok(());
+                        }
                         let Some(output) = results.first_mut() else {
                             return Err(wasmtime::Error::msg("optional host call has no result"));
                         };
@@ -545,12 +552,8 @@ impl<H: PluginHost> commands::Host for State<H> {
             let limit = format!("command JSON size ({MAX_JSON_BYTES} bytes): {command} sent {} bytes", args.len());
             return Err(self.fail(HostError::LimitExceeded { limit }));
         }
-        if let Some((interface, _)) = command.split_once('.')
-            && let Some(capability) = self.optional_capabilities.iter().find(|capability| {
-                craft_plugin::capability_interfaces(capability).contains(&interface)
-                    && craft_plugin::check_capabilities(std::slice::from_ref(*capability), "the host").is_err()
-            })
-        {
+        let known = || self.commands.contains_key(&command) || self.host.command_catalog().iter().any(|c| c.name == command);
+        if let Some(capability) = craft_plugin::unavailable_optional_command(&self.optional_capabilities, &command, known) {
             return Err(PluginError::Unsupported(format!("{capability} is not supported by this app")));
         }
         let Some(schema) = self.commands.get(&command) else {
@@ -1375,7 +1378,7 @@ fn run_mode<H: PluginHost + 'static>(
     let granted_capabilities = manifest.granted_capabilities();
     let forms = granted_capabilities.iter().any(|c| craft_plugin::capability_interfaces(c).contains(&"forms"));
     let user_storage = granted_capabilities.iter().any(|c| craft_plugin::capability_interfaces(c).contains(&"user-storage"));
-    let component_key = ui::enabled(runtime).then(|| (bytes.len(), component_digest(bytes)));
+    let component_key = ui::enabled(runtime).then(|| (bytes.len(), description_digest(bytes, manifest)));
     let (mut state, outcome) = execute(
         host,
         runtime,
@@ -1886,15 +1889,23 @@ struct Described {
     declarations: craft_plugin::ui::Declarations,
 }
 
-fn component_digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+/// What a panel's description is kept under: the component, and the capabilities it can ask the
+/// host about while it describes itself.
+fn description_digest(bytes: &[u8], manifest: &Manifest) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(Sha256::digest(bytes));
+    for capability in manifest.granted_capabilities().iter().chain(&manifest.optional_capabilities) {
+        digest.update(capability.as_bytes());
+        digest.update([0]);
+    }
+    digest.finalize().into()
 }
 
 /// The most recently compiled component, cached static `ui-provider.describe` declarations keyed
-/// by component binary, whether a background thread is compiling it with Cranelift, and
-/// Wasmtime's disk cache. Keeping the compiled code in memory lets the next call start at once,
-/// and the disk cache lets the next session skip the compile. Every call still gets a fresh
-/// instance and store.
+/// by component binary and the capabilities the plugin asks for, whether a background thread is
+/// compiling the component with Cranelift, and Wasmtime's disk cache. Keeping the compiled code
+/// in memory lets the next call start at once, and the disk cache lets the next session skip the
+/// compile. Every call still gets a fresh instance and store.
 struct Cache {
     compiled: Mutex<Option<Compiled>>,
     described: Mutex<Vec<Described>>,

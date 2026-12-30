@@ -2281,6 +2281,32 @@ mod native {
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
     }
 
+    /// `ui.palette` is an ordinary command of the `app` group. The `ui` capability has nothing to
+    /// do with it, so a missing optional `ui@0.2` neither answers for it nor excuses the group.
+    #[test]
+    fn a_missing_optional_ui_leaves_the_apps_own_ui_commands_alone() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["optional_capabilities"] = json!(["ui@0.2"]);
+        manifest["runtime"]["commands"] = json!(["ui.palette"]);
+        let error = parse_manifest(&serde_json::to_vec(&manifest).unwrap(), "sample").unwrap_err().to_string();
+        assert!(error.contains("`ui.palette` needs \"app\""), "{error}");
+        manifest["runtime"]["permissions"] = json!({"command_groups":["app"]});
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 10\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"ui.palette\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({"command_groups":["app"]}));
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        let error = session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap_err().to_string();
+        // The command itself answers: it needs a window, which a test has none of.
+        assert!(error.contains("headless session") && !error.contains("not supported"), "{error}");
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.

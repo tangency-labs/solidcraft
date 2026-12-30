@@ -87,17 +87,22 @@ Both lists use the same name and version rules, and no name may occur in both li
 Unknown names are allowed only in `optional_capabilities`. The installation review identifies
 supported optional grants and explains which requests are unavailable. A missing optional
 interface's functions return the typed `unsupported` error, so the guest can fall back.
-These imports must return a result whose error variant includes `unsupported(string)`;
-imports with other signatures are refused, including frozen 0.1 signatures without
-an unsupported error. Reserved network imports remain forbidden. Interface membership
+These imports must return a result whose error variant includes `unsupported(string)`,
+or nothing at all: `evaluate.reset` then does nothing. Either way the call counts against
+the plugin's limits. Imports with other signatures are refused, including frozen 0.1
+signatures without an unsupported error. Reserved network imports remain forbidden. Interface membership
 comes from the capability table in `craft-plugin`, rather than matching names:
 `ui@0.1` grants `ui` and `ui-provider`, and `host@0.1` grants
-`capabilities` and `limits`. Capability versions are independent of WIT package versions.
+`capabilities` and `limits`. An importer's `source` and `design` come with the importer:
+no missing optional capability replaces them. Capability versions are independent of WIT package versions.
 Unknown optional names grant no interfaces until the host has a table row for them.
 
 JSON-panel entries use the same command path: calling an interface-qualified command
 of a missing optional capability returns the plain unsupported message
 `<capability> is not supported by this app`.
+This answers for the `storage.` commands, which belong to their capability, and for commands
+the app doesn't have. A command the app has stays an ordinary command, even when its name
+begins like a capability's: `ui.palette` still needs the `app` command group and runs as usual.
 
 `runtime` is optional for metadata-only packages. Executable packages declare:
 

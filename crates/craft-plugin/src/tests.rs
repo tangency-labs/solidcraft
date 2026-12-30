@@ -2890,3 +2890,17 @@ fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     assert!(declared.get("title").is_some());
     assert!(declared.get("description").is_some());
 }
+
+#[test]
+fn only_a_command_the_app_lacks_or_a_storage_command_belongs_to_a_missing_optional_capability() {
+    let missing =
+        |optional: &str, command: &str, app_has: bool| unavailable_optional_command(&[optional.to_owned()], command, || app_has).map(str::to_owned);
+    // Ordinary app commands whose names begin like the capability's.
+    assert_eq!(missing("ui@0.2", "ui.palette", true), None);
+    assert_eq!(missing("ui@0.2", "ui.future", false).as_deref(), Some("ui@0.2"));
+    // The storage commands exist in the app, and still need the version the plugin asks for.
+    assert_eq!(missing("storage@0.2", "storage.get", true).as_deref(), Some("storage@0.2"));
+    assert_eq!(missing("storage@0.1", "storage.get", true), None, "this version is granted");
+    assert_eq!(missing("future@0.1", "future.run", false), None, "an unknown name owns nothing");
+    assert_eq!(missing("ui@0.2", "palette", false), None);
+}

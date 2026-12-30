@@ -3925,6 +3925,80 @@ fn importer_source_binding_survives_an_unavailable_optional_formats_request() {
     crate::check_component(&manifest, &importer_component()).unwrap();
 }
 
+/// `design.write` comes with every importer. `design@0.2` asks for another version of what
+/// `design@0.1` grants, the open design's state, so its absence leaves the importer's own alone.
+#[test]
+fn an_importer_with_an_unavailable_optional_design_still_writes_its_design() {
+    let root = import_folder(&[("bracket.smp", b"design bytes")]);
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["design@0.2".into()];
+    crate::check_component(&manifest, &importer_component()).unwrap();
+    let imported = import(&manifest, root.join("bracket.smp"), false).unwrap();
+    assert_eq!(imported.design, b"design bytes");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `component` with a module that calls `evaluate.reset` twice as it starts.
+fn with_two_evaluate_resets(component: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = component.replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!(
+        r#"{}
+  (import "{package}/evaluate@{version}" (instance $evaluate (export "reset" (func))))
+  (alias export $evaluate "reset" (func $reset))
+  (core func $reset-lowered (canon lower (func $reset)))
+  (core module $reset-probe
+    (import "evaluate" "reset" (func $reset))
+    (func $twice call $reset call $reset)
+    (start $twice))
+  (core instance $reset-imports (export "reset" (func $reset-lowered)))
+  (core instance $reset-probe (instantiate $reset-probe (with "evaluate" (instance $reset-imports))))
+)"#,
+        &source[..end]
+    ))
+    .unwrap()
+}
+
+/// `evaluate.reset` returns nothing, so there is no result to answer "unsupported" in: without
+/// the capability it does nothing, and still counts as a host call.
+#[test]
+fn an_unavailable_optional_function_without_a_result_does_nothing_and_counts() {
+    let root = import_folder(&[("bracket.smp", b"design bytes")]);
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["evaluate@0.3".into()];
+    let guest = with_two_evaluate_resets(include_str!("../importer_fixture.wat"));
+    crate::check_component(&manifest, &guest).unwrap();
+    assert_eq!(import_with(&guest, &manifest, root.join("bracket.smp"), false).unwrap().design, b"design bytes");
+    std::fs::remove_dir_all(root).unwrap();
+
+    // An import has no call count, so the limit is tried on a command plugin.
+    let mut manifest = self::manifest();
+    manifest.optional_capabilities = vec!["evaluate@0.3".into()];
+    let guest = with_two_evaluate_resets(include_str!("../fixture.wat"));
+    crate::check_component(&manifest, &guest).unwrap();
+    run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = 1;
+    let error = run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap_err();
+    assert!(matches!(error, HostError::Exhausted { ref limit, allowed: 1 } if limit == "host_calls"), "{error}");
+}
+
+/// A panel may ask while it describes itself which capabilities it was granted, so a description
+/// kept for one set of them isn't used for another.
+#[test]
+fn a_kept_panel_description_belongs_to_the_capabilities_it_was_made_with() {
+    let mut manifest = panel_manifest();
+    let key = description_digest(b"component", &manifest);
+    assert_eq!(description_digest(b"component", &manifest), key);
+    assert_ne!(description_digest(b"another component", &manifest), key);
+    manifest.optional_capabilities = vec!["forms@0.1".into()];
+    let granted = description_digest(b"component", &manifest);
+    assert_ne!(granted, key);
+    manifest.optional_capabilities = vec!["forms@0.2".into()];
+    let missing = description_digest(b"component", &manifest);
+    assert!(missing != key && missing != granted);
+}
+
 #[test]
 fn screens_refuse_even_inert_optional_interfaces() {
     let mut manifest = screen_manifest(1_000_000);

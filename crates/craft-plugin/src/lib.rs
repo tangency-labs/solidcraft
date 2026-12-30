@@ -226,7 +226,8 @@ pub type CapabilityDefinition = (&'static str, (u32, u32), &'static [&'static st
 /// share the same membership; capability versions are independent of WIT package versions.
 pub const CAPABILITIES: &[CapabilityDefinition] = &[
     ("commands", (0, 2), &["commands", "entry"]),
-    ("design", (0, 1), &["design", "design-state"]),
+    // `design`, where an importer writes its result, comes with the importer and is no capability.
+    ("design", (0, 1), &["design-state"]),
     ("dialog", (0, 1), &["dialog-provider"]),
     ("evaluate", (0, 2), &["evaluate"]),
     ("folders", (0, 1), &["folders"]),
@@ -271,6 +272,18 @@ pub fn capability_interfaces(capability: &str) -> &'static [&'static str] {
         return &[];
     }
     CAPABILITIES.iter().find(|(known, _, _)| *known == name).map_or(&[], |(_, _, interfaces)| *interfaces)
+}
+
+/// The unavailable optional capability that `command` belongs to, when a call of it is answered
+/// "not supported by this app". The `storage.` commands belong to their capability. Any other
+/// command the app has is an ordinary command, even one that begins with a capability's name
+/// (`ui.palette`): `app_has` says whether the app has it.
+pub fn unavailable_optional_command<'a>(optional: &'a [String], command: &str, app_has: impl FnOnce() -> bool) -> Option<&'a str> {
+    let (interface, _) = command.split_once('.')?;
+    let capability = optional.iter().find(|capability| {
+        capability_interfaces(capability).contains(&interface) && check_capabilities(std::slice::from_ref(*capability), "the host").is_err()
+    })?;
+    (interface == "storage" || !app_has()).then_some(capability.as_str())
 }
 
 /// Checks a manifest's `capabilities` against [`CAPABILITIES`]. `app` names the host in the
