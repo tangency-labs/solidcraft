@@ -3191,14 +3191,14 @@ struct MeasuredGroup {
     id: String,
     heading: String,
     rows: Vec<Readout>,
-    /// What each row's Keep button keeps.
-    keeps: Vec<Option<Kept>>,
+    /// What each row does.
+    acts: Vec<Acts>,
 }
 
 impl MeasuredGroup {
-    fn new(id: String, heading: String, rows: impl IntoIterator<Item = (Readout, Option<Kept>)>) -> Self {
-        let (rows, keeps) = rows.into_iter().unzip();
-        MeasuredGroup { id, heading, rows, keeps }
+    fn new(id: String, heading: String, rows: impl IntoIterator<Item = (Readout, Acts)>) -> Self {
+        let (rows, acts) = rows.into_iter().unzip();
+        MeasuredGroup { id, heading, rows, acts }
     }
 }
 
@@ -3206,10 +3206,16 @@ impl MeasuredGroup {
 /// picks.
 type Kept = (&'static str, Option<usize>);
 
+/// What a row's Keep button keeps, and what the view draws when the row is chosen.
+struct Acts {
+    keeps: Option<Kept>,
+    shows: Option<Shown>,
+}
+
 /// `readout` with the Keep button of `value` of `item`, for a value that a design can keep.
-fn with_keep(keep: &Keep<'_>, readout: Readout, value: Option<&'static str>, item: Option<usize>) -> (Readout, Option<Kept>) {
+fn with_keep(keep: &Keep<'_>, readout: Readout, value: Option<&'static str>, item: Option<usize>, shows: Option<Shown>) -> (Readout, Acts) {
     let action = value.and_then(|_| keep.action(item));
-    (Readout { action, ..readout }, value.map(|value| (value, item)))
+    (Readout { action, ..readout }, Acts { keeps: value.map(|value| (value, item)), shows })
 }
 
 /// A row of the Measure panel: a value, its second unit when `dual`, and its Copy button.
@@ -3241,15 +3247,24 @@ fn measured_rows(app: &SolveApp, key: &str, name: &str, quantity: Quantity, dual
         .collect()
 }
 
-/// The rows of measured item `i`, under the item's own heading.
-fn item_rows(app: &SolveApp, keep: &Keep<'_>, i: usize, rows: Vec<crate::measurement_rows::Row>, dual: bool) -> Vec<(Readout, Option<Kept>)> {
+/// The rows of measured item `i`, under the item's own heading, with the one that `current` shows marked.
+fn item_rows(
+    app: &SolveApp,
+    keep: &Keep<'_>,
+    i: usize,
+    rows: Vec<crate::measurement_rows::Row>,
+    current: Option<Shown>,
+    dual: bool,
+) -> Vec<(Readout, Acts)> {
     let none = rows.iter().all(|row| row.keeps.is_none());
     let mut lines = Vec::new();
     for (k, row) in rows.into_iter().enumerate() {
         // A place is on three rows, which need no more than their axes.
         let name = if matches!(row.value, Quantity::Position(_)) { "" } else { &row.name };
-        let rows = measured_rows(app, &format!("measure_item_{i}_{k}"), name, row.value, dual);
-        lines.extend(rows.into_iter().map(|readout| with_keep(keep, readout, row.keeps, Some(i))));
+        let key = if row.shows.is_some() { row.key.to_owned() } else { format!("measure_item_{i}_{k}") };
+        let selected = row.shows.map(|which| Some(which) == current);
+        let rows = measured_rows(app, &key, name, row.value, dual);
+        lines.extend(rows.into_iter().map(|readout| with_keep(keep, Readout { selected, ..readout }, row.keeps, Some(i), row.shows)));
     }
     // A point, a plane or an axis has no value to keep: the button on its first row says so.
     if let Some((first, _)) = lines.first_mut().filter(|_| none) {
@@ -3269,7 +3284,7 @@ fn items_group(app: &SolveApp, keep: &Keep<'_>, items: &[Value], names: &[String
         if length.is_none() && first.key == "diameter" {
             row.value = format!("{} {}", solidcraft_engine::doc::tolerance::DIAMETER_SIGN, row.value);
         }
-        Some(with_keep(keep, row, keeps, Some(i)))
+        Some(with_keep(keep, row, keeps, Some(i), None))
     });
     MeasuredGroup::new("measured_items".into(), tr!("Items").to_owned(), rows)
 }
@@ -3461,9 +3476,10 @@ fn measure_results(
     }
     let by_spacing = r.get("spacing").filter(|sp| sp.is_object() && !enclosed);
     let mut groups = Vec::new();
-    // Which distance a row shows in the view when it is picked: the first rows of the pair's group.
-    let current = shown_distance(r, *show).map(|(which, ..)| which);
-    let (mut pair, mut choices, mut keys, mut has_distance) = (None, Vec::new(), Vec::new(), false);
+    // What the view shows now: a distance of a pair, or the size chosen of a circle.
+    let circle = crate::dialogs::measured_circle(r).is_some();
+    let current = crate::dialogs::shown_circle(r, *show).or_else(|| shown_distance(r, *show)).map(|(which, ..)| which);
+    let (mut pair, mut keys, mut has_distance) = (None, Vec::new(), false);
     for group in crate::measurement_rows::groups(r, *show, part_axes) {
         let (id, heading) = match group.about {
             About::Spacing => {
@@ -3474,14 +3490,13 @@ fn measure_results(
             About::Pair => ("measure_results".to_owned(), tr!("measure.between").to_owned()),
             About::Together => ("measure_total".to_owned(), tr!("measure.together").to_owned()),
             About::Item(i) => {
-                let rows = item_rows(app, &keep, i, group.rows, dual);
+                let rows = item_rows(app, &keep, i, group.rows, current, dual);
                 groups.push(MeasuredGroup::new(format!("measured_item_{i}"), item_name(names, items.len(), i), rows));
                 continue;
             }
         };
         if group.about == About::Pair {
             pair = Some(groups.len());
-            choices = group.rows.iter().filter_map(|row| row.shows).collect();
             keys = group.rows.iter().map(|row| row.key).collect();
             has_distance = group.rows.iter().any(|row| matches!(row.key, "distance" | "distance_mm"));
         }
@@ -3489,7 +3504,7 @@ fn measure_results(
             // The gaps of a row of holes have a row each, all of one kind.
             let key = if group.about == About::Spacing { format!("measure_{}_{k}", row.key) } else { row.key.to_owned() };
             let selected = row.shows.map(|which| Some(which) == current);
-            with_keep(&keep, Readout { selected, ..measured_row(app, key, &row.name, row.value, dual) }, row.keeps, None)
+            with_keep(&keep, Readout { selected, ..measured_row(app, key, &row.name, row.value, dual) }, row.keeps, None, row.shows)
         });
         groups.push(MeasuredGroup::new(id, heading, rows));
     }
@@ -3509,7 +3524,8 @@ fn measure_results(
     }
     for (i, ((group, rows), pointed)) in groups.iter().zip(rows).zip(&mut pointed).enumerate() {
         fields.push(Field::content(&group.heading, crate::tool_form::Content::Heading(&group.heading)));
-        fields.push(measured_field(&group.id, "measure", rows, pointed));
+        let rows = measured_field(&group.id, "measure", rows, pointed);
+        fields.push(if circle { rows.with_help(tr!("measure.circle_help")) } else { rows });
         if let Some(note) = note.as_deref().filter(|_| Some(i) == pair) {
             fields.push(Field::hint("closest_approximate", note).target("measure:closest_approximate"));
         }
@@ -3519,13 +3535,13 @@ fn measure_results(
         fields.push(Field::section("measure_area_moments", tr!("measure.area_moments"), false, vec![rows]));
     }
     render(host, fields);
-    if let Some(at) = pair.and_then(|at| pointed.get(at)) {
-        if let Some(which) = at.chosen.and_then(|i| choices.get(i)) {
-            *show = Some(*which);
-        }
-        *hovered_axis = at.hovered.and_then(|i| keys.get(i)).and_then(|key| offset_axis(key));
+    let act = |at: fn(&Pointed) -> Option<usize>| groups.iter().zip(&pointed).find_map(|(group, pointed)| group.acts.get(at(pointed)?));
+    if let Some(which) = act(|pointed| pointed.chosen).and_then(|act| act.shows) {
+        // A circle's size is put away when its row is clicked again. A pair always shows a distance.
+        *show = Some(which).filter(|which| !(circle && current == Some(*which)));
     }
-    let pressed = groups.iter().zip(&pointed).find_map(|(group, at)| *group.keeps.get(at.acted?)?);
+    *hovered_axis = pair.and_then(|at| pointed.get(at)?.hovered).and_then(|i| keys.get(i)).and_then(|key| offset_axis(key));
+    let pressed = act(|pointed| pointed.acted).and_then(|act| act.keeps);
     pressed.and_then(|(value, item)| keep.params(value, item))
 }
 

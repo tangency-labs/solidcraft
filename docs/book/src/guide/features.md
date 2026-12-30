@@ -121,6 +121,8 @@ The Measure tool (**I**) does more, in three modes:
 - **One or two** measures one item, or the distance and angle between two. A third pick starts over.
   Shift-click adds more edges or sketch curves instead: **Total length** updates as you add or remove
   lines, arcs and splines, up to 64 of them. You can also select them before you press **I**.
+  With one circle, click its **Diameter** or **Radius** row to show that value on the circle in the
+  view, and click the row again to hide it.
   Where one is round, choose between the distance to its centre, the least (**Min**) and the greatest
   (**Max**): the view draws the one chosen. Between two points, or two centres, ΔX, ΔY and ΔZ say how
   far apart they are along each axis. For two faces of a placed part, **Part axes (1 to 2)** adds those

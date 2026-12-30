@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::api::Vec3;
 
-use crate::dialogs::{Shown, between_points, shown_distance, vec3_of};
+use crate::dialogs::{Shown, between_points, measured_circle, shown_distance, vec3_of};
 use crate::measured::Quantity;
 
 /// The names of a pair's X, Y and Z offsets.
@@ -18,7 +18,8 @@ pub(crate) struct Row {
     pub(crate) key: &'static str,
     pub(crate) name: String,
     pub(crate) value: Quantity,
-    /// The distance the view draws when this row is chosen, for the rows there is a choice of.
+    /// What the view draws when this row is chosen, for the rows there is a choice of: one of a pair's
+    /// distances, or a single circle's diameter or radius.
     pub(crate) shows: Option<Shown>,
     /// The `value` of `measurement.add` that keeps this row with the design; none for what no kept
     /// measurement measures, such as an offset, a perimeter or a position.
@@ -128,7 +129,13 @@ pub(crate) fn groups(r: &Value, show: Option<Shown>, part_axes: bool) -> Vec<Gro
         [(About::Spacing, spacing(&r["spacing"])), (About::Loop, enclosed(r)), (About::Pair, pair(r, show, part_axes)), (About::Together, total(r))];
     let mut groups: Vec<Group> = together.into_iter().filter(|(_, rows)| !rows.is_empty()).map(|(about, rows)| Group { about, rows }).collect();
     if let Some(items @ ([_] | [_, _])) = r["items"].as_array().map(Vec::as_slice) {
-        groups.extend(items.iter().enumerate().map(|(i, it)| Group { about: About::Item(i), rows: item(it) }));
+        let circle = measured_circle(r).is_some();
+        let shows = |row: Row| match row.key {
+            "diameter" if circle => Row { shows: Some(Shown::Diameter), ..row },
+            "radius" if circle => Row { shows: Some(Shown::Radius), ..row },
+            _ => row,
+        };
+        groups.extend(items.iter().enumerate().map(|(i, it)| Group { about: About::Item(i), rows: item(it).into_iter().map(shows).collect() }));
     }
     groups
 }
@@ -287,6 +294,7 @@ pub(crate) fn part_offsets(r: &Value, show: Option<Shown>) -> Option<(&str, [f64
         Shown::Min => "delta",
         Shown::Max => "max_delta",
         Shown::Centre => "center_delta",
+        Shown::Diameter | Shown::Radius => return None,
     };
     Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
 }

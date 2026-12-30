@@ -188,5 +188,7 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) 
     }
     let acted = buttons(ui, namespace, entry, Rect::from_min_size(row.min, vec2(width, line)));
     crate::scenario::publish_target(&format!("dialog:row:{name}"), row);
-    RowEvents { rect: row, chosen: selected.is_some() && response.clicked(), acted }
+    // The second click of a double-click does not choose again: it would put away what the first showed.
+    let clicked = response.clicked() && !response.double_clicked() && !response.triple_clicked();
+    RowEvents { rect: row, chosen: selected.is_some() && clicked, acted }
 }
