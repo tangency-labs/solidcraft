@@ -102,11 +102,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     let turned: Vec<Turned> = {
-        let state = s.model.state();
         let of = |old: &Feature| Turned {
             id: old.id,
             original: old.kind.clone(),
-            before: CopiedProfile::of(&s.doc, &state, old),
+            before: CopiedProfile::of(s, &s.doc, old),
             moved: mat_mul(&to_dest, &s.doc.component_transform(old.component)),
         };
         moved.iter().filter(|old| old.kind.turning_axis().is_some()).map(of).collect()
@@ -128,6 +127,12 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             s.model.state_before(old.id).reframe_feature_geometry(&mut f.kind, &delta, &body_delta);
+            // A Form that follows its source is rebuilt from it where the target component sees it.
+            if let (FeatureKind::Form { definition, .. }, FeatureKind::Form { definition: was, .. }) = (&mut f.kind, &old.kind)
+                && was.pipe.as_ref().is_some_and(|pipe| pipe.follow_path)
+            {
+                definition.placement = was.placement.moved_after_rebuild(&delta, &delta)?;
+            }
         } else if f.kind.keeps_picks_on_bodies() {
             s.model.state_before(f.id).reframe_feature_geometry(&mut f.kind, &solidcraft_doc::IDENTITY, &body_delta);
         }
@@ -347,6 +352,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             _ => {}
+        }
+    }
+    // A kept measurement of a body whose maker moves goes with it (#39287): the point picked, which
+    // is where the maker put it, and the component and placement it was picked in.
+    let placed_name = |path: &[u64]| {
+        let last = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id));
+        last.map(|o| o.name.clone()).unwrap_or_default()
+    };
+    for item in doc.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
+        let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
+        if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
+            *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+        }
+        if item.component == maker.component
+            && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
+        {
+            item.placed = placed_name(&path);
+            (item.component, item.path) = (dest, path);
         }
     }
     let sketches: Vec<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();

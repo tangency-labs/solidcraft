@@ -229,8 +229,16 @@ fn do_point_intersection(
     tsect_pnts: &mut [TsectPnt],
     opts: &PointIntersectionOptions,
 ) -> Result<()> {
-    use crate::blend::fillet_solver::p4::IntersectorSolver;
+    use crate::blend::fillet_solver::p4::{seat_points_on_extensions, IntersectorSolver};
 
+    let trace = [
+        fi.base.base.surface(SrfIndex::First),
+        fi.base.base.surface(SrfIndex::Second),
+    ];
+    let tol = opts
+        .approx_tol_3d
+        .unwrap_or_else(|| solver.solver().approx_tol_3d);
+    seat_points_on_extensions(&mut *solver, k, trace, tsect_pnts, tol)?;
     let ids: Vec<_> = tsect_pnts
         .iter()
         .map(|p| fi.base.base.alloc_point(p.clone()))

@@ -24,7 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::body_values::Penetration;
+use solidcraft_kernel_api::body_values::{Penetration, UseCurveInfo};
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -708,6 +708,28 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
     }
 
+    fn mutual_trim_extending_first(
+        &self,
+        a: &dyn HeldBody,
+        b: &dyn HeldBody,
+        keep_a: solidcraft_kernel_api::TrimKeep<'_>,
+        keep_b: solidcraft_kernel_api::TrimKeep<'_>,
+        extend_a: bool,
+        max_second_gap: f64,
+    ) -> Option<Result<solidcraft_kernel_api::op_values::SecondTrim<Arc<dyn HeldBody>>, BackendError>> {
+        let made =
+            crate::mutual_trim_extending_first(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend_a, max_second_gap, crate::ShortSides::Nearest);
+        Some(
+            made.map(|trim| match trim {
+                crate::SecondTrim::Trimmed { a, b, further, extended_second } => {
+                    solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: Self::hold_made(a), b: Self::hold_made(b), further, extended_second }
+                }
+                crate::SecondTrim::Short { gap } => solidcraft_kernel_api::op_values::SecondTrim::Short { gap },
+            })
+            .map_err(BackendError::from),
+        )
+    }
+
     fn revolve_curves(
         &self,
         profile: &[solidcraft_kernel_api::ProfileCurve],
@@ -1180,6 +1202,14 @@ impl HeldBody for Loopback {
         Some(
             curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
         )
+    }
+
+    fn use_curve_info(&self, face: u64, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        self.body.use_curve_info(usize::try_from(face).ok()?, loop_index, use_index)
+    }
+
+    fn use_curve_uv(&self, face: u64, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        self.body.use_curve_uv(usize::try_from(face).ok()?, loop_index, use_index, parameter)
     }
 
     fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
