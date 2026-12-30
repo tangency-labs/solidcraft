@@ -37,8 +37,7 @@ fn ours(b: &dyn HeldBody) -> &ScxBody {
 }
 
 fn near(what: &str, got: [f64; 3], want: [f64; 3]) {
-    let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
-    assert!(off <= ROUNDING, "{what}: {got:?}, not {want:?}");
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= ROUNDING), "{what}: {got:?}, not {want:?}");
 }
 
 /// The body's vertices, sorted by x, then y, then z, each coordinate to a thousandth.

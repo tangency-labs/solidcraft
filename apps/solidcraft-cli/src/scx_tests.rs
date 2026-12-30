@@ -41,8 +41,7 @@ fn one<T>(r: &Brep, pick: impl Fn(&Surface) -> Option<T>) -> T {
 }
 
 fn near(what: &str, got: [f64; 3], want: [f64; 3]) {
-    let off = got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
-    assert!(off <= ROUNDING, "{what}: {got:?}, not {want:?}");
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= ROUNDING), "{what}: {got:?}, not {want:?}");
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -137,14 +136,20 @@ fn by_scx<T>(build: impl FnOnce() -> T) -> T {
     WorkKernel::only(Arc::new(ScxKernel)).run(build)
 }
 
-/// The names a body's faces carry, by history and by construction, in no order: the two kernels
-/// number their faces each in its own.
-fn names(b: &Body) -> [Vec<String>; 2] {
-    let mut history: Vec<String> = b.history().unwrap().faces.iter().map(|f| format!("{f:?}")).collect();
-    let mut sources: Vec<String> = b.face_sources().unwrap_or_default().iter().map(|s| format!("{s:?}")).collect();
-    history.sort();
-    sources.sort();
-    [history, sources]
+/// Each face of `b` by the middle of its area, to a thousandth, with the names it carries by history
+/// and by construction, in order: the two kernels number their faces each in its own.
+fn names(b: &Body) -> Vec<([i64; 3], String)> {
+    let history = b.history().unwrap();
+    let sources = b.face_sources().unwrap_or_default();
+    let mut all: Vec<([i64; 3], String)> = (0..b.face_count())
+        .map(|face| {
+            let (_, middle) = b.face_centroid(face).unwrap().unwrap();
+            let at = [middle.x, middle.y, middle.z].map(|c| (c * 1e3).round() as i64);
+            (at, format!("{:?}, {:?}", history.faces[face], sources.get(face)))
+        })
+        .collect();
+    all.sort();
+    all
 }
 
 /// The vertices of `b`, in the order of their coordinates to a thousandth.
