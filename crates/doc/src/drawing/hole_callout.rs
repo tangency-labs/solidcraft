@@ -1611,7 +1611,6 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()
@@ -1641,12 +1640,17 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     }
                 }
             }
-            let extent = |faces: &[usize]| bore_copies::extent(record, faces, on.into(), dir.into());
+            // No faces have no extent. A wall whose ends the body doesn't give isn't one without ends,
+            // which would run into every hole on its line.
+            let extent = |faces: &[usize]| match faces {
+                [] => Ok(None),
+                _ => bore_copies::extent(&b.body, faces, on.into(), dir.into()).map(Some).ok_or("a face of a bore could not be read"),
+            };
             for (w, faces) in walls.iter_mut().zip(&pieces) {
-                w.span = extent(faces).map(|e| e.span);
+                w.span = extent(faces)?.map(|e| e.span);
             }
             let cones: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Countersink).map(|(i, _, _)| *i).collect();
-            if let Some(e) = extent(&cones) {
+            if let Some(e) = extent(&cones)? {
                 walls.push(Wall { radius: e.reach, span: Some(e.span) });
             }
             // A floor is a flat face or a cone across the axis. One that faces up the bore, towards the
@@ -1699,7 +1703,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                 Reach::Through => {
                     let recess: Vec<usize> = faces.iter().filter(|(_, _, p)| *p != Part::Bore).map(|(i, _, _)| *i).collect();
                     let bore: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Bore).map(|(i, _, _)| *i).collect();
-                    match (extent(&recess), extent(&bore)) {
+                    match (extent(&recess)?, extent(&bore)?) {
                         (Some(r), Some(w)) => {
                             let up = if r.span[0] + r.span[1] >= w.span[0] + w.span[1] { 1.0 } else { -1.0 };
                             let deepest = if up > 0.0 { r.span[0] } else { r.span[1] };
@@ -1711,13 +1715,21 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             };
             let mut read = Vec::with_capacity(faces.len());
             for (i, surface, part) in &faces {
-                let loops = bore_copies::face_loops(record, *i, &group).ok_or("a face of a bore could not be read")?;
+                let loops = bore_copies::face_loops(&b.body, *i, &group).ok_or("a face of a bore could not be read")?;
                 read.push(HoleFace { part: *part, shape: shape_of(surface, on, dir, start), loops });
             }
             out.push(Seen { on, dir, walls, reach, faces: read, copy: !copy.is_empty() });
         }
     }
     Ok(out)
+}
+
+/// The faces that share an edge with face `face` of `body`, each once, in face order: what
+/// `solidcraft_kernel::face_neighbours` reads from solidcore's record, asked of the body's topology.
+fn faces_beside(body: &solidcraft_kernel::Body, face: usize) -> BTreeSet<usize> {
+    let topology = body.topology();
+    let edges = topology.face_edge_loops(face).unwrap_or_default().into_iter().flatten();
+    edges.flat_map(|(edge, _)| topology.edge_faces(edge as usize)).filter(|f| *f != face).collect()
 }
 
 /// The level on the axis through `on` along `dir` where the hole of the body `b` whose faces are
@@ -1738,7 +1750,7 @@ fn start_level(
 ) -> std::result::Result<f64, String> {
     let mut start_t: Option<f64> = None;
     for g in group {
-        for n in solidcraft_kernel::face_neighbours(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
+        for n in faces_beside(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
             let surface =
                 solidcraft_kernel::face_surface(&b.body, n).ok_or("the face a hole starts on lies on no plane, cylinder, sphere or cone")?;
             let levels = solidcraft_kernel::meeting_levels_on_axis(&surface, on, dir).ok_or("a bore's direction is degenerate")?;
@@ -2619,6 +2631,183 @@ mod tests {
                 HoleFace { part: Part::Counterbore, shape: Some(Shape::Cylinder { radius: cbore_r }), loops: vec![[1, 1, 1]] },
             ],
             copy,
+        }
+    }
+
+    /// What the callout reads of a hole's wall and of how its faces are bounded.
+    #[cfg(feature = "solidcore")]
+    struct Expected {
+        /// Each wall's radius and height.
+        walls: Vec<(f64, f64)>,
+        /// The blind hole's depth.
+        depth: Option<f64>,
+        /// Each face's part and boundaries, and the same of the mirrored copy when it differs.
+        faces: Vec<(Part, Vec<[usize; 3]>)>,
+        copy: Option<Vec<(Part, Vec<[usize; 3]>)>>,
+    }
+
+    /// A plate 120 by 40 by 10 (X from -60 to 60) with a hole of 6 drilled down from its top at
+    /// x = 20, y = 20, `fields` added to the feature, its mirrored copy at x = -20 and then a box cut
+    /// out (its corner and size). The state, and the hole's feature.
+    #[cfg(feature = "solidcore")]
+    fn drilled_plate(fields: &str, cut: Option<(Vec3, [&str; 3])>) -> (ModelState, u64) {
+        let block = |corner: Vec3, [length, width, height]: [&str; 3], operation| FeatureKind::Box {
+            corner: crate::point_expr(corner),
+            length: length.into(),
+            width: width.into(),
+            height: height.into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        let mut doc = Document::new("drilled plate");
+        let plate = block(Vec3::new(-60.0, 0.0, 0.0), ["120", "40", "10"], crate::Operation::NewBody);
+        doc.add_feature(plate, Some("Plate")).unwrap();
+        let hole = format!(r#"{{"type": "hole", "position": [20, 20, 10], "direction": [0, 0, -1], "diameter": "6"{fields}}}"#);
+        let hole = doc.add_feature(serde_json::from_str(&hole).unwrap(), Some("Hole")).unwrap();
+        let mirror = format!(r#"{{"type": "mirror", "features": [{hole}], "plane": {{"type": "origin", "name": "YZ"}}}}"#);
+        doc.add_feature(serde_json::from_str(&mirror).unwrap(), Some("Copy")).unwrap();
+        if let Some((corner, size)) = cut {
+            doc.add_feature(block(corner, size, crate::Operation::Cut), Some("Cut")).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        for f in &doc.features {
+            assert_eq!(model.result(f.id).and_then(|r| r.error.clone()), None, "{}", f.name);
+        }
+        ((*model.state()).clone(), hole)
+    }
+
+    /// Everything `seen` holds, each number to its last bit.
+    #[cfg(feature = "solidcore")]
+    fn written(seen: &[Seen]) -> Vec<String> {
+        let one = |s: &Seen| {
+            let walls: Vec<_> = s.walls.iter().map(|w| (w.radius, w.span)).collect();
+            let reach = match &s.reach {
+                Reach::Through => "through".to_string(),
+                Reach::Blind(b) => format!("{:?} {:?}", b.floor, b.start),
+                Reach::Unread(why) => why.clone(),
+            };
+            let faces: Vec<_> = s.faces.iter().map(|f| (f.part, f.shape, &f.loops)).collect();
+            format!("{:?} {:?} {walls:?} {reach} {faces:?} {}", s.on, s.dir, s.copy)
+        };
+        seen.iter().map(one).collect()
+    }
+
+    /// The walls, the depth and the boundaries of a hole's faces are the ones worked out by hand, for
+    /// a plain, stepped, countersunk, blind and pointed hole, one whose wall a slit parts and a copy a
+    /// later cut notches. The same body in a kernel that gives no record reads the same to the last
+    /// bit, and nobody asks for its record (#42580).
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_holes_of_a_body_whose_kernel_gives_no_record_are_read() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use Part::{Bore, Counterbore, Countersink};
+        // A boundary is `[runs against the hole's own faces, runs against others, closed by a seam]`.
+        // `mouth` ends a wall on the plate, `step` on the hole's next face.
+        let (mouth, step) = ([0, 1, 1], [1, 0, 1]);
+        let through = || vec![(Bore, vec![mouth, mouth])];
+        let cases = [
+            ("through", "", None, Expected { walls: vec![(3.0, 10.0)], depth: None, faces: through(), copy: None }),
+            (
+                "counterbored",
+                r#", "hole": {"type": "counterbore", "cb_diameter": "11", "cb_depth": "4"}"#,
+                None,
+                Expected {
+                    walls: vec![(3.0, 6.0), (5.5, 4.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, step]), (Counterbore, vec![mouth, step]), (Counterbore, vec![[1, 0, 0]; 2])],
+                    copy: None,
+                },
+            ),
+            // At 90 degrees the cone goes from 6 to 3 across in as much depth.
+            (
+                "countersunk",
+                r#", "hole": {"type": "countersink", "cs_diameter": "12", "cs_angle": "90"}"#,
+                None,
+                Expected {
+                    walls: vec![(3.0, 7.0), (6.0, 3.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, step]), (Countersink, vec![mouth, step])],
+                    copy: None,
+                },
+            ),
+            (
+                "blind",
+                r#", "depth": "6""#,
+                None,
+                Expected { walls: vec![(3.0, 6.0)], depth: Some(6.0), faces: vec![(Bore, vec![mouth, step]), (Bore, vec![[1, 0, 0]])], copy: None },
+            ),
+            // The depth is to the shoulder; the point's one boundary meets the wall, closed by its seam.
+            (
+                "pointed",
+                r#", "depth": "6", "hole": {"type": "drilled", "tip_angle": "118"}"#,
+                None,
+                Expected { walls: vec![(3.0, 6.0)], depth: Some(6.0), faces: vec![(Bore, vec![mouth, step]), (Bore, vec![step])], copy: None },
+            ),
+            // A slit from z = 4 to 6 parts the wall in two, each ending on the plate at both ends.
+            (
+                "parted",
+                "",
+                Some((Vec3::new(10.0, -1.0, 4.0), ["20", "42", "2"])),
+                Expected {
+                    walls: vec![(3.0, 10.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, mouth]), (Bore, vec![mouth, mouth])],
+                    copy: Some(through()),
+                },
+            ),
+            // The notch takes the half of the copy's mouth past y = 20 down to z = 8: the mouth meets the
+            // top, the notch's floor, and between them its side at either end.
+            (
+                "notched copy",
+                "",
+                Some((Vec3::new(-30.0, 20.0, 8.0), ["20", "10", "3"])),
+                Expected { walls: vec![(3.0, 10.0)], depth: None, faces: through(), copy: Some(vec![(Bore, vec![mouth, [0, 4, 1]])]) },
+            ),
+        ];
+        for (what, fields, cut, want) in cases {
+            let (state, hole) = drilled_plate(fields, cut);
+            let seen = seen_holes(&state, hole).unwrap();
+            assert_eq!(seen.iter().filter(|s| s.copy).count(), 1, "{what}");
+            assert_eq!(seen.len(), 2, "{what}");
+            for s in &seen {
+                let walls: Vec<_> = s.walls.iter().map(|w| (w.radius, w.span.map(|[lo, hi]| hi - lo).unwrap())).collect();
+                assert_eq!(walls.len(), want.walls.len(), "{what}: {walls:?}");
+                let near = |(a, b): (&(f64, f64), &(f64, f64))| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+                assert!(walls.iter().zip(&want.walls).all(near), "{what}: {walls:?}");
+                match (&s.reach, want.depth) {
+                    (Reach::Through, None) => {}
+                    (Reach::Blind(b), Some(depth)) => assert!(((b.start - b.floor).len() - depth).abs() < 1e-9, "{what}"),
+                    _ => panic!("{what}: its depth is not {:?}", want.depth),
+                }
+                let mut faces: Vec<_> = s.faces.iter().map(|f| (f.part, f.loops.clone())).collect();
+                let mut wanted = want.copy.clone().filter(|_| s.copy).unwrap_or_else(|| want.faces.clone());
+                for list in [&mut faces, &mut wanted] {
+                    list.sort_by_key(|(part, loops)| (format!("{part:?}"), loops.clone()));
+                }
+                assert_eq!(faces, wanted, "{what}, copy: {}", s.copy);
+            }
+            let copies = count_copies_in_seen(&seen, Vec3::new(20.0, 20.0, 10.0), -Vec3::Z, 3.0).unwrap();
+            let alike = usize::from(want.copy.is_none());
+            assert_eq!(copies, Copies { alike, unlike: 1 - alike }, "{what}");
+
+            // The names stay the ones worked out for the solidcore body: this is about what is read of
+            // the faces they name.
+            let held_giving = |gives: Gives| {
+                let mut held = state.clone();
+                held.bodies.iter_mut().for_each(|b| b.body = hold_giving(&b.body, gives));
+                held
+            };
+            let held = held_giving(Gives { record: false, ..Gives::ALL });
+            let read = seen_holes(&held, hole).unwrap_or_else(|e| panic!("{what}, held: {e}"));
+            assert_eq!(written(&read), written(&seen), "{what}");
+            for b in &held.bodies {
+                assert_eq!(b.body.held_record_reads(), Some((false, 0)), "{what}: {:?}", solidcraft_kernel::record_reads().sites);
+            }
+            // Without the ends of its walls, whether two holes meet isn't known.
+            let refused = seen_holes(&held_giving(Gives { record: false, vertices: false, ..Gives::ALL }), hole).err();
+            assert_eq!(refused.as_deref(), Some("a face of a bore could not be read"), "{what}");
         }
     }
 
