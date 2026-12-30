@@ -2143,6 +2143,31 @@ pub(super) fn copies(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, CopiesResult { copies: named(s, &found), param_warnings: Vec::new() })
 }
 
+/// What component `t` has that the linked component `linked` it is replaced with does not: the
+/// materials of its bodies and its own part number, description, revision and finish (#42758).
+/// The shape is the same, so the call goes on; this is what the reply's warnings tell.
+fn differences_from_link(s: &Session, t: u64, linked: u64, own: &BTreeSet<String>, reference: &[&ModelBody]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ours: Vec<String> = own.iter().map(|b| s.doc.body_material(b)).collect();
+    let mut theirs: Vec<String> = reference.iter().map(|b| s.doc.body_material(&b.name)).collect();
+    ours.sort();
+    theirs.sort();
+    if ours != theirs {
+        out.push("material".to_string());
+    }
+    let meta = |id: u64| s.doc.components.iter().find(|c| c.id == id).map(|c| c.metadata.clone());
+    if let (Some(mine), Some(link)) = (meta(t), meta(linked)) {
+        let mut changed = Vec::new();
+        for (key, label) in [(PART_NUMBER, "part number"), (DESCRIPTION, "description"), (REVISION, "revision"), (FINISH, "finish")] {
+            if mine.text(key).is_some_and(|v| !v.is_empty()) && mine.text(key) != link.text(key) {
+                changed.push(label);
+            }
+        }
+        out.extend(changed.into_iter().map(String::from));
+    }
+    out
+}
+
 /// `component.replace_with_link`: each component given loses its history, and its placements
 /// become placements of a linked component: the one `with` names, or a link to `path` (one that
 /// holds the design in one component first), made here when there is none. A component that
@@ -2216,6 +2241,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         if !same_solids(&reference, &built)? {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
+        let differs = differences_from_link(s, t, linked, &sc.bodies, &reference);
         let before = Before::take(s)?;
         let measured = measurements::standing(s);
         let from = LinkBodies::of(&part, s, &link);
@@ -2248,6 +2274,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
+        if !differs.is_empty() {
+            warnings.push(format!("{} takes {lname}'s {}: the shape is the same, but not what {} had", sc.name, differs.join(" and "), sc.name));
+        }
         replaced.push(sc.name.clone());
         left.push((state, measured, sc, from));
     }
@@ -5935,6 +5964,29 @@ mod tests {
         assert_eq!(s.doc.components.len(), components - 1);
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == linked).map(|o| o.id).collect::<Vec<_>>(), [plate_occ]);
         assert_eq!(shapes(&s), shapes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A component of another material and part number than the link it is replaced with says so
+    /// in the reply's warnings (#42758); one that is the same in both says nothing.
+    #[test]
+    fn replace_with_link_warns_of_another_material_and_part_number() {
+        let dir = folder("replace-differs");
+        let file = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let copy = run(&mut s, "component.create", json!({"name": "Shim", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "ShimBody"}));
+        run(&mut s, "material.assign", json!({"bodies": ["ShimBody"], "material": "Brass"}));
+        run(&mut s, "component.metadata.set", json!({"component": copy, "part_number": "SH-200"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let out = run(&mut s, "component.replace_with_link", json!({"component": "Shim", "with": linked}));
+        let warning = out["warnings"].to_string();
+        assert!(warning.contains("material and part number"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
