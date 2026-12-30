@@ -7,6 +7,14 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
 - **Packed files**: `.stpZ`, `.stepZ`, `.step.gz` and `.stp.gz` open, insert and drop the same way. `crates/io/src/step_package.rs` unpacks them in memory before either reader sees them, so the import is the one the unpacked file gives. The first bytes say whether a file is a ZIP archive, GZip or plain text, not its name. A ZIP archive holds exactly one STEP file (a `.step`, `.stp` or `.p21` name, or contents that start as a STEP file does; other files beside it are ignored); none, several, an encrypted entry or an unsafe path is refused, as is a file that unpacks to more than the limit for STEP files (512 MB unless raised), counted while it unpacks. A packed file is never linked: `file.insert_step` brings it in as a copy. `.stpA` and `.stpxZ` are refused, with a message that says what they are; a plain `.stpx` is read ([STEP XML](#step-xml)).
 
+## Uncertainty names in AP242 files
+
+In Editions 1 to 4 the STEP reader checks `consistent_uncertainty` WR1 before choosing a distance tolerance for the geometry. Two uncertainty measures in one representation context must have different names, even if they have different values or units. A second context may reuse a name. The import report gives the edition, context and both record numbers. When the context identifies one body directly, its part and placement paths accompany the warning. The reader can still bring in the shape.
+
+A missing measure or unreadable name leaves the comparison indeterminate. The check stops after 64 findings or 16 MiB of names and skips sets larger than 65,536 entries with a warning. A file without a known AP242 edition cannot establish this rule.
+
+With `check_uncertainty: true`, `file.export_step` checks the final Part 21 text, including any PMI and provenance stamp, before writing. A failed or incomplete check leaves the previous file in place. The option defaults to false. It checks the context rule alone. It does not validate item qualifiers, other AP242 rules or the engineering choice of tolerance.
+
 ## Inspect one body from a script
 
 With SolidCraft's STEP reader, pass `body_index` to `file.insert_step` or `doc.open`.
