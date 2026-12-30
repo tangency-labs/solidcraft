@@ -6,7 +6,7 @@
 
 use cad_values::Vec3;
 
-use crate::vec_geom::*;
+use crate::vec_geom::Vec3Geom;
 
 /// A long edge of a wall's top, with the outward unit normals of the top and of the side there.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +162,7 @@ pub fn full_round_radii(top: Vec3, lines: &[TopLine]) -> Vec<Option<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::det::DetMath;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
@@ -266,12 +267,12 @@ mod tests {
         // Sides drafted by α: r = 2 tan(45° + α / 2), wider below, or tan(45° − α / 2), narrower.
         let a = 5f64.to_radians();
         near(
-            full_round_radii(Vec3::Z, &wall(a.tan())),
-            2.0 * (std::f64::consts::FRAC_PI_4 + a / 2.0).tan(),
+            full_round_radii(Vec3::Z, &wall(a.det_tan())),
+            2.0 * (std::f64::consts::FRAC_PI_4 + a / 2.0).det_tan(),
         );
         near(
-            full_round_radii(Vec3::Z, &wall(-a.tan())),
-            2.0 * (std::f64::consts::FRAC_PI_4 - a / 2.0).tan(),
+            full_round_radii(Vec3::Z, &wall(-a.det_tan())),
+            2.0 * (std::f64::consts::FRAC_PI_4 - a / 2.0).det_tan(),
         );
         // An L: each line faces the one across its own leg, not the parallel one further off.
         let l = [
