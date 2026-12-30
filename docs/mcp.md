@@ -383,6 +383,31 @@ solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports
 solidcraft-cli mcp --allow-any-path   # no limit (the behaviour before this option existed)
 ```
 
+### Automation roots (fail-closed headless confinement)
+
+For unattended headless automation, `--automation-read-root DIR` and
+`--automation-write-root DIR` (each repeatable) lock `solidcraft-cli mcp` to only those
+directories:
+
+- Every root must be an existing absolute directory that is not itself a symlink and contains
+  no `..` components. Any invalid, missing, relative, or symlink root stops startup.
+- Automation mode is strictly headless: it disables auto-bridging to a running desktop app and
+  refuses `--connect`, `--allow-path`, `--require-allow-path`, and `--allow-any-path`.
+- Read roots are read-only (writes, removals, and directory creation are refused unless a
+  writable root also covers the path). Write roots allow both reads and writes (for save
+  checks, render read-back, and export verification).
+- No implicit folders join the scope: SolidCraft's recovery folder, scratch folder, open or
+  saved design folders, installed font folders, and KiCad 3D model libraries are excluded.
+- Every tool path must be absolute with no `..` traversal and no symlink component at or
+  beneath a granted root. Relative paths, traversal paths, symlinks (inside or outside a
+  root), and paths outside the granted roots are refused with `PermissionDenied`.
+- When `--in FILE` is also supplied, it is checked against the automation roots before loading.
+- Desktop and unconfined CLI behavior is unchanged when neither flag is supplied.
+
+```sh
+solidcraft-cli mcp --headless --automation-read-root /abs/in --automation-write-root /abs/out
+```
+
 When a `save` (or any other call) is refused with `… outside the folders this agent may use …`,
 add the folder to the server's `args` in your MCP client's configuration (the `mcpServers`
 entries below, or what `solidcraft-cli mcp setup` wrote), for example

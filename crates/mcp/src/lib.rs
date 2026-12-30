@@ -48,6 +48,8 @@ pub use backend::SubscribeOutcome;
 pub use conjure::CheckpointStore;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
+pub use options::AUTOMATION_READ_ROOT_FLAG;
+pub use options::AUTOMATION_WRITE_ROOT_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
 pub use options::CONJURE_FLAG;
@@ -105,6 +107,14 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
     let (work, named) = solidcraft_engine::recovery::own_and_named(allowed);
     let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir()).chain(work);
     PathScope::of_agent(own, named).with_follow_open_design(follow_open_design)
+}
+
+/// Fail-closed scope for headless MCP automation (`--automation-read-root` and
+/// `--automation-write-root`): grants only the supplied directories with no implicit recovery,
+/// scratch, design, font, or library folders, and refuses relative, `..`, and symlink paths at or
+/// beneath any granted root.
+pub fn automation_scope(read_roots: impl IntoIterator<Item = PathBuf>, write_roots: impl IntoIterator<Item = PathBuf>) -> std::io::Result<PathScope> {
+    PathScope::automation(read_roots, write_roots)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();

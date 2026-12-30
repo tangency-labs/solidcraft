@@ -45,6 +45,12 @@ pub const CONJURE_FLAG: &str = "--conjure";
 /// automatic per-mutation screenshot attachments (for text-only models or ablations).
 pub const CONJURE_TEXT_ONLY_FLAG: &str = "--conjure-text-only";
 
+/// The command-line flag that grants a read-only root directory for headless MCP automation.
+pub const AUTOMATION_READ_ROOT_FLAG: &str = "--automation-read-root";
+
+/// The command-line flag that grants a read-write root directory for headless MCP automation.
+pub const AUTOMATION_WRITE_ROOT_FLAG: &str = "--automation-write-root";
+
 /// Output options of the MCP server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {

@@ -435,6 +435,14 @@ pub struct PathScope {
     /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
     /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
     assistant: bool,
+    /// Fail-closed automation root confinement ([`PathScope::automation`]): only explicitly
+    /// granted roots apply, with no implicit design/recovery/scratch/font/library expansion,
+    /// and relative, `..`, and symlink paths at or beneath a root are refused.
+    strict_roots: bool,
+    /// Supplied absolute root spellings that differ from their canonical paths solely because an
+    /// OS parent directory is a symlink (for example `/var` to `/private/var` on macOS). Used only
+    /// when the supplied prefix still canonicalizes to the exact paired canonical root.
+    strict_aliases: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -468,6 +476,52 @@ fn canonical(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 /// the share as they were typed, whatever their case, and compares them exactly.
 fn one_spelling(path: &std::path::Path) -> Result<std::path::PathBuf> {
     std::fs::canonicalize(path).map(system_spelling)
+}
+
+/// Validate one root supplied via `--automation-read-root` or `--automation-write-root`
+/// (fail-closed): non-empty, no NUL byte, absolute, no `..`, safe on Windows, existing real
+/// directory (not a symlink itself), returning `(normalized_supplied, canonical)`.
+fn validate_automation_root(raw: &std::path::Path, flag: &str) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let invalid = |why: String| Error::new(ErrorKind::InvalidInput, format!("{flag}: {why}"));
+    let text = raw.to_string_lossy();
+    if raw.as_os_str().is_empty() || text.contains('\0') {
+        return Err(invalid("root path must not be empty or contain NUL bytes".into()));
+    }
+    if !raw.is_absolute() {
+        return Err(invalid(format!("`{text}` must be an absolute directory path")));
+    }
+    if raw.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(invalid(format!("`{text}` must not contain `..` traversal components")));
+    }
+    if cfg!(windows)
+        && let Some(why) = windows_refusal(&text)
+    {
+        return Err(invalid(format!("`{text}` is not allowed: {why}")));
+    }
+    let meta = std::fs::symlink_metadata(raw).map_err(|e| invalid(format!("`{text}` cannot be accessed ({e})")))?;
+    if meta.file_type().is_symlink() {
+        return Err(invalid(format!("`{text}` must not be a symlink")));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(invalid(format!("`{text}` must be an existing directory")));
+    }
+    let canon = one_spelling(raw).map_err(|e| invalid(format!("`{text}` cannot be resolved ({e})")))?;
+    if cfg!(windows) && !local_drive_path(&canon) && windows_refusal(&canon.to_string_lossy()).is_some() {
+        return Err(invalid(format!("`{text}` resolves to a disallowed location")));
+    }
+    let normalized: std::path::PathBuf = raw.components().collect();
+    Ok((normalized, canon))
+}
+
+/// Record a supplied root spelling when it differs from its canonical path (for example macOS
+/// `/tmp` to `/private/tmp`), avoiding duplicates.
+fn record_strict_alias(aliases: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>, supplied: std::path::PathBuf, canon: std::path::PathBuf) {
+    if supplied != canon {
+        let pair = (supplied, canon);
+        if !aliases.contains(&pair) {
+            aliases.push(pair);
+        }
+    }
 }
 
 /// [`one_share_spelling`] on Windows. Elsewhere `/\nas/cad` is a folder like any other, and its
@@ -727,6 +781,11 @@ impl PathScope {
         for r in &self.rejected {
             bytes = bytes.checked_add(r.path.capacity()).and_then(|b| b.checked_add(r.reason.capacity())).ok_or_else(fail)?;
         }
+        let aliases = self.strict_aliases.capacity().checked_mul(std::mem::size_of::<(std::path::PathBuf, std::path::PathBuf)>()).ok_or_else(fail)?;
+        bytes = bytes.checked_add(aliases).ok_or_else(fail)?;
+        for (supplied, canon) in &self.strict_aliases {
+            bytes = bytes.checked_add(supplied.capacity()).and_then(|b| b.checked_add(canon.capacity())).ok_or_else(fail)?;
+        }
         u64::try_from(bytes).map_err(|_| fail())
     }
 
@@ -816,6 +875,51 @@ impl PathScope {
         if given > 0 && scope.roots.is_empty() { Err(rejected) } else { Ok((scope, rejected)) }
     }
 
+    /// Build a fail-closed scope for headless MCP automation (`--automation-read-root` and
+    /// `--automation-write-root`).
+    ///
+    /// Every supplied root must be non-empty, absolute, free of `..` traversal, an existing real
+    /// directory (never a symlink itself), and pass platform path safety checks on Windows. At
+    /// least one root must be granted. The resulting scope grants no implicit recovery, scratch,
+    /// design, font, or library directories, never expands on open/save, and refuses relative
+    /// paths, `..` traversal, and symlinks at or beneath any granted root.
+    pub fn automation(
+        read_roots: impl IntoIterator<Item = std::path::PathBuf>,
+        write_roots: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> Result<PathScope> {
+        let mut out = PathScope { strict_roots: true, ..PathScope::default() };
+        let mut writable: Vec<std::path::PathBuf> = Vec::new();
+        for raw in write_roots {
+            let (supplied, canon) = validate_automation_root(&raw, "--automation-write-root")?;
+            if !writable.contains(&canon) {
+                writable.push(canon.clone());
+            }
+            if !out.roots.contains(&canon) {
+                out.roots.push(canon.clone());
+            }
+            record_strict_alias(&mut out.strict_aliases, supplied, canon);
+        }
+        for raw in read_roots {
+            let (supplied, canon) = validate_automation_root(&raw, "--automation-read-root")?;
+            if !out.roots.contains(&canon) {
+                out.roots.push(canon.clone());
+            }
+            if !writable.contains(&canon) && !out.read_only.contains(&canon) {
+                out.read_only.push(canon.clone());
+            }
+            record_strict_alias(&mut out.strict_aliases, supplied, canon);
+        }
+        if out.roots.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidInput, "at least one --automation-read-root or --automation-write-root is required"));
+        }
+        Ok(out)
+    }
+
+    /// Whether this scope enforces fail-closed automation root confinement ([`PathScope::automation`]).
+    pub fn is_strict(&self) -> bool {
+        self.strict_roots
+    }
+
     /// The same scope, with hidden files and folders inside its named folders out of reach, as
     /// they are inside design folders: for folders a person granted a plugin, whose own reads
     /// skip hidden names. The named folders themselves count even inside a hidden folder.
@@ -885,7 +989,9 @@ impl PathScope {
 
     /// How the user of this scope lets the agent into another folder, in words for a refusal.
     pub fn how_to_allow(&self) -> &'static str {
-        if self.assistant {
+        if self.strict_roots {
+            "grant the folder with `--automation-read-root DIR` or `--automation-write-root DIR`"
+        } else if self.assistant {
             "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
         } else {
             "allow another folder with `--allow-path DIR`"
@@ -901,7 +1007,8 @@ impl PathScope {
     /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach. A network
     /// share stays open only where the user named a folder on it in both.
     pub fn intersect(&self, other: &PathScope) -> PathScope {
-        let mut out = PathScope { assistant: self.assistant || other.assistant, ..PathScope::default() };
+        let strict_roots = self.strict_roots || other.strict_roots;
+        let mut out = PathScope { assistant: self.assistant || other.assistant, strict_roots, ..PathScope::default() };
         // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
         let reaches_all = |s: &PathScope, root: &std::path::Path| !s.roots_skip_hidden && s.roots.iter().any(|r| root.starts_with(r));
         for root in self.roots.iter().chain(&self.design_roots).chain(&other.roots).chain(&other.design_roots) {
@@ -928,6 +1035,13 @@ impl PathScope {
                 out.read_only.push(root.clone());
             }
         }
+        if strict_roots {
+            for (supplied, canon) in self.strict_aliases.iter().chain(&other.strict_aliases) {
+                if out.roots.contains(canon) {
+                    record_strict_alias(&mut out.strict_aliases, supplied.clone(), canon.clone());
+                }
+            }
+        }
         out
     }
 
@@ -936,6 +1050,9 @@ impl PathScope {
     /// folder of the file as [`PathScope::check`] resolves it: a link to a design elsewhere puts
     /// the folder it leads to in reach, never the folder the link lies in.
     pub fn with_design(self, path: Option<&str>) -> PathScope {
+        if self.strict_roots {
+            return self;
+        }
         let file = path.and_then(|p| resolve(std::path::Path::new(p)).ok());
         match file.as_deref().and_then(std::path::Path::parent) {
             Some(d) => self.with_design_root(d),
@@ -947,7 +1064,7 @@ impl PathScope {
     /// terms as the open design's. On Windows its text is judged first, as [`PathScope::check`]
     /// judges a path: resolving a UNC path would already make Windows connect out.
     pub fn with_design_file(self, path: &str) -> PathScope {
-        if cfg!(windows) && windows_refusal(path).is_some() {
+        if self.strict_roots || (cfg!(windows) && windows_refusal(path).is_some()) {
             return self;
         }
         self.with_design(Some(path))
@@ -956,7 +1073,7 @@ impl PathScope {
     /// Also `dir`, a folder an agent opened or saved a design in (a request's `design_folders`),
     /// on the same terms as the open design's folder, its text judged first on Windows.
     pub fn with_design_folder(self, dir: &std::path::Path) -> PathScope {
-        if cfg!(windows) && windows_refusal(&dir.to_string_lossy()).is_some() {
+        if self.strict_roots || (cfg!(windows) && windows_refusal(&dir.to_string_lossy()).is_some()) {
             return self;
         }
         self.with_design_root(dir)
@@ -967,6 +1084,9 @@ impl PathScope {
     /// `file` is taken as it is, never resolved again, so a link put in its place since leads out
     /// of the scope and is refused. Anything but a file there adds nothing.
     pub fn with_file_to_read(mut self, file: &std::path::Path) -> PathScope {
+        if self.strict_roots {
+            return self;
+        }
         if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) && !self.contains(file) {
             self.roots.push(file.to_path_buf());
             self.read_only.push(file.to_path_buf());
@@ -974,7 +1094,12 @@ impl PathScope {
         self
     }
 
+    /// Record `dir` as a design folder when [`design_folder_refusal`] allows it, unless strict
+    /// automation confinement is active.
     fn with_design_root(mut self, dir: &std::path::Path) -> PathScope {
+        if self.strict_roots {
+            return self;
+        }
         if design_folder_refusal(dir).is_none()
             && let Some(d) = canonical(dir)
             && !self.design_roots.contains(&d)
@@ -1025,6 +1150,9 @@ impl PathScope {
     /// writable one: whatever else the scope would say is left to the caller's own checks. For
     /// writers that also serve the app's own folders, which a scope does not name.
     pub fn check_not_read_only(&self, path: &str) -> Result<()> {
+        if self.strict_roots {
+            return self.check_path(path, true, true);
+        }
         if self.read_only.is_empty() {
             return Ok(());
         }
@@ -1056,7 +1184,12 @@ impl PathScope {
         judged
     }
 
+    /// Evaluate whether `path` is allowed under this scope (strict automation rules or default
+    /// `--allow-path` rules).
     fn judge_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
+        if self.strict_roots {
+            return self.judge_strict_path(path, new, write);
+        }
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -1118,6 +1251,108 @@ impl PathScope {
             return Err(self.read_only_refusal(path, &resolved));
         }
         Ok(())
+    }
+
+    /// Fail-closed check used by [`PathScope::automation`]: refuses empty paths, NUL bytes,
+    /// relative paths, `..` traversal, Windows unsafe spellings, paths outside granted roots,
+    /// and symlinks at or beneath any granted root.
+    fn judge_strict_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
+        let denied = |why: String| Error::new(ErrorKind::PermissionDenied, format!("{path}: {why}"));
+        if path.is_empty() || path.contains('\0') {
+            return Err(denied("invalid path under automation root confinement".into()));
+        }
+        let req = std::path::Path::new(path);
+        if !req.is_absolute() {
+            return Err(denied(format!("relative paths are not allowed under automation root confinement; {}", self.how_to_allow())));
+        }
+        if req.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(denied("path traversal (`..`) is not allowed under automation root confinement".into()));
+        }
+        if cfg!(windows)
+            && let Some(why) = self.text_refusal(path)
+        {
+            return Err(denied(format!("not allowed for this agent: {why}")));
+        }
+        if new && cfg!(windows) && path.split(['/', '\\']).any(|part| !matches!(part, "." | "..") && part.ends_with(['.', ' '])) {
+            return Err(denied("not allowed for this agent: trailing dots or spaces in a future path".into()));
+        }
+        touched();
+        let Some((canon, rel)) = self.match_strict_root(req) else {
+            let roots: Vec<String> = self.roots.iter().map(|r| r.display().to_string()).collect();
+            let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
+            return Err(denied(format!("outside the automation roots ({roots}); {}", self.how_to_allow())));
+        };
+        let root_meta = std::fs::symlink_metadata(canon).map_err(|e| denied(format!("automation root cannot be verified ({e})")))?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err(denied("automation root is no longer a real directory".into()));
+        }
+        let mut at = canon.to_path_buf();
+        let mut longest_existing = at.clone();
+        let mut missing = false;
+        for component in rel.components() {
+            match component {
+                std::path::Component::CurDir => continue,
+                std::path::Component::Normal(seg) => {
+                    at.push(seg);
+                    if missing {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&at) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(denied("symlinks are not allowed under automation root confinement".into()));
+                        }
+                        Ok(_) => longest_existing = at.clone(),
+                        Err(e) if e.kind() == ErrorKind::NotFound => missing = true,
+                        Err(e) => return Err(denied(format!("cannot verify path under automation root confinement ({e})"))),
+                    }
+                }
+                _ => return Err(denied("invalid path component under automation root confinement".into())),
+            }
+        }
+        if !new && missing && at.parent().is_some_and(|parent| parent != longest_existing) {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("{path}: its folder does not exist (nothing exists below {}); create the folder first", longest_existing.display()),
+            ));
+        }
+        let check_existing =
+            one_spelling(&longest_existing).map_err(|e| denied(format!("cannot verify path under automation root confinement ({e})")))?;
+        if !check_existing.starts_with(canon) {
+            return Err(denied("resolved path escapes the granted automation root".into()));
+        }
+        if cfg!(windows) && !local_drive_path(&at) && self.text_refusal(&at.to_string_lossy()).is_some() {
+            return Err(denied(format!("not allowed for this agent: {OTHER_SHARE}")));
+        }
+        if !self.contains(&at) {
+            return Err(denied(format!("outside the automation roots; {}", self.how_to_allow())));
+        }
+        if write && !self.writes_reach(&at) {
+            return Err(self.read_only_refusal(path, &at));
+        }
+        Ok(())
+    }
+
+    /// Match `req` against the longest canonical root or a still-valid alias root spelling.
+    fn match_strict_root<'a>(&'a self, req: &'a std::path::Path) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
+        let best_canon = self
+            .roots
+            .iter()
+            .filter_map(|r| req.strip_prefix(r).ok().map(|rel| (r.as_path(), rel, r.components().count())))
+            .max_by_key(|(_, _, n)| *n);
+        let best_alias = self
+            .strict_aliases
+            .iter()
+            .filter_map(|(supplied, canon)| {
+                let rel = req.strip_prefix(supplied).ok()?;
+                (one_spelling(supplied).ok().as_deref() == Some(canon.as_path())).then_some((canon.as_path(), rel, supplied.components().count()))
+            })
+            .max_by_key(|(_, _, n)| *n);
+        match (best_canon, best_alias) {
+            (Some((c, r, cn)), Some((ac, ar, an))) if an > cn => Some((ac, ar)),
+            (Some((c, r, _)), _) => Some((c, r)),
+            (None, Some((ac, ar, _))) => Some((ac, ar)),
+            (None, None) => None,
+        }
     }
 
     /// [`windows_refusal`], but for a path on a network share that holds a folder of the scope only
@@ -1618,6 +1853,8 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     judged
 }
 
+/// Check a font file path against the active scope, falling back to installed font directories
+/// only when strict automation confinement is not active.
 fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
         return Err(design_path_error(path, &why));
@@ -1625,6 +1862,9 @@ fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     match check_design_path(path, None) {
         Ok(()) => Ok(()),
         Err(error) => {
+            if SCOPE.with(|s| s.borrow().as_ref().is_some_and(PathScope::is_strict)) {
+                return Err(error);
+            }
             // PathScope resolves both roots and the file, so a link or .. cannot
             // turn the font-folder grant into access to another folder. The folders are the
             // program's own: one on a network share opens nothing there, as nobody named that share.
@@ -1961,7 +2201,11 @@ pub fn check(path: &str) -> Result<()> {
 /// extensions is read, so a library folder that is too wide (a variable set to `/`) still opens
 /// nothing but model files. The scope is lifted for this one read only.
 pub fn read_in_library(path: &str, libraries: &[std::path::PathBuf], extensions: &[&str], max: usize) -> Option<Result<Vec<u8>>> {
-    if cfg!(target_arch = "wasm32") || remote(path).is_some() || (cfg!(windows) && windows_refusal(path).is_some()) {
+    if cfg!(target_arch = "wasm32")
+        || SCOPE.with(|s| s.borrow().as_ref().is_some_and(PathScope::is_strict))
+        || remote(path).is_some()
+        || (cfg!(windows) && windows_refusal(path).is_some())
+    {
         return None;
     }
     let resolved = resolve(std::path::Path::new(path)).ok()?;
@@ -3872,5 +4116,116 @@ mod tests {
             "the caller's read-only folder holds"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Fail-closed automation roots validate every supplied root at construction, separate read
+    /// and write access, disable implicit scope expansion and font/library fallbacks, and refuse
+    /// relative, traversal, symlink, sibling-prefix, and out-of-root paths.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn automation_roots_fail_closed_and_refuse_escapes() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-automation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ro = base.join("ro");
+        let rw = base.join("rw");
+        let ro_nested_rw = ro.join("out");
+        let sibling = base.join("ro-other");
+        let outside = base.join("outside");
+        for d in [&ro, &rw, &ro_nested_rw, &sibling, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(ro.join("in.step"), b"input").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        std::fs::write(sibling.join("other.txt"), b"other").unwrap();
+        let regular_file = ro.join("in.step");
+
+        // Construction rejects empty set, empty path, relative path, traversal, missing dir, and file.
+        assert!(super::PathScope::automation([], []).is_err());
+        assert!(super::PathScope::automation([std::path::PathBuf::from("")], []).is_err());
+        assert!(super::PathScope::automation([std::path::PathBuf::from("relative/dir")], []).is_err());
+        assert!(super::PathScope::automation([ro.join("../outside")], []).is_err());
+        assert!(super::PathScope::automation([base.join("missing")], []).is_err());
+        assert!(super::PathScope::automation([regular_file.clone()], []).is_err());
+
+        #[cfg(unix)]
+        let (sym_root, sym_file_out, sym_file_in, sym_dir, sym_dangling) = {
+            let sym_root = base.join("sym-root");
+            let sym_file_out = ro.join("link-out.txt");
+            let sym_file_in = rw.join("link-in.txt");
+            let sym_dir = rw.join("link-dir");
+            let sym_dangling = rw.join("dangling.txt");
+            std::os::unix::fs::symlink(&outside, &sym_root).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), &sym_file_out).unwrap();
+            std::os::unix::fs::symlink(&regular_file, &sym_file_in).unwrap();
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            std::os::unix::fs::symlink(outside.join("never.txt"), &sym_dangling).unwrap();
+            assert!(super::PathScope::automation([sym_root.clone()], []).is_err(), "symlink root refused");
+            (sym_root, sym_file_out, sym_file_in, sym_dir, sym_dangling)
+        };
+
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::automation([ro.clone()], [rw.clone(), ro_nested_rw.clone()]).unwrap();
+        assert!(scope.is_strict());
+        assert!(!scope.follows_open_design());
+
+        let denied = |r: super::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        let expanded = scope
+            .clone()
+            .with_design(Some(&text(&outside.join("secret.txt"))))
+            .with_design_file(&text(&outside.join("secret.txt")))
+            .with_design_folder(&outside)
+            .with_file_to_read(&outside.join("secret.txt"));
+        assert_eq!(expanded.roots(), scope.roots(), "automation scope never expands");
+        assert!(expanded.design_roots().is_empty());
+
+        super::scoped(Some(scope.clone()), || {
+            // Read root is readable, never writable.
+            assert_eq!(super::read(&text(&ro.join("in.step")), 64).unwrap(), b"input");
+            assert!(denied(super::write(&text(&ro.join("in.step")), b"clobber")));
+            assert!(denied(super::write(&text(&ro.join("new.step")), b"new")));
+            assert!(denied(super::remove(&text(&ro.join("in.step")))));
+            assert!(denied(super::create_dir_all(&text(&ro.join("sub")))));
+            assert!(denied(super::check_write(&text(&ro.join("in.step")))));
+            assert!(denied(super::check_not_read_only(&text(&ro.join("new.step")))));
+
+            // Write root and nested write root are readable and writable.
+            super::write(&text(&rw.join("out.step")), b"ok").unwrap();
+            assert_eq!(super::read(&text(&rw.join("out.step")), 64).unwrap(), b"ok");
+            super::write(&text(&ro_nested_rw.join("nested.step")), b"nested").unwrap();
+            assert!(super::check_new(&text(&rw.join("future/dir/part.step"))).is_ok());
+
+            // Relative paths, traversal (even staying inside root), sibling prefix, outside paths refused.
+            assert!(denied(super::check("in.step")));
+            assert!(denied(super::check("./in.step")));
+            assert!(denied(super::check(&format!("{}/../outside/secret.txt", ro.display()))));
+            assert!(denied(super::check(&format!("{}/../ro/in.step", ro.display()))));
+            assert!(denied(super::check(&text(&sibling.join("other.txt")))));
+            assert!(denied(super::check(&text(&outside.join("secret.txt")))));
+            assert!(denied(super::check_not_read_only(&text(&outside.join("escape.step")))));
+            assert!(denied(super::check("")));
+            assert!(denied(super::check(&format!("{}\0x", ro.display()))));
+
+            // Symlinks (to outside, to inside, dir, dangling) are all refused.
+            #[cfg(unix)]
+            {
+                assert!(denied(super::check(&text(&sym_root.join("secret.txt")))));
+                assert!(denied(super::check(&text(&sym_file_out))));
+                assert!(denied(super::check(&text(&sym_file_in))));
+                assert!(denied(super::check(&text(&sym_dir.join("secret.txt")))));
+                assert!(denied(super::check_new(&text(&sym_dir.join("new.txt")))));
+                assert!(denied(super::check_new(&text(&sym_dangling))));
+            }
+
+            // Library and font fallbacks do not bypass automation roots.
+            assert!(super::read_in_library(&text(&outside.join("secret.txt")), &[outside.clone()], &["txt"], 64).is_none());
+            assert!(super::judge_font_path(&text(&outside.join("secret.txt")), vec![outside.clone()]).is_err());
+
+            // Intersection retains strictness.
+            let narrowed = scope.intersect(&super::PathScope::new([base.clone()]));
+            assert!(narrowed.is_strict());
+            assert!(denied(narrowed.check(&format!("{}/../outside/secret.txt", ro.display()))));
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

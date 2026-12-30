@@ -4144,6 +4144,78 @@ fn bridged_open_design_flag_follows_explicit_allow_paths() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Fail-closed automation scope in headless MCP allows reading from read roots and writing to
+/// write roots while refusing writes to read roots, relative/traversal/symlink/escape paths, and
+/// implicit expansion after opening or saving a design.
+#[test]
+fn automation_scope_confines_headless_mcp_tools() {
+    let base = std::env::temp_dir().join(format!("solidcraft-mcp-automation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ro = base.join("ro");
+    let rw = base.join("rw");
+    let outside = base.join("outside");
+    for d in [&ro, &rw, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let outside_script = outside.join("steps.json");
+    let ro_script = ro.join("steps.json");
+    let ro_save = ro.join("blocked.sc");
+    let rw_save = rw.join("part.sc");
+    let script_body = r#"[{"command":"solid.box","params":{"length":10,"width":10,"height":10}}]"#;
+    std::fs::write(&ro_script, script_body).unwrap();
+    std::fs::write(&outside_script, script_body).unwrap();
+
+    #[cfg(unix)]
+    let sym_script = {
+        let p = rw.join("link.json");
+        std::os::unix::fs::symlink(&outside_script, &p).unwrap();
+        p
+    };
+
+    let scope = crate::automation_scope([ro.clone()], [rw.clone()]).unwrap();
+    let mut server = crate::Server::new(Box::new(crate::Headless::default())).with_path_scope(Some(scope));
+    let call_tool = |server: &mut crate::Server, name: &str, args: Value| -> Value {
+        server.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap()["result"]
+            .clone()
+    };
+
+    // Reading a batch script inside read root works; writing a design into read root is refused.
+    let ok_batch = call_tool(&mut server, "batch", json!({"path": ro_script.to_string_lossy()}));
+    assert_ne!(ok_batch["isError"], json!(true), "read root batch should succeed: {ok_batch}");
+    let bad_save = call_tool(&mut server, "save", json!({"path": ro_save.to_string_lossy()}));
+    assert_eq!(bad_save["isError"], json!(true), "save to read root must be refused: {bad_save}");
+    assert!(!ro_save.exists());
+
+    // Saving into write root works and does not widen scope.
+    let ok_save = call_tool(&mut server, "save", json!({"path": rw_save.to_string_lossy()}));
+    assert_ne!(ok_save["isError"], json!(true), "save to write root should succeed: {ok_save}");
+    assert!(rw_save.is_file());
+
+    // Relative, traversal, outside, and symlink paths are refused.
+    let bad_rel = call_tool(&mut server, "save", json!({"path": "relative.sc"}));
+    assert_eq!(bad_rel["isError"], json!(true), "relative path must be refused: {bad_rel}");
+    let bad_trav = call_tool(&mut server, "save", json!({"path": format!("{}/../outside/escape.sc", rw.display())}));
+    assert_eq!(bad_trav["isError"], json!(true), "traversal path must be refused: {bad_trav}");
+    let bad_out = call_tool(&mut server, "batch", json!({"path": outside_script.to_string_lossy()}));
+    assert_eq!(bad_out["isError"], json!(true), "outside path must be refused: {bad_out}");
+    #[cfg(unix)]
+    {
+        let bad_sym = call_tool(&mut server, "batch", json!({"path": sym_script.to_string_lossy()}));
+        assert_eq!(bad_sym["isError"], json!(true), "symlink path must be refused: {bad_sym}");
+    }
+
+    // ui.render refuses a read-only destination before rendering.
+    let mut headless = crate::Headless::default();
+    let render_scope = crate::automation_scope([ro.clone()], [rw.clone()]).unwrap();
+    let render_err = solidcraft_engine::io::vfs::scoped(Some(render_scope), || {
+        crate::Backend::call(&mut headless, "ui.render", json!({"path": ro.join("shot.png").to_string_lossy()}))
+    });
+    assert!(render_err.is_err(), "ui.render into read root must fail before rendering");
+    assert!(!ro.join("shot.png").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A server started before its first tool call keeps no connection waiting (the app closes one
 /// that shows no token in time), and a call on a connection the app has closed meanwhile goes out
 /// on a new one without an error.

@@ -354,6 +354,8 @@ fn dim(p: &Value, k: &str, default: f64) -> u32 {
 }
 
 impl Headless {
+    /// Dispatch one control-channel method against this headless session with the current
+    /// parameter-checking level.
     fn call_at_current_level(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if matches!(method, "engine.execute" | "command") && step_command(&p).is_some_and(solidcraft_engine::panels::commands::is_command) {
             return self.execute_command(step_command(&p).unwrap_or_default(), &call_params(&p)?);
@@ -424,8 +426,8 @@ impl Headless {
                     None => false,
                 };
                 let path = str_p("path").ok_or("missing `path`")?;
-                // A path outside the agent's folders is refused before anything is drawn.
-                solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
+                // A path outside the agent's writable folders is refused before anything is drawn.
+                solidcraft_engine::io::vfs::check_write(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
                 if solidcraft_engine::io::holds_solidcraft_file(path) {
                     return Err(format!(
                         "ui.render: `path`: {path} is a SolidCraft design or drawing file, or cannot be read to tell, and the picture would replace it; give a .png name"
