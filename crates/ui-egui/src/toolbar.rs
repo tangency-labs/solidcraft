@@ -5212,6 +5212,8 @@ mod header_report_tests {
             run_file_row(&mut h.app, "file.export_sdf");
             let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
             assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
+            // The panel is headed by File > Export SDF Model, not by File > Export.
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.export_sdf"));
             h.app.dialog = None;
             crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
@@ -7448,6 +7450,35 @@ mod dropdown_tests {
         h.frames(3);
         assert!(crate::scenario::rect_of("toolbar_dropdown").is_none(), "a click closes the drop-down");
         assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "and starts the command");
+    }
+
+    /// A large icon's tooltip says what the command does under its name, as its row in the list does: with a
+    /// shortcut, without one, and in another language (#33801).
+    #[test]
+    fn a_grid_icons_tooltip_shows_the_commands_help() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains(expected),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        for (language, grid) in [("en", false), ("en", true), ("de", true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width":1600,"height":1000}));
+            h.call("ui.prefs", json!({"language": language, "ribbon_icon_grid": grid}));
+            h.frames(4);
+            h.step(&json!({"click":{"handle":"panel:MODEL:CREATE"}})).unwrap();
+            h.frames(6);
+            for id in ["solid.extrude", "solid.dome"] {
+                let at = crate::scenario::handle_at(&format!("dropdown:{id}")).expect(id);
+                h.step(&json!({"move":[at.x, at.y]})).unwrap();
+                h.frames(60);
+                let help = h.app.tr_by_id(&format!("help.{id}")).to_owned();
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &help)), "{language}, large icons {grid}: {id} shows {help:?}");
+            }
+        }
     }
 
     /// Every command of every MODEL drop-down is an icon the grid shows whole, including a menu
