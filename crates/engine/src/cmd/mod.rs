@@ -395,7 +395,7 @@ mod measure_exact;
 mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
-mod measure_shape;
+pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
 mod mesh;
