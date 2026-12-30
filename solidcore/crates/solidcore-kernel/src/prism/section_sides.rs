@@ -226,7 +226,7 @@ fn spans_come_near(spans: &[Vec<H2>], p: Point2, reach: f64) -> bool {
                 lo = Vec2::new(lo.x.min(at.x), lo.y.min(at.y));
                 hi = Vec2::new(hi.x.max(at.x), hi.y.max(at.y));
             }
-            let nearest = Vec2::new(p.x.clamp(lo.x, hi.x), p.y.clamp(lo.y, hi.y));
+            let nearest = Vec2::new(p.x.max(lo.x).min(hi.x), p.y.max(lo.y).min(hi.y));
             if nearest.distance(p) > reach {
                 continue;
             }
