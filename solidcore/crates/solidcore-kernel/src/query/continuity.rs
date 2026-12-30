@@ -1135,7 +1135,7 @@ pub fn seam_normal_angle_within(
 /// [`SolidError::InvalidInput`] for an edge that is not a seam of two faces, an edge without
 /// a curve, a face without a surface or a face use; those of [`seam_normal_angle`].
 pub fn edge_seam_normal_angle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
-    let mut fs = crate::topology::edge::faces(b, e, None)?;
+    let mut fs = edge::faces(b, e, None)?;
     fs.sort();
     fs.dedup();
     let &[fa, fb] = fs.as_slice() else {
@@ -1166,7 +1166,7 @@ pub fn edge_comb(k: &Kernel, b: &Brep, e: EdgeId, teeth: usize) -> Result<Vec<Cu
         .curve
         .as_ref()
         .ok_or_else(|| SolidError::invalid_input(OP, "edge without a curve"))?;
-    let (v0, v1) = crate::topology::edge::start_end_vertices(b, e)?;
+    let (v0, v1) = edge::start_end_vertices(b, e)?;
     let closed = v0.is_some() && v0 == v1;
     curve_comb(k, curve, edge.interval, teeth, closed)
 }
