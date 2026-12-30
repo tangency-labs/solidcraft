@@ -1456,6 +1456,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         v.push(Item::sep());
     }
+    // Everything under the right-click, for what lies beneath something else (#37120).
+    if app.menu.over_geometry {
+        v.push(act("ui.selectOther", "Select Other…", "select"));
+        v.push(Item::sep());
+    }
     if drawing.is_some() {
         for (id, label) in [
             ("drawing.view.base.planned", "Base View"),
@@ -4105,26 +4110,48 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         return;
     }
     if crate::drawing_workspace::active(app) {
-        let under = crate::drawing_sheet_page::hovered(app);
+        use crate::drawing_sheet_page::{Under, auto_marks};
+        // A parts list lies over the marks: the menu is the list's there.
+        let list = crate::drawing_sheet_page::parts_list_under(app);
+        let all = crate::drawing_sheet_page::everything_under(app, at);
+        // What Select Other chose here before stays what the menu is about (#37120). Otherwise an
+        // automatic centre mark or line under the pointer is picked on its own: the menu is its. Its
+        // ends reach past the view, so it is looked for off the view too, as a click does.
+        let (mark, chosen) = match crate::drawing_sheet_page::chosen_from(app, &all) {
+            Some(Under::AutoMark(which)) => (auto_marks::find(app, &which), None),
+            Some(Under::Object(object)) => (None, Some(object)),
+            None => match all.first() {
+                Some(Under::AutoMark(which)) if list.is_none() && !crate::drawing_sheet_page::over_placed(app) => {
+                    (auto_marks::find(app, which), None)
+                }
+                _ => (None, None),
+            },
+        };
+        let list = list.filter(|list| chosen.is_none_or(|object| object == *list));
+        let chosen =
+            chosen.and_then(|id| app.session.selection.iter().find(|sel| matches!(sel, Sel::Drawing { object, .. } if *object == id)).cloned());
+        let under = chosen.or_else(|| crate::drawing_sheet_page::hovered(app));
         // Over a view on the sheet, the model line under the cursor (Hide in This View, #22107).
         let over_view = match &under {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        // A parts list lies over the marks: the menu is the list's there.
-        let list = crate::drawing_sheet_page::parts_list_under(app);
-        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
-        // Its ends reach past the view, so it is looked for off the view too, as a click does.
-        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
+        let before = app.session.selection.clone();
+        let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
-            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+            auto_marks::pick(app, mark.clone());
         }
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        // The mark took the selection's place: Select Other goes back to what was selected before.
+        if picks {
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+        }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
         app.menu.parts_list = list;
+        app.menu.over_geometry = !all.is_empty();
         app.menu.title_cell = cell;
         return;
     }
@@ -4280,6 +4307,9 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
+            crate::drawing_sheet_page::auto_marks::clear(app);
+        }
     }
 }
 
