@@ -12,6 +12,9 @@
 //! its work shows on a linked body, everything it changed is shown as rebuilt with it. Otherwise
 //! a Combine could leave its tool beside its cut, or a new split piece could disappear.
 //! A design whose rebuild matches is left exactly as it opened.
+//! A model saved by a build that keeps something of the design in the file without reading it (a
+//! Thicken's varying thickness, a Rib's draft) is no result of the design's steps: no body of it is
+//! kept, and each body that came out differently or that it does not have is said, shown as rebuilt.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
 //! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
@@ -1479,14 +1482,49 @@ impl Session {
         if saved.is_unchecked() {
             return Vec::new();
         }
-        let refused = refused_ids(&self.model.results, &saved.built_features());
+        let built = saved.built_features();
         let Ok(saved) = saved.final_state() else { return Vec::new() };
         let rebuilt = self.model.state();
-        let spent = all_used_up(&self.doc, refused.iter().copied(), &saved, &rebuilt);
-        let (changes, _) = differing(&saved, (&self.model, &rebuilt), &self.doc, &spent);
-        let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
-        let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
-        let line = |(body, why, _): &(&ModelBody, Option<String>, bool)| {
+        let Otherwise { changed, hardware, new } = rebuilt_otherwise(self, &saved, &built);
+        let line = |(name, why, still_built): &(String, String, bool)| {
+            let used = if *still_built { "the rebuilt body is used" } else { "the design is used without it" };
+            format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {used}")
+        };
+        let new = new.into_iter().map(|name| {
+            if let Some(was) = displaced_name(&name, &saved, &rebuilt) {
+                return format!("{name} was saved as {was}. Another body now has that name");
+            }
+            let size = said_size(&name, &rebuilt);
+            format!("{name}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is used")
+        });
+        changed.iter().map(line).chain(new).chain(hardware).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
+    }
+}
+
+/// How the rebuild of a design differs from its saved model ([`rebuilt_otherwise`]), where nothing
+/// is kept as saved.
+struct Otherwise {
+    /// Each saved body that came out differently ([`differing`]): its name, how it differs with its
+    /// volumes (also where they are the same), and whether it is still built.
+    changed: Vec<(String, String, bool)>,
+    /// What came out differently in the press-in hardware of the other bodies ([`hardware_differing`]).
+    hardware: Vec<String>,
+    /// The bodies the saved model does not have ([`new_bodies`]).
+    new: Vec<String>,
+}
+
+/// How the rebuild of the design `s` differs from `saved`, the final state of the model another
+/// build saved for it, which had built the steps `built`.
+fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> Otherwise {
+    let refused = refused_ids(&s.model.results, built);
+    let rebuilt = s.model.state();
+    let spent = all_used_up(&s.doc, refused.iter().copied(), saved, &rebuilt);
+    let (changes, _) = differing(saved, (&s.model, &rebuilt), &s.doc, &spent);
+    let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+    let hardware = hardware_differing(saved, &rebuilt, &s.doc, &bodies);
+    let changed = changes
+        .iter()
+        .map(|(body, why, _)| {
             let why = why.as_deref().unwrap_or_default();
             let now = rebuilt.body(&body.name);
             let volumes = match (volume(body), now.and_then(volume)) {
@@ -1496,18 +1534,28 @@ impl Session {
                 (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
                 (None, _) => String::new(),
             };
-            let used = if now.is_some() { "the rebuilt body is used" } else { "the design is used without it" };
-            format!("{} came out differently when this version of SolidCraft rebuilt the design ({why}{volumes}): {used}", body.name)
-        };
-        let new = new_bodies(&self.doc, &refused, &saved, &rebuilt).into_iter().map(|name| {
-            if let Some(was) = displaced_name(&name, &saved, &rebuilt) {
-                return format!("{name} was saved as {was}. Another body now has that name");
-            }
-            let size = said_size(&name, &rebuilt);
-            format!("{name}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is used")
-        });
-        changes.iter().map(line).chain(new).chain(hardware).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
-    }
+            (body.name.clone(), format!("{why}{volumes}"), now.is_some())
+        })
+        .collect();
+    Otherwise { changed, hardware, new: new_bodies(&s.doc, &refused, saved, &rebuilt) }
+}
+
+/// What the open of the design `s` says where `saved` is the model of a build that reads the design
+/// otherwise ([`keep_saved`]). It is no result of the design's steps, so none of its bodies is
+/// kept as saved. Each step that built then and fails now is said, each body that came out
+/// differently, shown as rebuilt, the press-in hardware of the others, and each body the saved model
+/// does not have ([`shown_new`]).
+fn said_as_rebuilt(s: &Session, saved: &SavedModel) -> Vec<String> {
+    let Ok(state) = saved.final_state() else { return Vec::new() };
+    let built = saved.built_features();
+    let Otherwise { changed, hardware, new } = rebuilt_otherwise(s, &state, &built);
+    let changed = changed.iter().map(|(name, why, still_built)| {
+        let shown = if *still_built { "it is shown as rebuilt" } else { "the design is used without it" };
+        format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {shown}")
+    });
+    let refused = refused_steps(&s.model.results, &built);
+    let new = shown_new(&new, &state, &s.model.state(), s, str::to_string);
+    refused.iter().map(no_longer_builds).chain(changed).chain(hardware).chain(new).collect()
 }
 
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
@@ -1545,7 +1593,7 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
         return Keeping { said, ..Keeping::default() };
     }
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
-        return Keeping::default();
+        return Keeping { said: said_as_rebuilt(s, saved), ..Keeping::default() };
     }
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
     let settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
@@ -3227,6 +3275,7 @@ impl Recheck {
         let named = names.clone();
         let edited = early.clone();
         let drawn = display.clone();
+        let runs_on = design.runs_on.clone();
         let rebuild = move || {
             // Evaluated as an open that rebuilds first evaluates it ([`Session::opened_validating`]),
             // which first brings the stored body names of its imports in line with this version's
@@ -3329,7 +3378,7 @@ impl Recheck {
         };
         let failed = (done.clone(), display.clone());
         let spawn = move || {
-            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
+            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(move || runs_on.run(rebuild)) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
                 if let Ok(mut done) = failed.0.0.lock() {
@@ -3376,6 +3425,22 @@ impl Recheck {
     /// Whether the rebuild has started.
     fn begun(&self) -> bool {
         self.waiting.lock().map(|w| w.is_none()).unwrap_or(true)
+    }
+
+    /// Wait until the rebuild has ended, or until `cancelled` says so, looked at now and then:
+    /// whether it has ended.
+    fn ended_unless(&self, cancelled: impl Fn() -> bool) -> bool {
+        const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+        let (slot, ended) = &*self.done;
+        let Ok(mut done) = slot.lock() else { return false };
+        while done.is_none() {
+            if cancelled() {
+                return false;
+            }
+            let Ok((again, _)) = ended.wait_timeout(done, LOOK) else { return false };
+            done = again;
+        }
+        true
     }
 
     /// The rebuild: `None` while it runs or its display is made (with `wait`, waiting for the
@@ -3535,6 +3600,49 @@ impl Session {
             self.set_doc(doc);
             self.commit_design_token();
         }
+    }
+
+    /// For a job beside the window whose step was refused on a design that still shows another
+    /// build's saved model: wait for the rebuild ([`Session::settle_recheck`]) and take it here,
+    /// so the step can be tried on the bodies this build makes. The saved ones can hold a step
+    /// back that this build's do not (#33240), and the window takes no rebuild while a feature
+    /// editor is open. A design edited since is rebuilt here as it is now.
+    ///
+    /// Only when the rebuild shows the bodies the design shows: what came out differently is for
+    /// the window to say and to keep. False when nothing was taken; the design is then as it was.
+    /// Never on the window's own thread, which must not wait: only on a copy whose work is watched
+    /// ([`solidcraft_doc::progress::watch`]), and it ends when that is cancelled.
+    pub(crate) fn take_matching_rebuild(&mut self) -> bool {
+        if !self.is_copy
+            || solidcraft_doc::progress::current().is_none()
+            || self.live_links.is_some()
+            || self.active_sketch.is_some()
+            || self.provisional
+        {
+            return false;
+        }
+        let Some(shared) = self.recheck.clone() else { return false };
+        let recheck = if edited(&shared.doc, &self.doc) {
+            let Some(again) = Recheck::start_named(self.doc.clone(), shared.names(), self.model.state(), self.validation()) else {
+                return false;
+            };
+            again
+        } else {
+            shared
+        };
+        recheck.begin();
+        let stop = self.stop.clone();
+        if !recheck.ended_unless(|| solidcraft_doc::progress::cancelled() || stop.is_stopped()) {
+            return false;
+        }
+        let same =
+            recheck.rebuilt(true).flatten().is_some_and(|r| r.kept.is_none() && r.differs.is_empty() && r.refused.is_empty() && r.new.is_empty());
+        if !same {
+            return false;
+        }
+        self.recheck = Some(recheck);
+        self.settle_recheck(true);
+        !self.rechecking()
     }
 
     /// Take the rebuild of a design that opened as another build's saved model, once it has
@@ -3831,6 +3939,8 @@ impl Session {
     /// What the refresh would evaluate, the rebuild's thread has (`ahead`, [`taken_ahead`]).
     fn take_model(&mut self, mut model: solidcraft_doc::Model, ahead: Option<&solidcraft_doc::Model>) {
         model.set_validation(self.validation());
+        // A live preview that takes the rebuild (#33240) goes on as a preview.
+        model.set_preview_as(&self.model);
         self.model = model;
         #[cfg(test)]
         let before = self.model.recomputed;
@@ -4918,6 +5028,52 @@ mod tests {
         s
     }
 
+    /// #33240: the saved model of an older build holds a step before the edited one in a shape
+    /// that refuses the edit, here a cube only 8 mm high where the design has 20. OK in a feature
+    /// editor opened before the rebuild beside the window ended waits for that rebuild and
+    /// tries the edit on it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_edit_refused_on_the_saved_bodies_is_tried_on_the_rebuilt_ones() {
+        let mut old = hollow_cube();
+        let mut low = Session::default();
+        low.execute("solid.box", &json!({"body_name": "Cube", "length": 20, "width": 20, "height": 8})).unwrap();
+        old.model.results[0].state = low.model.results[0].state.clone();
+        let mut saved = old.model.saved(&old.doc).expect("saved model");
+        // As an older build saved it: this build takes none of its features' results.
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("results");
+        }
+        let validation = old.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*old.doc).clone(), &saved, validation) else { panic!("the saved model shows") };
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        let shell = shown.doc.features.last().unwrap().name.clone();
+        let edit = |t: f64| {
+            let params = json!({"feature": shell, "command": "solid.shell", "params": {"faces": [], "thickness": t}});
+            [("timeline.redefine".to_string(), params)]
+        };
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Cube").unwrap().body).unwrap().volume;
+        let ok = |s: &Session, t: f64| {
+            let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+            solidcraft_doc::progress::watch(progress, || s.scratch().compute_commands(&edit(t), None))
+        };
+        // Walls of 5 mm leave no room in 8 mm. Work nobody watches does not wait.
+        assert!(shown.scratch().compute_commands(&edit(5.0), None).is_err(), "refused on the saved cube");
+        assert!(shown.recheck_waiting(), "and the rebuild was not started for it");
+        // Walls of 12 mm leave none in 20 mm either: refused, and the design is as it was.
+        let before = shown.doc.clone();
+        assert!(ok(&shown, 12.0).is_err());
+        assert!(Arc::ptr_eq(&before, &shown.doc) && shown.rechecking());
+        let prepared = ok(&shown, 5.0).expect("built on this build's cube");
+        shown.accept_commands(prepared).unwrap();
+        assert!((volume(&shown) - (8000.0 - 1000.0)).abs() < 1e-6, "{}", volume(&shown));
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "nothing came out differently: {said:?}");
+        assert!((volume(&shown) - 7000.0).abs() < 1e-6, "{}", volume(&shown));
+        shown.execute("edit.undo", &json!({})).unwrap();
+        assert!((volume(&shown) - (8000.0 - 5832.0)).abs() < 1e-6, "{}", volume(&shown));
+    }
+
     /// #37070: a cavity that was filled and is now hollow has every face where it was, pointing
     /// the other way. The saved volume is `20³ + 18³`, the rebuilt one `20³ - 18³`.
     #[cfg(feature = "solidcore")]
@@ -5021,6 +5177,174 @@ mod tests {
         assert!(line.starts_with("Cube came out differently") && line.contains("volume 13832.000 mm³ saved, 2168.000 mm³ rebuilt"), "{line}");
         assert!(line.ends_with("(it did not come back the same): it is shown as rebuilt"), "{line}");
         assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
+    }
+
+    /// The circles and picks of #42190, also turned over about X when `turned`. Recreate the
+    /// old saved wall with the public bridge primitives: independently started rims, 33 stations,
+    /// G1 at both ends, and the least radial deviation on the old 7 x 7 grid of the 25 crowns.
+    /// This is test data construction, never another implementation used to rebuild a design.
+    #[cfg(feature = "solidcore")]
+    fn saved_round_match(turned: bool) -> Session {
+        use cad_geom::det::DetMath;
+        use cad_values::Vec3;
+        use solidcraft_geom::Vec3Geom as _;
+        use solidcraft_kernel::{Continuity, bridge, chain, frames, sample_grid};
+
+        let sign = if turned { -1.0 } else { 1.0 };
+        let (x, y) = (-0.34202014332566855, -0.9396926207859084);
+        let mut s = Session::default();
+        for (name, origin, x_dir, y_dir, distance, body) in [
+            ("w", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, sign, 0.0], 43.52, "W"),
+            ("t", [0.0, 0.0, sign * 51.96], [x, sign * y, 0.0], [-y, sign * x, 0.0], 6.0, "Tg"),
+        ] {
+            s.execute("sketch.create", &json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}})).unwrap();
+            s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 17.59})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("surface.extrude", &json!({"sketch": name, "curves": ["c1"], "distance": distance, "body_name": body})).unwrap();
+        }
+        let state = s.model.state();
+        let (wall, target) = (&state.body("W").unwrap().body, &state.body("Tg").unwrap().body);
+        let pick = Vec3::new(12.51810503379402, sign * 12.35739237715226, sign * 51.96);
+        let near = chain(target, &[pick]).unwrap();
+        let far = chain(wall, &[Vec3::new(pick.x, pick.y, 0.0)]).unwrap();
+        let mid_near = Vec3::new(-17.59 * x, -sign * 17.59 * y, sign * 51.96);
+        let leave = (Vec3::new(-17.59, 0.0, 0.0) - mid_near).normalized().unwrap();
+        let mut a = frames(target, 0, &near, leave, 33).unwrap();
+        let b = frames(wall, 0, &far, leave * -1.0, 33).unwrap();
+        let direct: f64 = a.iter().zip(&b).map(|(a, b)| a.p.dist(b.p)).sum();
+        let reversed: f64 = a.iter().zip(b.iter().rev()).map(|(a, b)| a.p.dist(b.p)).sum();
+        if reversed < direct {
+            a.reverse();
+        }
+        let mut best: Option<(f64, solidcraft_kernel::Body)> = None;
+        for ca in [-0.5, 0.0, 0.5, 1.0, 2.0] {
+            for cb in [-0.5, 0.0, 0.5, 1.0, 2.0] {
+                let made = bridge(&a, &b, [Continuity::G1; 2], [ca, cb]).unwrap();
+                // The original support is the infinite cylinder x² + y² = 17.59², so its
+                // exact point distance is |hypot(x,y) - 17.59|. No trimmed-face query is needed.
+                let stray: f64 = sample_grid(&made, 7, 7).unwrap().into_iter().flatten().map(|p| (p.x.det_hypot(p.y) - 17.59).det_powi(2)).sum();
+                if best.as_ref().is_none_or(|(d, _)| stray < *d) {
+                    best = Some((stray, made));
+                }
+            }
+        }
+        let mut legacy = best.unwrap().1;
+        let normal = {
+            let query = solidcraft_kernel::query::Query::of(&legacy);
+            let uv = query.face_uv(0, mid_near, f64::INFINITY).unwrap();
+            query.face_normal(0, uv).unwrap()
+        };
+        if normal.dot(Vec3::new(mid_near.x, mid_near.y, 0.0)) < 0.0 {
+            legacy = solidcraft_kernel::reverse_faces(&legacy, &[mid_near]).unwrap();
+        }
+        s.execute(
+            "surface.match",
+            &json!({"body": "W", "faces": [[pick.x, pick.y, sign * 21.76]], "target": "Tg", "edges": [[pick.x, pick.y, pick.z]], "order": "g1"}),
+        )
+        .unwrap();
+        let state = Arc::make_mut(&mut s.model.results.last_mut().unwrap().state);
+        state.bodies.iter_mut().find(|b| b.name == "W").unwrap().body = legacy;
+        s
+    }
+
+    /// Stamp a test container as another evaluation's so `doc.open` compares its saved model.
+    #[cfg(feature = "solidcore")]
+    fn earlier_match_build(bytes: &[u8]) -> Vec<u8> {
+        use std::io::{Read as _, Write as _};
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "cache/model.json" {
+                let mut manifest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.finish().unwrap();
+        out.into_inner()
+    }
+
+    /// Opening a closed Surface Match wall saved before its rims were paired keeps its saved
+    /// spline as a base feature (#42190), also in another orientation. Rebuilding rightly gives
+    /// the cylinder R = 17.59, z in [0, 51.96], area 2πRH = 1827.9528π, about 5742.68 mm².
+    /// The saved spline is twisted: that cylinder formula must not be used as its expected area.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn opening_a_saved_closed_match_keeps_the_saved_wall() {
+        for turned in [false, true] {
+            let old = saved_round_match(turned);
+            let before = old.model.state();
+            let saved_wall = before.body("W").unwrap();
+            let saved_area = solidcraft_kernel::measure_mass(&saved_wall.body).unwrap().area;
+            // The saved wall must be a twisted one, far from the cylinder a rebuild gives. That it
+            // is kept is checked on the exact B-rep below.
+            assert!((saved_area - 1827.9528 * std::f64::consts::PI).abs() > 100.0, "twisted wall: {saved_area}");
+            let mut saved = old.model.saved(&old.doc).unwrap();
+            for f in saved.records["features"].as_array_mut().unwrap() {
+                f.as_object_mut().unwrap().remove("results");
+            }
+            let bytes =
+                solidcraft_io::write_design_container_with_cache(&old.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wall.sc");
+            std::fs::write(&path, earlier_match_build(&bytes)).unwrap();
+            let mut shown = Session::default();
+            let reply = shown.execute("doc.open", &json!({"path": path})).unwrap();
+            let said = format!("{reply} {}", shown.settle_recheck(true).join(" "));
+            assert!(said.contains("W came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+            assert!(!said.contains("could not be kept"), "{said}");
+            let now = shown.model.state();
+            let kept = now.body("W").unwrap();
+            assert_eq!(difference(saved_wall, Some(kept)), None);
+            let base = shown.doc.feature(kept.feature).unwrap();
+            assert!(matches!(base.kind, solidcraft_doc::FeatureKind::Import { records: Some(_), .. }), "saved as native records");
+            assert!((solidcraft_kernel::measure_mass(&kept.body).unwrap().area - saved_area).abs() < 1e-6);
+            shown.execute("edit.undo", &json!({})).unwrap();
+            let rebuilt = shown.model.state();
+            let rebuilt_area = solidcraft_kernel::measure_mass(&rebuilt.body("W").unwrap().body).unwrap().area;
+            assert!((rebuilt_area - 1827.9528 * std::f64::consts::PI).abs() < 0.01, "rebuilt cylinder: {rebuilt_area}");
+            shown.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(difference(saved_wall, shown.model.state().body("W")), None);
+            // Save the base and reopen cold: retention must not depend on an in-memory import.
+            let again = dir.path().join("kept.sc");
+            shown.execute("file.save_as", &json!({"path": again})).unwrap();
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut cold = Session::default();
+            cold.execute("doc.open", &json!({"path": again})).unwrap();
+            assert!(cold.settle_recheck(true).is_empty());
+            assert_eq!(difference(saved_wall, cold.model.state().body("W")), None);
+        }
+    }
+
+    /// A neighbouring surface that already freezes correctly must still be kept: a 20 x 10 mm
+    /// flat patch saved before its sketch was changed to a 30 x 10 patch. Areas are 200 and 300.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_flat_patch_still_keeps_its_shape() {
+        let patch = |width: f64| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [width, 10]})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("surface.patch", &json!({"sketch": "S", "body_name": "A"})).unwrap();
+            s
+        };
+        let old = patch(20.0);
+        let saved = old.model.saved(&old.doc).unwrap();
+        let mut rebuilt = patch(30.0);
+        let said = super::keep_saved_model(&mut rebuilt, &saved).join(" ");
+        assert!(said.contains("Undo shows the rebuilt one") && !said.contains("could not be kept"), "{said}");
+        assert!((solidcraft_kernel::measure_mass(&rebuilt.model.state().body("A").unwrap().body).unwrap().area - 200.0).abs() < 1e-6);
+        rebuilt.execute("edit.undo", &json!({})).unwrap();
+        assert!((solidcraft_kernel::measure_mass(&rebuilt.model.state().body("A").unwrap().body).unwrap().area - 300.0).abs() < 1e-6);
     }
 
     /// A dome stitched to a flat plate that runs on under it, the plate's face first or the dome's,

@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The json! of the export tool's arguments is past the default of 128.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;
@@ -24,6 +26,7 @@ mod plugin_tools;
 mod prompts;
 mod resources;
 mod server;
+mod shared_design;
 mod skill_reference;
 mod step_delta;
 mod step_log;
