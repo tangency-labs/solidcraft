@@ -34905,35 +34905,32 @@ fn refused_or_grown_by_its_wall(points: [[f64; 2]; 4], d: f64) {
     let o = order(&b);
     let wall = turned_wall(&b, points);
     let area = b.face_area(&o, wall, 1e-8).unwrap();
-    match offset_faces(&b, &o, &[wall], d) {
-        Err(error) => {
-            assert!(
-                matches!(
-                    error,
-                    Error::OffsetRefused {
-                        why: crate::OffsetRefusal::FacesApart,
-                        ..
-                    }
-                ),
-                "by {d}: {error:?}"
-            );
-            let text = error.to_string();
-            assert!(
-                text.contains("its new surface and a neighbour's meet nowhere near their edge"),
-                "by {d}: {text}"
-            );
-            assert_eq!(b.to_record().unwrap().0, before, "by {d}");
-        }
-        Ok(()) => {
-            let got = volume(&b);
-            assert!(got > base, "by {d}: {got} from {base}");
-            let want = base + d * area;
-            assert!((got - want).abs() < 0.2, "by {d}: {got} vs {want}");
-            assert_eq!(b.counts().unwrap(), counts, "by {d}");
-            assert!(b.is_manifold_solid().unwrap(), "by {d}");
-            let report = b.check(crate::CheckLevel::All).unwrap();
-            assert_eq!(report.failures, 0, "by {d}: {}", report.text);
-        }
+    if let Err(error) = offset_faces(&b, &o, &[wall], d) {
+        assert!(
+            matches!(
+                error,
+                Error::OffsetRefused {
+                    why: crate::OffsetRefusal::FacesApart,
+                    ..
+                }
+            ),
+            "by {d}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("its new surface and a neighbour's meet nowhere near their edge"),
+            "by {d}: {text}"
+        );
+        assert_eq!(b.to_record().unwrap().0, before, "by {d}");
+    } else {
+        let got = volume(&b);
+        assert!(got > base, "by {d}: {got} from {base}");
+        let want = base + d * area;
+        assert!((got - want).abs() < 0.2, "by {d}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
     }
     b.check_solid().unwrap();
 }
