@@ -223,6 +223,55 @@ fn the_outline_of_a_loft_cut_tangent_to_the_faces_is_rounded_past_its_corners() 
     }
 }
 
+/// tangency-labs/solidcraft#44221 on a real part, whose sketch leaves the loft's upper section 1.3e-5
+/// radians off the bottom face's tangent at (0, 28, 9.3333): the faces cross twice there, 8e-5 mm
+/// apart, so the rails ended at two places and the trace turned back 1.6e-3 mm before the end.
+/// Every radius was refused.
+///
+/// The volume is that of the exactly tangent loft above, `r^2 (tan(theta / 2) - theta / 2)` summed
+/// along the edge, with this loft's sections: the lower arc through (6.081122, 9.333333),
+/// (7.069495, 9.685567) and (7.970872, 10.222661), so of tangent (0.970178, 0.242394) and length
+/// 2.101852, the upper 6.054308 long from (1, 0).
+#[test]
+fn an_edge_that_ends_a_hair_off_smooth_takes_the_same_round() {
+    fixes();
+    let operand = || {
+        Body::from_smb(
+            include_bytes!("data/issue_44221_loft_cut_a_hair_off_tangent.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let before = volume(&operand());
+    let length = det::hypot(6.081122, 11.0);
+    let steps = 2000_u32;
+    let share: f64 = (0..steps)
+        .map(|i| {
+            let s = (f64::from(i) + 0.5) / f64::from(steps);
+            let h = s * 2.101852 * 0.970178 + (1.0 - s) * 6.054308;
+            let half = det::atan(s * 2.101852 * 0.242394 / (h * 11.0 / length)) / 2.0;
+            det::tan(half) - half
+        })
+        .sum::<f64>()
+        * length
+        / f64::from(steps);
+    for r in [0.02, 0.1, 0.2, 0.5, 1.0, 2.0] {
+        let b = operand();
+        let e = edge_at(&b, [3.0405612, 22.5, 9.3333333]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        // (at 0.02 mm the volume's own rounding is a few hundredths of what the round takes)
+        if (0.1..=1.0).contains(&r) {
+            let took = before - volume(&b);
+            let want = share * r * r;
+            assert!(
+                (took / want - 1.0).abs() < 0.01 + 0.2 * r,
+                "r {r}: {took} {want}"
+            );
+        }
+    }
+}
+
 /// Writes the operand and each blended body for the PR's pictures, when asked.
 #[test]
 #[ignore = "writes the bodies for the PR's pictures"]

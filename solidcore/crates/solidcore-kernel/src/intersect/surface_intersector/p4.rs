@@ -1856,6 +1856,9 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
+            if !done && close_onto_touching_end(v, k, next)? {
+                done = true;
+            }
             if !done {
                 if v.intersector_mut().append_knot_departure(next)?.is_some() {
                     step_size = 0.0;
@@ -2798,6 +2801,75 @@ fn span_has_tight_3d_curvature(
         closing.crv_deriv() * step,
     );
     Ok(min_r3.is_nan() || min_r3 < min_allowed)
+}
+
+/// Not upstream (#44221): ends the trace, now at `last`, on its last given point when the surfaces
+/// are a hair off touching there ([`SurfaceIntersector::end_nearly_touches`]) and run together,
+/// within the trace's tolerance, all the way from `last` to it.
+///
+/// Where two surfaces touch, two branches of their intersection cross. A hair off (walls that a
+/// sketch's rounding leaves 1e-5 radians from tangent) the branches come apart, and one turns
+/// into the other a few micrometres before the end: a trace that follows it exactly turns off
+/// there and goes back and forth. Within the tolerance the straight run to the end is as much
+/// the surfaces' intersection.
+fn close_onto_touching_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    last: TsectId,
+) -> Result<bool> {
+    if !v.intersector().end_nearly_touches {
+        return Ok(false);
+    }
+    let si = v.intersector();
+    let Some(end_id) = si.end_point.or(match si.through_points.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }) else {
+        return Ok(false);
+    };
+    let (from, end) = (si.point(last)?.clone(), si.point(end_id)?.clone());
+    let (tol, ang_tol) = (si.this_approx_tol_3d, si.this_ang_tol_rad);
+    let run = end.crv_pos() - from.crv_pos();
+    let length = run.length();
+    if length <= tol || run.angle_between(from.crv_deriv())? > ang_tol {
+        return Ok(false);
+    }
+    // the surfaces' points along the run, against each other and against the run itself
+    for i in 1..8 {
+        let t = f64::from(i) / 8.0;
+        let at = |s| from.uv_pos(s) + (end.uv_pos(s) - from.uv_pos(s)) * t;
+        let mut between = TsectPnt::new();
+        match v.compute_point_values(
+            k,
+            [at(SrfIndex::First), at(SrfIndex::Second)],
+            &mut between,
+            None,
+            None,
+        ) {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let on_run = from.crv_pos() + run * t;
+        if [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .any(|s| !between.srf_pos(s).closer_than(tol, on_run))
+        {
+            return Ok(false);
+        }
+    }
+    let param = from.curve_parameter + length;
+    let mut closing = end;
+    *closing.crv_deriv_mut() = run / length;
+    super::p2::drop_crv_deriv(&mut closing)?;
+    closing.curve_parameter = param;
+    let si = v.intersector_mut();
+    si.through_points.retain(|&id| id != end_id);
+    si.point_mut(end_id)?.curve_parameter = param;
+    si.last_through_parameter = param;
+    let closing = si.alloc_point(closing);
+    si.add_point_to_curve(closing)?;
+    Ok(true)
 }
 
 /// Not upstream (#36057): when a bounded trace stops just short of an explicit boundary

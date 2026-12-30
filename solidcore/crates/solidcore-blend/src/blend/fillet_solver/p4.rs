@@ -331,6 +331,9 @@ struct TraceLocals {
     extend_before: bool,
     /// `bExtendAfter` (the local).
     extend_after: bool,
+    /// Not upstream (#44221): the trace runs to an end where the offsets are a hair off
+    /// touching ([`offsets_nearly_touch_at`]).
+    end_nearly_touches: bool,
 }
 
 impl CalcState {
@@ -367,6 +370,7 @@ impl CalcState {
                 reverse_tracing: false,
                 extend_before: false,
                 extend_after: false,
+                end_nearly_touches: false,
             },
         }
     }
@@ -2567,6 +2571,28 @@ fn offsets_touch_at(
     st: &CalcState,
     at: TsRef,
 ) -> Result<bool> {
+    Ok(offsets_angle_at(ops, cx, st, at)? < crate::math::EFF_ZERO_RAD)
+}
+
+/// Whether the offsets touch at the through point `at` within the angle the kernel takes two
+/// faces for tangent at (`ANG_TOL_DEG`).
+fn offsets_nearly_touch_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<bool> {
+    Ok(offsets_angle_at(ops, cx, st, at)?
+        < crate::geom::tol::ANG_TOL_DEG * (crate::math::PI / 180.0))
+}
+
+/// The sine of the angle between the offsets' normals at the through point `at`.
+fn offsets_angle_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<f64> {
     use crate::intersect::surface_intersector::p1::SrfIndex;
 
     let point = st.store.get(cx.fillets, at)?;
@@ -2576,7 +2602,7 @@ fn offsets_touch_at(
     );
     let n0 = offset_evaluate_normal(cx.k, ops, 0, uv0)?;
     let n1 = offset_evaluate_normal(cx.k, ops, 1, uv1)?;
-    Ok(n0.cross(n1).length() < crate::math::EFF_ZERO_RAD)
+    Ok(n0.cross(n1).length())
 }
 
 /// The vertices a tip's rails run to.
@@ -2686,7 +2712,23 @@ fn c3_trace_start(
                 Some(&first) if first != end => !offsets_touch_at(ops, cx, st, first)?,
                 _ => false,
             };
-        if typed_tangent || turns_tangent {
+        // Not upstream (#44221): an end a hair off touching, as a sketch's rounding leaves one,
+        // is no tangency to start from: the offsets' branches come apart beside it, and the
+        // normals' cross product changes side. The trace runs to it from the regular end, and
+        // closes onto it where the offsets run together.
+        let mut from_regular_end = false;
+        if let (false, false, Some(&first)) = (typed_tangent, turns_tangent, st.tsect_pnts.first())
+        {
+            let crossing =
+                st.store.get(cx.fillets, first)?.point_type == IntersectionPointType::Crossing;
+            if crossing && first != end {
+                let first_near = offsets_nearly_touch_at(ops, cx, st, first)?;
+                let last_near = offsets_nearly_touch_at(ops, cx, st, end)?;
+                st.trace.end_nearly_touches = first_near != last_near;
+                from_regular_end = first_near && !last_near;
+            }
+        }
+        if typed_tangent || turns_tangent || from_regular_end {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
@@ -3162,6 +3204,7 @@ fn c4_trace(
             approx_tol_3d: st.trace.approx_tol_3d,
             ang_tol_rad: st.trace.angle_tol,
         };
+        fi.base.base.end_nearly_touches = st.trace.end_nearly_touches;
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
         let stat = do_point_intersection(fi, ops, cx, &mut points, args);
         // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces at the

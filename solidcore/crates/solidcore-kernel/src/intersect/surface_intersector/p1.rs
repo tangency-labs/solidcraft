@@ -761,6 +761,10 @@ pub struct SurfaceIntersector<'s> {
     pub boundary_start: Option<TsectId>,
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
+    /// Not upstream (#44221): whether the surfaces are a hair off touching at the trace's last
+    /// point, so that the trace may close onto it from where they run together
+    /// (`close_onto_touching_end`). Set by the caller that knows the end.
+    pub end_nearly_touches: bool,
     /// `m_vCurvePoints`.
     pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
@@ -996,6 +1000,7 @@ impl<'s> SurfaceIntersector<'s> {
             start_point: None,
             boundary_start: None,
             end_point: None,
+            end_nearly_touches: false,
             curve_points: Vec::new(),
             start_points: Vec::new(),
             through_points: Vec::new(),
