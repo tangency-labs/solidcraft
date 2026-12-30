@@ -3529,8 +3529,10 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
 /// I=int(lambda*lambda)=(K-2tM+t*t*h*h*h/3)/(R(1-s)/c)^2.
 /// Thus V=Vd-100*(q*h-J-b*h+t*h*h/2)
 /// +(q*q*h-2qJ+K-b*b*h+b*t*h*h-t*t*h*h*h/3)+E*(h-I).
-/// At a=0 this reduces to V0-100*(1-pi/4)*R^2+(5/3-pi/2)*R^3
-/// +(1-pi/4)*25*R/3, including the already-working R6 and R8 neighbors.
+/// Between straight walls (a=0) the corner is the rolling ball's own surface since #42251, not the
+/// conic patch these sections describe. V0-(1-pi/4)*R^2*(100-2R)-c is the volume there, with V0 the
+/// block with its upright round and c=ball_corner(pi/2, 5, R) of solidcore-ops tests/blend.rs:
+/// 61.0733 for R6 and 155.7701 for R8.
 /// The ball C=(q,q,30-R) stands R from the top and both drafted walls. Let O be
 /// the upright round's axis point on the top and n0,n1 its inward wall normals.
 /// Then n0.(C-O)=n1.(C-O)=R-5. Every intermediate cylinder tangent normal is
@@ -3550,8 +3552,8 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
 /// at the outward row; its six preceding working neighbors must stay unchanged.
 fn check_top_round_over_drafted_corner(x_sign: f64, y_sign: f64) {
     for (angle, radius, want) in [
-        (0.0, 6.0, 71_097.920_096_021_3),
-        (0.0, 8.0, 70_528.989_271_412_9),
+        (0.0, 6.0, 71_098.116_698_515_8),
+        (0.0, 8.0, 70_529.579_078_896_2),
         (2.0, 6.0, 69_609.817_694_883_3),
         (2.0, 5.1, 69_794.861_720_017_3),
         (2.0, 8.0, 69_095.394_908_915_3),
