@@ -14082,6 +14082,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
     app.viewport.rect = Some(rect);
     crate::ui_kit::set_viewport_half_height(ui.ctx(), app.cam.half_height());
+    crate::canvas::set_arrow_scale(ui.ctx(), app.preferences.drag_arrow_scale);
     // Before anything reads the world shown: a joint drag drawn by moving its bodies shows the one
     // it began on. A component's Move triad draws no layer of its own meanwhile.
     joint_motions::follow(app);
