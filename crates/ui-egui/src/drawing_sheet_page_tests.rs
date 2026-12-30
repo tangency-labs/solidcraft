@@ -7926,6 +7926,50 @@ fn a_drawings_layer_colours_show_on_its_sheet() {
     assert_eq!((weight, h.app.session.undo.len()), (Some(0.3), steps + 3));
 }
 
+/// A line weight typed in Drawing Settings is set by Enter, by Tab and by a click elsewhere, each one
+/// undo step. Esc drops what was typed, and passing through a field changes nothing.
+#[test]
+fn a_typed_line_weight_is_set_when_its_field_is_left() {
+    use solidcraft_engine::geom::paper::line::Pen;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(4);
+    h.app.run("drawing.create", json!({})).unwrap();
+    crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+    h.frames(3);
+    let field = format!("dialog:{}", solidcraft_ui_text::tr_by_id("ui.drawing_settings.layer_hidden"));
+    let steps = h.app.session.undo.len();
+    let state = |h: &crate::scenario::Harness| {
+        let weight = h.app.session.drawing("test").unwrap().line_weights.get(Pen::Hidden).map(|weight| weight.get());
+        (weight, h.app.session.undo.len() - steps)
+    };
+    // Click the field, replace its text, then leave it by `leave`.
+    let enter = |h: &mut crate::scenario::Harness, text: &str, leave: serde_json::Value| {
+        h.step(&json!({"click": {"handle": field}})).unwrap();
+        if !text.is_empty() {
+            h.step(&json!({"key": "A", "cmd": true, "ctrl": true})).unwrap();
+            h.step(&json!({"text": text})).unwrap();
+        }
+        h.step(&leave).unwrap();
+        h.frames(3);
+    };
+    let header = crate::scenario::rect_of("dialog:header").unwrap().center();
+    let away = json!({"click": [header.x, header.y]});
+    enter(&mut h, "0.3", json!({"key": "Enter"}));
+    assert_eq!(state(&h), (Some(0.3), 1), "Enter");
+    enter(&mut h, "0.4", json!({"key": "Tab"}));
+    assert_eq!(state(&h), (Some(0.4), 2), "Tab");
+    enter(&mut h, "0.6", away.clone());
+    assert_eq!(state(&h), (Some(0.6), 3), "a click elsewhere");
+    enter(&mut h, "", json!({"key": "Tab"}));
+    enter(&mut h, "0.60 mm", away);
+    assert_eq!(state(&h), (Some(0.6), 3), "the same weight");
+    enter(&mut h, "0.9", json!({"key": "Escape"}));
+    assert_eq!(state(&h), (Some(0.6), 3), "Esc");
+}
+
 /// Every colour a path or mesh in `shapes` is painted in, in paint order.
 fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
     fn walk(shape: &egui::Shape, out: &mut Vec<Color32>) {

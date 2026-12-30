@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::paper::line::{Layer, LineGroup, LineWeights, Pen, Pens};
+use solidcraft_engine::geom::paper::line::{Layer, LineGroup, LineWeights, Pen, Pens, Weight};
 use solidcraft_engine::geom::{cell::Projection, date::DateFormat};
 use solidcraft_engine::io::paper::MarkInk;
 
@@ -222,7 +222,7 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
         for (text, pen) in texts.iter_mut().zip(Pen::ALL) {
             let saved = drawing.line_weights.get(pen);
             if filled.is_none_or(|was| was.get(pen) != saved) {
-                *text = saved.map(|weight| format!("{} mm", weight.get())).unwrap_or_default();
+                *text = saved_weight(saved);
             }
         }
         *filled = Some(drawing.line_weights);
@@ -251,7 +251,7 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
                     ui_kit::named_control(ui, label, |ui| match layer {
                         Layer::Pen(pen) => {
                             let at = Pen::ALL.iter().position(|of| *of == pen)?;
-                            let weight = layer_weight(ui, texts.get_mut(at)?, group.width_mm(pen))?;
+                            let weight = layer_weight(ui, texts.get_mut(at)?, group.width_mm(pen), drawing.line_weights.get(pen))?;
                             Some(json!({ pen.name(): weight }))
                         }
                         // No weight of its own yet: it draws at the width its kind of thing has.
@@ -288,13 +288,30 @@ fn line_group_row(ui: &mut egui::Ui, drawing: &Drawing) -> Option<(&'static str,
     picked.and_then(|index| LineGroup::NAMES.get(index)).map(|name| ("line_group", json!(name)))
 }
 
-/// A layer's weight in millimetres, or empty for the line group's `width`, which its hint shows. Enter
-/// sets it: the value `drawing.set` takes, `null` for an emptied field. A field that can't be read is
-/// sent as typed, so the engine's refusal says why on the status line.
-fn layer_weight(ui: &mut egui::Ui, text: &mut String, width: f64) -> Option<Value> {
+/// A layer's weight in millimetres, or empty for the line group's `width`, which its hint shows. Enter,
+/// Tab or a click elsewhere sets it, as in Sheet Settings: the value `drawing.set` takes, `null` for an
+/// emptied field. Esc puts the `saved` one back. A field that can't be read is sent as typed, so the
+/// engine's refusal says why on the status line. One that reads as what is saved sends nothing, so
+/// passing through a field is no undo step.
+fn layer_weight(ui: &mut egui::Ui, text: &mut String, width: f64, saved: Option<Weight>) -> Option<Value> {
     let width = format!("{} mm", trimmed(width));
     let hint = tr!("ui.drawing_settings.line_weight_hint", width = width.as_str());
-    ui_kit::hint_field(ui, text, &hint).then(|| if text.trim().is_empty() { Value::Null } else { json!(text.trim()) })
+    let (enter, response) = ui_kit::checked_field(ui, text, &hint, false);
+    if !enter && !response.lost_focus() {
+        return None;
+    }
+    let typed = text.trim();
+    let same = if typed.is_empty() { saved.is_none() } else { saved.is_some() && Weight::parse(typed).ok() == saved };
+    if same || (!enter && ui.input(|input| input.key_pressed(egui::Key::Escape))) {
+        *text = saved_weight(saved);
+        return None;
+    }
+    Some(if typed.is_empty() { Value::Null } else { json!(typed) })
+}
+
+/// The text a weight's field is filled with: the saved width in full, or empty for none.
+fn saved_weight(saved: Option<Weight>) -> String {
+    saved.map(|weight| format!("{} mm", weight.get())).unwrap_or_default()
 }
 
 /// A layer's colour, the one it has now when the drawing sets none, and a button that goes back to
