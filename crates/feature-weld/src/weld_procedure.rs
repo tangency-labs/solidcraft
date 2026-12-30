@@ -265,7 +265,7 @@ impl Limits {
             || (self.min.is_none() && self.max.is_none())
             || self.min.zip(self.max).is_some_and(|(min, max)| min > max)
         {
-            return Err(format!("{name} needs a min, a max or both, min not over max, each between 1e-6 and 100000 mm"));
+            return Err(format!("{name} needs a min, a max or both, min not over max, each between 10⁻⁶ and 100000 mm"));
         }
         Ok(())
     }
@@ -292,7 +292,7 @@ impl Filler {
         plain("filler product", self.product.as_deref(), 128)?;
         plain("filler handling", self.handling.as_deref(), 128)?;
         if [self.diameter_mm, self.density].into_iter().flatten().any(|v| !dimension(v)) {
-            return Err("a filler's diameter and density must be finite and between 1e-6 and 100000".into());
+            return Err("a filler's diameter and density must be finite and between 10⁻⁶ and 100000".into());
         }
         Ok(())
     }

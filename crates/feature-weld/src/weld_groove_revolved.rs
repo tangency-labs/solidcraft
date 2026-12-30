@@ -365,7 +365,7 @@ fn fill_round(
             let about = match common_axis(&rest)? {
                 // (square ends alone give a direction, no place: the toe's own circle does)
                 CommonAxis::Undetermined => match chains.first().and_then(|c| c.toe().first()).and_then(|&e| edge_circle(picks[0].part, e)) {
-                    Some(c) => CommonAxis::About { origin: [c.center.x, c.center.y, c.center.z], axis: [c.axis.x, c.axis.y, c.axis.z], by: 0 },
+                    Some(c) => CommonAxis::About { origin: c.center.into(), axis: (*c.axis).into(), by: 0 },
                     None => continue,
                 },
                 about => about,
@@ -395,7 +395,7 @@ fn fill_round(
         left_toe,
         match (chains.get(1), through_on) {
             (Some(right), _) => toe(picks[1], right.toe())?,
-            (None, Some(FaceSurface::Plane { point, .. })) => [point.x, point.y, point.z],
+            (None, Some(FaceSurface::Plane { point, .. })) => point.into(),
             _ => left_toe,
         },
     ];
@@ -460,7 +460,7 @@ fn fill_round(
                     let closed = topology.edge_vertices(e).is_some_and(|[start, end]| start == end);
                     if let [solidcraft_kernel::PathSeg::Line { a, b }] = solidcraft_kernel::edge_path(pick.part, e)?.as_slice() {
                         slit.extend([a, b].map(|p| {
-                            let [along, up, side] = [axis, radial, normal].map(|d| affine::distance_along(origin, d, [p.x, p.y, p.z]));
+                            let [along, up, side] = [axis, radial, normal].map(|d| affine::distance_along(origin, d, (*p).into()));
                             Vec2::new(along, (up * up + side * side).sqrt())
                         }));
                         continue;
@@ -511,7 +511,7 @@ fn fill_round(
         let stem_flat = matches!(face_surface(picks[0].part, picks[0].outer), Some(FaceSurface::Plane { .. }));
         let line = match through_on {
             Some(FaceSurface::Plane { point, .. }) if !stem_flat => {
-                let x = at([point.x, point.y, point.z]).x;
+                let x = at(point.into()).x;
                 let rims = picks[1].part.rim_edges(&[picks[1].outer])?.into_iter().filter_map(|e| circle(picks[1].part, e)).map(|c| c.y);
                 let rims: Vec<f64> = rims.collect();
                 flush = rims.iter().any(|r| (r - toe.y).abs() <= tol);
@@ -553,7 +553,10 @@ fn fill_round(
             {
                 // (along its own line: the side of a tapered bar leans)
                 if a.y > level {
-                    b.x = a.x + (b.x - a.x) * (level - a.y) / (b.y - a.y);
+                    let across = Seg2::Line { a: Vec2::new(0.0, level), b: Vec2::new(1.0, level) };
+                    if let Some(at) = affine::segment_crossings(&Seg2::Line { a: *a, b: *b }, &across).first() {
+                        b.x = at.x;
+                    }
                 }
                 b.y = level;
             }
