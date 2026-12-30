@@ -3279,6 +3279,15 @@ impl Default for Session {
 }
 
 impl Session {
+    /// A new, empty design called `name`, on the kernel designs run on
+    /// ([`solidcraft_doc::kernel_stamp::RunsOn::for_new_designs`]). [`Session::default`] is for work of
+    /// the program's own, such as a conversion, and stays on the program's kernel.
+    #[must_use]
+    pub fn new_design(name: &str) -> Self {
+        let runs_on = solidcraft_doc::kernel_stamp::RunsOn::for_new_designs();
+        Session::new(Document { runs_on, ..Document::new(name) })
+    }
+
     /// A session on an in-memory document. For a document read from a file, use
     /// [`Self::opened_at`] so relative component links are resolved against that file.
     pub fn new(doc: Document) -> Self {

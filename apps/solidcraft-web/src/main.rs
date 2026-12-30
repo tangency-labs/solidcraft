@@ -2088,7 +2088,7 @@ mod web {
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
                         let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
-                        let mut app = SolveApp::new(Session::default(), services)
+                        let mut app = SolveApp::new(Session::new_design("Untitled"), services)
                             .with_control(receiver)
                             .with_browser_form_check(form_check_worker.clone())
                             .with_browser_ahead(ahead_worker.clone());

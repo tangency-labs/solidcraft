@@ -553,7 +553,7 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = str_(p, "name").unwrap_or("Untitled");
     let lost = s.is_dirty();
-    s.replace_design(Session::new(Document::new(name)));
+    s.replace_design(Session::new_design(name));
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
     s.user_named = !name.trim().is_empty() && name.trim() != DEFAULT_NAME;
     let reply = NewDesignResult {
@@ -1192,6 +1192,7 @@ fn open_step(
     if let Some((doc, saved, mut reply)) = cache.and_then(|cache| cache.read(&key)) {
         // The cache holds an import template. A fresh session owns its tracking
         // identity without changing the cached authored design.
+        let doc = Document { runs_on: RunsOn::for_new_designs(), ..doc };
         let mut fresh = Session::opened_validating(doc, Some(&saved), validation);
         // An import is still an unsaved design, with the same dirty state as a cold import.
         fresh.saved = std::sync::Arc::new(Document::new(&stem));
@@ -1207,7 +1208,7 @@ fn open_step(
         }
         return Ok((fresh, with_memory_warning(reply, warning)));
     }
-    let mut fresh = Session::new(Document::new(&stem));
+    let mut fresh = Session::new_design(&stem);
     fresh.set_validation(validation);
     let mut reply = add_step_bytes(&mut fresh, path, None, &options, &bytes, profiled, &mut None)?;
     reply["import_reused"] = json!(false);
@@ -2827,7 +2828,7 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(command) = drawing {
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        let mut fresh = Session::new(Document::new(&stem));
+        let mut fresh = Session::new_design(&stem);
         fresh.set_validation(s.validation());
         let mut params = json!({"path": path});
         if let Some(placement) = svg_placement {
@@ -2858,7 +2859,7 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     if solidcraft_io::is_point_cloud_path(path) {
         // A new, unsaved design holding the points.
         let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
-        let mut fresh = Session::new(Document::new(&stem));
+        let mut fresh = Session::new_design(&stem);
         let mut q = serde_json::Map::new();
         q.insert("path".into(), json!(path));
         for k in ["units", "max_points"] {
@@ -2905,43 +2906,47 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new, unsaved design holding the file's bodies.
         let stem = import::file_stem_name(std::path::Path::new(path)).unwrap_or_else(|| "Untitled".into());
-        let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
-            // KiCad is read into a fresh design here, as a mesh file is.
-            let mut fresh = Session::new(Document::new(&stem));
-            fresh.set_validation(s.validation());
-            let r = add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, true)?;
-            // The caller named this board: Update Links may read it again in this session.
-            if let Some(board) = r["board_path"].as_str() {
-                super::component_link::allow_linked_file(s, std::path::Path::new(board));
-            }
-            (fresh, r)
-        } else if solidcraft_io::is_step_path(path) {
-            open_step(path, p, import_cache().as_ref(), s.validation())?
-        } else {
-            let mut fresh = Session::new(Document::new(&stem));
-            fresh.set_validation(s.validation());
-            // `units` is checked on either route: an OpenUSD file states its own.
-            let file_units = mesh_units(p, path, "doc.open")?;
-            let r = if geometry == solidcraft_io::UsdGeometry::Exact {
-                add_usd_exact(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, mesh_origin(p, "doc.open")?)?
+        // Read and built on that design's kernel, as an insert into it is.
+        let (fresh, r) = RunsOn::for_new_designs().run(|| -> Result<_> {
+            let (mut fresh, mut r) = if solidcraft_io::is_kicad_path(path) {
+                // KiCad is read into a fresh design here, as a mesh file is.
+                let mut fresh = Session::new_design(&stem);
+                fresh.set_validation(s.validation());
+                let r = add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, true)?;
+                // The caller named this board: Update Links may read it again in this session.
+                if let Some(board) = r["board_path"].as_str() {
+                    super::component_link::allow_linked_file(s, std::path::Path::new(board));
+                }
+                (fresh, r)
+            } else if solidcraft_io::is_step_path(path) {
+                open_step(path, p, import_cache().as_ref(), s.validation())?
             } else {
-                add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, file_units, mesh_origin(p, "doc.open")?, None)?
+                let mut fresh = Session::new_design(&stem);
+                fresh.set_validation(s.validation());
+                // `units` is checked on either route: an OpenUSD file states its own.
+                let file_units = mesh_units(p, path, "doc.open")?;
+                let r = if geometry == solidcraft_io::UsdGeometry::Exact {
+                    add_usd_exact(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, mesh_origin(p, "doc.open")?)?
+                } else {
+                    add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, file_units, mesh_origin(p, "doc.open")?, None)?
+                };
+                (fresh, r)
             };
-            (fresh, r)
-        };
-        // A script's next command works on the parts as their check left them, whether the file was
-        // read now or its import was kept (#38276). Before the design is replaced: that stops the
-        // session's token, which the wait polls.
-        if s.answers_import_checks() {
-            add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
-        }
-        // The design is the file: its component is the one being worked in.
-        if let Some(c) = r["component"].as_u64() {
-            fresh.active_component = c;
-            fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
-        }
-        take_units(&mut fresh, units)?;
-        fresh.opened_from_import();
+            // A script's next command works on the parts as their check left them, whether the file was
+            // read now or its import was kept (#38276). Before the design is replaced: that stops the
+            // session's token, which the wait polls.
+            if s.answers_import_checks() {
+                add_import_check_warnings(&mut fresh, &s.stop_token(), &mut r);
+            }
+            // The design is the file: its component is the one being worked in.
+            if let Some(c) = r["component"].as_u64() {
+                fresh.active_component = c;
+                fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
+            }
+            take_units(&mut fresh, units)?;
+            fresh.opened_from_import();
+            Ok((fresh, r))
+        })?;
         s.replace_design(fresh);
         let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
         let r: ImportedFile = reply_from(r, "the import")?;

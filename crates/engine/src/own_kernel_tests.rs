@@ -324,6 +324,44 @@ fn a_cancelled_open_leaves_the_design_on_solidcore() {
     assert_eq!((s.doc.runs_on.name(), s.doc.runs_on.instead_of()), (Some("solidcore"), None));
 }
 
+/// A new design runs on the designs' kernel, however it starts, and so do the parts of a file opened as
+/// one: an STL's triangles come in, while a STEP file's body, which only solidcore reads here, is refused
+/// and never enters as solidcore's. Saved and opened again it is not tried on solidcore. The program's own
+/// work, such as a conversion, stays on the program's kernel.
+#[test]
+fn a_new_design_and_an_import_run_on_the_designs_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    for name in ["block.stl", "block.step"] {
+        run(&mut from, "file.export", json!({"path": path(name)}));
+    }
+    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        assert_eq!(Session::default().doc.runs_on.name(), None, "the program's own work");
+        let mut s = Session::default();
+        run(&mut s, "file.new", json!({"name": "New"}));
+        assert_eq!((s.doc.name.as_str(), s.doc.runs_on.name()), ("New", Some("probe")));
+        run(&mut s, "solid.box", a_block());
+        assert_eq!(not_the_probes(&s), Vec::<String>::new());
+        run(&mut s, "file.save_as", json!({"path": path("new.sc")}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path("new.sc")}));
+        assert_eq!((again.doc.runs_on.name(), again.doc.runs_on.instead_of()), (Some("probe"), None));
+        let id = again.document_id.clone();
+        run(&mut again, "document.close", json!({"document_id": id}));
+        assert_eq!(again.doc.runs_on.name(), Some("probe"), "the empty design after a close");
+        let mut mesh = Session::default();
+        run(&mut mesh, "doc.open", json!({"path": path("block.stl")}));
+        assert_eq!((mesh.doc.runs_on.name(), mesh.model.state().bodies.len()), (Some("probe"), 1));
+        let mut step = Session::default();
+        match step.execute("doc.open", &json!({"path": path("block.step")})) {
+            Ok(_) => assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results),
+            Err(e) => assert!(e.to_string().contains("probe"), "{e}"),
+        }
+    });
+}
+
 /// A design stays on the designs' kernel with a step that fails there if it was saved on it, or if the
 /// step fails on solidcore as well: the cylinder without a height does.
 #[test]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_kernel::held_kernel::{WorkKernel, held_to, on_the_programs, work};
+use solidcraft_kernel::held_kernel::{WorkKernel, for_designs, held_to, on_the_programs, work};
 
 use crate::eval::{Model, ModelBody};
 use crate::{Feature, FeatureKind};
@@ -101,6 +101,13 @@ impl RunsOn {
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
         RunsOn(Some(kernel), None)
+    }
+
+    /// The kernel new designs run on, and what an import makes: the one named for designs, with no
+    /// other in its place; the program's where none is named.
+    #[must_use]
+    pub fn for_new_designs() -> RunsOn {
+        RunsOn(for_designs(), None)
     }
 
     /// Solidcore alone, in the place of a kernel that can't build the design.
