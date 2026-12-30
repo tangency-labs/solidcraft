@@ -379,11 +379,13 @@ impl Session {
                 own.1 == b.feature && seen.built.contains(own) && state.body(&own.0).is_none_or(|now| now.feature != own.1)
             };
             let back = |b: &ModelBody| {
+                if was_hidden(b) {
+                    return true;
+                }
                 if seen.built.contains(&made(b)) || pieces.is_some_and(|p| p.known.own.iter().any(|own| *own == made(b) || renamed(own, b))) {
                     return false;
                 }
-                was_hidden(b)
-                    || seen.steps.contains(&b.feature) && saved.is_some_and(|saved| lies_in(&b.body, &saved.body)) && !lies_in(&b.body, &rebuilt.body)
+                seen.steps.contains(&b.feature) && saved.is_some_and(|saved| lies_in(&b.body, &saved.body)) && !lies_in(&b.body, &rebuilt.body)
             };
             let users = |b: &ModelBody| {
                 let of_listed = || self.split_from(b).is_some_and(|parent| listed.iter().any(|n| n.0 == parent));
@@ -616,9 +618,13 @@ impl Session {
             pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
             // With the Remove feature suppressed nothing is hidden, and what it hid is known until it is back.
             if !put_aside {
-                pieces.known.hidden.retain(|one| !own.contains(one));
+                // Without the rebuilt body the list is not kept up: one that shows then is still a hidden one.
+                if k.remove.is_none() || state.body(&k.rebuilt).is_some() {
+                    pieces.known.hidden.retain(|one| !own.contains(one));
+                }
                 pieces.known.own.retain(|one| !hidden.contains(one));
-                pieces.known.own.extend(own);
+                let new: Vec<_> = own.into_iter().filter(|one| !pieces.known.hidden.contains(one)).collect();
+                pieces.known.own.extend(new);
                 pieces.known.hidden.extend(with.into_iter().map(made));
             }
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
