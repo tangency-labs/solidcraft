@@ -4570,8 +4570,8 @@ fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<s
     // The trial reads the design's links from its folder.
     copy.path = session.path.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("extract-trial".into())
+    // The trial rebuilds the design: the kernel's stack.
+    solidcraft_engine::kernel::kernel_thread("extract-trial")
         .spawn(move || {
             let _ = tx.send(copy.extract_trial_refusal(id));
         })
