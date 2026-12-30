@@ -1434,11 +1434,7 @@ Six desktop-only methods let an external client (the MCP tools `assistant_list`,
 local work to the built-in Assistant of a design tab and read back what it did. They are the app's
 own methods: no engine command, so no plugin reaches them, and none is in the Assistant's gate, so
 it can never call them. There is no method to answer a question the Assistant asks: approvals stay
-in the window, under the permission mode and the organization's policy. Once a conversation has touched welder
-certificates, `items`, `changes`, `waiting_approvals` and `failures` are empty and `messages_left_out`
-says why, until a new conversation is started; `ui.agent_chat` leaves the same out, and a picture of the
-window does not show the chat. A client's own `weld.library.certificate.list` and `.check` say what a certificate
-covers, never whose it is. Nothing here goes to a
+in the window, under the permission mode and the organization's policy. Nothing here goes to a
 `design.changed` subscriber. With the Assistant off (Preferences → AI features) all six are refused.
 
 | Method | Params | Reply |

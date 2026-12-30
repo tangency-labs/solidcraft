@@ -13,7 +13,6 @@ pub mod symbol_standard;
 pub mod up_to;
 pub mod weld;
 pub mod weld_build;
-pub mod weld_certificate;
 pub mod weld_contact;
 pub mod weld_cover;
 pub mod weld_edge;

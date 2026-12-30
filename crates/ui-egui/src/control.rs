@@ -1203,18 +1203,6 @@ pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck
 /// Run `run` as an agent's request: counted as the agent's, with the feature checks settled
 /// first, within its chat turn.
 fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
-    // Whose a welder's certificate is goes to the app's own Assistant alone, never to an outside client, and
-    // no outside client reads the conversation after that.
-    let run = |app: &mut SolveApp| {
-        use solidcraft_engine::private_data;
-        let out = private_data::telling(req.chat_turn.is_some(), || run(app));
-        if let Some(turn) = &req.chat_turn
-            && (private_data::was_told() || private_data::reaches(&req.params.to_string()))
-        {
-            crate::agent_chat::touched_people(app, turn);
-        }
-        out
-    };
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
@@ -2939,13 +2927,10 @@ pub(crate) fn handle_background_slot(
         let reply = match crate::agent_chat::refuses_going_back(chat, session, req) {
             Some(why) => outcome_value(err(why)),
             None => crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
-                solidcraft_engine::private_data::telling(true, || handle_background_request(session, cam, big_operation, sketch_last_views, bg, req))
+                handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
             }),
         };
         crate::agent_chat::checkpoint_taken(chat, session, req, &reply);
-        if solidcraft_engine::private_data::was_told() || solidcraft_engine::private_data::reaches(&req.params.to_string()) {
-            chat.people = true;
-        }
         chat.clear_model_changes();
         reply
     } else {

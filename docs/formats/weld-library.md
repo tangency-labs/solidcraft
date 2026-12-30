@@ -1,6 +1,6 @@
 # Weld libraries
 
-A weld library is a small JSON file of your own welding procedures, fillers and welder certificates. SolidCraft keeps
+A weld library is a small JSON file of your own welding procedures and fillers. SolidCraft keeps
 yours in your settings folder as `weld-library.json` once you enter the first one
 (`weld.library.set`); it ships none. `weld.library.export` writes it as a file to share and
 `weld.library.import` takes one in. Files are read only from where you say; SolidCraft never
@@ -38,8 +38,7 @@ The procedure below is made up.
 }
 ```
 
-- `format` must be `solidcraft-weld-library` and `version` 1, 2 for a file with `certificates`
-  or 3 for one with `origins` (both below).
+- `format` must be `solidcraft-weld-library` and `version` 1, or 3 for a file with `origins` (below).
 - `procedures` and `fillers` may each be left out. A procedure needs its `number`, a filler its
   `designation`; each is in the file once. All other fields are optional:
   `engine.describe` on `weld.library.set` lists them with their lengths.
@@ -47,44 +46,10 @@ The procedure below is made up.
   other value is one plain line, in your own words: SolidCraft derives nothing from it.
 - `processes` are ISO 4063 numbers, `positions` ISO 6947 names, `weld_kinds` SolidCraft's weld types.
 
-### Welder certificates (version 2)
+### Welders' certificates
 
-`certificates` holds welder certificates, each with the ranges as it prints them. The welder below is
-made up.
-
-```json
-{
-  "format": "solidcraft-weld-library",
-  "version": 2,
-  "certificates": [
-    {
-      "welder_id": "W-07",
-      "certificate_no": "C-1",
-      "name": "Example Welder",
-      "cover": {
-        "processes": ["135"],
-        "weld_kinds": ["fillet"],
-        "positions": ["PA", "PB"],
-        "thickness_mm": {"min": 3}
-      },
-      "valid_until": "2028-01-31"
-    }
-  ]
-}
-```
-
-- Each needs its `welder_id` and `certificate_no`, together there once. `name`, `standard`, `code`,
-  `cover` (as a procedure's), `progression`, `backing`, `filler_group`, `filler_types` (coverings or
-  cores: `S, M`), `layers` (`sl, ml`), `more`, `multiple_electrodes` (true or false), `valid_until` (its last day, `YYYY-MM-DD`) and `note` are optional.
-- `more` lists further ranges of a certificate over several test pieces, weld types or processes, each with
-  its own `cover`, `backing`, `filler_group`, `filler_types` and `layers`. A weld is compared with the one it
-  fits best.
-- They are data about people. SolidCraft keeps them in your settings folder only, never in a design,
-  and `weld.library.export` leaves them out unless the Assistant asks for them with
-  `certificates: true` (an outside program is refused); it says how many it left out.
-  An import tells certificates by their place in the file (`certificate 2`), not
-  by whose they are.
-- A library without certificates and procedures is written as version 1.
+SolidCraft keeps no data about people. A file that holds `certificates`, as test builds wrote them in
+version 2 or 3, still opens: they are not read, and are gone from your library with the next change to it.
 
 ### Origins (version 3)
 
@@ -97,10 +62,8 @@ marks, so everybody who takes it in has the same procedures.
 ## What is refused
 
 A file is checked before anything of it is used, and a refused file changes nothing. It is refused,
-with a message naming the entry, when it is over 1 MiB, holds over 1000 procedures, 1000 fillers
-or 1000 certificates, is not UTF-8 or not valid JSON, has a field SolidCraft does not know, a number, designation or certificate twice, a
-day that is not one, a text over its length or with line breaks, an unknown process, position, weld type or quality, a
+with a message naming the entry, when it is over 1 MiB, holds over 1000 procedures or 1000 fillers, is not UTF-8 or not valid JSON, has a field SolidCraft does not know, a number or designation twice, a text over its length or with line breaks, an unknown process, position, weld type or quality, a
 range with min over max, or a length that is not positive. A file of a later version is refused as such.
 
-Importing leaves a procedure, filler or certificate of yours as it is where the file's of the same name says
+Importing leaves a procedure or filler of yours as it is where the file's of the same name says
 something else, and names it; `replace` takes the file's.

@@ -262,7 +262,6 @@ pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
 pub mod weld_along;
-pub mod weld_certificate;
 pub mod weld_check;
 pub mod weld_cover;
 pub mod weld_import;

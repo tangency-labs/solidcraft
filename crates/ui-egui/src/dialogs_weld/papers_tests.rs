@@ -118,50 +118,6 @@ fn a_procedure_is_picked_saved_with_the_weld_and_marked_once_it_changes() {
     assert!(seen.iter().any(|id| id == "papers_another") && !seen.iter().any(|id| id == "papers_apply"), "{seen:?}");
 }
 
-#[test]
-fn whose_a_certificate_is_stands_behind_a_click_and_in_no_picture_or_report() {
-    crate::i18n::install();
-    let folder = Folder(std::env::temp_dir().join(format!("solidcraft-panel-certificates-{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&folder.0);
-    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
-    app.session.plugin_state.user.user_settings_dir = Some(folder.0.clone());
-    for (welder, until) in [("W-07", "9999-12-31"), ("W-08", "2000-01-31")] {
-        let certificate = json!({"welder_id": welder, "certificate_no": "EX-4711", "name": "Example Welder", "valid_until": until});
-        app.run("weld.library.certificate.set", json!({"certificate": certificate})).unwrap();
-    }
-    let names = |seen: &[String]| seen.iter().any(|text| ["W-07", "W-08", "EX-4711", "Example Welder"].iter().any(|own| text.contains(own)));
-    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
-    d.inputs[0].items = tee(&mut app, 0);
-    // nothing typed of what they cover: one is partly checked, the other has expired
-    let seen = shown(&app, &mut d, Hand::default());
-    let count = tr!("ui.weld.papers.certificates", covers = "0", partly = "1", expired = "1");
-    assert!(seen.contains(&count) && !names(&seen), "{seen:?}");
-    let seen = shown(&app, &mut d, Hand { press: Some("papers_whose"), ..Hand::default() });
-    assert!(names(&seen), "{seen:?}");
-
-    // a picture asked for, a problem report's or a markup's, and the Assistant's until it has come
-    app.shots.queued.push((1, 0.0, 0));
-    let seen = shown(&app, &mut d, Hand::default());
-    assert!(seen.contains(&count) && !names(&seen), "{seen:?}");
-    app.shots.queued.clear();
-    let (reply, _answer) = std::sync::mpsc::channel();
-    app.shots.pending.push((1, None, reply, f64::MAX));
-    let seen = shown(&app, &mut d, Hand::default());
-    assert!(!names(&seen), "{seen:?}");
-    // what a problem report prints of the panel, the same with and without the picture under way
-    let report = format!("{:#?}", d.kind);
-    app.shots.pending.clear();
-    assert!(names(&shown(&app, &mut d, Hand::default())), "back once the picture is there");
-    assert_eq!(report, format!("{:#?}", d.kind));
-    assert!(!names(&[report]));
-
-    // the next panel does not show them
-    let items = d.inputs[0].items.clone();
-    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
-    d.inputs[0].items = items;
-    assert!(!names(&shown(&app, &mut d, Hand::default())));
-}
-
 /// The treatment of a procedure picked stands in the boxes, where it can be added to. Another procedure picked takes
 /// back the parts the first one gave, and leaves what was typed.
 #[test]

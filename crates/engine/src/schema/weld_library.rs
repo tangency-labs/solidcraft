@@ -1,16 +1,12 @@
 //! Contracts and replies of `weld.library.*` (#24180 W38), and the library's file.
-use super::weld_certificate::{WelderCertificateParams, untold};
 use super::weld_procedure::{WeldFillerParams, WeldProcedureParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use solidcraft_doc::weld_procedure::{Filler, WeldProcedure};
 use std::collections::BTreeMap;
 
-// (a file's text holds certificates, and a file may be named after somebody)
-untold!(WeldLibraryImportParams, WeldLibraryExportParams, WeldLibraryExported);
-
 /// A weld library file, version 1 to 3 (`docs/formats/weld-library.md`): a key it does not know is refused.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeldLibraryFile {
     pub format: String,
@@ -19,8 +15,9 @@ pub struct WeldLibraryFile {
     pub procedures: Vec<WeldProcedureParams>,
     #[serde(default)]
     pub fillers: Vec<WeldFillerParams>,
+    /// Welders' certificates, which an earlier build kept and this one neither reads nor writes: data about people.
     #[serde(default)]
-    pub certificates: Vec<WelderCertificateParams>,
+    pub certificates: serde::de::IgnoredAny,
     #[serde(default)]
     pub origins: BTreeMap<String, String>,
 }
@@ -106,7 +103,7 @@ pub struct WeldLibraryApplyParams {
     pub ids: Option<Vec<u64>>,
 }
 /// Take the procedures and fillers of a weld library file into your own library.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("anyOf" = [{"required": ["path"]}, {"required": ["text"]}]))]
 pub struct WeldLibraryImportParams {
@@ -121,8 +118,7 @@ pub struct WeldLibraryImportParams {
     #[serde(default)]
     pub replace: bool,
 }
-/// What an import did, by procedure numbers, filler designations, and certificates by their place in the
-/// file (`certificate 2`).
+/// What an import did, by procedure numbers and filler designations.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct WeldLibraryImported {
     /// New in your library.
@@ -137,28 +133,18 @@ pub struct WeldLibraryImported {
     pub param_warnings: Vec<String>,
 }
 /// Write your weld library as a JSON file to share.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeldLibraryExportParams {
     /// The file to write, ending in .json; left out: the text comes back in the reply.
     #[serde(default)]
     pub path: Option<String>,
-    /// Write the welder certificates too, which are data about people: for the app's own Assistant, refused
-    /// to an outside program. Default: false, they are left out and counted in `certificates_left_out`.
-    #[serde(default)]
-    pub certificates: bool,
 }
 /// What an export wrote.
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldLibraryExported {
     pub procedures: usize,
     pub fillers: usize,
-    /// How many welder certificates were written, when there are any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certificates: Option<usize>,
-    /// How many welder certificates your library holds that were not written, when there are any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certificates_left_out: Option<usize>,
     /// The file written, when a path was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

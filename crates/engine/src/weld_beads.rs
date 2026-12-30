@@ -3170,7 +3170,7 @@ impl Session {
         let reads = ["joint.", "occurrence.", "assembly.", "motion.", "weld.", "config."].iter().any(|p| spec.id.starts_with(p))
             || ["solid.move", "solid.align", "timeline.redefine"].contains(&spec.id);
         // (of the weld commands those that place no weld, so that the welds tied after them are those tied before)
-        let places_none = ["weld.symbol.", "weld.library.certificate."].iter().any(|p| spec.id.starts_with(p))
+        let places_none = spec.id.starts_with("weld.symbol.")
             || ["weld.delete", "weld.execution_class", "weld.procedure.set", "weld.rename", "weld.renumber"].contains(&spec.id);
         // (nor these, which note something down and move no part: only the solve after them may, W966)
         let notes = ["assembly.bom.", "assembly.intended_contact."].iter().any(|p| spec.id.starts_with(p))

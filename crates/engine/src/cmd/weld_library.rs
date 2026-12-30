@@ -7,7 +7,6 @@
 //! be read is told and never written over.
 use super::CommandSpec;
 use super::markups::new_guid;
-use super::weld_certificate::same_certificate;
 use super::weld_procedure::{apply_to, record, reply};
 use crate::params::bad;
 use crate::schema::weld_cover::{WeldCoverCheckParams, WeldCoverChecked};
@@ -20,7 +19,6 @@ use crate::schema::{TypedContract, output_schema_for, read};
 use crate::{EngineError, Result, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcraft_doc::weld_certificate::WelderCertificate;
 use solidcraft_doc::weld_procedure::{Filler, MAX_PROCEDURES, WeldProcedure, origin_valid};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -32,9 +30,7 @@ const FORMAT: &str = "solidcraft-weld-library";
 /// rather than losing what it cannot read when it writes it.
 const VERSION: u32 = 3;
 /// The version that has everything but origins, which a library without procedures is still written as.
-const VERSION_WITHOUT_ORIGINS: u32 = 2;
-/// The version that has no certificates either, which a library without any is still written as.
-const VERSION_WITHOUT_CERTIFICATES: u32 = 1;
+const VERSION_WITHOUT_ORIGINS: u32 = 1;
 /// The largest file read or written, as a sheet metal rule pack's.
 const MAX_FILE_BYTES: usize = 1 << 20;
 
@@ -110,18 +106,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&EXPORT)
         .output(output_schema_for::<WeldLibraryExported>)
-        .params(concat!(
-            "path?: the .json file to write (left out: the text comes back as text); certificates?: true writes the welder certificates ",
-            "too, which are data about people, for the app's own Assistant and refused to an outside program ",
-            "→ procedures, fillers, certificates?, certificates_left_out?, path?, text?"
-        )),
+        .params(concat!("path?: the .json file to write (left out: the text comes back as text) → procedures, fillers, path?, text?")),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Library {
     pub(super) procedures: Vec<WeldProcedure>,
     pub(super) fillers: Vec<Filler>,
-    pub(super) certificates: Vec<WelderCertificate>,
     /// Each procedure's mark, by its number ([`Library::mark`]).
     pub(super) origins: BTreeMap<String, String>,
 }
@@ -133,8 +124,6 @@ struct Written<'a> {
     version: u32,
     procedures: &'a [WeldProcedure],
     fillers: &'a [Filler],
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    certificates: &'a [WelderCertificate],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     origins: &'a BTreeMap<String, String>,
 }
@@ -156,25 +145,16 @@ impl Library {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text")?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        // (a parser's words quote what they met: of a file about people, its place alone)
-        let people = crate::private_data::names_people(text);
-        let told = |e: serde_json::Error| match people {
-            true => format!("line {}, column {} is not as a weld library gives it", e.line(), e.column()),
-            false => e.to_string(),
-        };
-        let head: Head = serde_json::from_str(text).map_err(told)?;
+        let head: Head = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if head.format != FORMAT {
             return Err(format!("it is not a weld library: its `format` is not `{FORMAT}`"));
         }
         if head.version > VERSION {
             return Err(format!("it is of version {}, from a newer SolidCraft; this one reads up to version {VERSION}", head.version));
         }
-        let file: WeldLibraryFile = serde_json::from_str(text).map_err(told)?;
+        let file: WeldLibraryFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if file.version == 0 {
             return Err("its version is not valid".into());
-        }
-        if file.version == VERSION_WITHOUT_CERTIFICATES && !file.certificates.is_empty() {
-            return Err(format!("it holds certificates, which only a file of version {VERSION_WITHOUT_ORIGINS} or later may"));
         }
         if file.version < VERSION && !file.origins.is_empty() {
             return Err(format!("it holds origins, which only a file of version {VERSION} may"));
@@ -183,7 +163,6 @@ impl Library {
         let library = Self {
             procedures: record(FILE, &file.procedures).map_err(own)?,
             fillers: record(FILE, &file.fillers).map_err(own)?,
-            certificates: record(FILE, &file.certificates).map_err(own)?,
             origins: file.origins,
         };
         library.validate()?;
@@ -192,8 +171,8 @@ impl Library {
 
     /// Bounded, every entry valid, every number and designation there once.
     fn validate(&self) -> std::result::Result<(), String> {
-        if [self.procedures.len(), self.fillers.len(), self.certificates.len()].into_iter().any(|held| held > MAX_PROCEDURES) {
-            return Err(format!("a weld library holds at most {MAX_PROCEDURES} each of procedures, fillers and certificates"));
+        if [self.procedures.len(), self.fillers.len()].into_iter().any(|held| held > MAX_PROCEDURES) {
+            return Err(format!("a weld library holds at most {MAX_PROCEDURES} each of procedures and fillers"));
         }
         let mut seen = BTreeSet::new();
         for (n, procedure) in self.procedures.iter().enumerate() {
@@ -209,13 +188,6 @@ impl Library {
                 return Err(format!("filler `{}` is there twice", filler.designation));
             }
         }
-        let mut seen = BTreeSet::new();
-        for (n, certificate) in self.certificates.iter().enumerate() {
-            certificate.validate().map_err(|why| format!("certificate {}: {why}", n + 1))?;
-            if !seen.insert((&certificate.welder_id, &certificate.certificate_no)) {
-                return Err(format!("certificate {} is there twice", n + 1));
-            }
-        }
         if let Some((number, _)) = self.origins.iter().find(|(number, origin)| !origin_valid(origin) || !self.has(number)) {
             return Err(format!("the origin of `{number}` is no mark of a procedure here"));
         }
@@ -225,14 +197,9 @@ impl Library {
     fn text(&self) -> std::result::Result<String, String> {
         let written = Written {
             format: FORMAT,
-            version: match (self.origins.is_empty(), self.certificates.is_empty()) {
-                (false, _) => VERSION,
-                (true, false) => VERSION_WITHOUT_ORIGINS,
-                (true, true) => VERSION_WITHOUT_CERTIFICATES,
-            },
+            version: if self.origins.is_empty() { VERSION_WITHOUT_ORIGINS } else { VERSION },
             procedures: &self.procedures,
             fillers: &self.fillers,
-            certificates: &self.certificates,
             origins: &self.origins,
         };
         serde_json::to_string_pretty(&written).map_err(|e| e.to_string())
@@ -297,7 +264,6 @@ pub(super) fn place(s: &Session) -> Result<PathBuf> {
 pub struct WeldLibraryKinds {
     pub procedures: bool,
     pub fillers: bool,
-    pub certificates: bool,
 }
 
 /// What the user's library has, for a menu drawn at every frame: its file is read again only where it is another one, or its
@@ -315,11 +281,7 @@ pub(super) fn kinds(s: &Session) -> WeldLibraryKinds {
             return Some(*kinds);
         }
         let library = Library::load(&path).ok()?;
-        let kinds = WeldLibraryKinds {
-            procedures: !library.procedures.is_empty(),
-            fillers: !library.fillers.is_empty(),
-            certificates: !library.certificates.is_empty(),
-        };
+        let kinds = WeldLibraryKinds { procedures: !library.procedures.is_empty(), fillers: !library.fillers.is_empty() };
         *seen = Some((path, when, length, kinds));
         Some(kinds)
     };
@@ -510,13 +472,6 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let told = change(s, |library| {
         let mut told = WeldLibraryImported::default();
         merge(&mut library.procedures, theirs.procedures, same_number, |procedure| procedure.number.clone(), params.replace, &mut told);
-        // told by their place in the file: whoever asked, an AI perhaps, need not hear whose they are
-        let place = std::cell::Cell::new(0);
-        let called = |_: &WelderCertificate| {
-            place.set(place.get() + 1);
-            format!("certificate {}", place.get())
-        };
-        merge(&mut library.certificates, theirs.certificates, same_certificate, called, params.replace, &mut told);
         // (a procedure that was here keeps the mark it has)
         for (number, origin) in theirs.origins {
             library.origins.entry(number).or_insert(origin);
@@ -533,20 +488,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if params.path.as_ref().is_some_and(|path| !path.to_ascii_lowercase().ends_with(".json")) {
         return Err(bad(CMD, "`path` must end in .json"));
     }
-    if params.certificates && !crate::private_data::told() {
-        return Err(bad(CMD, "welder certificates are data about people, which no outside program is given: leave `certificates` out"));
-    }
-    let mut library = opened(s)?;
-    let held = Some(library.certificates.len()).filter(|held| *held > 0);
-    if !params.certificates {
-        library.certificates.clear();
-    }
+    let library = opened(s)?;
     let text = library.text().map_err(|why| bad(CMD, why))?;
     let mut told = WeldLibraryExported {
         procedures: library.procedures.len(),
         fillers: library.fillers.len(),
-        certificates: held.filter(|_| params.certificates),
-        certificates_left_out: held.filter(|_| !params.certificates),
         path: None,
         text: None,
         param_warnings: Vec::new(),

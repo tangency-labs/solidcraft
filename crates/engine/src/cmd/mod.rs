@@ -581,7 +581,6 @@ mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
 pub(crate) mod weld_along;
-mod weld_certificate;
 mod weld_check;
 mod weld_cover;
 mod weld_export;
@@ -1107,7 +1106,6 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
     v.extend(weld_library::COMMANDS.iter());
-    v.extend(weld_certificate::COMMANDS.iter());
     v.extend(weld_procedure::COMMANDS.iter());
     v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());

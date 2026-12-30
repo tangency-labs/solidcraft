@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use egui::{ColorImage, Id, Ui, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::private_data;
 use solidcraft_ui_text::tr_by_id;
 
 use super::Draft;
@@ -355,19 +354,12 @@ fn scrub(v: &mut Value, home: &str) {
     }
 }
 
-/// Why command `id` failed, as a step and the log keep it.
-pub(crate) fn reason<'a>(id: &str, error: &'a str) -> &'a str {
-    if private_data::command(id) { private_data::WITHHELD } else { error }
-}
-
 /// One recent step as a report carries it: the command, whether it worked and why not, and its
-/// parameters, unless they are large, about people, of a command that does not exist, or name files
-/// (then only the file's name).
+/// parameters, unless they are large or name files (then only the file's name).
 pub fn step(id: &str, params: Option<&Value>, error: Option<&str>, home: Option<&str>) -> Value {
-    let private = params.is_some_and(|p| private_data::call(id, p));
     let mut s = json!({ "command": super::limited(id, 200), "ok": error.is_none() });
     if let Some(e) = error {
-        s["error"] = json!(clean(if private { private_data::WITHHELD } else { reason(id, e) }, home, 2000));
+        s["error"] = json!(clean(e, home, 2000));
     }
     let Some(p) = params.filter(|p| !p.is_null() && p.as_object().is_none_or(|o| !o.is_empty())) else { return s };
     if names_files(id) {
@@ -389,8 +381,7 @@ pub fn step(id: &str, params: Option<&Value>, error: Option<&str>, home: Option<
         }
         return s;
     }
-    let unknown = solidcraft_engine::find_command(id).is_none();
-    if private || unknown || serde_json::to_string(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
+    if serde_json::to_string(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
         s["params_omitted"] = json!(true);
         return s;
     }
@@ -435,7 +426,7 @@ pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
     match r {
         Ok(v) if v.get("continuous").and_then(Value::as_bool) == Some(true) => {}
         Ok(_) => log::info!("command {id}{place}"),
-        Err(e) => log::warn!("command {id}{place} failed: {}", reason(id, e)),
+        Err(e) => log::warn!("command {id}{place} failed: {e}"),
     }
 }
 
@@ -628,10 +619,7 @@ fn failing_of(app: &SolveApp, draft: &Draft) -> Option<payload::Failing> {
         return Some(payload::Failing { command, params, error, origin, code, failure_code: None });
     }
     let super::Origin::View { error: Some(error) } = &draft.origin else { return None };
-    let (command, params) = draft.failed_command.clone().map_or((None, None), |(c, p)| {
-        let params = (!private_data::call(&c, &p)).then_some(p);
-        (Some(c), params)
-    });
+    let (command, params) = draft.failed_command.clone().map_or((None, None), |(c, p)| (Some(c), Some(p)));
     // The kernel call the error was made from, by its stable code: as a failed command or a
     // preview gave it, else as a feature of the timeline that fails with this error keeps it.
     let failure_code = solidcraft_engine::failure_code_of(error).or_else(|| {

@@ -150,27 +150,12 @@ fn close_discards(params: &Value) -> bool {
     !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
 }
 
-/// What "Always allow" remembers for an export that holds the welder certificates, and for a list of them
-/// that gives the names: not the keys of those without, so an answer given for one never covers the other.
-const EXPORT_CERTIFICATES_KEY: &str = "weld.library.export (certificates)";
-const CERTIFICATE_NAMES_KEY: &str = "weld.library.certificate.list (names)";
-
-/// Whether `params` ask for what `key` adds: any value but none, null or false (one of another type is
-/// refused by the engine).
-fn asks_for(params: &Value, key: &str) -> bool {
-    !matches!(params.get(key), None | Some(Value::Null) | Some(Value::Bool(false)))
-}
-
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
     if id == "assembly.propagate" && propagate_writes(params) {
         PROPAGATE_WRITE_KEY.into()
     } else if id == "document.close" && close_discards(params) {
         CLOSE_DISCARD_KEY.into()
-    } else if id == "weld.library.export" && asks_for(params, "certificates") {
-        EXPORT_CERTIFICATES_KEY.into()
-    } else if id == "weld.library.certificate.list" && asks_for(params, "names") {
-        CERTIFICATE_NAMES_KEY.into()
     } else {
         id.into()
     }
@@ -513,16 +498,6 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     if unsaved && replaces_design(id, params) {
         let what = names_a_file(id, params).map_or_else(|| id.to_string(), |file| format!("{id}: {file}"));
         return Verdict::Ask(tr!("ui.agent_chat_replace_unsaved", command = &what));
-    }
-
-    // Welder certificates are data about people: what a command answers goes to the company that runs
-    // the AI, so the user is asked, whoever the agent is ("Allow everything" answers for them, and its help
-    // says so).
-    if id.starts_with("weld.library.certificate.") || (id == "weld.library.export" && asks_for(params, "certificates")) {
-        let names = if id == "weld.library.certificate.list" && asks_for(params, "names") { " with names and notes" } else { "" };
-        let shown = |path: &str| format!(", written to {}", path.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
-        let file = params.get("path").and_then(Value::as_str).map(shown).unwrap_or_default();
-        return Verdict::Ask(format!("{id}: your welder certificates{names}, data about people, which the company that runs the AI gets{file}"));
     }
     // An agent program has the machine already: files, plugins and uploads are no question.
     if reach == Reach::OwnFiles {
@@ -1200,21 +1175,6 @@ mod tests {
             assert_eq!(exec(id, p), Verdict::Ask(id.into()));
         }
         assert_eq!(exec("weld.library.list", json!({})), Verdict::Run { change: false });
-        // Its welder certificates are data about people: asked for before they are read, too, by an
-        // agent that has the machine as well.
-        for (id, p) in [
-            ("weld.library.certificate.list", json!({})),
-            ("weld.library.certificate.check", json!({})),
-            ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-1"}})),
-            ("weld.library.certificate.delete", json!({"welder_id": "W-07", "certificate_no": "C-1"})),
-            ("weld.library.export", json!({"certificates": true})),
-        ] {
-            for reach in [Reach::AppOnly, Reach::OwnFiles] {
-                let Verdict::Ask(question) = command_as(id, &p, 5, reach) else { panic!("{id} must ask") };
-                assert!(question.contains("data about people") && !question.contains("W-07"), "{question}");
-            }
-        }
-        assert!(!matches!(exec("weld.library.export", json!({})), Verdict::Ask(_)), "none are in it");
         // Nothing named: the command alone, as before.
         assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
         assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
@@ -1914,34 +1874,6 @@ mod tests {
         }
         // The command itself is judged the same way whatever was remembered.
         assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
-    }
-
-    /// An export with the welder certificates, and a list of them with the names, have keys of their own,
-    /// alone and as a batch step: "Always allow" for those without never covers them.
-    #[test]
-    fn welder_certificates_asked_for_by_a_parameter_have_their_own_key() {
-        solidcraft_engine_app::install();
-        for (id, name, key) in
-            [("weld.library.export", "certificates", EXPORT_CERTIFICATES_KEY), ("weld.library.certificate.list", "names", CERTIFICATE_NAMES_KEY)]
-        {
-            let call = |id: &str, value: Value| json!({"command": id, "params": {name: value}});
-            for reach in [Reach::AppOnly, Reach::OwnFiles] {
-                for value in [json!(true), json!("yes")] {
-                    for spelled in [id.to_owned(), format!(" {} ", id.to_uppercase())] {
-                        let step = call(&spelled, value.clone());
-                        assert!(matches!(request_as("engine.execute", &step, 5, reach), Verdict::Ask(_)), "{reach:?} {step}");
-                        assert_eq!(asking_keys_as("engine.execute", &step, 5, reach), [key], "{reach:?} {step}");
-                        let batch = json!({"commands": [{"command": "solid.box"}, step]});
-                        assert_eq!(asking_keys_as("engine.batch", &batch, 5, reach), [key], "{reach:?} {batch}");
-                    }
-                }
-            }
-            for value in [json!(false), Value::Null] {
-                assert_eq!(tool_key("engine.execute", &call(id, value)), id);
-            }
-        }
-        let path = json!({"certificates": true, "path": "C:/shared/shop.json"});
-        assert!(matches!(exec("weld.library.export", path), Verdict::Ask(a) if a.contains("C:/shared/shop.json")), "the file is named");
     }
 
     /// Closing a design and throwing away its unsaved changes asks every agent, an agent program

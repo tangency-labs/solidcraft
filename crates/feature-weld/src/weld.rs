@@ -2119,13 +2119,32 @@ impl TestResult {
         }
     }
 }
+/// Whether `text` is a day of the calendar written `YYYY-MM-DD`: two such texts are in the order of
+/// their days.
+fn day_valid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes.iter().enumerate().any(|(at, b)| if at == 4 || at == 7 { *b != b'-' } else { !b.is_ascii_digit() }) {
+        return false;
+    }
+    let number = |digits: &[u8]| digits.iter().fold(0u32, |n, digit| n * 10 + u32::from(digit - b'0'));
+    let (year, month, day) = (number(&bytes[..4]), number(&bytes[5..7]), number(&bytes[8..]));
+    let days = match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    (1..=days).contains(&day)
+}
+
 impl WeldTest {
     /// A method there is, a real day, every text one plain line.
     pub fn validate(&self) -> Result<(), String> {
         if !NDT_METHODS.contains(&self.method.as_str()) {
             return Err(format!("the test method must be one of {}", NDT_METHODS.join(", ")));
         }
-        if self.date.as_deref().is_some_and(|day| !crate::weld_certificate::day_valid(day)) {
+        if self.date.as_deref().is_some_and(|day| !day_valid(day)) {
             return Err("the day of a test must be written YYYY-MM-DD".into());
         }
         plain("the test report", self.report.as_deref(), 256)?;
@@ -2517,4 +2536,20 @@ pub fn deserialize_records<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec
         }
     }
     d.deserialize_seq(Records)
+}
+
+#[cfg(test)]
+mod day_tests {
+    use super::day_valid;
+
+    /// Leap years: every fourth, not 2100, but 2000.
+    #[test]
+    fn a_day_is_one_of_the_calendar() {
+        for day in ["2028-02-29", "2000-02-29", "2026-12-31", "2026-04-30"] {
+            assert!(day_valid(day), "{day}");
+        }
+        for day in ["2026-02-29", "2100-02-29", "2026-04-31", "2026-13-01", "2026-00-10", "2026-1-1", "31.01.2028", ""] {
+            assert!(!day_valid(day), "{day}");
+        }
+    }
 }

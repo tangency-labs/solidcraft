@@ -1461,7 +1461,7 @@ impl PluginHost for SolidCraftHost {
         let refused_paths = solidcraft_io::vfs::refused_paths();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || {
             let _frame = crate::frames::host_call();
-            crate::private_data::telling(false, || s.execute(name, params))
+            s.execute(name, params)
         });
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.

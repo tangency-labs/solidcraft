@@ -132,9 +132,9 @@ Welds folder makes a body of each. The bodies stand in a folder by weld type and
 **Testing** in Define weld proposes how much of the weld to test, by Table 24 of EN 1090-2 for the design's execution class. You choose what kind of
 joint it is; nothing is entered until you take the proposal over.
 
-## Weld procedures, fillers and certificates
+## Weld procedures and fillers
 
-Your own weld library keeps welding procedures (WPS), fillers and welders' certificates in your profile. The Welds folder's menu opens the forms to
+Your own weld library keeps welding procedures (WPS) and fillers in your profile. The Welds folder's menu opens the form to
 enter them. In the panel, **Weld procedure** lists the procedures that cover the weld, and says what one does not cover; **Apply** takes its settings. What the
 library says is compared as you typed it, and never blocks a weld.
 

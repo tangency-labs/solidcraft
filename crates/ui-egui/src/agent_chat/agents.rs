@@ -38,14 +38,6 @@ impl Mode {
             Mode::All => msg!("ui.ai_mode_all"),
         })
     }
-    /// What to know before picking it, where its name does not say enough.
-    pub fn care(self) -> Option<String> {
-        use solidcraft_ui_text::tr;
-        (self == Mode::All).then(|| {
-            let (care, note) = (tr(msg!("prefs.assistant_use_care")), tr(msg!("ui.ai_mode_all_note")));
-            format!("{care}\n\n{note}\n\n{}", tr(msg!("ui.ai_mode_all_certificates")))
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

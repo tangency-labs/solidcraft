@@ -3,7 +3,7 @@
 //! nothing says a procedure is qualified.
 use crate::symbol_drawing::MIN_DIMENSION_MM;
 use crate::weld::WeldSettings;
-use crate::weld_build::part_size::{at_joint, has_no_wall_behind, outside_diameter, whole};
+use crate::weld_build::part_size::{at_joint, outside_diameter, whole};
 use crate::weld_procedure::{Cover, Limits};
 use solidcraft_kernel::Body;
 
@@ -30,9 +30,6 @@ pub struct Part {
     pub thickness_mm: Option<f64>,
     /// A pipe's outside diameter, mm; `None` for any other part.
     pub outside_diameter_mm: Option<f64>,
-    /// Whether it is known to be no pipe and no hollow section, whose smaller side ISO 9606-1 counts as a diameter
-    /// (Table 7, a).
-    pub plate: bool,
 }
 
 impl Part {
@@ -40,8 +37,7 @@ impl Part {
     /// read with [`Part::at_joint`].
     pub fn of(name: &str, body: &Body, material: Option<&str>) -> Self {
         let (thickness_mm, outside_diameter_mm) = (whole(body), outside_diameter(body));
-        let plate = outside_diameter_mm.is_none() && has_no_wall_behind(body);
-        Self { name: name.to_owned(), material: material.map(str::to_owned), thickness_mm, outside_diameter_mm, plate }
+        Self { name: name.to_owned(), material: material.map(str::to_owned), thickness_mm, outside_diameter_mm }
     }
 
     /// The part, `body`, with its thickness where `weld` joins it: at the weld's picks on it, or, of a

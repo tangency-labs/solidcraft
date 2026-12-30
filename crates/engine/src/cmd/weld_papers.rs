@@ -1,15 +1,12 @@
 //! What the user keeps for their welds (#24180 W38, W72), read for the one weld the Weld panel is
 //! filling in: the procedures that can be picked for it, where it is not as the one it names says, the
-//! fillers, and the welder certificates that cover it. The same comparisons as `weld.procedure.check`,
-//! `weld.library.check` and `weld.library.certificate.check` make for saved welds. Read only.
-use super::weld_certificate::{compared, today};
+//! fillers. The same comparisons as `weld.procedure.check` and `weld.library.check` make for saved welds. Read only.
 use super::weld_cover::{in_design_unit, joined, part_of};
 use super::weld_library::{Library, place, trouble};
 use super::weld_procedure::kept;
 use crate::Session;
 use serde_json::Value;
 use solidcraft_doc::weld::WeldSettings;
-use solidcraft_doc::weld_certificate::WelderCertificate;
 use solidcraft_doc::weld_cover::{Fit, Part, Point, worst};
 use solidcraft_doc::weld_procedure::{Filler, KeptProcedure, WeldProcedure};
 use solidcraft_doc::{Document, ModelState};
@@ -37,26 +34,6 @@ impl ProcedureOffer {
     }
 }
 
-/// A welder's certificate against the weld. The welder is told by identity, never by name.
-#[derive(Clone)]
-pub struct CertificateOffer {
-    /// The welder's identity or stamp.
-    pub welder_id: String,
-    /// The certificate's number.
-    pub certificate_no: String,
-    /// The last day it was valid, where that is past.
-    pub expired: Option<String>,
-    /// How the weld stands to what it covers.
-    pub points: Vec<Point>,
-}
-
-impl std::fmt::Debug for CertificateOffer {
-    /// Nothing of it: a problem report prints the open panel, and this is about people.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CertificateOffer").finish_non_exhaustive()
-    }
-}
-
 /// Everything kept, for one weld.
 #[derive(Clone, Debug, Default)]
 pub struct WeldPapers {
@@ -73,8 +50,6 @@ pub struct WeldPapers {
     pub differs: Vec<&'static str>,
     /// The user's own fillers.
     pub fillers: Vec<Filler>,
-    /// The user's own certificates, the valid ones that fit first.
-    pub certificates: Vec<CertificateOffer>,
     /// Why the user's library could not be read.
     pub unread: Option<String>,
 }
@@ -82,7 +57,7 @@ pub struct WeldPapers {
 impl WeldPapers {
     /// Nothing is kept: nothing is to be told.
     pub fn is_empty(&self) -> bool {
-        self.procedures.is_empty() && self.left_out == 0 && self.fillers.is_empty() && self.certificates.is_empty() && self.unread.is_none()
+        self.procedures.is_empty() && self.left_out == 0 && self.fillers.is_empty() && self.unread.is_none()
     }
 
     /// The procedure of this number.
@@ -101,15 +76,13 @@ pub struct WeldPapersPlan {
     library: Option<PathBuf>,
 }
 
-/// Everything the user keeps, for the form in which they enter and change it. No `Debug`: it is about people.
-#[derive(Clone)]
+/// Everything the user keeps, for the form in which they enter and change it.
+#[derive(Clone, Debug)]
 pub struct WeldLibraryHeld {
     /// Their procedures.
     pub procedures: Vec<WeldProcedure>,
     /// Their fillers.
     pub fillers: Vec<Filler>,
-    /// Their welder certificates, names included.
-    pub certificates: Vec<WelderCertificate>,
 }
 
 /// The library at `path`, or why it cannot be read: told in the window, which is seen in pictures, so
@@ -121,8 +94,8 @@ fn shelf(path: &Path) -> Result<Library, String> {
 impl Session {
     /// The user's weld library as its file is now; an empty one until they enter something.
     pub fn weld_library_held(&self) -> Result<WeldLibraryHeld, String> {
-        let Library { procedures, fillers, certificates, .. } = shelf(&place(self).map_err(|e| e.to_string())?)?;
-        Ok(WeldLibraryHeld { procedures, fillers, certificates })
+        let Library { procedures, fillers, .. } = shelf(&place(self).map_err(|e| e.to_string())?)?;
+        Ok(WeldLibraryHeld { procedures, fillers })
     }
 
     /// What kinds of papers the user's library has, cheap enough for every frame.
@@ -182,7 +155,7 @@ impl WeldPapersPlan {
             Err(why) => (Library::default(), Some(why)),
         };
         let (doc, settings) = (&self.doc, &self.settings);
-        let compares = !(doc.weld_procedures.is_empty() && library.procedures.is_empty() && library.certificates.is_empty());
+        let compares = !(doc.weld_procedures.is_empty() && library.procedures.is_empty());
         let parts = if compares { self.parts() } else { Vec::new() };
 
         let points = |own: &KeptProcedure| {
@@ -223,22 +196,7 @@ impl WeldPapersPlan {
             }
         }
 
-        let on = today();
-        let certificates = compared(&library.certificates, settings, &parts, &on).into_iter().map(|(expired, _, own, points)| CertificateOffer {
-            welder_id: own.welder_id,
-            certificate_no: own.certificate_no,
-            expired: own.valid_until.filter(|_| expired),
-            points: in_design_unit(doc, points),
-        });
-        WeldPapers {
-            left_out: all - procedures.len(),
-            procedures,
-            differs,
-            certificates: certificates.collect(),
-            fillers: library.fillers,
-            unread,
-            settings: self.settings.clone(),
-        }
+        WeldPapers { left_out: all - procedures.len(), procedures, differs, fillers: library.fillers, unread, settings: self.settings.clone() }
     }
 }
 

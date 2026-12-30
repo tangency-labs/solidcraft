@@ -4383,53 +4383,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What a welder's certificate says goes into no step, no line of the log and no report, whether the
-    /// command was refused or accepted (#24180 W72).
-    #[test]
-    fn a_report_says_nothing_of_a_welder_s_certificate() {
-        let id = "weld.library.certificate.set";
-        let set =
-            |until: &str| json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-1", "name": "Example Welder", "valid_until": until}});
-        let (mut app, _, _, _) = ticket_app(true, None);
-        // refused before a library is looked for
-        assert!(app.run(id, set("31.01.2028")).is_err());
-        // accepted, as it ends: this computer's own library is left alone
-        app.finish_command(id, &Ok(json!({"certificates": 1})));
-        ticket::step_params(&mut app, id, &set("2028-01-31"));
-        // a file named after a person, which the refusal quotes; and the command mistyped with its fields
-        let (export, file) = ("weld.library.export", "C:/shared/Example Welder.json");
-        app.finish_command(export, &Err(format!("{file}: access denied")));
-        // the user alone is told why, on screen: not the status, which agents read, nor a picture
-        app.home.open = false;
-        let painted = |app: &SolveApp| {
-            let mut module = app.ui_runtime.placement(app, "notices", None).unwrap();
-            let described = serde_json::to_string(&*module).unwrap();
-            assert!(described.contains(solidcraft_engine::private_data::WITHHELD) && !described.contains(file), "{described}");
-            crate::notice_host::tell_reason(app, &mut module);
-            serde_json::to_string(&*module).unwrap()
-        };
-        assert!(painted(&app).contains("Example Welder.json: access denied"), "{}", painted(&app));
-        assert!(!app.status.as_ref().unwrap().0.contains(file));
-        app.shots.queued.push((1, 0.0, 0));
-        assert!(!painted(&app).contains(file), "a picture is asked for");
-        app.shots.queued.clear();
-        ticket::step_params(&mut app, export, &json!({"path": file}));
-        let typo = "weld.libary.papers.set";
-        app.finish_command(typo, &Err(format!("unknown command `{typo}`")));
-        ticket::step_params(&mut app, typo, &json!({"who": "W-07", "no": "C-1", "nme": "Example Welder"}));
-        let draft = draft_for(&app, None, None);
-        let t = ticket::new_ticket(&mut app, &draft, None);
-        let steps = json!(t.evidence.steps).to_string();
-        assert_eq!(steps.matches("params_omitted").count(), 4, "{steps}");
-        let logged = ticket::reason(id, "no certificate C-1 of welder W-07, Example Welder").to_owned()
-            + ticket::reason(export, "C:/shared/Example Welder.json: access denied")
-            + t.evidence.log.join("\n").as_str();
-        for word in ["W-07", "C-1", "Example Welder"] {
-            assert!(!steps.contains(word) && !draft.body.contains(word) && !logged.contains(word), "{word}: {steps} {}", draft.body);
-        }
-        assert_eq!(ticket::reason("solid.box", "no width"), "no width");
-    }
-
     /// "Recent steps" were empty: the report sent no steps at all. Every command the session
     /// ran goes, with its parameters, opens and selections included; a gesture's frames do not.
     #[test]

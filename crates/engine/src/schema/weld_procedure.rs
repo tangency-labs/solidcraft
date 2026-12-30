@@ -57,8 +57,7 @@ pub enum WeldFillerForm {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeldFillerParams {
-    /// Its designation, which a weld takes as its `filler`: e.g. "ISO 14341-A G 3Si1". Its ISO 9606-1 filler group may stand
-    /// behind it ("ER70S-6 FM1"), and is then compared with a welder's certificate.
+    /// Its designation, which a weld takes as its `filler`: e.g. "ISO 14341-A G 3Si1".
     pub designation: String,
     /// rod, wire or covered_electrode.
     #[serde(default, skip_serializing_if = "Option::is_none")]

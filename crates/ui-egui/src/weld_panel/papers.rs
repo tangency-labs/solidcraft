@@ -1,15 +1,14 @@
-//! The user's own weld papers in the panel (#24180 W38, W72): a procedure or a filler picked from them,
-//! where the weld is not as the procedure it names says, what that covers, and the welder certificates
-//! that cover the weld. Nothing is shown to one who has entered none. What is typed is compared; nothing
-//! says that a procedure or a welder is qualified, and nothing here stops a weld.
+//! The user's own weld papers in the panel (#24180 W38): a procedure or a filler picked from them, where the
+//! weld is not as the procedure it names says, and what that covers. Nothing is shown to one who has entered
+//! none. What is typed is compared; nothing says that a procedure is qualified, and nothing here stops a weld.
 use super::*;
-use solidcraft_engine::cmd::weld_papers::{CertificateOffer, ProcedureOffer, WeldPapers};
+use solidcraft_engine::cmd::weld_papers::{ProcedureOffer, WeldPapers};
 use solidcraft_engine::doc::weld::{WeldSettings, WeldTreatment};
 use solidcraft_engine::doc::weld_cover::{Fit, Point, worst};
 use solidcraft_engine::doc::weld_procedure::{Filler, KeptProcedure};
 use std::sync::Arc;
 
-/// The certificates told one by one, and the parts named of one point: more would fill the column.
+/// The parts named of one point: more would fill the column.
 const MOST: usize = 4;
 
 /// The weld papers of one panel.
@@ -22,15 +21,10 @@ pub struct Papers {
     pub(crate) wanted: Option<String>,
     /// The procedure the weld was given here.
     taken: Option<Box<Taken>>,
-    /// The user asked whose certificates they are; asked again in the next panel.
-    whose: bool,
-    /// The window's picture is being taken: whose they are stays out of it. The dialog says it, each frame.
-    pub(crate) pictured: bool,
 }
 
 impl std::fmt::Debug for Papers {
-    /// A problem report prints the open panel: nothing here of the user's own library, nor of the people in it.
-    /// (A picture is thrown away when this text changes before it comes, so `pictured` must not be in it.)
+    /// A problem report prints the open panel: nothing here of the user's own library.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Papers").field("wanted", &self.wanted).finish_non_exhaustive()
     }
@@ -92,12 +86,6 @@ fn called(name: &str) -> &'static str {
         "materials" => tr!("ui.weld.papers.on.material"),
         "thickness_mm" => tr!("ui.weld.papers.on.thickness"),
         "outside_diameter_mm" => tr!("ui.weld.papers.on.diameter"),
-        "progression" => tr!("ui.weld.papers.on.progression"),
-        "backing" => tr!("ui.weld.papers.on.backing"),
-        "filler_group" => tr!("ui.weld.papers.on.filler_group"),
-        "filler_types" => tr!("ui.weld.library.test.type"),
-        "layers" => tr!("ui.weld.library.test.layer"),
-        "multiple_electrodes" => tr!("ui.weld.papers.on.electrodes"),
         "quality" => tr!("ui.weld.papers.on.quality"),
         "filler" => tr!("ui.weld.papers.on.filler"),
         "density" => tr!("ui.weld.papers.on.density"),
@@ -204,45 +192,6 @@ fn fillers(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, fillers: &[Fil
     }
 }
 
-/// How many certificates cover the weld. Whose they are is data about people: listed once the user asks, and
-/// never in a picture of the window, which the Assistant takes unasked and a problem report sends.
-fn certificates(sink: &mut FieldsSink<'_>, asked: &mut bool, pictured: bool, held: &[CertificateOffer]) {
-    if held.is_empty() {
-        return;
-    }
-    let held: Vec<&CertificateOffer> = held.iter().filter(|own| worst(&own.points) != Fit::Outside).collect();
-    if held.is_empty() {
-        render(sink, [Field::hint("papers_no_certificate", tr!("ui.weld.papers.certificate_none"))]);
-        return;
-    }
-    let expired = held.iter().filter(|own| own.expired.is_some()).count();
-    let covers = held.iter().filter(|own| own.expired.is_none() && worst(&own.points) == Fit::Fits).count();
-    let partly = held.len() - expired - covers;
-    let count = tr!("ui.weld.papers.certificates", covers = &covers.to_string(), partly = &partly.to_string(), expired = &expired.to_string());
-    render(sink, [Field::hint("papers_certificates", &count)]);
-    let label = if *asked { tr!("ui.weld.papers.certificate_hide") } else { tr!("ui.weld.papers.certificate_show") };
-    let mut clicked = false;
-    render(sink, [Field::action("papers_whose", label, true, &mut clicked)]);
-    *asked ^= clicked;
-    if !*asked || pictured {
-        return;
-    }
-    let line = |own: &&CertificateOffer| {
-        let who = tr!("ui.weld.papers.certificate", welder = &own.welder_id, number = &own.certificate_no);
-        match (&own.expired, points_said(&own.points, Fit::NotChecked)) {
-            (Some(day), _) => tr!("ui.weld.papers.certificate_expired", who = &who, day = day),
-            (None, Some(what)) => tr!("ui.weld.papers.certificate_partly", who = &who, what = &what),
-            (None, None) => tr!("ui.weld.papers.certificate_covers", who = &who),
-        }
-    };
-    for (n, line) in held.iter().take(MOST).map(line).enumerate() {
-        render(sink, [Field::hint(&format!("papers_certificate_{n}"), &line)]);
-    }
-    if let Some(more) = held.len().checked_sub(MOST).filter(|more| *more > 0) {
-        render(sink, [Field::hint("papers_more_certificates", &tr!("ui.weld.papers.certificate_more", count = &more.to_string()))]);
-    }
-}
-
 impl WeldPanelState {
     /// The papers under the symbol's tail; nothing where nothing is kept.
     pub(crate) fn papers_group(&mut self, host: &mut impl ToolBody) {
@@ -253,8 +202,6 @@ impl WeldPanelState {
             }
             procedures(sink, self, &papers);
             fillers(sink, self, &papers.fillers);
-            let pictured = self.papers.pictured;
-            certificates(sink, &mut self.papers.whose, pictured, &papers.certificates);
         });
     }
 

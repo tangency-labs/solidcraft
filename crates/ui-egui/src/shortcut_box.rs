@@ -179,15 +179,7 @@ pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
 /// Commands that run with no values but answer only in their reply, which picking one from search
 /// shows nowhere: for scripts and agents. In the window Weld Check, the Welds folder's rows and the
 /// Weld panel's library form show what they say.
-const ANSWER_ONLY: &[&str] = &[
-    "weld.library.certificate.check",
-    "weld.library.certificate.list",
-    "weld.library.check",
-    "weld.library.list",
-    "weld.procedure.check",
-    "weld.procedure.list",
-    "weld.status",
-];
+const ANSWER_ONLY: &[&str] = &["weld.library.check", "weld.library.list", "weld.procedure.check", "weld.procedure.list", "weld.status"];
 
 /// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
 /// or starting it does something of its own (a dialog, a tool, the Render workspace's settings,

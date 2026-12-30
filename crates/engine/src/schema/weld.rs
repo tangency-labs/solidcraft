@@ -2788,8 +2788,7 @@ pub struct WeldCreateParams {
     /// Free text for the symbol's tail, one line of at most 256 bytes.
     #[serde(default)]
     pub tail_text: Option<String>,
-    /// Filler metal designation, one line of at most 128 bytes. Its ISO 9606-1 filler group may stand behind it ("ER70S-6
-    /// FM1"), and is then compared with a welder's certificate.
+    /// Filler metal designation, one line of at most 128 bytes.
     #[serde(default)]
     pub filler: Option<String>,
     /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.

@@ -108,7 +108,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("tab.view.list", "lists the window's views"),
     ("tab.window.list", "lists the window's windows"),
     ("view.list", "lists records"),
-    ("weld.library.certificate.list", "lists the weld library's certificates"),
     ("weld.library.list", "lists the weld library"),
     ("weld.procedure.list", "lists records"),
     // The open drawing's records: nothing drawn.

@@ -5,7 +5,6 @@ use super::FILE;
 use crate::Session;
 use crate::schema::output_schema_for;
 use crate::schema::tests::conforms;
-use crate::schema::weld_certificate::*;
 use crate::schema::weld_cover::WeldCoverChecked;
 use crate::schema::weld_library::*;
 use crate::schema::weld_procedure::WeldProcedureApplied;
@@ -159,9 +158,6 @@ fn a_wrong_file_changes_nothing() {
         (json!({"format": "solidcraft-sheet-rules", "version": 1}).to_string(), "not a weld library"),
         (file(4, json!({"machines": []})), "newer SolidCraft"),
         (file(3, json!({"procedures": [good], "origins": {"WPS-1": "Example Shop"}})), "origin of `WPS-1`"),
-        (file(1, json!({"certificates": [certificate("C-1", "135")]})), "version 2"),
-        (file(2, json!({"certificates": [certificate("C-1", "135"), certificate("C-1", "141")]})), "certificate 2 is there twice"),
-        (file(2, json!({"certificates": [{"welder_id": "W-07", "certificate_no": "C-1", "valid_until": "2028-02-30"}]})), "certificate 1"),
         (file(0, json!({})), "version"),
         (file(1, json!({"procedure": []})), "unknown field"),
         (file(1, json!({"procedures": [{"number": "WPS-1", "proces": "135"}]})), "unknown field"),
@@ -219,141 +215,50 @@ fn a_change_says_in_its_schema_that_it_needs_values() {
     }
 }
 
-/// A made-up certificate of the made-up welder W-07: fillets of 3 mm and over in `process`.
-fn certificate(number: &str, process: &str) -> Value {
-    json!({"welder_id": "W-07", "certificate_no": number, "name": "Example Welder",
-        "cover": {"processes": [process], "weld_kinds": ["fillet"], "positions": ["PA", "PB"], "thickness_mm": {"min": 3.0}}})
-}
-
-/// Welds are compared with certificates; an expired one is told; none of it reaches a design.
+/// A library from a build that kept welders' certificates still opens, with its procedures and fillers. Of a certificate
+/// nothing is read, told or written again: SolidCraft keeps no data about people.
 #[test]
-fn a_weld_is_compared_with_welder_certificates_kept_in_the_profile() {
+fn a_library_that_holds_certificates_opens_without_them() {
     let profile = Profile::new("certificates");
     let mut s = profile.session();
-    let check = |s: &mut Session, p: Value| run(s, "weld.library.certificate.check", p, output_schema_for::<WelderCertificateChecked>());
-    // a fillet between a base and a web, both 8 thick
-    let p = crate::tests::tee_weld(&mut s, 0, json!({"process": "135", "position": "PB"}));
-    let id = s.execute("weld.create", &p).unwrap()["id"].clone();
-    let (doc, undo) = (s.doc.to_json(), s.undo.len());
-    assert_eq!(check(&mut s, json!({"on": "2026-01-31"})), json!({"on": "2026-01-31", "welds": []}));
-    assert!(s.execute("weld.library.certificate.delete", &json!({"welder_id": "W-07", "certificate_no": "C-1"})).is_err());
-    assert!(!profile.0.exists(), "nothing is written for one who has entered nothing");
-
-    // the first to enter covers another process, the second ends in January, the third covers the weld
-    let mut ending = certificate("C-2", "135");
-    ending["valid_until"] = json!("2026-01-31");
-    let all = [certificate("C-1", "141"), ending, certificate("C-3", "135")];
-    for (n, own) in all.iter().enumerate() {
-        let held = run(&mut s, "weld.library.certificate.set", json!({"certificate": own}), output_schema_for::<WelderCertificatesHeld>());
-        assert_eq!(held, json!({"certificates": n + 1}));
-    }
-    let list = |s: &mut Session, p: Value| run(s, "weld.library.certificate.list", p, output_schema_for::<WelderCertificates>());
-    // the app's own Assistant, which the user lets read them
-    let assistant = |s: &mut Session, p: Value| crate::private_data::telling(true, || list(s, p));
-    let whole = |listed: &Value| listed["certificates"].as_array().unwrap().iter().map(|row| row["certificate"].clone()).collect::<Vec<_>>();
-    assert_eq!(whole(&assistant(&mut s, json!({"names": true}))), all);
-    let without = assistant(&mut s, json!({}));
-    assert_eq!((&without["names_left_out"], whole(&without).len()), (&json!(3), 3));
-    assert!(without.to_string().contains("W-07") && !without.to_string().contains("Example Welder"), "{without}");
-    // an outside program: the row, what is covered and the last day, whatever it asks for
-    let people = |said: &Value| ["W-07", "C-1", "C-2", "C-3", "Example Welder"].iter().any(|word| said.to_string().contains(word));
-    for p in [json!({}), json!({"names": true})] {
-        let outside = list(&mut s, p);
-        assert_eq!(outside["certificates"][1], json!({"row": 2, "cover": all[1]["cover"], "valid_until": "2026-01-31"}));
-        assert_eq!((&outside["personal_details_left_out"], &outside["names_left_out"]), (&json!(true), &Value::Null));
-        assert!(!people(&outside), "{outside}");
-    }
-    // by the rows of the list
-    let told = |checked: &Value| {
-        let of = checked["welds"][0]["certificates"].as_array().unwrap().iter();
-        of.map(|c| (c["row"].as_u64().unwrap(), c["expired"] == true, c["fit"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
+    let filler = json!({"designation": "ISO 14341-A G 3Si1"});
+    let certificate = json!({"welder_id": "W-07", "certificate_no": "C-1", "name": "Example Welder", "cover": {"processes": ["135"]},
+        "valid_until": "2028-01-31"});
+    let file = |certificates: Value| {
+        json!({"format": "solidcraft-weld-library", "version": 3, "procedures": [wps("135")], "fillers": [filler],
+            "certificates": certificates, "origins": {"WPS-017": "0123456789abcdef0123456789abcdef"}})
+        .to_string()
     };
-    let row = |row: u64, expired: bool, fit: &str| (row, expired, fit.to_owned());
-    // valid on its last day, not on the next
-    let checked = check(&mut s, json!({"ids": [id], "on": "2026-01-31"}));
-    assert_eq!(told(&checked), [row(2, false, "fits"), row(3, false, "fits"), row(1, false, "outside")]);
-    assert!(checked["personal_details_left_out"] == true && !people(&checked), "{checked}");
-    let assisted = crate::private_data::telling(true, || check(&mut s, json!({"on": "2026-01-31"})));
-    assert_eq!((told(&assisted), &assisted["welds"][0]["certificates"][0]["certificate_no"]), (told(&checked), &json!("C-2")));
-    assert!(!assisted.to_string().contains("Example Welder"), "the welder's identity is enough here");
-    let checked = check(&mut s, json!({"on": "2026-02-01"}));
-    assert_eq!(told(&checked), [row(3, false, "fits"), row(1, false, "outside"), row(2, true, "fits")]);
-    assert_eq!(check(&mut s, json!({}))["on"].as_str().unwrap().len(), 10, "today");
-    assert_eq!((s.doc.to_json(), s.undo.len()), (doc, undo), "never in the design");
+    let people = |text: &str| ["certificate", "W-07", "C-1", "Example Welder"].iter().any(|word| text.contains(word));
 
-    for (id, wrong) in [
-        ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07"}})),
-        ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-1", "valid_until": "soon"}})),
-        ("weld.library.certificate.delete", json!({"welder_id": "W-08", "certificate_no": "C-1"})),
-        ("weld.library.certificate.check", json!({"on": "2026-02-30"})),
-    ] {
-        assert!(s.execute(id, &wrong).is_err(), "{id} {wrong}");
-    }
+    std::fs::create_dir_all(&profile.0).unwrap();
+    std::fs::write(profile.file(), file(json!([certificate]))).unwrap();
+    let held = listed(&mut s);
+    assert_eq!((&held["procedures"][0]["procedure"], &held["fillers"]), (&wps("135"), &json!([filler])));
+    let exported = s.execute("weld.library.export", &json!({})).unwrap();
+    assert_eq!((&exported["procedures"], &exported["fillers"]), (&json!(1), &json!(1)));
+    assert!(!people(&held.to_string()) && !people(&exported.to_string()), "{held} {exported}");
+    // gone from the file with the next change to it, and what else it held stays
+    s.execute("weld.library.set", &json!({"filler": {"designation": "ISO 636-A W 3Si1"}})).unwrap();
+    let kept = std::fs::read_to_string(profile.file()).unwrap();
+    assert!(!people(&kept) && kept.contains("0123456789abcdef0123456789abcdef"), "{kept}");
+    assert_eq!(listed(&mut s)["fillers"].as_array().map(Vec::len), Some(2));
 
-    // no refusal repeats what was given, whoever checks the parameters
-    let own = json!({"welder_id": "W-07", "name": "Example Welder"});
-    let cut = json!({"format": "solidcraft-weld-library", "version": 2, "certificates": [own]}).to_string();
-    let mut in_a_batch = 0;
-    for level in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
-        s.param_check = level;
-        for (id, wrong) in [
-            ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-9", "Example Welder": 1}})),
-            ("weld.library.certificate.set", json!({"certificate": "Example Welder, W-07, C-9"})),
-            (
-                "weld.library.certificate.set",
-                json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-9", "multiple_electrodes": "Example Welder"}}),
-            ),
-            ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07", "certificate_no": "C-9", "valid_until": "Example Welder"}})),
-            ("weld.library.certificate.set", json!({"certificate": {"welder_id": "W-07 ", "certificate_no": "C-9"}})),
-            ("weld.library.certificate.delete", json!({"welder_id": "W-07", "certificate_no": "C-9"})),
-            ("weld.library.certificate.check", json!({"on": "C-9"})),
-            ("weld.library.import", json!({"text": cut})),
-            ("weld.library.import", json!({"text": cut.replace("\"W-07\"", "[\"W-07\"]")})),
-            ("weld.library.import", json!({"text": cut.replace("\"name\"", "\"certificate_no\": \"C-9\", \"multiple_electrodes\"")})),
-        ] {
-            let refused = s.execute(id, &wrong).unwrap_err().to_string();
-            assert!(!["W-07", "C-9", "Example Welder"].iter().any(|word| refused.contains(word)), "{id}: {refused}");
-            // nor a batch, which looks at its steps before the first runs
-            let steps = [json!({"command": id, "params": wrong})];
-            if let Some(refusal) = crate::batch_preflight::check(&steps, crate::schema::ParamCheck::Strict, &[]) {
-                assert_eq!(refusal.error, crate::params::bad(id, crate::private_data::UNREAD).to_string());
-                in_a_batch += 1;
-            }
-        }
-    }
-    // the field that is none, the text for a record, the text for true or false: at both levels
-    assert!(in_a_batch >= 6, "{in_a_batch}");
-    s.param_check = crate::schema::ParamCheck::Off;
-
-    // shared only when asked for
-    let export = |s: &mut Session, p: Value| run(s, "weld.library.export", p, output_schema_for::<WeldLibraryExported>());
-    let without = export(&mut s, json!({}));
-    let text = without["text"].as_str().unwrap();
-    assert_eq!((&without["certificates_left_out"], text.contains("W-07"), text.contains("\"version\": 1")), (&json!(3), false, true));
-    // an outside program gets none, and no file is begun
-    let file = profile.0.join("shared.json");
-    for p in [json!({"certificates": true}), json!({"certificates": true, "path": file})] {
-        let refused = s.execute("weld.library.export", &p).unwrap_err().to_string();
-        assert!(refused.contains("no outside program is given") && !file.exists(), "{refused}");
-    }
-    let with = crate::private_data::telling(true, || export(&mut s, json!({"certificates": true})));
-    assert_eq!((&with["certificates"], with["text"].as_str().unwrap().contains("\"version\": 2")), (&json!(3), true));
+    // a shared file with them is taken in the same way, whatever stands there
     let theirs = Profile::new("certificates-shared");
     let mut b = theirs.session();
-    let imported = run(&mut b, "weld.library.import", json!({"text": with["text"]}), output_schema_for::<WeldLibraryImported>());
-    assert_eq!(imported["added"], json!(["certificate 1", "certificate 2", "certificate 3"]), "not whose they are");
-
-    // the last one gone, the file is again one the first version reads
-    for number in ["C-1", "C-2", "C-3"] {
-        s.execute("weld.library.certificate.delete", &json!({"welder_id": "W-07", "certificate_no": number})).unwrap();
+    for certificates in [json!([certificate]), json!("Example Welder")] {
+        let told = b.execute("weld.library.import", &json!({"text": file(certificates)})).unwrap();
+        assert!(!people(&told.to_string()), "{told}");
     }
-    assert!(std::fs::read_to_string(profile.file()).unwrap().contains("\"version\": 1"));
+    assert_eq!(listed(&mut b)["procedures"][0]["procedure"], wps("135"));
+    assert!(!people(&std::fs::read_to_string(theirs.file()).unwrap()));
 }
 
 /// The library is the user's, not the design's: a plugin reaches it only with the `app` permission.
 #[test]
 fn a_plugin_needs_leave_for_the_library() {
-    let ids: Vec<&str> = super::COMMANDS.iter().chain(super::super::weld_certificate::COMMANDS).map(|c| c.id).collect();
-    assert_eq!(ids.len(), 11);
+    let ids: Vec<&str> = super::COMMANDS.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 7);
     assert!(ids.iter().all(|id| crate::plugin::command_group(id) == Some("app")), "{ids:?}");
 }

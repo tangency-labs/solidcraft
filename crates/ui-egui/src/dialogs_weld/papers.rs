@@ -22,23 +22,16 @@ pub(super) struct Reading {
 }
 
 impl std::fmt::Debug for Reading {
-    /// Nothing of it: a problem report prints the open dialog, and what was read holds data about people.
+    /// Nothing of it: a problem report prints the open dialog, and what was read is the user's own.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Reading").finish_non_exhaustive()
     }
-}
-
-/// Whether a picture of the window is asked for, by the Assistant, a problem report or a markup, and has not
-/// come yet. Each comes from [`SolveApp::shots`] and shows a frame drawn after it was asked for.
-fn pictured(app: &SolveApp) -> bool {
-    !app.shots.queued.is_empty() || !app.shots.pending.is_empty() || crate::issue_report::pending(app) || crate::review_pins::pending(app)
 }
 
 /// Keep the panel's papers those of the weld it describes, and give it the procedure picked. Whether to
 /// look again soon.
 pub(super) fn read(app: &SolveApp, d: &mut Dialog) -> bool {
     let Kind::Weld(state) = &mut d.kind else { return false };
-    state.panel.papers.pictured = pictured(app);
     let library = *state.papers.library.get_or_insert_with(|| app.session.keeps_weld_library());
     if !library && app.session.doc.weld_procedures.is_empty() {
         state.panel.papers.offered = None;

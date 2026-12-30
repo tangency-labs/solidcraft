@@ -177,7 +177,8 @@ fn a_hollow_section_is_not_taken_for_a_plate_w72() {
         ("an HEB 200", beam, true),
         ("a channel", less(&block([0.0, 0.0, 0.0], [100.0, 300.0, 60.0]), &block([6.0, -10.0, 6.0], [110.0, 310.0, 54.0])), true),
     ] {
-        assert_eq!(Part::of("Part", &body, None).plate, plate, "{what}");
+        let read = outside_diameter(&body).is_none() && crate::weld_build::part_size::has_no_wall_behind(&body);
+        assert_eq!(read, plate, "{what}");
     }
 }
 

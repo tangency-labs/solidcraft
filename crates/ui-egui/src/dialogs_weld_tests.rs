@@ -1897,7 +1897,7 @@ fn refusals_that_name_a_part_are_told_in_the_user_s_language_h117() {
     }
 }
 
-/// H117: what the commands behind the weld dialogs refuse (Weld-on Parts, library, certificates, import, export) is told in every
+/// H117: what the commands behind the weld dialogs refuse (Weld-on Parts, library, import, export) is told in every
 /// language it has, each text as itself; without the command's name, with a reason inside another; another command's is left alone.
 #[test]
 fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
@@ -1908,8 +1908,8 @@ fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
     assert_eq!(said::refused(&format!("invalid parameters for `weld.part.place`: {hole}"), german).as_deref(), Some(shown));
     assert_eq!(said::refused(&format!("invalid parameters for `weld.part.place`: {hole}"), english), None);
     assert_eq!(said::refused(&format!("invalid parameters for `solid.box`: {hole}"), german), None);
-    let file = "invalid parameters for `weld.library.import`: nothing was imported: certificate 2 is there twice";
-    assert_eq!(said::refused(file, german).as_deref(), Some("nichts wurde importiert: die Bescheinigung 2 ist doppelt vorhanden"));
+    let file = "invalid parameters for `weld.library.import`: nothing was imported: procedure `WPS-1` is there twice";
+    assert_eq!(said::refused(file, german).as_deref(), Some("nichts wurde importiert: die Anweisung `WPS-1` ist doppelt vorhanden"));
     let library = "your weld library weld-library.json: another SolidCraft is changing it now; try again";
     assert_eq!(
         said::refused(library, german).as_deref(),
@@ -1921,7 +1921,7 @@ fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
             texts.push((id.to_owned(), text.to_owned()));
         }
     });
-    assert_eq!(texts.len(), 104);
+    assert_eq!(texts.len(), 100);
     for (id, text) in &texts {
         let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
         let values: Vec<(&str, &str)> = names.map(|name| (name, "1.5 mm")).collect();

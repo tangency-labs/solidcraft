@@ -3734,12 +3734,7 @@ impl SolveApp {
                 self.session.echo(msg.clone());
                 match try_folder {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
-                    None => {
-                        self.set_status(msg, true);
-                        if solidcraft_engine::private_data::command(id) {
-                            self.notice_frame.reason = Some(i18n::tr_diagnostic(&whole_error(id, e)));
-                        }
-                    }
+                    None => self.set_status(msg, true),
                 }
             }
         }
@@ -5873,7 +5868,6 @@ impl SolveApp {
     /// the text with [`i18n::tr_diagnostic`] before building it.
     pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
         self.notice_frame.status_revision = self.notice_frame.status_revision.wrapping_add(1);
-        self.notice_frame.reason = None;
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new
@@ -8516,18 +8510,10 @@ pub fn display_user_path(path: &str) -> &str {
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
 /// A panel or layout command's structured error reads as a sentence, not as its JSON (#31020).
-/// Of a command about people without the reason: a report holds the messages, and an agent reads the
-/// status. The user is told it on screen alone (`notice_host`).
 pub fn friendly_error(id: &str, e: &str) -> String {
     if let Some(message) = panel_runtime::panel_command_message(id, e) {
         return message;
     }
-
-    whole_error(id, issue_report::ticket::reason(id, e))
-}
-
-/// [`friendly_error`] with the reason, whatever the command is about.
-fn whole_error(id: &str, e: &str) -> String {
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);

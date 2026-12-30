@@ -1518,14 +1518,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Section::Export => "home.export_hint",
             })
             .into(),
-        error: error_shown(app).map(|message| {
+        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
             if let Some(text) = crate::prefs::import_limit_notice(app) {
                 start_page::PageError {
                     message: text.into(),
                     action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)),
                 }
             } else {
-                start_page::PageError { message: message.into(), action: None }
+                start_page::PageError { message: message.as_str().into(), action: None }
             }
         }),
         body: match app.home.section {
@@ -1543,12 +1543,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let t = solidcraft_theme::Tokens::get();
         let _ = crate::usage_stats::notice_toast(app, ui, ui.max_rect().shrink(t.space_16));
     }
-}
-
-/// What went wrong last: of a command about people with the reason, which the status itself leaves out.
-fn error_shown(app: &SolveApp) -> Option<&str> {
-    let (message, ..) = app.status.as_ref().filter(|(_, _, error)| *error)?;
-    Some(crate::notice_host::reason_shown(app).unwrap_or(message))
 }
 
 /// SolidCraft's rail: Start, New, Open, Recover; the design's own entries; the app's.
@@ -3622,31 +3616,6 @@ mod tests {
         assert!(!app.home.open);
         assert_eq!(app.session.doc.name, "Sample Plate");
         assert!(!app.session.is_dirty());
-    }
-
-    /// Why a command about people failed is on Home for the user to read; not in the status, which agents read, and not
-    /// while a picture of the window is asked for.
-    #[test]
-    fn home_tells_the_user_alone_why_a_command_about_people_failed() {
-        let mut app = SolveApp::new(Session::default(), Default::default());
-        // (a folder that is not there: nothing is written)
-        let none = std::env::temp_dir().join(format!("solidcraft-home-certificates-{}", std::process::id()));
-        app.session.plugin_state.user.user_settings_dir = Some(none);
-        let gone = serde_json::json!({"welder_id": "W-07", "certificate_no": "C-1"});
-        assert!(app.run("weld.library.certificate.delete", gone).is_err());
-        let status = app.status.clone().unwrap().0;
-        assert!(!status.contains("no certificate of that number"), "{status}");
-        let shown = error_shown(&app).unwrap();
-        assert!(shown.contains("no certificate of that number"), "{shown}");
-
-        app.shots.queued.push((1, 0.0, 0));
-        assert_eq!(error_shown(&app), Some(status.as_str()));
-        app.shots.queued.clear();
-        // the next message is told as it is
-        app.set_status("Another trouble", true);
-        assert_eq!(error_shown(&app), Some("Another trouble"));
-        app.set_status("Saved", false);
-        assert_eq!(error_shown(&app), None);
     }
 
     /// The gear, Ctrl+, and Home's own links open Preferences over Home, not after leaving it.

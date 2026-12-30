@@ -643,14 +643,10 @@ each agent can have its own setting in its row.
   importing, starting a new design, any command given a file name, and undoing past the start of
   your message still ask.
 - **Allow everything:** nothing asks. The page warns you: the agent can then save, overwrite and
-  replace your design. If you keep [welder certificates](weld-tool.md) in your weld library, it can also
-  read, change, delete and export those without asking, and a change or deletion cannot be undone:
-  **welder names and certificate numbers are then sent over the internet to the company that runs the AI,
-  unless the AI runs on your own computer.** In the other two modes it asks before each of these commands.
+  replace your design.
 
 **Always allow** remembers that command for that agent. The page lists what you allowed this way,
-per agent, with **Reset**. For an export of the weld library without its welder certificates, or a list of
-them without names, it does not cover one with them: that is asked, and remembered, on its own.
+per agent, with **Reset**.
 
 Installed plugins are tools too (`<plugin>.<entry>`, see [Plugins as tools for
 agents](plugins.md#plugins-as-tools-for-agents)). A call to one always waits for **Allow** or

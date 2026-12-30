@@ -30,9 +30,9 @@ fn a_weld_not_yet_placed_is_offered_what_covers_it() {
     assert!(!s.keeps_weld_library() && read(&s, &p).is_empty() && !folder.0.exists());
     let has = |s: &Session| {
         let kinds = s.weld_library_kinds();
-        (kinds.procedures, kinds.fillers, kinds.certificates)
+        (kinds.procedures, kinds.fillers)
     };
-    assert_eq!(has(&s), (false, false, false));
+    assert_eq!(has(&s), (false, false));
 
     let covers = |number: &str, min: f64, max: f64| {
         let thickness = json!({"min": min, "max": max});
@@ -42,27 +42,15 @@ fn a_weld_not_yet_placed_is_offered_what_covers_it() {
     s.execute("weld.library.set", &json!({"procedure": covers("BOTH", 3.0, 12.0)})).unwrap();
     s.execute("weld.procedure.set", &json!({"procedure": covers("BOTH", 3.0, 10.0)})).unwrap();
     s.execute("weld.procedure.set", &json!({"procedure": covers("HERE", 3.0, 12.0)})).unwrap();
-    for (welder, until) in [("W-08", "2000-01-31"), ("W-07", "9999-12-31")] {
-        let certificate = json!({"welder_id": welder, "certificate_no": "1", "name": "Example Welder", "valid_until": until});
-        s.execute("weld.library.certificate.set", &json!({"certificate": certificate})).unwrap();
-    }
     let undo = s.undo.len();
     let papers = read(&s, &p);
     assert!(s.keeps_weld_library());
     // the menu sees what was entered since it looked first, and what is there when the file has not changed
-    assert_eq!([has(&s), has(&s)], [(true, false, true); 2]);
+    assert_eq!([has(&s), has(&s)], [(true, false); 2]);
     // 8 mm is not in 1 to 5
     assert_eq!((numbers(&papers), papers.left_out), (vec!["BOTH", "HERE"], 1));
     let both = papers.procedure("BOTH").unwrap();
     assert_eq!(both.own.procedure.cover.thickness_mm.unwrap().max, Some(10.0), "the design's own, not the library's of that number");
-    let certificates: Vec<_> = papers.certificates.iter().map(|c| (c.welder_id.as_str(), c.expired.as_deref())).collect();
-    assert_eq!(certificates, [("W-07", None), ("W-08", Some("2000-01-31"))]);
-    // and no text made of either holds the welder
-    let library = Library::load(&folder.0.join("weld-library.json")).ok();
-    assert!(library.as_ref().is_some_and(|library| library.certificates.len() == 2));
-    let text = format!("{papers:#?} {library:#?}");
-    assert!(!["W-07", "W-08", "Example Welder", "2000-01-31"].iter().any(|own| text.contains(own)), "{text}");
-
     // a weld in another process is offered them all the same: the one picked gives it its own
     p["process"] = json!("141");
     assert_eq!((numbers(&read(&s, &p)), read(&s, &p).left_out), (vec!["BOTH", "HERE"], 1));

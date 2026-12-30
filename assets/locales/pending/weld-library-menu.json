@@ -1,55 +1,25 @@
 {
   "en": {
-    "ui.weld.library.export": "Export with Certificates...",
-    "ui.weld.library.export.hint": "Writes your saved library with every certificate, names and numbers too, to a file you pick. What is typed here and not saved yet is not in it.",
-    "ui.weld.library.exported": "The library was written with its certificates.",
-    "ui.weld.library.menu.certificates": "Welder Certificates",
-    "ui.weld.library.menu.papers": "Weld Procedures and Fillers",
-    "ui.weld.library.not_exported": "The library could not be written."
+    "ui.weld.library.menu.papers": "Weld Procedures and Fillers"
   },
   "ar": {
     "ui.weld.data.asked": "المطلوب",
-    "ui.weld.library.export": "تصدير مع الشهادات...",
-    "ui.weld.library.export.hint": "يكتب مكتبتك المحفوظة مع كل الشهادات، بما فيها الأسماء والأرقام، في ملف تختاره. ما كُتب هنا ولم يُحفظ بعد لا يدخل فيه.",
-    "ui.weld.library.exported": "كُتبت المكتبة مع شهاداتها.",
-    "ui.weld.library.menu.certificates": "شهادات اللحامين",
-    "ui.weld.library.menu.papers": "إجراءات اللحام ومواد الحشو",
-    "ui.weld.library.not_exported": "تعذّرت كتابة المكتبة."
+    "ui.weld.library.menu.papers": "إجراءات اللحام ومواد الحشو"
   },
   "he": {
     "ui.weld.data.asked": "נדרש",
-    "ui.weld.library.export": "ייצוא עם תעודות...",
-    "ui.weld.library.export.hint": "כותב את הספרייה השמורה עם כל התעודות, כולל שמות ומספרים, לקובץ שתבחר. מה שהוקלד כאן וטרם נשמר אינו נכלל.",
-    "ui.weld.library.exported": "הספרייה נכתבה עם התעודות.",
-    "ui.weld.library.menu.certificates": "תעודות רתכים",
-    "ui.weld.library.menu.papers": "נוהלי ריתוך וחומרי מילוי",
-    "ui.weld.library.not_exported": "לא ניתן היה לכתוב את הספרייה."
+    "ui.weld.library.menu.papers": "נוהלי ריתוך וחומרי מילוי"
   },
   "ja": {
     "ui.weld.data.asked": "要求",
-    "ui.weld.library.export": "証明書を含めてエクスポート...",
-    "ui.weld.library.export.hint": "保存済みのライブラリを、氏名や番号を含むすべての証明書とともに、選んだファイルに書き出します。ここに入力してまだ保存していない内容は含まれません。",
-    "ui.weld.library.exported": "ライブラリを証明書とともに書き出しました。",
-    "ui.weld.library.menu.certificates": "溶接技能者証明書",
-    "ui.weld.library.menu.papers": "溶接施工要領と溶加材",
-    "ui.weld.library.not_exported": "ライブラリを書き出せませんでした。"
+    "ui.weld.library.menu.papers": "溶接施工要領と溶加材"
   },
   "vi": {
     "ui.weld.data.asked": "Được yêu cầu",
-    "ui.weld.library.export": "Xuất kèm chứng chỉ...",
-    "ui.weld.library.export.hint": "Ghi thư viện đã lưu cùng mọi chứng chỉ, kể cả tên và số, vào tệp bạn chọn. Nội dung nhập ở đây mà chưa lưu sẽ không có trong tệp.",
-    "ui.weld.library.exported": "Đã ghi thư viện cùng các chứng chỉ.",
-    "ui.weld.library.menu.certificates": "Chứng chỉ thợ hàn",
-    "ui.weld.library.menu.papers": "Quy trình hàn và vật liệu hàn",
-    "ui.weld.library.not_exported": "Không thể ghi thư viện."
+    "ui.weld.library.menu.papers": "Quy trình hàn và vật liệu hàn"
   },
   "zh": {
     "ui.weld.data.asked": "要求",
-    "ui.weld.library.export": "连同证书导出...",
-    "ui.weld.library.export.hint": "将已保存的库连同所有证书（包括姓名和编号）写入您选择的文件。此处已输入但尚未保存的内容不包含在内。",
-    "ui.weld.library.exported": "已连同证书写出库。",
-    "ui.weld.library.menu.certificates": "焊工证书",
-    "ui.weld.library.menu.papers": "焊接工艺规程和填充材料",
-    "ui.weld.library.not_exported": "无法写出库。"
+    "ui.weld.library.menu.papers": "焊接工艺规程和填充材料"
   }
 }

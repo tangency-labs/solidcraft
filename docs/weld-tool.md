@@ -319,57 +319,14 @@ weld does not say, or that only you can tell: the same process number in another
 that is not listed by its name and may be of the group covered. A part's material is the one you gave it.
 Nothing is changed, and a weld outside its procedure is never refused.
 
-Your library can hold welder certificates too, once you enter one: search for **Enter Welder
-Certificate**, a form as the one above, or use `weld.library.certificate.set`. For a test to ISO 9606-1
-(BS EN ISO 9606-1:2017) the form can propose what it covers: open **Test piece**, enter the weld, process, plate or
-pipe, thickness, diameter, position and filler group, and click **Propose the range**. Each value is told with
-its table. Hold them against the certificate, which counts, and change what differs. A test without filler
-(142, or 311 with no filler group) covers only its own material group (5.6): enter that under **Material
-group** first. A butt weld from 12 mm counts only if it was welded in at least 3 layers (Table 6). Not worked
-out: the filler's covering or core, backing, single or multi-layer, branches under 60°, leftward or rightward
-welding in 311 (5.9), and tests of a butt with a fillet weld or in several processes. The commands are
-`weld.library.certificate.set`,
-`.list` and `.delete`. The fields are the variables of AWS D1.1/D1.1M:2025 Table 6.13, the ranges as the
-certificate prints them. `weld.library.certificate.check` compares welds with them, as
-`weld.library.check` does with procedures, and says which certificates have expired on a day (`on`,
-today in UTC when left out): `valid_until` is the last day a certificate is valid. What a weld does not
-hold (progression, backing, filler group, multiple electrodes) is told as `not_checked`. Nothing is
-blocked, and the app never says a welder is qualified. Once your library holds a certificate, or a procedure or
-filler, the Welds folder's right-click menu has **Welder Certificates**, or **Weld Procedures and Fillers**.
-**Export with Certificates** in the certificate's form writes the saved library, certificates too, to a file
-you pick; no outside program can ask for that. What a certificate says, and the name of a file you
-export your library to, is never written by SolidCraft to the crash journal, the log or a problem report. A
-plugin's own error message is written there as the plugin words it. When one of these commands fails, the
-reason is shown on your screen only.
-
-The Assistant asks before it reads, changes, deletes or exports a certificate, for what it reads goes to the
-company that runs the AI. **Always allow** for an export without certificates does not cover one with them.
-**With the permission Allow everything it does not ask: it can read, change, delete and export certificates,
-a change or deletion cannot be undone, and welder names and certificate numbers are then sent over the
-internet to the company that runs the AI, unless the AI runs on your own computer.** What it was allowed to read stands in its chat, which SolidCraft writes to disk only
-when you export the conversation; an agent program may keep files of its own. For the
-Assistant `.list` leaves names and notes out and says how many (`names_left_out`) unless it is called with
-`names: true`.
-
-**An outside program is never told whose a certificate is:** an MCP client, a script, the command line, a
-plugin. It gets of each certificate its row, what it covers and the day it is valid until, also with
-`names: true`, and the answer says that the rest is left out (`personal_details_left_out`). The row is the
-certificate's place in your library, the same in `.list` and `.check`; deleting one moves those after it up.
-`weld.library.export` with `certificates: true` is refused to such a program. It can enter a certificate, and
-the answer does not repeat it. Once the Assistant's chat has touched certificates, such a program
-gets the chat's state but none of its messages (`assistant_read`, `assistant_wait`), and a picture of the
-window leaves the chat out, until you start a new chat. In the window you still see all of it.
+Once your library holds a procedure or filler, the Welds folder's right-click menu has **Weld Procedures and
+Fillers**. The library keeps no certificates of welders, for they are data about people.
 
 A procedure's note, manufacturer and WPQR number and a weld's label or tail
 go with the design, so name nobody there.
 
-Certificates stay in your user profile, never in a
-design, and are left out of an exported library unless you ask for them (`certificates: true`).
-
 Once the design or your library holds any of these, the Weld panel shows them under the symbol's tail:
-the procedures that cover the weld, to pick one, your fillers, and how many certificates cover it.
-"Show the welders" lists them by the welder's identity until the panel closes. A picture SolidCraft takes of its
-window, for the Assistant, a problem report or a markup, never shows them. The
+the procedures that cover the weld, to pick one, and your fillers. The
 design takes its copy of the procedure when the weld is saved, in the same undo step. A weld that is not
 as its procedure says reads "Differs from WPS-017" at the top of the panel, with Apply. That is the
 design's own procedure, or the one it was copied from, once you have changed that in your library. Where
