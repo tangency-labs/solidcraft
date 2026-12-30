@@ -7,7 +7,7 @@ use crate::lineage::{Lineage, Operand};
 use crate::sheet;
 use crate::{EmbossFace, RibEndMode};
 use cad_geom::det::DetMath;
-use cad_geom::extrude::WallSection;
+use cad_geom::extrude::{WallSection, point_on_polyline, wall_faces_back, wall_probe_stride, wall_samples};
 use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
@@ -154,6 +154,7 @@ pub(super) fn eval(
             // nothing. Join and Cut are monotone: the material added (or removed) is
             // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let (names, plane): (Vec<String>, _) = (st.bodies.iter().map(|b| b.name.clone()).collect(), ss.plane);
             let named: Vec<(String, Body)> = if *deboss { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() } else { Vec::new() };
             // Each tool's caps: the floor at its far end, and the near one, which stays only where the
             // sketch lies inside the material (a ceiling: the cut is closed there, not through).
@@ -185,6 +186,20 @@ pub(super) fn eval(
                     warning,
                     format!("the {what} changed nothing; check where its profile lies, which side of the face the sketch is on, and the depth"),
                 );
+            } else if !*deboss {
+                // Raised flat where it runs off the flat face over a round beside it (#21420).
+                for (old, name) in before.iter().zip(&names) {
+                    let untouched = st.body(name).is_some_and(|b| old.same(&b.body));
+                    // Only a note: a body it cannot be read from gets none.
+                    if !untouched && solidcraft_feature_plastic::emboss::stands_off_round(old, &plane, &regions).unwrap_or(false) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "part of the emboss stands off `{name}`: its profile runs past the edge of the flat face, over the round beside it"
+                            ),
+                        );
+                    }
+                }
             } else if let Some(floors) = floors {
                 for (name, old) in &named {
                     if st.body(name).is_some_and(|b| old.same(&b.body)) {
@@ -1026,7 +1041,7 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
 /// The curves of a chain as one polyline in sketch coordinates, in the order listed, each run
 /// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
 /// the second and each next one on from where the one before ends.
-fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
+pub(super) fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
     sample_chain(ss, ids, None)
 }
 
@@ -1440,16 +1455,15 @@ fn rib_tool(
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
         Ok(rib_entry(&probes, o, dir, limit, tol)?.filter(|(h, _)| *h <= limit))
     };
-    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let samples = ((len / (t.min(len) * 0.25).max(len / 400.0)).ceil() as usize).clamp(2, 400);
-    let along: Vec<Vec2> = (0..=samples).map(|k| point_on_polyline(&pts, len * k as f64 / samples as f64)).collect();
+    let (len, along) = wall_samples(&pts, t, false);
+    let samples = along.len() - 1;
     // Toward the material: the side of the curve whose points reach a body across the plane
     // (the nearer body when both sides do, the curve's left when they are equally near: a curve
     // drawn down the middle of a tray must not go by the last digit), unless flipped.
     let mut n = chord.perp();
     let probe = |side: Vec2| -> Result<(usize, f64)> {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
-        for q in along.iter().step_by((along.len() / 24).max(1)) {
+        for q in along.iter().step_by(wall_probe_stride(along.len(), false)) {
             if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0)? {
                 reached += 1;
                 nearest = nearest.min(h);
@@ -1458,7 +1472,7 @@ fn rib_tool(
         Ok((reached, nearest))
     };
     let (ahead, behind) = (probe(n)?, probe(n * -1.0)?);
-    if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1 - tol) {
+    if wall_faces_back(false, tol, ahead, behind) {
         n = n * -1.0;
     }
     if flip {
@@ -1973,12 +1987,11 @@ fn rib_tool_normal(
     kept: Option<f64>,
 ) -> Result<(Traced, Option<f64>)> {
     let RibPath { points: pts, sources, adjusted, .. } = path;
-    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let (len, along) = wall_samples(&pts, t, true);
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
     }
-    let samples = ((len / (t * 0.5).max(len / 400.0)).ceil() as usize).clamp(2, 400);
-    let along: Vec<Vec3> = (0..=samples).map(|k| ss.plane.to_world(point_on_polyline(&pts, len * k as f64 / samples as f64))).collect();
+    let along: Vec<Vec3> = along.into_iter().map(|q| ss.plane.to_world(q)).collect();
     let normal = ss.plane.normal();
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let probes: Vec<_> = st.bodies.iter().zip(&meshes).map(|(b, mesh)| RibBodyProbe::new(&b.body, mesh)).collect();
@@ -2035,7 +2048,7 @@ fn rib_tool_normal(
                 let (there, across) = if side > 0.0 { (&front, &back) } else { (&back, &front) };
                 if there.is_empty() && !across.is_empty() { -side } else { side }
             }
-            None if back.len() > front.len() => -1.0,
+            None if wall_faces_back(true, tol, (front.len(), 0.), (back.len(), 0.)) => -1.0,
             None => 1.0,
         };
         let grew = sign;
@@ -2207,19 +2220,6 @@ fn ray_entry(mut cuts: Vec<f64>, tol: f64, inside: impl Fn(f64) -> Result<bool>)
         start = c;
     }
     Ok(None)
-}
-
-/// The point `d` along a polyline.
-fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
-    let mut left = d.max(0.0);
-    for w in pts.windows(2) {
-        let l = w[0].dist(w[1]);
-        if left <= l && l > 0.0 {
-            return w[0].lerp(w[1], left / l);
-        }
-        left -= l;
-    }
-    pts.last().copied().unwrap_or_default()
 }
 
 /// The points of a feature's picked edges: by name first; a name that is gone keeps its point,

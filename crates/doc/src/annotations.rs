@@ -152,9 +152,122 @@ pub struct ModelFrame {
     /// Primary, secondary and tertiary, as many as it has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<DatumReference>,
+    /// Measurement conditions of this requirement, distinct from surface texture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<FlatnessFilter>,
+    /// Results in acquisition order. Editing a frame never rewrites an earlier check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<FlatnessCheck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOwner {
+    Feature,
+    Tolerance,
+}
+
+/// Keep the supplied units. Only compare like quantities, in parameter order.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterParameter {
+    Mm(f64),
+    Um(f64),
+    Count(u32),
+}
+
+impl FilterParameter {
+    const UM_PER_MM: f64 = 1000.0;
+
+    fn in_mm(self) -> Option<f64> {
+        match self {
+            Self::Mm(mm) => Some(mm),
+            Self::Um(um) => Some(um / Self::UM_PER_MM),
+            Self::Count(_) => None,
+        }
+    }
+
+    fn equivalent(self, other: Self) -> bool {
+        match (self, other) {
+            // Validated lengths are finite and positive, so bit distance counts representable
+            // steps. Converting 2.1 µm rounds one step above the literal 0.0021 mm.
+            (Self::Mm(mm), Self::Um(um)) | (Self::Um(um), Self::Mm(mm)) => mm.to_bits().abs_diff((um / Self::UM_PER_MM).to_bits()) <= 1,
+            _ => self == other,
+        }
+    }
+}
+
+/// A declaration about the supplied measurements. The point checker never filters them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatnessFilter {
+    Gaussian { owner: FilterOwner, parameters: Vec<FilterParameter> },
+}
+
+impl FlatnessFilter {
+    fn equivalent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Gaussian { owner, parameters }, Self::Gaussian { owner: other, parameters: values }) => {
+                owner == other && parameters.len() == values.len() && parameters.iter().zip(values).all(|(&x, &y)| x.equivalent(y))
+            }
+        }
+    }
+}
+
+pub fn validate_filters(filters: &[FlatnessFilter]) -> Result<()> {
+    require(filters.len() <= 2, || "at most one filter on the feature and one on the tolerance".into())?;
+    let mut previous = None;
+    for FlatnessFilter::Gaussian { owner, parameters } in filters {
+        require(previous != Some(*owner), || "a filter owner is repeated".into())?;
+        previous = Some(*owner);
+        require(parameters.len() <= 8 && parameters.first().is_some_and(|p| p.in_mm().is_some()), || {
+            "a Gaussian filter starts with a cut-off length and takes at most eight parameters".into()
+        })?;
+        for &p in parameters {
+            let valid = match p {
+                FilterParameter::Count(n) => n > 0,
+                _ => p.in_mm().is_some_and(|mm| mm > 0.0 && mm <= MAX_REAL),
+            };
+            require(valid, || "a filter parameter must be a positive count or a finite positive length within the model limits".into())?;
+        }
+    }
+    Ok(())
+}
+
+/// A saved check describes one flatness requirement on one named face. Display position
+/// and camera changes have no bearing on whether the requirement still matches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatnessCheck {
+    pub face: ModelFace,
+    pub standard: Standard,
+    pub tolerance_mm: f64,
+    pub filters: Vec<FlatnessFilter>,
+    pub points: usize,
+    pub point_uncertainty_mm: f64,
+    pub width_mm: f64,
+    pub fits: bool,
+}
+
+pub const MAX_FLATNESS_CHECKS: usize = 100;
+
+impl FlatnessCheck {
+    pub fn matches_requirement(&self, frame: &ModelFrame, standard: Standard) -> bool {
+        self.standard == standard
+            && frame.characteristic == Characteristic::Flatness
+            && matches!(&frame.controls, ModelControls::Face { face, .. } if face == &self.face)
+            && self.tolerance_mm == frame.zone.value_mm
+            && frame.frame(standard).validate().is_ok()
+            && frame.matches_filters(&self.filters)
+    }
 }
 
 impl ModelFrame {
+    pub fn matches_filters(&self, filters: &[FlatnessFilter]) -> bool {
+        // Each owner occurs at most once. Only the parameters within its declaration are ordered.
+        self.filters.len() == filters.len() && self.filters.iter().all(|a| filters.iter().any(|b| a.equivalent(b)))
+    }
+
     /// The frame as [`gdt`] reads it, in `standard`.
     pub fn frame(&self, standard: Standard) -> gdt::Frame {
         gdt::Frame {
@@ -306,6 +419,9 @@ impl Annotations {
         for plane in &self.planes {
             require(plane.id != 0 && ids.insert(plane.id), || format!("annotation plane {} repeats an id", plane.id))?;
             check_name(&plane.name)?;
+            require(plane.sketch.plane_placement.as_ref().is_none_or(crate::is_placement), || {
+                format!("where the part of annotation plane {} stood is not a placement", plane.id)
+            })?;
             match &plane.on {
                 PlaneSource::Plane { .. } => {}
                 PlaneSource::Face { face, plane: at, offset_mm } => {
@@ -323,6 +439,24 @@ impl Annotations {
                 require(frame.id != 0 && ids.insert(frame.id), || format!("frame {} repeats an id", frame.id))?;
                 check_controls(plane, &frame.controls)?;
                 check_at(frame.at)?;
+                if !frame.filters.is_empty() {
+                    require(frame.characteristic == Characteristic::Flatness && matches!(frame.controls, ModelControls::Face { .. }), || {
+                        "filters require a flatness frame on a face".into()
+                    })?;
+                    validate_filters(&frame.filters)?;
+                }
+                require(frame.checks.len() <= MAX_FLATNESS_CHECKS, || "too many saved flatness checks on one frame".into())?;
+                for check in &frame.checks {
+                    check_face(&check.face)?;
+                    validate_filters(&check.filters)?;
+                    require(
+                        (4..=100_000).contains(&check.points)
+                            && (0.0..=1000.0).contains(&check.point_uncertainty_mm)
+                            && (0.0..=MAX_REAL).contains(&check.width_mm)
+                            && (1e-9..=10_000.0).contains(&check.tolerance_mm),
+                        || "invalid saved flatness check".into(),
+                    )?;
+                }
                 require(frame.datums.len() <= 3, || "a frame names at most three datums".into())?;
                 for datum in &frame.datums {
                     check_letters(&datum.identifier)?;
@@ -433,6 +567,40 @@ impl Document {
             PlaneSource::Plane { plane: at } => self.resolve_plane_in(vals, at, 0, plane.component, Some(st)),
             PlaneSource::Face { plane: at, offset_mm, .. } => Ok(at.offset(*offset_mm)),
         }
+    }
+
+    /// The plane that the sketch of annotation plane `plane` is on, in the frame of the plane's component, which it is
+    /// projected in: [`Self::annotation_plane_frame`], and of a plane on a face, that one as the component had it when
+    /// the plane was put there. It stays so when the part is moved or turned afterwards.
+    pub fn annotation_sketch_plane(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        let frame = self.annotation_plane_frame(vals, st, plane)?;
+        let (PlaneSource::Face { .. }, Some(stood)) = (&plane.on, &plane.sketch.plane_placement) else { return Ok(frame) };
+        crate::mat_inverse(stood)
+            .and_then(|into| crate::map_plane(&into, &frame))
+            .ok_or_else(|| DocError::Invalid(format!("where the part of annotation plane {} stood is not a placement", plane.name)))
+    }
+
+    /// Where component `component` stands in the design as `face`, on it or inside it, is placed: at the placement that
+    /// the face's path goes through, else at its first.
+    pub fn annotated_part_placement(&self, component: u64, face: &ModelFace) -> Result<crate::Mat> {
+        if component == 0 {
+            return Ok(crate::IDENTITY);
+        }
+        let path = if face.path.is_empty() { self.first_path(self.body_component(&face.body, face.origin_feature)) } else { face.path.clone() };
+        let of_component = |id: &u64| self.occurrences.iter().any(|o| o.id == *id && o.component == component);
+        let (stands, placements) = match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
+            Some(path) => (self.placement_frame(path)?, path.len()),
+            None => (self.component_transform(component), self.first_path(component).len()),
+        };
+        // Placements that are each within the tolerance can go beyond it together: saved, it is made exact.
+        crate::exact_placement(&stands)
+            .filter(|_| crate::is_composed_placement(&stands, placements))
+            .ok_or_else(|| DocError::Invalid(format!("component {component} has no valid placement")))
     }
 
     /// Where what `controls` names on `plane` stands with the model now, and the model point its

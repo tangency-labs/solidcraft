@@ -492,7 +492,7 @@ mod weld_tests {
         assert!(((at[0] * at[0] + at[1] * at[1]).sqrt() - 20.0).abs() < 1e-6 && at[2].abs() < 1e-6, "on the rim: {at:?}");
         assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
     }
-    /// WS1 (weld test guide; Alexander 18 Dec): a weld on a sheet is hidden while the sheet is
+    /// WS1 (weld test guide; AlexanderMech 18 Dec): a weld on a sheet is hidden while the sheet is
     /// unfolded flat, says so (not "lost"), is not converted to a body then, and is back after the
     /// refold (weldflathidden).
     #[test]
@@ -652,6 +652,32 @@ mod weld_tests {
         let (low, high) = one_bead(&s);
         assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 30.0).abs() < 1e-3, "{low:?} {high:?}");
     }
+    /// A design saved with a fillet beside a round hole that reaches 0.15 mm under the stem (radius 12 at
+    /// y -15.85, the foot edge on y -4) opens with its weld built, on both sides of the hole and not over
+    /// it.
+    #[test]
+    fn a_saved_fillet_beside_a_hole_that_reaches_a_little_under_the_stem_opens_built() {
+        let mut s = stem_on_plate_welded();
+        s.execute("solid.cylinder", &json!({"base":[0,-15.85,-9],"radius":12,"height":10,"operation":"cut","targets":["Plate"],"name":"hole"}))
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-beside-a-hole-{}.scraft", std::process::id()));
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let r = opened.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let world = opened.world_state().unwrap();
+        let shown = opened.with_weld_beads(world.clone());
+        // one stretch on each side: its toe (4√2 out, so 6.19 from the hole's middle) lies on the plate from
+        // √(12² − 6.19²) = 10.28 beside the hole's middle on
+        let mut ends: Vec<[f64; 2]> =
+            shown.bodies[world.bodies.len()..].iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| [b.min.x, b.max.x]).collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let [[from, left], [right, to]] = ends[..] else { panic!("{ends:?}") };
+        assert!((from - -50.0).abs() < 1e-3 && (to - 50.0).abs() < 1e-3, "{ends:?}");
+        assert!((left - -10.28).abs() < 0.2 && (right - 10.28).abs() < 0.2, "{ends:?}");
+    }
     /// SY21 (weld test guide; his ruling, 18 Dec): the plate made 4 mm thicker under the stem, which
     /// is left sunk into it: the fillet is built where the stem comes out of the plate's new top
     /// (z 4), the overlap told, not refused as parts "4.0 mm apart" (weldsunkweb).
@@ -728,6 +754,48 @@ mod weld_tests {
         assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// W137: a fillet with a throat 4, and 6 with its penetration, is one body with its root. The
+    /// texture lies on its flat face as on the same weld without a root, 100 long and 8 from toe to
+    /// toe (twice the throat), and on its ends, not on the curved root; so too once it is a body.
+    #[test]
+    fn the_root_of_a_deep_fillet_has_no_texture_and_leaves_its_face_s_alone() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","face":"flat","size":{"a":4,"s":6},"picks":{"line":line}})).unwrap();
+        let check = |bead: &solidcraft_doc::ModelBody, s: &Session| {
+            let (mesh, course) = (bead.mesh(), s.weld_course(&bead.name).unwrap());
+            let strips = crate::weld_beads::along(&mesh, &course);
+            let curved: Vec<u32> = (0..bead.body.face_count()).filter(|&f| bead.body.planar_face(f).is_none()).map(|f| f as u32).collect();
+            assert!(!curved.is_empty(), "the root is rounded");
+            assert_eq!(strips.widths.len(), bead.body.face_count() - curved.len());
+            assert!(strips.widths.values().all(|w| (w - 8.0).abs() < 1e-3), "{:?}", strips.widths);
+            assert_eq!(strips.corners.len(), mesh.triangles.len());
+            assert!(strips.corners.iter().zip(&mesh.tri_face).all(|(at, f)| at.is_none() == curved.contains(f)));
+            // along the flat face, the one whose normal lies square to the run
+            let top = (0..bead.body.face_count()).find(|&f| bead.body.face_plane_normal(f).ok().flatten().is_some_and(|n| n.value[0].abs() < 0.5));
+            let on = strips.corners.iter().zip(&mesh.tri_face).filter(|(_, f)| Some(**f as usize) == top);
+            let along: Vec<f32> = on.filter_map(|(at, _)| *at).flatten().map(|[s, _]| s).collect();
+            let (lo, hi) = along.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+            assert!((hi - lo - 100.0).abs() < 1e-2, "{lo} to {hi}");
+        };
+        let shown = s.with_weld_beads(s.world_state().unwrap());
+        assert_eq!(shown.bodies.len(), 3, "the root is no body of its own");
+        check(&shown.bodies[2], &s);
+        s.execute("weld.to_bodies", &json!({})).unwrap();
+        let world = s.world_state().unwrap();
+        check(&world.bodies[2], &s);
+    }
+
     /// A weld's density goes with its bodies: weld metal mass = volume × density. A flat fillet of
     /// throat a has the section a² (a right triangle of legs a√2), so a 3 mm fillet along the
     /// 40 mm joint is 360 mm³ on each side: 2.826 g at 7850 kg/m³, 0.972 g at 2700 kg/m³.
@@ -1258,6 +1326,139 @@ mod weld_tests {
         edited["replace"] = json!(999_999);
         assert!(s.execute("weld.create", &edited).is_err());
         assert_eq!(s.doc, before);
+    }
+    #[test]
+    fn an_undone_weld_edit_draws_the_beads_it_had_w206() {
+        let mut s = Session::default();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+        let id = s.execute("weld.create", &first).unwrap()["id"].clone();
+        // the web is 40 long: a flat fillet of throat a fills a² x 40, between two legs, its face
+        // and two ends
+        let bead = |s: &Session, a: f64| {
+            let beads = s.weld_beads();
+            assert_eq!(beads.len(), 1);
+            let body = beads[0].body.clone();
+            let volume = body.volume_at(1e-9).unwrap();
+            assert!((volume - a * a * 40.0).abs() < 1e-3 && body.face_count() == 5 && !body.is_mesh(), "a{a}: {volume}");
+            body
+        };
+        let a3 = bead(&s, 3.0);
+        let mut edited = first.clone();
+        (edited["size"], edited["replace"]) = (json!({"a":5}), id.clone());
+        s.execute("weld.create", &edited).unwrap();
+        let a5 = bead(&s, 5.0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(bead(&s, 3.0).same_shape(&a3), "undone: not built again");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(bead(&s, 5.0).same_shape(&a5), "redone: not built again");
+    }
+    #[test]
+    fn welds_built_side_by_side_are_the_ones_built_alone_w206() {
+        let mut s = Session::default();
+        let throats = [2.0, 3.0, 4.0, 5.0];
+        for (n, a) in (0_u32..).zip(throats) {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({"face":"flat","size":{"a":a}}));
+            s.execute("weld.create", &weld).unwrap();
+        }
+        // on webs 40 long: a² x 40 and five faces each, in the order of the design's welds
+        let check = |beads: &[solidcraft_doc::ModelBody]| {
+            assert_eq!(beads.len(), throats.len());
+            for (n, (bead, a)) in (1..).zip(beads.iter().zip(throats)) {
+                assert_eq!(bead.name, format!("W{n} fillet 1"));
+                let volume = bead.body.volume_at(1e-9).unwrap();
+                assert!((volume - a * a * 40.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh(), "a{a}: {volume}");
+            }
+        };
+        check(&s.weld_beads());
+        *s.weld_beads.lock().unwrap() = Default::default();
+        check(&s.weld_beads());
+        // and in the background, as an opened design's: the window thread has nothing left to mesh
+        *s.weld_beads.lock().unwrap() = Default::default();
+        let world = s.world_state().unwrap();
+        let _ = s.with_weld_beads_soon(world.clone());
+        for _ in 0..12_000 {
+            if !s.weld_beads_building() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let shown = s.with_weld_beads_soon(world.clone());
+        let beads = &shown.bodies[world.bodies.len()..];
+        assert!(beads.iter().all(solidcraft_doc::ModelBody::mesh_bounds_made));
+        check(beads);
+    }
+    /// A kernel that makes nothing and counts how often it is asked for a prism.
+    #[derive(Debug, Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl solidcraft_kernel::api::HeldKernel for Counting {
+        fn backend(&self) -> solidcraft_kernel::api::BackendId {
+            solidcraft_kernel::api::BackendId("counting")
+        }
+
+        fn extrude_material(
+            &self,
+            _: &solidcraft_kernel::api::Plane,
+            _: &[solidcraft_kernel::api::Region2],
+            _: f64,
+            _: f64,
+        ) -> Option<Result<std::sync::Arc<dyn solidcraft_kernel::api::HeldBody>, solidcraft_kernel::api::BackendError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Welds built side by side ask the design's own kernel, each of them: the threads they are
+    /// built on, also the one behind the window, take it with them. The welds are alike, so four
+    /// ask four times as often as one; a thread on the program's kernel would leave its welds out.
+    #[test]
+    fn welds_built_side_by_side_are_built_on_the_designs_own_kernel() {
+        use solidcraft_doc::kernel_stamp::RunsOn;
+        use solidcraft_kernel::held_kernel::WorkKernel;
+        let asked = |welds: u32, soon: bool| {
+            let mut s = Session::default();
+            for n in 0..welds {
+                let weld = crate::tests::tee_weld(&mut s, n, json!({"face":"flat","size":{"a":3}}));
+                s.execute("weld.create", &weld).unwrap();
+            }
+            let kernel = std::sync::Arc::new(Counting::default());
+            std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(WorkKernel::only(kernel.clone()));
+            *s.weld_beads.lock().unwrap() = Default::default();
+            let world = s.world_state().unwrap();
+            if soon {
+                let _ = s.with_weld_beads_soon(world);
+                for _ in 0..12_000 {
+                    if !s.weld_beads_building() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(!s.weld_beads_building());
+            } else {
+                let _ = s.with_weld_beads(world);
+            }
+            kernel.0.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let one = asked(1, false);
+        assert!(one > 0, "a straight fillet is a prism");
+        assert_eq!([asked(4, false), asked(1, true), asked(4, true)], [4 * one, one, 4 * one]);
+    }
+
+    #[test]
+    fn a_carried_bead_is_drawn_from_the_mesh_it_had_w206() {
+        let mut s = Session::default();
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"face":"flat","size":{"a":3}}));
+        s.execute("weld.create", &weld).unwrap();
+        let was = s.weld_beads()[0].mesh_bounds();
+        s.execute("solid.move", &json!({"bodies":["Web0"],"translate":[5,0,0]})).unwrap();
+        let bead = s.weld_beads()[0].clone();
+        assert!(bead.cached_mesh().is_some(), "carried with its mesh");
+        let now = bead.mesh_bounds();
+        assert!((now.min.x - was.min.x - 5.0).abs() < 1e-9 && (now.max.z - was.max.z).abs() < 1e-9, "{now:?} from {was:?}");
+        // the solid itself, moved: throat 3 along 40, and drawn where it is
+        let solid = bead.body.exact_bounds().unwrap();
+        assert!((solid.min.x - now.min.x).abs() < 1e-6 && (solid.max.x - now.max.x).abs() < 1e-6, "{solid:?}");
+        assert!((bead.body.volume_at(1e-9).unwrap() - 360.0).abs() < 1e-3 && bead.body.face_count() == 5 && !bead.body.is_mesh());
     }
     #[test]
     fn a_background_tab_lets_go_of_its_weld_beads_kernel_forms() {
@@ -3373,6 +3574,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
@@ -3390,6 +3592,7 @@ mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -3434,6 +3637,7 @@ mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
+mod hole_wider_than_pocket_saved;
 mod hollow_ball_trimmed_block_saved;
 mod hopper_corner_one_fillet_saved;
 mod import_component;
@@ -3500,6 +3704,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_saved;
 mod offset_part_turn_twice;
+mod offset_pieces_that_touch;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod old_body_picks_saved;
@@ -3541,6 +3746,7 @@ mod round_over_two_holes_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
+mod rounded_end_shell_saved;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
@@ -4643,6 +4849,7 @@ fn hostile_params_never_panic() {
         "delete",
         "density",
         "depth",
+        "design_units",
         "detail",
         "diameter",
         "dir",
@@ -15849,8 +16056,9 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
 
 /// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
 /// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
-/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
-/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say that
+/// they come out differently now. Undo shows them as built again: the first with the whole wall, the
+/// second open at its round (#42675).
 #[test]
 fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
@@ -15865,7 +16073,7 @@ fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
         assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
     }
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    assert!(said.contains("Slot came out differently") && said.contains("Round came out differently"), "{said}");
     for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
         let got = volume(&mut s, name);
         assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
@@ -17394,6 +17602,35 @@ fn combine_cut_offset_round_grows_a_slotted_tool_by_a_hair() {
     let grown = 216.0 + 252.0 * d + (24.0 * PI - 12.0) * d * d;
     let v = solidcraft_kernel::measure(&s.model.state().body("BIG").unwrap().body).unwrap().volume;
     assert!((v - (216_000.0 - grown)).abs() < 1e-3, "{v} against {}", 216_000.0 - grown);
+}
+
+/// #39494: a tool of 24 x 14 x 3 mm shrunk with round edges by less than half its thickness cuts
+/// what is left of it, (24 - 2d)(14 - 2d)(3 - 2d). By half or more nothing is left: the cut is
+/// refused, names the tool, and leaves the block whole, where 1.8 mm cut a 20.4 x 10.4 x 0.6
+/// pocket and 3 mm an 18 x 8 x 3 one.
+#[test]
+fn combine_cut_offset_past_the_tools_middle_is_refused() {
+    let blocks = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -25, -15], "length": 60, "width": 50, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [-12, -7, -1.5], "length": 24, "width": 14, "height": 3, "body_name": "Tool"}));
+        s
+    };
+    let cut = |d: f64| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": -d, "offset_edges": "round"});
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    for d in [0.5, 1.4, 1.49] {
+        let mut s = blocks();
+        run(&mut s, "solid.combine", cut(d));
+        let left = (24.0 - 2.0 * d) * (14.0 - 2.0 * d) * (3.0 - 2.0 * d);
+        assert!(rel(block(&s), 90_000.0 - left) < 1e-9, "{d}: {}", block(&s));
+    }
+    for d in [1.51, 1.8, 2.3, 3.0] {
+        let mut s = blocks();
+        let said = s.execute("solid.combine", &cut(d)).expect_err("nothing is left of the tool").to_string();
+        assert!(said.contains("`Tool`") && said.contains("nothing is left of the body"), "{d}: {said}");
+        assert!(rel(block(&s), 90_000.0) < 1e-12, "{d}: {}", block(&s));
+        assert_eq!(s.doc.features.len(), 2, "{d}: nothing was added");
+    }
 }
 
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
@@ -22971,6 +23208,7 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("occurrence.rename", json!({"occurrence": "Part:1", "name": "Part:1"})),
         ("joint.drive", json!({"joint": "Hinge", "value": 90})),
         ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
         ("joint.edit", json!({"joint": "Hinge", "flip": false})),

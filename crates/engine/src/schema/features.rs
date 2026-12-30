@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
-use super::config::NameList;
+use super::config::{NameList, NameOrIdList};
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    ScaleSize, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1050,6 +1050,8 @@ struct ScaleParamsRaw {
     #[serde(default)]
     factors: Option<ScaleFactors>,
     #[serde(default)]
+    size: Option<ScaleSize>,
+    #[serde(default)]
     origin: Option<Point3>,
     #[serde(default)]
     about: Option<ScaleAboutParam>,
@@ -1069,13 +1071,19 @@ pub struct ScaleParams {
     /// Upstream features whose live created bodies are scaled.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// The same factor in every direction, above 1e-9 and below 1e6. Give it or `factors`.
+    /// The same factor in every direction, above 1e-9 and below 1e6. Give it, `factors` or `size`.
     #[serde(default)]
     pub factor: Option<NumberExpr>,
     /// Different factors along X, Y and Z, each above 1e-9 and below 1e6. When given, these set
     /// the scale; a `factor` given too has no effect but must still evaluate.
     #[serde(default)]
     pub factors: Option<ScaleFactors>,
+    /// The size the bodies get along X, Y and Z of their part, instead of factors: three lengths,
+    /// null for an axis that keeps its size, `[100, null, "w / 2"]`. It is the size of the box
+    /// round all of them. The feature keeps each length over the size the bodies have now: a
+    /// parameter in the length still drives it, and a later change of the bodies scales with it.
+    #[serde(default)]
+    pub size: Option<ScaleSize>,
     /// A fixed point that stays where it is, in mm. Default: the origin. Not with `about`.
     #[serde(default)]
     pub origin: Option<Point3>,
@@ -1107,6 +1115,7 @@ impl<'de> Deserialize<'de> for ScaleParams {
             body_features: r.body_features,
             factor: r.factor,
             factors: r.factors,
+            size: r.size,
             origin: r.origin,
             about: r.about,
             name: r.name,
@@ -1401,9 +1410,9 @@ pub struct PlaneAtAngleParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorParams {
-    /// The features to mirror, by name. Read when `bodies` lists none.
+    /// The features to mirror, by name or id. Read when `bodies` lists none.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to mirror, by name as the viewport shows them (or explicitly qualified as
     /// `NAME (Occ:1)`): a further instance's copy goes where that instance is.
     #[serde(default)]
@@ -1752,9 +1761,9 @@ pub struct PatternCircularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2048,9 +2057,9 @@ pub struct PatternRectangularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2335,9 +2344,9 @@ pub struct PatternPathParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
