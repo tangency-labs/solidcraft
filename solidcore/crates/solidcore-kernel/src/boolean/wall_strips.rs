@@ -250,7 +250,7 @@ struct Boundary {
 /// Whether `b` has at least one non-infinite solid region. An open sheet (such as a cylinder
 /// wall used to split a solid) has none, so "the material just inside the other wall" does not
 /// exist on `opposite` (PR #35423).
-fn has_solid_region(b: &Brep) -> Result<bool> {
+pub(crate) fn has_solid_region(b: &Brep) -> Result<bool> {
     let infinite = b.infinite_region();
     b.any_region(|id, r| Some(id) != infinite && r.is_void() == 0)
 }
@@ -1286,6 +1286,71 @@ fn meridian(
         _ => None,
     };
     Ok(meridian.map(|m| (origin, axis, m)))
+}
+
+/// How far a circle lies from a wall about the same axis ([`coaxial_circle_gap`]).
+pub(super) struct CircleGap {
+    /// The distance all round, read from the two definitions as if about one axis.
+    pub about: f64,
+    /// The most a point of the circle lies off that place, where the two axes are a hair apart:
+    /// the wall comes no nearer the circle than `about` less this.
+    pub moved: f64,
+    /// The size of the numbers the two are read from.
+    pub size: f64,
+}
+
+/// The [`CircleGap`] between the circle of `radius` about `centre`, in the plane square to the
+/// unit `axis`, and face `f`'s surface, where that is a cone, a cylinder, a sphere or a torus
+/// about the same axis. `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of reading the face.
+pub(super) fn coaxial_circle_gap(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    (centre, axis, radius): (Point3, Vec3, f64),
+) -> Result<Option<CircleGap>> {
+    // the wall's middle, and its own axis where it has one
+    let (middle, own) = match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        Some(SurfaceKind::Cone(c)) => {
+            let position = c.rev().position();
+            (position.origin(), Some(position.z_axis()))
+        }
+        Some(SurfaceKind::Torus(t)) => {
+            let position = t.base().position();
+            (position.origin(), Some(position.z_axis()))
+        }
+        Some(SurfaceKind::Sphere(s)) => (s.base().position().origin(), None),
+        _ => return Ok(None),
+    };
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let Some((_, _, wall)) = meridian(b, f, Some((centre, axis)), reach)? else {
+        return Ok(None);
+    };
+    // A circle about the wall's axis at the same height lies one distance from the wall. This
+    // one is that circle moved sideways to its own centre and leant to its own plane, and no
+    // point of it moves further than the two together.
+    let off = centre - middle;
+    let moved = match own {
+        Some(own) => own.cross(off).length() + radius * own.cross(axis).length(),
+        None => axis.cross(off).length(),
+    };
+    let (across, along, round) = match wall {
+        Meridian::Line { point, .. } => (point.0, point.1, 0.0),
+        Meridian::Circle { centre, radius, .. } => (centre.0, centre.1, radius),
+    };
+    let size = centre.max_dimension().max(middle.max_dimension())
+        + radius
+        + across.abs()
+        + along.abs()
+        + round;
+    Ok(Some(CircleGap {
+        about: wall.distance(radius, 0.0),
+        moved,
+        size,
+    }))
 }
 
 /// Where face `f` of `source` and a face of `opposite` are the two bands between the circles

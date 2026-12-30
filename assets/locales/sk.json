@@ -6854,7 +6854,6 @@
   "sketch_text.italic": "Kurzíva",
   "sketch_text.loading_fonts": "Hľadajú sa nainštalované písma…",
   "sketch_text.new_line_hint": "Shift+Enter vloží nový riadok. Klávesom Enter dokončíte text.",
-  "sketch_text.no_bold": "Vstavané písmo nemá tučný rez. Vyberte nainštalované písmo.",
   "sketch_text.on_path": "Text sleduje trajektóriu. Jeho polohu určuje krivka.",
   "sketch_text.path_clear": "Odpojiť text od krivky",
   "sketch_text.path_hint": "Kliknite sem a potom na krivku náčrtu, ktorú má text sledovať.",

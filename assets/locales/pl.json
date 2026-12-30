@@ -5564,7 +5564,6 @@
   "sketch_text.formula": "Zacznij od =, aby budować tekst z parametrów: ='W' + number(Width)",
   "sketch_text.italic": "Kursywa",
   "sketch_text.loading_fonts": "Wyszukiwanie zainstalowanych czcionek…",
-  "sketch_text.no_bold": "Wbudowana czcionka nie ma pogrubienia: wybierz zainstalowaną czcionkę",
   "sketch_text.on_path": "Tekst biegnie wzdłuż ścieżki: krzywa go rozmieszcza",
   "sketch_text.path_clear": "Zdejmij tekst z krzywej",
   "sketch_text.path_hint": "Krzywa szkicu, wzdłuż której biegnie tekst: kliknij tutaj, a potem krzywą",

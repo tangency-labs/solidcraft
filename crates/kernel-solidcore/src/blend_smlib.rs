@@ -58,10 +58,16 @@ pub(crate) fn chamfer_into_square_walls(body: &Body, edges: &[Vec3], distance: f
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
 /// says.
 pub(crate) fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
-    imp::blend(body, "fillet", Kind::Round(turn), edges, radii)
+    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, radii, false)?;
+    Ok((b, gone(edges, dropped)))
 }
 
 /// A constant-radius round whose corners at `setbacks` (a point at each corner's vertex, and the
@@ -1146,6 +1152,20 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // The same refusal, where the kernel names the corner no patch builds and the cause: the
+                // same first words, which the Fillet dialog and the search for a smaller radius read.
+                SmError::Refused(solidcore_ops::Error::SetbackUncertified { at, why, .. }) => {
+                    let corner = at.map(|[x, y, z]| format!("the corner at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_else(|| "a corner".into());
+                    let reach = match why {
+                        solidcore_ops::UncertifiedWhy::RailsReach { reach } => format!(" to {} mm", crate::blend::trimmed_mm(reach)),
+                        _ => String::new(),
+                    };
+                    KernelError::TooLarge(format!(
+                        "the {what} is larger than the faces beside its edges allow at {corner}: its rounds stop short of it for a patch that \
+                         joins them, and {}{reach}",
+                        why.words()
+                    ))
+                }
                 // #32866: no size fits, but solidcore gives its reason: said as a size's refusal
                 // says it, where and why (in solidcore's own words where it states them), with no
                 // size after it
@@ -1167,6 +1187,15 @@ mod imp {
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
                 SmError::TooLarge { size, kind, at, face, why, builds, below } => {
+                    if why == Some(solidcraft_smlib::RoomReason::ChamferOffsetsUnavailable) {
+                        use solidcraft_kernel_api::fit::{CHAMFER_BUILD_LIMIT, chamfer_distance_note};
+                        let mut message = format!("{CHAMFER_BUILD_LIMIT}{}", room_beside(at, None, None));
+                        if size > 0.0 {
+                            let note = chamfer_distance_note(&message, size);
+                            message.push_str(&format!("; {note}"));
+                        }
+                        return KernelError::TooLarge(message);
+                    }
                     let beside = room_beside(at, face, why.map(|why| why.words_for(kind)));
                     // A refused estimate is only a geometric bound. Keep it out of the fit
                     // wording parsed by the app, which offers named fits as usable sizes.

@@ -4387,8 +4387,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
+                complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
@@ -4456,6 +4458,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         closed_surface_models: bool,
         #[serde(default)]
+        complex_unit_factors: bool,
+        #[serde(default)]
         section_whole_sides: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
@@ -4515,8 +4519,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: w.closed_surface_models,
+                complex_unit_factors: w.complex_unit_factors,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
@@ -4640,8 +4646,10 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
+                complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
                 inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
