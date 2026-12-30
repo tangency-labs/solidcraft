@@ -17,13 +17,16 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
+#[cfg(test)]
+use solidcraft_kernel::WHOLE_BODY_PROBE_FACES;
 use solidcraft_kernel::profile::KernelTimes;
-use solidcraft_kernel::{Body, KernelFormMask};
+use solidcraft_kernel::{Body, KernelFormMask, overlap_out_of_bounds, whole_body_overlap_contradicted};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
 use crate::schema::interference::{InterferenceResult, PairTime, PlacedOverlap, PlacedUnchecked};
 use crate::{Result, Session};
+use solidcraft_doc::clash_review::{ClashDecision, Decision};
 
 /// Most pairs with overlapping bounding boxes one call intersects.
 pub(crate) const MAX_INTERFERENCE_PAIRS: usize = 20_000;
@@ -1113,10 +1116,10 @@ pub(crate) fn impossible_overlap_cached(
 /// Why a shared part of `a` and `b` measured as `m` can't be theirs: a part shared by two bodies
 /// is no bigger than the smaller one, lies inside both of their boxes, and — when it claims to
 /// equal the entire smaller body — cannot have every sampled interior point of that body classify
-/// strictly outside the other body. A boolean that misreads a pin seated in its bore or a disk
-/// seated in a pocket can hand back a whole body (#21553); that is reported as not checked, never
-/// as an overlap. `None`: the part fits (or a body can't be measured, and the overlap stands as
-/// measured).
+/// strictly outside the other body, unless its centre lies in what the part leaves out. A boolean
+/// that misreads a pin seated in its bore or a disk seated in a pocket can hand back a whole body
+/// (#21553); that is reported as not checked, never as an overlap. `None`: the part fits (or a
+/// body can't be measured, and the overlap stands as measured).
 #[allow(dead_code)]
 pub(crate) fn impossible_overlap(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &Body) -> Option<String> {
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
@@ -1134,70 +1137,6 @@ fn unchecked_overlap_invalid(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &B
     };
     unchecked_overlap_out_of_bounds(m, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox))
         .or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (ma.volume, mb.volume), a, b))
-}
-
-/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
-const WHOLE_BODY_PROBE_FACES: usize = 64;
-
-/// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
-/// classification: if the boolean claims that essentially all of the smaller body sits inside the
-/// other body, at least one point in the smaller body's material must not classify strictly
-/// [`solidcraft_kernel::PointClass::Outside`] the enclosing body.
-///
-/// The points are the kernel's, one just under each face of the smaller body
-/// ([`solidcraft_kernel::Body::material_points`]), so they lie in its material whatever its
-/// shape: in the walls of a hollow tube, whose centre and box quarter points all fall in the hole.
-/// For these input-body probes only `all_outside` refuses the overlap, because a single outside
-/// probe under a tiny protrusion (such as a stem or chamfer tip clearing a plate) does not
-/// contradict a genuine 99.99%+ overlap. When the overlap claims 99.99%+ of the smaller body, the
-/// measured overlap's own `centroid` is also checked: if it lies strictly inside the smaller body
-/// yet strictly outside the other body, the claimed whole-body overlap is refused. When no
-/// material point can be sampled (or `material_points` fails), the pair is reported as not checked
-/// rather than silently accepted.
-fn whole_body_overlap_contradicted(volume: f64, centroid: cad_values::Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
-    let smaller_vol = va.abs().min(vb.abs());
-    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * (1.0 - 1e-3) {
-        return None;
-    }
-    let (inner, outer) = if va.abs() <= vb.abs() { (a, b) } else { (b, a) };
-    if inner.is_mesh() || outer.is_mesh() || inner.is_surface() || outer.is_surface() {
-        return None;
-    }
-    let interior = match inner.material_points(WHOLE_BODY_PROBE_FACES) {
-        Ok(points) if !points.is_empty() => points,
-        Ok(_) => {
-            return Some(
-                "not checked: the shared part equals the whole smaller body, yet no material point of the smaller body could be sampled to verify it"
-                    .into(),
-            );
-        }
-        Err(e) => {
-            return Some(format!("not checked: the shared part equals the whole smaller body, and sampling its material points failed ({e})"));
-        }
-    };
-    // A failed or cancelled classification leaves the claim unverified, like failed sampling above; no
-    // exact body reaches this error in a test without a stub kernel.
-    let outer_classes = match outer.classify_points(&interior) {
-        Ok(classes) => classes,
-        Err(e) => {
-            return Some(format!(
-                "not checked: the shared part equals the whole smaller body, and classifying its material points against the other body failed ({e})"
-            ));
-        }
-    };
-    let all_outside = outer_classes.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside);
-    let exact_whole_with_outside_centroid = !all_outside
-        && volume >= smaller_vol * (1.0 - 1e-4)
-        && centroid.is_finite()
-        && inner.classify_point(centroid).ok() == Some(solidcraft_kernel::PointClass::Inside)
-        && outer.classify_point(centroid).ok() == Some(solidcraft_kernel::PointClass::Outside);
-    if all_outside || exact_whole_with_outside_centroid {
-        return Some(
-            "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
-                .into(),
-        );
-    }
-    None
 }
 
 /// [`unchecked_overlap_invalid`] on the measured numbers.
@@ -1249,27 +1188,6 @@ fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba):
     None
 }
 
-/// [`impossible_overlap`] on the measured numbers.
-fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
-    let smaller = va.abs().min(vb.abs());
-    let size = ba.diagonal().max(bb.diagonal()).max(1.0);
-    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
-        return Some(format!(
-            "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
-        ));
-    }
-    let tol = 1e-6 * size;
-    let axes = [
-        (bbox.min.x, bbox.max.x, ba.min.x.max(bb.min.x), ba.max.x.min(bb.max.x)),
-        (bbox.min.y, bbox.max.y, ba.min.y.max(bb.min.y), ba.max.y.min(bb.max.y)),
-        (bbox.min.z, bbox.max.z, ba.min.z.max(bb.min.z), ba.max.z.min(bb.max.z)),
-    ];
-    if !axes.iter().all(|&(min, max, low, high)| min >= low - tol && max <= high + tol) {
-        return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
-    }
-    None
-}
-
 /// Each job's answer (in pair order, with the pair's names; `None`: not finished within
 /// `budget`) and how many worker threads ran them (0: this thread did).
 fn run_jobs(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Duration) -> (Vec<((String, String), Option<Done>)>, usize) {
@@ -1304,7 +1222,7 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
     let mut threads = 0;
     for _ in 0..want {
         let (jobs, masses, next, stop, tx) = (jobs.clone(), masses.clone(), next.clone(), stop.clone(), tx.clone());
-        let spawned = solidcraft_kernel::kernel_thread("solidcraft-interference").spawn(move || {
+        let spawned = solidcraft_kernel::kernel_thread("solidcraft-interference").spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let should_stop = || stop.load(Ordering::Relaxed) || web_time::Instant::now() >= deadline;
             while !should_stop() {
                 let k = next.fetch_add(1, Ordering::Relaxed);
@@ -1318,7 +1236,7 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
                     break;
                 }
             }
-        });
+        }));
         if spawned.is_ok() {
             threads += 1;
         }
@@ -1423,7 +1341,20 @@ pub(super) struct Declared<'a> {
     session: HashMap<(Side, Side), (usize, &'a str)>,
     /// The saved pairs, by both orders of their sides: the first saved counts.
     saved: HashMap<(Side, Side), (usize, &'a solidcraft_doc::motion::IntendedContact)>,
+    /// The saved pairs still to be dealt with (`assembly.clash_review.set`, #39281), by both
+    /// orders of their sides: such a pair is not intended by a contact that covers more.
+    undone: HashMap<(Side, Side), &'a ClashDecision>,
     paths: HashMap<String, Vec<u64>>,
+}
+
+/// What the design says was decided about a pair of bodies.
+pub(super) struct Decided<'a> {
+    pub state: Decision,
+    pub reason: Option<&'a str>,
+    /// The two sides it was decided for.
+    pub sides: (&'a Side, &'a Side),
+    /// The intended contact, for an accepted pair.
+    contact: Option<&'a solidcraft_doc::motion::IntendedContact>,
 }
 
 /// Why a pair of bodies is intended.
@@ -1441,7 +1372,11 @@ impl<'a> Declared<'a> {
         let (declared, contacts) = (s.declared_overlaps.as_slice(), s.doc.assembly.intended_contacts.as_slice());
         let by_occurrence = |a: &Side, b: &Side| matches!((a, b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)));
         // Where each body sits, only for a pair declared by occurrence.
-        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b)) || contacts.iter().any(|c| by_occurrence(&c.a, &c.b)) {
+        let decisions = s.doc.assembly.clash_review.decisions.as_slice();
+        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b))
+            || contacts.iter().any(|c| by_occurrence(&c.a, &c.b))
+            || decisions.iter().any(|d| by_occurrence(&d.a, &d.b))
+        {
             s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
         } else {
             HashMap::new()
@@ -1458,7 +1393,8 @@ impl<'a> Declared<'a> {
             saved.entry((c.a.clone(), c.b.clone())).or_insert((i, c));
             saved.entry((c.b.clone(), c.a.clone())).or_insert((i, c));
         }
-        Declared { session, saved, paths }
+        let undone = decisions.iter().flat_map(|d| [((d.a.clone(), d.b.clone()), d), ((d.b.clone(), d.a.clone()), d)]).collect();
+        Declared { session, saved, undone, paths }
     }
 
     /// The sides that mean the body named `name`: the body itself and each occurrence it is
@@ -1469,21 +1405,42 @@ impl<'a> Declared<'a> {
 
     /// The reason the pair of bodies `a` and `b` was declared intended with; `None`: it was not.
     pub(super) fn reason(&self, a: &str, b: &str) -> Option<&'a str> {
-        self.declaration(a, b).map(|d| d.reason)
+        self.declaration(a, b, false).map(|d| d.reason)
     }
 
     /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that
-    /// covers it; `None`: it was not declared.
-    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<Declaration<'a>> {
+    /// covers it; `None`: it was not declared. Of several saved contacts that cover it, the first
+    /// saved; in a check that is `reviewed`, the one its decision is ([`Self::decided`]).
+    pub(super) fn declaration(&self, a: &str, b: &str, reviewed: bool) -> Option<Declaration<'a>> {
         if self.session.is_empty() && self.saved.is_empty() {
             return None;
         }
         let (sa, sb) = (self.sides_of(a), self.sides_of(b));
         let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
         let session = pairs().filter_map(|k| self.session.get(&k)).max_by_key(|(i, _)| *i).map(|&(_, reason)| reason);
-        let saved = pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, c)| c);
+        let decided = self.decided(&sa, &sb).and_then(|d| d.contact);
+        let first = || pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, contact)| contact);
+        let saved = if reviewed { decided } else { decided.and_then(|_| first()) };
         let reason = session.or_else(|| saved.map(|c| c.reason.as_str()))?;
         Some(Declaration { reason, saved, session: session.is_some() })
+    }
+
+    /// What was decided about the pair of bodies that `sa` and `sb` mean (as [`Self::sides_of`]).
+    /// The one for the bodies themselves counts over the one for an occurrence of them; of a contact
+    /// and a pair to deal with that are as narrow, the one to deal with, and of two contacts the
+    /// first saved.
+    pub(super) fn decided(&self, sa: &[Side], sb: &[Side]) -> Option<Decided<'a>> {
+        let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
+        let broad = |k: &(Side, Side)| [&k.0, &k.1].into_iter().filter(|x| matches!(x, Side::Occurrence(_))).count();
+        let undone = pairs().filter_map(|k| self.undone.get(&k).map(|d| (broad(&k), *d))).min_by_key(|(n, _)| *n);
+        let contact = pairs().filter_map(|k| self.saved.get(&k).map(|&(i, c)| (broad(&k), i, c))).min_by_key(|&(n, i, _)| (n, i));
+        if let Some((n, d)) = undone
+            && contact.is_none_or(|(m, ..)| n <= m)
+        {
+            return Some(Decided { state: d.state.into(), reason: d.reason.as_deref(), sides: (&d.a, &d.b), contact: None });
+        }
+        let (.., contact) = contact?;
+        Some(Decided { state: Decision::Accepted, reason: Some(contact.reason.as_str()), sides: (&contact.a, &contact.b), contact: Some(contact) })
     }
 }
 

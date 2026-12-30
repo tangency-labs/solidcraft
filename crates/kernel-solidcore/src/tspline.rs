@@ -34,6 +34,10 @@ use crate::body::Body;
 use crate::surfaces::{PATCH_TOLERANCE, Parts, spline_curve, spline_surface, surface_body, tolerance_of, uv_line};
 use crate::{KernelError, Result};
 
+/// The surface the sheets here are made of, under a name the router can use: it names no spline crate.
+#[doc(hidden)]
+pub use solidcraft_geom::bspline::NurbsSurface as TensorSurface;
+
 /// A T-spline as a surface body (an open shell of NURBS faces whose normals follow
 /// `∂S/∂s × ∂S/∂t`): one tensor face without T-junctions, else its Bézier elements.
 pub fn tspline_sheet(ts: &TSpline) -> Result<Body> {
@@ -170,7 +174,7 @@ fn nurbs_region_sheet_with_budget(surface: &NurbsSurface, boundaries: &[Vec<[f64
             let (curve, interval) = spline_curve(&controls, knots)?;
             let edge = index(parts.edges.len())?;
             parts.edges.push(b::Edge { nurbs: None, curve, interval, vertices: ends, tolerance: 0.0, uses: Vec::new() });
-            uses.push(b::OrientedEdge { edge, forward, pcurve: uv_line(from, to, interval) });
+            uses.push(b::OrientedEdge { edge, forward, pcurve: uv_line(from, to, interval).into() });
         }
         loops.push(b::Loop::Edges { edges: uses });
     }
@@ -324,7 +328,7 @@ pub(crate) mod before_keys {
                         }
                     };
                     let pcurve = uv_line(local(made.0), local(made.1), [0.0, 1.0]);
-                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve });
+                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve: pcurve.into() });
                 }
                 if side >= 2 {
                     pieces.reverse();
@@ -430,7 +434,7 @@ pub(crate) mod before_keys {
                     };
                     let interval = parts.edges.get(edge as usize).map(|e| e.interval).ok_or_else(|| fail("an edge reference"))?;
                     let pcurve = uv_line(st(made.0), st(made.1), interval);
-                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve });
+                    pieces.push(b::OrientedEdge { edge, forward: made == (ka, kb), pcurve: pcurve.into() });
                 }
                 if side >= 2 {
                     pieces.reverse();
@@ -627,7 +631,7 @@ mod tests {
             for boundary in &r.faces[0].loops {
                 let b::Loop::Edges { edges } = boundary else { panic!("edge loop") };
                 for edge_use in edges {
-                    assert!(matches!(edge_use.pcurve, Curve2::RationalSpline { .. }));
+                    assert!(matches!(&*edge_use.pcurve, Curve2::RationalSpline { .. }));
                     let edge = &r.edges[edge_use.edge as usize];
                     assert!(matches!(edge.curve, b::Curve::RationalSpline { .. }));
                     let exact = ExactCurve::read(edge.parameters()).unwrap();
@@ -659,6 +663,55 @@ mod tests {
         let exact = solidcore_ops::eval_surface::ExactSurface::new(body.record().faces[0].parameters()).unwrap();
         let centre = exact.derivs(0.5, 0.5).unwrap().0;
         assert!((centre.z - 5.625e-9).abs() < 1e-20);
+    }
+
+    // A flat cap's patch as Form Finish meets it on a pipe end: its corner lies on the rim where
+    // the rim runs straight through, so its two sides there are in line and the chart is
+    // singular at that corner. In the patch's own plane, the side v = 0 runs from (0, -1) along
+    // +s and the side u = 0 along -s, and the net between is their sum lifted by 0.15 i j. It is
+    // placed 12000 from the origin across a slanted plane: 5 times (s, t) along e1 = (1, 2, 2) / 3
+    // and e2 = (2, 1, -2) / 3 from O = (-8000, 8000, -4000), whose normal e1 × e2 is
+    // (-2, 2, -1) / 3 and O · n = 12000. The coordinates, near 8000, round at 4.5e-13, and the net
+    // lies up to about 1e-12 off its plane through its first point (point and anchor each round):
+    // 1/160 of the 64 roundings of what the normal reads (1.7e-10), but 7.7 times those of its
+    // extent, 9.75 (1.4e-13). Finish takes it as that plane.
+    #[test]
+    fn a_flat_patch_with_a_singular_corner_far_across_a_slanted_plane_finishes_as_that_plane() {
+        let local = |i: usize, j: usize| {
+            let along = [[0.0, -1.0], [0.25, -1.0], [0.5, -0.93], [0.7, -0.7]];
+            let back = [[0.0, -1.0], [-0.25, -1.0], [-0.5, -0.93], [-0.7, -0.7]];
+            [along[i][0] + back[j][0], along[i][1] + back[j][1] + 1.0 + 0.15 * (i * j) as f64]
+        };
+        let (o, e1, e2) = ([-8000.0, 8000.0, -4000.0], [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], [2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0]);
+        let points: Vec<_> = (0..4)
+            .flat_map(|j| {
+                (0..4).map(move |i| {
+                    let [s, t] = local(i, j);
+                    let at = |k: usize| o[k] + 5.0 * s * e1[k] + 5.0 * t * e2[k];
+                    Vec3::new(at(0), at(1), at(2))
+                })
+            })
+            .collect();
+        let surface = NurbsSurface::new([3, 3], std::array::from_fn(|_| vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]), &points, &[1.0; 16]).unwrap();
+        let (_, su, sv) = surface.derivs([0.0, 0.0]).unwrap();
+        assert!(solidcore_ops::form_curves::transverse_sine(su, sv).is_none_or(|sine| sine < 1e-9), "the corner is singular");
+        let (body, deviation) = super::fitted_nurbs_sheet(&surface, 0.05).unwrap();
+        assert_eq!(deviation, 0.0);
+        let record = body.record();
+        assert_eq!(record.faces.len(), 1);
+        let &solidcore_record::brep::Surface::Plane { origin, u_axis, v_axis } = &record.faces[0].surface else {
+            panic!("{:?}", record.faces[0].surface)
+        };
+        let [u, v] = [u_axis, v_axis].map(|a| Vec3::new(a[0], a[1], a[2]));
+        let normal = Vec3::new(-2.0, 2.0, -1.0) * (1.0 / 3.0);
+        // The plane faces as the patch does. At the middle S_u = 5 (0.7125 e1 + 0.9525 e2) and
+        // S_v = 5 (-0.7125 e1 + 0.9525 e2), so S_u × S_v points along e1 × e2.
+        let (_, su, sv) = surface.derivs([0.5, 0.5]).unwrap();
+        assert!(su.cross(sv).dot(normal) > 0.0);
+        assert!((u.cross(v).normalized().unwrap() - normal).len() < 1e-12, "{u:?} {v:?}");
+        assert!((Vec3::new(origin[0], origin[1], origin[2]) - Vec3::new(o[0], o[1], o[2])).dot(normal).abs() < 1e-9);
+        let native = solidcraft_smlib::Brep::from_record(record, true).unwrap();
+        assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
     }
 
     #[test]

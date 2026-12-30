@@ -497,6 +497,58 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     assert!(refused(&mut s, json!({"feature": holes, "point": "p1"})).contains("10000"));
 }
 
+/// A through hole's word with no catalogs installed, as on the command line (#22084): German keeps
+/// DURCH, as before the word was a drawing message, a drawing's language reaches it, and every other
+/// language writes the English. The app's catalogs give the rest their own word. The languages here have
+/// no catalog in the engine's tests either, so a test beside this one that installs those changes nothing.
+#[test]
+fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    for (language, word) in [("de-AT", "DURCH"), ("it", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
+        let shown = lines(&callout_with(&mut s, "H", None, json!({"language": language})));
+        assert_eq!(shown, [format!("⌀6.60 {word}")], "{language}");
+    }
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+}
+
+/// A through hole's callout is in the words of the drawing it is read for: six holes on a German
+/// drawing end in DURCH, a regional tag's too, and on an English one in THRU, and the word changes
+/// with the drawing's language (#22084). The same with catalogs installed or without.
+#[test]
+fn words_follow_the_content_language() {
+    let mut s = crate::session();
+    let ids = flange_with_points(&mut s);
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    for (language, line) in [("de", "6× ⌀9.00 DURCH"), ("en-GB", "6× ⌀9.00 THRU"), ("de-DE", "6× ⌀9.00 DURCH"), ("en", "6× ⌀9.00 THRU")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(lines(&callout_with(&mut s, "Holes", Some(&ids[0]), json!({}))), [line], "{language}");
+    }
+}
+
+/// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
+/// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
+#[test]
+fn a_comma_drawings_callouts_write_a_comma() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [90, 30, 40], "diameter": 6.6, "depth": 15, "type": "countersink", "cs_diameter": 12, "cs_angle": "82.5 deg", "name": "CS"}),
+    );
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6.60 ↧ 15.00", "⌵ ⌀12.00 × 82.5°"]);
+    run(&mut s, "drawing.create", json!({"language": "de", "units": "mm"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6.60 DURCH"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["⌀6,60 DURCH"]);
+    assert_eq!(lines(&callout(&mut s, "CS")), ["⌀6,60 ↧ 15,00", "⌵ ⌀12,00 × 82,5°"]);
+    assert_eq!(lines(&callout_with(&mut s, "CS", None, json!({"units": "in"}))), ["⌀0,2598 ↧ 0,5906", "⌵ ⌀0,4724 × 82,5°"]);
+}
+
 #[test]
 fn a_callout_reads_with_a_drawing_open_and_takes_its_unit_and_language() {
     let mut s = crate::session();
@@ -601,6 +653,23 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
     assert_eq!((&u["callout"]["thread_class"], &u["callout"]["hand"]), (&json!("2B"), &json!("right")), "{u}");
     assert_eq!(lines(&u), ["1/4-20 UNC-2B ↧ 15.00"]);
     assert_eq!(lines(&callout(&mut s, "UL")), ["1/4-20 UNC-2B-LH ↧ 15.00"]);
+}
+
+/// A G or Rp tapped hole in its one tolerance, which ISO 228-1 and ISO 7-1 give an internal thread
+/// with no class letter and the hole takes as `thread_class` `internal`: the callout keeps the
+/// feature's class but writes the size alone, as the standards designate such a thread (`G 1/4`),
+/// then `-LH` for a left-hand one.
+#[test]
+fn a_tapped_holes_class_with_no_letter_is_not_written_in_its_callout() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "thread": "G 1/4", "thread_class": "internal", "depth": 15, "name": "G"}));
+    let g = callout(&mut s, "G");
+    assert_eq!((&g["callout"]["thread"], &g["callout"]["thread_class"]), (&json!("G 1/4"), &json!("internal")), "{g}");
+    assert_eq!(lines(&g), ["G 1/4 ↧ 15.00"]);
+    let rp = json!({"position": [45, 15, 20], "thread": "Rp 1/4", "thread_class": "internal", "hand": "left", "depth": 15, "name": "Rp"});
+    run(&mut s, "solid.hole", rp);
+    assert_eq!(lines(&callout(&mut s, "Rp")), ["Rp 1/4-LH ↧ 15.00"]);
 }
 
 /// BTUSALLC/solidcraft issue 20: a thread by its standard designation however it was typed (ISO
@@ -909,6 +978,35 @@ fn a_hole_whose_start_face_a_later_feature_moves_or_covers_reads_failed() {
     assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!(moved)), "{c}");
 }
 
+/// A step 4 deep that lowers the top on one side of the hole's axis leaves the face the hole starts on
+/// round the other half of its rim, at z = 20, with the floor 10 below it at z = 10. The depth is from
+/// that face whichever side the step is on: which side read as failed came from the display mesh
+/// (#42580). A step on both sides leaves none of it.
+#[test]
+fn a_step_beside_a_hole_leaves_its_depth_whichever_side_it_is_on() {
+    let left = json!({"corner": [0, 0, 16], "length": 15, "width": 30, "height": 4, "operation": "cut"});
+    let right = json!({"corner": [15, 0, 16], "length": 45, "width": 30, "height": 4, "operation": "cut"});
+    let front = json!({"corner": [0, 0, 16], "length": 60, "width": 15, "height": 4, "operation": "cut"});
+    let back = json!({"corner": [0, 15, 16], "length": 60, "width": 15, "height": 4, "operation": "cut"});
+    let stepped = |steps: &[&Value]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "diameter": 6, "depth": 10, "name": "H"}));
+        for step in steps {
+            run(&mut s, "solid.box", (*step).clone());
+        }
+        assert!(!solid_at(&s, 15.0, 15.0, 10.5) && solid_at(&s, 15.0, 15.0, 9.5));
+        callout(&mut s, "H")
+    };
+    for step in [&left, &right, &front, &back] {
+        let c = stepped(&[step]);
+        assert_eq!(c["status"], "resolved", "{step}: {c}");
+        assert_eq!(lines(&c), ["⌀6.00 ↧ 10.00"], "{step}");
+    }
+    let c = stepped(&[&left, &right]);
+    assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!("a later feature moved or covered the face the hole starts on")), "{c}");
+}
+
 #[test]
 fn a_through_hole_a_later_join_closes_reads_failed_and_another_body_below_does_not() {
     let plate = |s: &mut Session| {
@@ -961,6 +1059,41 @@ fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{c}");
+}
+
+/// A Pattern of picked faces copies the hole's shape without naming the copies after the hole,
+/// so they can't be counted: the callout says so rather than reading as one hole.
+#[test]
+fn a_hole_whose_faces_a_pattern_copies_is_not_supported_yet() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    // Another hole, its faces not picked: it still reads.
+    run(&mut s, "solid.hole", json!({"position": [30, 15, 8], "diameter": 4, "name": "Other"}));
+    let wall = json!([[-37, 15, 4]]);
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": wall, "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    assert!(!solid_at(&s, -20.0, 15.0, 4.0) && !solid_at(&s, 0.0, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "RectangularPattern1", "suppressed": true}));
+    assert_eq!(callout(&mut s, "H")["status"], "resolved");
+}
+
+/// A hole moved after the pattern takes its wall away from the saved pick, which then lies
+/// nearer the plate's top: the check asks where the pattern itself put the pick.
+#[test]
+fn a_face_pattern_of_a_moved_hole_still_reads_as_copying_it() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 8], "diameter": 4, "name": "Other"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": [[-37, 15, 4]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [-25, 15, 8]}}));
+    assert!(!solid_at(&s, 0.0, 15.0, 4.0) && !solid_at(&s, 25.0, 15.0, 4.0), "the copies move too");
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
 }
 
 #[test]
@@ -1396,6 +1529,27 @@ fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{c}");
+}
+
+/// Two bores of radius 3 whose axes are 3 apart run into each other whichever way the second lies.
+/// A point of the first bore's rim at the angle `a` from the second's direction is
+/// sqrt(18 - 18 cos a) from the second's axis, so the second takes the rim's face away where that is
+/// under 3: within 60°, so at most two of four places a quarter turn apart. The callout looked at one
+/// place, where a triangle of the display mesh lay, and with that place taken it read "a later
+/// feature moved or covered the face the hole starts on" (#42580).
+#[test]
+fn a_copy_that_merges_with_the_hole_is_named_whichever_way_it_lies() {
+    use cad_geom::det::DetMath;
+    for degrees in (0..360).step_by(30) {
+        let a = f64::from(degrees).to_radians();
+        let mut s = crate::session();
+        plate_with_hole(&mut s);
+        let along = json!([a.det_cos(), a.det_sin(), 0]);
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": along, "count1": 2, "spacing1": 3}));
+        let c = callout(&mut s, "H");
+        assert_eq!(c["status"], "failed", "{degrees}: {c}");
+        assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{degrees}: {c}");
+    }
 }
 
 #[test]

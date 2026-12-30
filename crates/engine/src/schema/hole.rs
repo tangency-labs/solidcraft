@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use super::check::whole;
 use super::features::{ThreadRunoutParam, thread_series};
-use super::types::{AngleExpr, FeatureCommon, HoleToObject, IdOrName, LengthExpr, StringList, feature_common, present, whitespace_class};
+use super::types::{AngleExpr, FeatureCommon, HoleToObject, IdOrName, LengthExpr, Point3, StringList, feature_common, present, whitespace_class};
+use crate::cmd::named_picks::{On, named_pick};
 use crate::params;
 
 /// Drill holes: one at a point on a face of a body (`position`), or one at each point of a sketch
@@ -52,7 +53,10 @@ pub struct HoleParams {
     #[serde(default)]
     pub flip: Option<bool>,
     /// With one sketch point and no `flip`: a Single hole that follows the point, drilled into the
-    /// face there rather than square to the sketch. Default: false.
+    /// face there rather than square to the sketch. With a `position` on a face too, the point may
+    /// lie off that face (a sketch on another plane, a projected circle centre): the hole goes
+    /// where the point, moved along the face's normal (or `direction`), meets the face, and
+    /// follows both the point and the face. Default: false.
     #[serde(default)]
     pub single: Option<bool>,
     #[serde(default)]
@@ -64,7 +68,8 @@ pub struct HoleParams {
     #[schemars(schema_with = "blank_or_length_schema")]
     pub diameter: Option<LengthExpr>,
     /// A clearance hole for a metric bolt size, `M1.6` to `M64` (or with its pitch, `M4x0.7`), its
-    /// diameter from ISO 273 for `fit`. Ignored for the size when `diameter` is given.
+    /// diameter from ISO 273 for `fit`; or a text parameter or words expression that comes to one,
+    /// which the hole follows. Ignored for the size when `diameter` is given.
     #[serde(default)]
     pub clearance: Option<String>,
     /// With `clearance`: close, normal or loose (ISO 273; fine, medium and coarse are older names
@@ -83,6 +88,14 @@ pub struct HoleParams {
     /// An expression with parameters is kept, so the recess follows them. Default: 0.5 mm.
     #[serde(default)]
     pub head_gap: Option<LengthExpr>,
+    /// A print allowance added to the diameter the hole has without it (`diameter`, the
+    /// `clearance` bolt's ISO 273 size or the `thread`'s drill), negative to drill smaller; kept as
+    /// given, so the hole follows its parameters while it keeps its standard. A recess `head` sizes
+    /// grows by it too; one given keeps its size. Not with `modeled`. Blank text is the same as
+    /// left out. Default: none.
+    #[serde(default, deserialize_with = "blank_or_length")]
+    #[schemars(schema_with = "blank_or_length_schema")]
+    pub allowance: Option<LengthExpr>,
     /// How deep, measured from the face the hole enters (for a sketch point inside a body, from
     /// the sketch plane), or with `measure_from: "position"` from `position` along the axis.
     /// Default: through all. Blank text is the same as left out.
@@ -90,8 +103,8 @@ pub struct HoleParams {
     #[schemars(schema_with = "blank_or_length_schema")]
     pub depth: Option<LengthExpr>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "HoleToObject")]
-    pub to: Option<HoleToObject>,
+    #[schemars(with = "HoleTo")]
+    pub to: Option<HoleTo>,
     #[serde(default, deserialize_with = "measure_from")]
     #[schemars(schema_with = "measure_from_schema")]
     pub measure_from: Option<String>,
@@ -100,7 +113,8 @@ pub struct HoleParams {
     /// circle or arc edge, `{circle: [x, y, z], offset?: [x, y]}` (lengths): the centre goes on
     /// the circle's centre, put on the hole's face, moved by the offset square to the circle's
     /// axis (X along world X projected, else world Y), and follows the edge. With a numeric
-    /// `position` only, not with `measure_from: "position"`.
+    /// `position` only, not with `measure_from: "position"`. An edge or circle picked before a
+    /// change that moved it goes by its name: `{point: [x, y, z], edge: name, body: name}`.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<Value>,
@@ -154,8 +168,10 @@ pub struct HoleParams {
     #[schemars(schema_with = "hand_schema")]
     pub hand: Option<String>,
     /// Needs `thread`: the tapped thread's tolerance class, one of the internal classes the
-    /// thread service gives it (6H, 2B, ...); saved for drawings, it bounds a `diameter` given
-    /// and, with `modeled`, sets the size the thread is made at. Blank text is none.
+    /// thread service gives it (6H, 2B, ...); a G or Rp hole takes `internal`, the one tolerance
+    /// its standard gives it, with no class letter. Saved for drawings, it bounds a `diameter`
+    /// given and, with `modeled`, sets the size the thread is made at, the middle of the class.
+    /// Blank text is none.
     #[serde(default)]
     pub thread_class: Option<String>,
     /// Needs `thread`: how deep the thread goes, a positive length independent of the drill's
@@ -219,6 +235,11 @@ impl<'de> Deserialize<'de> for HolePosition {
                 }
             }
             _ if params::vec3(&v).is_some() => Ok(HolePosition(v)),
+            _ if let Some(pick) = named_pick(&v) => match pick {
+                Ok(pick) if pick.on == On::Face => Ok(HolePosition(v)),
+                Ok(_) => Err(D::Error::custom(whole("`position` must be a place on a face"))),
+                Err(why) => Err(D::Error::custom(whole(format!("`position`: {why}")))),
+            },
             _ => Err(D::Error::custom(whole("`position` must be [x, y, z], numbers or length expressions (or give `sketch` and `points`)"))),
         }
     }
@@ -232,12 +253,56 @@ impl JsonSchema for HolePosition {
         let length = generator.subschema_for::<LengthExpr>();
         let c = json_schema!({"type": "number", "exclusiveMinimum": -1e9, "exclusiveMaximum": 1e9});
         json_schema!({
-            "description": "Where the hole starts, in mm: a point on a face of a body, as [x, y, z] of numbers or length expressions the hole follows (or {\"x\", \"y\", \"z\"} of numbers). The hole starts at that face and its depths are measured from it; material above it is left standing. A point off the part with a `direction` and a `depth` or `to` moves along the direction to the first face it meets (the reply's `note` says how far); a point on no face is otherwise refused. Required unless `sketch` gives the points.",
+            "description": "Where the hole starts, in mm: a point on a face of a body, as [x, y, z] of numbers or length expressions the hole follows (or {\"x\", \"y\", \"z\"} of numbers). The hole starts at that face and its depths are measured from it; material above it is left standing. A point off the part with a `direction` and a `depth` or `to` moves along the direction to the first face it meets (the reply's `note` says how far); a point on no face is otherwise refused. A place picked before a change of the design that moved its face goes by the face's name, {\"point\", \"face\", \"body\"}: the hole starts straight across from it on the face as it is now. Required unless `sketch` gives the points.",
             "anyOf": [
                 {"type": "array", "items": length, "minItems": 3, "maxItems": 3},
-                {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]}
+                {"type": "object", "properties": {"x": c, "y": c, "z": c}, "required": ["x", "y", "z"]},
+                named_schema(generator, "face")
             ]
         })
+    }
+}
+
+/// A place on the face, edge or vertex that `key` names, as [`named_pick`] reads it.
+fn named_schema(generator: &mut SchemaGenerator, key: &str) -> Schema {
+    let point = generator.subschema_for::<Point3>();
+    let name = json_schema!({"type": "string", "minLength": 1, "maxLength": 512});
+    json_schema!({
+        "type": "object",
+        "properties": {"point": point, key: name, "body": name},
+        "required": ["point", key, "body"],
+        "additionalProperties": false,
+        "description": "A place picked before a change of the design that moved what it lies on, by that one's name (as `model.faces` lists a face) and its body's: the place goes with it."
+    })
+}
+
+/// Hole's `to`: a [`HoleToObject`], or a place on a named face, edge or vertex, as [`named_pick`]
+/// reads it. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleTo(pub Value);
+
+impl<'de> Deserialize<'de> for HoleTo {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match named_pick(&v) {
+            Some(Ok(_)) => Ok(HoleTo(v)),
+            Some(Err(why)) => Err(D::Error::custom(whole(format!("`to`: {why}")))),
+            None => HoleToObject::deserialize(v).map(|HoleToObject(v)| HoleTo(v)).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for HoleTo {
+    fn schema_name() -> Cow<'static, str> {
+        "HoleTo".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let object = generator.subschema_for::<HoleToObject>();
+        let [face, edge, vertex] = ["face", "edge", "vertex"].map(|key| named_schema(generator, key));
+        json_schema!({"anyOf": [object, face, edge, vertex]})
     }
 }
 
@@ -282,9 +347,8 @@ fn is_blank(v: &Value) -> bool {
     v.as_str().is_some_and(|t| t.trim().is_empty())
 }
 
-/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out, as the handler
-/// leaves them out (`depth`, `diameter`).
-fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
+/// A length as [`LengthExpr`] reads it, where blank text and `null` are left out.
+pub(super) fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
     let v = Value::deserialize(d)?;
     if v.is_null() || is_blank(&v) {
         return Ok(None);
@@ -292,7 +356,7 @@ fn blank_or_length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>
     LengthExpr::deserialize(v).map(Some).map_err(D::Error::custom)
 }
 
-fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn blank_or_length_schema(generator: &mut SchemaGenerator) -> Schema {
     let length = generator.subschema_for::<LengthExpr>();
     json_schema!({"anyOf": [length, blank_text(), {"type": "null"}]})
 }

@@ -665,6 +665,9 @@ impl Revolved {
 ///   in `p`, at most `|w(c)| + sin θ · e`) and `ρ`, the larger lower bound on the two radial
 ///   distances in the box; both must be positive (`e_b` may stand for `e_a`).
 ///
+/// Every rounding is counted ([`revolved_rounding`]): each computed length is taken larger, and
+/// each `ρ` smaller, by the most it can be off.
+///
 /// The bound is symmetric in `a` and `b`. Two cylinders through the same points whose axes
 /// part by `δ` stay within `≈ δ · s / R` of each other over a patch of width `s` at radius
 /// `R`.
@@ -672,6 +675,7 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
     if !region.is_defined() {
         return f64::NAN;
     }
+    let off = revolved_rounding(a, b, region);
     let c = region.mid();
     let corners = region.corners();
     let (qa, qb) = (a.across(c - a.origin), b.across(c - b.origin));
@@ -687,12 +691,12 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
         _ => 0.0,
     };
     // both radial directions are defined over the whole box
-    let (rho_a, rho_b) = (qa.length() - e_a, qb.length() - e_b);
+    let (rho_a, rho_b) = (qa.length() - e_a - 2.0 * off, qb.length() - e_b - 2.0 * off);
     if rho_a.is_nan() || rho_b.is_nan() || rho_a <= 0.0 || rho_b <= 0.0 {
         return f64::NAN;
     }
     let rho = rho_a.max(rho_b);
-    let lip = 2.0 * ((qb - qa).length() + sin_theta * e) / rho;
+    let lip = 2.0 * ((qb - qa).length() + sin_theta * e + 3.0 * off) / rho;
     let g = qb.length() - qa.length();
     // the radii's signs at the centre hold at every corner, or there is no bound
     let (sa, sb) = (a.radius_at(c).signum(), b.radius_at(c).signum());
@@ -704,7 +708,26 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
         }
         at_corners = at_corners.max((g + ra - rb).abs());
     }
-    at_corners + lip * e_a.min(e_b) + sin_theta * e
+    // (the sum's own terms are nonnegative: their rounding is relative)
+    (at_corners + 4.0 * off + lip * (e_a.min(e_b) + off) + sin_theta * e + off) * (1.0 + gamma(32))
+}
+
+/// Not upstream (#36787): the most by which a length read from the definitions of `a` and `b`
+/// at a point of `region` is off by rounding: a distance across an axis, a height, a radius,
+/// and the sine of the axes' angle times a length of the region. Each is a difference of a
+/// point and an origin, correct to its own size, taken through at most 64 further operations
+/// on terms no larger than the sizes summed here, so the bound is `γ_64` of that sum. It is
+/// measured from the surfaces' own origins: moving both and the region changes nothing.
+fn revolved_rounding(a: Revolved, b: Revolved, region: &Extent3d) -> f64 {
+    let size = |s: Revolved| {
+        let far = region
+            .corners()
+            .iter()
+            .map(|&p| (p - s.origin).length())
+            .fold(0.0_f64, f64::max);
+        far * (1.0 + s.slope.abs()) + s.radius.abs()
+    };
+    gamma(64) * (size(a) + size(b))
 }
 
 /// Not upstream: whether two cones (a cylinder is a cone of semi-angle 0), each as its axis
@@ -1037,6 +1060,65 @@ impl Surface {
         }
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36787): whether two cones (a cylinder is a cone of
+    /// semi-angle 0) are one wall inside `region`: their axes are one line within `tol_3d` over
+    /// the heights of `region`, and the surfaces stay within `tol_3d` of each other there
+    /// (`revolved_within`, an enclosed bound). The distance from a point of one line to another
+    /// line is convex along the first, so the two end heights bound every height between.
+    ///
+    /// Unlike [`Surface::same_analytic_surface`], two cylinders that touch along a line from
+    /// outside, or one inside the other, are never one wall here, however thin `region` is:
+    /// their axes stand apart. `false` for any other pair of surfaces.
+    #[must_use]
+    pub fn is_one_wall_inside(&self, other: &Self, tol_3d: f64, region: &Extent3d) -> bool {
+        let (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) = (self.kind(), other.kind()) else {
+            return false;
+        };
+        if !region.is_defined() || region.has_negative_volume() {
+            return false;
+        }
+        let tol = tol_3d.abs();
+        let (a, b) = (Revolved::cone(a), Revolved::cone(b));
+        // the axis of `s` over the region's heights along it, from the axis of `t`; both ways
+        // round, since a region thin along one axis need not be thin along the other
+        let off = revolved_rounding(a, b, region);
+        let axis_stays = |s: Revolved, t: Revolved| {
+            let Some(axis) = s.axis else { return false };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in region.corners() {
+                let h = (p - s.origin).dot(axis);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+            let apart = s.origin - t.origin;
+            [lo, hi]
+                .iter()
+                .all(|&h| t.across(apart + axis * h).length() + 4.0 * off <= tol)
+        };
+        let axes_are_one = axis_stays(a, b) && axis_stays(b, a);
+        axes_are_one && revolved_within(a, b, tol, region)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36787): whether a straight line longer than
+    /// `least`, along this cone's axis, fits in `region`. Two walls standing end to end meet
+    /// in a rim, whose box is no thicker along the axis than the tolerances it was grown by:
+    /// they share a curve and no part of a wall. `false` for any other kind of surface.
+    #[must_use]
+    pub fn axis_runs_farther_than(&self, least: f64, region: &Extent3d) -> bool {
+        let SurfaceKind::Cone(c) = self.kind() else {
+            return false;
+        };
+        let axis = c.rev.position.z_axis();
+        let size = region.size();
+        // the line leaves the box by the side it crosses first (a side it runs level with
+        // gives an infinite length, or NaN where the box is flat there: no limit)
+        [(size.x, axis.x), (size.y, axis.y), (size.z, axis.z)]
+            .iter()
+            .map(|&(side, along)| side / along.abs())
+            .fold(f64::INFINITY, f64::min)
+            > least
+    }
+
     /// Not upstream: whether `other` is of another kind than this surface among plane, cone
     /// (a cylinder is a cone of semi-angle 0), sphere and torus. Two such surfaces share no
     /// region: where they touch tangentially they part as the square of the distance from
@@ -1142,6 +1224,8 @@ impl Surface {
                         nb,
                         whole_surface,
                         &|| k.is_cancelled(),
+                        &|| k.check_real_cancelled(OP_COINC).is_err(),
+                        &|n| k.work_counters.add_coincidence_direction_tests(n),
                     ) == Some(true)
                     {
                         res.are_coincident = true;
@@ -3119,12 +3203,37 @@ impl Surface {
             )?;
 
             // A curve that lies in a plane over some knot spans and leaves it over
-            // others (#19912): those spans become ranges, and the general solve looks
-            // for crossings over the rest.
+            // others (#19912): those spans become ranges, and the general solve looks for
+            // crossings over the rest.
             let split = if dist_to_surface <= distance_tolerance {
                 None
             } else {
                 self.spans_in_plane(k, handles, curve, interval, distance_tolerance)?
+            };
+
+            // A curve with no span in the plane only touches it at places. It is taken for on
+            // the plane all along, as upstream does, and where it is farthest from it is noted,
+            // so that a boolean that lost a wave there is done again with the touches alone
+            // (`crate::kernel::AddedCrossings::with_touches`).
+            let split = match (split, self.kind()) {
+                (Some((ranges, _)), SurfaceKind::Plane(plane))
+                    if ranges.is_empty() && !k.contact_readings().crossings().takes_touches() =>
+                {
+                    if let Some(nurb) = b_spline_part(curve).and_then(BSplineCurve::gw_nurb) {
+                        let (origin, normal, _) = plane.is_planar();
+                        let dips = super::plane_crossings::dips_between(
+                            k,
+                            curve,
+                            nurb,
+                            interval,
+                            (origin, normal),
+                            distance_tolerance,
+                        )?;
+                        k.contact_readings().crossings().note_withheld(&dips);
+                    }
+                    None
+                }
+                (split, _) => split,
             };
 
             // Otherwise: a range solution per dropped curve
@@ -3283,7 +3392,7 @@ impl Surface {
                     uv_domain
                         .contains_point(plane.project_point_to_uv_domain(p), distance_tolerance)
                 };
-                let (left_out, dips) = super::plane_crossings::crossings_left_out(
+                let left_out = super::plane_crossings::crossings_left_out(
                     k,
                     curve,
                     nurb,
@@ -3303,32 +3412,56 @@ impl Surface {
                                 && crossing.t <= start.max(end) + near
                         })
                     },
+                    readings.crossings().takes_thin(),
                 )?;
-                if readings.crossings().notes_every_dip() {
-                    let dips = super::plane_crossings::dips_between(
+                let dips_over = |part: &Extent1d| {
+                    super::plane_crossings::dips_between(
                         k,
                         curve,
                         nurb,
-                        gap,
+                        part,
                         (origin, normal),
                         distance_tolerance,
-                    )?;
-                    readings.crossings().note_dips(&dips);
+                    )
+                };
+                if left_out.withheld {
+                    // a dip past a stretch that lies on the plane is lost with it too
+                    readings.crossings().note_withheld(&dips_over(interval)?);
                 }
-                for crossing in left_out {
-                    if !on_face(curve.evaluate_point(k, crossing.t)?) {
+                if readings.crossings().notes_every_dip() {
+                    readings.crossings().note_dips(&dips_over(gap)?);
+                }
+                for crossing in left_out.crossings {
+                    let point = curve.evaluate_point(k, crossing.t)?;
+                    if !on_face(point) {
                         continue;
                     }
                     let reach = 0.25 * crossing.alone;
                     let part = Extent1d::from_min_max(crossing.t - reach, crossing.t + reach);
-                    for sol in solve_over(&part)?.as_slice() {
-                        if sol.solution_type == SolutionType::SingleValue {
-                            found.push(*sol);
-                            added = true;
-                            readings.crossings().note();
-                            readings.crossings().note_dips(&dips);
+                    let again = solve_over(&part)?;
+                    let known = found.len();
+                    found.extend(
+                        again
+                            .as_slice()
+                            .iter()
+                            .filter(|sol| sol.solution_type == SolutionType::SingleValue)
+                            .copied(),
+                    );
+                    if found.len() == known {
+                        // the solve can miss a shallow crossing here too (#41551); it stays left out
+                        // unless thin ones are asked for: another low wave beside it can be lost
+                        // with it added, where the body without is refused
+                        if !readings.crossings().takes_thin() {
+                            readings.crossings().note_withheld(&dips_over(interval)?);
+                            continue;
                         }
+                        // where it is on the curve is known, and with it where it is on the plane
+                        let uv = plane.project_point_to_uv_domain(point);
+                        found.push(crossing_solution(handles, crossing.t, uv)?);
                     }
+                    added = true;
+                    readings.crossings().note();
+                    readings.crossings().note_dips(&dips_over(interval)?);
                 }
             }
         }
@@ -3484,9 +3617,12 @@ impl Surface {
     /// The knot spans of `curve` over `interval` proved to lie within
     /// `distance_tolerance` of this surface, when it is a plane, as range solutions,
     /// and the intervals between them for the general solve (#19912). `None` when the
-    /// surface is not a plane, the curve has no 3D NURB form or a weight that is not
-    /// positive, or no span is proved to lie in the plane: the curve then keeps the
-    /// ranges of its whole drop, as before.
+    /// surface is not a plane, or the curve has no 3D NURB form or a weight that is not
+    /// positive: the curve then keeps the ranges of its whole drop, as before.
+    ///
+    /// With no span in the plane there is no range, and one gap over the whole interval
+    /// (#41551): the caller's drop is farther than the tolerance somewhere, so a range of the
+    /// whole curve claims a wave between two places where the curve only touches the plane.
     ///
     /// A B-spline span lies in the convex hull of its `p + 1` control points (a rational
     /// one, of their points with positive weights), so it lies within the tolerance of
@@ -3553,7 +3689,7 @@ impl Surface {
                 last_was_gap = true;
             }
         }
-        Ok((!ranges.is_empty()).then_some((ranges, gaps)))
+        Ok(Some((ranges, gaps)))
     }
 }
 
@@ -3586,6 +3722,25 @@ fn control_point_distance(
         value,
         bound: (gamma(6) * size / length + gamma(7) * value) * (1.0 + gamma(8)),
     }
+}
+
+/// The solution of a curve that goes through a surface at its parameter `t`, where the surface's
+/// parameters are `uv`.
+fn crossing_solution<O: SolutionObject>(
+    handles: [Option<O>; 2],
+    t: f64,
+    uv: Point2,
+) -> Result<Solution<O>> {
+    let mut sol = Solution::new();
+    sol.solution_type = SolutionType::SingleValue;
+    sol.num_variables = 3;
+    *sol.start.param_mut(0)? = t;
+    *sol.start.param_mut(1)? = uv.x;
+    *sol.start.param_mut(2)? = uv.y;
+    sol.num_objects = 2;
+    sol.objects[0] = handles[0];
+    sol.objects[1] = handles[1];
+    Ok(sol)
 }
 
 /// The range solution of a curve lying on a surface over the drop `uv_curve`
@@ -5690,6 +5845,92 @@ mod tests {
         }
     }
 
+    /// #36787: a pocket's round wall that leans 1e-5 rad and the straight wall raised from its
+    /// floor part by 1e-3 over 100 mm, and are one wall over the millimetre both reach. Two
+    /// walls that touch from outside, or that stand apart by more than the tolerance, are not.
+    #[test]
+    fn walls_leaning_by_a_hair_are_one_only_where_both_reach() {
+        use crate::surface::cone::Cone;
+
+        // (the axis is X x `y`)
+        let wall = |centre: Vec3, y: Vec3| {
+            Surface::from(Cone::new_cylinder_bounded(
+                centre,
+                Vec3::X,
+                y,
+                2.0,
+                0.0,
+                360.0,
+                100.0,
+                false,
+                false,
+                true,
+            ))
+        };
+        let part = |height: f64| {
+            Extent3d::from_points(Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, height))
+        };
+        let upright = wall(Vec3::ZERO, Vec3::Y);
+        let leaning = wall(Vec3::ZERO, Vec3::new(0.0, 1.0, 1e-5));
+        for (a, b) in [(&upright, &leaning), (&leaning, &upright)] {
+            assert!(a.is_one_wall_inside(b, 2e-5, &part(1.0)));
+            assert!(!a.is_one_wall_inside(b, 2e-5, &part(100.0)));
+        }
+        // end to end, the two walls share a rim: the box holds no more of the axis than the
+        // tolerances it was grown by, and a millimetre of wall is more than that
+        assert!(leaning.axis_runs_farther_than(4e-5, &part(1.0)));
+        assert!(!leaning.axis_runs_farther_than(4e-5, &part(2e-5)));
+        // the point (2, 0, z) is on both, and near it they part as the square of the distance
+        let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Y);
+        let contact = Extent3d::from_points(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));
+        assert!(!upright.is_one_wall_inside(&outside, 2e-5, &contact));
+        let beside = wall(Vec3::new(1e-4, 0.0, 0.0), Vec3::Y);
+        assert!(!upright.is_one_wall_inside(&beside, 2e-5, &part(1.0)));
+        assert!(!upright.is_one_wall_inside(&leaning, 2e-5, &Extent3d::new()));
+        // two walls square to each other that cross in a box thin along the upright one alone
+        let lying = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::Z,
+            2.0,
+            0.0,
+            360.0,
+            100.0,
+            false,
+            false,
+            true,
+        ));
+        let speck = Extent3d::from_points(
+            Vec3::new(-1e-4, 1.99999, -1e-5),
+            Vec3::new(1e-4, 2.00001, 1e-5),
+        );
+        assert!(!upright.is_one_wall_inside(&lying, 2e-5, &speck));
+        assert!(!lying.is_one_wall_inside(&upright, 2e-5, &speck));
+    }
+
+    /// #36787: the bound on how far two walls part counts its rounding, from the walls' own
+    /// place: two coaxial cylinders whose radii differ by exactly 2^-16 part by no less, near
+    /// the world origin and far from it.
+    #[test]
+    fn the_revolved_bound_is_no_less_than_the_walls_part() {
+        let step = 1.0 / 65536.0;
+        for place in [0.0, 1048576.0] {
+            let origin = Vec3::new(place, -place, place);
+            let wall = |radius: f64| Revolved {
+                origin,
+                axis: Some(Vec3::Z),
+                radius,
+                slope: 0.0,
+            };
+            let part = Extent3d::from_points(
+                origin + Vec3::new(1.75, -0.25, 0.0),
+                origin + Vec3::new(2.25, 0.25, 1.0),
+            );
+            let bound = revolved_separation_bound(wall(2.0), wall(2.0 + step), &part);
+            assert!(bound > step && bound < step * (1.0 + 1e-6), "{bound}");
+        }
+    }
+
     #[test]
     fn a_cylinder_and_torus_with_matching_second_order_contact_are_distinct() {
         use crate::surface::cone::Cone;
@@ -6297,6 +6538,64 @@ mod tests {
                 on_curve.closer_than(1e-6, on_surface),
                 "{on_curve:?} {on_surface:?}"
             );
+        }
+    }
+
+    /// A list long enough for chunks comes out of a solve whole and in order: the zigzag
+    /// through (i, 1.5, 1) for even i and (i, 1.5, -1) for odd i, its parameter x, crosses the
+    /// patch z = 0 over 201 x 3 halfway along each of its 201 spans, at u = x / 201 and v = 0.5.
+    #[test]
+    fn a_long_zigzag_crosses_a_patch_once_on_each_span() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let spans = 201_u32;
+        let length = f64::from(spans);
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(length, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(length, 3.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let points: Vec<Vec3> = (0..=spans)
+            .map(|i| Vec3::new(f64::from(i), 1.5, if i % 2 == 0 { 1.0 } else { -1.0 }))
+            .collect();
+        let knots: Vec<f64> = (0..=spans).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[spans as usize] = 2;
+        let c = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::PolylineForm,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::UniformKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let sols = s
+            .global_curve_intersect(
+                &k,
+                [Opaque::Curve, Opaque::Surface],
+                &s.natural_uv_domain_if_built(),
+                &c,
+                &c.natural_interval(),
+                1e-6,
+            )
+            .unwrap();
+        assert_eq!(sols.as_slice().len(), spans as usize);
+        for (i, sol) in (0..spans).zip(sols.as_slice()) {
+            let x = f64::from(i) + 0.5;
+            assert!((sol.start.parameters[0] - x).abs() < 1e-6, "{i}: {sol:?}");
+            assert!((sol.start.parameters[1] - x / length).abs() < 1e-6, "{i}");
+            assert!((sol.start.parameters[2] - 0.5).abs() < 1e-6, "{i}");
         }
     }
 
