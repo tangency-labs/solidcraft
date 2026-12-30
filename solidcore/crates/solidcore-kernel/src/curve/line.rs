@@ -2235,9 +2235,10 @@ impl Line {
     }
 
     /// Refreshes the analytic data from the NURB after the NURB was edited
-    /// (`RefreshAnalytics`): domain = NURB domain, point and unit vector from the NURB
-    /// end points (in reverse when `inside_out`), scale = chord / domain length (`1`
-    /// when below `SM_EFF_ZERO`).
+    /// (`RefreshAnalytics`). The point and unit vector come from the NURB endpoints,
+    /// in reverse order when `inside_out`. If bounding roundoff over a distant STEP
+    /// interval exceeds the line check's tolerance, the refit uses a unit STEP interval
+    /// with its origin at the endpoint.
     ///
     /// # Errors
     ///
@@ -2253,23 +2254,43 @@ impl Line {
             Err(_) => (Vec3::UNDEF, Vec3::UNDEF),
         };
 
-        // switch on m_bInsideOut
-        if self.inside_out {
-            self.vector = start - end;
-            self.scale = self.vector.length() / self.anal_domain.length();
-            if self.scale < EFF_ZERO {
-                self.scale = 1.0;
-            }
-            self.vector = self.vector.unitize_or_z();
-            self.point = end - self.vector * self.scale * self.anal_domain.min();
+        let (anchor, opposite) = if self.inside_out {
+            (end, start)
         } else {
-            self.vector = end - start;
-            self.scale = self.vector.length() / self.anal_domain.length();
-            if self.scale < EFF_ZERO {
-                self.scale = 1.0;
-            }
-            self.vector = self.vector.unitize_or_z();
-            self.point = start - self.vector * self.scale * self.anal_domain.min();
+            (start, end)
+        };
+        let chord = opposite - anchor;
+        let chord_len = chord.length();
+        let domain = self.anal_domain;
+        let domain_len = domain.length();
+        let scale = chord_len / domain_len;
+        self.vector = chord.unitize_or_z();
+
+        let use_local_origin = domain.min() != 0.0
+            && domain.is_bounded()
+            && !is_zero(domain_len)
+            && chord_len >= EFF_ZERO
+            && scale.is_finite()
+            && scale >= EFF_ZERO
+            && {
+                let coordinate = anchor.max_dimension().max(opposite.max_dimension());
+                let reach = domain.max_dimension() * scale * self.vector.max_dimension();
+                // Per coordinate, forming the origin uses three operations, mapping the
+                // NURB parameter costs gamma(8) (step_param_enclosure), and evaluating
+                // the point uses three operations. Four more roundings cover the bound
+                // itself. Reach bounds each term added and subtracted along the line over
+                // the whole interval. A factor of two covers the Euclidean norm in 3D.
+                let roundoff = 2.0 * gamma(3 + 8 + 3 + 4) * (coordinate + 2.0 * reach);
+                roundoff > EFF_ZERO * (1.0 + coordinate)
+            };
+        if use_local_origin {
+            // A knot interval's length can equal one of Extent1d's unbounded markers.
+            self.anal_domain = Extent1d::from_min_max(0.0, 1.0);
+            self.scale = chord_len;
+            self.point = anchor;
+        } else {
+            self.scale = if scale < EFF_ZERO { 1.0 } else { scale };
+            self.point = anchor - self.vector * self.scale * domain.min();
         }
         Ok(())
     }

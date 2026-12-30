@@ -9,9 +9,9 @@ use solidcore::{
     curve::{
         crv_in_volume::CrvInVolume,
         crv_on_surf::CrvOnSurf,
-        curve::{p2 as types, Curve},
+        curve::{p2 as types, Curve, CurveKind},
         hermite_curve::HermiteCurve,
-        line::Line,
+        line::{BoundedLineOptions, Line},
         offset_curve::OffsetCurve,
         projected_curve::{OwnsCurve, ProjectedCurve},
     },
@@ -21,14 +21,14 @@ use solidcore::{
         extent2d::Extent2d,
         transform::Transform,
     },
-    math::{Point2, Vec2, Vec3, UNDEF_DOUBLE},
+    math::{Point2, Vec2, Vec3, EFF_ZERO, INFINITE_PARAMETER, UNDEF_DOUBLE},
     nurbs::b_spline_curve::p1::ProjectionType,
     surface::{
         plane::Plane,
         surface::Surface,
         volume::{Volume, VolumeKind},
     },
-    topology::brep::validation::curve_assert_valid,
+    topology::{brep::validation::curve_assert_valid, face::p2::edit_uv_end_point},
     Kernel,
 };
 
@@ -74,6 +74,93 @@ fn uv_line(a: [f64; 2], b: [f64; 2]) -> Curve {
         Vec3::new(b[0], b[1], 0.0),
         2,
     ))
+}
+
+#[test]
+fn closing_a_planar_trim_keeps_the_line_and_nurbs_endpoints_aligned() {
+    let k = Kernel::default();
+    let start = Vec3::new(0.4, 8.2, 0.0);
+    let end = Vec3::new(3.7, 4.1, 0.0);
+    let open_start = start + Vec3::new(0.00001, 0.0, 0.0);
+    let shifted = Extent1d::from_min_max(524_288.0, 524_292.0);
+    let far = 1_073_741_824.0;
+    let marker_length = Extent1d::from_min_max(far, far + INFINITE_PARAMETER);
+    let step = Extent1d::from_min_max(0.0, 1.0);
+    let tolerance = EFF_ZERO * (1.0 + start.max_dimension().max(end.max_dimension()));
+
+    // The corner fix moves the NURBS endpoint. The line's analytic parameterization must
+    // recover that point while the trim keeps the interval it inherited from the edge.
+    for (natural, inside_out) in [(shifted, false), (shifted, true), (marker_length, false)] {
+        let (origin, chord) = if inside_out {
+            (end, open_start - end)
+        } else {
+            (open_start, end - open_start)
+        };
+        let mut line = Line::bounded(
+            origin,
+            chord,
+            &step,
+            &BoundedLineOptions {
+                scale: chord.length(),
+                dim: 2,
+                inside_out,
+                ..BoundedLineOptions::default()
+            },
+        );
+        line.edit_parameterization(&natural).unwrap();
+        let mut trim = Curve::from(line);
+        edit_uv_end_point(&k, &mut trim, Point2::new(start.x, start.y), true, None).unwrap();
+        assert_eq!(trim.natural_interval(), natural);
+        assert_eq!(check(trim.clone()), (true, vec![]));
+        let CurveKind::Line(line) = trim.kind() else {
+            panic!("the edited trim must remain a line");
+        };
+        assert!(line.is_bounded());
+        let ends = line.ends_copy().unwrap();
+        for (parameter, analytic_target, nurbs_end) in [
+            (natural.min(), start, ends.start),
+            (natural.max(), end, ends.end),
+        ] {
+            assert!(nurbs_end.distance(analytic_target) <= tolerance);
+            let gap = line.evaluate_point(parameter).distance(nurbs_end);
+            assert!(
+                gap <= tolerance,
+                "endpoint gap {gap:e} exceeds {tolerance:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closing_a_planar_trim_preserves_precision_between_exact_endpoints() {
+    let shift = 524_288.0;
+    let interval = Extent1d::from_min_max(shift, shift + 1.0);
+    let line = Line::create_line_segment(
+        2,
+        Vec3::new(-0.00001, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.0),
+        Some(&interval),
+    )
+    .unwrap();
+    let mut trim = Curve::from(line);
+    edit_uv_end_point(
+        &Kernel::default(),
+        &mut trim,
+        Point2::new(0.0, 0.0),
+        true,
+        None,
+    )
+    .unwrap();
+    let CurveKind::Line(line) = trim.kind() else {
+        panic!("the edited trim must remain a line");
+    };
+    assert_eq!(line.natural_interval(), interval);
+    // Both endpoints are exactly representable even with the distant origin. One ulp
+    // past the midpoint exposes the loss of interior precision in that representation.
+    let parameter = shift + 0.5 + f64::EPSILON * shift;
+    let expected = 3.0 * (parameter - shift);
+    let gap = (line.evaluate_point(parameter).x - expected).abs();
+    assert!(gap <= 4.0 * EFF_ZERO, "interior point gap {gap:e}");
 }
 
 #[test]
