@@ -988,6 +988,9 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // One feature's message: not offered for several.
     if !rule.many && feature_message(app, id).is_some() {
         let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
+        if failed && solidcraft_engine::cmd::pick_history::inputs(feature).is_some() {
+            v.push(Item::action("ui.pickHistory", tr!(app, "cmd.timeline.inspect_pick"), "inspect").with(json!({ "feature": id })));
+        }
         let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
         v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
@@ -4359,6 +4362,51 @@ mod tests {
         std::sync::Arc::make_mut(&mut h.app.session.doc).marker = None;
         std::sync::Arc::make_mut(&mut h.app.session.doc).features[1].suppressed = true;
         check(&h, &ids, Some(Status::Warning), Some(a), "a suppressed feature has none");
+    }
+
+    #[test]
+    fn closing_pick_history_preserves_the_live_selection_and_undo() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[100,40,7],[60,40,7],[60,70,7],[0,70,7]],"radius":"5 mm","name":"Corner rounds"})).unwrap();
+        h.app.run("edit.checkpoint", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":"Outline"})).unwrap();
+        h.app.run("sketch.delete", json!({"entities":["l2","l3","l4","l5"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("timeline.rename", json!({"feature":"Plate","name":"Edited plate"})).unwrap();
+        h.frames(3);
+        let id = h.app.session.doc.find_feature("Corner rounds").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        let item = super::feature_items(&h.app, id).into_iter().find(|i| i.id == "ui.pickHistory").unwrap();
+        let state = |h: &Harness| {
+            let s = &h.app.session;
+            (s.revision, s.selection.clone(), s.undo.len(), s.redo.len(), s.checkpoints().collect::<Vec<_>>())
+        };
+        let before = state(&h);
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        assert!(h.app.pick_history.is_some());
+        crate::test_support::click(&mut h, "dialog:pick_preview");
+        assert!(crate::scenario::handle_at("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        // A dropdown owns the first Escape. The second closes only the comparison.
+        crate::test_support::click(&mut h, "dialog:Edge");
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert!(h.app.pick_history.is_some());
+        assert!(crate::scenario::rect_of("dialog:pick_history").is_some());
+        assert_eq!(state(&h), before);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.pick_history.is_none());
+        assert_eq!(state(&h), before);
     }
 
     #[test]

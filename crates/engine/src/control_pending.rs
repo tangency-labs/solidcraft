@@ -75,6 +75,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "render.settings.get"
                 | "file.slicers"
                 | "file.apps"
+                | "timeline.inspect_pick"
         )
 }
 

@@ -17,12 +17,14 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::cmd::pick_history;
+use crate::schema::edit::{InspectPickParams, PickEvidence};
 use crate::{EngineError, Evaluated, Result, Session};
 
 const MAGIC: &[u8; 4] = b"SCA1";
-/// Largest request: the design as it stands, without its model.
+/// Largest request, including both documents for a comparison.
 pub const MAX_REQUEST: usize = 512 << 20;
-/// Largest reply: the design the commands end with and its model cache.
+/// Largest reply, either a design with its model cache or pick evidence.
 pub const MAX_REPLY: usize = 1 << 30;
 /// Most commands one request evaluates.
 const MAX_COMMANDS: usize = 10_000;
@@ -69,15 +71,86 @@ fn read_request(bytes: &[u8]) -> Result<(Vec<(String, Value)>, solidcraft_doc::D
     Ok((listed, doc))
 }
 
+// A read-only comparison needs two documents and returns evidence, never a model to prime.
+// Keep its packet distinct from a list of editing commands.
+const PICK: &[u8; 4] = b"SCP1";
+pub type PickAnswer = std::result::Result<PickEvidence, String>;
+
+/// Send only the selected user checkpoint. The panel always specifies a path, even at the root.
+/// Pending placements live outside the document, so check both sides before dispatching.
+pub fn pick_request(s: &Session, params: &Value) -> Result<Vec<u8>> {
+    let pick: InspectPickParams = serde_json::from_value(params.clone()).map_err(|e| bad(e.to_string()))?;
+    let saved = pick_history::saved(s, pick.checkpoint.0)?;
+    let path = pick.path.as_ref().ok_or_else(|| bad("choose an occurrence path"))?;
+    if path.iter().any(|id| s.pending_moves.contains_key(id) || saved.pending_moves.contains_key(id)) {
+        return Err(bad("the occurrence has an uncaptured move"));
+    }
+    let metadata = serde_json::to_vec(&(s.validation(), params)).map_err(|e| bad(e.to_string()))?;
+    let mut packet = PICK.to_vec();
+    let mut append = |part: &[u8]| -> Result<()> {
+        if packet.len().saturating_add(4).saturating_add(part.len()) > MAX_REQUEST {
+            return Err(bad("comparison too large to send"));
+        }
+        let length = u32::try_from(part.len()).map_err(|_| bad("comparison too large to send"))?;
+        packet.extend(length.to_le_bytes());
+        packet.extend(part);
+        Ok(())
+    };
+    append(&metadata)?;
+    for doc in [&s.doc, &saved.doc] {
+        let design =
+            solidcraft_io::write_design_container_with_compression(doc, solidcraft_io::DesignCompression::Fast).map_err(|e| bad(e.to_string()))?;
+        append(&design)?;
+    }
+    Ok(packet)
+}
+
+fn pick_part(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    let short = || bad("truncated comparison");
+    let (length, rest) = bytes.split_at_checked(4).ok_or_else(short)?;
+    let length = u32::from_le_bytes(length.try_into().map_err(|_| short())?) as usize;
+    rest.split_at_checked(length).ok_or_else(short)
+}
+
+/// A failed or interrupted pick job must never fall back to evaluation on the page.
+pub fn pick_answer(bytes: &[u8]) -> PickAnswer {
+    if bytes.len() > MAX_REPLY {
+        return Err("comparison reply too large".into());
+    }
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())?
+}
+
 /// The worker's side: a session it keeps from one request to the next, so the features a request
 /// leaves as they were come from its evaluation cache rather than being evaluated again.
 #[derive(Default)]
 pub struct Mirror(Option<Session>);
 
 impl Mirror {
-    /// Evaluate a [`request`]'s commands and reply with the document they end with and its model.
+    fn answer_pick(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        let (metadata, rest) = pick_part(packet)?;
+        let (current, rest) = pick_part(rest)?;
+        let (saved, tail) = pick_part(rest)?;
+        if !tail.is_empty() {
+            return Err(bad("trailing comparison data"));
+        }
+        let (validation, pick): (solidcraft_kernel::Validation, InspectPickParams) =
+            serde_json::from_slice(metadata).map_err(|e| bad(e.to_string()))?;
+        let (current, _) = solidcraft_io::read_design_with_model(current).map_err(|e| bad(e.to_string()))?;
+        let (saved, _) = solidcraft_io::read_design_with_model(saved).map_err(|e| bad(e.to_string()))?;
+        let cache = &self.0.get_or_insert_with(Session::default).model;
+        let session = Session::opened_sharing_cache(current, validation, cache);
+        let answer = pick_history::compare_at(&session, pick, &saved, |_| false).map_err(|e| e.to_string());
+        serde_json::to_vec(&answer).map_err(|e| bad(e.to_string()))
+    }
+
+    /// Answer a [`pick_request`] with evidence, or evaluate a [`request`] and reply with the document and model.
     /// No commands (an undo or redo step) evaluates the design the request holds, as it is.
     pub fn answer(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        if request.len() <= MAX_REQUEST
+            && let Some(packet) = request.strip_prefix(PICK)
+        {
+            return self.answer_pick(packet);
+        }
         let (commands, doc) = read_request(request)?;
         let session = self.0.get_or_insert_with(Session::default);
         session.doc = Arc::new(doc);

@@ -244,6 +244,58 @@ fn a_reading_behind_another_tab_places_no_part() {
     }
 }
 
+/// A pick is compared with a checkpoint on a copy that has that checkpoint, and answers as on the
+/// window.
+#[test]
+fn a_pick_read_at_a_checkpoint_is_answered_from_a_copy_as_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    for (id, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+        ("sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [60, 40], [60, 70], [0, 70]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Outline", "distance": 15, "operation": "new_body"})),
+        ("solid.fillet", json!({"edges": [[100, 40, 7]], "radius": 5, "name": "Round"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let checkpoint = h.app.session.checkpoint();
+    // The step whose corner was rounded goes, so the fillet fails.
+    for (id, params) in [
+        ("sketch.edit", json!({"sketch": "Outline"})),
+        ("sketch.delete", json!({"entities": ["l2", "l3", "l4", "l5"]})),
+        ("sketch.line", json!({"points": ["l1.end", [100, 70], "l6.start"]})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let id = "timeline.inspect_pick";
+    let params = json!({"feature": "Round", "index": 0, "checkpoint": checkpoint});
+    let here = h.app.run(id, params.clone()).unwrap();
+    assert_eq!(here["checkpoint"], checkpoint);
+    let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let (req, reply) = ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+    assert!(copy_read_for(&h.app.session, &req).is_some(), "read on a copy");
+    assert!(req.ticket.take());
+    assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "left the window thread");
+    let beside = (0..3000)
+        .find_map(|_| {
+            h.app.poll_control_jobs(&h.ctx);
+            let answer = reply.try_recv().ok();
+            if answer.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answer
+        })
+        .expect("answered");
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(untimed(&beside["result"]), untimed(&here));
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(history, h.app.session.undo.len());
+}
+
 /// The long readings an agent sent alone ran on the window thread (`inspect.compare` cuts two
 /// bodies one from the other, `inspect.classify_points` is called for points by the thousand):
 /// they are read on a copy now, the window's design untouched, and answer as on the window. A
