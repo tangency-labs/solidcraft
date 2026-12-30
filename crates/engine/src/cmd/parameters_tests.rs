@@ -72,6 +72,73 @@ fn width_follows_an_expression() {
     assert!(e.contains("expected a length, got an angle"), "{e}");
 }
 
+/// #39410: a unit given for a feature's size is used for a plain number, as a user parameter's is.
+/// Where it would change another expression, is of another kind or is no unit, it is refused and
+/// nothing changes; where it makes no difference it is taken. Capitals and the inch, foot and
+/// degree marks are read too, and the unit is saved as an expression reads it.
+#[test]
+fn a_unit_given_for_a_features_size_is_used_or_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    let value = |s: &mut Session, name: &str| row(&run(s, "parameters.list", json!({"filter": "all"})), name)["value"].as_f64().unwrap();
+    for name in ["d1", "h"] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "5", "unit": "in"}));
+        assert!((value(&mut s, name) - 127.0).abs() < 1e-9, "{name}");
+    }
+    assert!(rel(volume(&mut s), 127.0 * 20.0 * 10.0) < 1e-9);
+    for (expression, unit, why) in
+        [("h + 1", "in", "write `in` after the numbers in `h + 1`"), ("5", "deg", "`d1` takes a length"), ("5", "furlong", "unknown unit `furlong`")]
+    {
+        let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!(e.contains(why), "{expression} {unit}: {e}");
+        assert!((value(&mut s, "d1") - 127.0).abs() < 1e-9, "{expression} {unit}");
+    }
+    for (expression, unit, want) in [("30 mm", "in", 30.0), ("h / 2", "in", 63.5), ("7", "", 7.0), ("h + 1", "mm", 128.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!((value(&mut s, "d1") - want).abs() < 1e-9, "{expression} {unit}: {}", value(&mut s, "d1"));
+    }
+    let saved = |s: &mut Session, name: &str| {
+        let list = run(s, "parameters.list", json!({"filter": "all"}));
+        let row = row(&list, name);
+        (row["expression"].as_str().unwrap_or_default().to_string(), row["value"].as_f64().unwrap_or(f64::NAN))
+    };
+    for units in ["mm", "in"] {
+        run(&mut s, "document.units", json!({"units": units}));
+        for (number, unit, expression, want) in [
+            ("6", "MM", "6 mm", 6.0),
+            ("6", " Mm ", "6 mm", 6.0),
+            ("6", "\"", "6 in", 152.4),
+            ("6", "″", "6 in", 152.4),
+            ("6", "IN", "6 in", 152.4),
+            ("2", "'", "2 ft", 609.6),
+            ("2", "′", "2 ft", 609.6),
+        ] {
+            run(&mut s, "parameters.change", json!({"name": "d1", "expression": number, "unit": unit}));
+            let (e, v) = saved(&mut s, "d1");
+            assert!(e == expression && (v - want).abs() < 1e-9, "{number} {unit} in {units}: {e}, {v}");
+        }
+        for (unit, why) in [("Furlong", "unknown unit `Furlong`"), ("DEG", "`d1` takes a length")] {
+            let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "6", "unit": unit}));
+            assert!(e.contains(why), "{unit} in {units}: {e}");
+            assert_eq!(saved(&mut s, "d1").0, "2 ft", "{unit} in {units}");
+        }
+    }
+    // An angle: the taper of an extrude, `d2` after its distance.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "taper": 5}));
+    for (number, unit, expression, want) in [("3", "DEG", "3 deg", 3.0), ("4", "°", "4 deg", 4.0), ("6", "Degrees", "6 deg", 6.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d2", "expression": number, "unit": unit}));
+        let (e, v) = saved(&mut s, "d2");
+        assert!(e == expression && (v - want).abs() < 1e-9, "{number} {unit}: {e}, {v}");
+    }
+    let e = err(&mut s, "parameters.change", json!({"name": "d2", "expression": "6", "unit": "'"}));
+    assert!(e.contains("`d2` takes an angle, so its unit can't be `ft`"), "{e}");
+}
+
 /// Setting a value back reuses the earlier results and says so: the features it restored are
 /// reported next to `recomputed`, so `recomputed: 0` is not mistaken for "nothing changed". A
 /// sketch dimension set back solves the sketch again from its current state (value edits
@@ -1486,6 +1553,47 @@ fn a_dimension_between_two_free_points_driven_to_zero_and_back_keeps_its_sides()
     }
 }
 
+/// #39568: a sketch's driven angle between a base and a slanted edge, `right` tall at one end and
+/// 60 mm at the other, reads the angle between them whichever way the edge leans: in the solved
+/// sketch, in the stored one and by its parameter, after each edit and after undoing them.
+#[test]
+fn a_driven_angle_keeps_its_angle_when_a_parameter_leans_its_edge_the_other_way() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "right", "expression": "100 mm"}));
+    let feature = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 100], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    for (line, length) in [("l2", json!("right")), ("l4", json!(60))] {
+        run(&mut s, "sketch.constraint.vertical", json!({"line": line}));
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": length}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 60}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l3"], "type": "angle", "driven": true, "name": "tilt"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slope = |right: f64| ((right - 60.0).abs() / 60.0).det_atan().to_degrees();
+    assert!((made["measured"].as_f64().unwrap() - slope(100.0)).abs() < 1e-6, "{made}");
+    let reads = |s: &Session, right: f64| {
+        let solved = s.model.state().sketch(feature).unwrap().sketch.clone();
+        for sk in [&solved, s.doc.sketch(feature).unwrap()] {
+            let c = sk.constraints.iter().find(|c| c.driven).unwrap();
+            for angle in [c.kind.value(), solidcraft_sketch::measure_dimension(sk, &c.kind)] {
+                assert!((angle.unwrap().to_degrees() - slope(right)).abs() < 1e-6, "right {right}: {c:?}");
+            }
+        }
+        let tilt = s.model.state().driven_params()["tilt"].to_kind(solidcraft_doc::expr::Kind::Angle).unwrap();
+        assert!((tilt.to_degrees() - slope(right)).abs() < 1e-6, "right {right}: tilt {tilt}");
+    };
+    let edits = [20.0, 100.0, 60.0, 20.0, 140.0, 30.0];
+    for right in edits {
+        run(&mut s, "parameters.change", json!({"name": "right", "expression": format!("{right} mm")}));
+        reads(&s, right);
+    }
+    for right in edits.into_iter().rev().skip(1).chain([100.0]) {
+        run(&mut s, "edit.undo", json!({}));
+        reads(&s, right);
+    }
+}
+
 #[test]
 fn an_unsolvable_value_edit_is_refused_and_changes_nothing() {
     let (mut s, feature, params) = linkage_session();
@@ -2206,6 +2314,42 @@ fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
     assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
 }
 
+/// #17289: a rectangle's corners snapped to the origin and to a projected corner of a body hold
+/// its width, and the refusal listed bare ids that did not say so. Both joins are named, with
+/// what they join; deleting one of them lets the value be taken.
+#[test]
+fn a_width_held_by_the_origin_and_a_projected_corner_names_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 8, "height": 5, "center": [30, 4, 2.5]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 4, 5]}, "name": "Lid"}));
+    let of = |s: &Session| s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    // The face's outline comes in projected: its corner at (60, 8) from the origin.
+    let sk = of(&s);
+    let at = |x: f64, y: f64| {
+        let near = |p: &&solidcraft_sketch::SPoint| p.link.is_some() && (p.pos.x - x).abs() < 1e-9 && (p.pos.y - y).abs() < 1e-9;
+        sk.points.iter().find(near).unwrap().id.clone()
+    };
+    let (near, far) = (at(0.0, 0.0), at(60.0, 8.0));
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [50, 7]}));
+    let (bottom, low, high) = (r["sides"]["bottom"].clone(), r["corners"]["bottom_left"].clone(), r["corners"]["top_right"].clone());
+    let width = run(&mut s, "sketch.dimension", json!({"entities": [bottom], "value": 60}));
+    let join = |s: &mut Session, a: &Value, b: &str| {
+        run(s, "sketch.constraint.coincident", json!({"a": a, "b": b}))["created"]["constraints"][0].as_str().unwrap().to_string()
+    };
+    let (first, second) = (join(&mut s, &low, "origin"), join(&mut s, &high, &far));
+    let change = json!({"name": width["param"], "expression": "30"});
+    let e = err(&mut s, "parameters.change", change.clone());
+    let (low, high) = (low.as_str().unwrap(), high.as_str().unwrap());
+    let want = format!(
+        "; {first} joins `{low}` to the sketch origin and {second} joins `{high}` to projected `{far}`, which cannot move: \
+         delete one of them to free its point; the values were not changed"
+    );
+    assert!(e.contains("its constraints would conflict (k") && e.contains(&want), "{e}");
+    assert!(!e.contains(&format!("`{near}`")), "{e}: the outline's other corner holds nothing");
+    run(&mut s, "sketch.delete", json!({"entities": [second]}));
+    run(&mut s, "parameters.change", change);
+}
+
 /// A length held by both another dimension and a fixed line gets both causes in one refusal. The
 /// 40 and 20 long lines run end to end to `wall` at x = 60: with `wall` fixed, 50 for the first
 /// needs the second to be 10 while its dimension says 20.
@@ -2253,7 +2397,7 @@ fn a_length_held_by_an_equal_dimension_and_a_fixed_line_is_not_told_to_equal_it(
 
 /// The same two lines of 25 up to a projected edge at x = 50 (#34371 review): an edge that stays
 /// with its source holds the ends as a fixed line does, but Fix/Unfix cannot release it, so it is
-/// not named. Setting one length to the other is refused there too, so it is not suggested.
+/// named with the join that can be deleted instead (#17289). Setting one length to the other is refused there too, so it is not suggested.
 #[test]
 fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal_it() {
     let mut s = Session::default();
@@ -2266,10 +2410,11 @@ fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal
     // Last, as the lengths already end there: with the edge first, the second would be refused as
     // already determined.
     let edge = run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [50, 15, 0]}]}))["links"][0]["curves"][0].clone();
-    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": edge}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": &edge}));
     let e = refusal_naming_the_other(&mut s, "35");
     assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
     assert!(!e.contains("Fix/Unfix"), "{e}: nothing here can be released");
+    assert!(e.contains(&format!("joins `l2.end` to projected `{}`, which cannot move", edge.as_str().unwrap())), "{e}: names what holds the end");
 }
 
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
@@ -2367,6 +2512,186 @@ fn a_parameter_fillet_radius_at_a_full_round_is_refused_with_its_radius() {
     // The refused value was not stored, and the sketch still follows other values.
     let r = run(&mut s, "parameters.change", json!({"name": "r", "expression": "5"}));
     assert_eq!(r["value"].as_f64(), Some(5.0), "{r}");
+}
+
+/// The far x of a sketch's stored points, after `width` is changed to each of `ok` in turn.
+fn assert_width_follows(s: &mut Session, feature: u64, ok: &[f64]) {
+    for width in ok {
+        run(s, "parameters.change", json!({"name": "width", "expression": format!("{width} mm")}));
+        let far = far_x(s, feature);
+        assert!((far - width).abs() < 1e-6, "{width}: {far}");
+    }
+}
+
+/// #39654: a line runs smoothly into a curve 10 mm wide, 40 mm wide together. At 5 mm the line
+/// would have to be 5 - 10 = -5 mm long: it turned round and ran back over the curve, reported
+/// solved. The change is refused, as it was for an arc without a sweep dimension.
+#[test]
+fn a_width_that_would_fold_a_line_back_over_the_curve_it_runs_into_is_refused() {
+    let arc = |s: &mut Session| {
+        run(s, "sketch.arc.center_point", json!({"center": [30, 10], "start": [30, 0], "end": [40, 10]}));
+        run(s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+        run(s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+        run(s, "sketch.dimension", json!({"entities": ["a1"], "type": "sweep", "value": "90 deg"}));
+        "a1.end".to_string()
+    };
+    let spline = |s: &mut Session, joint: &str, points: &[[f64; 2]]| {
+        run(s, "sketch.spline.control_point", json!({"points": points}));
+        run(s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "p1"}));
+        run(s, joint, json!({"a": "l1", "b": "s1"}));
+        for (i, [x, y]) in points.iter().enumerate().skip(1) {
+            let entities = json!(["l1.end", format!("p{}", i + 1)]);
+            run(s, "sketch.dimension", json!({"entities": entities, "type": "distance_x", "value": x - 30.0}));
+            if *y > 0.0 {
+                run(s, "sketch.dimension", json!({"entities": entities, "type": "distance_y", "value": y}));
+            }
+        }
+        format!("p{}", points.len())
+    };
+    // Measured from the origin, the change is first solved with the origin held, and that result
+    // is stored; measured to it, the origin is not held and the evaluation solves alone.
+    let cases = ["arc", "tangent spline", "curvature spline"].into_iter().flat_map(|case| [(case, true), (case, false)]);
+    for (case, from_origin) in cases {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+        let end = match case {
+            "arc" => arc(&mut s),
+            "tangent spline" => spline(&mut s, "sketch.constraint.tangent", &[[30.0, 0.0], [34.0, 0.0], [40.0, 4.0], [40.0, 10.0]]),
+            _ => spline(&mut s, "sketch.constraint.curvature", &[[30.0, 0.0], [33.0, 0.0], [36.0, 0.0], [40.0, 4.0], [40.0, 10.0]]),
+        };
+        let entities = if from_origin { json!(["origin", end]) } else { json!([end, "origin"]) };
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": "distance_x", "value": "width"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+        let e = err(&mut s, "parameters.change", json!({"name": "width", "expression": "5 mm"}));
+        assert!(e.contains("flip the sketch over") || e.contains("shrink l1 to a point"), "{case}, from the origin {from_origin}: {e}");
+        assert!(e.contains("the values were not changed"), "{case}, from the origin {from_origin}: {e}");
+        assert!((far_x(&s, feature) - 40.0).abs() < 1e-6, "{case}, from the origin {from_origin}: the sketch is where it was");
+        // Widths that leave the line a length still work, both ways.
+        assert_width_follows(&mut s, feature, &[12.0, 40.0]);
+    }
+}
+
+/// #39654: the same with an offset curve in the sketch, whose second solve, with the offset in
+/// place, started from the folded line and reported it solved.
+#[test]
+fn a_width_that_would_fold_a_line_back_is_refused_beside_an_offset_curve() {
+    for from_origin in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [30, 10], "start": [30, 0], "end": [40, 10]}));
+        run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "sweep", "value": "90 deg"}));
+        let entities = if from_origin { json!(["origin", "a1.end"]) } else { json!(["a1.end", "origin"]) };
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": "distance_x", "value": "width"}));
+        // Left of the origin, so the arc's end stays the farthest point.
+        run(&mut s, "sketch.line", json!({"points": [[-30, 30], [-10, 30]]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l2"], "distance": 2, "side": [-20, 40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+        assert_eq!(s.doc.sketch(feature).unwrap().offsets.len(), 1);
+        let e = err(&mut s, "parameters.change", json!({"name": "width", "expression": "5 mm"}));
+        assert!(e.contains("flip the sketch over") && e.contains("the values were not changed"), "from the origin {from_origin}: {e}");
+        assert!((far_x(&s, feature) - 40.0).abs() < 1e-6, "from the origin {from_origin}: the sketch is where it was");
+        assert_width_follows(&mut s, feature, &[12.0, 40.0]);
+    }
+}
+
+/// #39654: a line's length keeps the line's start (#6070) where one solve with the start held
+/// folds a joint back and only steps keep it smooth. Nothing else holds this sketch in place: a
+/// line into an arc of radius 10, and that into one of radius 30 turning the same way, whose
+/// centres are 30 - 10 = 20 apart where the joint is smooth and 30 + 10 = 40 where it folds.
+#[test]
+fn a_length_solved_in_steps_keeps_the_start_of_its_line() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 20], [80, 20]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [80, 30], "start": [80, 20], "end": [90, 30]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [60, 30], "start": [90, 30], "end": [76.2091, 55.2441]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "a1", "b": "a2"}));
+    let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "30 mm"}));
+    let length = length["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a2"], "type": "radius", "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", "a2.end"], "type": "distance_x", "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", "a2.end"], "type": "distance_y", "value": "35 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    let at = |s: &Session, id: &str| s.doc.sketch(feature).unwrap().point_by_ref(id).map(|p| p.pos).unwrap();
+    let start = at(&s, "l1.start");
+    for value in [12.0, 30.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{value} mm")}));
+        assert!(at(&s, "l1.start").dist(start) < 1e-6, "{value}: the start moved from {start:?} to {:?}", at(&s, "l1.start"));
+        assert!((at(&s, "l1.end").dist(start) - value).abs() < 1e-6, "{value}: {:?}", at(&s, "l1.end"));
+        let apart = at(&s, "a1.center").dist(at(&s, "a2.center"));
+        assert!((apart - 20.0).abs() < 1e-5, "{value}: the centres are {apart} apart");
+    }
+}
+
+/// #39654: a joint that already doubles back, as a design saved so has it, is not kept so: a
+/// width that gives the line a length again is taken, and makes the joint smooth.
+#[test]
+fn a_line_stored_folded_back_over_its_arc_unfolds_with_the_width() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "5 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [-5, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-5, 10], "start": [-5, 0], "end": [5, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "10 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "sweep", "value": "90 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "a1.end"], "type": "distance_x", "value": "width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    let line_end = |s: &Session| s.doc.sketch(feature).unwrap().point_by_ref("l1.end").map(|p| p.pos.x).unwrap();
+    assert!((line_end(&s) + 5.0).abs() < 1e-6, "{}", line_end(&s));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "12 mm"}));
+    assert!((line_end(&s) - 2.0).abs() < 1e-6, "{}", line_end(&s));
+}
+
+/// #39656: a level line runs into an arc of a given sweep that ends at (16, 40). The line is
+/// 16 - 40 / tan(sweep / 2) long: 0.2436 at 137 degrees, nothing at 136.4 and less below. There
+/// the solve squeezed it to 0.00002 mm, where a level within the solver's tolerance is no
+/// direction, and reported it solved; going back was then refused.
+#[test]
+fn a_sweep_that_would_squeeze_a_level_line_away_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "sweep", "expression": "150 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5.282, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [5.282, 21.4359], "start": [5.282, 0], "end": [16, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "a1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "sweep", "value": "sweep"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "a1.end"], "type": "distance_x", "value": "16 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "a1.end"], "type": "distance_y", "value": "40 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
+    for sweep in [136, 135, 134, 132] {
+        let e = err(&mut s, "parameters.change", json!({"name": "sweep", "expression": format!("{sweep} deg")}));
+        assert!(e.contains("shrink l1 to a point") && e.contains("the values were not changed"), "{sweep}: {e}");
+    }
+    for sweep in [137.0_f64, 150.0] {
+        run(&mut s, "parameters.change", json!({"name": "sweep", "expression": format!("{sweep} deg")}));
+        let sk = s.doc.sketch(feature).unwrap();
+        let end = sk.point_by_ref("l1.end").map(|p| p.pos).unwrap();
+        let long = 16.0 - 40.0 / (sweep.to_radians() / 2.0).det_tan();
+        assert!((end.x - long).abs() < 1e-5, "{sweep}: {end:?}, {long}");
+    }
 }
 
 /// #10747: `value` means millimetres (and degrees) in every reply — add, change and list —
@@ -4069,4 +4394,65 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
             assert!(why.contains("write the digits without a space"), "{cmd} {other}: {why}");
         }
     }
+}
+
+/// #41635: a plate with a dimensioned bevel at each end of its top line. Making that line shorter
+/// turned both bevels over, so the top sank into the plate, with no message. By hand the volume is
+/// `thick * ((L + 2 c) r - c^2)`. The length is a user parameter, or the line's own dimension.
+#[test]
+fn a_shorter_line_keeps_the_bevels_at_its_ends() {
+    let (r, c, thick) = (40.0, 8.0, 6.0);
+    // `tied`: to the origin; else the profile is free to move as a whole.
+    for (own, tied) in [(false, true), (true, true), (false, false), (true, false)] {
+        for to in [70.0, 40.0, 20.0, 160.0] {
+            let mut s = Session::default();
+            for (name, value) in [("r", r), ("c", c), ("L", 80.0)] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+            let points = [[0, 0], [0, 32], [8, 40], [88, 40], [96, 32], [96, 0]].map(|[x, y]| if tied { [x, y] } else { [x + 5, y + 7] });
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+            if tied {
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+            }
+            for (line, mode) in [("l1", "vertical"), ("l3", "horizontal"), ("l5", "vertical"), ("l6", "horizontal")] {
+                run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+            }
+            for (line, value) in [("l1", "r-c"), ("l2", "c*sqrt(2)"), ("l4", "c*sqrt(2)"), ("l5", "r-c")] {
+                run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+            }
+            let top = run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": if own { "80 mm" } else { "L" }}));
+            let length = if own { top["param"].as_str().unwrap().to_string() } else { "L".to_string() };
+            run(&mut s, "sketch.dimension", json!({"entities": ["l6"], "value": format!("{length}+2*c")}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": thick, "operation": "new", "body_name": "Q"}));
+            let by_hand = |l: f64| thick * ((l + 2.0 * c) * r - c * c);
+            assert!(rel(volume(&mut s), by_hand(80.0)) < 1e-9);
+            run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{to} mm")}));
+            let got = volume(&mut s);
+            assert!(rel(got, by_hand(to)) < 1e-9, "own {own}, tied {tied}, 80 to {to}: {got}, not {}", by_hand(to));
+        }
+    }
+}
+
+/// #6070 with a corner that has to turn (#41635): the side of a stepped contour that nothing ties down
+/// goes from 20 to 8 mm, below the step beside it at 12. Its first point stays where it is.
+#[test]
+fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    let points = json!([[5, 5], [35, 5], [35, 25], [15, 25], [15, 17], [5, 17]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    for (line, mode) in [("l1", "horizontal"), ("l2", "vertical"), ("l3", "horizontal"), ("l4", "vertical"), ("l5", "horizontal"), ("l6", "vertical")]
+    {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+    }
+    let side = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": side, "expression": "8 mm"}));
+    let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("the sketch") };
+    let (a, b) = sketch.curves[sketch.curve_index("l2").unwrap()].kind.ends().unwrap();
+    let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
+    assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
+    assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
 }
