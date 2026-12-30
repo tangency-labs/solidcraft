@@ -8397,6 +8397,30 @@ fn an_other_side_wholly_inside_a_third_part_is_told() {
     assert!(why.as_deref().is_some_and(|why| why.contains("no weld metal is left here")), "the other side is told: {why:?}");
 }
 
+/// A design saved by 0.77.0 keeps the size of its other side: a convex fillet z4 behind one of z5 with
+/// blended toes, 100 long, had 1315.41 mm³ there, its toes blended as the arrow side's. It has them
+/// still where its own `blend_toes` says so, which an older design gets as it is read; without them the
+/// bead is smaller by the two toes.
+#[test]
+fn an_other_side_with_blended_toes_is_as_large_as_0_77_0_built_it() {
+    let (web, plate) = (block([0.0, 0.0, 0.0], [100.0, 8.0, 40.0]), block([0.0, -50.0, -10.0], [100.0, 50.0, 0.0]));
+    let line = vec![face_pick_at(&web, "web", [50.0, 0.0, 20.0]), face_pick_at(&plate, "plate", [50.0, -20.0, 0.0])];
+    let far = |blended: bool| {
+        let s = saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.both_sides, s.blend_toes) = ("convex".into(), true, true);
+            s.other_side = Some(WeldOtherSide { size: [("z".to_owned(), 4.0)].into(), blend_toes: blended, ..WeldOtherSide::of(s) });
+        });
+        let got = build_weld(&s, &[("web", &web), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.bodies.len(), 2, "{:?}", got.notices);
+        // (the web is 8 thick, from y 0: the other side's bead lies past it)
+        let behind = got.bodies.iter().find(|b| b.exact_bounds().unwrap().min.y > 7.0).unwrap();
+        behind.volume_at(1e-9).unwrap()
+    };
+    let (blended, plain) = (far(true), far(false));
+    assert!((blended - 1315.41).abs() < 0.05, "{blended}, without {plain}");
+    assert!(plain < blended - 100.0, "{plain}");
+}
+
 /// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
 /// the weld says so, and keeps what the other side's builder told.
 #[test]
