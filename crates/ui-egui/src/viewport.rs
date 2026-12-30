@@ -3014,6 +3014,8 @@ struct ResolvedAppearance {
     face_looks: std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look>,
     /// The body look's PBR finish (metallic, roughness), if it has one.
     pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParameters>,
+    /// Linear light given off by the body, independent of the viewport lighting.
+    emissive: [f32; 3],
 }
 
 /// [`ViewportState::appearance`]: resolved bodies by name, with their geometry key and the
@@ -3062,6 +3064,14 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
             l.name.hash(h);
             l.color.hash(h);
             l.opacity.to_bits().hash(h);
+            match l.emissive {
+                Some(e) => {
+                    1u8.hash(h);
+                    e.color().hash(h);
+                    e.strength().to_bits().hash(h);
+                }
+                None => 0u8.hash(h),
+            }
             match &l.pbr {
                 Some(p) => {
                     1u8.hash(h);
@@ -3205,6 +3215,7 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
             display: app.display_opacity(&b.name),
             face_looks: surface_types_looks(&b.body),
             pbr: None,
+            emissive: [0.0; 3],
         };
     }
     let opacity = doc.model_body_opacity(b);
@@ -3221,6 +3232,7 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
                 .map(|(f, color)| (f, solidcraft_engine::doc::appearance::Look::custom(color, opacity)))
                 .collect(),
             pbr: None,
+            emissive: [0.0; 3],
         };
     }
     ResolvedAppearance {
@@ -3230,6 +3242,7 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
         display: app.display_opacity(&b.name),
         face_looks: doc.face_colors(b).into_iter().collect(),
         pbr: doc.model_body_look(b).and_then(|l| l.pbr),
+        emissive: glow(doc.model_body_look(b).and_then(|l| l.emissive)),
     }
 }
 
@@ -5364,8 +5377,9 @@ fn body_scene(
         // (shown when Preferences › Graphics says so, `sky_uniform`).
         let finishes = !faded;
         let body_pbr = resolved.pbr.filter(|_| finishes && resolved.component.is_none() && opacity * display >= 0.999);
-        arena.set_material(slots.body, finish(base, body_pbr));
-        arena.set_material(slots.instance, finish(base, body_pbr));
+        let body_emissive = if ghosted || resolved.component.is_some() { [0.0; 3] } else { resolved.emissive };
+        arena.set_material(slots.body, finish(base, body_pbr, body_emissive));
+        arena.set_material(slots.instance, finish(base, body_pbr, body_emissive));
         let no_looks = std::collections::HashMap::new();
         let face_looks = if ghosted { &no_looks } else { &resolved.face_looks };
         let faces = b.body.face_count();
@@ -5427,7 +5441,8 @@ fn body_scene(
                     let slot = slots.face(f);
                     set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
-                    let mut material = finish(color, pbr);
+                    let emissive = look.map_or(body_emissive, |l| glow(l.emissive));
+                    let mut material = finish(color, pbr, emissive);
                     if brushed(&material) {
                         let turn = solidcraft_engine::view::face_turn(&b.body, f);
                         material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
@@ -5722,10 +5737,14 @@ fn bead_images(
     }
 }
 
-/// A palette slot's PBR finish in colour `color` (sRGB): the look's metallic, roughness and IOR,
-/// or none.
-fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParameters>) -> crate::gpu::Material {
-    pbr.map_or_else(crate::gpu::Material::default, |p| crate::gpu::Material {
+/// The light a look gives off, decoded before strength is applied.
+fn glow(emissive: Option<solidcraft_engine::doc::emissive::Emissive>) -> [f32; 3] {
+    emissive.map_or([0.0; 3], |e| e.color().map(|c| (solidcraft_color::srgb::decode8(c) * e.strength()) as f32))
+}
+
+/// A palette slot's finish in colour `color` (sRGB), and the light it gives off.
+fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::PbrParameters>, emissive: [f32; 3]) -> crate::gpu::Material {
+    let mut material = pbr.map_or_else(crate::gpu::Material::default, |p| crate::gpu::Material {
         base: [color.r(), color.g(), color.b()].map(|c| solidcraft_color::srgb::decode8(c) as f32),
         metallic: p.metallic() as f32,
         roughness: p.roughness() as f32,
@@ -5734,7 +5753,10 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
-    })
+        emissive,
+    });
+    material.emissive = emissive;
+    material
 }
 
 /// Whether the viewport brushes a finish.
@@ -22661,6 +22683,92 @@ mod tests {
         assert_eq!(highlight.palette.get(slot).map(|c| [c[0], c[1], c[2]]), Some(look.color), "the face's colour, not the body's paint");
         let finish = highlight.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
         assert!(finish.pbr && finish.metallic == 1.0, "the face's metal finish: {finish:?}");
+    }
+
+    #[test]
+    fn viewport_glow_follows_component_body_and_face_looks_and_updates_cached_slots() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Lenses"})).unwrap();
+        for (name, x) in [("Inherited", 0), ("Painted", 24)] {
+            s.execute("solid.box", &json!({"length": 17, "width": 13, "height": 11, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        s.execute(
+            "appearance.assign",
+            &json!({"components": ["Lenses"], "color": "#101010", "opacity": 0.4,
+                "emissive": {"color": [255, 0, 0], "strength": 2}}),
+        )
+        .unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        // Fully on/off sRGB channels decode to 1/0, so strength 2 is exactly (2, 0, 0).
+        let emission =
+            |scene: &GpuScene, slot: crate::gpu::PaletteIndex| scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default().emissive;
+        for style in [0, 1, 3] {
+            app.ui.visual_style = style;
+            let scene = build_scene(&app);
+            let slots = app.viewport.palette.lock().unwrap().slots("Inherited").unwrap();
+            for slot in [slots.body, slots.instance, slots.face(0)] {
+                assert_eq!(emission(&scene, slot), [2.0, 0.0, 0.0], "style {style}: inherited glow survives transparency");
+            }
+        }
+        let before_key = {
+            let b = app_body(&app, "Painted");
+            body_appearance_key(&app.session.doc, &b, &face_appearance_hashes(&app.session.doc), Colouring::of(&app))
+        };
+        app.run(
+            "appearance.assign",
+            json!({"bodies": ["Painted"], "color": "#101010", "opacity": 0.4,
+                "emissive": {"color": [0, 255, 0], "strength": 3}}),
+        )
+        .unwrap();
+        app.run(
+            "appearance.assign",
+            json!({"body": "Painted", "faces": [[32, 6, 11]], "color": "#101010", "opacity": 0.4,
+                "emissive": {"color": [0, 0, 255], "strength": 4}}),
+        )
+        .unwrap();
+        let scene = build_scene(&app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Painted").unwrap();
+        let b = app_body(&app, "Painted");
+        let face = app.session.doc.face_colors(&b).into_iter().next().unwrap().0;
+        assert_eq!(emission(&scene, slots.body), [0.0, 3.0, 0.0]);
+        assert_eq!(emission(&scene, slots.face(face)), [0.0, 0.0, 4.0]);
+        let after_key = body_appearance_key(&app.session.doc, &b, &face_appearance_hashes(&app.session.doc), Colouring::of(&app));
+        assert_ne!(after_key, before_key);
+        // Editing only the emitter must invalidate the resolved appearance, while keeping slots.
+        app.run(
+            "appearance.assign",
+            json!({"bodies": ["Painted"], "color": "#101010", "opacity": 0.4,
+                "emissive": {"color": [0, 255, 0], "strength": 7}}),
+        )
+        .unwrap();
+        let scene = build_scene(&app);
+        assert_eq!(app.viewport.palette.lock().unwrap().slots("Painted"), Some(slots));
+        assert_eq!(emission(&scene, slots.body), [0.0, 7.0, 0.0]);
+        assert_eq!(emission(&scene, slots.face(face)), [0.0, 0.0, 4.0]);
+        let edited_key = body_appearance_key(&app.session.doc, &b, &face_appearance_hashes(&app.session.doc), Colouring::of(&app));
+        assert_ne!(edited_key, after_key);
+        app.run("config.configure", json!({"appearances": ["Painted"]})).unwrap();
+        let lit = serde_json::to_string(app.session.doc.appearances.bodies.get("Painted").unwrap()).unwrap();
+        app.run("config.row", json!({"name": "Lit", "values": {"appearance:Painted": lit}})).unwrap();
+        app.run("config.row", json!({"name": "Plain", "values": {"appearance:Painted": ""}})).unwrap();
+        app.run("config.activate", json!({"row": "Plain"})).unwrap();
+        let scene = build_scene(&app);
+        assert_eq!(emission(&scene, slots.body), [2.0, 0.0, 0.0], "the component shows through the cleared configuration cell");
+        assert_eq!(emission(&scene, slots.face(face)), [0.0, 0.0, 4.0]);
+        app.run("config.activate", json!({"row": "Lit"})).unwrap();
+        let scene = build_scene(&app);
+        assert_eq!(emission(&scene, slots.body), [0.0, 7.0, 0.0], "the configuration restores the body's glow in the same slot");
+        assert_eq!(emission(&scene, slots.face(face)), [0.0, 0.0, 4.0]);
+        app.session.surface_types = true;
+        let diagnostic = build_scene(&app);
+        assert_eq!(emission(&diagnostic, slots.body), [0.0; 3]);
+        assert_eq!(emission(&diagnostic, slots.face(face)), [0.0; 3]);
+        app.session.surface_types = false;
+        app.session.colored_components = Some(());
+        let diagnostic = build_scene(&app);
+        assert_eq!(emission(&diagnostic, slots.body), [0.0; 3]);
+        assert_eq!(emission(&diagnostic, slots.face(face)), [0.0; 3]);
     }
 
     /// Turning Surface Types on or off builds the scene again, as the component colours do, so the

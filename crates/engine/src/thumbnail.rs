@@ -253,6 +253,8 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             face_colors,
             finish: None,
             turns: Vec::new(),
+            emissive: crate::view::emission(s.doc.model_body_look(body).and_then(|l| l.emissive)),
+            face_emissive: s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, crate::view::emission(l.emissive))).collect(),
             opacity,
             shown,
             closed: body.is_closed(),
@@ -403,6 +405,45 @@ mod tests {
     fn draw_cpu(s: &Session) -> Vec<u8> {
         let (scene, camera) = scene(s, SIZE, None).unwrap();
         solidcraft_viewport::render_transparent(&scene, &camera, SIZE[0], SIZE[1]).rgba
+    }
+
+    #[test]
+    fn thumbnail_glow_follows_component_body_face_and_configuration_looks() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Lens"})).unwrap();
+        s.execute("solid.box", &json!({"length": 19, "width": 13, "height": 7, "body_name": "Lens body"})).unwrap();
+        s.execute(
+            "appearance.assign",
+            &json!({"components": ["Lens"], "color": "#000000", "opacity": 0.3,
+                "emissive": {"color": [255, 0, 0], "strength": 2}}),
+        )
+        .unwrap();
+        // Fully red sRGB decodes to (1, 0, 0); multiplied by 2 it emits (2, 0, 0).
+        assert_eq!(scene(&s, SIZE, None).unwrap().0.meshes[0].emissive, [2.0, 0.0, 0.0]);
+        s.execute(
+            "appearance.assign",
+            &json!({"bodies": ["Lens body"], "color": "#000000", "opacity": 0.3,
+                "emissive": {"color": [0, 255, 0], "strength": 3}}),
+        )
+        .unwrap();
+        s.execute("config.configure", &json!({"appearances": ["Lens body"]})).unwrap();
+        let lit = serde_json::to_string(s.doc.appearances.bodies.get("Lens body").unwrap()).unwrap();
+        s.execute("config.row", &json!({"name": "Lit", "values": {"appearance:Lens body": lit}})).unwrap();
+        s.execute("config.row", &json!({"name": "Plain", "values": {"appearance:Lens body": ""}})).unwrap();
+        s.execute("config.activate", &json!({"row": "Plain"})).unwrap();
+        assert_eq!(scene(&s, SIZE, None).unwrap().0.meshes[0].emissive, [2.0, 0.0, 0.0], "clearing the body look reveals its component's glow");
+        s.execute("config.activate", &json!({"row": "Lit"})).unwrap();
+        s.execute("appearance.assign", &json!({"body": "Lens body", "faces": [[9.5, 6.5, 7]], "color": "#000000", "opacity": 0.3})).unwrap();
+        for exported in [None, Some(&[][..])] {
+            let pictured = scene(&s, SIZE, exported).unwrap().0;
+            let body = &pictured.meshes[0];
+            // Linear green 1 * strength 3 = (0, 3, 0); an unlit face replaces it with zero.
+            assert_eq!(body.emissive, [0.0, 3.0, 0.0]);
+            assert!(body.glass());
+            let (face, e) = body.face_emissive[0];
+            assert_eq!(e, [0.0; 3]);
+            assert_eq!(body.emission(Some(face)), [0.0; 3]);
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ struct PbrOut {
     @location(3) parameters: vec3<f32>,
     // 1: lit on both sides (the material's `two_sided`), 0 for one side.
     @location(4) @interpolate(flat) two: f32,
+    @location(5) @interpolate(flat) emissive: vec3<f32>,
 };
 
 fn pbr_unit(v: vec3<f32>) -> vec3<f32> {
@@ -90,11 +91,12 @@ fn vs_pbr_inst(
     var o: PbrOut;
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.n = turned_by(m, vec3<f32>(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n)));
-    o.base = textureLoad(pbr_materials, at, 0).xyz;
+    o.base = textureLoad(pbr_materials, at, 0, 0).xyz;
     o.wp = wp;
-    let optics = textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0);
+    let optics = textureLoad(pbr_materials, at, 1, 0);
     o.parameters = optics.xyz;
     o.two = optics.w;
+    o.emissive = emission_of(c);
     return o;
 }
 
@@ -108,11 +110,12 @@ fn vs_pbr_palette(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @locatio
     var o: PbrOut;
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.n = turned_by(m, n);
-    o.base = textureLoad(pbr_materials, at, 0).xyz;
+    o.base = textureLoad(pbr_materials, at, 0, 0).xyz;
     o.wp = wp;
-    let optics = textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0);
+    let optics = textureLoad(pbr_materials, at, 1, 0);
     o.parameters = optics.xyz;
     o.two = optics.w;
+    o.emissive = emission_of(c);
     return o;
 }
 
@@ -143,7 +146,7 @@ fn fs_pbr(i: PbrOut) -> @location(0) vec4<f32> {
         radiance += pbr_brdf(i.base,i.parameters,n,v,sample[0])*sample[1]*max(dot(n,sample[0]),0.0);
     }
     let mapped = radiance / (vec3<f32>(1.0) + radiance);
-    if (u.back.w > 0.5) { return vec4<f32>(mapped, 1.0); }
-    return vec4<f32>(pbr_encode(mapped), 1.0);
+    if (u.back.w > 0.5) { return emitted(vec4<f32>(mapped, 1.0), i.emissive); }
+    return emitted(vec4<f32>(pbr_encode(mapped), 1.0), i.emissive);
 }
 "#;

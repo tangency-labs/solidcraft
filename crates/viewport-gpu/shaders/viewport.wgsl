@@ -146,14 +146,21 @@ fn turned_by(m: u32, n: vec3<f32>) -> vec3<f32> {
     return turned(n + vec3<f32>(dot(motion_row(m, 0).xyz, n), dot(motion_row(m, 1).xyz, n), dot(motion_row(m, 2).xyz, n)));
 }
 
-// The palette's PBR materials (`Material` in view.rs): for palette row r, texel row 4r holds each
-// entry's linear base colour and a PBR flag, row 4r + 1 its metallic fraction, roughness and IOR,
-// row 4r + 2 a point on its turn axis (w 1 when it has one) and row 4r + 3 the axis's direction.
-@group(0) @binding(2) var pbr_materials: texture_2d<f32>;
+// The palette's materials: array layers 0..4 hold linear base/PBR flag, optical parameters,
+// turn point, turn direction and linear emission. Each layer has the palette's dimensions,
+// preserving its full capacity on WebGL2 without a taller texture.
+@group(0) @binding(2) var pbr_materials: texture_2d_array<f32>;
 
 /// Where palette entry `i`'s first material texel is.
 fn material_at(i: u32) -> vec2<u32> {
-    return vec2<u32>(i & 2047u, (i >> 11u) * 4u);
+    return vec2<u32>(i & 2047u, i >> 11u);
+}
+
+/// Linear emission is independent of PBR, so glass and plain colours carry it too.
+fn emission_of(i: u32) -> vec3<f32> {
+    let at = material_at(i);
+    if (at.y >= textureDimensions(pbr_materials).y) { return vec3<f32>(0.0); }
+    return textureLoad(pbr_materials, at, 4, 0).xyz;
 }
 
 /// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's PBR finish packed above
@@ -161,8 +168,8 @@ fn material_at(i: u32) -> vec2<u32> {
 /// past the material texture has none (a load out of range is not defined).
 fn finish_h(i: u32, hatch: u32) -> u32 {
     let at = material_at(i);
-    if (at.y + 3u >= textureDimensions(pbr_materials).y || textureLoad(pbr_materials, at, 0).w < 0.5) { return hatch; }
-    let p = clamp(textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0).xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (at.y >= textureDimensions(pbr_materials).y || textureLoad(pbr_materials, at, 0, 0).w < 0.5) { return hatch; }
+    let p = clamp(textureLoad(pbr_materials, at, 1, 0).xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let q = vec2<u32>(round(p * 255.0));
     return hatch | (q.x << 8u) | (q.y << 16u) | (1u << 24u);
 }
@@ -176,8 +183,8 @@ struct Turn {
 
 fn turn_of(i: u32) -> Turn {
     let at = material_at(i);
-    if (at.y + 3u >= textureDimensions(pbr_materials).y) { return Turn(vec4<f32>(0.0), vec3<f32>(0.0)); }
-    return Turn(textureLoad(pbr_materials, at + vec2<u32>(0u, 2u), 0), textureLoad(pbr_materials, at + vec2<u32>(0u, 3u), 0).xyz);
+    if (at.y >= textureDimensions(pbr_materials).y) { return Turn(vec4<f32>(0.0), vec3<f32>(0.0)); }
+    return Turn(textureLoad(pbr_materials, at, 2, 0), textureLoad(pbr_materials, at, 3, 0).xyz);
 }
 
 /// A palette entry's colour bytes as byte/255 (the old Unorm8x4 conversion, bit for bit).
@@ -215,6 +222,7 @@ struct TOut {
     // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
+    @location(8) @interpolate(flat) emissive: vec3<f32>,
 };
 
 /// A built triangle's vertex: its value word is an f32's bits, or all ones for none
@@ -244,6 +252,7 @@ fn tri_vertex(local: vec3<f32>, n: vec3<f32>, c: u32) -> TOut {
     o.n = turned_by(m, n);
     o.c = unpack_color(e.x);
     o.h = finish_h(c, e.y & 255u);
+    o.emissive = emission_of(c);
     o.wp = p;
     let t = turn_of(c);
     o.turn_at = vec4<f32>(placed_by(m, t.at.xyz), t.at.w);
@@ -288,6 +297,7 @@ fn vs_tri_inst(
     o.n = turned_by(m, pn);
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.emissive = emission_of(c);
     o.wp = wp;
     // shortcut: no turn axis (a copy's brushing picks a world axis), since the palette's axis is
     // in the first copy's frame; move it from the definition's frame if copies of turned metal
@@ -306,6 +316,7 @@ struct FOut {
     @location(0) rp: vec3<f32>,
     @location(1) c: vec4<f32>,
     @location(2) @interpolate(flat) h: u32,
+    @location(3) @interpolate(flat) emissive: vec3<f32>,
 };
 
 @vertex
@@ -326,6 +337,7 @@ fn vs_tri_inst_flat(
     o.rp = wp - u.eye.xyz;
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.emissive = emission_of(c);
     return o;
 }
 
@@ -342,6 +354,7 @@ fn flat_fragment(i: FOut, front: bool) -> TOut {
     o.n = n;
     o.c = i.c;
     o.h = i.h;
+    o.emissive = i.emissive;
     o.wp = i.rp + u.eye.xyz;
     return o;
 }
@@ -1000,7 +1013,7 @@ fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
 fn hover_color(i: TOut) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
     // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
-    return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
+    return emitted(lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99), i.emissive);
 }
 
 /// A hovered body or face, lit over the model in a lifted colour.
@@ -1031,7 +1044,7 @@ fn fs_tri_all(i: TOut) -> @location(0) vec4<f32> {
 
 /// See-through, faded and reference faces: lit as before, without a material finish.
 fn shade(i: TOut) -> vec4<f32> {
-    return lit_color(i, 1.0, i.c, false);
+    return emitted(lit_color(i, 1.0, i.c, false), i.emissive);
 }
 
 fn product_light_unit(v: vec3<f32>) -> vec3<f32> {
@@ -1066,7 +1079,7 @@ fn product_light_sample(k: u32, p: vec3<f32>) -> mat2x3<f32> {
 
 /// An opaque face, with its material finish where the viewport shows them.
 fn lit(i: TOut, visibility: f32) -> vec4<f32> {
-    return lit_color(i, visibility, i.c, true);
+    return emitted(lit_color(i, visibility, i.c, true), i.emissive);
 }
 
 /// sRGB to linear light, exact, with the straight segment near black.
@@ -1077,6 +1090,16 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     let l = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     return select(l * 12.92, 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), l > vec3<f32>(0.0031308));
+}
+
+/// Add only after shading and occlusion, before alpha blending. Zero emission returns the
+/// original value exactly, including the legacy encoded-light shading path.
+fn emitted(shaded: vec4<f32>, emission: vec3<f32>) -> vec4<f32> {
+    if (all(emission == vec3<f32>(0.0))) { return shaded; }
+    if (u.back.w > 0.5) {
+        return vec4<f32>(clamp(shaded.rgb + emission, vec3<f32>(0.0), vec3<f32>(1.0)), shaded.a);
+    }
+    return vec4<f32>(srgb_encode(srgb_decode(shaded.rgb) + emission), shaded.a);
 }
 
 /// The studio light summed in linear light, encoded once (#7974): the key and the eye fill as in

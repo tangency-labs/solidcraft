@@ -37,6 +37,10 @@ pub struct SceneMesh {
     /// The axes brushed faces are turned about, by B-rep face index: their grooves run around
     /// them. A brushed face without one takes a world axis.
     pub turns: Vec<(u32, Turn)>,
+    /// Linear RGB emission (sRGB decoded, times strength), added after lighting.
+    pub emissive: [f32; 3],
+    /// Face emission overrides, including zero for a face whose own look has no glow.
+    pub face_emissive: Vec<(u32, [f32; 3])>,
     /// How opaque the body is (an appearance's opacity): 1 is solid, below [`SEE_THROUGH`] it is
     /// drawn see-through, so what lies inside it shows, as the viewport draws glass. A body
     /// without an appearance of its own is solid.
@@ -75,6 +79,8 @@ impl SceneMesh {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            emissive: [0.0; 3],
+            face_emissive: Vec::new(),
             opacity: 1.0,
             shown: 1.0,
             closed: true,
@@ -82,6 +88,11 @@ impl SceneMesh {
             values: None,
             motion_slot: 0,
         }
+    }
+
+    /// The face's own emission, or the body's when it has no look of its own.
+    pub fn emission(&self, face: Option<u32>) -> [f32; 3] {
+        self.face_emissive.iter().find(|(f, _)| Some(*f) == face).map_or(self.emissive, |(_, e)| *e)
     }
 
     /// An open sheet in `color` (not [`SceneMesh::closed`]).

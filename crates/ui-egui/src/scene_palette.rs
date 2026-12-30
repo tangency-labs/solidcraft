@@ -301,12 +301,12 @@ impl PaletteArena {
         }
     }
 
-    /// Set a slot's PBR finish (`Material::default()`: none). The list grows only for a real
-    /// finish, so a design without one keeps it empty.
+    /// Set a slot's finish and glow (`Material::default()`: neither). The list grows only for
+    /// a finish or glow, so a design without either keeps it empty.
     pub fn set_material(&mut self, slot: PaletteIndex, m: Material) {
         let at = slot.0 as usize;
         if at >= self.materials.len() {
-            if !m.pbr || at >= self.entries.len() {
+            if (!m.pbr && m.emissive == [0.0; 3]) || at >= self.entries.len() {
                 return;
             }
             self.materials.resize(at + 1, Material::default());
@@ -316,7 +316,7 @@ impl PaletteArena {
         }
     }
 
-    /// The PBR finishes by slot, for the scene's palette.
+    /// Finishes and emission by slot, for the scene's palette.
     pub fn materials(&self) -> Vec<Material> {
         self.materials.clone()
     }
@@ -399,6 +399,20 @@ mod tests {
         let before = arena.generation();
         arena.sync([]);
         assert_eq!(arena.generation(), before);
+    }
+
+    #[test]
+    fn a_glow_without_a_finish_is_kept_and_cleared_in_its_own_slot() {
+        let mut arena = PaletteArena::default();
+        let slots = arena.body("Lens", 2);
+        // A fully red sRGB emitter at strength 3 contributes exactly (3, 0, 0) in linear light.
+        let glow = Material { emissive: [3.0, 0.0, 0.0], ..Default::default() };
+        arena.set_material(slots.face(1), glow);
+        assert_eq!(arena.materials().len(), slots.face(1).0 as usize + 1);
+        assert_eq!(arena.materials()[slots.face(1).0 as usize], glow);
+        assert_eq!(arena.materials()[slots.face(0).0 as usize], Material::default());
+        arena.set_material(slots.face(1), Material::default());
+        assert_eq!(arena.materials()[slots.face(1).0 as usize], Material::default());
     }
 
     /// Each body gets a motion slot of its own that all its entries name, its faces added later

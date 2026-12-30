@@ -16,7 +16,7 @@ pub struct LibraryInspectParams {
 }
 
 /// Write the looks assigned in this design and its own physical materials to a library file.
-/// The design is never changed.
+/// Glowing looks are left out with a warning. The design is never changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryExportParams {
@@ -125,6 +125,9 @@ pub struct LibraryExported {
     /// The library as written.
     #[schemars(schema_with = "catalog_schema")]
     pub catalog: Catalog,
+    /// Glowing looks left out because the library cannot preserve them, each named once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

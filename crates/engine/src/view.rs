@@ -1536,6 +1536,11 @@ pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solid
     body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
 }
 
+/// The saved glow's sRGB colour decoded before applying its bounded strength.
+pub(crate) fn emission(glow: Option<solidcraft_doc::emissive::Emissive>) -> [f32; 3] {
+    glow.map_or([0.0; 3], |e| e.color().map(|c| (solidcraft_color::srgb::decode8(c) * e.strength()) as f32))
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1743,6 +1748,13 @@ fn build_scene(
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
+        let appearance_colours = !selected && !s.surface_types && s.colored_components.is_none();
+        let emissive = if appearance_colours { emission(s.doc.model_body_look(body).and_then(|l| l.emissive)) } else { [0.0; 3] };
+        let face_emissive = if appearance_colours {
+            s.doc.face_colors(body).into_iter().map(|(f, l)| (f as u32, emission(l.emissive))).collect()
+        } else {
+            Vec::new()
+        };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
             .then(|| s.thickness_map(body))
@@ -1759,6 +1771,8 @@ fn build_scene(
             face_colors,
             finish,
             turns,
+            emissive,
+            face_emissive,
             opacity,
             shown,
             closed: body.is_closed(),
@@ -2458,6 +2472,40 @@ mod tests {
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
         assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn snapshot_scene_carries_inherited_glow_and_face_overrides() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Lens"})).unwrap();
+        s.execute("solid.box", &json!({"length": 19, "width": 13, "height": 7, "body_name": "Lens body"})).unwrap();
+        s.execute(
+            "appearance.assign",
+            &json!({"components": ["Lens"], "color": "#000000", "opacity": 0.3,
+                "emissive": {"color": [10, 0, 0], "strength": 2}}),
+        )
+        .unwrap();
+        let cam = home_camera(&s).unwrap();
+        let first = scene(&s, &cam).unwrap();
+        // Code 10 is in sRGB's straight segment: (10/255)/12.92, times strength 2.
+        let red = (2.0 * (10.0 / 255.0) / 12.92) as f32;
+        assert_eq!(first.meshes[0].emissive, [red, 0.0, 0.0]);
+        assert!(first.meshes[0].glass());
+        s.execute("appearance.assign", &json!({"body": "Lens body", "faces": [[9.5, 6.5, 7]], "color": "#000000", "opacity": 0.3})).unwrap();
+        let plain_face = scene(&s, &cam).unwrap();
+        let (face, e) = plain_face.meshes[0].face_emissive[0];
+        assert_eq!(e, [0.0; 3], "a face's own look replaces its component's glow");
+        assert_eq!(plain_face.meshes[0].emission(Some(face)), [0.0; 3]);
+        assert_eq!(plain_face.meshes[0].emission(None), [red, 0.0, 0.0]);
+        s.execute(
+            "appearance.assign",
+            &json!({"body": "Lens body", "faces": [[9.5, 6.5, 7]], "color": "#000000", "opacity": 0.3,
+                "emissive": {"color": [0, 0, 255], "strength": 4}}),
+        )
+        .unwrap();
+        let glowing_face = scene(&s, &cam).unwrap();
+        // Unit sRGB blue is linear 1: at strength 4 the face gives off exactly blue 4.
+        assert_eq!(glowing_face.meshes[0].emission(Some(face)), [0.0, 0.0, 4.0]);
     }
 
     #[test]

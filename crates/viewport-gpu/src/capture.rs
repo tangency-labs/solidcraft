@@ -23,6 +23,13 @@ use crate::{GpuError, Result, caught, error_scopes};
 /// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
 /// takes the same entry and another one takes an entry of its own.
 type FinishKey = ([u64; 3], Option<([u64; 6], bool)>);
+/// What makes two palette entries one: colour, finish, emission, and motion.
+type LookKey = ([u8; 4], Option<FinishKey>, [u32; 3], u32);
+
+/// The look a palette entry carries: its finish, if any, and its emission.
+fn appearance_material(finish: Option<Finish>, emissive: [f32; 3]) -> Material {
+    Material { emissive, ..finish.map_or_else(Material::default, material) }
+}
 
 /// A face's finish and, where it is brushed, the axis it is turned about.
 type Finish<'a> = (&'a OpaqueSurface, Option<Turn>);
@@ -754,12 +761,13 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
     [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8]
 }
 
-/// The slots a body is drawn in: its own colour and finish, each of its faces' own, and each
-/// turned face's with its axis.
-fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
+/// The slots a body is drawn in: its own colour, finish and emission, each of its faces' own, and
+/// each turned face's with its axis.
+fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>, [f32; 3])> {
     let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
     let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
-    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))));
+    let slot =
+        |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))), m.emission(face));
     std::iter::once(slot(None, m.color, m.finish.as_ref()))
         .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
         .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
@@ -840,34 +848,33 @@ fn frame_with_slot(
 ///
 /// A body or face with a finish (an appearance's PBR response) is drawn with it: its palette
 /// entry carries the finish, and the shader shades that entry's faces with the studio, as the
-/// modelling viewport does. The entry a colour and a finish make is the entry they are drawn in:
-/// the same colour with another finish gets an entry of its own, so two bodies of the same
-/// colour with different finishes do not share one. At the palette's cap no entry of its own is
-/// made: the face is drawn with the entry its colour already has, and no entry's finish is
-/// written.
+/// modelling viewport does. Emission is carried independently, including for see-through and
+/// unfinished looks. The same colour with another finish or emission gets an entry of its own.
+/// At the palette's cap no entry of its own is made: the face is drawn with the entry its
+/// colour already has, and no entry's material is written.
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex>> = Vec::new();
+    let mut own: Vec<HashMap<LookKey, PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
-    // The finishes the stable entries carry.
-    let mut finishes: Vec<(PaletteIndex, Finish)> = Vec::new();
+    // The finishes and emission the stable entries carry.
+    let mut materials: Vec<(PaletteIndex, Material)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
             let slot = slot_of(m.motion_slot);
             let mut map = HashMap::new();
-            for (rgba, finish) in slots(m) {
-                let key = (rgba, finish.map(finish_key), slot);
+            for (rgba, finish, emissive) in slots(m) {
+                let key = (rgba, finish.map(finish_key), emissive.map(f32::to_bits), slot);
                 if map.contains_key(&key) {
                     continue;
                 }
                 let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
                 stable.push(rgba);
                 hatches.push((i, m.hatch, slot));
-                if let Some(surface) = finish {
-                    finishes.push((i, surface));
+                if finish.is_some() || emissive != [0.0; 3] {
+                    materials.push((i, appearance_material(finish, emissive)));
                 }
                 map.insert(key, i);
             }
@@ -881,12 +888,12 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             palette.set_motion(i, slot);
         }
     }
-    for (i, surface) in finishes {
-        palette.set_material(i, material(surface));
+    for (i, material) in materials {
+        palette.set_material(i, material);
     }
     let mut sc = GpuScene::with_palette(palette);
-    // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    // Entries with a finish or emission: the same colour, finish, emission and motion share one.
+    let mut finished: HashMap<LookKey, PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
@@ -899,20 +906,21 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
             let rgba = palette_colour(m, colour);
-            let key = (rgba, finish.map(finish_key), slot);
+            let emissive = m.emission(mesh.tri_face.get(ti).copied());
+            let key = (rgba, finish.map(finish_key), emissive.map(f32::to_bits), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
                 None => match finish {
-                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
-                    None => sc.color(rgba),
-                    Some(surface) => match finished.get(&key) {
+                    None if emissive == [0.0; 3] && slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
+                    None if emissive == [0.0; 3] => sc.color(rgba),
+                    _ => match finished.get(&key) {
                         Some(i) => *i,
                         None => {
                             let palette = Arc::make_mut(&mut sc.palette);
                             let i = palette.own_entry(rgba);
                             match i {
                                 Some(i) => {
-                                    palette.set_material(i, material(surface));
+                                    palette.set_material(i, appearance_material(finish, emissive));
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -1136,6 +1144,8 @@ mod tests {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            emissive: [0.0; 3],
+            face_emissive: Vec::new(),
             opacity,
             shown: 1.0,
             closed: true,
@@ -1244,6 +1254,8 @@ mod tests {
                     face_colors: Vec::new(),
                     finish: None,
                     turns: Vec::new(),
+                    emissive: [0.0; 3],
+                    face_emissive: Vec::new(),
                     opacity: 1.0,
                     shown: 1.0,
                     closed: false,
@@ -1830,6 +1842,56 @@ mod tests {
         assert!(differ <= 4, "{differ} pixels differ from the one copy placed where its own motion moves it");
     }
 
+    #[test]
+    fn snapshot_palette_keeps_equal_colours_with_different_glows_separate() {
+        for clipped in [false, true] {
+            for opacity in [1.0, 0.25] {
+                for finish in [None, Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.5).unwrap())] {
+                    let body = |emissive| {
+                        let mut body = SceneMesh::solid(sheet(), Rgb(0, 0, 0));
+                        body.finish = finish;
+                        body.emissive = emissive;
+                        body.opacity = opacity;
+                        body.motion_slot = 7;
+                        body
+                    };
+                    let mut off = body([0.0, 0.0, 1.0]);
+                    off.face_colors = vec![(0, Rgb(0, 0, 0), finish)];
+                    off.face_emissive = vec![(0, [0.0; 3])];
+                    // Unit sRGB red/green decodes to 1; 1 * strength 3 gives linear 3.
+                    // All three have identical RGBA and finish: only their emission differs.
+                    let scene = Scene {
+                        meshes: vec![off, body([3.0, 0.0, 0.0]), body([0.0, 3.0, 0.0])],
+                        clip: if clipped { vec![(Vec3::Z, 0.0)] } else { Vec::new() },
+                        part_hatch: clipped.then_some([Rgb(0, 0, 0); 3]),
+                        ..Default::default()
+                    };
+                    let gpu = scene_geometry(&scene);
+                    let bytes = if opacity == 1.0 { &gpu.tris } else { &gpu.glass };
+                    let entry = |triangle: usize| {
+                        let at = triangle * 3 * TRI_SIZE + TRI_COLOR_AT;
+                        PaletteIndex(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                    };
+                    let [off, red, green] = [0, 1, 2].map(entry);
+                    assert_ne!(off, red);
+                    assert_ne!(off, green);
+                    assert_ne!(red, green);
+                    for (i, expected) in [(off, [0.0; 3]), (red, [3.0, 0.0, 0.0]), (green, [0.0, 3.0, 0.0])] {
+                        let material = gpu.palette.materials().get(i.0 as usize).copied().unwrap_or_default();
+                        assert_eq!(material.emissive, expected, "a face without glow overrides its body's glow");
+                        assert_eq!(material.pbr, finish.is_some());
+                        // round(255 * 1/4) = 64; solid alpha is 255. Glow changes neither.
+                        assert_eq!(gpu.palette.get(i).unwrap()[3], if opacity == 1.0 { 255 } else { 64 });
+                        assert_eq!(gpu.palette.motion(i), 7);
+                    }
+                    if clipped && opacity < 1.0 {
+                        assert_eq!(gpu.cut_glass, gpu.glass, "the section's cap stream uses the same entries");
+                    }
+                }
+            }
+        }
+    }
+
     /// A face with a colour of its own is drawn in that colour, and takes its body's opacity:
     /// painting one face does not make the body solid again.
     #[test]
@@ -1840,6 +1902,8 @@ mod tests {
             face_colors: vec![(0, Rgb(0, 255, 0), None)],
             finish: None,
             turns: Vec::new(),
+            emissive: [0.0; 3],
+            face_emissive: Vec::new(),
             opacity: 0.5,
             shown: 1.0,
             closed: true,
