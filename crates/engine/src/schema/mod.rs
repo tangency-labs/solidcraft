@@ -46,6 +46,8 @@
 pub mod assembly_stability;
 #[doc(hidden)]
 pub mod check;
+#[doc(hidden)]
+pub mod path_de;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
 #[doc(hidden)]
@@ -57,7 +59,9 @@ pub(crate) mod tests;
 // The contracts, by command file.
 pub mod align;
 pub mod annotation;
+pub mod annotation_review;
 pub mod annotation_zone;
+pub mod annotation_zone_check;
 pub mod appearance;
 pub mod apps;
 pub mod assemble_mode;
@@ -69,6 +73,7 @@ pub mod cam;
 pub mod canvas;
 pub mod cell_grid;
 pub mod check_body;
+pub mod clash_review;
 pub mod clearance;
 pub mod compare;
 pub mod component;
@@ -113,6 +118,7 @@ pub mod edit;
 pub mod edit_face;
 pub mod end_cap;
 pub mod end_plate;
+pub mod export_parts;
 pub mod export_stamp;
 pub mod face_dxf;
 pub mod face_edits;
@@ -204,6 +210,7 @@ pub mod settings;
 pub mod shaft_spline;
 pub mod sheet;
 pub mod silhouette;
+pub(crate) mod sizes;
 pub mod sketch;
 pub mod sketch_3d;
 pub mod sketch_clipboard;
@@ -251,6 +258,7 @@ pub mod terminals;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
 pub mod ui_prefs;
+pub mod undercuts;
 pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
