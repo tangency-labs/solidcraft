@@ -4,9 +4,9 @@
 //! family, and a release that changed what they make never reached a design saved before it. Each
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
 //! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
-//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ([`lofted`]) and what runs
-//! To Next ask the kernel for the whole of it. Nothing asks a kernel for the others
-//! yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
+//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ([`lofted`]), what runs
+//! To Next, Surface Offset, Fair and Match ask the kernel for the whole of it. Nothing asks a kernel
+//! for the others yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
 //! but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
 //! leaves them.
@@ -1208,7 +1208,8 @@ mod tests {
         });
         let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
         for (what, keep_others, by_hand, faces) in [("match", true, 150.0, [2, 1]), ("match, its face alone", false, 120.0, [1, 1])] {
-            let (made, lost) = match_surface(&strip, &on, &target, &edge, Continuity::G1, true, keep_others).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (made, lost) =
+                match_surface(&strip, &on, &target, &edge, Continuity::G1, true, keep_others).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(lost, None, "{what}");
             out.push((what, by_hand, faces, made));
         }
@@ -1217,7 +1218,8 @@ mod tests {
         let turned = given(&|| crate::reverse_faces(&flat([-10.0, 0.0], [0.0, 10.0], 0.0), &[]).expect("turned over"));
         let alone = given(&|| flat([2.0, 0.0], [12.0, 10.0], 0.0));
         for (what, turned_side, up) in [("match, turned over", true, -1.0), ("match, the turn not read", false, 1.0)] {
-            let (made, lost) = match_surface(&alone, &on, &turned, &edge, Continuity::G1, turned_side, true).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (made, lost) =
+                match_surface(&alone, &on, &turned, &edge, Continuity::G1, turned_side, true).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(lost, None, "{what}");
             let normal = made.face_normal_at(0, v(5.0, 5.0, 0.0)).expect("asked").expect("a normal");
             assert!((normal.z - up).abs() < 1e-9, "{what}: {normal}");
@@ -1303,9 +1305,8 @@ mod tests {
     #[cfg(feature = "backend-loopback")]
     fn refused_inputs([cube, sheet, target]: &[Body; 3]) -> Vec<String> {
         let v = solidcraft_kernel_api::record::Vec3::new;
-        let offset = |faces: &[usize], distance: f64, tolerance: f64| {
-            offset_surface_with(cube, faces, distance, tolerance, OffsetCorners::Extended).map(drop)
-        };
+        let offset =
+            |faces: &[usize], distance: f64, tolerance: f64| offset_surface_with(cube, faces, distance, tolerance, OffsetCorners::Extended).map(drop);
         let fair = |faces: &[usize], opts: FairOptions| fair_faces(cube, faces, &opts).map(drop);
         let good = FairOptions::default();
         let (on, edge) = ([v(7.0, 5.0, 0.0)], [v(0.0, 5.0, 0.0)]);
@@ -1413,7 +1414,8 @@ mod tests {
             ("a circle, on its right", OffsetToward::Side(CurveSide::Right), false, 3.0),
             ("a circle, on its left", OffsetToward::Side(CurveSide::Left), false, 1.0),
         ] {
-            let ring = offset_on_face_to(&sheet, 0, OffsetFrom::Curves(&circle), 1.0, toward, tolerance, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let ring =
+                offset_on_face_to(&sheet, 0, OffsetFrom::Curves(&circle), 1.0, toward, tolerance, flip).unwrap_or_else(|e| panic!("{what}: {e}"));
             let side = if toward == OffsetToward::Side(CurveSide::Left) { CurveSide::Left } else { CurveSide::Right };
             assert_eq!((ring.edge_at, ring.side), (None, Some(side)), "{what}");
             out.push((what, TAU * radius, ring));
