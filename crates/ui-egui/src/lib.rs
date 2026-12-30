@@ -3161,7 +3161,10 @@ impl SolveApp {
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
-                "view.level" => crate::navigation::level(self),
+                "view.level" => {
+                    let nearest = params.and_then(|p| p.get("nearest")).and_then(Value::as_bool).unwrap_or(false);
+                    crate::navigation::level(self, nearest);
+                }
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
