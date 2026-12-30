@@ -151,6 +151,8 @@ pub mod affine;
 pub mod assemble;
 pub mod axes;
 #[cfg(feature = "solidcore")]
+pub mod bead;
+#[cfg(feature = "solidcore")]
 mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
