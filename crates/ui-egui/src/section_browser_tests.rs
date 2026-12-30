@@ -2860,6 +2860,17 @@ fn a_section_box_does_not_offer_face_the_view() {
     assert!(h.widget("Face the View").is_some());
 }
 
+/// Create Sketch from Section (#17996) takes the one plane the window shows: a box has six, so its
+/// sketch is made from the menu of the cut face it is wanted on.
+#[test]
+fn a_section_box_does_not_offer_a_sketch_from_the_section() {
+    let mut h = box_window(&[]);
+    assert!(h.widget("Create Sketch from Section").is_none());
+    h.step(&json!({"widget":"Plane"})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Create Sketch from Section").is_some());
+}
+
 /// With Face the View on, the side chosen by hand for a plane stands after a look at the box.
 #[test]
 fn a_section_box_leaves_the_side_chosen_for_the_plane() {

@@ -3042,7 +3042,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
-            crate::sketch_from_section::dialog_row(app, d, host);
+            // A box shows six planes and none of them is picked: its sketch is made from a cut face's menu.
+            if !boxed {
+                crate::sketch_from_section::dialog_row(app, d, host);
+            }
             saved_section_rows(app, d, host);
             if super::section_box::by_plane(&d.kind) {
                 enter |= section::pivot_rows(app, d, host);
