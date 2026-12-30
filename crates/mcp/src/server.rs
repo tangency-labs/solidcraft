@@ -142,6 +142,13 @@ fn document_id_from_tool_result(result: &Value) -> Option<String> {
     reply_of(result)?.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
+/// The id of the design a tool's `result` says the app started beside one with unsaved changes, which
+/// it left open (`kept_open`).
+fn opened_beside(result: &Value) -> Option<String> {
+    reply_of(result)?.get("kept_open").filter(|kept| kept.is_object())?;
+    document_id_from_tool_result(result)
+}
+
 /// The reply object in a tool's `result`: a note (an `expect` that did not match) can stand before it.
 fn reply_of(result: &Value) -> Option<Value> {
     let texts = result.get("content")?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
@@ -687,6 +694,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Which clients of one HTTP server have seen the design as it is (#31720).
+    shared: crate::shared_design::SharedDesign,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     step_log: Option<crate::StepLog>,
     /// Per-session named checkpoint bookmarks (`checkpoint` / `restore_checkpoint`).
@@ -701,6 +710,16 @@ struct Agent {
 }
 
 impl Agent {
+    /// Whether the reply to a read is about the design the clients share, not one of another tab
+    /// that `document` names.
+    fn shows_current(&mut self, args: &Value, result: &Value) -> bool {
+        args.get("document").is_none_or(Value::is_null)
+            || self.backend.in_process()
+            || self.backend.design_state().is_some_and(|now| {
+                args["document"] == now.document_id.as_str() || document_id_from_tool_result(result).is_some_and(|id| id == now.document_id)
+            })
+    }
+
     fn result_says(result: &Value, what: &str) -> bool {
         result["content"].as_array().is_some_and(|c| c.iter().any(|t| t["text"].as_str().is_some_and(|t| t.contains(what))))
     }
@@ -914,6 +933,14 @@ impl Tools for Agent {
         tools
     }
 
+    fn set_session(&mut self, session: &str) {
+        self.shared.set_client(session);
+    }
+
+    fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+        self.shared.keep_clients(open);
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Value {
         self.call_with_progress(name, args, None)
     }
@@ -942,7 +969,9 @@ impl Tools for Agent {
         let args = file_args.as_ref().unwrap_or(args);
         let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
         let args = own_args.as_ref().unwrap_or(args);
-        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
+        let may_change = tool_may_change_design(name, args);
+        let before = if may_change { self.shared.before(self.backend.as_mut()) } else { None };
+        let track_changes = self.notifications_active() && may_change;
         if track_changes {
             self.ensure_design_baseline();
         }
@@ -985,6 +1014,10 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if let Some(design) = opened_beside(&result).filter(|_| self.own_tabs && !self.backend.in_process()) {
+            // The new design opened beside one with unsaved changes. It is this client's, whichever
+            // tab the person turns to.
+            self.own_document = Some(design);
         } else if on_own {
             // This client's design was replaced or taken back, which gave it another id.
             let rereads = runs(name, args, crate::tools::rereads_design);
@@ -1021,6 +1054,22 @@ impl Tools for Agent {
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
         {
             content.push(json!({"type": "text", "text": note}));
+        }
+        if may_change {
+            // The bridge doesn't say which file the app saves to: a save that names one counts.
+            let saved = !self.backend.in_process()
+                && result["isError"] != true
+                && !dry_run_batch
+                && args.get("document").is_none_or(Value::is_null)
+                && !design_files(name, args).is_empty();
+            let running = Self::result_says(&result, crate::backend::STILL_RUNNING);
+            if self.shared.after(self.backend.as_mut(), before, running, saved)
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": crate::shared_design::NOTE}));
+            }
+        } else if result["isError"] != true && crate::shared_design::reads_design(name, args) && self.shows_current(args, &result) {
+            self.shared.read(self.backend.as_mut());
         }
         // This client's design under the id it has now.
         let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
@@ -1081,7 +1130,13 @@ impl Tools for Agent {
 
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
-            "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://design" => {
+                let read = self.backend.call("document.inspect", json!({"measure": true}));
+                if read.is_ok() {
+                    self.shared.read(self.backend.as_mut());
+                }
+                Some(read.map(|v| Contents::json(&v)))
+            }
             "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
@@ -1333,6 +1388,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            shared: crate::shared_design::SharedDesign::default(),
             step_log: None,
             checkpoints: crate::conjure::CheckpointStore::default(),
             defer_remote_baseline: false,
