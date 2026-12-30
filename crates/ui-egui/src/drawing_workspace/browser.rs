@@ -360,17 +360,12 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
 
     show_views(app, rows, drawing, sheet.id, key, eyes);
     let objects = drawing.on_sheet(sheet.id);
-    for (kind, icon, ids) in [
-        ("table", "drawing_edit_table", objects.tables),
-        ("dimension", "dimension", objects.dimensions),
-        ("balloon", "", objects.balloons),
-        ("note", "", objects.notes),
-        ("image", "", objects.images),
-        ("revision_tag", "", objects.tags),
-    ] {
-        for (index, object) in ids.into_iter().enumerate() {
+    let mut listed: Vec<_> = objects.by_kind().into_iter().filter_map(|(kind, ids)| Some((super::kinds::browser_row(kind)?, ids))).collect();
+    listed.sort_by_key(|(browser, _)| browser.order);
+    for (super::kinds::BrowserRow { name: kind, icon, .. }, ids) in listed {
+        for (index, object) in ids.iter().copied().enumerate() {
             let label = object_label(app, drawing, kind, index, object);
-            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
+            let editor = page_for(drawing, object);
             let hit = row(
                 rows,
                 Node {
