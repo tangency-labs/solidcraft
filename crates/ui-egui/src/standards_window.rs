@@ -1062,6 +1062,34 @@ mod tests {
         assert_eq!(h.app.session.doc.to_json(), saved, "opening the places changed the design");
     }
 
+    /// The paper size that a drawing's tolerances follow is the first sheet's, so its link opens that
+    /// sheet's settings also while another sheet is shown, in sheet tabs and without them.
+    #[test]
+    fn the_paper_size_opens_on_the_first_sheet() {
+        for tabs in [true, false] {
+            let mut h = design();
+            h.app.preferences.design_sub_tab_sheets = tabs;
+            let drawing = h.app.session.doc.drawings[0].id;
+            h.app.run("drawing.open", json!({"drawing": ids::encode(drawing)})).unwrap();
+            crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+            h.app.run("drawing.sheet.add", json!({})).unwrap();
+            h.settle();
+            let [first, second] = [0, 1].map(|at| h.app.session.doc.drawings[0].sheets[at].id);
+            if tabs {
+                crate::sheet_views::open_in(&mut h.app, drawing, second, false).unwrap();
+            } else {
+                crate::drawing_sheet_page::select_sheet(&mut h.app, second);
+            }
+            h.frames(3);
+            assert_eq!(crate::drawing_sheet_page::active_sheet(&h.app), Some(second));
+            opened(&mut h);
+            click(&mut h, "ISO 1101:2017, ISO 5459:2024");
+            h.frames(3);
+            assert_eq!(crate::drawing_sheet_page::active_sheet(&h.app), Some(first), "sheet tabs: {tabs}");
+            assert!(h.app.drawing_workspace.settings_open);
+        }
+    }
+
     /// A standard that was chosen links to the tool that has it: a component's to the editor of its
     /// frame or datum, a drawing's to its GD&T tool, which its numbers follow, and a weld's to the
     /// Weld panel. A number style of the shop's own and the design's one weld standard are set by a

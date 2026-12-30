@@ -273,9 +273,14 @@ pub(crate) fn open_first_sheet_settings(app: &mut SolveApp, id: u64) {
     if !show_drawing(app, id) {
         return;
     }
-    if let Some(sheet) = app.session.doc.drawing(id).and_then(|d| d.sheets.first()).map(|sheet| sheet.id) {
-        select_sheet(app, sheet);
+    let Some(sheet) = app.session.doc.drawing(id).and_then(|d| d.sheets.first()).map(|sheet| sheet.id) else { return };
+    // The view of another sheet would take its own sheet back.
+    if app.preferences.design_sub_tab_sheets
+        && let Err(error) = crate::sheet_views::open_in(app, id, sheet, false)
+    {
+        return app.set_status(error, true);
     }
+    select_sheet(app, sheet);
     start(app, "drawing.sheet.set");
 }
 
