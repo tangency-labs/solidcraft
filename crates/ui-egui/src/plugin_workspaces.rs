@@ -535,6 +535,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
                 open: open == Some(index),
                 running: None,
                 more: buttons.iter().map(|button| crate::ui_kit::Item::action(&button.id, &button.label, &button.icon)).collect(),
+                moves: ribbon::Moves::Fixed,
             })
             .collect(),
         labels,

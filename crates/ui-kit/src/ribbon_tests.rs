@@ -248,6 +248,7 @@ fn group(key: &'static str, buttons: Vec<Button<'static>>) -> Group<'static> {
         open: false,
         running: None,
         more,
+        moves: Moves::Free,
     }
 }
 
@@ -260,6 +261,8 @@ struct RowRig {
     texts: std::cell::RefCell<Vec<(String, egui::Pos2)>>,
     /// The commands dragged off the row.
     removed: std::cell::RefCell<Vec<String>>,
+    /// Where group B's buttons can be dragged.
+    b_moves: std::cell::Cell<Moves>,
     menu_definitions: std::cell::Cell<usize>,
 }
 
@@ -271,6 +274,7 @@ impl RowRig {
             time: std::cell::Cell::new(0.0),
             texts: Default::default(),
             removed: Default::default(),
+            b_moves: Default::default(),
             menu_definitions: Default::default(),
         };
         rig.frame(Vec::new());
@@ -291,7 +295,7 @@ impl RowRig {
         let row = Row {
             groups: vec![
                 group("A", vec![button("a.one", true), button("a.two", true)]),
-                group("B", vec![button("b.on", true), button("b.off", false)]),
+                Group { moves: self.b_moves.get(), ..group("B", vec![button("b.on", true), button("b.off", false)]) },
             ],
             labels: true,
             small_icons: false,
@@ -555,6 +559,36 @@ fn buttons_are_dropped_before_a_button_at_a_groups_end_or_removed_off_the_row() 
     }]));
     assert_eq!(drops(actions), Vec::new());
     assert_eq!(*rig.removed.borrow(), ["b.on"]);
+}
+
+/// #37112: a group whose buttons stay in it lets them change places, takes no others and gives
+/// none away; a fixed group's buttons start no drag, and a click still runs them.
+#[test]
+fn a_group_can_keep_its_buttons_to_itself_or_fixed() {
+    let rig = RowRig::new(800.0);
+    let drops = |actions: Vec<Action>| actions.into_iter().filter(|a| matches!(a, Action::Drop { .. })).collect::<Vec<_>>();
+    rig.b_moves.set(Moves::Within);
+    let actions = rig.drag(rig.at("t:button:b.off"), rig.at("t:button:b.on"));
+    assert_eq!(drops(actions), vec![Action::Drop { id: "b.off".into(), group: 1, before: Some("b.on".into()) }]);
+    let actions = rig.drag(rig.at("t:button:b.on"), rig.at("t:section:B"));
+    assert_eq!(drops(actions), vec![Action::Drop { id: "b.on".into(), group: 1, before: None }]);
+    for (from, to) in [("b.on", "button:a.one"), ("b.on", "section:A"), ("a.one", "button:b.on"), ("a.one", "section:B")] {
+        let actions = rig.drag(rig.at(&format!("t:button:{from}")), rig.at(&format!("t:{to}")));
+        assert_eq!(drops(actions), Vec::new(), "{from} onto {to}");
+        assert!(!dragging(&rig.ctx), "{from} onto {to}: the drag ended");
+    }
+
+    rig.b_moves.set(Moves::Fixed);
+    let from = rig.at("t:button:b.on");
+    let button = |pressed| egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    rig.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.frame(vec![button(true)]);
+    rig.frame(vec![egui::Event::PointerMoved(from + vec2(0.0, 10.0))]);
+    assert!(!dragging(&rig.ctx), "a fixed button starts no drag");
+    rig.frame(vec![button(false)]);
+    assert_eq!(drops(rig.drag(rig.at("t:button:a.one"), rig.at("t:section:B"))), Vec::new());
+    assert!(rig.click(from).iter().any(|a| matches!(a, Action::Run { id, .. } if id == "b.on")));
+    assert!(rig.removed.borrow().is_empty());
 }
 
 #[test]

@@ -106,6 +106,9 @@ icons): a line shows where it will go. A command stays within its group (Edges, 
 order is kept with the toolbar, and **Reset Toolbar** restores it. Two menus keep their built-in
 order and can't be rearranged: Sketch › **Create** and the **»** overflow menu.
 
+Plugin buttons on the **Model** tab can be put in another order too: drag one to another place in
+the **Plugins** section, or onto the section's name to put it last. They stay in that section.
+
 Interface › **Leave pinned commands out of the drop-down menus** (off by default) lists in a
 section's menu only the commands that are not already buttons on the ribbon. When the window is
 too narrow for a section's buttons, its menu lists them again.

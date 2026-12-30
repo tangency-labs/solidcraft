@@ -474,6 +474,7 @@ impl RibbonGroup {
             open: self.open,
             running: None,
             more: self.entries.iter().map(|entry| ui_kit::Item::action(&entry.command, &entry.label, &entry.icon)).collect(),
+            moves: ribbon::Moves::Fixed,
         }
     }
     pub(crate) fn toggle(&self, ctx: &egui::Context, toggle: bool) {

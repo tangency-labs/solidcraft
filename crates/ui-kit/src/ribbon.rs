@@ -547,6 +547,20 @@ pub struct Group<'a> {
     pub running: Option<&'a str>,
     /// The rows it lists in the » menu.
     pub more: Vec<crate::Item>,
+    /// Where its buttons can be dragged.
+    pub moves: Moves,
+}
+
+/// Where a group's buttons can be dragged, and so which dragged ones it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Moves {
+    /// To any other group that is `Free`.
+    #[default]
+    Free,
+    /// To another place in their own group, which takes no others.
+    Within,
+    /// Nowhere: a press on one starts no drag, and nothing can be dropped on the group.
+    Fixed,
 }
 
 /// A command button (or a gallery cell).
@@ -940,7 +954,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 let galley = button_galley(&painter, b.label, whole.width() - BUTTON_LABEL_PADDING, color);
                 painter.galley(pos2(whole.center().x, label_top(whole, galley.size().y)), galley, t.text);
             }
-            drag_onto(&painter, &drawn_button.response, b.id, Some(br), gi, &mut out.actions);
+            drag_onto(&painter, &drawn_button.response, b.id, Some(br), row, gi, &mut out.actions);
             out.buttons.push(drawn_button);
         }
         if cells {
@@ -981,7 +995,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 if pressed(&resp) && c.enabled {
                     out.actions.push(Action::Run { id: c.id.to_string(), rect: cell, place: Place::Cell });
                 }
-                drag_onto(&painter, &resp, c.id, None, gi, &mut out.actions);
+                drag_onto(&painter, &resp, c.id, None, row, gi, &mut out.actions);
                 out.buttons.push(Drawn { group: gi, index, cell: true, whole: cell, rect: cell, response: resp, split: None, deferred: None });
             }
         }
@@ -1036,7 +1050,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         // end. Labels, gaps and margins append; buttons keep their insert-before target. The
         // current layer counts, so a menu covering the group is no drop target.
         let over_button = ui.input(|input| input.pointer.hover_pos()).is_some_and(|p| slots.iter().any(|slot| slot.contains(p)));
-        if !over_button && ui.rect_contains_pointer(group_rect) && egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some() {
+        if !over_button
+            && ui.rect_contains_pointer(group_rect)
+            && egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some_and(|d| takes(row, gi, &d.id))
+        {
             crate::insertion_marker(&painter, group_rect.right() - 4.0, top + 4.0, top + 38.0);
             if ui.input(|input| input.pointer.any_released())
                 && let Some(d) = egui::DragAndDrop::take_payload::<DragPayload>(ui.ctx())
@@ -1352,14 +1369,31 @@ pub fn dragging(ctx: &egui::Context) -> bool {
     egui::DragAndDrop::has_payload_of_type::<DragPayload>(ctx)
 }
 
+/// Whether group `group` of the row takes the dragged command `id` ([`Moves`]).
+fn takes(row: &Row, group: usize, id: &str) -> bool {
+    let own = |g: &Group| g.moves == Moves::Within && g.commands.contains(&id);
+    row.groups.get(group).is_some_and(|g| match g.moves {
+        Moves::Free => !row.groups.iter().any(own),
+        Moves::Within => own(g),
+        Moves::Fixed => false,
+    })
+}
+
 /// A row button's or cell's part in dragging: once its press has moved [`REORDER_START`] it starts
 /// a drag, shows where a command dragged over a button (`marker`: its rect) goes, and takes one
-/// dropped on it.
-fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, group: usize, actions: &mut Vec<Action>) {
-    if resp.dragged() && !dragging(&resp.ctx) && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START) {
+/// dropped on it, where the groups' [`Moves`] allow it.
+fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, row: &Row, group: usize, actions: &mut Vec<Action>) {
+    if row.groups.get(group).is_some_and(|g| g.moves != Moves::Fixed)
+        && resp.dragged()
+        && !dragging(&resp.ctx)
+        && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START)
+    {
         // Not `dnd_set_drag_payload`, which only takes it on the frame egui starts the drag: this
         // one starts later, once the press has moved far enough.
         egui::DragAndDrop::set_payload(&resp.ctx, DragPayload { id: id.to_string(), from_menu: false });
+    }
+    if !egui::DragAndDrop::payload::<DragPayload>(&resp.ctx).is_some_and(|d| takes(row, group, &d.id)) {
+        return;
     }
     if let Some(at) = marker
         && let Some(dragged) = resp.dnd_hover_payload::<DragPayload>()
