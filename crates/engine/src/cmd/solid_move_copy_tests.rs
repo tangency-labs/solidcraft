@@ -380,6 +380,217 @@ fn copying_a_picked_component_makes_an_independent_component_at_the_moved_place(
     assert_eq!(s.doc, before, "one undo removes the copy");
 }
 
+/// `Lid`, a 50 x 40 x 4 mm plate with a post under it, whose sketch projects the top of `Foot`,
+/// a 30 x 20 x 8 mm block in another component. The lid is held by `parent` (0: the design); its
+/// occurrence.
+fn lid_on_a_projected_post(s: &mut Session, parent: u64) -> u64 {
+    run(s, "component.create", json!({"name": "Foot", "parent": 0, "activate": true}));
+    run(s, "solid.box", json!({"length": 30, "width": 20, "height": 8, "corner": [0, 0, 0], "body_name": "FootBody"}));
+    run(s, "component.activate", json!({"component": 0}));
+    let lid =
+        run(s, "component.create", json!({"name": "Lid", "parent": parent, "activate": true, "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(s, "solid.box", json!({"length": 50, "width": 40, "height": 4, "corner": [-10, -10, 15], "body_name": "LidBody"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "PostSketch"}));
+    run(s, "sketch.project", json!({"refs": [{"face": [15, 10, 8], "body": "FootBody"}]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "PostSketch", "distance": 17, "operation": "join", "targets": ["LidBody"], "name": "Post"}));
+    run(s, "component.activate", json!({"component": 0}));
+    lid
+}
+
+/// Volume, face count and lowest corner of the one body a placement shows, in the world.
+fn shape_at(s: &Session, path: &[u64]) -> (f64, usize, Vec3) {
+    let names = s.occurrence_bodies(path, true).unwrap();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let m = solidcraft_kernel::measure(&s.world_state().unwrap().body(&names[0]).unwrap().body).unwrap();
+    (m.volume, m.faces, m.bbox.min)
+}
+
+/// #42663: the move of a copied component is a step after the copy's features, as a plain Move of
+/// it is. The copy's sketch projects the foot from where the original's does, so its post stays
+/// under its lid. As its placement from the start, a move sideways left the post at the foot.
+#[test]
+fn a_copied_component_keeps_its_shape_when_its_sketch_projects_another_one() {
+    let mut s = Session::default();
+    let lid = lid_on_a_projected_post(&mut s, 0);
+    let steps = |s: &Session| s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CapturePosition { .. })).count();
+    let original = shape_at(&s, &[lid]);
+    assert!((original.0 - 17_000.0).abs() < 1e-6, "{original:?}");
+    let before = s.doc.clone();
+    for (params, corner) in [
+        (json!({"translate": [25, 0, 0]}), Vec3::new(15.0, -10.0, 0.0)),
+        (json!({"translate": [0, 100, 0]}), Vec3::new(-10.0, 90.0, 0.0)),
+        (json!({"translate": [0, 0, 40]}), Vec3::new(-10.0, -10.0, 40.0)),
+        // A quarter turn takes the lid's -10..40 by -10..30 to -30..10 by -10..40.
+        (json!({"translate": [60, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}), Vec3::new(30.0, -10.0, 0.0)),
+    ] {
+        let mut p = params.clone();
+        p["occurrences"] = json!([[lid]]);
+        p["copy"] = json!(true);
+        let copy = run(&mut s, "solid.move", p)["occurrences"][0].as_u64().unwrap();
+        let made = shape_at(&s, &[copy]);
+        assert!((made.0 - original.0).abs() < 1e-6 && made.1 == original.1, "{params}: {made:?}, the original {original:?}");
+        assert!(made.2.dist(corner) < 1e-6, "{params}: {made:?}");
+        assert_eq!(shape_at(&s, &[lid]), original, "{params}");
+        assert_eq!(steps(&s), 1, "{params}");
+        assert!(s.uncaptured_moves().is_empty());
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.refresh();
+        let again = shape_at(&reopened, &[copy]);
+        assert!((again.0 - original.0).abs() < 1e-6 && again.2.dist(corner) < 1e-6, "{params}: {again:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "one undo removes the copy and its move");
+    }
+    // In place there is no move to record.
+    run(&mut s, "solid.move", json!({"occurrences": [[lid]], "copy": true, "translate": [0, 0, 0]}));
+    assert_eq!(steps(&s), 0);
+}
+
+/// #42663: a copying move records its copies in one step, with the move as typed, and leaves a
+/// move of another component that waits to be captured alone.
+#[test]
+fn a_copying_move_is_one_step_of_its_own_and_follows_its_parameter() {
+    let mut s = Session::default();
+    let lid = lid_on_a_projected_post(&mut s, 0);
+    let other = run(&mut s, "component.create", json!({"name": "Other", "activate": true, "grounded": false}))["occurrence"].as_u64().unwrap();
+    cube20_at(&mut s, "Cube", [0, 0, 200]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "parameters.add", json!({"name": "Gap", "expression": "25 mm"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": other, "translate": [0, 0, 7], "capture": false}));
+    let original = shape_at(&s, &[lid]);
+    let reply = run(&mut s, "solid.move", json!({"occurrences": [[lid], [other]], "copy": true, "translate": ["Gap", 0, 0]}));
+    let copies: Vec<u64> = reply["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
+    let steps: Vec<Vec<u64>> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::CapturePosition { moves, .. } => Some(moves.iter().map(|m| m.occurrence).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps, std::slice::from_ref(&copies), "one step for both copies, after both are made");
+    assert_eq!(s.uncaptured_moves().keys().copied().collect::<Vec<_>>(), [other], "the waiting move still waits");
+    for gap in [25.0, 80.0] {
+        run(&mut s, "parameters.change", json!({"name": "Gap", "expression": format!("{gap} mm")}));
+        let made = shape_at(&s, &[copies[0]]);
+        assert!((made.0 - original.0).abs() < 1e-6 && made.1 == original.1, "{gap}: {made:?}");
+        assert!(made.2.dist(original.2 + Vec3::new(gap, 0.0, 0.0)) < 1e-6, "{gap}: {made:?}");
+    }
+}
+
+/// #42663: a copy that a step moved can be copied again, by a move, by Paste New and with the
+/// assembly that holds it: the new copy starts where the first one's features were built.
+#[test]
+fn a_moved_copy_can_be_copied_again_in_its_shape() {
+    let mut s = Session::default();
+    let lid = lid_on_a_projected_post(&mut s, 0);
+    let original = shape_at(&s, &[lid]);
+    let same = |s: &Session, path: &[u64], corner: Vec3| {
+        let made = shape_at(s, path);
+        assert!((made.0 - original.0).abs() < 1e-6 && made.1 == original.1, "{made:?}, the original {original:?}");
+        assert!(made.2.dist(corner) < 1e-6, "{made:?}");
+    };
+    let copied = |s: &mut Session, path: &[u64], by: [i32; 3]| {
+        run(s, "solid.move", json!({"occurrences": [path], "copy": true, "translate": by}))["occurrences"][0].as_u64().unwrap()
+    };
+    let first = copied(&mut s, &[lid], [25, 0, 0]);
+    let second = copied(&mut s, &[first], [0, 100, 0]);
+    let third = copied(&mut s, &[second], [0, 0, 60]);
+    let copied_part = component_of(&s, first);
+    let pasted = run(&mut s, "component.paste_new", json!({"component": copied_part, "translate": [0, 0, 5]}))["occurrence"].as_u64().unwrap();
+    same(&s, &[first], Vec3::new(15.0, -10.0, 0.0));
+    same(&s, &[second], Vec3::new(15.0, 90.0, 0.0));
+    same(&s, &[third], Vec3::new(15.0, 90.0, 60.0));
+    same(&s, &[pasted], Vec3::new(15.0, -10.0, 5.0));
+    // Two of them in one move, and the part itself beside where it was built, also while a move
+    // of it waits to be captured.
+    let both = run(&mut s, "solid.move", json!({"occurrences": [[first], [second]], "copy": true, "translate": [0, 0, 200]}));
+    let both: Vec<u64> = both["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
+    same(&s, &[both[0]], Vec3::new(15.0, -10.0, 200.0));
+    same(&s, &[both[1]], Vec3::new(15.0, 90.0, 200.0));
+    let part = component_of(&s, lid);
+    let beside = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 30, 0]}));
+    let step = beside["features"].as_array().unwrap().last().unwrap().as_u64().unwrap();
+    assert!(matches!(s.doc.feature(step).unwrap().kind, FeatureKind::CapturePosition { .. }), "{beside}");
+    same(&s, &[beside["occurrence"].as_u64().unwrap()], Vec3::new(-10.0, 20.0, 0.0));
+    run(&mut s, "occurrence.move", json!({"occurrence": lid, "translate": [0, 70, 0], "capture": false}));
+    let waiting = run(&mut s, "component.paste_new", json!({"component": part}))["occurrence"].as_u64().unwrap();
+    same(&s, &[waiting], Vec3::new(-10.0, 60.0, 0.0));
+
+    let mut s = Session::default();
+    let asm = run(&mut s, "component.create", json!({"name": "Asm", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let holder = component_of(&s, asm);
+    let lid = lid_on_a_projected_post(&mut s, holder);
+    let inner = copied(&mut s, &[asm, lid], [25, 0, 0]);
+    same(&s, &[asm, inner], Vec3::new(15.0, -10.0, 0.0));
+    let twin = copied(&mut s, &[asm], [0, 80, 60]);
+    let held: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == component_of(&s, twin)).map(|o| o.id).collect();
+    assert_eq!(held.len(), 2);
+    same(&s, &[twin, held[0]], Vec3::new(-10.0, 70.0, 60.0));
+    same(&s, &[twin, held[1]], Vec3::new(15.0, 70.0, 60.0));
+    // Copied once more, the copied assembly starts where the first one was built.
+    let again = copied(&mut s, &[twin], [100, 0, 0]);
+    let held: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == component_of(&s, again)).map(|o| o.id).collect();
+    same(&s, &[again, held[0]], Vec3::new(90.0, 70.0, 60.0));
+}
+
+/// #42663: the step belongs to the component that holds the copy and moves it in that one's
+/// frame: a turn of the assembly takes the copy along, and deleting the original, active while it
+/// was copied, leaves the copy where it is.
+#[test]
+fn a_copys_move_belongs_to_the_component_that_holds_it() {
+    let mut s = Session::default();
+    let asm = run(&mut s, "component.create", json!({"name": "Asm", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": "Asm"}))["occurrence"].as_u64().unwrap();
+    cube20(&mut s, "Peg");
+    // `Inner` is still active.
+    let reply = run(&mut s, "solid.move", json!({"occurrences": [[asm, inner]], "copy": true, "translate": [50, 0, 0]}));
+    let copy = reply["occurrences"][0].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(world_min(&s, &[asm, copy]).dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6);
+    run(&mut s, "occurrence.move", json!({"occurrence": asm, "axis": [0, 0, 1], "angle": "90 deg"}));
+    // The copy's 50..70 by 0..20 becomes -20..0 by 50..70.
+    assert!(world_min(&s, &[asm, copy]).dist(Vec3::new(-20.0, 50.0, 0.0)) < 1e-6, "{:?}", world_min(&s, &[asm, copy]));
+    run(&mut s, "component.delete", json!({"component": "Inner"}));
+    assert!(world_min(&s, &[asm, copy]).dist(Vec3::new(-20.0, 50.0, 0.0)) < 1e-6, "{:?}", world_min(&s, &[asm, copy]));
+}
+
+/// #42663: a move reads the bare 1 of `Gap + 1` as a millimetre, the timeline in the design's unit.
+/// In an inch design the copy still stands where the same Move brings the original, and follows
+/// `Gap`. A formula the unit can't be written into is kept as numbers (the last one).
+#[test]
+fn a_copy_in_an_inch_design_stands_where_the_move_put_it() {
+    for (typed, at_one_inch, at_two_inches) in [
+        ("Gap + 1", 26.4, 51.8),
+        ("2 * Gap - 1", 49.8, 100.6),
+        ("3 + 1", 4.0, 4.0),
+        ("Gap + 1 in", 50.8, 76.2),
+        ("2 * Gap", 50.8, 101.6),
+        ("1", 1.0, 1.0),
+        ("max(Gap, 2)", 25.4, 25.4),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "Gap", "expression": "1 in"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}))["occurrence"].as_u64().unwrap();
+        cube20(&mut s, "Peg");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let start = world_min(&s, &[part]).x;
+        let reply = run(&mut s, "solid.move", json!({"occurrences": [[part]], "copy": true, "translate": [typed, 0, 0]}));
+        let copy = reply["occurrences"][0].as_u64().unwrap();
+        let assert_moved = |s: &Session, by: f64, when: &str| {
+            let moved = world_min(s, &[copy]).x - start;
+            assert!((moved - by).abs() < 1e-6, "{typed}, {when}: moved {moved} mm, not {by}");
+        };
+        assert_moved(&s, at_one_inch, "at once");
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [typed, 0, 0], "capture": false}));
+        assert_moved(&s, world_min(&s, &[part]).x - start, "as a Move of the original");
+        run(&mut s, "parameters.change", json!({"name": "Gap", "expression": "2 in"}));
+        assert_moved(&s, at_two_inches, "Gap = 2 in");
+    }
+}
+
 #[test]
 fn a_copied_component_turns_with_the_move() {
     let mut s = Session::default();
@@ -826,43 +1037,134 @@ fn filleted_spline_extrusion_moved_far_from_origin_still_measures() {
 
 /// A move of a part in a component turned 90 degrees about Z, welded to a block in the root, takes
 /// the block along, both by the world vector given (#24180): the move is split by frame once, not
-/// mapped into the part's frame first and then split again.
+/// mapped into the part's frame first and then split again. One body named without a list, which
+/// `bodies` also takes, moves the same way, welded or not.
 #[test]
 fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world_vector() {
+    for (welded, listed) in [(true, true), (true, false), (false, false)] {
+        let mut s = Session::default();
+        let (_, occurrence) = part_with_cube(&mut s);
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+        cube20_at(&mut s, "Block", [0, 0, -20]);
+        let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
+        if welded {
+            s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+                id: 900,
+                number: 1,
+                label: None,
+                settings,
+                symbol: None,
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+            });
+        }
+        let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
+        let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+        let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
+        let reply = run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [10, 0, 0]}));
+        let case = format!("welded {welded}, listed {listed}");
+        assert_eq!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), welded, "{case}: {reply}");
+        let ten = Vec3::new(10.0, 0.0, 0.0);
+        assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "{case}, the part: {:?} from {peg_was:?}", min(&s, &peg));
+        let block = if welded { block_was + ten } else { block_was };
+        assert!(min(&s, "Block").dist(block) < 1e-6, "{case}, the block: {:?} from {block_was:?}", min(&s, "Block"));
+    }
+}
+
+/// A welded part named through its feature (`body_features`) takes its partner along, as one
+/// named in `bodies` does (#24180): for Move and for Align, which also refuses a target on the
+/// partner. In a turned component, where one feature can't move both frames, the move is refused
+/// rather than leaving the partner behind.
+#[test]
+fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
+    let weld = |s: &mut Session, a: &str, b: &str| {
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick(a), pick(b)]);
+        s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+            id: 900,
+            number: 1,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        });
+    };
+    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+    for (cmd, params) in [("solid.move", json!({"translate": [0, 50, 0]})), ("solid.align", json!({"from": [0, 0, 20], "to": [0, 50, 20]}))] {
+        let mut s = Session::default();
+        let feature = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Peg"}))["feature"].clone();
+        cube20_at(&mut s, "Block", [20, 0, 0]);
+        weld(&mut s, "Peg", "Block");
+        let (peg_was, block_was) = (min(&s, "Peg"), min(&s, "Block"));
+        let mut p = params.clone();
+        p["body_features"] = json!([feature]);
+        if cmd == "solid.align" {
+            let mut onto_partner = p.clone();
+            onto_partner["to"] = json!([30, 10, 20]);
+            let error = s.execute(cmd, &onto_partner).unwrap_err().to_string();
+            assert!(error.contains("Block"), "{error}");
+        }
+        let reply = run(&mut s, cmd, p);
+        assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{cmd}: {reply}");
+        let by = Vec3::new(0.0, 50.0, 0.0);
+        assert!(min(&s, "Peg").dist(peg_was + by) < 1e-6, "{cmd}: {:?}", min(&s, "Peg"));
+        assert!(min(&s, "Block").dist(block_was + by) < 1e-6, "{cmd}: {:?}", min(&s, "Block"));
+    }
+
     let mut s = Session::default();
     let (_, occurrence) = part_with_cube(&mut s);
     run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
     cube20_at(&mut s, "Block", [0, 0, -20]);
     let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
-    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
-        point: None,
-        edge: None,
-        face: Some([0.0, 0.0, 0.0]),
-        body: Some(body.into()),
-        index: Some(0),
-        name: None,
-        from_edges: None,
-        source: None,
-    };
-    let mut settings = solidcraft_doc::weld::WeldSettings::default();
-    settings.picks.insert("line".into(), vec![pick(&peg), pick("Block")]);
-    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
-        id: 900,
-        number: 1,
-        label: None,
-        settings,
-        symbol: None,
-        symbol_place: None,
-        suppressed: false,
-        symbol_deleted: false,
-    });
-    let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
-    let (peg_was, block_was) = (min(&s, &peg), min(&s, "Block"));
-    let reply = run(&mut s, "solid.move", json!({"bodies": [peg.clone()], "translate": [10, 0, 0]}));
-    assert!(reply["note"].as_str().is_some_and(|n| n.contains("`Block`")), "{reply}");
-    let ten = Vec3::new(10.0, 0.0, 0.0);
-    assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "the part: {:?} from {peg_was:?}", min(&s, &peg));
-    assert!(min(&s, "Block").dist(block_was + ten) < 1e-6, "the welded block: {:?} from {block_was:?}", min(&s, "Block"));
+    weld(&mut s, &peg, "Block");
+    let feature = s.doc.features.iter().find(|f| f.component != 0).map(|f| f.id).unwrap();
+    let before = s.doc.clone();
+    let error = s.execute("solid.move", &json!({"body_features": [feature], "translate": [10, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("frame"), "{error}");
+    assert_eq!(s.doc, before, "a refused move changes nothing");
+}
+
+/// A copy of a part in a turned component goes by the world vector given, also with the part
+/// named without a list.
+#[test]
+fn a_copy_of_a_part_in_a_turned_component_named_without_a_list_goes_by_the_world_vector() {
+    for listed in [true, false] {
+        let mut s = Session::default();
+        let (_, occurrence) = part_with_cube(&mut s);
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let peg = s.occurrence_bodies(&[occurrence], true).unwrap()[0].clone();
+        let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
+        let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
+        let was = min(&s, &peg);
+        let reply = run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [100, 0, 0], "copy": true}));
+        let copy = created(&reply);
+        assert!(min(&s, &copy).dist(was + Vec3::new(100.0, 0.0, 0.0)) < 1e-6, "listed {listed}: {:?} from {was:?}", min(&s, &copy));
+    }
 }
 
 /// The x extent of a body's exact box.
@@ -943,4 +1245,24 @@ fn a_turned_copy_saved_by_0_69_0_keeps_its_turn_point() {
     move_to(&mut s, first, "280 mm");
     assert_x(&s, "A", [280.0, 320.0]);
     assert_x(&s, &copy, [120.0, 160.0]);
+}
+
+/// A turn about an edge made without an `origin` turns about where the edge was once the feature
+/// that made it is suppressed, as its warning says, not about the design's origin.
+#[test]
+fn a_turn_given_no_origin_stays_about_where_its_lost_edge_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [4, 4, 40], "body_name": "Nub"}));
+    let post = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 6, "corner": [25, 5, 10], "body_name": "Post"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Nub"], "about": {"edge": [25, 5, 13]}, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let nub = |s: &Session| {
+        let b = s.model.state().body("Nub").expect("Nub is in the model").mesh().bounds();
+        (b.min, b.max)
+    };
+    let turned = nub(&s);
+    assert!(same_box(turned, (Vec3::new(23.0, -16.0, 40.0), Vec3::new(26.0, -13.0, 43.0))), "{turned:?}");
+    run(&mut s, "timeline.suppress", json!({"feature": post["feature"]}));
+    assert!(same_box(nub(&s), turned), "{:?} vs {turned:?}", nub(&s));
+    let warning = move1_notes(&s).1.expect("the move says its edge was not found");
+    assert!(warning.contains("the edge this turn was picked on was not found"), "{warning}");
 }
