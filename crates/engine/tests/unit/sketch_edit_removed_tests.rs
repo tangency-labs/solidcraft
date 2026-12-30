@@ -62,6 +62,28 @@ fn a_body_deleted_later_is_not_shown_while_a_sketch_is_edited() {
 }
 
 #[test]
+fn editing_keeps_the_attachment_vertex_and_direction_bodies_visible() {
+    let mut s = crate::session();
+    block(&mut s, "Anchor", 0.);
+    block(&mut s, "Direction", 20.);
+    block(&mut s, "Gone", 40.);
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "name":"Edited","plane":"XY","attachment":{"origin":{"vertex":[0,0,0]},"along":{"edge":[25,0,0]}}
+        }),
+    );
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.remove", json!({"bodies":["Anchor","Direction","Gone"]}));
+    run(&mut s, "timeline.roll_to", json!({"feature":"Edited"}));
+    run(&mut s, "sketch.edit", json!({"sketch":"Edited"}));
+    assert!(s.body_visible("Anchor") && s.body_visible("Direction"));
+    assert!(s.body_removed_later("Gone"));
+}
+
+#[test]
 fn the_body_is_shown_again_when_the_sketch_is_finished() {
     let mut s = crate::session();
     edit_with_a_later_removal(&mut s);
