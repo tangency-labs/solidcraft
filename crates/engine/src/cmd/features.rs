@@ -1,6 +1,6 @@
 //! Solid feature commands: extrude, revolve, fillet, chamfer, primitives, combine, move.
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::hole_clearance::clearance_size_name;
@@ -53,6 +53,15 @@ const SCALE_CONTRACT: TypedContract<ScaleParams> = TypedContract::new();
 const COMBINE_CONTRACT: TypedContract<CombineParams> = TypedContract::new();
 const OFFSET_PLANE_CONTRACT: TypedContract<OffsetPlaneParams> = TypedContract::new();
 const PLANE_AT_ANGLE_CONTRACT: TypedContract<PlaneAtAngleParams> = TypedContract::new();
+/// `solid.fillet`'s and `solid.chamfer`'s `after` ([`after_feature`]), for their params doc.
+macro_rules! after_doc {
+    () => {
+        "after?: feature id|name (the feature goes right after that one in the timeline: its edges are picked on the bodies as they were there, \
+         the later features are built again, and the history marker stays after the same features; one undo step; not past the marker; \
+         refused when a later feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke)"
+    };
+}
+
 const FILLET_CONTRACT: TypedContract<FilletParams> = TypedContract::new();
 const CHAMFER_CONTRACT: TypedContract<ChamferParams> = TypedContract::new();
 const SPLIT_FACE_CONTRACT: TypedContract<SplitFaceParams> = TypedContract::new();
@@ -82,6 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "distance: expr (or through_all: true, or to_next: true); ",
             "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, is refused; a profile partly inside a body and partly outside is refused too, except for a Cut, which cuts from the part that starts inside; a Cut that starts wholly outside every body is refused; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
+            "profile_offset?: expr (default 0: every side of the profile moved by this in the sketch plane before it is extruded, per side: positive outward, so a cut of a 10 mm circle with 0.2 mm makes a 10.4 mm hole, negative into the material; the sketch stays as drawn, holes of the profile move the other way, and corners stay sharp; refused where nothing of the profile is left; not with thin); ",
             "taper?: angle expr (positive: outward, so the far end is larger along the extrusion direction; negative: inward, so the far end is smaller; with direction: symmetric it drafts both halves from the start plane, with distance2 the first side); ",
             "taper2?: angle expr (with distance2: the second side's taper, drafted from the start plane the same way; default: taper; a second side through_all2 or to2 takes no taper yet, refused); ",
             "corner?: preserve_curvature|tangent|round (how a taper closes a sharp corner its offset opens: each wall continues as itself, a line's plane or an arc's cone, until it meets its neighbour; each continues straight along its end tangent; or an arc about the corner. Without it, each profile preserves curvature where every curve is a line or an arc and takes tangent where another curve has a corner, and the feature's warning says so; a corner rule given is kept, and refused where the kernel cannot build it); ",
@@ -256,7 +266,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "corner?: rolling|g2 (rolling, the default: the corners where three blended edges meet are pieces of the rolling ball's sphere, tangent to each blend; a curvature round's corners are always g2 patches, between its own sections; g2: each corner where three or more rounded edges meet, and every edge there is rounded, is set back (1.5 × the radius along each edge unless `setbacks` names it) and filled with a patch meeting the rounds and the faces round it to the second order (curvature-continuous seams, clear of the points where a round's section ends on a face), constant-radius exact fillets only, refused where it cannot be built); ",
             "setbacks?: [{vertex: [x,y,z], distance: expr}, …] (corner setbacks: the corner at the vertex nearest `vertex`, where every edge meeting it is rounded, starts its patch `distance` along each of those edges from the vertex, past where the rounds would meet (past the radius at a square corner), so the rounds blend through a larger patch; one distance for all of a corner's edges; constant-radius exact fillets only; with `corner: g2`, the G2 patch's corners); ",
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
-            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning)",
+            "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning); ",
+            after_doc!(),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
@@ -271,7 +282,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
-            "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
+            "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
+            after_doc!(),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.combine", "Combine", crate::checked!("solid.combine", combine)).begins_edit()
@@ -391,7 +403,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HOLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
+            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; or {point: [x,y,z], face: name, body: name}, a place picked on a named face before a change that moved it: the hole starts straight across from it on the face as it is now; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
@@ -399,9 +411,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "allowance?: length expr (default none; may be negative: added to the diameter the hole has without it, the given one, the clearance's or the thread's drill, so one parameter can make every hole a printer's allowance larger while it stays an M3 clearance or tapped hole; a recess `head` sizes grows by it too, one given keeps its size; not with modeled); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point; or {point: [x,y,z], face|edge|vertex: name, body: name}, a place picked there before a change that moved it), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); edge and circle also take {point: [x,y,z], edge: name, body: name}; ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
@@ -532,7 +544,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
+            "attachment?: as sketch.create (applied after reverse); base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
             "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); ",
@@ -544,7 +556,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
+            "attachment?: as sketch.create (applied after reverse); base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
@@ -623,7 +635,11 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         return Some((ss.plane.to_world(q), ss.plane.normal()));
     }
     let ps = &ss.profiles;
-    let q = match sketch_profiles(s, p, sid, "Extrude").ok()? {
+    let selection = sketch_profiles(s, p, sid, "Extrude").ok()?;
+    let picked = matches!(selection, ProfileSel::Points { .. });
+    // The profile a Profile Offset moves: the regions picked, joined where they touch.
+    let drawn = || solidcraft_doc::select_profiles(ss, &selection).map(|regions| solidcraft_sketch::merge_regions(&regions)).unwrap_or_default();
+    let q = match selection.clone() {
         ProfileSel::All => ps.first()?.region.interior_point(),
         ProfileSel::Indices { indices } => ps.get(*indices.first()?)?.region.interior_point(),
         ProfileSel::Points { points } => *points.first()?,
@@ -642,7 +658,24 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             ps.get(*indices.first()?)?.region.interior_point()
         }
     };
-    Some((ss.plane.to_world(q), ss.plane.normal()))
+    Some((ss.plane.to_world(moved_profile_point(s, p, &drawn, q, picked)), ss.plane.normal()))
+}
+
+/// The point `q` inside one of the regions `drawn` gives, or, with a Profile Offset, a point inside
+/// what the offset makes of that region (moved whole, as the feature moves it, so a side shared by
+/// two picked profiles does not count): the same one where it was `picked` and is still inside, else the
+/// one a profile drawn like that would give. An offset that cannot be built keeps `q`: the extrude
+/// refuses it.
+fn moved_profile_point(s: &Session, p: &Value, drawn: &dyn Fn() -> Vec<cad_values::Region2>, q: Vec2, picked: bool) -> Vec2 {
+    let Some(offset) = expr(p, "profile_offset").and_then(|e| built_length(s, &e).ok()).filter(|d| solidcraft_sketch::moves_profile(*d)) else {
+        return q;
+    };
+    let Some(region) = drawn().into_iter().find(|region| region.contains(q)) else { return q };
+    let Ok(moved) = solidcraft_sketch::offset_regions(std::slice::from_ref(&region), offset) else { return q };
+    if picked && moved.regions.iter().any(|r| r.contains(q)) {
+        return q;
+    }
+    moved.regions.first().map_or(q, |r| r.interior_point())
 }
 
 /// How far an extrude with these parameters goes from its profile along the profile's normal
@@ -1697,6 +1730,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if world {
         super::component::to_active_frame(s, &mut kind);
     }
+    if let FeatureKind::ConstructionPlane { plane } = &mut kind {
+        super::construct::attach(s, p, UNKNOWN_COMMAND, plane)?;
+    }
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
@@ -1894,6 +1930,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
+    let lacks_rim_anchors = s.model.lacks_rim_anchors();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -1911,6 +1948,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.settle_extension_names(None, lacks_rim_anchors);
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
@@ -2182,6 +2220,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
+        broken: None,
         error: failure,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -2697,6 +2736,9 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     };
     let mut extent = extent_param(s, p, cmd)?;
     extent.to_next = to_next_param(p, cmd)?;
+    if extent.profile_offset.is_some() && bool_(p, "thin") == Some(true) {
+        return Err(bad(cmd, THIN_PROFILE_OFFSET));
+    }
     // A thin extrude of `profiles` walls their outline (#29484); one of `curves`, the curves.
     let mut outline = None;
     let thin = match bool_(p, "thin") {
@@ -3420,6 +3462,36 @@ fn thin_regions(
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| format!("thin wall: {e}"))
 }
 
+/// Why a thin extrude takes no Profile Offset.
+const THIN_PROFILE_OFFSET: &str = "`profile_offset` moves the sides of a filled profile; a thin wall takes `thickness` and `side`";
+/// Why a surface extrude takes no Profile Offset.
+pub(super) const SURFACE_PROFILE_OFFSET: &str = "not supported yet: `profile_offset`; offset the curves in the sketch";
+
+/// Whether a Profile Offset of `d` is none: a plain 0 is the profile as drawn, which saves
+/// nothing; a formula is kept, as its parameters can change.
+fn is_no_profile_offset(s: &Session, d: &str) -> bool {
+    solidcraft_doc::expr::is_literal(d) && s.doc.eval(d, Kind::Length).is_ok_and(|d| d == 0.0)
+}
+
+/// The Profile Offset an edit leaves in `kind`, held to the rules of the commands that make it
+/// (#36952 review): a plain 0 is not saved, and a thin wall or a surface extrude takes none. Saved
+/// on a thin extrude, a 0 would come before the thickness in the order the input names are kept
+/// in. Pinned by `an_edit_keeps_the_rules_of_a_profile_offset`.
+pub(super) fn check_edited_profile_offset(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
+    let (extent, refused) = match kind {
+        FeatureKind::Extrude { extent, thin, .. } => (extent, thin.is_some().then_some(THIN_PROFILE_OFFSET)),
+        FeatureKind::SurfaceExtrude { extent, .. } => (extent, Some(SURFACE_PROFILE_OFFSET)),
+        _ => return Ok(()),
+    };
+    if extent.profile_offset.as_deref().is_some_and(|d| is_no_profile_offset(s, d)) {
+        extent.profile_offset = None;
+    }
+    match refused {
+        Some(why) if extent.profile_offset.is_some() => Err(bad(cmd, why)),
+        _ => Ok(()),
+    }
+}
+
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the
 /// side(s), a second distance, a start offset, a taper, and from an object.
 pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> {
@@ -3484,6 +3556,11 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
+    let profile_offset = optional_expr(p, "profile_offset", cmd)?;
+    if let Some(d) = &profile_offset {
+        check_expr(s, d, Kind::Length, cmd, "profile_offset")?;
+    }
+    let profile_offset = profile_offset.filter(|d| !is_no_profile_offset(s, d));
     let to_offset = optional_expr(p, "to_offset", cmd)?;
     let symmetric_offset = bool_(p, "symmetric_offset").unwrap_or(false);
     // A Join To Object can leave the body it runs to apart (#19671): the extent says so, and the
@@ -3540,6 +3617,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to_snapped_face: false,
         to_guessed_end: false,
         to_next: false,
+        profile_offset,
     })
 }
 
@@ -5040,6 +5118,58 @@ fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, V
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
+    after_feature(s, p, "solid.fillet", fillet_at_marker)
+}
+
+/// `after`: make the feature `make` makes right after that feature in the timeline, with its
+/// picks read on the model as it was there, and the history marker after the same features as
+/// before. The command runs with the marker put right after that feature, which every pick path
+/// reads, and then puts the marker back: the session's one snapshot keeps it one undo step. A
+/// later feature that worked and now fails refuses the command, which leaves the design as it
+/// was, unless `allow_errors` is true: then `broken` lists them, as `timeline.reorder` does.
+fn after_feature(s: &mut Session, p: &Value, cmd: &str, make: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
+    let allow = match p.get("allow_errors") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(allow)) => Some(*allow),
+        Some(_) => return Err(bad(cmd, "`allow_errors` must be true or false")),
+    };
+    let after = match p.get("after") {
+        None | Some(Value::Null) if allow.is_some() => return Err(bad(cmd, "`allow_errors` goes with `after`")),
+        None | Some(Value::Null) => return make(s, p),
+        Some(v @ (Value::Number(_) | Value::String(_))) => v,
+        Some(_) => return Err(bad(cmd, "`after` must be a feature id or name")),
+    };
+    // Edit Feature builds the feature where it already is.
+    if s.redefining.is_some() || s.construct_only {
+        return Err(bad(cmd, "`after` places a new feature; the feature being edited stays where it is"));
+    }
+    let id = super::edit::feature_id(s, Some(after), cmd)?;
+    let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, format!("no feature `{after}`")))?;
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    let marker = s.doc.marker;
+    if marker.is_some_and(|m| index >= m) {
+        return Err(bad(cmd, format!("{name} is past the history marker: roll the history forward past it first")));
+    }
+    let (before_doc, before_model) = (s.doc.clone(), s.model.clone());
+    s.doc_mut().marker = Some(index + 1);
+    s.refresh();
+    let mut out = make(s, p)?;
+    // The new feature is before the marker, so the marker moves on by one.
+    s.doc_mut().marker = marker.map(|m| m + 1);
+    s.refresh();
+    let broken = super::edit::newly_broken_in_history(&before_doc, &before_model, &s.doc, &s.model);
+    if !broken.is_empty() && allow != Some(true) {
+        let list: Vec<String> = broken.iter().map(|(n, e)| format!("{n} ({e})")).collect();
+        return Err(bad(cmd, format!("adding it after {name} breaks {}; allow_errors: true makes it anyway", list.join("; "))));
+    }
+    if allow == Some(true) {
+        let broken: Vec<_> = broken.into_iter().map(|(feature, error)| crate::schema::edit::BrokenFeature { feature, error }).collect();
+        out["broken"] = serde_json::to_value(broken).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?;
+    }
+    Ok(out)
+}
+
+fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
     let kind = str_(p, "type").map(str::to_ascii_lowercase);
     let full_round = kind.as_deref() == Some("full_round");
@@ -5282,6 +5412,10 @@ fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletO
 }
 
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
+    after_feature(s, p, "solid.chamfer", chamfer_at_marker)
+}
+
+fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
@@ -6554,11 +6688,16 @@ pub(super) fn copy_keeps_appearance_for(
                 appearance_changes.push((copy.clone(), previous_look));
             }
         }
-        // A new copy, or one whose source changed, takes the source's edge lines, triangle edges
-        // and whether it adds mass; a copy rebuilt from the same body keeps what was set on it.
+        // A new copy, or one whose source changed, takes the source's visual style, edge lines,
+        // triangle edges and mass setting. A copy rebuilt from the same body keeps its overrides.
         if !same_source {
             let mass = s.doc.mass_choice(&source);
             s.doc_mut().set_mass_choice(&copy, mass);
+            if let Some(style) = s.doc.body_visual_styles.get(&source).copied() {
+                s.doc_mut().body_visual_styles.insert(copy.clone(), style);
+            } else {
+                s.doc_mut().body_visual_styles.remove(&copy);
+            }
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
@@ -7660,6 +7799,51 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        if features.is_empty() && bodies.is_empty() {
+            return Ok(solidcraft_doc::PatternMarkerInfo::default());
+        }
+        let mut info =
+            solidcraft_doc::pattern_marker_info_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        for marker in &mut info.markers {
+            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(frame, point));
+        }
+        Ok(info)
+    }
+
+    /// What a drag handle on a circular pattern's total angle, or on a Pattern on Path's spacing or
+    /// distance, moves on, in world coordinates: the axis or the path as the pattern in `p` builds
+    /// on it, a new one or an edit of `editing`. `None` where that value places no copy by itself
+    /// (one instance, even spacing) and for components on a path.
+    pub fn pattern_guide_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<solidcraft_doc::PatternGuide>> {
+        use solidcraft_doc::PatternGuide;
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        // Copies turn about an axis alike, whatever they are of. Along a path they start where the
+        // original sits, which only features and bodies tell.
+        if command == PATH_PATTERN && features.is_empty() && bodies.is_empty() {
+            return Ok(None);
+        }
+        let guide = solidcraft_doc::pattern_guide_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        Ok(guide.map(|guide| match guide {
+            PatternGuide::Turn(mut turn) => {
+                turn.origin = solidcraft_doc::apply_point(frame, turn.origin);
+                turn.axis = solidcraft_doc::apply_vector(frame, turn.axis);
+                PatternGuide::Turn(turn)
+            }
+            PatternGuide::Run(mut run) => {
+                for (_, point) in &mut run.points {
+                    *point = solidcraft_doc::apply_point(frame, *point);
+                }
+                PatternGuide::Run(run)
+            }
+        }))
+    }
+
+    /// The pattern that `command` makes from `p`, or that it makes of `editing`, as its feature
+    /// holds it. One of components or of faces has no features or bodies.
+    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<PatternForm> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
         // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
         // the placement it stands at.
@@ -7671,7 +7855,7 @@ impl Session {
             let mut trial = self.scratch();
             trial.redefining = editing;
             if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
-                return trial.pattern_marker_info_for_edit(command, p, editing);
+                return trial.pattern_form(command, p, editing);
             }
         }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
@@ -7680,9 +7864,6 @@ impl Session {
             PATH_PATTERN => path_pattern_input(self, p)?,
             _ => return Err(bad(command, "this command has no selectable pattern copies")),
         };
-        if features.is_empty() && bodies.is_empty() {
-            return Ok(solidcraft_doc::PatternMarkerInfo::default());
-        }
         if let Some(feature) = editing.and_then(|id| self.doc.feature(id)) {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
         }
@@ -7711,7 +7892,7 @@ impl Session {
                 *expr = self.doc.with_design_unit(expr, unit).into();
             }
         }
-        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
+        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
         // An edited Pattern's feature copies are planned on the model as it is just before it, with
@@ -7724,13 +7905,22 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
-        let mut info =
-            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
-        for marker in &mut info.markers {
-            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
-        }
-        Ok(info)
+        Ok(PatternForm { features, pattern, bodies, placements, frame, state, copier })
     }
+}
+
+/// A pattern as its window gives it, ready to be placed ([`Session::pattern_form`]).
+struct PatternForm {
+    features: Vec<solidcraft_doc::FeatureId>,
+    pattern: solidcraft_doc::PatternKind,
+    bodies: Vec<BodyName>,
+    placements: Vec<Vec<u64>>,
+    /// The active component's place in the world, whose frame the rest is in.
+    frame: solidcraft_doc::Mat,
+    /// The model its sources are read in.
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    /// Its place in the timeline, for an edited pattern of features.
+    copier: Option<usize>,
 }
 
 /// One direction of a rectangular pattern as the command gives it (#8523).
@@ -8982,7 +9172,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
         } else if let Some(solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. }) =
             s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-                FeatureKind::ConstructionPlane { plane } => Some(plane.unreversed().0),
+                FeatureKind::ConstructionPlane { plane } => Some(plane.support().unreversed().0),
                 _ => None,
             })
         {
@@ -12114,6 +12304,10 @@ mod move_in_sketch_tests;
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
 
+#[cfg(test)]
+#[path = "extrude_profile_offset_tests.rs"]
+mod extrude_profile_offset_tests;
+
 /// A size or an angle a solid command may leave out, given as no number or expression (a number
 /// past 1e9, `true`, a list), is refused naming it, as Extrude's `distance` is. Before, it was
 /// read as left out: a taper of 1e10 extruded straight, a revolve angle of `true` turned a whole
@@ -12229,6 +12423,108 @@ mod optional_value_tests {
         let mut s = Session::default();
         off_axis(&mut s);
         run(&mut s, "solid.revolve", json!({"axis": axis, "angle": ""}));
+    }
+}
+
+/// `model.edges` with `at` and `solid.fillet`/`solid.chamfer` with `after`: a body listed and a
+/// blend added at an earlier place in the timeline, without moving the history marker, in one
+/// undo step (#43316).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod after_feature_tests {
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn run(s: &mut Session, id: &str, p: &Value) -> Value {
+        s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    fn refused(s: &mut Session, id: &str, p: &Value) -> String {
+        s.execute(id, p).map(|r| panic!("{id} {p}: made {r}")).unwrap_err().to_string()
+    }
+
+    fn order(s: &Session) -> Vec<String> {
+        s.doc.features.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// The issue's design: a 40 × 30 × 20 block with a 10 mm boss joined on its top.
+    fn block_and_boss() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 20, "name": "Base", "body_name": "Block"}));
+        run(&mut s, "solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [25, 10, 20], "operation": "join", "name": "Boss"}));
+        s
+    }
+
+    #[test]
+    fn a_fillet_after_an_earlier_feature_goes_there_in_one_undo_step_and_the_edges_read_there() {
+        let mut s = block_and_boss();
+        // The block alone has 12 edges; with the boss joined on, 24.
+        let edges = |s: &mut Session, p: Value| run(s, "model.edges", &p)["edges"].as_array().unwrap().len();
+        assert_eq!(edges(&mut s, json!({"body": "Block"})), 24);
+        assert_eq!(edges(&mut s, json!({"body": "Block", "at": "Base"})), 12);
+        assert_eq!(edges(&mut s, json!({"body": "Block", "at": "Boss"})), 24);
+        let faces = run(&mut s, "model.faces", &json!({"body": "Block", "at": "Base"}));
+        assert_eq!(faces["faces"].as_array().unwrap().len(), 6, "{faces}");
+        assert_eq!(s.doc.marker, None, "a read moves no marker");
+
+        let undo = s.undo.len();
+        let reply = run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 20]], "radius": 2, "after": "Base"}));
+        assert_eq!(order(&s), ["Base", "Fillet1", "Boss"], "{reply}");
+        assert_eq!(s.doc.marker, None);
+        assert!(reply.get("broken").is_none(), "{reply}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert_eq!(s.undo.last().map(|step| step.label.as_str()), Some("Fillet"));
+        // The block, the boss, less the round's corner along the 40 mm edge: (4 - π) × 40.
+        let volume = solidcraft_kernel::measure(&s.world_state().unwrap().body("Block").unwrap().body).unwrap().volume;
+        assert!((volume - (25_000.0 - (4.0 - std::f64::consts::PI) * 40.0)).abs() < 0.01, "{volume}");
+        run(&mut s, "edit.undo", &json!({}));
+        assert_eq!(order(&s), ["Base", "Boss"], "one Undo takes the fillet back");
+        assert_eq!(s.doc.marker, None);
+
+        // A rolled-back history: the marker stays after the same features.
+        run(
+            &mut s,
+            "solid.box",
+            &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "name": "Late", "body_name": "Other"}),
+        );
+        run(&mut s, "timeline.roll_to", &json!({"feature": "Boss"}));
+        assert_eq!(s.doc.marker, Some(2));
+        run(&mut s, "solid.chamfer", &json!({"edges": [[20, 0, 20]], "distance": 1, "after": "Base"}));
+        assert_eq!(order(&s), ["Base", "Chamfer1", "Boss", "Late"]);
+        assert_eq!(s.doc.marker, Some(3), "Base, Chamfer1 and Boss are built; Late stays rolled back");
+        let e = refused(&mut s, "solid.fillet", &json!({"edges": [[20, 30, 20]], "radius": 1, "after": "Late"}));
+        assert!(e.contains("Late is past the history marker"), "{e}");
+        let e = refused(&mut s, "model.edges", &json!({"body": "Other", "at": "Late"}));
+        assert!(e.contains("Late is past the history marker"), "{e}");
+        run(&mut s, "timeline.roll_to", &json!({"position": "end"}));
+        let e = refused(&mut s, "model.edges", &json!({"body": "Other", "at": "Boss"}));
+        assert!(e.contains("no body `Other` after Boss"), "{e}");
+        let e = refused(&mut s, "solid.fillet", &json!({"edges": [[20, 30, 20]], "radius": 1, "allow_errors": true}));
+        assert!(e.contains("`allow_errors` goes with `after`"), "{e}");
+    }
+
+    #[test]
+    fn a_fillet_after_an_earlier_feature_that_breaks_a_later_one_is_refused_unless_allowed() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
+        run(&mut s, "solid.chamfer", &json!({"edges": [[10, 5, 10]], "distance": 1, "name": "Bevel"}));
+        let (before, undo) = (s.doc.clone(), s.undo.len());
+        // A round on the bevel's edge, put before the bevel, leaves the bevel no edge to cut.
+        let round = json!({"edges": [[10, 5, 10]], "radius": 3, "after": "Base"});
+        let e = refused(&mut s, "solid.fillet", &round);
+        assert!(e.contains("adding it after Base breaks Bevel"), "{e}");
+        assert_eq!(s.doc, before, "a refused fillet changes nothing");
+        assert_eq!(s.undo.len(), undo, "and adds no undo step");
+        let mut anyway = round.clone();
+        anyway["allow_errors"] = json!(true);
+        let reply = run(&mut s, "solid.fillet", &anyway);
+        assert_eq!(order(&s), ["Base", "Fillet1", "Bevel"]);
+        let broken = reply["broken"].as_array().unwrap();
+        assert_eq!(broken.len(), 1, "{reply}");
+        assert_eq!(broken[0]["feature"], "Bevel", "{reply}");
+        run(&mut s, "edit.undo", &json!({}));
+        assert_eq!(s.doc, before, "one Undo takes it back");
     }
 }
 

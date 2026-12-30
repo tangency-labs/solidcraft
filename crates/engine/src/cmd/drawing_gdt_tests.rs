@@ -722,6 +722,50 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// #30321: a frame carries words beside its tolerance: added, edited, taken away, saved and drawn,
+/// while its grammar is checked as before. A frame without them saves as it did.
+#[test]
+fn a_frame_carries_a_text_beside_its_tolerance() {
+    let (mut s, view, top, _) = fixture();
+    let frame = |text: Value, extra: Value| {
+        let mut p =
+            json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.1, "tolerance_text": text});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let added = run(&mut s, FRAME_ADD, frame(json!(" TBD "), json!({})));
+    assert_eq!((added["text"].as_str(), &added["record"]["tolerance_text"]), (Some("⏥ | 0.1 TBD"), &json!("TBD")));
+    let id = added["frame"].clone();
+    let width = |reply: &Value| reply["layout"]["text_box"][1][0].as_f64().unwrap() - reply["layout"]["text_box"][0][0].as_f64().unwrap();
+
+    // The view's copy and the saved design keep it.
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().feature_frames.iter().next().unwrap().tolerance_text, "TBD");
+
+    // An edit of something else leaves it; "" takes it away, and the record is as one that never had it.
+    let moved = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_mm": 0.2}}));
+    assert_eq!(moved["changed"], json!(["zone"]));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+    let cleared = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": ""}}));
+    assert_eq!(cleared["changed"], json!(["tolerance_text"]));
+    assert!(width(&cleared) + 8.0 < width(&moved), "{cleared} {moved}");
+    let plain = run(&mut s, FRAME_INSPECT, json!({"frame": id}));
+    assert_eq!(plain["text"], "⏥ | 0.2");
+    assert!(plain["record"].get("tolerance_text").is_none(), "{plain}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+
+    // The standard still refuses what it did, and a text that reads as the number or isn't in the
+    // lettering is refused.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(refused(&mut s, FRAME_ADD, frame(json!("TBD"), json!({"diameter": true}))).contains("diameter zone"));
+    for text in ["5", "tbd", "🦀"] {
+        assert!(refused(&mut s, FRAME_ADD, frame(json!(text), json!({}))).contains("beside the tolerance"), "{text}");
+        assert!(refused(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": text}})).contains("beside the tolerance"), "{text}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
 /// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
 /// names one feature on the drawing, and the copied frames still name it.
@@ -5483,6 +5527,73 @@ fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
     let (reply, _) = export(&mut s);
     assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(0), "{reply}");
     assert!(reply["pmi"]["not_written"][0].as_str().unwrap().contains("has 2 like features"), "{reply}");
+}
+
+/// #43696: a STEP `linear distance` has two ends and no direction, so a dimension is written only where its ends on the
+/// model are as far apart as it says. A plate 60 x 40 x 8 mm with a wall up to z = 28 along x = 0 to 10, seen from the
+/// top, as it lies and with its part turned on its side.
+#[test]
+fn step_export_with_pmi_leaves_out_a_distance_that_its_two_ends_do_not_have() {
+    for turned in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "operation": "new", "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 20, "corner": [0, 0, 8], "operation": "join", "targets": ["Plate"]}));
+        for (x, y) in [(20, 10), (50, 30)] {
+            let hole = json!({"radius": 3, "height": 20, "base": [x, y, -5], "operation": "cut", "targets": ["Plate"]});
+            run(&mut s, "solid.cylinder", hole);
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        // (sketch.project takes its points in the part's own frame)
+        let [near, far] = [[23, 10, 8], [53, 30, 8]].map(|rim| {
+            let made = run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": rim, "body": "Plate"}]}));
+            json!(format!("{}.center", made["links"][0]["curves"][0].as_str().unwrap()))
+        });
+        if turned {
+            let turn = json!({"occurrence": part["occurrence"], "space": "world", "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]});
+            run(&mut s, "occurrence.move", turn);
+        }
+        // Where the turn takes a point of the part.
+        let at = |[x, y, z]: [f64; 3]| if turned { [x, -z, y] } else { [x, y, z] };
+        let corner = |p| json!({"vertex": at(p), "body": "Plate"});
+        let edge = |p| json!({"edge": at(p), "body": "Plate"});
+        let (high, low, step) = (corner([0.0, 0.0, 28.0]), corner([60.0, 40.0, 8.0]), corner([10.0, 0.0, 8.0]));
+        let (side, wall) = (edge([60.0, 20.0, 8.0]), edge([10.0, 20.0, 8.0]));
+        // What is dimensioned, how, what it measures, and how far apart its ends are where that is not the same.
+        let cases = [
+            (&high, &low, "horizontal", "60", Some("74.83315")),
+            (&high, &low, "vertical", "40", Some("74.83315")),
+            (&high, &low, "aligned", "72.11103", Some("74.83315")),
+            (&step, &low, "aligned", "64.03124", None),
+            (&step, &low, "horizontal", "50", Some("64.03124")),
+            (&near, &far, "horizontal", "30", Some("36.05551")),
+            (&near, &far, "aligned", "36.05551", None),
+            (&high, &side, "", "60", Some("63.24555")),
+            (&step, &side, "", "50", None),
+            (&wall, &side, "", "50", None),
+        ];
+        let mut written = 0;
+        let mut left_out = Vec::new();
+        for (from, to, kind, measures, apart) in cases {
+            let mut params = json!({"sketch": plane, "entities": [from, to], "text_at": [30, -20], "tolerance": {"plus": 0.1, "minus": 0.2}});
+            if !kind.is_empty() {
+                params["type"] = json!(kind);
+            }
+            run(&mut s, "sketch.dimension", params);
+            let sketch = &s.doc.annotations.plane(plane).unwrap().sketch;
+            let id = sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+            match apart {
+                None => written += 1,
+                Some(apart) => left_out.push(format!(
+                    "dimension {id} on Top: it measures {measures} mm as its plane shows it, and its two ends on the model are {apart} mm apart; only the straight distance between them is written yet"
+                )),
+            }
+        }
+        let (pmi, text) = export_pmi(&mut s, json!({"visible_only": true}));
+        assert_eq!((&pmi["not_written"], pmi["dimensions"].as_u64()), (&json!(left_out), Some(written)), "turned: {turned}, {pmi}");
+        assert_eq!(text.matches("=DIMENSIONAL_LOCATION('linear distance'").count(), written as usize, "turned: {turned}");
+    }
 }
 
 #[test]

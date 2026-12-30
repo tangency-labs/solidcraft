@@ -186,9 +186,11 @@ flat pattern. Every copy takes further sheet metal features of its own. Mirrorin
 
 Mirror and Pattern also repeat an edge flange itself (`features`), on the free edge the copy
 lands on. A set-back flange keeps its place and its length there, also where that edge is
-shorter or longer than the first one, because a corner was rounded or cut, say. A flange
+shorter or longer than the first one, because a corner was rounded or cut, say. On an edge that
+leans against the first one, it ends square across from where the copy puts its ends. A flange
 without a set-back runs to the end of the edge it is on. Where the edge ends before the flange
-does, the copy stops at the edge's end, and the feature says so.
+does, the copy stops at the edge's end, and the feature says so. A flange with segments isn't
+copied where the edge ends before a place where two segments meet: the copy is refused.
 
 An edge flange's `height` runs along the flange to its far edge. Where it is measured from is
 the feature's `height_from` (Height From in the Flange dialog): `outer` (the default, Outer
