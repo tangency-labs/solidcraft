@@ -5047,6 +5047,27 @@ mod native {
         assert!(!f.0.join("installed").exists(), "and installs nothing");
     }
 
+    /// A `controls` panel whose component is of an earlier panel world installs and draws, but none of
+    /// its entries run: `plugin.check` warns, and names the world to build for.
+    #[test]
+    fn check_warns_when_the_component_cannot_return_its_controls_panel() {
+        let f = panel_fixture();
+        let mut s = Session::default();
+        let table = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!((table["ok"].as_bool(), &table["problems"]), (Some(true), &json!([])), "{table}");
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["ui"]["ui_version"] = json!(2);
+        m["runtime"]["ui"]["panels"][0]["layout"]["nodes"] =
+            json!([{"widget":{"controls":{"root":{"control":"button","id":"go","label":"Post","on_press":"make"}}}}]);
+        std::fs::write(path, m.to_string()).unwrap();
+        let controls = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        let problems = controls["problems"].as_array().unwrap();
+        assert_eq!((controls["ok"].as_bool(), problems.len()), (Some(true), 1), "{controls}");
+        assert_eq!((problems[0]["severity"].as_str(), problems[0]["field"].as_str()), (Some("warning"), Some("component")));
+        assert!(problems[0]["fix"].as_str().unwrap().contains("panel-plugin-v3"), "{controls}");
+    }
+
     #[test]
     fn inspect_and_check_describe_capability_negotiation_without_running_plugins() {
         let f = Fixture::new("unreachable");

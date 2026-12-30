@@ -31,6 +31,9 @@ validates slash paths and typed values, then forwards `set-data`, `clear-data` a
 `show-panel` to `PluginHost`. The app stages these changes with its command transaction
 and merges successful data updates once per frame. Existing command and importer
 worlds, including the frozen 0.1 interfaces, retain their original behavior.
+`panel-plugin-v2` adds bindable button availability, and `panel-plugin-v3` a `controls` tree as JSON text,
+which is compared with the manifest's tree value by value. A component is read through the newest provider
+it exports.
 
 The caller owns approval and must enforce `HostLimits::check` before calling `run`.
 Use `HostLimits::check_importer` before `run_import` to retain the importer's separate defaults.

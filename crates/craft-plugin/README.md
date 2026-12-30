@@ -75,6 +75,7 @@ native execution requirement.
 `ui@0.1` adds the `panel-plugin` world, which includes `command-plugin`, imports `ui`
 and exports `ui-provider`. Its records match RFC 0015. `runtime.ui` declares the layouts
 shown before approval; `ui-provider.describe` must return those same declarations.
+`panel-plugin-v3` returns a `controls` tree too, as JSON text (`ui::ControlsSpec::from_json`).
 A panel carries only host-drawn widgets and theme colour roles. Unknown widget kinds
 remain loadable as placeholders; trees, charts and workspaces are reserved for phase 3.
 

@@ -1795,9 +1795,7 @@ controls, drawn by the same functions as the built-in panels. The design is in
 }}}
 ```
 
-For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
-`controls` case yet, so a component's `ui-provider.describe` can't return one, and the entries of a
-plugin with such a panel don't run (#36013). Each node has a
+Each node has a
 `control` and an `id` that is unique in the panel. A prop is a flag, a number,
 text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
@@ -1806,9 +1804,49 @@ Rust plugins can build the tree with the `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
 
-`"ui_version": 3` is not available yet: its panels show "This panel needs a newer SolidCraft". It will
-take a tree of calls to the kit's own functions, listed in
-[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md).
+With `"ui_version": 3`, the tree is made of calls to the kit's own functions, listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md): control names are in
+snake_case, and a prop may be any JSON the function's parameter reads.
+
+The component of a plugin with a `controls` panel, in either version, targets `panel-plugin-v3`, or
+`panel-dialog-plugin-v3` when it also has a dialog field hook. In `ui-v3` a `widget` has the extra case
+`controls(json)`: the `root` node of the manifest's widget, as JSON text. The other types and the host
+calls (`set-data`, `clear-data`, `show-panel`) are those of `ui-v2`.
+
+1. Copy the current [plugin.wit](../crates/craft-plugin/wit/plugin.wit) into the plugin and target
+   `panel-plugin-v3`.
+2. Return the manifest's panels from `ui-provider-v3.describe`, with the tree's `root` as JSON text in
+   `controls`. Reading it from the plugin's own `plugin.json` (or its layout file) at build time keeps
+   the two the same.
+3. Set `min_host_version` to the first SolidCraft release that has `ui-v3`. Older ones refuse the plugin.
+4. Rebuild the component.
+
+In Rust, for a manifest whose first panel is the tree above:
+
+```rust
+wit_bindgen::generate!({ path: "wit", world: "panel-plugin-v3" });
+
+use craft::plugin::ui_v2::{DockZone, UiEvent};
+use craft::plugin::ui_v3::{Declarations, Layout, Node, PanelSpec, Widget};
+
+fn describe() -> Declarations {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap_or_default();
+    let root = &manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"];
+    let layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(root.to_string()) }] };
+    let panel = PanelSpec { id: "setup".into(), title: "Setup".into(), zones: vec![DockZone::Right], layout };
+    Declarations { ui_version: 2, panels: vec![panel], workspaces: vec![] }
+}
+```
+
+The host reads the text as JSON and compares it with the manifest's `root` value by value, so spacing and
+key order don't matter. Everything else must be equal, and numbers keep their kind: `1` and `1.0` are
+different. A tree that differs from the approved one is refused, and so is text that isn't JSON, is over
+1 MiB in total, or breaks the manifest's own limits (512 nodes, 16 levels). A control's event reaches
+`on-event` and the entry like any other widget's.
+
+Plugins without a `controls` panel need no change: they keep their world and their compiled component.
+A plugin whose component targets an earlier world still shows its `controls` panel, but none of its entries
+run until it is rebuilt this way. `plugin check` warns about it.
 
 ## Live screens on a face
 
@@ -1994,8 +2032,8 @@ plugin and importer.
 - `plugin.check` (`solidcraft-cli plugin check <folder|plugin.zip>`) checks a package without
   running it, through the code Install and a call use: the installer's reader and limits, the
   manifest, the permissions (`net` is refused), the limits against the app's ceilings, and the
-  component against its world (`command-plugin`, `importer-plugin`,
-  `importer-plugin-with-storage` or `exporter-plugin`) and this app's WIT version,
+  component against its world (`command-plugin`, `panel-plugin` or a later version of it,
+  `importer-plugin`, `importer-plugin-with-storage` or `exporter-plugin`) and this app's WIT version,
   with no WASI or network import. Each problem has a severity, the field, what is wrong and how to
   fix it. In a folder, `tests/` and hidden files are left out. It runs no plugin code, installs
   nothing and never opens a dialog.

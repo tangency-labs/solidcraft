@@ -60,7 +60,7 @@ fn host<'a>(prefix: &'a str, data: &'a dyn Fn(&str) -> Option<Value>) -> Host<'a
 fn generated_plugin_ui_files_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin-ui");
     let mut list = String::from(
-        "# Plugin UI controls\n\nGenerated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters. This is `ui_version` 3, which plugins can't use yet.\n\n",
+        "# Plugin UI controls\n\nGenerated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters. This is `ui_version` 3.\n\n",
     );
     for export in KIT {
         let args: Vec<String> = export

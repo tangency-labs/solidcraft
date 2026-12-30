@@ -3691,6 +3691,225 @@ fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
     assert_eq!(cache().describe_calls.load(Ordering::Relaxed), before_v2 + 1);
 }
 
+fn wat_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
+}
+
+/// The panel fixture rebuilt for `panel-plugin-v3`: its `describe` returns `copies` nodes that are
+/// each a `controls` widget with this text, all naming the same bytes in the guest's memory.
+fn ui_v3_source(command: &str, ui_version: u32, controls: &str, copies: u32) -> String {
+    const TEXT: u32 = 32_768;
+    const NODES: u32 = 24_576;
+    let (package, version) = API.split_once('@').unwrap();
+    let shared =
+        ["dock-zone", "tab", "split-spec", "button-spec", "form-spec", "list-spec", "tree-spec", "table-spec", "chart-spec", "workspace-spec"]
+            .map(|name| format!("(alias outer 1 ${name} (type ${name})) (export \"{name}\" (type $e-{name} (eq ${name})))"))
+            .join("\n");
+    let v3 = format!(
+        r#"(type $ui-v3-import (instance
+(alias outer 1 $json (type $json)) (export "json" (type $e-json (eq $json)))
+{shared}
+(type $widget (variant (case "group" (list u32)) (case "tabs" (list $e-tab)) (case "split" $e-split-spec) (case "toolbar" (list $e-button-spec)) (case "button" $e-button-spec) (case "form" $e-form-spec) (case "item-list" $e-list-spec) (case "item-tree" $e-tree-spec) (case "table" $e-table-spec) (case "chart" $e-chart-spec) (case "text" string) (case "progress" string) (case "empty-state" string) (case "controls" $e-json)))
+(export "widget" (type $e-widget (eq $widget)))
+(type $node (record (field "widget" $e-widget)))
+(export "node" (type $e-node (eq $node)))
+(type $layout (record (field "root" u32) (field "nodes" (list $e-node))))
+(export "layout" (type $e-layout (eq $layout)))
+(type $panel-spec (record (field "id" string) (field "title" string) (field "zones" (list $e-dock-zone)) (field "layout" $e-layout)))
+(export "panel-spec" (type $e-panel-spec (eq $panel-spec)))
+(type $declarations (record (field "ui-version" u32) (field "panels" (list $e-panel-spec)) (field "workspaces" (list $e-workspace-spec))))
+(export "declarations" (type (eq $declarations)))))
+(import "{package}/ui-v3@{version}" (instance $ui-v3 (type $ui-v3-import)))
+(alias export $ui-v3 "declarations" (type $declarations))"#
+    );
+    // Canonical widget tag 13 is `controls`; a node is 14 words, the size of its largest case.
+    let mut node = [0u32; 14];
+    node[..3].copy_from_slice(&[13, TEXT, u32::try_from(controls.len()).unwrap()]);
+    let nodes: Vec<u8> = (0..copies).flat_map(|_| node).flat_map(u32::to_le_bytes).collect();
+    assert!(nodes.len() < 8_192 && controls.len() < 32_768, "the fixture's memory is one page");
+    let place: Vec<u8> = [NODES, copies].into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut source = include_str!("../ui_fixture.wat").to_string();
+    for (from, to) in [
+        ("__PACKAGE__", package.to_string()),
+        ("__VERSION__", version.to_string()),
+        ("__COMMAND__", command.to_string()),
+        ("__COMMAND_LEN__", command.len().to_string()),
+        ("__ARGS__", "{}".to_string()),
+        ("__ARGS_LEN__", "2".to_string()),
+        ("/ui@", "/ui-v2@".to_string()),
+        ("/ui-provider@", "/ui-provider-v3@".to_string()),
+        (
+            "(type $button-spec (record",
+            r#"(type $bindable-bool (variant (case "literal" bool) (case "bind" string)))
+(export "bindable-bool" (type $export-bindable-bool (eq $bindable-bool)))
+(type $button-spec (record"#
+                .to_string(),
+        ),
+        (r#"(field "entry" string)))"#, r#"(field "entry" string) (field "enabled" (option $export-bindable-bool))))"#.to_string()),
+        (r#"(alias export $ui "declarations" (type $declarations))"#, v3),
+    ] {
+        assert!(source.contains(from), "ui fixture changed: {from}");
+        source = source.replace(from, &to);
+    }
+    // Later data overwrites the fixture's version, and its list of nodes at 3128.
+    source.replacen(
+        "    (@producers",
+        &format!(
+            "    (data (i32.const 3000) \"{}\")\n    (data (i32.const 3128) \"{}\")\n    (data (i32.const {NODES}) \"{}\")\n    (data (i32.const {TEXT}) \"{}\")\n    (@producers",
+            wat_bytes(&ui_version.to_le_bytes()),
+            wat_bytes(&place),
+            wat_bytes(&nodes),
+            wat_bytes(controls.as_bytes()),
+        ),
+        1,
+    )
+}
+
+fn ui_v3_component(ui_version: u32, controls: &str) -> Vec<u8> {
+    wat::parse_str(ui_v3_source("app.write", ui_version, controls, 1)).unwrap()
+}
+
+fn controls_manifest(ui_version: u32, root: &Value) -> Manifest {
+    let mut manifest = panel_manifest();
+    let ui = manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap();
+    ui.ui_version = ui_version;
+    ui.panels[0].layout = serde_json::from_value(json!({"root": 0, "nodes": [{"widget": {"controls": {"root": root}}}]})).unwrap();
+    manifest
+}
+
+fn controls_root() -> Value {
+    json!({"control": "column", "id": "main", "children": [
+        {"control": "slider", "id": "depth", "label": "Depth", "min": 1, "max": 2.5, "value": {"bind": "/depth"}, "on_change": "make"},
+        {"control": "button", "id": "go", "label": "Post", "on_press": "make"}
+    ]})
+}
+
+/// A tree of version 3's kit calls: a snake_case control and nested JSON as a prop.
+fn kit_calls_root() -> Value {
+    json!({"control": "column", "id": "main", "children": [
+        {"control": "text_area", "id": "notes", "style": {"report": ["a", null, {"rows": 3}]}},
+        {"control": "button", "id": "go", "label": "Post", "options": "primary", "on_press": "make"}
+    ]})
+}
+
+/// The same JSON value with every object's keys the other way round and other spacing.
+fn respelled(value: &Value) -> String {
+    match value {
+        Value::Object(object) => {
+            let mut fields: Vec<_> = object.iter().map(|(key, value)| format!("{} :\t{}", json!(key), respelled(value))).collect();
+            fields.reverse();
+            format!("{{\n  {}\n}}", fields.join(" ,\n  "))
+        }
+        Value::Array(list) => format!("[ {} ]", list.iter().map(respelled).collect::<Vec<_>>().join(" , ")),
+        other => other.to_string(),
+    }
+}
+
+/// #36013: a compiled plugin can return the manifest's `controls` tree, so the panel's entries run.
+#[test]
+fn ui_v3_controls_tree_describes_and_its_button_runs_the_entry() {
+    use craft_plugin::ui::{EventKind, UiEvent, UiValue};
+    let press = |path: &str| UiEvent { panel: "jobs".into(), event: EventKind::Press, path: path.into(), row: None, value: None };
+    for (ui_version, root) in [(2, controls_root()), (3, kit_calls_root())] {
+        let manifest = controls_manifest(ui_version, &root);
+        assert_ne!(respelled(&root), root.to_string());
+        for text in [root.to_string(), respelled(&root)] {
+            let component = ui_v3_component(ui_version, &text);
+            check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+            assert!(!crate::controls_need_newer_world(&manifest, &component));
+            let (app, described) = crate::describe_ui(App::default(), &manifest, &component);
+            assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap(), "{text}");
+            let (mut app, result) = crate::run_ui_event(app, &manifest, &component, "make", &json!({}), &press("go"));
+            result.unwrap();
+            app.panel_data.merge_frame();
+            // The fixture's `on-event` is what turns `ready` into `posted`.
+            assert_eq!(app.panel_data.get("/jobs/0/state"), Some(&UiValue::Text("posted".into())));
+            assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (1, 1, 1, 0));
+            let (app, result) = crate::run_ui_event(App::default(), &manifest, &component, "make", &json!({}), &press("main"));
+            assert!(matches!(result, Err(HostError::InvalidInput { field, .. }) if field == "ui.event"), "a node with no press");
+            assert_eq!((app.value, app.commits), (0, 0));
+        }
+    }
+    // The same imports without the ui capability stay refused.
+    let (_, result) = crate::run(App::default(), &manifest(), &ui_v3_component(2, &controls_root().to_string()), "make", &json!({}));
+    assert!(matches!(result, Err(HostError::PermissionDenied { permission }) if permission.contains("ui")));
+}
+
+#[test]
+fn ui_v3_refuses_a_controls_tree_that_differs_or_is_hostile() {
+    let root = controls_root();
+    let manifest = controls_manifest(2, &root);
+    let refusal = |component: &[u8]| {
+        let (_, described) = crate::describe_ui(App::default(), &manifest, component);
+        let (app, result) = crate::run(App::default(), &manifest, component, "make", &json!({}));
+        assert_eq!((app.value, app.commits, app.rollbacks), (0, 0, 1));
+        let error = result.unwrap_err();
+        assert_eq!(described.unwrap_err(), error, "installing and running refuse it alike");
+        error
+    };
+    let changed = |pointer: &str, value: Value| {
+        let mut changed = root.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        refusal(&ui_v3_component(2, &changed.to_string()))
+    };
+    for error in [
+        changed("/children/1/label", json!("Delete all")),
+        // A manifest keeps `1` and `1.0` apart, and so does the comparison.
+        changed("/children/0/min", json!(1.0)),
+        changed("/children/1/id", json!("other")),
+        // The same tree under another UI version than the approved one.
+        refusal(&ui_v3_component(3, &root.to_string())),
+    ] {
+        assert!(matches!(&error, HostError::InvalidManifest { field, .. } if field == "runtime.ui"), "{error:?}");
+    }
+    // A component of an earlier world can't return the tree, and its author is told which one can.
+    let earlier = refusal(&panel_component());
+    assert!(matches!(&earlier, HostError::InvalidManifest { field, reason } if field == "runtime.ui" && reason.contains("panel-plugin-v3")));
+    // The check before an install knows it from the exports alone, and says nothing about other panels.
+    assert!(crate::controls_need_newer_world(&manifest, &panel_component()));
+    assert!(!crate::controls_need_newer_world(&panel_manifest(), &panel_component()));
+    let trailing = format!("{root} {root}");
+    let nested = "[".repeat(20_000);
+    for text in ["", "{", "Post", trailing.as_str(), nested.as_str()] {
+        let error = refusal(&ui_v3_component(2, text));
+        assert!(matches!(&error, HostError::InvalidManifest { field, .. } if field == "runtime.ui.controls"), "{error:?}");
+    }
+    // Valid JSON, but a tree deeper than any manifest's.
+    let mut deep = json!({"control": "label", "id": "leaf", "text": "x"});
+    for level in 0..craft_plugin::ui::CONTROLS_MAX_DEPTH {
+        deep = json!({"control": "column", "id": format!("c{level}"), "children": [deep]});
+    }
+    let error = refusal(&ui_v3_component(2, &deep.to_string()));
+    assert!(matches!(&error, HostError::LimitExceeded { limit } if limit.contains("16 levels")), "{error:?}");
+    // 40 nodes name the same 30 KB, so one memory page describes over 1 MiB of text.
+    let padded = format!("{root}{}", " ".repeat(30_000));
+    let error = refusal(&wat::parse_str(ui_v3_source("app.write", 2, &padded, 40)).unwrap());
+    assert!(matches!(&error, HostError::LimitExceeded { limit } if limit.contains("1 MiB of JSON text")), "{error:?}");
+}
+
+#[test]
+fn ui_v3_panel_plugins_support_dialog_hooks() {
+    let (package, version) = API.split_once('@').unwrap();
+    let root = controls_root();
+    let provider = format!("(export \"{package}/ui-provider-v3@{version}\" (instance $provider))");
+    let source = ui_v3_source("document.inspect", 2, &root.to_string(), 1);
+    assert!(source.contains(&provider));
+    let dialog = format!(
+        "{provider}\n\
+         (instance $dialog (export \"json\" (type $json)) (export \"plugin-error\" (type $plugin-error)) (export \"update-fields\" (func $execute)))\n\
+         (export \"{package}/dialog-provider@{version}\" (instance $dialog))"
+    );
+    let component = wat::parse_str(source.replace(&provider, &dialog)).unwrap();
+    let mut manifest = controls_manifest(2, &root);
+    manifest.capabilities.push("dialog@0.1".into());
+    manifest.runtime.as_mut().unwrap().commands.insert("document.inspect".into());
+    manifest.runtime.as_mut().unwrap().entries[0].dialog_hook = true;
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (app, result) = crate::dialog_fields(App::default(), &manifest, &component, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap(), "{\"bodies\":1,\"name\":\"Bracket\"}");
+    assert_eq!((app.begins, app.commits, app.rollbacks), (1, 1, 0));
+}
+
 // Extend the existing text fixture; wat::parse_str builds it in the test, with no
 // committed Wasm or separate guest toolchain (as for with_capability_query).
 fn with_control_probe(probe: &str) -> Vec<u8> {

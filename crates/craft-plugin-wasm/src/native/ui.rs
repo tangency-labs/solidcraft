@@ -4,7 +4,7 @@ use craft_plugin::ui as model;
 use panel_ui as wit;
 use wasmtime::component::HasSelf;
 
-const PANEL_ABI_V2: bool = false;
+const PANEL_ABI: PanelAbi = PanelAbi::V1;
 
 pub(super) fn enabled(runtime: &craft_plugin::RuntimeManifest) -> bool {
     runtime.ui.is_some()
@@ -28,7 +28,7 @@ pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &cr
         if component
             .component_type()
             .imports(engine)
-            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
+            .any(|(name, _)| ["ui", "ui-v2", "ui-v3"].iter().any(|interface| name.starts_with(&format!("{package}/{interface}@"))))
         {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
@@ -44,16 +44,6 @@ fn value(value: types::Value) -> model::UiValue {
         types::Value::Number(value) => model::UiValue::Number(value),
         types::Value::Text(value) => model::UiValue::Text(value),
         types::Value::GeometryRef(value) => model::UiValue::GeometryRef(value),
-    }
-}
-fn wit_value(value: &model::UiValue) -> types::Value {
-    match value {
-        model::UiValue::None => types::Value::None,
-        model::UiValue::Flag(value) => types::Value::Flag(*value),
-        model::UiValue::Integer(value) => types::Value::Integer(*value),
-        model::UiValue::Number(value) => types::Value::Number(*value),
-        model::UiValue::Text(value) => types::Value::Text(value.clone()),
-        model::UiValue::GeometryRef(value) => types::Value::GeometryRef(value.clone()),
     }
 }
 impl<H: PluginHost> State<H> {
@@ -95,8 +85,9 @@ fn zone(value: wit::DockZone) -> model::DockZone {
 fn button(value: wit::ButtonSpec) -> model::ButtonSpec {
     model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry, enabled: None }
 }
-fn widget(value: wit::Widget) -> model::Widget {
-    match value {
+/// Fallible for `ui-v3`, whose `controls` is JSON text the plugin wrote.
+fn widget(value: wit::Widget) -> Result<model::Widget> {
+    Ok(match value {
         wit::Widget::Group(children) => model::Widget::Group(children),
         wit::Widget::Tabs(tabs) => model::Widget::Tabs(tabs.into_iter().map(|tab| model::Tab { label: tab.label, child: tab.child }).collect()),
         wit::Widget::Split(split) => model::Widget::Split(model::SplitSpec { vertical: split.vertical, first: split.first, second: split.second }),
@@ -157,27 +148,34 @@ fn widget(value: wit::Widget) -> model::Widget {
         wit::Widget::Text(text) => model::Widget::Text(text),
         wit::Widget::Progress(path) => model::Widget::Progress(path),
         wit::Widget::EmptyState(text) => model::Widget::EmptyState(text),
-    }
+    })
 }
-fn declarations(value: wit::Declarations) -> model::Declarations {
-    model::Declarations {
+fn declarations(value: wit::Declarations) -> Result<model::Declarations> {
+    Ok(model::Declarations {
         ui_version: value.ui_version,
         panels: value
             .panels
             .into_iter()
-            .map(|panel| model::PanelSpec {
-                id: panel.id,
-                title: panel.title,
-                zones: panel.zones.into_iter().map(zone).collect(),
-                initially_visible: true,
-                default_height: None,
-                on_show: None,
-                layout: model::Layout {
-                    root: panel.layout.root,
-                    nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
-                },
+            .map(|panel| -> Result<_> {
+                Ok(model::PanelSpec {
+                    id: panel.id,
+                    title: panel.title,
+                    zones: panel.zones.into_iter().map(zone).collect(),
+                    initially_visible: true,
+                    default_height: None,
+                    on_show: None,
+                    layout: model::Layout {
+                        root: panel.layout.root,
+                        nodes: panel
+                            .layout
+                            .nodes
+                            .into_iter()
+                            .map(|node| widget(node.widget).map(|widget| model::Node { widget }))
+                            .collect::<Result<_>>()?,
+                    },
+                })
             })
-            .collect(),
+            .collect::<Result<_>>()?,
         workspaces: value
             .workspaces
             .into_iter()
@@ -204,6 +202,16 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 on_exit: workspace.on_exit,
             })
             .collect(),
+    })
+}
+fn wit_value(value: &model::UiValue) -> types::Value {
+    match value {
+        model::UiValue::None => types::Value::None,
+        model::UiValue::Flag(value) => types::Value::Flag(*value),
+        model::UiValue::Integer(value) => types::Value::Integer(*value),
+        model::UiValue::Number(value) => types::Value::Number(*value),
+        model::UiValue::Text(value) => types::Value::Text(value.clone()),
+        model::UiValue::GeometryRef(value) => types::Value::GeometryRef(value.clone()),
     }
 }
 fn event(value: &model::UiEvent) -> wit::UiEvent {
@@ -234,11 +242,16 @@ fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManif
         }
     }
     value.validate(runtime)?;
-    if runtime.ui.as_ref().is_some_and(|approved| approved != &value) {
-        return Err(HostError::InvalidManifest {
-            field: "runtime.ui".into(),
-            reason: "ui-provider.describe differs from the manifest's approved declarations".into(),
-        });
+    if let Some(approved) = runtime.ui.as_ref()
+        && approved != &value
+    {
+        // The earlier worlds can't return a `controls` tree at all, so the author is told what to build for.
+        let reason = if PANEL_ABI != PanelAbi::V3 && approved.has_controls() {
+            "a panel with a `controls` tree needs a component built for the world panel-plugin-v3"
+        } else {
+            "ui-provider.describe differs from the manifest's approved declarations"
+        };
+        return Err(HostError::InvalidManifest { field: "runtime.ui".into(), reason: reason.into() });
     }
     Ok(value)
 }
@@ -257,7 +270,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     // A panel plugin may read folder fields as any command plugin does (#25305).
     folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    let cached = component_key.and_then(|(len, digest)| cache().cached_declarations(PANEL_ABI_V2, len, digest));
+    let cached = component_key.and_then(|(len, digest)| cache().cached_declarations(PANEL_ABI, len, digest));
     // Instantiation and static approval declarations run without command, file or clock
     // authority, even when the eventual entry is an edit. A swallowed refusal fails the call.
     let commands = std::mem::take(&mut store.data_mut().commands);
@@ -268,7 +281,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     let instantiated = (|| -> wasmtime::Result<_> {
         let guest = panel_bindings::PanelPlugin::instantiate(&mut *store, component, &linker)?;
         let parsed = match cached {
-            Some(parsed) => parsed,
+            Some(parsed) => Ok(parsed),
             None => {
                 fuel_before_describe = store.get_fuel().ok();
                 #[cfg(test)]
@@ -287,6 +300,10 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     if let Some(error) = store.data().failed.clone() {
         return Ok(Err(error));
     }
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return Ok(Err(error)),
+    };
     let panels = match validate(parsed.clone(), runtime) {
         Ok(panels) => panels,
         Err(error) => return Ok(Err(error)),
@@ -296,7 +313,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
         && !store.data().deadline.expired(store.data().now())
     {
         if let Some((len, digest)) = component_key {
-            cache().store_declarations(PANEL_ABI_V2, len, digest, parsed);
+            cache().store_declarations(PANEL_ABI, len, digest, parsed);
         }
         // Do not charge static declaration discovery against the entry's own fuel budget.
         let _ = store.set_fuel(fuel);
@@ -415,9 +432,9 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         if store.data().deadline.expired(Instant::now()) {
             return Err(deadline());
         }
-        let parsed = declarations(result);
+        let parsed = declarations(result)?;
         let validated = validate(parsed.clone(), runtime)?;
-        cache().store_declarations(PANEL_ABI_V2, bytes.len(), component_digest(bytes), parsed);
+        cache().store_declarations(PANEL_ABI, bytes.len(), component_digest(bytes), parsed);
         Ok(validated)
     })();
     let expired = store.data().deadline.expired(store.data().now());

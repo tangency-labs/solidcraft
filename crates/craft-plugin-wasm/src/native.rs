@@ -82,6 +82,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
 }
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
 include!(concat!(env!("OUT_DIR"), "/panels_v2.rs"));
+include!(concat!(env!("OUT_DIR"), "/panels_v3.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
 /// An exporter reads the design through commands and reports progress as it goes. An import the
@@ -1423,11 +1424,7 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
-                    if panel_v2(&engine, &component) {
-                        panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
-                    } else {
-                        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
-                    }
+                    PanelAbi::of(&engine, &component).link(&mut linker)?;
                 } else {
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
@@ -1435,13 +1432,11 @@ fn execute<H: PluginHost + 'static>(
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
-            Wit::Current if ui::enabled(runtime) => {
-                if panel_v2(&engine, &component) {
-                    ui_v2::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
-                } else {
-                    ui::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event)
-                }
-            }
+            Wit::Current if ui::enabled(runtime) => match PanelAbi::of(&engine, &component) {
+                PanelAbi::V1 => ui::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event),
+                PanelAbi::V2 => ui_v2::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event),
+                PanelAbi::V3 => ui_v3::call_entry(&engine, &mut store, &component, component_key, runtime, &entry.name, &params, event),
+            },
             Wit::Current => {
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
@@ -1730,11 +1725,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
-            if panel_v2(&engine, &component) {
-                panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-            } else {
-                panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-            }
+            PanelAbi::of(&engine, &component).link(&mut linker).map_err(link)?;
         } else {
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
@@ -1756,21 +1747,43 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
-        if panel_v2(&engine, &component) {
-            panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-        } else {
-            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-        }
-        if panel_v2(&engine, &component) {
-            panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
-        } else {
-            panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        let abi = PanelAbi::of(&engine, &component);
+        abi.link(&mut linker).map_err(link)?;
+        let instance = linker.instantiate_pre(&component).map_err(link)?;
+        match abi {
+            PanelAbi::V1 => drop(panel_bindings::PanelPluginPre::new(instance).map_err(link)?),
+            PanelAbi::V2 => drop(panel_v2_bindings::PanelPluginV2Pre::new(instance).map_err(link)?),
+            PanelAbi::V3 => drop(panel_v3_bindings::PanelPluginV3Pre::new(instance).map_err(link)?),
         }
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     }
     Ok(())
+}
+
+/// Reads only the component's outer export names. One that doesn't parse has an error of its own.
+pub(super) fn controls_need_newer_world(manifest: &Manifest, bytes: &[u8]) -> bool {
+    use wasmtime::wasmparser::{Parser, Payload};
+    if !manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(craft_plugin::ui::Declarations::has_controls) {
+        return false;
+    }
+    let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
+    let provider = format!("{package}/ui-provider-v3@");
+    let mut depth = 0usize;
+    let mut returns_controls = false;
+    for payload in Parser::new(0).parse_all(bytes) {
+        let Ok(payload) = payload else { return false };
+        match payload {
+            Payload::Version { .. } => depth += 1,
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentExportSection(section) if depth == 1 => {
+                returns_controls |= section.into_iter().flatten().any(|export| export.name.name.starts_with(&provider));
+            }
+            _ => {}
+        }
+    }
+    !returns_controls
 }
 
 /// Which of Wasmtime's compilers made a component's code. Both run the same sandbox: fuel, epoch
@@ -1795,7 +1808,7 @@ struct Compiled {
 const MAX_DESCRIBED_CACHE: usize = 32;
 
 struct Described {
-    v2: bool,
+    abi: PanelAbi,
     len: usize,
     digest: [u8; 32],
     declarations: craft_plugin::ui::Declarations,
@@ -1838,25 +1851,25 @@ impl Cache {
         }
     }
 
-    fn cached_declarations(&self, v2: bool, len: usize, digest: [u8; 32]) -> Option<craft_plugin::ui::Declarations> {
+    fn cached_declarations(&self, abi: PanelAbi, len: usize, digest: [u8; 32]) -> Option<craft_plugin::ui::Declarations> {
         let mut entries = self.described.lock().ok()?;
-        let pos = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest)?;
+        let pos = entries.iter().position(|entry| entry.abi == abi && entry.len == len && entry.digest == digest)?;
         let entry = entries.remove(pos);
         let declarations = entry.declarations.clone();
         entries.push(entry);
         Some(declarations)
     }
 
-    fn store_declarations(&self, v2: bool, len: usize, digest: [u8; 32], declarations: craft_plugin::ui::Declarations) {
+    fn store_declarations(&self, abi: PanelAbi, len: usize, digest: [u8; 32], declarations: craft_plugin::ui::Declarations) {
         let Ok(mut entries) = self.described.lock() else {
             return;
         };
-        if let Some(pos) = entries.iter().position(|entry| entry.v2 == v2 && entry.len == len && entry.digest == digest) {
+        if let Some(pos) = entries.iter().position(|entry| entry.abi == abi && entry.len == len && entry.digest == digest) {
             entries.remove(pos);
         } else if entries.len() >= MAX_DESCRIBED_CACHE {
             entries.remove(0);
         }
-        entries.push(Described { v2, len, digest, declarations });
+        entries.push(Described { abi, len, digest, declarations });
     }
     /// Wasmtime's own compilation cache, or none. Its key covers the component's bytes, Wasmtime's
     /// version and every compile setting (fuel, epoch interruption, the processor's features), so a
@@ -2625,10 +2638,44 @@ pub(crate) mod ui;
 mod ui_v2 {
     include!(concat!(env!("OUT_DIR"), "/ui_v2.rs"));
 }
+mod controls;
+mod ui_v3 {
+    include!(concat!(env!("OUT_DIR"), "/ui_v3.rs"));
+}
 
-fn panel_v2(engine: &Engine, component: &Component) -> bool {
-    let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-    component.component_type().exports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui-provider-v2@")))
+/// The panel world a component is read through: the newest UI provider it exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelAbi {
+    V1,
+    V2,
+    V3,
+}
+
+impl PanelAbi {
+    fn of(engine: &Engine, component: &Component) -> Self {
+        let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
+        let exports = |interface: &str| {
+            let prefix = format!("{package}/{interface}@");
+            component.component_type().exports(engine).any(|(name, _)| name.starts_with(&prefix))
+        };
+        if exports("ui-provider-v3") {
+            Self::V3
+        } else if exports("ui-provider-v2") {
+            Self::V2
+        } else {
+            Self::V1
+        }
+    }
+
+    /// Give the linker everything the panel world imports.
+    fn link<H: PluginHost + 'static>(self, linker: &mut Linker<State<H>>) -> wasmtime::Result<()> {
+        use wasmtime::component::HasSelf;
+        match self {
+            Self::V1 => panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
+            Self::V2 => panel_v2_bindings::PanelPluginV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
+            Self::V3 => panel_v3_bindings::PanelPluginV3::add_to_linker::<_, HasSelf<_>>(linker, |state| state),
+        }
+    }
 }
 
 pub(crate) fn ui_describe<H: PluginHost + 'static>(
@@ -2648,13 +2695,17 @@ pub(crate) fn ui_describe<H: PluginHost + 'static>(
             return Err(HostError::Cancelled);
         }
         let (engine, component) = compile(bytes, stack_bytes(&runtime.limits, options, false)?)?;
-        Ok(panel_v2(&engine, &component))
+        Ok(PanelAbi::of(&engine, &component))
     })();
-    let v2 = match prepared {
-        Ok(v2) => v2,
+    let abi = match prepared {
+        Ok(abi) => abi,
         Err(error) => return (host, Err(error)),
     };
-    if v2 { ui_v2::describe(host, manifest, bytes, options) } else { ui::describe(host, manifest, bytes, options) }
+    match abi {
+        PanelAbi::V1 => ui::describe(host, manifest, bytes, options),
+        PanelAbi::V2 => ui_v2::describe(host, manifest, bytes, options),
+        PanelAbi::V3 => ui_v3::describe(host, manifest, bytes, options),
+    }
 }
 
 mod v0_1;

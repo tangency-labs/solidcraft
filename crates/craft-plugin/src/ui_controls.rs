@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{EventKind, MAX_WIDGETS, UiEvent, check_path, limit};
+use super::{EventKind, MAX_PANEL_BYTES, MAX_WIDGETS, UiEvent, check_path, limit};
 use crate::{EntryKind, Result, RuntimeManifest, invalid, valid_id};
 
 /// The UI version that introduced `controls`.
@@ -39,6 +39,19 @@ pub fn event_prop(kind: EventKind) -> Option<&'static str> {
 }
 
 impl ControlsSpec {
+    /// The tree a component's `describe` returns: its root node as JSON text, at most 1 MiB. The parser
+    /// stops at the nesting it stops at in a manifest, and [`Self::validate`] checks the tree itself.
+    /// Trees are compared value by value, so spacing and key order don't matter. A number keeps its
+    /// kind as it does in a manifest: `1` and `1.0` are different values.
+    pub fn from_json(text: &str) -> Result<Self> {
+        if text.len() > MAX_PANEL_BYTES {
+            return Err(limit("ui.controls: at most 1 MiB of JSON text"));
+        }
+        let root =
+            serde_json::from_str(text).map_err(|error| invalid("runtime.ui.controls", format!("the component's tree is not JSON: {error}")))?;
+        Ok(Self { root })
+    }
+
     /// The number of nodes in the tree (the caller has validated it).
     pub fn count(&self) -> usize {
         fn count(node: &Value) -> usize {
