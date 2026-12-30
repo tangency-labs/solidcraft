@@ -6244,14 +6244,47 @@ pub(crate) fn overlapping_pairs(boxes: &[Aabb3], limit: usize) -> (Vec<(usize, u
 /// are neither listed nor counted against `limit` or in the number left out.
 pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl Fn(usize, usize) -> bool) -> (Vec<(usize, usize)>, usize) {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&a, &b| match (boxes.get(a), boxes.get(b)) {
-        (Some(a), Some(b)) => a.min.x.total_cmp(&b.min.x),
+    // Ties in a stable X sort are in input order. The tree can visit matches
+    // in any order, but the limit must keep the same prefix.
+    let by_x = |&i: &usize, &j: &usize| match (boxes.get(i), boxes.get(j)) {
+        (Some(a), Some(b)) => a.min.x.total_cmp(&b.min.x).then(i.cmp(&j)),
         _ => std::cmp::Ordering::Equal,
-    });
+    };
+    order.sort_unstable_by(by_x);
+    const ROW_CAPACITY: usize = 512;
+    // Reuse one traversal stack (median splits of u32 indices) and one row.
+    // If the optional storage is unavailable the original sweep still works.
+    let mut stack = Vec::new();
+    let mut hits = Vec::new();
+    let tree = if long_sparse_sweep(boxes, &order) && stack.try_reserve_exact(64).is_ok() && hits.try_reserve_exact(ROW_CAPACITY).is_ok() {
+        solidcraft_geom::Bvh::try_new(boxes).ok()
+    } else {
+        None
+    };
     let (mut pairs, mut skipped) = (Vec::new(), 0);
     for (k, &i) in order.iter().enumerate() {
         let Some(a) = boxes.get(i) else { continue };
-        for &j in order.iter().skip(k + 1) {
+        let mut candidates = order.get(k + 1..).unwrap_or_default();
+        if let Some(tree) = &tree {
+            hits.clear();
+            tree.visit_with(
+                &mut stack,
+                (),
+                |node, ()| a.meets(node).then_some(()),
+                |j, ()| {
+                    let j = j as usize;
+                    if hits.len() < ROW_CAPACITY && by_x(&i, &j).is_lt() {
+                        hits.push(j);
+                    }
+                },
+            );
+            // Dense row: sweep it directly. The scratch limit never drops a pair.
+            if hits.len() < ROW_CAPACITY {
+                hits.sort_unstable_by(by_x);
+                candidates = &hits;
+            }
+        }
+        for &j in candidates {
             let Some(b) = boxes.get(j) else { continue };
             // Sorted by min.x: once one starts past `a`, all later ones do.
             if b.min.x > a.max.x {
@@ -6273,6 +6306,27 @@ pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl 
     }
     pairs.sort_unstable();
     (pairs, skipped)
+}
+
+/// A stack of plates can share X but be far apart on Y or Z. Sample runs
+/// in sweep order. For most runs, does the first box reach the last on X
+/// while meeting few of the boxes in between?
+/// The tree omits empty and non-finite boxes and uses u32 indices, so keep
+/// the original comparisons outside that domain.
+fn long_sparse_sweep(boxes: &[Aabb3], order: &[usize]) -> bool {
+    const RUN: usize = 2048;
+    const MAX_HITS: usize = 64;
+    if order.len() < 2 * RUN || u32::try_from(order.len()).is_err() {
+        return false;
+    }
+    let samples = order.windows(RUN).step_by(RUN / 4);
+    let half = samples.len() / 2;
+    let wide = samples.filter(|run| {
+        let Some(a) = run.first().and_then(|&i| boxes.get(i)) else { return false };
+        let Some(b) = run.last().and_then(|&i| boxes.get(i)) else { return false };
+        b.min.x <= a.max.x && run.iter().skip(1).filter_map(|&j| boxes.get(j)).filter(|b| a.meets(b)).nth(MAX_HITS).is_none()
+    });
+    wide.count() > half && boxes.iter().all(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
 }
 
 #[cfg(test)]

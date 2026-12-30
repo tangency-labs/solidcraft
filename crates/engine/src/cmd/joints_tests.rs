@@ -1949,6 +1949,40 @@ fn overlapping_pairs_where_applies_the_limit_after_keep() {
     assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
 }
 
+/// Plates share X but only touch their neighbours on Y. The upper half starts
+/// first along X, so the seam pair comes before lower-index neighbours.
+#[test]
+fn interference_plate_sweep_preserves_the_capped_filtered_prefix() {
+    use solidcraft_geom::Aabb3;
+    let boxes: Vec<_> = (0..4096)
+        .map(|i| {
+            let x = if i >= 2048 { 0.0 } else { 0.5 };
+            let y = f64::from(i);
+            Aabb3 { min: Vec3::new(x, y, 0.0), max: Vec3::new(x + 1.0, y + 1.0, 1.0) }
+        })
+        .collect();
+    let every: Vec<_> = (0..4095).map(|i| (i, i + 1)).collect();
+    assert_eq!(super::overlapping_pairs(&boxes, usize::MAX), (every, 0));
+    let keep = |i: usize, _: usize| i % 2 == 1;
+    assert_eq!(super::overlapping_pairs_where(&boxes, 2, keep), (vec![(2047, 2048), (2049, 2050)], 2045));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 0, keep), (Vec::new(), 2047));
+}
+
+/// One rail runs past every later part. A full row of candidates must fall
+/// back to the sweep, including the count past the requested limit.
+#[test]
+fn interference_plate_sweep_counts_a_dense_row_in_full() {
+    use solidcraft_geom::Aabb3;
+    let boxes: Vec<_> = (0..4096)
+        .map(|i| {
+            let y = 2.0 * f64::from(i);
+            let end = if i == 1 { 8192.0 } else { y + 1.0 };
+            Aabb3 { min: Vec3::new(0.0, y, 0.0), max: Vec3::new(1.0, end, 1.0) }
+        })
+        .collect();
+    assert_eq!(super::overlapping_pairs(&boxes, 2), (vec![(1, 2), (1, 3)], 4092));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
