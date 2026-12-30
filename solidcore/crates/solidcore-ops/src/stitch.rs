@@ -42,8 +42,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::boolean::operand_tolerances::CoarserTolerance;
-use solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+use solidcore::boolean::operand_tolerances::trims_can_reach_limit;
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
 };
@@ -53,7 +52,7 @@ use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{
-    cover_widest_tolerance, is_manifold_solid, set_tolerance, widest_tolerance, ArenaNotifyState,
+    cover_widest_tolerance, is_manifold_solid, set_tolerance, ArenaNotifyState,
 };
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces,
@@ -341,14 +340,13 @@ fn sewn(
 /// each edge use has its trim. A trim made later, where the body is written out or checked, raises
 /// its edge to twice the gap the edge was sewn across, past what a body raised for the gap alone
 /// allows (tangency-labs/solidcraft#44303). The trims are made on a copy, and only where their
-/// raise can matter ([`CoarserTolerance::TRIMS_RAISE`]): `b` keeps the ones it has.
+/// raise can matter ([`trims_can_reach_limit`]): `b` keeps the ones it has.
 ///
 /// # Errors
 /// Those of [`cover_widest_tolerance`]; the kernel's, of the copy; a cancellation or an unported
 /// step in making the trims.
 fn cover_widest_once_trimmed(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
-    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
-    if CoarserTolerance::TRIMS_RAISE * widest_tolerance(b)? < limit {
+    if !trims_can_reach_limit(b)? {
         return Ok(());
     }
     let mut trimmed = brep_copy(k, b)?;

@@ -1180,7 +1180,7 @@ impl CoarserTolerance {
     /// the gap, and a hair. An imported part's bowed edges, 0.00415 mm off their faces, came out
     /// of a boolean at that, and the check's trims made it 0.0083, past the result's limit; a part
     /// measured before had them at 0.0083 already and was covered (tangency-labs/solidcraft#38238).
-    pub const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
+    const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
 
     /// That of `operands` as they go into the boolean, after [`matched_tolerances`].
     #[must_use]
@@ -1218,6 +1218,17 @@ impl CoarserTolerance {
         }
         Ok(())
     }
+}
+
+/// Whether `b`'s widest item, once each edge has its trims, can reach the limit the check holds it
+/// to ([`LARGE_SMALL_SIZE_RATIO`] times `b`'s tolerance): making them raises an edge by at most
+/// `CoarserTolerance::TRIMS_RAISE`.
+///
+/// # Errors
+/// Those of [`widest_tolerance`].
+pub fn trims_can_reach_limit(b: &Brep) -> Result<bool> {
+    let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    Ok(CoarserTolerance::TRIMS_RAISE * widest_tolerance(b)? >= limit)
 }
 
 #[cfg(test)]
