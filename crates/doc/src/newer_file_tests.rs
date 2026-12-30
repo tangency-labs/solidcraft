@@ -83,6 +83,40 @@ fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
     assert_eq!(Document::from_json(&opened.to_json()).unwrap(), opened);
 }
 
+/// A file that names a change this build doesn't know, but not the one that made tangents exact,
+/// is marked as saved before that one (#39671); one that names both is not. The file is of the
+/// format that change became part of: a later one has it without naming it.
+#[test]
+fn a_file_with_an_unknown_change_still_says_its_tangents_were_estimated() {
+    let mut file = saved(&design());
+    file["format"] = json!(format_string(106));
+    for (named, estimated) in [(json!(["a-later-change"]), true), (json!(["a-later-change", crate::format::TANGENTS_EXACT]), false)] {
+        file["format_pending"] = named;
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_some());
+        assert_eq!(opened.tangents_estimated, estimated, "{}", file["format_pending"]);
+    }
+}
+
+/// A design of format 98 keeps its joint origins at the face centres it was saved with (#39653),
+/// also when it says it has a change this build doesn't know; saved and read again, the mark stays.
+#[test]
+fn an_unknown_change_leaves_an_older_designs_joint_origins_where_they_were() {
+    use crate::joints::{JointOrigin, NamedOrigin, Snap};
+    let mut original = design();
+    let snap = Snap::FaceCenter { pick: cad_values::Vec3::new(0.0, 0.0, 5.0), face: None, x: None, mesh_centre: false };
+    original.assembly.origins.push(NamedOrigin { name: "Seat".into(), origin: JointOrigin::new(0, snap), export_frame: false });
+    let marked = |d: &Document| matches!(d.assembly.origins[0].origin.snap, Snap::FaceCenter { mesh_centre: true, .. });
+    let mut file = saved(&original);
+    for (format, pending, want) in [(98, json!([]), true), (98, json!(["a-later-change"]), true), (FORMAT, json!(["a-later-change"]), false)] {
+        file["format"] = json!(format_string(format));
+        file["format_pending"] = pending.clone();
+        let opened = Document::from_json(&file.to_string()).unwrap();
+        assert_eq!(marked(&opened), want, "format {format}, {pending}");
+        assert_eq!(marked(&Document::from_json(&opened.to_json()).unwrap()), want, "format {format}, {pending}, read again");
+    }
+}
+
 /// The file, with a feature of a kind this build doesn't have between the sketch and the pad.
 fn with_unknown_feature() -> Value {
     let mut file = saved(&design());
@@ -149,7 +183,8 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
     // They follow their records when the design changes around them.
     let mut changed = opened.clone();
     let id = changed.features[1].id;
-    changed.features.insert(0, changed.features[0].clone());
+    let first = changed.features[0].clone();
+    changed.features.insert(0, first);
     changed.features[0].id = 777;
     assert_eq!(changed.feature(id).unwrap().name, "Pad");
     let again = saved(&changed);
