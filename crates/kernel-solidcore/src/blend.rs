@@ -9871,7 +9871,8 @@ mod tests {
     }
 
     /// Which edges are taken up exactly, read from the body alone: the upright edge at a recess's
-    /// corner by rounds of its length, and by nothing else.
+    /// corner by the two rounds of its length there, the one at a box's corner by one of them, and by
+    /// nothing else.
     #[test]
     fn only_an_edge_as_long_as_the_rounds_beside_it_is_taken_up() {
         let (body, picks) = recess_corner(PI / 2.0, 3.0, [30.0, 28.0], 0.0, false);
@@ -9882,8 +9883,10 @@ mod tests {
             edges_used_up(&rec, picks, 2e-6).iter().map(|u| (u.edge, u.beside.len(), u.top.is_some())).collect()
         };
         assert_eq!(found(&[(first, 3.0), (second, 3.0), (upright, 3.0)]), [(upright, 2, true)]);
-        assert_eq!(found(&[(upright, 1.0), (second, 3.0)]), [(upright, 1, false)]);
         for none in [
+            // (one rim alone: an inside edge is only taken up by both)
+            vec![(second, 3.0), (upright, 1.0)],
+            vec![(second, 3.0), (upright, 3.0)],
             vec![(first, 3.0), (second, 3.0)],
             vec![(upright, 3.0)],
             vec![(first, 3.001), (second, 3.001), (upright, 3.001)],
@@ -9893,6 +9896,21 @@ mod tests {
             let taken = found(&none);
             assert!(taken.is_empty(), "{none:?}: {taken:?}");
         }
+
+        // a box 30 x 28 x 3: the round of one top edge takes up the outside edge below its end
+        let outline = [Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 28.0), Vec2::new(0.0, 28.0)];
+        let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
+        let block = crate::extrude(&Plane::XY, &[region], 0.0, 3.0).unwrap().pop().unwrap();
+        let rec = Faces::of(&block).unwrap();
+        let picks = [Vec3::new(15.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 1.5)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&block, &picks).unwrap();
+        let [top, upright] = edges[..] else { panic!("{edges:?}") };
+        let found = |radius: f64| -> Vec<(usize, usize, bool)> {
+            let used = edges_used_up(&rec, &[(top, radius), (upright, 1.0)], 2e-6);
+            used.iter().map(|u| (u.edge, u.beside.len(), u.top.is_some())).collect()
+        };
+        assert_eq!(found(3.0), [(upright, 1, false)]);
+        assert!(found(2.999).is_empty() && found(3.001).is_empty());
     }
 }
 
