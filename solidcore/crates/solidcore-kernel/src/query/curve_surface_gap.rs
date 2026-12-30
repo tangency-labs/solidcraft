@@ -431,14 +431,19 @@ pub(crate) struct NetSurface<'d> {
 /// The boxes that provably hold an offset surface over a part of its parameters, which
 /// [`Surface::certified_bounding_box`] has none of (not upstream): each from the enclosure of
 /// `Q = S + d (S_u x S_v) / |S_u x S_v|` over the part ([`NetSurface::of_exact`]), on the net of
-/// its base and, past that net's domain, on that of the base as extended.
+/// its base and, past that net's domain, on that of the base as extended. Only of a base that is a
+/// B-spline surface: it evaluates by that very net, where the net another kind keeps can lie off it,
+/// and how far that turns its normal has no bound here.
 pub struct OffsetBoxes {
     /// The base's net, then the extended one's.
     nets: Vec<NetSurface<'static>>,
 }
 
 impl OffsetBoxes {
-    /// Those of `surface`; `None` unless it is an offset of a surface with an exact net.
+    /// How many of a net's spans are enclosed between two polls of the cancel token.
+    const PIECES_A_POLL: usize = 64;
+
+    /// Those of `surface`; `None` unless it is an offset of a B-spline surface with an exact net.
     ///
     /// # Errors
     ///
@@ -454,7 +459,7 @@ impl OffsetBoxes {
             return Ok(None);
         }
         let net_of = |s: &Surface| {
-            if matches!(s.kind(), SurfaceKind::OffsetSurface(_)) {
+            if !matches!(s.kind(), SurfaceKind::BSpline(_)) {
                 return Ok(None);
             }
             NetSurface::offset_of_exact(k, s, d)
@@ -469,18 +474,34 @@ impl OffsetBoxes {
     }
 
     /// The box over `part`; `None` past the nets' domains and where the base's normal is not
-    /// proved to have a direction all over `part`.
+    /// proved to have a direction all over `part`. It is taken span by span of the net, so that a
+    /// cancel stops it on a net of many.
     ///
     /// # Errors
     ///
     /// [`SolidError::Cancelled`] and its like.
     pub fn over(
         &self,
+        k: &Kernel,
         part: &crate::geom::extent2d::Extent2d,
     ) -> Result<Option<crate::geom::extent3d::Extent3d>> {
         use crate::geom::extent3d::Extent3d;
         use crate::math::Point3;
 
+        // `[lo, hi]` cut at the knots inside it
+        let pieces = |knots: &[f64], lo: f64, hi: f64| -> Vec<Ivl> {
+            let mut ends = vec![lo];
+            ends.extend(knots.iter().copied().filter(|&t| lo < t && t < hi));
+            ends.push(hi);
+            ends.dedup();
+            if ends.len() == 1 {
+                ends.push(hi);
+            }
+            ends.iter()
+                .zip(ends.iter().skip(1))
+                .map(|(&a, &b)| Ivl::new(a, b))
+                .collect()
+        };
         let (lo, hi) = (part.min(), part.max());
         let mut held: Option<V3<Ivl>> = None;
         for net in &self.nets {
@@ -496,12 +517,25 @@ impl OffsetBoxes {
                 continue;
             }
             let whole = w.x.lo == lo.x && w.x.hi == hi.x && w.y.lo == lo.y && w.y.hi == hi.y;
-            let q = match net.partials(&[w], 0, 0) {
-                Ok((p, _)) => p.at(0, 0),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => return Ok(None),
+            let across = pieces(&net.net.v, w.y.lo, w.y.hi);
+            let mut seen = 0_usize;
+            for x in pieces(&net.net.u, w.x.lo, w.x.hi) {
+                for &y in &across {
+                    if seen % Self::PIECES_A_POLL == 0 {
+                        k.check_cancelled(OP)?;
+                    }
+                    seen += 1;
+                    let q = match net.partials(&[V3 { x, y, z: w.z }], 0, 0) {
+                        Ok((p, _)) => p.at(0, 0),
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => return Ok(None),
+                    };
+                    held = Some(held.map_or(q, |h| v_hull(h, q)));
+                }
+            }
+            let Some(q) = held else {
+                return Ok(None);
             };
-            let q = held.map_or(q, |h| v_hull(h, q));
             if whole {
                 let made = Extent3d::from_points(
                     Point3::new(q.x.lo, q.y.lo, q.z.lo),
@@ -512,7 +546,6 @@ impl OffsetBoxes {
                     .all(|c| c.lo.is_finite() && c.hi.is_finite());
                 return Ok(finite.then_some(made));
             }
-            held = Some(q);
         }
         Ok(None)
     }
@@ -10199,7 +10232,8 @@ mod tests {
     };
 
     /// [`OffsetBoxes`] hold the offset of a bowl over every part, closer the smaller the part, to
-    /// the distance's side; there is none past the net, and none for a surface that is no offset.
+    /// the distance's side; there is none past the net, and none for a surface that is no offset
+    /// or the offset of a plane, whose stored net can lie off it. A cancel stops it.
     #[test]
     fn a_box_over_part_of_an_offset_holds_it() {
         use crate::geom::extent2d::Extent2d;
@@ -10219,6 +10253,8 @@ mod tests {
             .collect();
         let ends = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let net = NurbSurface::new(net, 2, 2, ends.clone(), ends).unwrap();
+        let along = crate::nurbs::srf_basic::Direction::U;
+        let net = crate::nurbs::srf_tool::p1::insert_knots(&net, &[0.3, 0.6], along).unwrap();
         let bowl = Surface::from(BSplineSurface::from_nurb(net, false));
         assert!(OffsetBoxes::of(&k, &bowl).unwrap().is_none());
         for d in [2.0, -2.0] {
@@ -10228,7 +10264,7 @@ mod tests {
                 let at = |i: i32| f64::from(i) / f64::from(n);
                 for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
                     let part = Extent2d::from_bounds(at(i), at(j), at(i + 1), at(j + 1));
-                    let held = boxes.over(&part).unwrap().unwrap();
+                    let held = boxes.over(&k, &part).unwrap().unwrap();
                     for (a, b) in [(0.0, 0.0), (0.5, 0.5), (1.0, 0.0), (0.3, 1.0), (1.0, 1.0)] {
                         let q = s.evaluate_point(&k, part.evaluate(a, b)).unwrap();
                         assert!(held.contains_point(q, 1.0e-12), "{part:?}: {q:?}, {held:?}");
@@ -10238,8 +10274,28 @@ mod tests {
                 }
             }
             let past = Extent2d::from_bounds(0.9, 0.0, 1.1, 0.1);
-            assert!(boxes.over(&past).unwrap().is_none());
+            assert!(boxes.over(&k, &past).unwrap().is_none());
+            // over the whole of a net cut into spans, its box is that of all of them
+            let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let held = boxes.over(&k, &whole).unwrap().unwrap();
+            for (a, b) in [(0.0, 0.0), (0.2, 0.9), (0.5, 0.5), (0.7, 0.1), (1.0, 1.0)] {
+                let q = s.evaluate_point(&k, whole.evaluate(a, b)).unwrap();
+                assert!(held.contains_point(q, 1.0e-12), "{q:?}, {held:?}");
+            }
+            let mut stopped = Kernel::default();
+            let token = crate::kernel::CancelToken::new();
+            token.cancel();
+            stopped.set_cancel_token(token);
+            let found = boxes.over(&stopped, &whole);
+            assert!(matches!(found, Err(SolidError::Cancelled { .. })));
         }
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        let f = crate::query::api_queries::get_faces(&b).unwrap()[0];
+        let plane = crate::topology::face::p2::surface(&b, f).unwrap().unwrap();
+        let s = Surface::from(OffsetSurface::new(&k, 1.0, plane.clone(), true, 0).unwrap());
+        assert!(OffsetBoxes::of(&k, &s).unwrap().is_none());
     }
 
     /// A line `lift` above a box's top face, inside it: its gap to the top face's plane is

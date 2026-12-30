@@ -541,7 +541,12 @@ fn sums(known: &[Option<Vec3>], joints: &[Joint], (nu, nv): (usize, usize)) -> O
 /// the points `held` of both. Where there are none, as past the face's end, the net goes on as fast
 /// in its parameter as at the nearest rows that have some: what is not held may be folded, and says
 /// nothing of lengths. `None` where no two rows have any.
+///
+/// # Errors
+///
+/// A cancel, and those of the net's abscissae.
 fn row_places(
+    k: &Kernel,
     net: &BSplineSurface,
     held: &[Option<Vec3>],
     (nu, nv): (usize, usize),
@@ -563,6 +568,7 @@ fn row_places(
     // each step in the parameter, and the speed over it
     let mut steps = Vec::new();
     for i in 1..count {
+        k.check_cancelled(OP)?;
         let lengths: Vec<f64> = (0..lines)
             .filter_map(|line| Some((point(i, line)? - point(i - 1, line)?).length()))
             .collect();
@@ -570,14 +576,23 @@ fn row_places(
         let speed = lengths.iter().sum::<f64>() / (lengths.len() as f64 * step);
         steps.push((step, (speed > 0.0 && speed.is_finite()).then_some(speed)));
     }
+    // the nearest speed after each step, itself among them, from the last one back
+    let mut after = Vec::new();
+    let mut last = None;
+    for (i, &(_, speed)) in steps.iter().enumerate().rev() {
+        last = speed.map(|speed| (i, speed)).or(last);
+        after.push(last);
+    }
     let mut places = vec![0.0];
     let mut far = 0.0;
-    for (i, &(step, _)) in steps.iter().enumerate() {
-        let nearest = steps
-            .iter()
-            .enumerate()
-            .filter_map(|(other, &(_, speed))| Some((other.abs_diff(i), speed?)))
-            .min_by_key(|&(away, _)| away);
+    let mut before: Option<(usize, f64)> = None;
+    for (i, (&(step, speed), after)) in steps.iter().zip(after.into_iter().rev()).enumerate() {
+        before = speed.map(|speed| (i, speed)).or(before);
+        // (the one before where both are as near)
+        let nearest = [before, after]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(other, _)| other.abs_diff(i));
         let Some((_, speed)) = nearest else {
             return Ok(None);
         };
@@ -600,8 +615,8 @@ fn least_bent(
     (nu, nv): (usize, usize),
 ) -> Result<Vec<Vec3>> {
     let unsettled = || SolidError::invalid_input(OP, "a net with no length between its rows");
-    let us = row_places(net, held, (nu, nv), true)?.ok_or_else(unsettled)?;
-    let vs = row_places(net, held, (nu, nv), false)?.ok_or_else(unsettled)?;
+    let us = row_places(k, net, held, (nu, nv), true)?.ok_or_else(unsettled)?;
+    let vs = row_places(k, net, held, (nu, nv), false)?.ok_or_else(unsettled)?;
     let count = sums
         .iter()
         .flat_map(|s| s.of.iter().map(|&(id, _)| id + 1))

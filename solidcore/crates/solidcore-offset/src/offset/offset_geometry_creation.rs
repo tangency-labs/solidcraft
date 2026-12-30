@@ -14787,7 +14787,7 @@ const NO_NORMAL: f64 = 1e-7;
 ///
 /// # Errors
 ///
-/// The evaluations'.
+/// The evaluations', and a cancel.
 fn within_reach(
     k: &Kernel,
     curve: &Curve,
@@ -14819,12 +14819,14 @@ fn within_reach(
         let (mut steps, mut before) = (1.0, from);
         // (the extension is ten lengths at most, and a NaN count is that many)
         while steps < count.min(10.0 * REACH_STEPS) {
+            k.check_cancelled(OP_EXTEND)?;
             let t = from + steps * step;
             let (point, next) = at(t)?;
             if next.dot(normal) < 0.0 {
                 // it folds between the two: halved down to there, on the side it came from
                 let mut past = t;
                 for _ in 0..FOLD_HALVINGS {
+                    k.check_cancelled(OP_EXTEND)?;
                     let middle = 0.5 * (before + past);
                     if at(middle)?.1.dot(normal) > NO_NORMAL * normal.dot(normal) {
                         before = middle;
@@ -14976,7 +14978,7 @@ fn near_box(
         k.check_cancelled(OP_MATE)?;
         let cell = cells([i, i + 1, j, j + 1]);
         let held = match &offset {
-            Some(boxes) => boxes.over(&cell)?,
+            Some(boxes) => boxes.over(k, &cell)?,
             None => surface.certified_bounding_box(k, &cell)?,
         };
         let far = held.is_some_and(|b| edge.iter().all(|e| proved_farther(&b, e, reach)));
@@ -15191,10 +15193,10 @@ mod tests {
     /// [`within_reach`] ends an edge's extension before the surface folds over itself: on
     /// `(u, v^2, 0)` along `u = 0`, from `v` = 129/128 down, the normal turns over at `v = 0`,
     /// which the steps of 1/64 pass between two of them, or (from 1) land on. From 2e-8, a fold at
-    /// the corner within the knot tolerance, there is no extension.
+    /// the corner within the knot tolerance, there is no extension. A cancel stops the search.
     #[test]
     fn an_extension_ends_before_its_surface_folds() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
         let (a, b) = (-1.0, 257.0 / 128.0);
         // v^2 over [a, b] as one quadratic patch
         let net = [-1.0, 1.0].map(|x| {
@@ -15233,6 +15235,11 @@ mod tests {
         let own = Extent1d::from_min_max(2e-8, 1.0);
         let kept = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0).unwrap();
         assert_eq!(kept.min(), own.min());
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let stopped = within_reach(&k, &along, [&surface, &surface], &own, &whole, 2.0);
+        assert!(matches!(stopped, Err(SolidError::Cancelled { .. })));
     }
 
     /// Two points 0.772 and 0.367 apart in two directions are, exactly, no farther apart than the
