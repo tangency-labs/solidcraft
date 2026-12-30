@@ -11153,3 +11153,35 @@ fn a_size_key_of_another_type_is_named() {
     let why = s.validate().unwrap_err();
     assert!(why.starts_with("`size.z` is not a size of a plug weld: give "), "{why}");
 }
+
+/// #44344: a fillet picked on its standing plate's edge right over a hole in the joint is the weld
+/// picked beside it. It was refused over the middle of a hole, and elsewhere over one built as
+/// across a gap. A web 120 x 10 on a plate, four 10 mm holes on the joint line, legs 6: the holes
+/// take 40 of the 120.
+#[test]
+fn a_fillet_picked_over_a_hole_in_its_joint_is_the_one_picked_beside_it_44344() {
+    let web = block([0.0, 40.0, 0.0], [120.0, 50.0, 50.0]);
+    for [from, to] in [[0.0, 90.0], [27.5, 52.5]] {
+        let mut plate = block([0.0, from, -10.0], [120.0, to, 0.0]);
+        for x in [15.0, 40.0, 65.0, 90.0] {
+            let hole = solidcraft_kernel::cylinder([x, 40.0, -11.0].into(), UP.into(), 5.0, 12.0).unwrap();
+            plate = solidcraft_kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+        }
+        let picked = |x: f64| {
+            let p = [x, 40.0, 0.0];
+            let line = vec![edge_pick("web", web.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)];
+            let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+            let got = build_weld(&s, &[("web", &web), ("plate", &plate)]).unwrap_or_else(|e| panic!("plate {from}..{to}, x {x}: {e}"));
+            let lumps: Vec<usize> = got.bodies.iter().map(|b| b.lumps().unwrap().len()).collect();
+            (volume_of(&got.bodies), lumps, format!("{:?}", got.notices))
+        };
+        let (volume, lumps, told) = picked(27.5);
+        assert!((volume - 18.0 * 80.0).abs() < 0.5, "{volume}");
+        for x in [15.0, 40.0, 41.0, 44.9, 65.0, 90.0] {
+            let (over, pieces, said) = picked(x);
+            assert!((over - volume).abs() < 1e-3, "plate {from}..{to}, x {x}: {over}, not {volume}");
+            assert_eq!(pieces, lumps, "plate {from}..{to}, x {x}");
+            assert_eq!(said.contains("StopsAtGap"), told.contains("StopsAtGap"), "plate {from}..{to}, x {x}: {said}");
+        }
+    }
+}
