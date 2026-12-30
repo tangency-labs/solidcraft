@@ -49567,6 +49567,91 @@ fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
     assert_eq!(volume(&b), before, "refused, yet changed");
 }
 
+/// An equal chamfer of a bored ball's rim that runs down the entire bore (`d = 2 * h`) must
+/// build through `blend(Blend::Chamfer, &[d])` just as it does through
+/// `chamfer_sides(..., d, Distance(d))`.
+#[test]
+fn equal_chamfer_down_whole_bore_builds_through_blend_as_well_as_chamfer_sides() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    // Hemisphere of radius 5 (z >= 0) with bore of radius 2: bore runs from z = 0 to
+    // z = h = sqrt(21), so an equal chamfer of d = h runs down the entire bore while its foot on
+    // the ball lands at foot_angle = atan2(h, 2) - 2*asin(h/10) ≈ 11.88 deg (rho ≈ 4.89, z ≈ 1.03).
+    let r = 2.0_f64;
+    let h = (25.0 - r * r).sqrt();
+    let d = h;
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bottom_cut = make_box([-6.0, -6.0, -6.0], [12.0, 12.0, 6.0]).unwrap();
+        let hemi = boolean(ball, bottom_cut, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], r, 7.0).unwrap();
+        boolean(hemi, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let b_sides = bored();
+    let rim_sides = edge_at(&b_sides, [0.0, r, h]);
+    let faces = edge_faces_along(&b_sides, rim_sides, [0.0, 0.0, 1.0]).unwrap();
+    let ball_face = if faces[0].1 > faces[1].1 {
+        faces[0].0
+    } else {
+        faces[1].0
+    };
+    chamfer_sides(
+        &b_sides,
+        &[rim_sides],
+        &[ball_face],
+        d,
+        ChamferSecond::Distance(d),
+    )
+    .expect("chamfer_sides equal through bore should succeed");
+    assert!(b_sides.check(CheckLevel::All).unwrap().is_valid());
+
+    let b_equal = bored();
+    let rim_equal = edge_at(&b_equal, [0.0, r, h]);
+    blend(
+        &b_equal,
+        Blend::Chamfer,
+        &[rim_equal],
+        &[d],
+        &[],
+        Corners::Filled,
+    )
+    .expect("blend(Blend::Chamfer) equal through bore should succeed");
+    assert!(b_equal.check(CheckLevel::All).unwrap().is_valid());
+    // Closed-form remaining solid: spherical zone z in [0, z1] minus the chamfer cone frustum
+    // from (r, 0) to (rho1, z1), leaving 3 faces (bottom plane, outer sphere zone, chamfer cone).
+    let rim_angle = h.atan2(r);
+    let foot_angle = rim_angle - 2.0 * (0.5 * d / 5.0).asin();
+    let rho1 = 5.0 * foot_angle.cos();
+    let z1 = 5.0 * foot_angle.sin();
+    let want =
+        PI * (25.0 * z1 - z1.powi(3) / 3.0) - PI * z1 * (r * r + r * rho1 + rho1 * rho1) / 3.0;
+    assert_eq!(
+        b_equal.counts().unwrap()[0],
+        3,
+        "bottom plane, outer sphere zone, and chamfer cone"
+    );
+    assert_eq!(b_sides.counts().unwrap()[0], 3);
+    assert!(
+        rel(volume(&b_equal), want) < 1e-9,
+        "equal blend volume {} vs closed form {want}",
+        volume(&b_equal)
+    );
+    assert!(
+        rel(volume(&b_sides), want) < 1e-9,
+        "chamfer_sides volume {} vs closed form {want}",
+        volume(&b_sides)
+    );
+    assert!(
+        rel(volume(&b_equal), volume(&b_sides)) < 1e-9,
+        "equal blend volume {} vs chamfer_sides {}",
+        volume(&b_equal),
+        volume(&b_sides)
+    );
+}
+
 /// A ball segment's rim chamfered to its centre with its first distance along a face named by
 /// index: naming the flat face builds the cone to its apex, and naming a face that is not one
 /// of the rim's faces (the segment's floor, z = -4.6, below the chamfer's foot at -4.33) is
@@ -55863,6 +55948,158 @@ fn a_round_s_chain_runs_on_along_the_thin_end_of_an_older_round() {
             (got - taken).abs() < 0.005 * taken,
             "r {r}: {got}, not {taken}"
         );
+    }
+}
+
+/// solidcraft#43355: two 50 x 60 x 1 plates joined along the Y axis with a slight turn (0.005°
+/// to 0.2°, plus 2° control) share the flat front plane `y = 0`. Rounding the lower front edge
+/// across both plates (or the upper front edge when turned the other way) must build cleanly in
+/// either join order instead of failing with `CornerEdgesNotComputed` at 0.05–0.1°.
+///
+/// Closed-form removed volume for two 50 mm plates bent by `theta` about the Y axis at height
+/// `0.5` from the rounded edge: each unit of straight edge removes `A = r^2 (1 - pi / 4)` with
+/// centroid `z_bar = (5/6 - pi / 4) r^3 / A` inside the plate, so the overlap at the bend reduces
+/// the swept length by `2 (0.5 - z_bar) tan(theta / 2)`, giving
+/// `V = 100 A - 2 tan(theta / 2) (0.5 A - (5/6 - pi / 4) r^3)`.
+#[test]
+fn a_round_across_a_slight_turn_between_two_plates_builds() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let expected_removed = |r: f64, deg: f64| -> f64 {
+        let th = deg.abs().to_radians();
+        let area = r * r * (1.0 - PI / 4.0);
+        let moment = (5.0 / 6.0 - PI / 4.0) * r * r * r;
+        100.0 * area - 2.0 * det::tan(0.5 * th) * (0.5 * area - moment)
+    };
+    let rot = |deg: f64, x: f64, z: f64| {
+        let th = deg.to_radians();
+        [
+            x * det::cos(th) + z * det::sin(th),
+            0.0,
+            -x * det::sin(th) + z * det::cos(th),
+        ]
+    };
+    let make_joined = |deg: f64, swap_order: bool| -> Body {
+        let b1 = make_box([-50.0, 0.0, -0.5], [50.0, 60.0, 1.0]).unwrap();
+        let pts = [
+            rot(deg, 0.0, -0.5),
+            rot(deg, 50.0, -0.5),
+            rot(deg, 50.0, 0.5),
+            rot(deg, 0.0, 0.5),
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let b2 = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if swap_order {
+            boolean(b2, b1, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            boolean(b1, b2, BooleanOp::Union).unwrap().unwrap()
+        }
+    };
+
+    for deg in [0.005_f64, 0.01, 0.03, 0.05, 0.1, 0.15, 0.2, 2.0] {
+        for swap_order in [false, true] {
+            let body = make_joined(deg, swap_order);
+            let before = volume(&body);
+            let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
+            let p_right = rot(deg, 5.0, -0.5);
+            let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+            if deg <= 0.2 {
+                let chain = tangent_chain(&body, None, &[e_left], &[], PI / 360.0).unwrap();
+                assert_eq!(chain.members.len(), 2, "deg={deg} swap={swap_order}");
+            }
+            let made = blend(
+                &body,
+                Blend::Round,
+                &[e_left, e_right],
+                &[0.2, 0.2],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("deg={deg} swap={swap_order}: {e:?}"));
+            assert_eq!(made.made.len(), 2, "deg={deg} swap={swap_order}");
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "deg={deg} swap={swap_order}: {}",
+                report.text
+            );
+            let removed = before - volume(&body);
+            let want = expected_removed(0.2, deg);
+            assert!(
+                (removed - want).abs() < 1e-5,
+                "deg={deg} swap={swap_order}: removed {removed:.8} vs {want:.8}"
+            );
+        }
+    }
+
+    // Opposite bend direction (negative turn, rounding the top front edge where the plates
+    // overlap) and other radii also build cleanly with the exact removed volume.
+    for (deg, z_edge, r) in [
+        (-0.05_f64, 0.5_f64, 0.2_f64),
+        (-0.1, 0.5, 0.2),
+        (0.05, -0.5, 0.1),
+        (0.1, -0.5, 0.3),
+    ] {
+        let body = make_joined(deg, false);
+        let before = volume(&body);
+        let e_left = nearest_edge(&body, [-5.0, 0.0, z_edge]);
+        let p_right = rot(deg, 5.0, z_edge);
+        let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &[e_left, e_right],
+            &[r, r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("deg={deg} z={z_edge} r={r}: {e:?}"));
+        assert_eq!(made.made.len(), 2, "deg={deg} z={z_edge} r={r}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "deg={deg} z={z_edge} r={r}: {}",
+            report.text
+        );
+        let removed = before - volume(&body);
+        let want = expected_removed(r, deg);
+        assert!(
+            (removed - want).abs() < 1e-5,
+            "deg={deg} z={z_edge} r={r}: removed {removed:.8} vs {want:.8}"
+        );
+    }
+
+    // Direct FilletSession at default tolerance (without ops' looser retry) succeeds on the
+    // first pass across 0.03–0.2 degrees.
+    for deg in [0.03_f64, 0.05, 0.1, 0.2] {
+        let body = make_joined(deg, false);
+        let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
+        let p_right = rot(deg, 5.0, -0.5);
+        let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+        let (mut k, mut brep) = kernel_copy(&body);
+        let chain = [brep.edge_list()[e_left], brep.edge_list()[e_right]];
+        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &chain, 0.2, 1, 1, 1.0)
+            .unwrap();
+        session
+            .do_fillet(&mut k)
+            .unwrap_or_else(|e| panic!("direct FilletSession deg={deg}: {e:?}"));
     }
 }
 

@@ -5857,9 +5857,10 @@ impl Session {
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
-    /// Note in the design which bodies each Move with Copy of picked features copied, as its evaluation
-    /// found them ([`solidcraft_doc::Document::copied_bodies`], #41327): the same list its copies take their
-    /// colours by. One that is not built, or whose copies don't pair up with the list, has none.
+    /// Note in the design which bodies each Move with Copy, Pattern or Mirror of picked features copied, as
+    /// its evaluation found them ([`solidcraft_doc::Document::copied_bodies`], #41327, #41598): the same list
+    /// its copies take their colours by. One that is not built, or whose copies don't pair up with the
+    /// list, has none.
     pub(crate) fn note_copied_bodies(&mut self) {
         if self.model.is_stale() || self.model.is_shown_only() {
             return;
@@ -5870,6 +5871,22 @@ impl Session {
             let made = r.state.bodies.iter().filter(|b| b.feature == f.id).count();
             if let Some(sources) = cmd::copy_sources_of(self, Some(f.id), &f.kind).filter(|sources| sources.len() == made) {
                 copied.insert(f.id, sources);
+            }
+        }
+        let last = self.model.state();
+        for f in self.doc.features.iter().filter(|f| f.repeats_features() && !f.body_names.is_empty()) {
+            let Some(r) = self.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped && !r.stale) else { continue };
+            // A step whose own result the file left out: the bodies it made are in the last one.
+            let state = if r.is_unkept() { &last } else { &r.state };
+            let mut from: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+            for b in state.bodies.iter().filter(|b| b.feature == f.id && b.split_from.is_none()) {
+                if let Some((source, _)) = &b.copied_from {
+                    from.insert(b.name.as_str(), source.as_str());
+                }
+            }
+            // A saved model of an earlier version does not tell: the timeline is asked then.
+            if !from.is_empty() {
+                copied.insert(f.id, f.body_names.iter().map(|name| from.get(name.as_str()).copied().unwrap_or_default().to_string()).collect());
             }
         }
         if copied == *self.doc.copied_bodies {
@@ -6602,9 +6619,9 @@ impl Session {
             let Some((prev_map, prev_names)) = previous_copies.get(&id) else {
                 continue;
             };
-            for (copy, source) in pairs {
+            for (copy, source) in pairs.into_iter().filter(|(_, source)| !source.is_empty()) {
                 let existed = match prev_map {
-                    Some(map) => map.get(&copy).is_some_and(|old| old == &source),
+                    Some(map) => map.get(&copy).is_some_and(|old| old == &source || old.is_empty()),
                     None => prev_names.iter().any(|name| name == &copy),
                 };
                 if existed {

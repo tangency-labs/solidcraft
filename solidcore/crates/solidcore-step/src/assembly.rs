@@ -518,6 +518,9 @@ pub struct Assembly<'t> {
     /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
     /// read as the segment between the vertices, as a line edge is.
     pub(crate) straight_splines_between_vertices: usize,
+    /// Straight B-spline edges that turn back on their line, read as the segment between their
+    /// vertices.
+    pub(crate) straight_splines_turned_back: usize,
     /// Splines that stop short of a vertex, carried on straight to it: each one's EDGE_CURVE and
     /// the gap closed (mm).
     pub(crate) carried: Vec<(u64, f64)>,
@@ -603,6 +606,7 @@ impl<'t> Assembly<'t> {
             sense_mismatches: 0,
             lines_between_vertices: 0,
             straight_splines_between_vertices: 0,
+            straight_splines_turned_back: 0,
             carried: Vec::new(),
             curves_rebuilt: 0,
             chords_rounded: Vec::new(),
@@ -1755,6 +1759,12 @@ impl<'t> Assembly<'t> {
             notes.push(format!(
                 "{} straight B-spline edges whose vertices lie off their curve read as the segment between them",
                 self.straight_splines_between_vertices
+            ));
+        }
+        if self.straight_splines_turned_back > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges that turn back on themselves read as the segment between their vertices",
+                self.straight_splines_turned_back
             ));
         }
         notes.extend(crate::topology::carried_note(&self.carried));

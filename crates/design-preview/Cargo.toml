@@ -11,4 +11,6 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The check of a design's list of entries, the same one the app opens a design with.
+solidcraft-format = { workspace = true }
 zip = { workspace = true }

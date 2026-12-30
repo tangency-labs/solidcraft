@@ -49,6 +49,7 @@ pub mod corner_section;
 pub mod correlation;
 pub mod cover;
 pub mod curve_joins;
+pub mod curved;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;

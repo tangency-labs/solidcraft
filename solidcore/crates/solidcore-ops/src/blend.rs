@@ -7438,6 +7438,29 @@ fn blend_routes(
                         made,
                     });
                 }
+                match crate::attempts::run_opt("ops.blend.through_bore", || {
+                    bore_cone::chamfer_through_bore(
+                        body,
+                        order,
+                        edges,
+                        bore_cone::Sizes::Equal(*d),
+                        options.contract,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {}
+                }
             }
         }
     }
@@ -17111,7 +17134,17 @@ fn chamfer_sides_once(
     // any other failure of it leaves the chamfer to the executives, as on main (the body
     // untouched); a cancel, a spent budget or a change meanwhile stands
     match crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
-        bore_cone::chamfer_through_bore(body, order, edges, along, distance, second, contract)
+        bore_cone::chamfer_through_bore(
+            body,
+            order,
+            edges,
+            bore_cone::Sizes::Sides {
+                along,
+                distance,
+                second,
+            },
+            contract,
+        )
     }) {
         Ok(Some(_)) => return Ok(()),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
