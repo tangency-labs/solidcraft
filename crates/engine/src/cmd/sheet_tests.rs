@@ -12949,6 +12949,44 @@ fn a_perforation_cut_into_the_solid_has_its_holes_in_the_b_rep() {
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
 }
 
+/// #42640: Split Body leaves the perforation on the piece that keeps the name. The reply names another piece
+/// that has holes of it, as they no longer come off its volume; one without holes, or whose holes are cut
+/// into the solid, isn't named. Pieces and volumes are as before.
+#[test]
+fn split_body_names_the_piece_whose_perforation_holes_no_longer_count() {
+    for (cut, normal, x, moved, named) in [
+        ("annotate", [1, 0, 0], 40, 0, true),
+        ("annotate", [1, 0, 1], 40, 0, true),
+        ("annotate", [1, 0, 0], 40, 200, true),
+        ("annotate", [1, 0, 0], 1, 0, false),
+        ("model", [1, 0, 0], 40, 0, false),
+    ] {
+        let what = format!("{cut}, {normal:?} at {x}, moved by {moved}");
+        let mut s = Session::default();
+        outline_blank(&mut s, json!([[0, 0], [100, 0], [100, 60], [0, 60]]));
+        run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 20, "margin": 2, "cut": cut}));
+        let sheet = s.model.state().bodies[0].name.clone();
+        if moved != 0 {
+            run(&mut s, "solid.move", json!({"bodies": [sheet], "translate": [moved, 0, 0]}));
+        }
+        let split = json!({"body": sheet, "plane": {"origin": [x + moved, 0, 0], "normal": normal}, "name": "Halves"});
+        let reply = run(&mut s, "solid.split_body", split);
+        let warns = |warning: &str| {
+            warning.contains(&format!("the perforation holes on `{sheet} (1)` are no longer taken off the volume and mass, as only `{sheet}` keeps"))
+        };
+        assert_eq!(warns(reply["warning"].as_str().unwrap_or_default()), named, "{what}: {reply}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let piece = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == format!("{sheet} (1)")).unwrap();
+        if named && normal == [1, 0, 0] {
+            assert!(rel(piece["volume_mm3"].as_f64().unwrap(), 40.0 * 60.0 * 0.8) < 1e-9, "{what}: {piece}");
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let halves = reopened.doc.find_feature("Halves").unwrap().id;
+        let warning = reopened.model.result(halves).unwrap().warning.clone().unwrap_or_default();
+        assert_eq!(warns(&warning), named, "{what}, reopened: {warning}");
+    }
+}
+
 /// #732: a bend made through a perforation cut into the solid bends the holes it runs through; those stay in
 /// the flat pattern and the measure only, and the solid has the others. The volume is the same as with the
 /// field left in the flat pattern only.
