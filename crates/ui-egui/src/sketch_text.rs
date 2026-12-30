@@ -119,10 +119,15 @@ impl Tx {
     }
 }
 
-/// Whether the design can use `text` in field `i`: it has a value, positive for the height and the
-/// line spacing.
+/// Whether the text commands take `text` in field `i`: read as they read it (a bare number beside a
+/// parameter is in the design's unit), and within their limits.
 fn works(doc: &Document, i: usize, text: &str, kind: ValueKind) -> bool {
-    crate::length_input::eval(doc, text, kind).is_ok_and(|v| v.is_finite() && (v > 0.0 || !matches!(i, HEIGHT | LINE_SPACING)))
+    let text = doc.with_design_unit(text.trim(), kind);
+    Document::eval_as_features(&doc.evaluation_values(), &text, kind).is_ok_and(|v| match i {
+        HEIGHT => v > 1e-6 && v < 1e5,
+        LINE_SPACING => (0.05..=100.0).contains(&v),
+        _ => v.abs() <= 1e5,
+    })
 }
 
 /// The font and height of the text placed last (this session): the next one starts with them.
@@ -137,6 +142,13 @@ pub(crate) struct LastText {
 }
 
 impl LastText {
+    /// The text Apply kept, for the next one its waiting dialog places: a text placed in another
+    /// tab meanwhile doesn't count.
+    fn applied(k: &Tx) -> Self {
+        let ([_, _, height, ..], [_, _, height_expr, ..]) = (&k.original, &k.exprs);
+        LastText { font: k.font.clone(), height: *height, height_expr: height_expr.clone() }
+    }
+
     /// The fonts and heights to try in turn. The height's expression is left out where the design
     /// can't use it (its parameter was undone, or is another design's): the size in mm takes its
     /// place with nothing to report. The font can be gone (uninstalled, its file moved). The last
@@ -488,7 +500,10 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
-    let last = app.last_text.clone();
+    let last = match open.as_ref().map(|d| &d.kind) {
+        Some(Kind::Text(k)) => Some(LastText::applied(k)),
+        _ => app.last_text.clone(),
+    };
     let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], |last| last.choices(&app.session.doc));
     let mut placed = Err(String::new());
     let mut font = "";
@@ -540,7 +555,7 @@ pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
         let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
         k.values = fields(&original, &exprs, unit, scale);
         k.initial.clone_from(&k.values);
-        k.original = original;
+        (k.original, k.exprs) = (original, exprs);
         (k.text, k.font, k.color) = (text, font, color);
     }
     k.link.clear();
@@ -1842,10 +1857,12 @@ mod tests {
         h.app.run("parameters.add", json!({"name":"Width","expression":"12.7 mm"})).unwrap();
         h.app.run("document.units", json!({"units":"in"})).unwrap();
         h.app.last_text = Some(LastText { font: SECOND_FONT.into(), height: 11.7, height_expr: Some("Width - 1".into()) });
+        h.app.status = None;
         h.step(&json!({"start":"sketch.text"})).unwrap();
         h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
         h.frames(2);
         assert_eq!(looks(&h)[2], (PLACEHOLDER.to_string(), Some(SECOND_FONT.to_string()), 11.7));
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "the size is as it was, so no error is shown: {:?}", h.app.status);
 
         // A font that goes away after Apply does not come back with the dialog's other settings.
         h.step(&json!({"text":"B"})).unwrap();
@@ -1950,6 +1967,42 @@ mod tests {
         h.step(&json!({"click":{"sketch":[-5,5]}})).unwrap();
         h.frames(2);
         assert_eq!(tx(&h.app).values[HEIGHT], "Nope");
+        replace(&mut h, "dialog:Height", "5");
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app), "Done keeps it");
+        assert_eq!(looks(&h), [("3".to_string(), None, 4.0), ("3".to_string(), None, 5.0)]);
+    }
+
+    /// With nothing undone the next text's height follows the parameter too, read as the text
+    /// commands read it: `1 - W` in an inch design is in inches. A text placed in another tab while
+    /// the dialog waits changes nothing.
+    #[test]
+    fn a_height_that_still_works_after_apply_is_kept_in_an_inch_design() {
+        let (mut h, _) = text_tool();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"W","expression":"0.9 in"})).unwrap();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.step(&json!({"text":"12"})).unwrap();
+        replace(&mut h, "dialog:Height", "1 - W");
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app));
+        h.app.last_text = Some(LastText { font: "No Such Font 36875".into(), height: 9.0, height_expr: None });
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).values[HEIGHT], "1 - W");
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "no error is shown: {:?}", h.app.status);
+        h.step(&json!({"text":"3"})).unwrap();
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        let made = texts(&h);
+        assert!(
+            matches!(&made[1], LinkSource::Text { text, height, exprs, .. }
+                if text == "3" && (height - 2.54).abs() < 1e-9 && exprs.height.as_deref() == Some("1 - W")),
+            "{made:?}"
+        );
     }
 
     /// #36875: after Apply, Esc, Cancel or another tool ends the run: the dialog and the Text tool
