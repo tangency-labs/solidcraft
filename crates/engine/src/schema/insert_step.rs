@@ -233,7 +233,7 @@ pub struct InsertStepKeys {
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
     /// new annotation plane of each component whose bodies have some), as `file.export_step` with
-    /// `pmi: true` writes it. Default: false.
+    /// `pmi: true` writes it. Table records appear separately in the reply. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -335,13 +335,13 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             && !path.and_then(Value::as_str).is_some_and(crate::cmd::usable_path)
         {
             let only = json!({"path": path.cloned().unwrap_or(Value::Null)});
-            return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
+            return super::path_de::deserialize_value::<InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
         if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(whole("give either matrix or translate, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -473,6 +473,9 @@ pub struct StepInserted {
     /// Only for a STEP file that names alternatives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<StepRepresentation>,
+    /// AP242 Edition 4 work instructions, as file-local records for inspection only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<StepTask>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +483,41 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+}
+
+/// A supplied task, relationship, condition or target. References never denote design objects.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StepTask {
+    /// For STEP XML, the selected part file relative to the assembly. All references stay in that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Part 21 entity number within this file.
+    pub id: u64,
+    /// STEP entity type, including the distinction between concurrent and simultaneous groups.
+    pub kind: String,
+    /// Literal attributes, including relationship names and condition descriptions.
+    pub text: std::collections::BTreeMap<String, String>,
+    /// Named references, each with one entity number or the members of a SET in id order.
+    pub references: std::collections::BTreeMap<String, Vec<u64>>,
+    /// For links in cycles: `loop_return` leaving a loop element, or `unmarked` for a cycle without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    /// Missing and unsupported references or invalid records. Conditions are never evaluated.
+    pub issues: Vec<String>,
+}
+
+impl StepTask {
+    pub(crate) fn from_record(record: &solidcraft_kernel::api::import::StepTaskRecord, source_file: Option<&str>) -> Self {
+        Self {
+            source_file: source_file.map(str::to_owned),
+            id: record.id,
+            kind: record.kind.clone(),
+            text: record.text.clone(),
+            references: record.references.clone(),
+            cycle: record.cycle.clone(),
+            issues: record.issues.clone(),
+        }
+    }
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
@@ -496,9 +534,86 @@ pub struct PmiRead {
     pub datums: usize,
     /// Feature control frames added.
     pub tolerances: usize,
+    /// Source records of STEP tables, without applying defaults or adding annotations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_sources: Vec<PmiTableSource>,
     /// Each datum, tolerance or dimension of the file not brought in, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,
+}
+
+/// One instance of the source file. IDs are local to this file, not model IDs.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PmiTableSource {
+    /// STEP instance number.
+    pub id: u64,
+    /// Long STEP entity name.
+    pub kind: String,
+    /// Name of the item, representation or relationship.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Description of a text item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// True for a list, false for a set. Absent when unknown or inapplicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordered: Option<bool>,
+    /// A value in its source unit, never an effective tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<PmiTableMeasure>,
+    /// Outgoing references, preserving the slots of missing members.
+    pub links: Vec<PmiTableLink>,
+    /// Source records here that explicitly refer to this one. Empty without a known association.
+    pub referenced_by: Vec<u64>,
+    /// Why the instance itself is incomplete or ambiguous.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// One link. A target outside the table records may name a dimension, unit, view or shape.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PmiTableLink {
+    /// Role within its owner, such as row, cell, dimension or range.
+    pub role: String,
+    /// File instance number when the slot contains a reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
+    /// Why this reference is unresolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A measure in the original file, with its own unit.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PmiTableMeasure {
+    /// Type of the measure.
+    pub quantity: String,
+    /// Number before unit conversion.
+    pub value: f64,
+    /// Source record of the unit.
+    pub unit_id: u64,
+    /// Stated unit name or SI prefix and base.
+    pub unit: String,
+}
+
+impl From<solidcraft_kernel::TableSource> for PmiTableSource {
+    fn from(record: solidcraft_kernel::TableSource) -> Self {
+        Self {
+            id: record.id,
+            kind: record.kind.to_owned(),
+            name: record.name,
+            text: record.text,
+            ordered: record.ordered,
+            measure: record.measure.map(|m| PmiTableMeasure { quantity: m.quantity, value: m.value, unit_id: m.unit_id, unit: m.unit }),
+            links: record
+                .links
+                .into_iter()
+                .map(|link| PmiTableLink { role: link.role.to_owned(), target: link.target, problem: link.problem.map(str::to_owned) })
+                .collect(),
+            referenced_by: record.referenced_by,
+            problem: record.problem.map(str::to_owned),
+        }
+    }
 }
 
 /// The STEP header fields a split writes into the top-level `.sc` as `step.import`.

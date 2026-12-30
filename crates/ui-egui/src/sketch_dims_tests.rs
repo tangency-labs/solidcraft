@@ -327,6 +327,37 @@ fn rounded_rectangle_takes_typed_width_height_and_radius() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
 }
 
+/// #43711: in an inch design the Radius box of a Rounded Rectangle makes the size its preview shows,
+/// typed as `0.25` or as `1/4`. The command reads both in millimetres, so the box sends the unit.
+#[test]
+fn a_rounded_rectangles_radius_box_makes_the_inches_its_preview_shows() {
+    use solidcraft_engine::sketch::CurveKind;
+    for text in ["0.25", "1/4", "(1 + 1) / 8", "6.35 mm"] {
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.step(&json!({"start": "sketch.rectangle.rounded"})).unwrap();
+        h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+        h.step(&json!({"move": {"world": [60, 40, 0]}})).unwrap();
+        type_value(&mut h, "3");
+        tab(&mut h, false);
+        type_value(&mut h, "2");
+        tab(&mut h, false);
+        type_value(&mut h, text);
+        let shown = crate::sketch_dims::locked_value(&h.app, h.app.tool.as_ref().unwrap(), "Radius").unwrap();
+        assert!((shown - 6.35).abs() < 1e-9, "{text}: the preview's radius is {shown}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let arcs: Vec<f64> = sketch
+            .curves
+            .iter()
+            .filter_map(|c| if let CurveKind::Arc { c, a, .. } = c.kind { Some(sketch.points[c].pos.dist(sketch.points[a].pos)) } else { None })
+            .collect();
+        assert!(arcs.len() == 4 && arcs.iter().all(|r| (r - 6.35).abs() < 1e-6), "{text}: {arcs:?}, {:?}", h.app.status);
+    }
+}
+
 /// Without a typed radius the corners get a fifth of the shorter side.
 #[test]
 fn rounded_rectangle_clicks_use_a_default_radius() {
