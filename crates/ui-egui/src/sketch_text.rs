@@ -137,15 +137,17 @@ pub(crate) struct LastText {
 }
 
 impl LastText {
-    /// The fonts and heights to try in turn: another design may not know the parameter behind the
-    /// height, or read it as no height at all, and the font can be gone (uninstalled, its file
-    /// moved). The last one, the built-in font at the size in mm, always works.
-    fn choices(&self) -> Vec<(&str, Value)> {
+    /// The fonts and heights to try in turn. The height's expression is left out where the design
+    /// can't use it (its parameter was undone, or is another design's): the size in mm takes its
+    /// place with nothing to report. The font can be gone (uninstalled, its file moved). The last
+    /// one, the built-in font at the size in mm, always works.
+    fn choices(&self, doc: &Document) -> Vec<(&str, Value)> {
         let mut fonts = vec![self.font.as_str()];
         if !self.font.is_empty() {
             fonts.push("");
         }
-        let heights: Vec<Value> = self.height_expr.iter().map(|e| json!(e)).chain([json!(self.height)]).collect();
+        let heights: Vec<Value> =
+            self.height_expr.iter().filter(|e| works(doc, HEIGHT, e, ValueKind::Length)).map(|e| json!(e)).chain([json!(self.height)]).collect();
         fonts.into_iter().flat_map(|font| heights.iter().map(move |height| (font, height.clone()))).collect()
     }
 }
@@ -487,10 +489,10 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let open = if waiting(app) { app.dialog.take() } else { None };
     let last = app.last_text.clone();
-    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], LastText::choices);
+    let choices = last.as_ref().map_or_else(|| vec![("", json!(height))], |last| last.choices(&app.session.doc));
     let mut placed = Err(String::new());
     let mut font = "";
-    // A refusal on the way stays in the status line: it says why the font or height is another.
+    // A refusal on the way stays in the status line: it says why the font is another.
     for (name, height) in choices {
         font = name;
         placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height, "font": name}));
@@ -1926,6 +1928,7 @@ mod tests {
         h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
         h.frames(2);
         assert_eq!(tx(&h.app).values[HEIGHT..=LINE_SPACING], ["4 mm", "30 deg", "1 mm", "1.5"]);
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "no error is shown: {:?}", h.app.status);
         h.step(&json!({"text":"3"})).unwrap();
         h.frames(2);
         let check = |h: &Harness| match texts(h).as_slice() {
