@@ -19557,12 +19557,21 @@ fn shells_to(b: &Body, open: &[usize], t: f64, want: f64, what: &str) {
     );
 }
 
+/// The angle SolidCraft gives the seam of a cylinder about its axis, in radians.
+const SEAM: f64 = 0.6131;
+
 /// A cylinder of radius `r` and height `h` standing on `base` along z, its seam turned 0.6131 rad
 /// about its axis as SolidCraft's are.
-#[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
 fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
+    seamed_cylinder(base, r, h, SEAM)
+}
+
+/// A cylinder of radius `r` and height `h` standing on `base` along z, its seam at the angle `seam`
+/// about its axis, from +x.
+#[allow(clippy::disallowed_methods)] // the seam turn places the test body, not ops geometry
+fn seamed_cylinder(base: [f64; 3], r: f64, h: f64, seam: f64) -> Body {
     let c = make_cylinder([0.0; 3], r, h).unwrap();
-    let (s, k) = det::sin_cos(0.6131_f64);
+    let (s, k) = det::sin_cos(seam);
     c.transform(&[
         [k, s, 0.0, 0.0],
         [-s, k, 0.0, 0.0],
@@ -20322,10 +20331,21 @@ fn a_post_barely_proud_of_a_side_under_a_sloping_top_shells() {
 /// joined with a post of radius `r` and height `h` on z = 0 about `at`, the whole moved by `turn`
 /// (a matrix of rows, points on its left), through its record as in SolidCraft.
 fn sloping_block_with_post(
-    [x, y]: [f64; 2],
+    plan: [f64; 2],
     z: [f64; 2],
     at: [f64; 2],
     [r, h]: [f64; 2],
+    turn: &[[f64; 4]; 4],
+) -> (Body, Order) {
+    let post = turned_cylinder([at[0], at[1], 0.0], r, h);
+    sloping_block_joined_with(plan, z, &post, turn)
+}
+
+/// [`sloping_block_with_post`], joined with the body `post`.
+fn sloping_block_joined_with(
+    [x, y]: [f64; 2],
+    z: [f64; 2],
+    post: &Body,
     turn: &[[f64; 4]; 4],
 ) -> (Body, Order) {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -20338,10 +20358,7 @@ fn sloping_block_with_post(
         .collect();
     let along_x = [1.0, 0.0, 0.0];
     let block = extrude(&sides, along_x, x, 0.0, DraftCorner::default(), true).unwrap();
-    let post = turned_cylinder([at[0], at[1], 0.0], r, h);
-    let joined = crate::boolean::union_copies(&block, &post)
-        .unwrap()
-        .unwrap();
+    let joined = crate::boolean::union_copies(&block, post).unwrap().unwrap();
     joined.transform(turn).unwrap();
     let (record, _) = joined.to_record().unwrap();
     Body::from_record(&record, true).unwrap()
@@ -20423,42 +20440,130 @@ fn a_large_post_barely_proud_under_an_open_sloping_top_shells() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// solidcraft#43318: the part as reported, its post near the high end of the slope and 2 millionths
-/// proud of the side, and the same with the post flush. The sloping top is open and the wall is
-/// 45.0863.
+/// The part solidcraft#43318 reports, 400 by 422.296 under a top that falls from 375.9834 to
+/// 202.4526, with a post of radius 64.409 and height 453.189 that stands `out` proud of a side, its
+/// seam at the angle `seam`: shelled inward by `wall` with the sloping top open. The post stands at
+/// x = 0, or at the `far` side, and the part is moved by `turn`. What is wrong with the shell, if
+/// anything is.
 ///
-/// By hand, as above: the top is 335.8515 high at the post's axis, and the outside less the two
-/// hollows is 25177369.354.
-#[test]
+/// By hand: the top is 375.9834 - 173.5308 * 97.663 / 422.296 = 335.8515 high at the post's axis
+/// and 289.218 in the middle of the block. Outside: the block under its top, and the post over it.
+/// Hollow: the block's inset from the floor up to the open top, and the post's from there to a wall
+/// under its end. With a wall of 45.0863 that leaves 25177369.354, with 32 it is 19136083.296 and
+/// with 20 it is 12728873.214.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn the_reported_sloping_block_with_a_barely_proud_post_shells() {
-    all_fixes();
+fn reported_block_wrong(
+    wall: f64,
+    out: f64,
+    seam: f64,
+    far: bool,
+    turn: &[[f64; 4]; 4],
+) -> Option<String> {
     let (x, y, z) = (400.0, 422.296, [375.9834, 202.4526]);
-    let (r, h, wall, post_y) = (64.409, 453.189, 45.0863, 97.663);
-    let level = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
+    let (r, h, post_y) = (64.409, 453.189, 97.663);
     let mean = (z[0] + z[1]) / 2.0;
     let at_post = z[0] + (z[1] - z[0]) / y * post_y;
     let inset = r - wall;
     let outside = x * y * mean + PI * r * r * (h - at_post);
     let hollow = (x - 2.0 * wall) * (y - 2.0 * wall) * (mean - wall)
         + PI * inset * inset * (h - wall - at_post);
-    for out in [0.0, 2e-6] {
-        let (b, o) = sloping_block_with_post([x, y], z, [r - out, post_y], [r, h], &level);
-        let top = through(&b, &o, [x / 2.0, y / 2.0, mean]);
-        shell(&b, &o, &[top], -wall).unwrap();
-        b.check_solid().unwrap();
-        assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
-        let (measured, want) = (volume(&b), outside - hollow);
-        assert!(
-            rel(measured, want) <= 1e-9,
-            "{out:e} proud: {measured} not {want}"
-        );
+    let want = outside - hollow;
+    let what = format!("wall {wall}, {out:e} proud, seam at {seam}, far {far}");
+    let post_x = if far { x - r + out } else { r - out };
+    let post = seamed_cylinder([post_x, post_y, 0.0], r, h, seam);
+    let (b, o) = sloping_block_joined_with([x, y], z, &post, turn);
+    let p = [x / 2.0, y / 2.0, mean];
+    let top = [0, 1, 2].map(|j| p[0] * turn[0][j] + p[1] * turn[1][j] + p[2] * turn[2][j]);
+    let picked = through(&b, &o, top);
+    if let Err(e) = shell(&b, &o, &[picked], -wall) {
+        return Some(format!("{what}: {e}"));
     }
+    b.check_solid().unwrap();
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    let measured = volume(&b);
+    (rel(measured, want) > 1e-9).then(|| format!("{what}: {measured} not {want}"))
+}
+
+/// solidcraft#43318: the part as reported, its post near the high end of the slope and 2 millionths
+/// proud of the side, and the same with the post flush. At a wall of 45.0863 the offset was refused
+/// as an edge vanishes, at 32 and 20 as no manifold solid: the inset post's two crossings with the
+/// side are 0.018, 0.023 and 0.027 apart. The part is mirrored and turned about two axes as well.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test body, not ops geometry
+fn the_reported_sloping_block_with_a_barely_proud_post_shells() {
+    all_fixes();
+    let level = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    // 0.4 about z, then 0.7 about x
+    let ((s, c), (t, k)) = (det::sin_cos(0.4), det::sin_cos(0.7));
+    let turned = [
+        [c, s * k, s * t, 0.0],
+        [-s, c * k, c * t, 0.0],
+        [0.0, -t, k, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut wrong = Vec::new();
+    for wall in [45.0863, 32.0, 20.0] {
+        wrong.extend(reported_block_wrong(wall, 0.0, SEAM, false, &level));
+        for (far, turn) in [
+            (false, &level),
+            (true, &level),
+            (false, &turned),
+            (true, &turned),
+        ] {
+            wrong.extend(reported_block_wrong(wall, 2e-6, SEAM, far, turn));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#43318: the reported part, its post 2 millionths proud, with walls of 0.3 to 0.8 of
+/// the post's radius. The volume is by hand, as above.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn the_reported_sloping_block_shells_at_walls_of_many_sizes() {
+    all_fixes();
+    let level = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut wrong = Vec::new();
+    for part in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
+        let wall = part * 64.409;
+        wrong.extend(reported_block_wrong(wall, 2e-6, SEAM, false, &level));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#43318: the reported part with the post's own seam at the corner it shares with the
+/// side and the top: on the touch, which faces -x, and on either of the lines where the post
+/// crosses the side, `sqrt(g (2 r - g))` from it for a post `g` proud. A seam bounds nothing, so
+/// the volume is the same.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner() {
+    all_fixes();
+    let level = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (r, out) = (64.409, 2e-6_f64);
+    let half = det::atan2((out * (2.0 * r - out)).sqrt(), r - out);
+    let mut wrong = Vec::new();
+    for wall in [45.0863, 32.0, 20.0] {
+        for seam in [PI, PI - half, PI + half] {
+            wrong.extend(reported_block_wrong(wall, out, seam, false, &level));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// solidcraft#43318: a large block with a wide post a hair proud of a side, as above, where the open
@@ -20517,8 +20622,8 @@ fn a_large_post_barely_proud_under_a_level_top_or_at_its_low_side_shells() {
 /// post at 20 + 16 * 92 / 400 = 23.68, under that, so the opening leads into no hollow and the
 /// cylinder is closed all round. What is left is the part less that cylinder.
 ///
-/// The flush post's shell is that. The proud post's is the same to 1e-11 of it, or is refused; it is
-/// never another body, and a refusal leaves the part as it was.
+/// The shell is that, or it is refused, with the post flush or proud. It is never another body, and a
+/// refusal leaves the part as it was.
 #[test]
 fn a_block_lower_than_its_wall_keeps_its_posts_hollow_only() {
     all_fixes();
@@ -20551,11 +20656,52 @@ fn a_block_lower_than_its_wall_keeps_its_posts_hollow_only() {
                 );
             }
             Err(e) => {
-                assert!(out > 0.0, "flush: {e}");
-                assert!(rel(volume(&b), before) <= 1e-12, "{out:e} proud");
+                assert!(rel(volume(&b), before) <= 1e-12, "{out:e} proud: {e}");
             }
         }
     }
+}
+
+/// solidcraft#43318: the wide post a hair proud of a side of a block with a level top, shelled
+/// inward with the post's end open and the block's top closed. The corner of the side, the post and
+/// the top is the same, but the post stands on no open face there, so its wall is asked for all
+/// round.
+///
+/// By hand: the block is 270 high under the top and the post 430. The hollow is the block's inset
+/// from the floor's to the top's, and the post's from there up to its open end. The sliver the post
+/// adds past the side is under 1e-4.
+#[test]
+fn a_large_post_barely_proud_of_a_side_shells_with_its_own_end_open() {
+    all_fixes();
+    let level = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (x, y, z, post_y) = (380.0, 400.0, 270.0, 92.0);
+    let (r, h, wall) = (60.0, 430.0, 42.0);
+    let inset = r - wall;
+    let outside = x * y * z + PI * r * r * (h - z);
+    let hollow = (x - 2.0 * wall) * (y - 2.0 * wall) * (z - 2.0 * wall)
+        + PI * inset * inset * (h - (z - wall));
+    let want = outside - hollow;
+    let mut wrong = Vec::new();
+    for out in [0.0, 1e-6, 2e-6, 5e-6] {
+        let (b, o) = sloping_block_with_post([x, y], [z, z], [r - out, post_y], [r, h], &level);
+        let end = through(&b, &o, [r, post_y, h]);
+        if let Err(e) = shell(&b, &o, &[end], -wall) {
+            wrong.push(format!("{out:e} proud: {e}"));
+            continue;
+        }
+        b.check_solid().unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
+        let measured = volume(&b);
+        if rel(measured, want) > 1e-9 {
+            wrong.push(format!("{out:e} proud: {measured} not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about

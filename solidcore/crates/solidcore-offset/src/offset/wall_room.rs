@@ -1028,6 +1028,70 @@ pub(crate) fn wall_kept(
     Ok(true)
 }
 
+/// (not upstream, solidcraft#43318) Whether the hollow of the inward shell `made` of the solid `b`
+/// comes nowhere nearer than `wall` to the face `post` on `post`'s own side of `openings`, the
+/// planes (a point and the normal, either way) of the open faces it stands on.
+///
+/// A hollow opens over the whole of an open face, so under a post that stands on one it ends at
+/// the post's foot, where [`wall_kept`] finds no wall at all. On the post's side of that plane
+/// only the post itself has a hollow, and there its wall is as thick as any other. Tested at the
+/// points [`wall_kept`] tests from the hollow's side. `false` where they cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn post_wall_kept(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    post: FaceId,
+    openings: &[(Point3, Vec3)],
+    wall: f64,
+) -> Result<bool> {
+    let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    if !walls.add(k, b, post)? {
+        return Ok(false);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let stands = match calculate_an_internal_point(k, &mut read, post) {
+        Ok(p) => p,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        let inside = match calculate_an_internal_point(k, &mut result, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            continue;
+        }
+        let mut points = edge_points(k, made, f)?;
+        points.push(inside);
+        for p in points {
+            let beside = openings.iter().all(|&(at, n)| {
+                let side = (stands - at).dot(n);
+                (p - at).dot(n) * side.signum() > on
+            });
+            if beside && !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The sine of the turn up to which [`square_rims`] takes a wall as running smoothly into an open
 /// face, 0.1 degrees.
 const SMOOTH_RIM: f64 = 1.745e-3;
@@ -2686,6 +2750,46 @@ mod tests {
         let g = gap_of(1.0, 1.0);
         assert!(g > 0.0, "{g}");
         assert_eq!(gap_of(1.0, 2.0), 0.0);
+    }
+
+    /// solidcraft#43318: a post of radius 8 through the top of a block, z = 20, up to z = 50. The top
+    /// is open, and half of the block under the post is hollow up to it, with a wall of 2. The
+    /// post's own hollow of radius 6 leaves 8 - 6 = 2 all round; moved 1 aside it leaves 8 - 7 = 1 on
+    /// that side. Under the post the hollow ends at its foot in both, which is no thin wall. Which
+    /// way the plane's normal points makes no difference.
+    #[test]
+    fn a_posts_wall_is_measured_on_its_own_side_of_the_opening() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let part = |k: &mut Kernel| {
+            let block = create_box(k, Point3::ZERO, 40.0, 40.0, 20.0).unwrap();
+            let post = create_cylinder(k, Point3::new(20.0, 20.0, 10.0), 8.0, 40.0).unwrap();
+            boolean_union(k, block, post).unwrap()
+        };
+        let b = part(&mut k);
+        let post = brep_p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let bx = face_bounding_box(&k, &b, f, true).unwrap();
+                (bx.min().z - 20.0).abs() < 1e-6 && (bx.max().z - 50.0).abs() < 1e-6
+            })
+            .unwrap();
+        for (aside, kept) in [(0.0, true), (1.0, false)] {
+            let source = part(&mut k);
+            let under = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 18.0, 36.0, 18.0).unwrap();
+            let bore =
+                create_cylinder(&mut k, Point3::new(20.0 + aside, 20.0, 10.0), 6.0, 38.0).unwrap();
+            let hollow = boolean_union(&mut k, under, bore).unwrap();
+            let made = boolean_difference(&mut k, source, hollow).unwrap();
+            for n in [Vec3::Z, -Vec3::Z] {
+                let top = [(Point3::new(0.0, 0.0, 20.0), n)];
+                let found = post_wall_kept(&mut k, &b, &made, post, &top, 2.0).unwrap();
+                assert_eq!(found, kept, "{aside} aside, {n:?}");
+            }
+        }
     }
 
     /// #41650: a raised pad on a plate moved down level with the plate when a hole goes through

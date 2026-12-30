@@ -216,7 +216,9 @@ pub struct SeamNotTurned {
 }
 
 /// The seam turns of one shell that failed (module docs). Each such face is the same point
-/// set as it would have been, so the shell stands; the causes are kept here.
+/// set as it would have been, so the shell stands; the causes are kept here. The seam of a post a
+/// hair proud of a side, turned out of their corner (`dip_corners`), is meant to stay turned and is
+/// none of these.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SeamReport {
     /// Faces of the input whose seam was not turned clear of their holes: each kept its
