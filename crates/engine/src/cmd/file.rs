@@ -3472,12 +3472,17 @@ fn opened_design(
     } else {
         Vec::new()
     };
-    // A saved model another build computed: a body the rebuild changed is kept as it was saved.
-    let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+    // Both on the kernel of the design just opened: the command runs on that of the design it
+    // replaced.
+    let runs_on = s.doc.runs_on.clone();
+    let (kept, kernel) = runs_on.run(|| {
+        // A saved model another build computed: a body the rebuild changed is kept as it was saved.
+        let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+        // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It
+        // opens all the same.
+        (kept, solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model))
+    });
     let as_saved = kept.is_empty();
-    // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
-    // all the same.
-    let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the

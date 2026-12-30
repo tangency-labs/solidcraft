@@ -2989,6 +2989,11 @@ impl Body {
 
     /// The face of `self` nearest `p` and its exact distance, or `None` for a mesh body or empty body.
     pub fn nearest_face(&self, p: Vec3) -> Option<(f64, usize)> {
+        self.nearest_face_or_why(p).ok().flatten()
+    }
+
+    /// [`Body::nearest_face`], with the kernel's error where the measuring failed or was stopped.
+    pub(crate) fn nearest_face_or_why(&self, p: Vec3) -> Result<Option<(f64, usize)>> {
         // asked at a growing reach: the kernel answers every face within the reach (and skips
         // the faces whose box lies past it), so a nearest one within it is the nearest of all;
         // the full reach of a single ask measured every face exactly (#24180 W6: most of a
@@ -2996,16 +3001,13 @@ impl Body {
         let reaches = nearest_reaches(self.size());
         let last = reaches.len().saturating_sub(1);
         for (k, reach) in reaches.into_iter().enumerate() {
-            match self.nearest_face_query(p, reach) {
+            match self.nearest_face_query(p, reach)? {
                 // at the full reach, whatever is answered (as a single ask at it gave)
-                Ok(Some((d, f))) if d <= reach || k == last => return Some((d, f)),
-                Ok(Some(_)) => {}
-                Ok(None) if k == last => return None,
-                Ok(None) => {}
-                Err(_) => return None,
+                Some((d, f)) if d <= reach || k == last => return Ok(Some((d, f))),
+                _ => {}
             }
         }
-        None
+        Ok(None)
     }
 
     /// [`Body::nearest_face`]'s distance for each of `points`, in one kernel pass a reach that
