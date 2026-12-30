@@ -3508,6 +3508,7 @@ impl<'target> FilletSession<'target> {
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
         let split_ends_at_notches = self.executive.split_ends_at_notches;
+        let ends_on_one_face = self.executive.ends_on_one_face;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3723,6 +3724,8 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                // (#44195) every End on its end face alone, as the session's caller asked
+                corner.ends_on_one_face = ends_on_one_face;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -4722,6 +4725,26 @@ impl<'target> FilletSession<'target> {
         self.executive.split_ends_at_notches = split;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#44195): whether every Nx1 End stays on its end face
+    /// alone. Off (the default): one whose contact line runs past that face onto the face it runs
+    /// on into smoothly is built across both, where the closed form proves it. A caller turns it
+    /// on to build again a blend that had such an End ([`Self::ends_across_faces`]) and was
+    /// refused, so that what built before those Ends still builds. Set it before
+    /// [`Self::create_corners`], which reads it.
+    pub fn set_ends_on_one_face(&mut self, one: bool) {
+        self.executive.ends_on_one_face = one;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#44195): whether an End of the blend lies across its
+    /// end face and the next one, as [`Self::create_corners`] decided it.
+    #[must_use]
+    pub fn ends_across_faces(&self) -> bool {
+        self.objects
+            .corners
+            .iter()
+            .any(|corner| corner.across_faces.is_some())
+    }
+
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
     /// is `factor` times the one worked out from their edges (1, the default). A caller sets
     /// more to build again a blend whose pieces missed each other at a corner by little more
@@ -5513,7 +5536,8 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 Vec::new()
             };
             // Not the fork's (#44195): an End across its end face and the next one has no part in
-            // a cliff overflow's trim, and is refused there
+            // a cliff overflow's trim, and is refused there; the caller builds the blend again
+            // with the End on its end face alone (`FilletSession::ends_across_faces`)
             if cliff_overflow && corner.across_faces.is_some() {
                 return Err(end_running_on_past_end_face(
                     k,

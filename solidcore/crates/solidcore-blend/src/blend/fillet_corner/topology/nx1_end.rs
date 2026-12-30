@@ -2593,7 +2593,8 @@ impl FilletCorner {
         if self.across_faces.take().is_some() {
             self.seam_cap = None;
         }
-        let may_cross = seam.is_none()
+        let may_cross = !self.ends_on_one_face
+            && seam.is_none()
             && mixed
             && total == 3
             && !self.roll_over
