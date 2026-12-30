@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 use solidcraft_doc::face_anchor::KeptFace;
-use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
+use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody, ModelState};
 
 use super::CommandSpec;
 use super::open_saved_model::{REMOVE_OTHERS, difference, lies_in, same_faces};
@@ -115,6 +115,8 @@ struct Hidden {
     bodies: Vec<ModelBody>,
     /// Every body they build and every body of the finished model, by name.
     names: BTreeSet<String>,
+    /// The pieces they split off a body, in the order they are built.
+    pieces: Vec<Piece>,
     /// The body is what they build, not a stand-in for a result the file left out.
     known: bool,
 }
@@ -146,6 +148,40 @@ pub(crate) struct Watch {
     /// The saved faces matched by place for a save.
     #[cfg(test)]
     pub(super) matched: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A piece split off a body in the features before a kept one.
+#[derive(Clone, Debug)]
+struct Piece {
+    feature: u64,
+    from: String,
+    /// It is a body of its own: the Remove feature does not list it.
+    stands: bool,
+}
+
+impl Hidden {
+    /// Whether the body `b` of `state` was there at the last look: under its name or, for a piece
+    /// that stood on its own and has another name since, by its place among the pieces its feature
+    /// splits off the same body, which is what a piece nobody named is called by (#44280).
+    fn had(&self, b: &ModelBody, state: &ModelState) -> bool {
+        if self.names.contains(&b.name) {
+            return true;
+        }
+        let Some(from) = b.split_from.as_deref() else { return false };
+        let mut now = state.bodies.iter().filter(|p| p.feature == b.feature && p.split_from.as_deref() == Some(from));
+        let Some(at) = now.position(|p| p.name == b.name) else { return false };
+        let was = self.pieces.iter().filter(|p| p.feature == b.feature && p.from == from).nth(at);
+        was.is_some_and(|p| p.stands)
+    }
+}
+
+/// The pieces split off a body in `state`, of which the Remove feature takes those `listed`.
+fn pieces_of(state: &ModelState, listed: &[&str]) -> Vec<Piece> {
+    let piece = |b: &ModelBody| {
+        let stands = !listed.contains(&b.name.as_str());
+        Some(Piece { feature: b.feature, from: b.split_from.clone()?, stands })
+    };
+    state.bodies.iter().filter_map(piece).collect()
 }
 
 /// A body and the names of its faces.
@@ -348,7 +384,7 @@ impl Session {
             }
             loop {
                 let split = state.bodies.iter().find(|b| {
-                    !seen.names.contains(&b.name)
+                    !seen.had(b, &state)
                         && !now.iter().any(|n| n.0 == b.name)
                         && b.split_from.as_ref().is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
                         && !stands(b)
@@ -549,6 +585,7 @@ impl Session {
             let known = !earlier.iter().rev().find(|r| !r.skipped).is_some_and(|r| r.is_unkept());
             let now = Hidden {
                 inputs,
+                pieces: pieces_of(&state, &listed),
                 bodies: listed.into_iter().filter_map(|name| state.body(name)).cloned().collect(),
                 names: state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).collect(),
                 known,
