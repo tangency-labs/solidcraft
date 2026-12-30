@@ -892,6 +892,62 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
 }
 
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
+/// #36554: a plane set back, laid on another face or tilted takes what is on it along, and no
+/// dimension on it changes its value unasked.
+#[test]
+fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_change() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [10, -10]}))["id"].clone();
+    let texts = |s: &mut Session| -> Vec<String> {
+        let list = run(s, "annotation.list", json!({"kind": "dimension"}));
+        list["items"].as_array().unwrap().iter().map(|i| i["text"].as_str().unwrap().to_owned()).collect()
+    };
+    let edit = |s: &mut Session, set: Value| run(s, "annotation.plane.edit", json!({"plane": plane, "set": set}))["changed"].clone();
+    let at = |s: &Session| s.doc.annotations.planes[0].datums[0].at;
+    let values = ["80", "\u{2300}12"];
+
+    // With only a datum on it, it can be tilted: the box goes to the nearest place there.
+    assert_eq!(edit(&mut s, json!({"on": {"view": "right"}})), json!(["on"]));
+    assert_eq!(s.doc.annotations.planes[0].datums[0].id, datum.as_u64().unwrap());
+    assert!((at(&s)[0]).abs() < 1e-9 && (at(&s)[1] + 10.0).abs() < 1e-9, "{:?}", at(&s));
+    s.undo().unwrap();
+    assert_eq!(at(&s), [10.0, -10.0]);
+
+    let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [80, 0, 0], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": "horizontal", "text_at": [40, -20]}));
+    let rim = json!([{"edge": [46, 0, 15], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 40]}));
+    run(&mut s, "view.save", json!({"name": "Front", "camera": {"target": [40, 20, 15], "yaw": 0.4, "pitch": 0.3, "distance": 200}, "pmi": "shown"}));
+    let (before, views) = (s.doc.annotations.clone(), s.doc.named_views.clone());
+    assert_eq!(texts(&mut s), values);
+
+    // Set back by 20 mm, then on the front face, which keeps the 20 mm: the same values, views and places.
+    let steps = s.undo.len();
+    let tried = run(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"offset_mm": 20}, "dry_run": true}));
+    assert_eq!((tried["changed"].clone(), s.undo.len(), &s.doc.annotations), (json!(["on"]), steps, &before));
+    assert_eq!(edit(&mut s, json!({"offset_mm": 20})), json!(["on"]));
+    assert_eq!((texts(&mut s), at(&s), s.undo.len()), (values.map(String::from).to_vec(), [10.0, -10.0], steps + 1));
+    assert_eq!(super::annotation::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
+    assert_eq!(edit(&mut s, json!({"on": {"face": [10, 0, 25]}})), json!(["on"]));
+    assert_eq!(super::annotation::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
+    assert_eq!(texts(&mut s), values);
+    assert_eq!(s.doc.named_views, views);
+    s.undo().unwrap();
+    assert_eq!(edit(&mut s, json!({"offset_mm": 0})), json!(["on"]));
+    assert_eq!(s.doc.annotations.planes[0].on, before.planes[0].on);
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(s.doc.annotations, before);
+
+    // From the right the plane sees no width, and the hole's rim edge on: refused, both named.
+    let why = refused(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"on": {"view": "right"}, "name": "Side"}}));
+    assert!(why.contains("80") && why.contains("\u{2300}12"), "{why}");
+    assert_eq!(s.doc.annotations, before);
+    assert!(refused(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"offset_mm": 1e300}})).contains("offset_mm"));
+    assert_eq!(edit(&mut s, json!({"offset_mm": 0})), json!([]));
+}
+
 #[test]
 fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
     let mut s = model_fixture();

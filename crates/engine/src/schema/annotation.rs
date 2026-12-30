@@ -44,6 +44,10 @@ pub struct PlaneAddParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneSet {
+    /// What it lies on now, as `annotation.plane.add` takes it.
+    pub on: Option<PlaneOnParam>,
+    /// How far along its normal from what it lies on, in mm (default: as far as it is).
+    pub offset_mm: Option<f64>,
     pub name: Option<String>,
     /// Kept but not drawn.
     pub hidden: Option<bool>,
@@ -56,6 +60,9 @@ pub struct PlaneSet {
 pub struct PlaneEditParams {
     pub plane: u64,
     pub set: PlaneSet,
+    /// Check and answer without changing it.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// One annotation plane by id.

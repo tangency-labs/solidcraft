@@ -2105,7 +2105,8 @@ fn a_named_view_lists_its_pmi_and_delete_takes_it_out_of_the_view() {
     let items = json!([{"kind": "datum", "id": a}, {"kind": "datum", "id": b}]);
     h.app.run("view.save", json!({"name": "Hole", "camera": camera, "pmi": items})).unwrap();
     // Only the rows under the views carry these names.
-    crate::browser::toggle_fold(&mut h.app, "c0/annotations", crate::browser::rows_start_open(&h.app));
+    let open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle_fold(&mut h.app, "c0/annotations", open);
     h.app.tree.open_row("namedviews");
     h.app.tree.expanded.insert("namedviews".into());
     h.frames(3);

@@ -20,8 +20,9 @@ use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
 use solidcraft_doc::{Document, PlaneRef};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
-use solidcraft_kernel::api::record::{Plane, Vec3};
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use super::CommandSpec;
 use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdict, judge};
@@ -77,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
+        .params("plane: id; set: {on? as annotation.plane.add, offset_mm? along its normal (default: as far as it is), name?, hidden?}; dry_run? → what changed. All on the plane goes with it and keeps its ids. Refused, naming them, when a dimension on it would read another value there, as when the plane is tilted. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
@@ -147,40 +148,71 @@ pub fn view_plane(view: &str) -> Option<Plane> {
     view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
+/// `offset_mm` as a plane can keep it.
+fn check_offset(offset_mm: f64, cmd: &str) -> Result<()> {
+    if !offset_mm.is_finite() || offset_mm.abs() > solidcraft_doc::format::MAX_REAL {
+        return Err(bad(cmd, "`offset_mm` must be a finite distance"));
+    }
+    Ok(())
+}
+
+/// `base` moved `offset_mm` along its normal, as [`PlaneSource::Plane`] keeps it.
+fn offset_plane(base: PlaneRef, offset_mm: f64) -> PlaneSource {
+    let plane = if offset_mm == 0.0 { base } else { PlaneRef::Offset { base: Box::new(base), distance: Expr::new(format!("{offset_mm} mm")) } };
+    PlaneSource::Plane { plane }
+}
+
+/// What `on` names, moved `offset_mm` along its normal, and the name a plane on it gets by itself.
+fn source_on(s: &Session, on: &PlaneOnParam, offset_mm: f64, cmd: &str) -> Result<(PlaneSource, String)> {
+    Ok(match on {
+        PlaneOnParam::Plane(name) => {
+            let plane = super::features::plane_param(s, Some(&Value::String(name.clone())), cmd)?;
+            (offset_plane(plane, offset_mm), name.clone())
+        }
+        PlaneOnParam::View(view) => {
+            let (x, y, label) = view_axes(view).ok_or_else(|| bad(cmd, "a view is front, back, top, bottom, right or left"))?;
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y };
+            (offset_plane(PlaneRef::Custom { plane }, offset_mm), label.to_owned())
+        }
+        PlaneOnParam::Face(face) => {
+            let named = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
+            let (point, normal) = s.doc.face_plane(&s.model, &face.pick, &face.path).map_err(|e| bad(cmd, e.to_string()))?;
+            let plane = <Plane as PlaneGeom>::from_normal(point, normal).ok_or_else(|| bad(cmd, "the face's plane is degenerate"))?;
+            let name = format!("Face {}", named.name);
+            (PlaneSource::Face { face: named, plane, offset_mm }, name)
+        }
+    })
+}
+
+/// How far `on` lies from what it lies on, in mm: the distance [`offset_plane`] wrote.
+pub fn plane_offset(on: &PlaneSource) -> f64 {
+    match on {
+        PlaneSource::Face { offset_mm, .. } => *offset_mm,
+        PlaneSource::Plane { plane } => written_offset(plane).map_or(0.0, |(_, d)| d),
+    }
+}
+
+/// The plane [`offset_plane`] moved, and how far. None for one it didn't.
+fn written_offset(plane: &PlaneRef) -> Option<(&PlaneRef, f64)> {
+    let PlaneRef::Offset { base, distance } = plane else { return None };
+    Some((base, distance.as_str().strip_suffix(" mm")?.parse().ok()?))
+}
+
+/// `on` with its distance from what it lies on set to `offset_mm`.
+fn with_offset(on: &PlaneSource, offset_mm: f64) -> PlaneSource {
+    match on {
+        PlaneSource::Face { face, plane, .. } => PlaneSource::Face { face: face.clone(), plane: *plane, offset_mm },
+        PlaneSource::Plane { plane } => offset_plane(written_offset(plane).map_or(plane, |(base, _)| base).clone(), offset_mm),
+    }
+}
+
 fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PlaneAddParams = crate::schema::read(PLANE_ADD, p)?;
     if !has_component(&s.doc, request.component) {
         return Err(bad(PLANE_ADD, format!("no component {}", request.component)));
     }
-    if !request.offset_mm.is_finite() || request.offset_mm.abs() > solidcraft_doc::format::MAX_REAL {
-        return Err(bad(PLANE_ADD, "`offset_mm` must be a finite distance"));
-    }
-    let offset = |base: PlaneRef| {
-        if request.offset_mm == 0.0 {
-            base
-        } else {
-            PlaneRef::Offset { base: Box::new(base), distance: Expr::new(format!("{} mm", request.offset_mm)) }
-        }
-    };
-    let (on, default_name) = match &request.on {
-        PlaneOnParam::Plane(name) => {
-            let plane = super::features::plane_param(s, Some(&Value::String(name.clone())), PLANE_ADD)?;
-            (PlaneSource::Plane { plane: offset(plane) }, name.clone())
-        }
-        PlaneOnParam::View(view) => {
-            let (x, y, label) = view_axes(view).ok_or_else(|| bad(PLANE_ADD, "a view is front, back, top, bottom, right or left"))?;
-            let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y };
-            (PlaneSource::Plane { plane: offset(PlaneRef::Custom { plane }) }, label.to_owned())
-        }
-        PlaneOnParam::Face(face) => {
-            let named = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
-            let (point, normal) = s.doc.face_plane(&s.model, &face.pick, &face.path).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
-            let plane =
-                <Plane as solidcraft_geom::PlaneGeom>::from_normal(point, normal).ok_or_else(|| bad(PLANE_ADD, "the face's plane is degenerate"))?;
-            let name = format!("Face {}", named.name);
-            (PlaneSource::Face { face: named, plane, offset_mm: request.offset_mm }, name)
-        }
-    };
+    check_offset(request.offset_mm, PLANE_ADD)?;
+    let (on, default_name) = source_on(s, &request.on, request.offset_mm, PLANE_ADD)?;
     let name = request.name.unwrap_or(default_name);
     check_name(&name).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
     let id = s.doc_mut().allocate_id()?;
@@ -226,26 +258,98 @@ fn plane_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PlaneEditParams = crate::schema::read(PLANE_EDIT, p)?;
     let id = request.plane;
     let old = s.doc.annotations.plane(id).ok_or_else(|| bad(PLANE_EDIT, format!("no annotation plane {id}")))?;
-    let mut changed = Vec::new();
-    if let Some(name) = &request.set.name {
-        check_name(name).map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
-        if *name != old.name {
-            changed.push("name".to_owned());
+    let mut new = old.clone();
+    if let Some(name) = request.set.name {
+        check_name(&name).map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
+        new.name = name;
+    }
+    if let Some(hidden) = request.set.hidden {
+        new.hidden = hidden;
+    }
+    let offset_mm = request.set.offset_mm.unwrap_or_else(|| plane_offset(&old.on));
+    check_offset(offset_mm, PLANE_EDIT)?;
+    let on = match &request.set.on {
+        Some(on) => source_on(s, on, offset_mm, PLANE_EDIT)?.0,
+        None if request.set.offset_mm.is_some() => with_offset(&old.on, offset_mm),
+        None => old.on.clone(),
+    };
+    if on != old.on {
+        put_on(s, old, &mut new, on)?;
+    }
+    let changed: Vec<String> = [("on", new.on != old.on), ("name", new.name != old.name), ("hidden", new.hidden != old.hidden)]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(field, _)| field.to_owned())
+        .collect();
+    if !request.dry_run && !changed.is_empty() {
+        let mut probe = s.doc.annotations.clone();
+        if let Some(slot) = probe.plane_mut(id) {
+            *slot = new;
+        }
+        probe.validate().map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
+        s.doc_mut().annotations = probe;
+    }
+    json(ChangeResult { id, changed, needs_attention: Vec::new(), dry_run: request.dry_run })
+}
+
+/// Lay `new`, a copy of `old`, on `on`, with all that is on it: each frame and datum goes to the
+/// nearest place on the plane there, and each dimension is measured again. Refused when a dimension
+/// would read another value there or lose what it measures: a value never changes unasked.
+fn put_on(s: &Session, old: &AnnotationPlane, new: &mut AnnotationPlane, on: PlaneSource) -> Result<()> {
+    new.on = on;
+    if let Status::Lost(why, _) = s.doc.annotation_plane_status(&s.model, new) {
+        return Err(bad(PLANE_EDIT, why));
+    }
+    let (vals, state) = (s.doc.evaluation_values(), s.model.state());
+    let to = s.doc.annotation_plane_frame(&vals, &state, new).map_err(|e| bad(PLANE_EDIT, e.to_string()))?;
+    // A plane whose own place is lost keeps what is on it where it was on the plane.
+    if let Ok(from) = s.doc.annotation_plane_frame(&vals, &state, old) {
+        for at in new.frames.iter_mut().map(|f| &mut f.at).chain(new.datums.iter_mut().map(|d| &mut d.at)) {
+            *at = moved_to(&from, &to, *at);
         }
     }
-    if request.set.hidden.is_some_and(|h| h != old.hidden) {
-        changed.push("hidden".to_owned());
+    let mut doc = (*s.doc).clone();
+    if let Some(slot) = doc.annotations.plane_mut(new.id) {
+        *slot = new.clone();
     }
+    let (before, after) = (plane_now(s, old), plane_now_in(s, &doc, new));
+    let changed: Vec<String> = old
+        .sketch
+        .constraints
+        .iter()
+        .filter(|c| c.kind.is_dimension() && !before.is_lost(&c.id))
+        .filter_map(|c| {
+            let was = before.sketch.constraints.iter().find(|n| n.id == c.id)?;
+            let now = after.sketch.constraints.iter().find(|n| n.id == c.id).filter(|_| !after.is_lost(&c.id));
+            let same = now.is_some_and(|n| match (was.kind.value(), n.kind.value()) {
+                (Some(a), Some(b)) => (a - b).abs() <= SAME_VALUE,
+                (a, b) => a == b,
+            });
+            let text = |sketch: &solidcraft_sketch::Sketch, c| plane_dimension_text(sketch, c, &s.doc.units);
+            (!same).then(|| match now {
+                Some(n) => format!("{} would read {}", text(&before.sketch, was), text(&after.sketch, n)),
+                None => format!("{} can't be measured there", text(&before.sketch, was)),
+            })
+        })
+        .collect();
     if !changed.is_empty() {
-        let plane = s.doc_mut().annotations.plane_mut(id).ok_or_else(|| bad(PLANE_EDIT, "the plane no longer exists"))?;
-        if let Some(name) = request.set.name {
-            plane.name = name;
-        }
-        if let Some(hidden) = request.set.hidden {
-            plane.hidden = hidden;
-        }
+        return Err(bad(
+            PLANE_EDIT,
+            format!("a dimension on the plane reads what the plane sees, and the new place changes it: {}", changed.join(", ")),
+        ));
     }
-    json(ChangeResult { id, changed, needs_attention: Vec::new(), dry_run: false })
+    new.sketch = after.sketch;
+    Ok(())
+}
+
+/// How far apart two measurements of one dimension may be and still be the same value, in mm (or
+/// radians): what reading the same edges on two planes may differ by.
+const SAME_VALUE: f64 = 1e-6;
+
+/// Where `at` on plane `from` lies on plane `to`: the nearest point there.
+fn moved_to(from: &Plane, to: &Plane, at: [f64; 2]) -> [f64; 2] {
+    let p = to.to_local(from.to_world(Vec2::new(at[0], at[1])));
+    [p.x, p.y]
 }
 
 fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -859,9 +963,14 @@ impl PlaneNow {
 
 /// [`PlaneNow`] for `plane`.
 pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    plane_now_in(s, &s.doc, plane)
+}
+
+/// [`PlaneNow`] for `plane` of `doc`, the design or a copy of it with the plane changed.
+fn plane_now_in(s: &Session, doc: &Document, plane: &AnnotationPlane) -> PlaneNow {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
-    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    let _ = super::sketch_project::refresh_detail(s, doc, plane.id, &mut sketch, &mut lost);
     // Every dimension on a plane is driven: each reads what it measures on the geometry as found
     // now, whether or not the refresh solved the sketch.
     let measured: Vec<(usize, f64)> = sketch
