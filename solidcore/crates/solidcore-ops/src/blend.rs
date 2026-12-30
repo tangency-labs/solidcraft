@@ -178,6 +178,7 @@ pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
 pub use rim_cone::chamfer_end_by_cone;
+use rim_round::RimChamfer;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
     candidate_under, fit_step, largest_that_fits, largest_that_fits_near, largest_that_serves,
@@ -5358,7 +5359,7 @@ fn blend_impl_tried(
     // an equal chamfer whose two ends run into each other ([`rim_round`], #38749)
     let round_the_rim = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         let &[size, ref others @ ..] = sizes else {
-            return Ok(None);
+            return Ok(RimChamfer::Left);
         };
         if kind != Blend::Chamfer
             || corners != Corners::Filled
@@ -5366,7 +5367,7 @@ fn blend_impl_tried(
             || any_swept(options.turn, edge_turns)
             || others.iter().any(|&s| s != size)
         {
-            return Ok(None);
+            return Ok(RimChamfer::Left);
         }
         let made = rim_round::chamfer_round_the_rim(
             body,
@@ -5762,7 +5763,7 @@ fn blend_impl_tried(
                     false,
                     |_| Ok(false),
                     || build(&copy, mapped.as_ref(), &each),
-                    || Ok(None),
+                    || round_the_rim(&copy, mapped.as_ref(), &each),
                 )
             })
         });
@@ -6192,7 +6193,7 @@ pub enum RimChamfers {
     Last,
     /// No other chamfer is tried.
     Only,
-    /// None is.
+    /// None is, and one in the last of its rim's room is refused as one that folds there.
     Never,
     /// Nothing is built: the rim only says how far the sizes can grow ([`rim_chamfer_scales`]).
     Asked,
@@ -17111,8 +17112,8 @@ fn chamfer_sides_impl_in(
 /// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
-/// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
-/// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
+/// gives nothing or fails, or the chamfer folds there, `attempt` runs with each ball's trace ended
+/// at the edge's end (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
 /// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
 /// two faces meet along. Then so with the seams cleared, where one was met. Where neither happened
 /// in the runs before ([`watching_traces_past_the_edge`]) these are left out, as they would only be
@@ -17127,8 +17128,10 @@ fn chamfer_sides_impl_in(
 /// left out for a size only tried and where this is not `first_asked`, as those before it, but not
 /// where no trace was led astray: a corner is no trace. It is refused where it ends on another edge
 /// that the same two faces meet along. Where they are refused,
-/// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
-/// all the others.
+/// the rest goes as if none of these had run, but where the chamfer folds round the rim
+/// ([`RimChamfer::Refused`], solidcraft#43151): then that refusal is the answer, as one offset would
+/// build another size than the one asked. [`with_rim_chamfers`] leaves out `round_the_rim`, but for
+/// that refusal, or all the others.
 ///
 /// These two come first where `attempt` itself, or with the seams cleared, builds a chamfer that
 /// ends on that other edge: its mirror image there, of which only the cut-off strip can be left.
@@ -17147,7 +17150,7 @@ fn held_or_one_offset<T>(
     first_asked: bool,
     builds: impl Fn(f64) -> Result<bool>,
     attempt: impl Fn() -> Result<T>,
-    round_the_rim: impl Fn() -> Result<Option<T>>,
+    round_the_rim: impl Fn() -> Result<RimChamfer<T>>,
 ) -> Result<T> {
     if kind != Blend::Chamfer {
         return held_or_one_offset_as_placed(body, first_asked, attempt, round_the_rim);
@@ -17162,7 +17165,7 @@ fn held_or_one_offset_as_placed<T>(
     body: &Body,
     first_asked: bool,
     attempt: impl Fn() -> Result<T>,
-    round_the_rim: impl Fn() -> Result<Option<T>>,
+    round_the_rim: impl Fn() -> Result<RimChamfer<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         chains_by_own_sections, noting_narrow_rims, open_chains_held_stationwise,
@@ -17202,7 +17205,11 @@ fn held_or_one_offset_as_placed<T>(
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
     let rim_chamfers = rim_chamfers();
     if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
-        return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
+        return match round_the_rim()? {
+            RimChamfer::Made(round) => Ok(round),
+            RimChamfer::Left => Err(Error::Unsupported("no chamfer round the whole rim")),
+            RimChamfer::Refused(e) => Err(e),
+        };
     }
     // (solidcraft#41907) the setback held, with each trace ended at the edge's end; then so with the
     // seams cleared, where one was met: `seams` says so of a run before. `None` where refused, and
@@ -17295,11 +17302,18 @@ fn held_or_one_offset_as_placed<T>(
     }
     let note = crate::session::note();
     let code = crate::session::code_now();
+    let mut folds = None;
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
-        if rim_chamfers == RimChamfers::Never {
-            return Ok(None);
-        }
-        crate::body::expecting_unchanged(body, edits, || noting_narrow_rims(&round_the_rim))
+        let round =
+            crate::body::expecting_unchanged(body, edits, || noting_narrow_rims(&round_the_rim))?;
+        Ok(match round {
+            RimChamfer::Made(round) => Some(round),
+            RimChamfer::Left => None,
+            RimChamfer::Refused(e) => {
+                folds = Some(e);
+                None
+            }
+        })
     }) {
         Ok(Some(round)) => return Ok(round),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -17333,6 +17347,11 @@ fn held_or_one_offset_as_placed<T>(
                 crate::session::code_back(code);
             }
         }
+    }
+    // (solidcraft#43151) nothing holds the size, and round the rim it folds: one offset would build
+    // another size
+    if let Some(folds) = folds {
+        return Err(folds);
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every

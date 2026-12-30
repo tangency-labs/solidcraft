@@ -1072,7 +1072,7 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
             }
             Ok(())
         },
-        || Ok(None),
+        || Ok(RimChamfer::Left),
     );
     assert_eq!((made, runs.get()), (Ok(()), 2));
     assert_eq!(take_narrow_rim_chamfer(), None);
@@ -1083,7 +1083,7 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
         true,
         |_| Ok(false),
         || rolled().map(|_| ()),
-        || Ok(None),
+        || Ok(RimChamfer::Left),
     )
     .unwrap();
     let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
