@@ -5252,7 +5252,7 @@ fn marking_work(doc: &mut Document, kind: FeatureKind) -> (Counts, Vec<ThreadInf
 }
 
 /// A cosmetic tap marking at `p`.
-fn marking(p: Vec3) -> FeatureKind {
+pub(crate) fn marking(p: Vec3) -> FeatureKind {
     FeatureKind::Thread {
         face: FacePick(p),
         designation: Some("M6".into()),
