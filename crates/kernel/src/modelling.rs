@@ -1555,7 +1555,7 @@ mod tests {
                 start: f64,
                 end: f64,
                 sides: ExtrudeSides<'_>,
-            ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+            ) -> Option<std::result::Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
                 LoopbackKernel.extrude(plane, &[moon(self.0)], start, end, sides)
             }
         }

@@ -675,13 +675,6 @@ mod planar_tests {
     fn a_body_that_does_not_hold_the_area_beside_a_touch_is_refused() {
         use crate::build::holds_region;
         use std::f64::consts::{PI, TAU};
-        struct Cancelled;
-        impl crate::watch::Watch for Cancelled {
-            fn cancelled(&self) -> bool {
-                true
-            }
-            fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
-        }
         let arc = |x: f64, radius: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius, start: 0.0, sweep };
         let moon = Region2 { outer: Loop2 { segs: vec![arc(0.0, 10.0, TAU), arc(4.0, 6.0, -TAU)] }, holes: vec![] };
         let made = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&moon), 0.0, 3.0, &|_, _| false).unwrap().remove(0);
@@ -693,8 +686,11 @@ mod planar_tests {
             let refused = holds_region(&wrong, &moon, 3.0).unwrap_err();
             assert!(matches!(&refused, KernelError::Failed(m) if m.contains("touches itself")), "{refused:?}");
         }
-        let stopped = crate::watch::watching(std::sync::Arc::new(Cancelled), || holds_region(&other(), &moon, 3.0)).unwrap_err();
-        assert!(!stopped.to_string().contains("touches itself"), "{stopped:?}");
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let fresh = other();
+        stop.stop();
+        let stopped = stop.within(|| holds_region(&fresh, &moon, 3.0)).unwrap_err();
+        assert!(matches!(stopped, KernelError::Stopped(_)), "{stopped:?}");
     }
 
     /// A wedge of 15 degrees ends in a thin tip and touches nothing: it extrudes as it is drawn,

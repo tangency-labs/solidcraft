@@ -12,6 +12,7 @@
 
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
+use cad_geom::moved_joint::moved_joint;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
@@ -2780,7 +2781,7 @@ struct Island {
     /// Whether a sampled curve was taken to only touch a line or arc beside the end of a chord ([`TOUCHING`]).
     touched: bool,
     /// Those touches, where they were found ([`touch_point`]).
-    touch_points: Vec<Vec2>,
+    touch_points: Vec<Touch>,
 }
 
 struct IslandLoop {
@@ -2913,9 +2914,11 @@ fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f
 ///
 /// `None` too where the two are further apart there than [`MERGE_TOL`], and so share no point.
 ///
-/// An end of the segment that near `other` is the touch itself: the piece between the two would lie on
-/// `other` within the tolerance all along, a side the kernel refuses beside the other's.
-fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Vec2> {
+/// Beside an end of the segment that lies on `other` within `tol`, the piece between the two lies on it all
+/// along, a side the kernel refuses beside the other's. Where the two run one way at that end, the end is
+/// the touch. Else it is told, for the piece of the curve on its other side to go on to the touch instead
+/// ([`with_joints_moved`]). A side drawn off `other` is no such piece, however short.
+fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Touch> {
     let t0 = seg.closest_param(on);
     // How far the segment turns off `other`, times its speed: of either sign beside the touch.
     let off = |t: f64| {
@@ -2945,8 +2948,84 @@ fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Vec2> {
     if !touches(&at) {
         return None;
     }
-    let near = [(0.0, seg.start()), (1.0, seg.end())].into_iter().find(|(t, p)| (lo_reach..=hi_reach).contains(t) && touches(p));
-    Some(near.map_or(at, |(_, p)| p))
+    let end = [(0.0, seg.start()), (1.0, seg.end())]
+        .into_iter()
+        .filter(|(t, p)| (lo_reach..=hi_reach).contains(t) && side_of(other, *p).abs() <= tol)
+        .min_by(|(_, p), (_, q)| p.dist(at).total_cmp(&q.dist(at)));
+    Some(match end {
+        Some((t, p)) if touches(&p) && off(t).abs() <= 0.5 * ONE_DIRECTION * seg.derivative(t).len() => Touch { at: p, joint: None },
+        Some((_, p)) if p.dist(at) > MERGE_TOL => Touch { at, joint: Some(p) },
+        _ => Touch { at, joint: None },
+    })
+}
+
+/// A place where a sampled curve only touches a line or arc ([`touch_point`]).
+#[derive(Clone, Copy)]
+struct Touch {
+    at: Vec2,
+    /// The end of the curve's segment beside it, where all between the two lies on the line or arc.
+    joint: Option<Vec2>,
+}
+
+/// How near (mm) two ends are one point, for a joint of a curve's own segments.
+const ONE_JOINT: f64 = 1e-9;
+
+/// A joint of a curve's segments that [`with_joints_moved`] moved.
+struct MovedJoint {
+    from: Vec2,
+    to: Vec2,
+    /// The two segments it joined, as they were.
+    drawn: [Seg2; 2],
+}
+
+/// Moves each joint of `segs`, the segments of one curve, that a touch is beside ([`Touch::joint`]) to the
+/// touch, so no segment of a few micrometres is left between them. Gives those it moved. An end the
+/// drawing gives the curve joins nothing and stays.
+fn with_joints_moved(segs: &mut [Seg2], touches: &[Touch]) -> Vec<MovedJoint> {
+    let mut moved = Vec::new();
+    for (to, from) in touches.iter().filter_map(|t| Some((t.at, t.joint?))) {
+        for i in 0..segs.len() {
+            let next = (i + 1) % segs.len();
+            let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(next).copied()) else { continue };
+            if i == next || a.end().dist(from) > ONE_JOINT || b.start().dist(from) > ONE_JOINT {
+                continue;
+            }
+            if let Some((longer, shorter)) = moved_joint(&a, &b, to, ONE_JOINT) {
+                for (k, s) in [(i, longer), (next, shorter)] {
+                    if let Some(slot) = segs.get_mut(k) {
+                        *slot = s;
+                    }
+                }
+                moved.push(MovedJoint { from, to, drawn: [a, b] });
+            }
+        }
+    }
+    moved
+}
+
+/// `segs`, an outline, with every joint it runs straight on through put back where the curve has it: only
+/// a corner needs it at the touch, and a segment as drawn has its curve's name.
+fn with_joints_back(mut segs: Vec<Seg2>, moved: &[MovedJoint]) -> Vec<Seg2> {
+    for m in moved {
+        for i in 0..segs.len() {
+            let next = (i + 1) % segs.len();
+            let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(next).copied()) else { continue };
+            if i == next || a.end().dist(m.to) > ONE_JOINT || b.start().dist(m.to) > ONE_JOINT || a.end_tangent().dot(b.start_tangent()) < 0.0 {
+                continue;
+            }
+            let Some((a, b)) = moved_joint(&a, &b, m.from, ONE_JOINT) else { continue };
+            let as_drawn = |s: Seg2| {
+                let same = |d: &Seg2| [0.0, 0.5, 1.0].iter().all(|t| d.point_at(*t).dist(s.point_at(*t)) <= ONE_JOINT);
+                m.drawn.iter().flat_map(|d| [*d, d.reversed()]).find(same).unwrap_or(s)
+            };
+            for (k, s) in [(i, a), (next, b)] {
+                if let Some(slot) = segs.get_mut(k) {
+                    *slot = as_drawn(s);
+                }
+            }
+        }
+    }
+    segs
 }
 
 /// How far apart two curves' pieces must be to search them separately: well past every
@@ -3361,7 +3440,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
 }
 
 /// [`island_loops`], the sampled curves passing through each of `touch_points` that lies on them.
-fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, touch_points: &[Vec2]) -> Island {
+fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, touch_points: &[Touch]) -> Island {
     let touching = TOUCHING.get();
     let tol = NODE_TOL;
     let mut incomplete = false;
@@ -3411,7 +3490,8 @@ fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: 
         .collect();
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
     // The sampled curves pass through the touches too, which are no ends of a curve.
-    let mut passed: Vec<Vec2> = curve_ends.iter().chain(touch_points).copied().collect();
+    let mut passed: Vec<Vec2> = curve_ends.iter().copied().chain(touch_points.iter().map(|t| t.at)).collect();
+    let mut moved_joints: Vec<MovedJoint> = Vec::new();
     passed.sort_by(|a, b| a.x.total_cmp(&b.x));
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
@@ -3460,7 +3540,8 @@ fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: 
             // Free-form curves take part as polylines of their exact segments; loops that use
             // a whole segment get the exact one back.
             _ => match sk.exact_segs(ci) {
-                Some(ex) => {
+                Some(mut ex) => {
+                    moved_joints.extend(with_joints_moved(&mut ex, touch_points));
                     if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
                         || ex.first().zip(ex.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
                     {
@@ -3684,7 +3765,7 @@ fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: 
     // Ends of chords where a sampled curve may only touch a line or arc ([`chord_crossing_from_sampling`]).
     let mut touches: Vec<Vec2> = Vec::new();
     // The touches themselves, one for those closer than cuts are told apart.
-    let mut exact_touches: Vec<Vec2> = Vec::new();
+    let mut exact_touches: Vec<Touch> = Vec::new();
     if crossings {
         let mut whole: Vec<bool> = shapes.iter().map(|(_, s)| s.is_full()).collect();
         for (i, (ci, x)) in shapes.iter().enumerate() {
@@ -3740,7 +3821,7 @@ fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: 
                 if let Some((on, exactly)) = touch {
                     if touching {
                         touches.push(on);
-                        if let Some(p) = exactly.filter(|p| exact_touches.iter().all(|q| q.dist(*p) > tol * 100.0)) {
+                        if let Some(p) = exactly.filter(|p| exact_touches.iter().all(|q| q.at.dist(p.at) > tol * 100.0)) {
                             exact_touches.push(p);
                         }
                     }
@@ -4247,7 +4328,7 @@ fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: 
             for src in &mut seg_sources {
                 src.closed = closed_curves.contains(&src.curve);
             }
-            let lp = Loop2 { segs: close_line_joints(segs, ENDPOINT_JOIN_TOL) };
+            let lp = Loop2 { segs: with_joints_back(close_line_joints(segs, ENDPOINT_JOIN_TOL), &moved_joints) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two

@@ -16421,8 +16421,8 @@ fn a_sharp_wedge_extrudes_every_way() {
         let k = h * tan(degrees) / q;
         area * h * (1.0 - k + k * k / 3.0)
     };
-    // The first two and the two sides are one straight prism or none: a taper makes its walls itself. To a slanted
-    // plane, the straight prism the cut starts from is what is compared.
+    // Straight, to two sides and thin, the body is one straight prism, which is compared with its area. Up to the slanted
+    // face, the prism it is cut from is. A taper makes its walls itself and is not compared.
     for (what, extent, want) in [
         ("straight", json!({"distance": 5}), 5.0 * area),
         ("two sides", json!({"distance": 3, "distance2": 4}), 7.0 * area),
