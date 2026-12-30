@@ -228,7 +228,10 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::drawing_view::check_centre_view(s.drawing(HIDE)?, id, "an automatic centre mark exclusion", HIDE)?;
     let at = cad_values::Vec2::new(request.at[0], request.at[1]);
-    let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| bad(HIDE, e.to_string()))?;
+    let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| match e {
+        EngineError::BadParams { msg, .. } => bad(HIDE, msg),
+        e => bad(HIDE, e.to_string()),
+    })?;
     let edge = found.map(|mark| mark.reference).ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
     let changed = s.edit_drawing(HIDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(HIDE, "the drawing has no such view"))?;

@@ -44,7 +44,7 @@ pub(crate) mod vec;
 
 use crate::math::det;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
@@ -178,7 +178,8 @@ struct FaceData {
     analytic: Analytic,
     /// Faces of this body on the same quadric or torus (patches of one surface), itself included.
     group: Vec<usize>,
-    trim: Trim,
+    /// Shared with what was prepared of the body before ([`prepare_face`]).
+    trim: Arc<Trim>,
     lo: Vec3,
     hi: Vec3,
     /// Neither a plane nor a recognised quadric or torus.
@@ -240,6 +241,13 @@ impl Prepared {
             .map(SilhouetteClip::heap_bytes)
             .fold(0usize, usize::saturating_add);
         faces.saturating_add(edges).saturating_add(clips)
+    }
+
+    /// Whether the trim of `face` was built: of every face after [`prepare`], of those
+    /// asked for after [`prepare_face`].
+    #[must_use]
+    pub fn prepared_face(&self, face: usize) -> bool {
+        self.faces.get(face).is_some_and(|f| !f.trim.is_left_out())
     }
 
     /// Leave the named record edges out of the drawing. Their surfaces still trim and occlude
@@ -380,7 +388,32 @@ pub fn prepare_cancellable(
     opts: &Options,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Prepared, HlrError> {
-    prepare_until(b, opts, cancel, false)?.ok_or(HlrError::Invalid("freeform face"))
+    prepare_until(b, opts, cancel, false, None)?.ok_or(HlrError::Invalid("freeform face"))
+}
+
+/// The body prepared for the silhouettes of `face` alone ([`silhouettes`]), which are those of
+/// the whole body prepared ([`prepare`]), to the bit. Only the trims of the face and of the faces
+/// on its surface, which share its silhouettes, are built: most of the work of preparing a body.
+/// Of the other faces each edge is walked once, for their boxes. `prior` is what was prepared of
+/// the same body with the same options before; the trims it holds are shared, not built again.
+/// One with other faces or at another place is not used.
+///
+/// The other faces keep their boxes and count in [`PrepareReport::max_trim_chord`], but have no
+/// silhouettes ([`Prepared::prepared_face`]). They are not in
+/// [`PrepareReport::unsupported_trims`], as they were not tried. The result is not for
+/// [`hidden_lines`], which would list them in [`Drawing::unsupported`] and report what they could
+/// hide as uncertain.
+///
+/// # Errors
+/// As [`prepare`], or a `face` the body does not have.
+pub fn prepare_face(
+    b: &Brep,
+    face: usize,
+    prior: Option<&Prepared>,
+    opts: &Options,
+) -> Result<Prepared, HlrError> {
+    prepare_until(b, opts, &|| false, false, Some((face, prior)))?
+        .ok_or(HlrError::Invalid("freeform face"))
 }
 
 /// [`prepare_cancellable`], or `None` when `opts` leaves freeform faces out and the body has
@@ -393,7 +426,7 @@ pub fn prepare_unless_freeform(
     opts: &Options,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Option<Prepared>, HlrError> {
-    prepare_until(b, opts, cancel, !opts.freeform)
+    prepare_until(b, opts, cancel, !opts.freeform, None)
 }
 
 /// Whether the face on `s` meets itself at an angle along its seam `c`: at a quarter, the
@@ -460,13 +493,37 @@ fn seam_is_a_crease(s: &S3, c: &C3) -> bool {
     })
 }
 
+/// The faces whose boundaries the silhouettes of `face` depend on: itself and every face on its
+/// surface. Through any number of `groups`: the surfaces of one group agree only to a tolerance,
+/// so a face of the group can have others in its own.
+fn asked_faces(face: usize, groups: &[Vec<usize>]) -> Vec<bool> {
+    let mut asked: Vec<bool> = (0..groups.len()).map(|i| i == face).collect();
+    loop {
+        let mut grew = false;
+        for group in groups {
+            if !group.iter().any(|j| asked.get(*j) == Some(&true)) {
+                continue;
+            }
+            for j in group {
+                if let Some(a) = asked.get_mut(*j) {
+                    grew |= !std::mem::replace(a, true);
+                }
+            }
+        }
+        if !grew {
+            return asked;
+        }
+    }
+}
+
 /// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
-/// freeform.
+/// freeform. With `only`, a face and what was prepared before: [`prepare_face`].
 fn prepare_until(
     b: &Brep,
     opts: &Options,
     cancel: &dyn Fn() -> bool,
     stop_at_freeform: bool,
+    only: Option<(usize, Option<&Prepared>)>,
 ) -> Result<Option<Prepared>, HlrError> {
     if !(1..=MAX_TRIM_SAMPLES).contains(&opts.trim_samples) {
         return Err(HlrError::Invalid("trim samples"));
@@ -474,6 +531,9 @@ fn prepare_until(
     // A bound is a distance: a negative or non-finite one says nothing.
     if !b.faces.iter().all(|f| f.bound >= 0. && f.bound.is_finite()) {
         return Err(HlrError::Invalid("face bound"));
+    }
+    if only.is_some_and(|(face, _)| face >= b.faces.len()) {
+        return Err(HlrError::Invalid("face"));
     }
     // Work on the body moved to its own centre: rounding in ray and inversion formulas grows
     // with the coordinates, and a part may be modelled far from the origin (W05a finding 7).
@@ -717,13 +777,25 @@ fn prepare_until(
         return Ok(None);
     }
     let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
+    let asked = only.map(|(face, _)| asked_faces(face, &groups));
+    let prior = only
+        .and_then(|(_, prior)| prior)
+        .filter(|p| p.faces.len() == b.faces.len() && p.offset == offset);
+    let mut spans = vec![None; local_curves.len()];
+    let samples = opts.trim_samples;
     let shapes = surfaces.into_iter().zip(groups);
     for (fi, (f, ((surface, analytic), group))) in b.faces.iter().zip(shapes).enumerate() {
         if cancel() {
             return Err(HlrError::Cancelled);
         }
-        let trim = trim::build(f, &local_curves, &surface, opts.trim_samples);
-        if let Some(why) = trim.unsupported {
+        let sampled = asked.as_ref().is_none_or(|a| a.get(fi) == Some(&true));
+        let before = prior.and_then(|p| p.faces.get(fi)).map(|f| &f.trim);
+        let trim = match before {
+            Some(t) if !sampled || !t.is_left_out() => Arc::clone(t),
+            _ if sampled => Arc::new(trim::build(f, &local_curves, &surface, samples)),
+            _ => Arc::new(trim::left_out(f, &local_curves, &mut spans, samples)),
+        };
+        if let Some(why) = trim.unsupported.filter(|_| !trim.is_left_out()) {
             report.unsupported_trims.push((fi, why.to_string()));
         }
         report.max_trim_chord = report.max_trim_chord.max(trim.chord_error);
@@ -2046,7 +2118,7 @@ fn trace_silhouette_set(
     let parts: Vec<(&S3, &Trim)> = members
         .iter()
         .filter_map(|j| def.faces.get(*j))
-        .map(|m| (&m.surface, &m.trim))
+        .map(|m| (&m.surface, &*m.trim))
         .collect();
     let size = members
         .iter()

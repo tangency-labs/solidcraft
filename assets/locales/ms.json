@@ -3789,7 +3789,6 @@
   "sketch_text.formula": "Mulakan dengan = untuk membina perkataan daripada parameter: ='W' + number(Width)",
   "sketch_text.italic": "Condong",
   "sketch_text.loading_fonts": "Mencari fon yang dipasang…",
-  "sketch_text.no_bold": "Fon terbina dalam tiada versi tebal: pilih fon yang dipasang",
   "sketch_text.on_path": "Teks mengikut laluan lengkung, yang menentukan kedudukannya",
   "sketch_text.path_clear": "Pisahkan teks daripada lengkung",
   "sketch_text.path_hint": "Lengkung lakaran yang akan diikuti teks: klik di sini, kemudian klik lengkung",
