@@ -52,7 +52,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::offset::offset_geometry_creation::same_curve_within;
-use crate::query::curve_surface_gap::point_face_gap_bound;
+use crate::query::curve_surface_gap::{point_face_gap_bound, point_surface_gap_bound};
 use crate::query::edge::closest_point;
 use crate::query::edge_turn;
 use crate::surface::plane::Plane;
@@ -67,7 +67,9 @@ use crate::topology::brep::validation::{ball_clears_face, ball_meets_face, tube_
 use crate::topology::edge::{self, NotificationStores, NotifyState, SetCurveOptions};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::{p2 as face2, p3 as face3, p4 as face4};
-use crate::topology::{vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{
+    vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId, VertexuseOwner,
+};
 
 const OP: &str = "offset::offset_executive::step_gaps";
 
@@ -233,9 +235,12 @@ fn ends_the_cover(e: &SolidError) -> bool {
 /// distance from each face at `v`, bounded above at a witness, the face's surface at the
 /// vertex's own UV point there (`compute_uv_point`, the projection the vertex's uses are given;
 /// the surface's nearest point is no farther), enclosed with its rounding by
-/// [`point_face_gap_bound`] (#35649 review: a bare evaluation carries no error radius). `None`
-/// when a face at `v` has no surface, its UV point cannot be worked out or its distance cannot
-/// be enclosed: the gap is then not certified, and the caller bridges it.
+/// [`point_face_gap_bound`] (#35649 review: a bare evaluation carries no error radius). A face's
+/// surface can end short of the vertex here, as its trims run on past it and the offset lengthens it
+/// only once the loops are closed: there the witness is a trim's end at the vertex, on the lengthened
+/// surface `extension` gives ([`gap_past_the_end`]). `None` when a face at `v` has no surface, its UV
+/// point cannot be worked out or its distance cannot be enclosed: the gap is then not certified, and
+/// the caller bridges it.
 ///
 /// Pinned by `a_gap_cover_takes_the_vertex_off_its_face_into_account`: a vertex 0.0003 mm off
 /// its face, at a gap of 0.0001 mm, needs a cover of 0.0003 mm; twice the gap alone would leave
@@ -251,6 +256,7 @@ fn certified_gap_cover(
     v: VertexId,
     p: Point3,
     gap_end: Point3,
+    extension: &mut dyn FnMut(&Brep, FaceId) -> Result<Option<Surface>>,
 ) -> Result<Option<f64>> {
     const OP: &str = "step_gaps::certified_gap_cover";
     let rounded = |q: Point3| p.distance(q) + gamma(8) * (p.length() + q.length());
@@ -266,19 +272,75 @@ fn certified_gap_cover(
         let Some(g) = b.faceuse(fu)?.face else {
             return Ok(None);
         };
-        let uv = match vertexuse::compute_uv_point(kernel, b, vu, false) {
-            Ok(uv) => uv,
-            Err(e) if ends_the_cover(&e) => return Err(e),
-            Err(_) => return Ok(None),
-        };
-        let face_gap = match point_face_gap_bound(kernel, b, g, p, uv) {
-            Ok(Some(gap)) => gap,
-            Err(e) if ends_the_cover(&e) => return Err(e),
-            Ok(None) | Err(_) => return Ok(None),
+        let own = vertexuse::compute_uv_point(kernel, b, vu, false)
+            .and_then(|uv| point_face_gap_bound(kernel, b, g, p, uv));
+        let own = unless_it_ends(own)?;
+        let past = unless_it_ends(gap_past_the_end(kernel, b, vu, g, p, extension))?;
+        // (each bounds the distance from above, so the smaller one does)
+        let face_gap = match (own, past) {
+            (Some(own), Some(past)) => own.min(past),
+            (Some(gap), None) | (None, Some(gap)) => gap,
+            (None, None) => return Ok(None),
         };
         cover = max2(cover, face_gap);
     }
     Ok(Some(cover))
+}
+
+/// A bound for [`certified_gap_cover`], or `None` where it was refused; an error that ends the
+/// certification ([`ends_the_cover`]) is passed on.
+fn unless_it_ends(bound: Result<Option<f64>>) -> Result<Option<f64>> {
+    match bound {
+        Err(e) if ends_the_cover(&e) => Err(e),
+        bound => Ok(bound.ok().flatten()),
+    }
+}
+
+/// Not upstream (#35649): the distance of `p` from face `g`'s surface as lengthened, where the trims
+/// that meet at the vertex use `vu` end past the surface's own domain; `None` where neither does. The
+/// lengthened surface is the one the face is given once its loops are closed
+/// (`extend_result_faces_prefix`), on the same parameters, so a trim's end is a point of it. The
+/// surface as it stands ends short of the vertex, and its nearest point says nothing of the face: at a
+/// corner of a crowned five-sided patch, offset by 15.8 mm, that point lies 0.65 mm away.
+///
+/// Pinned by `a_gap_cover_is_measured_on_the_surface_the_face_will_have` and the engine's
+/// `walls_of_crowned_five_sided_patches_add_up`.
+fn gap_past_the_end(
+    kernel: &Kernel,
+    b: &mut Brep,
+    vu: VertexuseId,
+    g: FaceId,
+    p: Point3,
+    extension: &mut dyn FnMut(&Brep, FaceId) -> Result<Option<Surface>>,
+) -> Result<Option<f64>> {
+    let VertexuseOwner::Edgeuse(Some(next)) = b.vertexuse(vu)?.owner else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(g)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(kernel)?;
+    let mut ends = [None; 2];
+    let uses = [Some((next, 0.0)), b.edgeuse(next)?.cw.map(|u| (u, 1.0))];
+    for (end, (u, t)) in ends.iter_mut().zip(uses.into_iter().flatten()) {
+        let at = eu3::normalized_evaluate(kernel, b, u, t, true, false, false)?.point;
+        let uv = Point2::new(at.x, at.y);
+        *end = (!domain.contains_point(uv, 0.0)).then_some(uv);
+    }
+    if ends.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let Some(longer) = extension(b, g)? else {
+        return Ok(None);
+    };
+    let domain = longer.natural_uv_domain_with_nurb(kernel)?;
+    let mut least: Option<f64> = None;
+    for uv in ends.into_iter().flatten() {
+        if let Some(gap) = point_surface_gap_bound(kernel, &longer, &domain, p, uv)? {
+            least = Some(least.map_or(gap, |l| l.min(gap)));
+        }
+    }
+    Ok(least)
 }
 
 /// Not upstream (#34749 review): whether a ball of radius `r` about vertex `v` reaches nothing
@@ -2388,7 +2450,24 @@ impl OffsetExecutive {
             && !offset_edges.are_as_traced()
             && vertex_point.distance(farther) <= tolerance_gap(b)
         {
-            if let Some(cover) = certified_gap_cover(kernel, b, v, vertex_point, farther)? {
+            // (as `extend_result_faces_prefix` lengthens the faces: a kept face stays as it is)
+            let mut extension = |b: &Brep, g: FaceId| -> Result<Option<Surface>> {
+                if self.closing_faces().contains(&g) || self.is_kept_offset_face(g) {
+                    return Ok(None);
+                }
+                let Some(surface) = b.face(g)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
+                // (the margin the bridge below asks for: the first ask makes the surface)
+                let margin = self
+                    .offset_extension_margin(g)
+                    .max(vertex_point.distance(farther));
+                self.extended_offset_face(kernel, key, g, surface, margin)
+                    .map(|longer| Some(longer.clone()))
+            };
+            let cover = certified_gap_cover(kernel, b, v, vertex_point, farther, &mut extension)?;
+            if let Some(cover) = cover {
                 let grown = max2(2.0 * cover, b.tolerance());
                 // (the cover keeps to the limit, and the vertex may have twice that. With the limit
                 // on the vertex's tolerance itself, gaps of 0.0015 and 0.0017 mm at a corner of a
@@ -8107,7 +8186,9 @@ mod tests {
         assert_eq!(crate::topology::vertex::faces(&b, v).unwrap().len(), 3);
         let (off, gap) = (3.0e-4, 1.0e-4);
         let p = Point3::new(0.0, 0.0, 10.0 + off);
-        let cover = certified_gap_cover(&kernel, &mut b, v, p, Point3::new(gap, 0.0, 10.0 + off))
+        let end = Point3::new(gap, 0.0, 10.0 + off);
+        let mut none = |_: &Brep, _: FaceId| Ok(None);
+        let cover = certified_gap_cover(&kernel, &mut b, v, p, end, &mut none)
             .unwrap()
             .unwrap();
         // the height the point has: 10 + 0.0003 rounds, and the enclosure is exact on a plane
@@ -8121,10 +8202,92 @@ mod tests {
             2.0 * gap / 2.0 < off,
             "twice the gap alone leaves the face out"
         );
-        let on = certified_gap_cover(&kernel, &mut b, v, corner, Point3::new(gap, 0.0, 10.0))
+        let end = Point3::new(gap, 0.0, 10.0);
+        let on = certified_gap_cover(&kernel, &mut b, v, corner, end, &mut none)
             .unwrap()
             .unwrap();
         assert!(on >= gap && on <= gap + 1e-9, "cover on the faces {on:e}");
+    }
+
+    /// #35649: a face's surface can end short of its corner while the loops are closed, its trims
+    /// running on past it; the offset lengthens it afterwards. A box's top face is given a surface
+    /// that ends 0.5 mm before the corner in both directions: by that surface alone the corner is
+    /// 0.5 * sqrt(2) mm off the face and its gap of 0.0001 mm was never covered. On the surface the
+    /// face will have, the box's own, it lies on the face and needs just the gap; one 0.0003 mm above
+    /// it needs that height.
+    #[test]
+    fn a_gap_cover_is_measured_on_the_surface_the_face_will_have() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let mut b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let corner = Point3::new(0.0, 0.0, 10.0);
+        let vertices = bp1::vertices(&b, None).unwrap();
+        let near = |b: &Brep, v: VertexId, at: Point3| b.vertex(v).unwrap().point.distance(at);
+        let v = vertices
+            .iter()
+            .copied()
+            .find(|&v| near(&b, v, corner) < 1e-9);
+        let v = v.unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&kernel, &mut b).unwrap();
+        let faces = crate::topology::vertex::faces(&b, v).unwrap();
+        let top = faces.into_iter().find(|&f| {
+            let on = crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap();
+            on.iter()
+                .all(|&w| (b.vertex(w).unwrap().point.z - 10.0).abs() < 1e-9)
+        });
+        let top = top.unwrap();
+        // the plane as a spline on its own parameters, then the part of it 0.5 short of the corner
+        let whole = b.face(top).unwrap().surface.clone().unwrap();
+        let domain = b.face(top).unwrap().uv_domain;
+        let point = |u: f64, v: f64| whole.evaluate_point(&kernel, Point2::new(u, v)).unwrap();
+        let (lo, hi) = (domain.min(), domain.max());
+        let least = |along: f64, a: Point3, b: Point3| {
+            let cut = 0.5 / a.distance(b) * along;
+            if a.distance(corner) < b.distance(corner) {
+                [cut, 0.0]
+            } else {
+                [0.0, cut]
+            }
+        };
+        let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+        let [u0, u1] = least(hi.x - lo.x, point(lo.x, mid.y), point(hi.x, mid.y));
+        let [v0, v1] = least(hi.y - lo.y, point(mid.x, lo.y), point(mid.x, hi.y));
+        let (u0, u1, v0, v1) = (lo.x + u0, hi.x - u1, lo.y + v0, hi.y - v1);
+        let c = |u: f64, v: f64| {
+            let p = point(u, v);
+            CPoint::new(p.x, p.y, p.z, NOW)
+        };
+        let net = crate::nurbs::srf_basic::Surface::new(
+            vec![vec![c(u0, v0), c(u0, v1)], vec![c(u1, v0), c(u1, v1)]],
+            1,
+            1,
+            vec![u0, u0, u1, u1],
+            vec![v0, v0, v1, v1],
+        );
+        let short = crate::nurbs::b_spline_surface::BSplineSurface::from_gw_nurb(&net.unwrap());
+        let short = Surface::from(short);
+        let face = b.face_mut(top).unwrap();
+        face.uv_domain = short.natural_uv_domain_with_nurb(&kernel).unwrap();
+        face.surface = Some(short);
+
+        let (off, gap) = (3.0e-4, 1.0e-4);
+        let end = Point3::new(gap, 0.0, 10.0);
+        let mut none = |_: &Brep, _: FaceId| Ok(None);
+        let as_it_stands = certified_gap_cover(&kernel, &mut b, v, corner, end, &mut none);
+        let far = as_it_stands.unwrap().is_none_or(|cover| cover > 0.7);
+        assert!(far, "the surface ends short of the corner");
+        let mut longer = |_: &Brep, f: FaceId| Ok((f == top).then(|| whole.clone()));
+        let on = certified_gap_cover(&kernel, &mut b, v, corner, end, &mut longer);
+        let on = on.unwrap().unwrap();
+        assert!(on >= gap && on <= gap + 1e-9, "cover {on:e}");
+        let (p, end) = (
+            Point3::new(0.0, 0.0, 10.0 + off),
+            Point3::new(gap, 0.0, 10.0 + off),
+        );
+        let above = certified_gap_cover(&kernel, &mut b, v, p, end, &mut longer);
+        let (above, lift) = (above.unwrap().unwrap(), p.z - 10.0);
+        assert!(above >= lift && above <= lift + 1e-9, "cover {above:e}");
     }
 
     /// (#35649 review) A defect of the kernel, a part of it not written and a stop end a gap's

@@ -4046,7 +4046,35 @@ pub fn point_face_gap_bound(
         return Ok(None);
     }
     let rec = brep.face(face)?;
-    let (u_dom, v_dom) = (rec.uv_domain.u_interval(), rec.uv_domain.v_interval());
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    point_surface_gap_bound(k, surface, &rec.uv_domain, point, uv_hint)
+}
+
+/// [`point_face_gap_bound`] on a surface that need not be a face's: `uv_hint` clamped into
+/// `uv_domain`.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub fn point_surface_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &crate::geom::extent2d::Extent2d,
+    point: crate::math::Point3,
+    uv_hint: Point2,
+) -> Result<Option<f64>> {
+    k.check_cancelled(OP)?;
+    if !(point.x.is_finite()
+        && point.y.is_finite()
+        && point.z.is_finite()
+        && uv_hint.x.is_finite()
+        && uv_hint.y.is_finite())
+    {
+        return Ok(None);
+    }
+    let (u_dom, v_dom) = (uv_domain.u_interval(), uv_domain.v_interval());
     let (u0, u1) = (u_dom.min(), u_dom.max());
     let (v0, v1) = (v_dom.min(), v_dom.max());
     if !(u0.is_finite()
@@ -4058,9 +4086,6 @@ pub fn point_face_gap_bound(
     {
         return Ok(None);
     }
-    let Some(surface) = rec.surface.as_ref() else {
-        return Ok(None);
-    };
     let surface = surface.clone_for_evaluation()?;
     let uv_dom = Point2::new(uv_hint.x.max(u0).min(u1), uv_hint.y.max(v0).min(v1));
     let mut net = match NetSurface::of(k, &surface, &[uv_dom])? {

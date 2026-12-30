@@ -5411,9 +5411,10 @@ mod tests {
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
     }
 
-    /// (#35649 review) A flat strip along x whose last span is 8e-10 of its range wide and runs from x = 10
-    /// to the side at x = 20: every foot on it is at the side by its parameter. Only a point of the side
-    /// itself has a boundary row under it; for one 5 or 10 short of it the row's normals are not the
+    /// (#35649 review) A flat strip along x whose last span is 1.3e-8 of its range wide and runs from
+    /// x = 10 to the side at x = 20 (a surface holds no span much narrower). There 1e-9 of the range,
+    /// within which a foot is at the side by its parameter, is 0.77 in space. Only a point of the side
+    /// itself has a boundary row under it; for one 0.5 or 0.6 short of it the row's normals are not the
     /// edge's. By the parameter alone the row was taken for all three.
     #[test]
     fn a_foot_far_from_a_side_in_space_is_on_no_boundary_row() {
@@ -5428,7 +5429,7 @@ mod tests {
             vec![row(0.0), row(10.0), row(20.0)],
             1,
             1,
-            vec![0.0, 0.0, 1.0 - 8e-10, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0 - 1.3e-8, 1.0, 1.0],
             vec![0.0, 0.0, 1.0, 1.0],
         );
         let n = Net {
@@ -5438,7 +5439,7 @@ mod tests {
                 &Surface::from(BSplineSurface::from_gw_nurb(&patch.unwrap())),
             )
         };
-        for (x, on_the_row) in [(20.0, true), (15.0, false), (10.0, false)] {
+        for (x, on_the_row) in [(20.0, true), (19.5, false), (19.4, false)] {
             let p = Vec3::new(x, 5.0, 0.0);
             let [u, v] = n.foot(p, None).unwrap().unwrap();
             assert!((u - 1.0).abs() <= 1e-9, "{x}: the foot is at u = {u}");
