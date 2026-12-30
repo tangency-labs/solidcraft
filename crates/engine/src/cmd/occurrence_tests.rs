@@ -580,6 +580,9 @@ fn body_and_component_renames_keep_hidden_copies_through_history() {
         ("edit.undo", json!({})),
         ("edit.redo", json!({})),
         ("edit.redo", json!({})),
+        ("occurrence.rename", json!({"occurrence": second, "name": "Spare"})),
+        ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
     ] {
         run(&mut s, command, params);
         assert!(s.body_visible(&name(&s, &[first])), "{command}: the first copy stays visible");
@@ -822,6 +825,72 @@ fn component_rename_carries_into_placement_names() {
     run(&mut s, "component.rename", json!({"component": component, "name": "box"}));
     assert_eq!([name(&s, first), name(&s, second), name(&s, third)], ["box:1", "box:2", "Blockade:3"]);
     assert_eq!(run(&mut s, "component.list", json!({}))["components"][0]["children"][0]["name"], "box:1");
+}
+
+/// #33891: `occurrence.rename` names one placement, as an import can, which `component.rename`
+/// then leaves alone, until it is named after its component again.
+#[test]
+fn occurrence_rename_names_one_placement() {
+    let mut s = Session::default();
+    let (component, first) = created(&mut s, "Block");
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
+    let names = |s: &Session| [first, second].map(|id| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone());
+    assert!(!s.occurrence_has_own_name(second));
+    let reply = run(&mut s, "occurrence.rename", json!({"occurrence": "Block:2", "name": "  Left foot "}));
+    assert_eq!((reply["occurrence"].as_u64(), reply["name"].as_str()), (Some(second), Some("Left foot")));
+    assert_eq!(names(&s), ["Block:1", "Left foot"]);
+    assert_eq!(s.doc.components.iter().find(|c| c.id == component).unwrap().name, "Block", "the part keeps its name");
+    assert!(s.occurrence_has_own_name(second) && !s.occurrence_has_own_name(first));
+    run(&mut s, "component.rename", json!({"component": component, "name": "Foot"}));
+    assert_eq!(names(&s), ["Foot:1", "Left foot"]);
+    // A name another placement has would find the wrong one.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Left foot"}))["name"], "Left foot (2)");
+    assert_eq!(
+        run(&mut s, "occurrence.rename", json!({"occurrence": second, "name": "Left foot"}))["name"],
+        "Left foot",
+        "its own name is not taken"
+    );
+    // Named after its component it follows the component again.
+    run(&mut s, "occurrence.rename", json!({"occurrence": second, "name": "Foot:7"}));
+    run(&mut s, "component.rename", json!({"component": component, "name": "Pad"}));
+    assert_eq!(names(&s)[1], "Pad:7");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s)[1], "Left foot");
+    for bad in [
+        json!({"occurrence": second, "name": "  "}),
+        json!({"occurrence": second, "name": "x".repeat(129)}),
+        json!({"occurrence": second}),
+        json!({"name": "A"}),
+    ] {
+        assert!(s.execute("occurrence.rename", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(names(&s)[1], "Left foot");
+}
+
+/// #33891: a new name never takes over what already finds something else: an id, also one given
+/// out later, the design's `root` and `0`, or the name of a component that is placed once.
+#[test]
+fn occurrence_rename_leaves_ids_and_component_names_alone() {
+    let mut s = Session::default();
+    let (plate, first) = created(&mut s, "Plate");
+    let (_, pin) = created(&mut s, "Pin");
+    let find =
+        |s: &mut Session, key: Value| run(s, "occurrence.ground", json!({"occurrence": key, "grounded": false}))["occurrence"].as_u64().unwrap();
+    let next = s.doc.next_id;
+    for name in ["root", "ROOT", "0", "007", &pin.to_string(), &next.to_string()] {
+        let error = s.execute("occurrence.rename", &json!({"occurrence": first, "name": name})).unwrap_err().to_string();
+        assert!(error.contains("commands read it as an id"), "{name}: {error}");
+    }
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    assert_eq!(find(&mut s, json!(copy)), copy);
+    // `Pin` finds the only pin, and still does.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Pin"}))["name"], "Pin (2)");
+    assert_eq!(find(&mut s, json!("Pin")), pin);
+    // Its own component's name is free to use, and a number an import gave may stay.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": pin, "name": "Pin"}))["name"], "Pin");
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == copy).unwrap().name = "12345".into();
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": copy, "name": "12345"}))["name"], "12345");
 }
 
 /// A component renamed to a name another part has already must not take that part's placement
@@ -1793,6 +1862,9 @@ fn combine_with_tools_of_several_placements_cuts_at_each() {
     assert!(warning.contains("`Bit (Drill:2)` is kept: it is a placement of `Bit`"), "{warning}");
     // Renaming the component renames its placements (`Tool:2`); the combine follows them.
     run(&mut s, "component.rename", json!({"component": "Drill", "name": "Tool"}));
+    near(&json!(volume(&s)), 100_000.0 - 2.0 * 500.0);
+    // So it does when one placement gets a name of its own (#33891).
+    run(&mut s, "occurrence.rename", json!({"occurrence": "Tool:2", "name": "Upper hole"}));
     near(&json!(volume(&s)), 100_000.0 - 2.0 * 500.0);
     run(&mut s, "occurrence.move", json!({"occurrence": "Tool:3", "space": "world", "translate": [100, 0, 0]}));
     run(&mut s, "component.capture_position", json!({}));

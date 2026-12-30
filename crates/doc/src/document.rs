@@ -965,6 +965,12 @@ pub struct Extent {
     /// they keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_snapped_face: bool,
+    /// To Object on a face that is not parallel to the sketch: the end is a face without a history, so
+    /// the whole body is named from geometry once the end meets another face, and with a To offset
+    /// always. Designs saved before the end had the name of the extrude's cap there (`F<id>:top`) open with it set, so
+    /// what they picked is still found (#43436).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_guessed_end: bool,
     /// To Next: each part of the profile runs on until it first meets a solid body's material,
     /// or, where it starts inside it, until it leaves it, instead of `distance`. Off in every
     /// design saved before it (`format/v85/extrude-to-next.rs`).
@@ -6406,7 +6412,7 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 /// A parameter that is left out when it is 0 (an optional shape knob).
-fn is_zero(v: &f64) -> bool {
+pub(crate) fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
@@ -7444,6 +7450,7 @@ impl FeatureKind {
             FeatureKind::SplitFace { .. } => DefaultFeatureKind::SplitFace,
             FeatureKind::ConstructionAxis { .. } => DefaultFeatureKind::Axis,
             FeatureKind::ConstructionPoint { .. } => DefaultFeatureKind::Point,
+            FeatureKind::Move { copy: true, .. } => DefaultFeatureKind::CopyMove,
             FeatureKind::Move { .. } => DefaultFeatureKind::Move,
             FeatureKind::Scale { .. } => DefaultFeatureKind::Scale,
             FeatureKind::OffsetFace { .. } => DefaultFeatureKind::OffsetFace,
@@ -7717,6 +7724,7 @@ define_default_feature_kinds!(
     Axis => ("Axis", "feature_name.Axis", Some("ui.axis")),
     Point => ("Point", "feature_name.Point", Some("ui.point")),
     Move => ("Move", "feature_name.Move", Some("ui.move")),
+    CopyMove => ("Copy/Move", "feature_name.Copy/Move", Some("ui.copy_move")),
     Scale => ("Scale", "feature_name.Scale", Some("ui.scale")),
     OffsetFace => ("OffsetFace", "feature_name.OffsetFace", Some("cmd.solid_offset_face")),
     TransformFace => ("TransformFace", "feature_name.TransformFace", Some("cmd.solid_transform_face")),

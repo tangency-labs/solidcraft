@@ -29,6 +29,147 @@ fn qualify_refined_thicken(body: &Body) -> Result<()> {
     }
 }
 
+/// How long [`walls_open_where_faces_meet`] tries the faces of a sheet: no more are tried after it.
+/// Shorter in the browser, where the work holds up the page and nothing can cancel it.
+const FACES_TRIED_FOR: web_time::Duration = web_time::Duration::from_millis(if cfg!(target_arch = "wasm32") { 300 } else { 2000 });
+
+thread_local! {
+    /// The limit in place of [`FACES_TRIED_FOR`] ([`trying_faces_for`]).
+    static TRIED_FOR: std::cell::Cell<web_time::Duration> = const { std::cell::Cell::new(FACES_TRIED_FOR) };
+    /// The [`Wording`] this thread's work is in: whether it leaves the tries to a later run, and
+    /// what a refusal went without.
+    static WORDING: std::cell::Cell<(bool, Untried)> = const { std::cell::Cell::new((false, Untried::Nothing)) };
+}
+
+/// The tries a refusal was worded without ([`Wording`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Untried {
+    Nothing,
+    /// All, left to a later run.
+    LeftOut,
+    /// Those there was no time for.
+    CutShort,
+}
+
+/// Runs `f` with the faces of a refused sheet tried for `limit` at most, for tests of the limit.
+#[doc(hidden)]
+pub fn trying_faces_for<R>(limit: web_time::Duration, f: impl FnOnce() -> R) -> R {
+    struct Restore(web_time::Duration);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRIED_FOR.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TRIED_FOR.with(|c| c.replace(limit)));
+    f()
+}
+
+/// While it lives, whether this thread's work words a refusal in full, which can take tries of its
+/// own ([`walls_open_where_faces_meet`]). A preview's first pass leaves them to the certified pass
+/// that follows once the inputs stand still, and which new inputs stop.
+#[must_use = "the scope ends when the value is dropped"]
+pub(super) struct Wording((bool, Untried));
+
+impl Wording {
+    pub(super) fn left_to_a_later_run(later: bool) -> Self {
+        Self(WORDING.with(|c| c.replace((later, Untried::Nothing))))
+    }
+
+    /// Whether a refusal left its tries to a later run, which may say more: it is not kept.
+    pub(super) fn left_out(&self) -> bool {
+        WORDING.with(std::cell::Cell::get).1 == Untried::LeftOut
+    }
+
+    /// Whether the time for a refusal's tries ran out. It is kept while the inputs are the same, as
+    /// another run would take as long again, but not saved ([`FeatureResult::tries_cut`]).
+    pub(super) fn cut_short(&self) -> bool {
+        WORDING.with(std::cell::Cell::get).1 == Untried::CutShort
+    }
+}
+
+impl Drop for Wording {
+    fn drop(&mut self) {
+        WORDING.with(|c| c.set(self.0));
+    }
+}
+
+/// Notes a refusal worded without all its tries ([`Wording`]).
+fn worded_without(tries: Untried) {
+    WORDING.with(|c| c.set((c.get().0, tries)));
+}
+
+/// What a refused Thicken says first where the walls of a stitched sheet's faces don't close.
+const WALLS_DO_NOT_CLOSE: &str = "Thicken can't close the wall where the stitched faces meet.";
+
+/// What it says first where the kernel gives another reason or none, and alone where nothing helps.
+const NO_CLOSED_WALL: &str = "Thicken can't make a closed wall of this sheet.";
+
+/// How the way out begins that the kernel's refusal names for a sheet of flat and cylindrical faces.
+const THICKENED_ONE_BY_ONE: &str = "Unstitch the surface, thicken its faces one by one";
+
+/// `refused`, the refusal to thicken the stitched sheet `sheet`, in plain words where its walls
+/// don't close or the kernel fails for a reason of its own (no size, input or face to change), with
+/// what to do about it where that helps. The kernel's own way out is kept
+/// ([`THICKENED_ONE_BY_ONE`]). On other sheets: taken apart, the faces thicken. Each of them is
+/// tried, with the kernel's check, so the advice always works; it is left out where one doesn't
+/// thicken alone either, or where they can't all be tried in [`FACES_TRIED_FOR`] (that refusal
+/// isn't saved, [`Wording`]). The kernel's own words go to the log. Any other refusal is returned as it is.
+fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symmetric: bool, refused: kernel::KernelError) -> kernel::KernelError {
+    use kernel::OffsetCause::{LoopGap, NotManifold};
+    // (read first: the faces tried below may fail in the kernel with codes of their own)
+    let code = kernel::failure::code_for(&refused);
+    let gap = matches!(&refused, kernel::KernelError::Wrapper { error, .. } if matches!(error.offset, Some(LoopGap | NotManifold)));
+    let open = gap || code.as_ref().is_some_and(kernel::failure::not_a_closed_solid);
+    // (a refusal that names a size or an input is no `Wrapper`, or is the offset's own and says so)
+    let unnamed = matches!(&refused, kernel::KernelError::Wrapper { error, .. } if error.offset.is_none())
+        && code.as_ref().is_none_or(|c| c.operation != "OffsetRefused");
+    if !(open || unnamed) || !sheet.is_surface() || sheet.face_count() < 2 {
+        return refused;
+    }
+    // This refusal is dropped for a certified run's, which says it.
+    if kernel::rigor::certified_retry_follows() {
+        kernel::rigor::worded_by_rigor();
+        return refused;
+    }
+    let first = if open { WALLS_DO_NOT_CLOSE } else { NO_CLOSED_WALL };
+    // Flat and cylindrical faces have a better way out, one solid, which the kernel names itself.
+    if let kernel::KernelError::Wrapper { note, .. } = &refused
+        && let Some((_, way)) = note.split_once(THICKENED_ONE_BY_ONE)
+    {
+        let words = format!("{first} {THICKENED_ONE_BY_ONE}{way}.");
+        log::warn!("Thicken `{feature}`: {refused}");
+        return kernel::failure::with_code(kernel::KernelError::Failed(words), code);
+    }
+    if WORDING.with(std::cell::Cell::get).0 {
+        worded_without(Untried::LeftOut);
+        return refused;
+    }
+    let (began, limit) = (web_time::Instant::now(), TRIED_FOR.with(std::cell::Cell::get));
+    let each_thickens = kernel::unstitch(sheet, &[]).and_then(|(faces, _)| {
+        for face in &faces {
+            if began.elapsed() >= limit {
+                worded_without(Untried::CutShort);
+                return Ok(false);
+            }
+            // (checked at once: a check left to the feature's end would come after the advice)
+            kernel::validating(kernel::Validation::EachStep, || kernel::thicken(face, thickness, symmetric)).0?;
+        }
+        Ok(true)
+    });
+    let words = match each_thickens {
+        Err(stopped @ kernel::KernelError::Stopped(_)) => return stopped,
+        Ok(true) => {
+            format!(
+                "{first} Use Unstitch on the sheet, then thicken the pieces together in one Thicken. \
+                 Each face then gets its own wall, so the walls can overlap or leave a gap where the faces meet."
+            )
+        }
+        Ok(false) | Err(_) => NO_CLOSED_WALL.into(),
+    };
+    log::warn!("Thicken `{feature}`: {refused}");
+    kernel::failure::with_code(kernel::KernelError::Failed(words), code)
+}
+
 /// Prefer the two-sided history for a new symmetric wall. Direct thickening
 /// can build a valid solid while giving both offset skins the same origin,
 /// leaving neither skin with an unambiguous persistent face name.
@@ -406,7 +547,8 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
+                    let thickened = kernel::thicken(&source.body, t, *symmetric)
+                        .map_err(|e| kernel::failure::and_said(walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e), &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

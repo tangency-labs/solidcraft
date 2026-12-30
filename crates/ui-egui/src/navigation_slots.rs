@@ -112,7 +112,7 @@ pub(crate) const SELECTION_MODE_ICONS: [&str; 6] =
 
 /// Each drag scope's icon on the Navigation Bar, in [`DragScope::ALL`] order: a flat robot arm
 /// with the parts that move filled (`crate::drag_scope::bar_icon`). The ribbon has its own.
-pub(crate) const DRAG_SCOPE_ICONS: [&str; 4] = ["drag_assembly", "drag_subassembly", "drag_joint", "drag_none"];
+pub(crate) const DRAG_SCOPE_ICONS: [&str; 5] = ["drag_assembly", "drag_subassembly", "drag_joint", "drag_active", "drag_none"];
 
 /// The selection modes with their icons, in the menu's order.
 pub(crate) fn selection_mode_icons() -> impl Iterator<Item = (PickMode, &'static str)> {

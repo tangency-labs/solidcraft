@@ -682,6 +682,11 @@ fn bodies_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
+    /// Take each body's history along: the features that built it, and the sketches and
+    /// construction geometry only they use, move into its component. A body whose history
+    /// something else depends on moves without it, and `notices` says why. Default: `false`.
+    #[serde(default)]
+    pub history: Option<bool>,
     // Optional in the type and required in the schema (`bodies_required`).
     /// The bodies, by name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -696,8 +701,12 @@ pub struct BodyComponent {
     pub component: u64,
     /// The body it holds, by name.
     pub body: String,
-    /// The Body Transfer feature that moved the body, by id.
-    pub feature: u64,
+    /// The Body Transfer feature that moved the body, by id. Left out when its history moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// With `history`: the features and sketches that moved along, by name in timeline order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<String>,
 }
 
 /// What `component.from_bodies` returns.
@@ -705,6 +714,9 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
+    /// With `history`: each body that moved without its history, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1971,6 +1983,39 @@ pub struct GroundResult {
     /// Degrees of freedom and the fixed-occurrence list are omitted.
     #[serde(flatten)]
     pub solved: super::joints::SolveReport,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+fn occurrence_and_name_required(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "name");
+}
+
+/// Rename one placement of a component. The component and its other placements keep their names.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = occurrence_and_name_required)]
+pub struct RenameOccurrenceParams {
+    // Optional in the type and required in the schema (`occurrence_and_name_required`).
+    /// The occurrence, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceRef")]
+    pub occurrence: Option<OccurrenceRef>,
+    /// The new name. One another placement or component has takes the next free number:
+    /// `Left (2)`. A bare number or `root` is refused, as commands read those as ids.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentName")]
+    pub name: Option<ComponentName>,
+}
+
+/// What `occurrence.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenameOccurrenceResult {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name now, trimmed, with the number it took when the name was another's.
+    pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
