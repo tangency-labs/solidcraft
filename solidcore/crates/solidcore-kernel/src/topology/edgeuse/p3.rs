@@ -5097,13 +5097,22 @@ pub(crate) fn covered_trimless_faces(
 /// longer makes (gen1108 edges 6, 9 and 15), and an edge the join itself raised
 /// (`UpdateObjectTolerance`) but no face bound did had them covered nowhere. An edge a face
 /// bound raised is covered again here, on its final trims. An edge that is gone, or whose
-/// cover fails (other than unported or cancelled), is left as it stands.
+/// cover fails (other than unported or cancelled), is left as it stands. So is an edge of more
+/// than [`SEWN_EDGE_KNOTS`] knots while a file's import sews a part that
+/// [`has_very_long_edges`]: the import holds such an edge to its trims by their sampled distance
+/// when they are set ([`trim_raise_distance`]), because proving them took hours
+/// (tangency-labs/solidcraft#37409).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
 pub(crate) fn cover_joined_trims(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
     for &e in edges {
+        if k.caches.sample_long_trim_raise
+            && ignored(edge_knots(b, e))?.is_some_and(|knots| knots > SEWN_EDGE_KNOTS)
+        {
+            continue;
+        }
         ignored(cover_joined_edge_trims(k, b, e))?;
     }
     Ok(())
@@ -8503,6 +8512,58 @@ mod tests {
             withheld += 1;
         }
         assert!(withheld >= 1, "no raise that would reach");
+    }
+
+    /// While a file's import sews its faces ([`Kernel::with_long_trims_sampled`],
+    /// tangency-labs/solidcraft#37409), the trims of a joined edge of more than
+    /// [`SEWN_EDGE_KNOTS`] knots are not proved: the edge keeps its tolerance and no bound is
+    /// worked out. The box edge whose trim moved `1e-4`, given 300 knots on the same line, is
+    /// raised to its bound outside the import, and with its own few knots inside it too.
+    #[test]
+    fn a_long_joined_edge_is_not_proved_while_an_import_sews() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let cover = |long: bool, import: bool| {
+            let (mut k, mut b, e, _) = box_with_moved_trim(1e-4);
+            if long {
+                let iv = b.edge(e).unwrap().interval;
+                let line = b.edge(e).unwrap().curve.clone().unwrap();
+                let at: Vec<f64> = (0..300)
+                    .map(|i| iv.min() + (iv.max() - iv.min()) * f64::from(i) / 299.0)
+                    .collect();
+                let points = at
+                    .iter()
+                    .map(|&t| {
+                        let p = line.evaluate_point(&k, t).unwrap();
+                        CPoint::new(p.x, p.y, p.z, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![iv.min()];
+                knots.extend(&at);
+                knots.push(iv.max());
+                let net = NlCurve::new(points, 1, knots).unwrap();
+                b.edge_mut(e).unwrap().curve =
+                    Some(Curve::from(BSplineCurve::from_nurb(net, 3, false)));
+            }
+            assert_eq!(edge_knots(&b, e).unwrap() > SEWN_EDGE_KNOTS, long);
+            let before = b.edge(e).unwrap().tolerance;
+            let bounds = k.work_counters.trim_deviation_bounds();
+            if import {
+                k.with_long_trims_sampled(|k| cover_joined_trims(k, &mut b, &[e]))
+            } else {
+                cover_joined_trims(&k, &mut b, &[e])
+            }
+            .unwrap();
+            let raised = b.edge(e).unwrap().tolerance;
+            let proved = k.work_counters.trim_deviation_bounds() - bounds;
+            (raised >= 1e-4 * (1.0 - 1e-9), raised == before, proved > 0)
+        };
+        for (long, import) in [(false, false), (false, true), (true, false)] {
+            let got = cover(long, import);
+            assert_eq!(got, (true, false, true), "long {long}, import {import}");
+        }
+        assert_eq!(cover(true, true), (false, true, false));
     }
 
     /// #20373 review r4: an error once a joined edge may be raised returns with the edge's

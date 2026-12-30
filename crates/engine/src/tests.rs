@@ -3845,6 +3845,7 @@ mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
+mod uprights_between_unequal_rims_saved;
 mod variable_round_of_cut_rims_saved;
 mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
