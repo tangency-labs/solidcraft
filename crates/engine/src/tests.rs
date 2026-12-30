@@ -3390,6 +3390,7 @@ mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
