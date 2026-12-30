@@ -307,6 +307,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                     missing: 0,
                     lit: None,
                     turn: None,
+                    flip: false,
                     // (a long chain of edges leaves the rest of the panel in sight, W107)
                     rows: Some(4),
                 }),
@@ -530,7 +531,7 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
         .filter(|(face, blended, ..)| match weld_type {
-            // no concave face on a touching mitre (B18, Alexander 18 Dec)
+            // no concave face on a touching mitre (B18, AlexanderMech 18 Dec)
             WeldType::Butt => !(mitre && *face == Face::Concave),
             WeldType::Fillet => true,
             _ => !*blended,

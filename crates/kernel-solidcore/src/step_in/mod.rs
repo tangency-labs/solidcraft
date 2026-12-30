@@ -8,12 +8,14 @@
 //! warning rather than a failure wherever the rest of the file is still usable.
 
 mod checks;
+mod flat;
 mod free_curves;
 pub mod p21;
 mod parallel;
 mod pmi;
 pub mod records;
 mod store;
+mod tasks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -27,7 +29,7 @@ pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
-pub use pmi::{ReadPmi, step_read_pmi};
+pub use pmi::{ReadPmi, step_read_callout_text, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
@@ -380,6 +382,7 @@ struct Reader {
     /// has read an angle so far) and the entities looked at for one.
     angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
+    tasks: tasks::Index,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
     /// Plain representation relationships (same product, no placement).
@@ -542,6 +545,7 @@ impl Reader {
             units: HashMap::new(),
             angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
+            tasks: tasks::Index::default(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
             pd_reps: HashMap::new(),
@@ -678,6 +682,7 @@ impl Reader {
             }
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+            self.tasks.observe(id, e);
             match e.name() {
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
@@ -1000,6 +1005,33 @@ impl Reader {
             }
         }
         None
+    }
+
+    /// Attach the part and its placement paths only when the context identifies
+    /// one body directly. Shared or unused contexts remain file findings.
+    fn note_uncertainties(&mut self, findings: Vec<solidcore_record::step::uncertainty::Finding>) {
+        if findings.is_empty() {
+            return;
+        }
+        let mut owners: HashMap<u64, BTreeSet<u64>> = findings.iter().filter_map(|f| f.context).map(|id| (id, BTreeSet::new())).collect();
+        for (&rep, (items, context)) in &self.reps {
+            let Some(bodies) = context.and_then(|id| owners.get_mut(&id)) else { continue };
+            if bodies.len() > 1 {
+                continue;
+            }
+            // A single surface model can plan both a solid and a sheet.
+            let direct = items.iter().copied().filter(|&item| self.ex.get(item).is_some_and(|e| body_item(rep, e.name())));
+            for piece in direct.flat_map(|item| solidcore_step::topology::items(&self.ex, item)) {
+                bodies.insert(piece);
+                if bodies.len() > 1 {
+                    break;
+                }
+            }
+        }
+        for finding in findings {
+            let item = finding.context.and_then(|id| owners.get(&id)).filter(|bodies| bodies.len() == 1).and_then(|bodies| bodies.first().copied());
+            self.note(IssueKind::File, item, 0, finding.detail);
+        }
     }
 
     fn units_of(&mut self, rep: u64) -> Units {
@@ -3117,9 +3149,17 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
+        // Read the original sets, before a single distance is chosen for geometry.
+        let declared = solidcore_record::step::protocol::declared(&ex.schemas);
+        let uncertainty = if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(Some(_))) {
+            solidcore_record::step::uncertainty::check(&ex)
+        } else {
+            Vec::new()
+        };
         rd.closed_surface_models = mode.read.closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
+        rd.note_uncertainties(uncertainty);
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {
@@ -3323,9 +3363,26 @@ impl LiveReading {
         if let Some(first) = ex.duplicates.first() {
             rd.warn(format!("{} entity ids are defined twice (first #{first}); the first definitions were used", ex.duplicates.len()));
         }
-        if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
+        let declared = solidcore_record::step::protocol::declared(&ex.schemas);
+        if let Some(mut warning) = declared.warning {
+            if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(None)) {
+                warning.push_str(". No edition for consistent_uncertainty WR1, so it was not checked");
+            }
             rd.warn(warning);
         }
+        let step_tasks = match std::mem::take(&mut rd.tasks).read(&ex, declared.protocol) {
+            Ok(records) => {
+                let broken = records.iter().filter(|r| !r.issues.is_empty()).count();
+                if broken > 0 {
+                    rd.warn(format!("STEP work instructions: {broken} records have unresolved links or conditions (see step_tasks)"));
+                }
+                records
+            }
+            Err(reason) => {
+                rd.warn(format!("STEP work instructions omitted: {reason}"));
+                Vec::new()
+            }
+        };
         // Curves on their own are left out: the import takes solids and surfaces only.
         let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
         let note = free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
@@ -3392,6 +3449,7 @@ impl LiveReading {
             warnings,
             report,
             representations,
+            step_tasks,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

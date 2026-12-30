@@ -161,6 +161,28 @@ pub fn run_beside<R>(
     (answer, done)
 }
 
+/// Run `work(i)` for every `i` in `0..len`, spread over up to `most` copies ([`run`], at most
+/// [`threads`]), each taking the next index not yet taken; panics per item are caught.
+#[inline(never)]
+pub fn run_indexed(name: &str, len: usize, most: usize, work: &(dyn Fn(usize) + Sync)) {
+    let copies = threads().min(most).min(len);
+    if copies < 2 {
+        for i in 0..len {
+            let _ = catch_unwind(AssertUnwindSafe(|| work(i)));
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let take = |_copy: usize| loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= len {
+            break;
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| work(i)));
+    };
+    let _ = run(name, copies, &take);
+}
+
 /// `f` on every item, spread over up to `most` copies ([`run`], at most [`threads`]), each
 /// taking the next item not yet taken; results in item order, `None` where an item panicked.
 pub fn map<T: Sync, R: Send>(
@@ -176,18 +198,13 @@ pub fn map<T: Sync, R: Send>(
             .map(|item| catch_unwind(AssertUnwindSafe(|| f(item))).ok())
             .collect();
     }
-    let next = AtomicUsize::new(0);
     let made: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
-    let take = |_copy: usize| loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        let (Some(item), Some(slot)) = (items.get(i), made.get(i)) else {
-            break;
-        };
-        let answer = catch_unwind(AssertUnwindSafe(|| f(item))).ok();
-        *slot.lock().unwrap_or_else(PoisonError::into_inner) = answer;
-    };
-    // (every item runs under `catch_unwind`, so no copy panics)
-    let _ = run(name, copies, &take);
+    run_indexed(name, items.len(), most, &|i| {
+        if let (Some(item), Some(slot)) = (items.get(i), made.get(i)) {
+            let answer = f(item);
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        }
+    });
     made.into_iter()
         .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
         .collect()
