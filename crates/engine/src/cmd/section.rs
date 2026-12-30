@@ -2,6 +2,7 @@
 //! what lies on its positive side, so the part kept is what every plane keeps: two square to
 //! each other keep a quarter. It changes no geometry; each change is an undo step of its own.
 
+use cad_geom::plane_geom::same_half_space;
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -63,8 +64,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr or at?: expr, which move it as in inspect.section; \
              bodies?: [world body names] (default: the visible bodies the plane cuts; a named body is measured hidden or not, and listed with area 0 when \
              the plane misses it) → the area of the cut, from the exact faces: area_mm2 (every body's summed), bodies: [{body, area_mm2, perimeter_mm \
-             (outer loops and holes), region_count, regions: [{area_mm2, perimeter_mm, centroid: [x,y,z] in the world, holes}]}], unmeasured: [{body, \
-             reason}] (mesh bodies, open bodies and sections that can't be read exactly: they are left out of area_mm2). A plane within 1e-6 mm of a \
+             (outer loops and holes), region_count, centroid?, second_moments?: {ixx_mm4, iyy_mm4, ixy_mm4} (its regions together, about axes through that \
+             centroid along the reply's x_axis and y_axis), regions: [{area_mm2, perimeter_mm, centroid: [x,y,z] in the world, holes, second_moments \
+             (about its own centroid)}]}], unmeasured: [{body, reason}] (mesh bodies, open bodies and sections that can't be read exactly: they are left out of area_mm2). A plane within 1e-6 mm of a \
              flat face, on either side, measures that face. Shows nothing and changes nothing: the section on show stays",
         ),
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
@@ -267,8 +269,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         None if add || replace.is_some() => s.section_hatch,
         None => true,
     };
-    let tol = 1e-9 * (1.0 + origin.len());
-    let same = |c: &SectionPlane| Some(c.id) != replace && (c.normal - normal).len() <= 1e-9 && c.normal.dot(origin - c.origin).abs() <= tol;
+    let same = |c: &SectionPlane| Some(c.id) != replace && same_half_space((c.origin, c.normal), (origin, normal));
     // The plane is one the hidden Analysis folder brings back: it cuts nothing now, so adding it
     // shows the folder again, with it, and adds nothing (#29123). It stays as it is.
     if add
@@ -503,7 +504,9 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let (origin, normal, _) = moved_plane(s, p, cmd)?;
-    let cut = Plane::from_normal(origin, normal)
+    // The plane's own axes are the ones the second moments are about.
+    let cut = super::measure_moments::axes_on(normal.into(), None)
+        .map(|[x, y]| Plane { origin, x: x.into(), y: y.into() })
         .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
         .ok_or_else(|| bad(cmd, "the plane must be finite"))?;
     let named = string_list(cmd, p, "bodies")?;
@@ -530,14 +533,27 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             // A body the plane misses is listed only when asked for by name.
             Ok(regions) if regions.is_empty() && named.is_empty() => {}
             Ok(regions) => {
+                let Some((moments, whole)) = super::measure_moments::of_regions(regions.iter().map(|r| &r.region)) else {
+                    unmeasured.push(left_out("the second moments of area of its section are not finite".into()));
+                    continue;
+                };
                 let body = contract::SectionBody {
                     body: b.name.clone(),
                     area_mm2: regions.iter().map(|r| r.area).sum(),
                     perimeter_mm: regions.iter().map(|r| r.perimeter).sum(),
                     region_count: regions.len(),
+                    centroid: whole.map(|(c, _)| arr(cut.to_world(c.into()))),
+                    second_moments: whole.map(|(_, m)| m),
                     regions: regions
                         .iter()
-                        .map(|r| contract::SectionRegion { area_mm2: r.area, perimeter_mm: r.perimeter, centroid: arr(r.centroid), holes: r.holes })
+                        .zip(moments)
+                        .map(|(r, second_moments)| contract::SectionRegion {
+                            area_mm2: r.area,
+                            perimeter_mm: r.perimeter,
+                            centroid: arr(r.centroid),
+                            holes: r.holes,
+                            second_moments,
+                        })
                         .collect(),
                 };
                 area += body.area_mm2;
@@ -552,6 +568,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = contract::SectionMeasured {
         origin: arr(origin).map(|v| v + 0.0),
         normal: arr(normal).map(|v| v + 0.0),
+        x_axis: arr(cut.x),
+        y_axis: arr(cut.y),
         area_mm2: area,
         bodies,
         unmeasured,
@@ -651,9 +669,9 @@ pub(super) fn faced_plane(s: &Session, section: &Value, cmd: &str) -> Result<Sec
     state.planes.first().or(state.hidden.first()).copied().ok_or_else(|| bad(cmd, format!("the saved section `{name}` has no plane")))
 }
 
-/// Saved planes are copies of the planes shown, so equal means the stored values are the same.
+/// A saved plane can be shown through another point on the same oriented plane.
 fn same_planes(a: &[SectionPlane], b: &[SectionPlane]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.origin == b.origin && a.normal == b.normal)
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && same_half_space((a.origin, a.normal), (b.origin, b.normal)))
 }
 
 /// Keep the section on show under a name, replacing a saved section of that name.
@@ -755,21 +773,28 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// Put `planes` on show beside the section's own: one the section has already (the same origin,
-/// normal and saved source) is shown, the others join it with the lowest free ids. A hidden Analysis folder
-/// shows again, with the planes it hid.
+/// Show the saved cuts alongside the current ones. Reuse an existing cut even
+/// if its point moved along the plane. Keep different saved sources separate.
 fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result<()> {
     if let Some(back) = s.section_folder.take() {
         set_shown(s, &back, true);
     }
-    let same =
-        |a: &SectionPlane, b: &SectionPlane| (a.normal - b.normal).len() <= 1e-9 && (a.origin - b.origin).len() <= 1e-9 * (1.0 + a.origin.len());
     for c in &state.planes {
         let slice = state.slices.get(&c.id).copied();
         let width = |s: &Session, id: u64| if s.section_slices.contains_key(&id) { 2 } else { 1 };
         let cuts: usize = s.section.iter().chain(&s.section_hidden).map(|c| width(s, c.id)).sum();
-        let found =
-            s.section.iter().chain(&s.section_hidden).find(|o| same(o, c) && s.section_sources.get(&o.id) == state.sources.get(&c.id)).map(|o| o.id);
+        // A plain plane can still become a slice or vice versa. Two slices
+        // of different thicknesses are separate cuts, even at the same centre.
+        let found = s
+            .section
+            .iter()
+            .chain(&s.section_hidden)
+            .find(|o| {
+                s.section_sources.get(&o.id) == state.sources.get(&c.id)
+                    && same_half_space((o.origin, o.normal), (c.origin, c.normal))
+                    && s.section_slices.get(&o.id).zip(slice).is_none_or(|(&old, new)| old == new)
+            })
+            .map(|o| o.id);
         // A plane already there counts once: as it is now, or as the slice it becomes.
         let was = found.map_or(0, |id| width(s, id));
         if cuts - was + if slice.is_some() { 2 } else { 1 } > MAX_SECTION_PLANES
@@ -819,7 +844,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let gone = s.doc_mut().saved_sections.remove(i);
     // Its planes leave the section on show with it (#32599): left there, the cut stayed on the
     // model with no saved section to name it. A plane of the section is the saved one as the
-    // browser tells it: the same cut to a rounding (`same_cut`), and the same slice.
+    // browser tells it: the same half-space and the same slice.
     let is_saved = |s: &Session, c: &SectionPlane| {
         if let Some((saved, _)) = s.section_sources.get(&c.id) {
             return *saved == gone.id;
@@ -827,7 +852,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         gone.planes.iter().any(|p| {
             p.attachment.is_none()
                 && !p.hidden
-                && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal))
+                && same_half_space((c.origin, c.normal), (p.origin, p.normal))
                 && p.slice == s.section_slices.get(&c.id).copied()
         })
     };

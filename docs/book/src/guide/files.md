@@ -130,10 +130,11 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
-A STEP file says which edition of AP242 it follows, and SolidCraft writes Edition 1 (2014). When the
-receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
-STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
-writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+SolidCraft writes AP242 Edition 1 (2014) by default. If the receiver asks for Edition 2 (2020),
+3 (2022) or 4 (2025), choose it under File › Export › CAD & 2D › STEP options. In a script, pass
+`"ap242_edition": 2`, `3` or `4` to `file.export_step`. The reply includes the edition you requested.
+SolidCraft's STEP writer changes only the schema identifier and protocol year. The model and PMI
+records stay the same.
 
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
@@ -825,8 +826,10 @@ Designs folder, or your home folder. SolidCraft doesn't remember the folder that
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
 top component's right-click menu, under **Design**) records who made a design and what it is: project, part
 number, revision, author, organization, description, material, finish (with a list of common
-finishes to pick from; a design that is one part carries them itself) and licence. **OK** applies the changes as
-one undo step. Scripts and agents use the same commands: `document.metadata` reads them,
+finishes to pick from, under any of your own; a design that is one part carries them itself) and
+licence. To keep a finish of your own, type it in the field, open the list beside it and choose **Add to
+My List**: it is then offered first in every design, and the list's buttons move and remove it. Changes to your list count at
+once; **OK** applies the changes to the design as one undo step. Scripts and agents use the same commands: `document.metadata` reads them,
 `document.metadata.set` (`key` and `value`, or `values: {key: value, …}`) and
 `document.metadata.remove` (`key` or `keys`) change them. `document.inspect` and the MCP
 `inspect_design` tool include them.
@@ -986,6 +989,25 @@ a plugin's own cache are left out, because a save or the plugin writes them afre
 cannot show prints one line with its size and SHA-256 instead, and Git goes on with the rest of the
 diff. Web pages that show a repository's changes do not run textconv, so a `.sc` design still shows
 as binary there.
+
+textconv shows what was edited. To see what that did to the shape, compare two saves:
+
+```sh
+git show HEAD~1:bracket.sc > old.sc
+solidcraft-cli compare old.sc bracket.sc
+```
+
+It lists each body that was added, removed or changed, with its volume before and after, and counts
+the bodies that stayed the same. Bodies are matched by name, and a renamed body is matched by its
+shape. A design saved by any release compares: the model kept in its file is used when it still
+fits, and the design is rebuilt when it doesn't. If a body can't be compared, a warning says why and
+the last line says the comparison may be incomplete. Once both files are read, `--time-limit` (300
+seconds by default) stops a comparison that would take too long. `--json` prints the same as JSON,
+with the warnings.
+
+A design saved without its linked bodies doesn't hold the parts as they were: `compare` reads them
+from the linked files as they are now, and warns if one changed since the save. A copy in another
+folder, like `old.sc` above, can also lose its relative links, so put it in the design's own folder.
 
 ## Saving in the web app
 

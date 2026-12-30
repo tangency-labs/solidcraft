@@ -262,13 +262,23 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
             group_ids.dedup();
         }
         app.tree.picked_timeline_groups = group_ids;
-        let items: Vec<_> = range
-            .iter()
-            .filter_map(|entry| match entry {
-                TimelineItem::Feature(id) => Some(json!({"type": "feature", "id": id})),
-                TimelineItem::Group(_) => None,
-            })
-            .collect();
+        // A folded folder inside the range brings the features it holds, as a range in the bottom
+        // History does. As the range's last row it stands alone: they come after it.
+        let mut ids = Vec::new();
+        for (index, entry) in range.iter().enumerate() {
+            match entry {
+                TimelineItem::Feature(id) => ids.push(*id),
+                TimelineItem::Group(group) if index + 1 < range.len() && !crate::timeline_folders::is_open(app, *group, true) => {
+                    let doc = &app.session.doc;
+                    let shown = |id: &u64| {
+                        app.tree.history_show_hidden || doc.feature(*id).is_some_and(|feature| !doc.component_history_hidden(feature.component))
+                    };
+                    ids.extend(folder_features(app, &[*group]).into_iter().filter(shown));
+                }
+                TimelineItem::Group(_) => {}
+            }
+        }
+        let items: Vec<_> = ids.into_iter().map(|id| json!({"type": "feature", "id": id})).collect();
         if items.is_empty() && !(modifiers.command || modifiers.ctrl) {
             let _ = app.run("select.clear", json!({}));
         } else if !items.is_empty() {
