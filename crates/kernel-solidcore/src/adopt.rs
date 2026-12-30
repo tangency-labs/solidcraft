@@ -131,8 +131,9 @@ pub fn to_next(
     })
 }
 
-/// A straight wall the registered kernel made ([`crate::surface_trim::straight_wall`]), held, with what each of its
-/// faces is, in face order. It has no history: these say what its faces are.
+/// A straight wall the registered kernel made ([`solidcraft_kernel_api::HeldKernel::straight_wall`]),
+/// held, with what each of its faces is, in face order. It has no history: these say what its faces
+/// are.
 ///
 /// # Errors
 /// The kernel doesn't say what each face is, once.
