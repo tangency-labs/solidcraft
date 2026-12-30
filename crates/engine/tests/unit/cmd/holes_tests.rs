@@ -805,11 +805,19 @@ fn a_counterbore_in_a_slanted_face_leans_as_the_face_does_at_every_depth() {
             assert!((lean - slope).abs() < 1e-3 && off, "Ø{width} x {depth}: {lean}");
         }
     }
+    // One counterbore within another: Ø8 in the floor of Ø14.
+    let mut s = slanted_block();
+    run(&mut s, "solid.cylinder", json!({"base": [30, 0, 10], "axis": [0, 1, 0], "radius": 7, "height": 13, "operation": "cut"}));
+    let hole = json!({"position": [30, 13, 10], "direction": [0, 1, 0], "diameter": 4, "depth": 15,
+        "type": "counterbore", "cb_diameter": 8, "cb_depth": 1.5});
+    run(&mut s, "solid.hole", hole);
+    let (lean, off) = lean_of_the_hole(&mut s);
+    assert!((lean - slope).abs() < 1e-3 && off, "two counterbores: {lean}");
 }
 
 /// What looks like a counterbore's floor and is the face the hole starts on: the top of a round
 /// boss in the hole's line, a counterbore in the block's square face, and one in a round bar,
-/// whose floor is the only plane face there.
+/// whose floor is the only plane face it can start on, also beside a flat milled on the bar.
 #[test]
 fn a_hole_that_starts_square_stays_square_beside_a_slanted_face() {
     let mut s = slanted_block();
@@ -824,9 +832,40 @@ fn a_hole_that_starts_square_stays_square_beside_a_slanted_face() {
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 40}));
     run(&mut s, "solid.hole", bored([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]));
     let bar = lean_of_the_hole(&mut s);
-    for (what, (lean, off)) in [("boss", boss), ("square face", square), ("bar", bar)] {
+    // A flat turned 30° about the bar's axis, 19 mm from it, clear of the counterbore.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 40}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let flat = [[21.454483, 0.839746], [26.650635, 3.839746], [16.650635, 21.160254], [11.454483, 18.160254]];
+    run(&mut s, "sketch.line", json!({"points": flat, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 40, "operation": "cut"}));
+    run(&mut s, "solid.hole", bored([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]));
+    let milled = lean_of_the_hole(&mut s);
+    for (what, (lean, off)) in [("boss", boss), ("square face", square), ("bar", bar), ("bar with a flat", milled)] {
         assert!(lean < 1e-3 && !off, "{what}: {lean}");
     }
+}
+
+/// A hole at the round end of a slot is measured to the face the slot is in, not to the chamfer
+/// along the slot's straight sides, which is nearer (#44744).
+#[test]
+fn a_hole_at_the_end_of_a_chamfered_slot_is_square_to_the_face_around_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 60, "height": 20, "operation": "new"}));
+    for x in [20, 60] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 30, 15], "axis": [0, 0, 1], "radius": 6, "height": 5, "operation": "cut"}));
+    }
+    run(&mut s, "solid.box", json!({"corner": [20, 24, 15], "length": 40, "width": 12, "height": 5, "operation": "cut"}));
+    for side in [[[35.9, 19.0], [36.0, 19.0], [37.0, 20.0], [35.9, 20.0]], [[24.1, 19.0], [24.0, 19.0], [23.0, 20.0], [24.1, 20.0]]] {
+        run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+        run(&mut s, "sketch.line", json!({"points": side, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 100, "operation": "cut"}));
+    }
+    run(&mut s, "solid.hole", json!({"position": [20, 30, 15], "direction": [0, 0, -1], "diameter": 4, "depth": 10}));
+    let (lean, off) = lean_of_the_hole(&mut s);
+    assert!(lean < 1e-3 && !off, "{lean}");
 }
 
 #[test]
