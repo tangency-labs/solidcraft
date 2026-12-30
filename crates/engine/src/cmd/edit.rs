@@ -26,9 +26,9 @@ use crate::schema::edit::{
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
-    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
-    SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
-    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
+    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SameSurfaceParams, SelectAllParams,
+    SelectClearParams, SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams,
+    SelectSetResult, SharpEdgesParams, SharpEdgesResult, SurfaceType, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -322,6 +322,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SAME_LOOK_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("body?: world body name, face?: face index; defaults to the current body/face selection → selects objects using the resolved appearance"),
+    CommandSpec::new("select.same_surface", "Select Same Surface Type", crate::checked!("select.same_surface", select_same_surface))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&SAME_SURFACE_CONTRACT)
+        .output(output_schema_for::<SelectSetResult>)
+        .params("body?: solid or surface body name, face?: face index, kind?: plane | cylinder | cone | sphere | torus | freeform (instead of face); defaults to the selected faces → selects every face of the body on the same kind of surface, as the kernel holds it, never the mesh; freeform is any surface that is none of the other five"),
     CommandSpec::new("select.sharp_edges", "Select Sharp Edges", crate::checked!("select.sharp_edges", select_sharp_edges))
         .icon("select")
         .noundo()
@@ -385,6 +392,7 @@ const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::n
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
 const SAME_LOOK_CONTRACT: TypedContract<SameLookParams> = TypedContract::new();
+const SAME_SURFACE_CONTRACT: TypedContract<SameSurfaceParams> = TypedContract::new();
 const SHARP_EDGES_CONTRACT: TypedContract<SharpEdgesParams> = TypedContract::new();
 const EDGE_LOOP_CONTRACT: TypedContract<EdgeLoopParams> = TypedContract::new();
 const PARALLEL_EDGES_CONTRACT: TypedContract<ParallelEdgesParams> = TypedContract::new();
@@ -4321,6 +4329,98 @@ fn select_same_look(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("select.same_look", "too many objects"));
     }
     select_set(s, &json!({"items":items}))
+}
+
+/// The kind of surface face `face` of `body` lies on, as Select Same Surface Type tells them apart:
+/// what the kernel holds the face on, whatever its size, place or radius.
+fn surface_type(body: &crate::kernel::Body, face: usize) -> SurfaceType {
+    use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
+    match solidcraft_kernel::face_surface_kind(body, face) {
+        FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }) => SurfaceType::Plane,
+        FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. }) => SurfaceType::Cylinder,
+        FaceSurfaceKind::Analytic(FaceSurface::Cone { .. }) => SurfaceType::Cone,
+        FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => SurfaceType::Sphere,
+        FaceSurfaceKind::Analytic(FaceSurface::Torus { .. }) => SurfaceType::Torus,
+        FaceSurfaceKind::Spline | FaceSurfaceKind::Other => SurfaceType::Freeform,
+    }
+}
+
+/// Select Same Surface Type (#18104): every face of a body on the same kind of surface as a picked
+/// one, or on a named kind. Several selected faces each give their own body and kind.
+fn select_same_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.same_surface";
+    if !p.is_object() {
+        return Err(bad(CMD, "the parameters must be an object"));
+    }
+    let request: SameSurfaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let state = s.world_state()?;
+    let body_named = |name: &str| {
+        let body = state.body(name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+        if body.body.is_mesh() {
+            return Err(bad(CMD, format!("`{name}` is a mesh body: its triangles lie on no cylinder, cone or other surface")));
+        }
+        Ok(body)
+    };
+    let kind_of = |name: &str, face: usize| {
+        let body = body_named(name)?;
+        if face >= body.body.face_count() {
+            return Err(bad(CMD, format!("`{name}` has no face {face}")));
+        }
+        Ok(surface_type(&body.body, face))
+    };
+    // The kinds wanted on each body, bodies in name order.
+    let mut wanted: BTreeMap<String, Vec<SurfaceType>> = BTreeMap::new();
+    match (request.body, request.face, request.kind) {
+        (_, Some(_), Some(_)) => return Err(bad(CMD, "give a `face` or a `kind`, not both")),
+        (Some(body), Some(face), None) => {
+            let kind = kind_of(&body, face)?;
+            wanted.insert(body, vec![kind]);
+        }
+        (None, Some(_), None) => return Err(bad(CMD, "name the `body` the face is on")),
+        (Some(body), None, Some(kind)) => {
+            wanted.insert(body, vec![kind]);
+        }
+        (body, None, kind) => {
+            for sel in &s.selection {
+                let (name, picked) = match sel {
+                    Sel::Face { body, index, .. } => (body, Some(*index)),
+                    // A selected body says where to look, not for what.
+                    Sel::Body { name } if kind.is_some() => (name, None),
+                    _ => continue,
+                };
+                if body.as_ref().is_some_and(|b| b != name) {
+                    continue;
+                }
+                let one = match (kind, picked) {
+                    (Some(kind), _) => kind,
+                    (None, Some(face)) => kind_of(name, face)?,
+                    (None, None) => continue,
+                };
+                let kinds = wanted.entry(name.clone()).or_default();
+                if !kinds.contains(&one) {
+                    kinds.push(one);
+                }
+            }
+            if wanted.is_empty() {
+                return Err(bad(CMD, "select a face, or name a `body` and a `face` or `kind`"));
+            }
+        }
+    }
+    let mut items: Vec<Sel> = Vec::new();
+    for (name, kinds) in &wanted {
+        let body = body_named(name)?;
+        let faces: Vec<usize> = (0..body.body.face_count()).filter(|&i| kinds.contains(&surface_type(&body.body, i))).collect();
+        if items.len() + faces.len() > MAX_SELECTION {
+            return Err(bad(CMD, "more than 10,000 faces are of that kind"));
+        }
+        let spots = solidcraft_doc::naming::face_spots(body);
+        // A face with no point to stand for it (a degenerate one) is left out.
+        items.extend(faces.into_iter().filter_map(|index| {
+            let point = spots.get(index)?.as_ref()?.point;
+            point.is_finite().then(|| Sel::Face { body: name.clone(), index, point })
+        }));
+    }
+    select_set(s, &json!({"items": items}))
 }
 
 /// Faces whose normals turn by no more than this many degrees across an edge meet tangentially:

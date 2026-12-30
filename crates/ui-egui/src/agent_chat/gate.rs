@@ -1414,6 +1414,7 @@ mod tests {
             "select.mode",
             "select.parallel_edges",
             "select.same_look",
+            "select.same_surface",
             "select.set",
             "select.sharp_edges",
             "tab.view.activate",

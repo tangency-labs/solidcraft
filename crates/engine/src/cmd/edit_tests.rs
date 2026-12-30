@@ -3390,6 +3390,85 @@ fn select_parallel_edges_takes_a_box_edges_four_parallels_and_refuses_a_curved_e
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// A plate with two holes of different radii, a rounded corner, a chamfered rim, a filleted rim and
+/// a dent of a ball: every kind of surface but a freeform one.
+fn plate_of_many_surfaces(s: &mut Session) {
+    run(s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    run(s, "solid.cylinder", json!({"base":[15,20,0],"radius":4,"height":10,"operation":"cut"}));
+    run(s, "solid.cylinder", json!({"base":[45,20,0],"radius":6,"height":10,"operation":"cut"}));
+    run(s, "solid.sphere", json!({"center":[30,8,10],"radius":3,"operation":"cut"}));
+    run(s, "solid.fillet", json!({"edges":[[0,0,5]],"radius":5}));
+    run(s, "solid.chamfer", json!({"edges":[[19,20,10]],"distance":1}));
+    run(s, "solid.fillet", json!({"edges":[[51,20,10]],"radius":1}));
+}
+
+/// #18104: Select Same Surface Type takes every face of a body on the picked face's kind of surface,
+/// whatever its radius, and each selected face adds its own kind. A kind can be named instead.
+#[test]
+fn select_same_surface_takes_every_face_on_that_kind_of_surface() {
+    let mut s = Session::default();
+    plate_of_many_surfaces(&mut s);
+    run(&mut s, "solid.cylinder", json!({"base":[100,0,0],"radius":5,"height":10,"operation":"new","body_name":"Rod"}));
+    // An oval post: its side is no cylinder.
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center":[150,0],"major":[160,0],"minor_radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"operation":"new","body_name":"Oval"}));
+    let history = (s.undo.len(), s.redo.len());
+    let face = |point: [f64; 3]| json!({"type":"face","body":"Plate","point":point});
+    let hole = face([11.0, 20.0, 4.0]);
+    run(&mut s, "select.set", json!({"items":[hole.clone()]}));
+    // Both holes and the rounded corner, not the rod's side.
+    assert_eq!(run(&mut s, "select.same_surface", json!({}))["selected"], 3);
+    assert!(s.selection.iter().all(|sel| matches!(sel, Sel::Face { body, .. } if body == "Plate")), "{:?}", s.selection);
+    assert_eq!(run(&mut s, "select.same_surface", Value::Null)["selected"], 3, "again from what it selected");
+    let Some(Sel::Face { index, .. }) = s.selection.first().cloned() else { panic!("no face selected") };
+    // A hole and the top: the three round faces and the six flat ones.
+    run(&mut s, "select.set", json!({"items":[hole, face([30.0, 30.0, 10.0])]}));
+    assert_eq!(run(&mut s, "select.same_surface", json!({}))["selected"], 9);
+    assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Plate","face":index}))["selected"], 3);
+    for (kind, count) in [("plane", 6), ("cylinder", 3), ("cone", 1), ("sphere", 1), ("torus", 1), ("freeform", 0)] {
+        assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Plate","kind":kind}))["selected"], count, "{kind}");
+    }
+    assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Oval","kind":"freeform"}))["selected"], 1);
+    // A kind with no body named: the selected bodies, or the bodies of the selected faces.
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Plate"},{"type":"body","name":"Rod"}]}));
+    assert_eq!(run(&mut s, "select.same_surface", json!({"kind":"cylinder"}))["selected"], 4);
+    assert_eq!(run(&mut s, "select.same_surface", json!({"kind":"plane"}))["selected"], 8);
+    assert_eq!(history, (s.undo.len(), s.redo.len()), "a selection is no undo step");
+}
+
+/// What Select Same Surface Type refuses leaves the selection as it was.
+#[test]
+fn select_same_surface_refuses_what_it_cannot_judge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":5,"body_name":"Block"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-same-surface-{}.stl", std::process::id()));
+    run(&mut s, "file.export_stl", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    let net = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Block"}]}));
+    let selected = s.selection.clone();
+    for params in [
+        json!({}),
+        json!({"body":"Block"}),
+        json!({"face":0}),
+        json!({"body":"Block","face":6}),
+        json!({"body":"Block","face":-1}),
+        json!({"body":"Block","face":0,"kind":"plane"}),
+        json!({"body":"Block","kind":"flat"}),
+        json!({"body":"missing","kind":"plane"}),
+        json!({"body":net,"kind":"plane"}),
+        json!({"body":net,"face":0}),
+        json!({"body":"Block","kind":"plane","extra":1}),
+        json!([]),
+    ] {
+        assert!(s.execute("select.same_surface", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected, "{params}");
+    }
+}
+
 /// A body changed by a few hundred features in a row whose names nothing asks for, then
 /// filleted: reordering or moving an earlier feature evaluates them all again, and the fillet
 /// finds its edge by the names of the body before it, which are worked out from the body before
