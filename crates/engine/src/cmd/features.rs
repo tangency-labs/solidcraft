@@ -3009,7 +3009,16 @@ fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<Str
     if matches!(kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. }) {
         return Ok(Vec::new());
     }
-    let st = s.model.state();
+    let mut st = s.model.state();
+    // A place picked on one part and kept in the frame of another, the one the hole cuts, can meet
+    // a face there of a part that stands elsewhere: only parts placed alike tell its name.
+    if let FeatureKind::Hole { position, .. } = kind
+        && let Some(frame) = crate::frames::picked_frame(position.0)
+        && crate::frames::placed(s)
+    {
+        let here = bodies_placed_in(s, &frame);
+        std::sync::Arc::make_mut(&mut st).bodies.retain(|b| here.contains(&b.name));
+    }
     let all = solidcraft_doc::face_point_names(&s.doc, &st, kind, s.active_component)?;
     let drilled = string_list_or_default(p, "participants");
     if drilled.is_empty() || drilled.iter().any(|b| b == "*") {
@@ -9386,9 +9395,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 };
                 // The point of the sketch is the place only where no `position` is given with it.
                 let sketch = points.as_ref().filter(|_| p.get("position").is_none_or(Value::is_null)).map(|(sp, _, _)| sp.sketch.0);
-                // A face lies under a pick that named no body: it tells, as in a part on its own.
-                let on_face = picked.is_some() && body.is_none();
-                let (st, at, scope, frame) = hole_direction_place(s, position, sketch, at.is_some(), on_face, scope)?;
+                let (st, at, scope, frame) = hole_direction_place(s, position, sketch, at.is_some(), scope)?;
                 let d = solidcraft_doc::hole_direction_at(&st, at, &scope).ok_or_else(|| {
                     // A mesh body has no faces: name it and the way out, not `direction` (#31200).
                     let why = solidcraft_doc::construct::mesh_pick_refusal(&st, at);
@@ -9659,7 +9666,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             } else if points.is_none()
                 && !off_face
                 && !position_in_component
-                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref().or(comparable.as_deref()))
+                && let Some(body) =
+                    body_of_other_component_at(s, position, picked.as_deref().or(comparable.as_deref())).or_else(|| match picked.as_deref() {
+                        // Over an opening, no face is there: the body it is an opening of.
+                        Some([one]) if s.model.state().body(one).is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => {
+                            Some(one.clone())
+                        }
+                        _ => None,
+                    })
             {
                 // A hole picked on a body of another component (a moved one, shown where it is
                 // placed) cuts that body: the pick is already in that body's frame, and the
@@ -9943,14 +9957,12 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
 /// looked at alone, in their own frame, when one has a face there or an opening the point is over:
 /// another part's own frame puts it somewhere else, and one standing in the opening must not turn
 /// the hole. Otherwise every part is looked at where the model shows it. `sketch` is the sketch of a
-/// Single hole's point, `typed` says the position was given as expressions, and `on_face` that a
-/// face was found under it: the faces are then those of the part's own frame, as ever.
+/// Single hole's point, and `typed` says the position was given as expressions.
 fn hole_direction_place(
     s: &Session,
     position: Vec3,
     sketch: Option<u64>,
     typed: bool,
-    on_face: bool,
     scope: &[String],
 ) -> crate::Result<(std::sync::Arc<solidcraft_doc::ModelState>, Vec3, Vec<String>, Option<solidcraft_doc::Mat>)> {
     let mut st = s.model.state();
@@ -9959,7 +9971,7 @@ fn hole_direction_place(
         Some(id) => s.doc.feature(id).is_some_and(|f| f.component == s.active_component),
         None => mapped || typed,
     };
-    if on_face || !known || !crate::frames::placed(s) {
+    if !known || !crate::frames::placed(s) {
         return Ok((st, position, scope.to_vec(), None));
     }
     let frame = match crate::frames::picked_frame(position).filter(|_| sketch.is_none()) {
@@ -9976,7 +9988,9 @@ fn hole_direction_place(
             && if scope.is_empty() { s.doc.model_body_component(b) == s.active_component } else { scope.contains(&b.name) }
     };
     std::sync::Arc::make_mut(&mut st).bodies.retain(own);
-    if solidcraft_doc::on_a_face_exactly(&st, position) {
+    // Just inside a round face, as its display facets give a pick, the reach is every part's.
+    let inside = st.bodies.iter().any(|b| matches!(b.body.classify_point(position), Ok(solidcraft_kernel::PointClass::Inside)));
+    if !inside && solidcraft_doc::on_a_face_exactly(&st, position) {
         return Ok((st, position, scope.to_vec(), None));
     }
     Ok((s.world_state()?, solidcraft_doc::apply_point(&frame, position), shown, Some(frame)))

@@ -754,7 +754,7 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
             h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
             h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
         }
-        let (block_at, lid_at) = before.unwrap_or_else(|| place_all(&mut h));
+        let (block_at, _) = before.unwrap_or_else(|| place_all(&mut h));
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.settle();
 
@@ -780,7 +780,8 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         let (body, shown) = match on {
             On::Face => ("Block", apply_point(&block_at, own)),
             On::Opening => ("", apply_point(&block_at, own)),
-            On::Lid(_) => ("LidBody", apply_point(&lid_at, own)),
+            // Where it is drilled: the Lid covers that place too, however it stands.
+            On::Lid(_) => ("LidBody", apply_point(&block_at, own)),
         };
         assert!(
             matches!(seeded.as_slice(), [Sel::Face { body: on, point, .. }] if on == body && point.dist(shown) < 1e-6),

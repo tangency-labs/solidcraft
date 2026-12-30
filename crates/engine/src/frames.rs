@@ -642,6 +642,45 @@ fn frame_at(
     best.map(|(_, m, names)| (m, names))
 }
 
+/// The body whose frame a hole's picked place `p` goes into: the one the hole cuts, since the hole is
+/// drilled at its saved place read in that body's frame (#44929), not the one under the pick. `None`
+/// for a place on no face and over no opening, and for a hole that names no body and has a face
+/// under it: that face's body is the one it cuts.
+fn hole_cut_body(s: &Session, world: &solidcraft_doc::ModelState, f: &Frames, hole: &Map<String, Value>, p: Vec3) -> Option<String> {
+    let under = frame_at(s, world, f, p, None, None);
+    let over = |b: &&solidcraft_doc::ModelBody| {
+        let near = b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(1.0).contains(p));
+        near && !b.body.is_mesh() && {
+            let mut one = solidcraft_doc::ModelState::default();
+            one.bodies = vec![(*b).clone()];
+            solidcraft_doc::on_a_face_exactly(&one, p)
+        }
+    };
+    let listed = |key: &str| -> Vec<String> {
+        let names = hole.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        names.iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let named = [listed("participants"), listed("targets")].into_iter().find(|names| !names.is_empty()).unwrap_or_default();
+    if named.is_empty() || named.iter().any(|name| name == "*") {
+        if under.is_some() || hole.get("body").is_some_and(|b| !b.is_null()) || hole.get("target_features").is_some_and(|t| !t.is_null()) {
+            return None;
+        }
+        // An opening: of the active component's own body first.
+        let mut open: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| s.body_visible(&b.name)).filter(over).collect();
+        open.sort_by_key(|b| s.doc.model_body_component(b) != s.active_component);
+        return open.first().map(|b| b.name.clone());
+    }
+    if under.is_none() && !world.bodies.iter().any(|b| over(&b)) {
+        return None;
+    }
+    let cut: Vec<&(String, String, Mat)> =
+        named.iter().filter_map(|name| f.bodies(s).iter().find(|(shown, own, _)| shown == name || own == name)).collect();
+    // Of several, the one the place is on, else the one it is over an opening of.
+    let on = cut.iter().find(|(_, own, _)| under.as_ref().is_some_and(|(_, names)| names.contains(own)));
+    let on = on.or_else(|| cut.iter().find(|(shown, ..)| world.bodies.iter().any(|b| b.name == *shown && over(&b))));
+    on.or(cut.first()).map(|(shown, ..)| shown.clone())
+}
+
 /// How far `p` is from the faces of `b`, when it lies on them: within a thousandth of the body's
 /// size (at least 1 µm). A B-rep body's distance is to its exact trimmed faces, never to its
 /// display mesh; a mesh body has no exact faces, so its nearest facet answers. `None` when the
@@ -2634,6 +2673,12 @@ fn map_local_with_input(
                         remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new(), m.f.active);
                     }
                     local
+                }
+                Pick if matches!(id, "solid.hole" | "sheet.hardware")
+                    && let Some(p) = crate::params::vec3(v)
+                    && let Some(cut) = hole_cut_body(s, world, &m.f, obj, p) =>
+                {
+                    m.pick(v, Some(&cut))
                 }
                 Pick => m.pick(v, body.as_deref()),
                 Picks

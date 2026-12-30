@@ -14184,6 +14184,109 @@ fn a_hole_over_an_opening_stays_in_its_part_beside_a_moved_one() {
     }
 }
 
+/// #44852, #44929: every way the part a new hole cuts, and the part it is picked on, can stand. The
+/// hole goes in under the place picked, as deep as from there, and only into the part it cuts.
+/// Every row is tried, so one run names all that fail.
+#[test]
+fn a_new_hole_goes_into_the_part_it_cuts_under_the_place_picked() {
+    use solidcraft_kernel::PointClass;
+    let ways = [None, Some(json!({"translate": [7, 3, 0]})), Some(json!({"translate": [50, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}))];
+    let to = |way: usize, p: Vec3| match way {
+        0 => p,
+        1 => p + Vec3::new(7.0, 3.0, 0.0),
+        _ => Vec3::new(50.0 - p.y, p.x, p.z),
+    };
+    let back = |way: usize, p: Vec3| match way {
+        0 => p,
+        1 => p - Vec3::new(7.0, 3.0, 0.0),
+        _ => Vec3::new(p.y, 50.0 - p.x, p.z),
+    };
+    let mut rows = Vec::new();
+    for cut in 0..ways.len() {
+        for opening in [false, true] {
+            for active in [false, true] {
+                rows.extend([false, true].map(|named| (cut, None, opening, named, active)));
+                rows.extend((0..ways.len()).map(|lid| (cut, Some(lid), opening, true, active)));
+            }
+        }
+    }
+    let total = rows.len();
+    let check = |(cut, lid, opening, named, active): (usize, Option<usize>, bool, bool, bool)| {
+        let mut s = Session::default();
+        let slab = |name: &str, z: f64, height: f64| json!({"length": 200, "width": 200, "height": height, "corner": [-100, -100, z], "operation": "new", "body_name": name});
+        let place = |s: &mut Session, part: &Value, way: usize| {
+            run(s, "component.activate", json!({"component": "root"}));
+            if let Some(mut to) = ways[way].clone() {
+                to["occurrence"] = part["occurrence"].clone();
+                run(s, "occurrence.move", to);
+            }
+        };
+        let decoy = run(&mut s, "component.create", json!({"name": "Decoy", "grounded": false}));
+        run(&mut s, "solid.box", slab("Decoy", 0.0, 10.0));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": decoy["occurrence"], "translate": [500, 0, 0]}));
+        // Where the hole is picked, in the world: on the Block's top at 10, or on a Lid's at 15.
+        let at = Vec3::new(22.0, 13.0, if lid.is_some() { 15.0 } else { 10.0 });
+        let part = run(&mut s, "component.create", json!({"name": "Base", "grounded": false}));
+        run(&mut s, "solid.box", slab("Block", 0.0, 10.0));
+        let bore = |s: &mut Session, way: usize| {
+            let p = back(way, at);
+            run(s, "solid.hole", json!({"position": [p.x, p.y, p.z], "diameter": 3, "depth": 5}));
+        };
+        if opening && lid.is_none() {
+            bore(&mut s, cut);
+        }
+        place(&mut s, &part, cut);
+        if let Some(way) = lid {
+            let top = run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}));
+            run(&mut s, "solid.box", slab("Lid", 10.0, 5.0));
+            if opening {
+                bore(&mut s, way);
+            }
+            place(&mut s, &top, way);
+        }
+        if active {
+            run(&mut s, "component.activate", json!({"component": part["component"]}));
+        }
+        let others: Vec<_> = ["Decoy", "Lid"].into_iter().filter(|n| *n == "Decoy" || lid.is_some()).map(|n| (n, body_volume(&s, n))).collect();
+        let mut hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "depth": if lid.is_some() { 12 } else { 7 }, "name": "H"});
+        if named {
+            hole["targets"] = json!(["Block"]);
+        }
+        let holds = |s: &Session, what: &str| {
+            for (name, volume) in &others {
+                assert!((body_volume(s, name) - volume).abs() < 1e-6, "{what}: {name} is cut");
+            }
+            // Down to 3 mm above the Block's underside: the hole's side at 2.9 mm, not at 3.1 mm.
+            let st = s.model.state();
+            let block = &st.body("Block").unwrap().body;
+            let inside = |x: f64, z: f64| block.classify_point(back(cut, Vec3::new(at.x + x, at.y, z))).unwrap() == PointClass::Inside;
+            let found = [inside(2.9, 9.0), inside(-2.9, 3.1), inside(3.1, 9.0), inside(-3.1, 3.1), inside(2.0, 2.0)];
+            assert_eq!(found, [false, false, true, true, true], "{what}");
+        };
+        run(&mut s, "solid.hole", hole.clone());
+        holds(&s, "new");
+        let made = s.doc.find_feature("H").unwrap().clone();
+        hole.as_object_mut().unwrap().remove("name");
+        run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole}));
+        holds(&s, "redefined");
+        let again = s.doc.find_feature("H").unwrap();
+        assert_eq!((&again.kind, &again.participants), (&made.kind, &made.participants), "redefined unchanged");
+        // The place is the Block's own.
+        let solidcraft_doc::FeatureKind::Hole { position, .. } = &made.kind else { panic!("a hole") };
+        assert!(to(cut, position.0).dist(at) < 1e-6, "saved at {:?}", position.0);
+    };
+    let failed: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(row))).err()?;
+            let text = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(ToString::to_string));
+            Some(format!("{row:?}: {}", text.unwrap_or_default()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of {total} rows (cut, lid, opening, named, active):\n{}", failed.len(), failed.join("\n"));
+}
+
 /// #44852: a key of another part stands in a bore, 1 mm below its mouth, one side through the
 /// bore's axis: a hole at the mouth still goes straight in, though that side is the nearest flat.
 #[test]

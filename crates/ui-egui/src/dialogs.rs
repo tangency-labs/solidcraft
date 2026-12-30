@@ -15020,9 +15020,8 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 /// The pick of the saved position `p` of hole `f`, and its place in the model shown: the face there
 /// of a body the hole cuts. The position is in that body's own frame, where a body of another part
 /// can have a face at the same place. With no face there on its own bodies, it is the face of
-/// another body where the model shows that body (#17358). A hole that names its bodies, and whose
-/// saved face is on none of them, was picked on a body with a frame of its own: its place is that
-/// body's face in that frame. Else (an opening) it is the place alone.
+/// another body where the model shows one there (#17358), else (an opening) the place alone: the
+/// hole is drilled at its place in the frame of the body it cuts, whichever body it was picked on.
 fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> (Sel, Vec3) {
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
@@ -15039,21 +15038,7 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
     if own.is_empty() {
         return bare;
     }
-    // A face shown there counts only on a body whose own frame puts the saved position there too:
-    // OK reads the position in that body's frame.
-    let shown = || {
-        let frames = stored_frames(s);
-        face_sel_shown(s, point).filter(|sel| matches!(sel, Sel::Face { body, .. } if stored_on(&frames, body, p).dist(point) < 1e-6))
-    };
-    let elsewhere = || {
-        let names_bodies = !f.participants.is_empty() || !f.participant_features.is_empty();
-        let on_own =
-            f.face_names.first().filter(|name| !name.is_empty()).is_some_and(|name| {
-                own.iter().filter_map(|body| world.body(body)).any(|b| solidcraft_engine::doc::naming::face_names(b).contains(name))
-            });
-        (names_bodies && !on_own).then(|| face_sel(s, p)).flatten()
-    };
-    match shown().or_else(elsewhere) {
+    match face_sel_shown(s, point) {
         Some(Sel::Face { body, index, point }) => (Sel::Face { body, index, point }, point),
         _ => bare,
     }
