@@ -44246,6 +44246,71 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
     }
 }
 
+/// A post of radius 30 whose lower end runs on smoothly into a half ball, with a rod of `rod`
+/// from its side at the origin, the ball's centre at height `centre`.
+fn round_ended_post_with_a_rod(rod: f64, centre: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ball = solidcore_ops::make_sphere([0.0, 0.0, centre], 30.0).unwrap();
+    let post = make_cylinder([0.0, 0.0, centre], 30.0, 60.0).unwrap();
+    let arm = make_cylinder([0.0; 3], rod, 90.0).unwrap();
+    // its axis from +z to one of the y directions
+    arm.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let post = boolean(ball, post, BooleanOp::Union).unwrap().unwrap();
+    boolean(post, arm, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// #17390: a round of constant chord along a rod's foot that runs from a post's side onto the
+/// post's round end. The two rounds meet at one ball, where the side runs on smoothly into the
+/// ball end; the chord's ball changes its radius at another rate on each, so each round ended on
+/// its own circle of that ball, 0.018 mm apart at the chord 3, and the body came apart there.
+/// They now end on one arc.
+///
+/// The volume added is a flux integral over the region between the round and the two faces it
+/// touches: at each turn about the rod's axis the ball's centre lies `r` outside the rod and `r`
+/// outside the post, `r` solved for feet one chord apart, and the round is the circle where the
+/// balls' envelope touches the ball. Computed apart from the kernel with 8,000 turns and 128
+/// steps across, extrapolated from half of each.
+#[test]
+fn a_chord_round_runs_from_a_post_s_side_onto_its_round_end() {
+    all_fixes();
+    for (rod, centre, chord, added) in [
+        (20.0, -10.0, 1.0, 8.310_25),
+        (20.0, -10.0, 3.0, 75.057_17),
+        (20.0, -10.0, 8.0, 537.565_3),
+        (16.0, -10.0, 3.0, 67.930_86),
+        (20.0, 0.0, 3.0, 64.730_40),
+    ] {
+        let b = round_ended_post_with_a_rod(rod, centre);
+        let before = b.volume(1e-10).unwrap();
+        let foot = [-30.0, 30.0]
+            .map(|y| {
+                let seed = nearest_edge(&b, [0.0, y, rod]);
+                tangent_chain(&b, None, &[seed], &[], 2.0_f64.to_radians())
+                    .unwrap()
+                    .members
+            })
+            .into_iter()
+            .max_by_key(Vec::len)
+            .unwrap();
+        assert!(foot.len() >= 2, "the foot runs over the side and the ball");
+        let sizes = vec![chord; foot.len()];
+        blend(&b, Blend::Chord, &foot, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("rod {rod}, centre {centre}, chord {chord}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let got = b.volume(1e-10).unwrap() - before;
+        assert!(
+            rel(got, added) < 1.5e-4,
+            "rod {rod}, centre {centre}, chord {chord}: {got} {added}"
+        );
+    }
+}
+
 /// A convex rim that touches the foot of a post on its face and runs on past it, both rounded:
 /// a bar 20 wide and 10 high whose post reaches one of its long sides or both, away from the
 /// bar's ends. Four picked edges meet where they touch. Built together they were joined by one

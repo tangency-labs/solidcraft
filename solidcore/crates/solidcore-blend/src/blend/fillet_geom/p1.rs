@@ -253,7 +253,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::nurbs::math::CPoint;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p2::PointIntersection;
 use crate::surface::surface::p4::NoObject;
@@ -4257,7 +4257,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
         });
     }
     if !adjust0 && !adjust1 {
-        // Nothing need to be adjusted
+        // Nothing need to be adjusted at the ends
+        if crossed.is_none() && geom1 != geom2 {
+            share_end_section(
+                fb,
+                (geom1, at_start_of_geom1),
+                (geom2, at_start_of_geom2),
+                orient,
+                dist_tol,
+            )?;
+        }
         return Ok(crossed);
     }
     if adjust0 && adjust1 {
@@ -4366,6 +4375,102 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Not upstream (#17390): one end section for two blends whose end rows share their two ends
+/// but not what lies between. A ball whose radius changes along its round touches the round
+/// along a circle that leans by the radius's rate ([`crate::blend::fillet_standard_solver`]'s
+/// sections), and that rate jumps where a face runs on smoothly into one of another curvature
+/// (a cylinder into its round end, under a constant chord): both blends end at the one ball,
+/// each on its own circle of it, through the same two feet. The second blend takes the first
+/// one's circle. Both circles lie on the ball the two rounds touch, so the row moves along the
+/// second round, off it only by second order in how far the circles stand apart, and the rails
+/// keep their curves. A row that is not the same arcs, or stands farther off than
+/// [`SHARED_SECTION_REACH`] of its chord, is left as it is.
+fn share_end_section(
+    fb: &mut FilletBrep,
+    (from_geom, from_at_start): (FilletGeomId, bool),
+    (to_geom, to_at_start): (FilletGeomId, bool),
+    [orient0, orient1]: [OrientType; 2],
+    dist_tol: f64,
+) -> Result<()> {
+    let mut end_row = |geom, at_start: bool| -> Result<Option<Vec<CPoint>>> {
+        let Some(SurfaceKind::BSpline(bs)) = fb
+            .geom_mut(geom)?
+            .fillet_surface_mut(None)?
+            .map(Surface::kind_mut)
+        else {
+            return Ok(None);
+        };
+        let gw = bs.get_or_create_gw_nurb()?;
+        let row = if at_start { 0 } else { gw.n() };
+        Ok(Some(gw.row(row)?.to_vec()))
+    };
+    let (Some(mut from), Some(mut to)) = (
+        end_row(from_geom, from_at_start)?,
+        end_row(to_geom, to_at_start)?,
+    ) else {
+        return Ok(());
+    };
+    if orient0 != orient1 {
+        from.reverse();
+    }
+    if from.len() != to.len() {
+        return Ok(());
+    }
+    let (Some(chord), Some(apart)) = (row_chord(&to), rows_apart(&from, &to)) else {
+        return Ok(());
+    };
+    if apart <= dist_tol || apart > SHARED_SECTION_REACH * chord {
+        return Ok(());
+    }
+    let last = to.len() - 1;
+    for (i, (slot, point)) in to.iter_mut().zip(from).enumerate() {
+        if i > 0 && i < last {
+            *slot = point;
+        }
+    }
+    if let Some(SurfaceKind::BSpline(bs)) = fb
+        .geom_mut(to_geom)?
+        .fillet_surface_mut(None)?
+        .map(Surface::kind_mut)
+    {
+        write_end_row(bs, &to, to_at_start, [orient1; 2])?;
+    }
+    Ok(())
+}
+
+/// How far apart, as a part of their chord, two blends' end sections through the same feet may
+/// stand for the second to take the first's ([`share_end_section`]).
+const SHARED_SECTION_REACH: f64 = 0.1;
+
+/// The distance between the ends of a net's row; `None` for a row of no width.
+fn row_chord(row: &[CPoint]) -> Option<f64> {
+    let ((first, _), (last, _)) = (euclidean(row.first()?)?, euclidean(row.last()?)?);
+    let chord = first.distance(last);
+    (chord > EFF_ZERO).then_some(chord)
+}
+
+/// The farthest two rows' control points stand apart; `None` where their end weights differ
+/// (rows on different homogeneous scales).
+fn rows_apart(a: &[CPoint], b: &[CPoint]) -> Option<f64> {
+    let mut apart = 0.0_f64;
+    let last = a.len().checked_sub(1)?;
+    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+        let ((p, wp), (q, wq)) = (euclidean(p)?, euclidean(q)?);
+        if (i == 0 || i == last) && (wp - wq).abs() > EFF_ZERO * wp {
+            return None;
+        }
+        apart = apart.max(p.distance(q));
+    }
+    Some(apart)
+}
+
+/// A control point and its weight (1 on a polynomial net); `None` at a weight that is not
+/// positive.
+fn euclidean(c: &CPoint) -> Option<(Point3, f64)> {
+    let w = if c.w == NOW { 1.0 } else { c.w };
+    (w > 0.0).then(|| (Point3::new(c.x, c.y, c.z) / w, w))
 }
 
 /// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters
