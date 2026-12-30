@@ -7086,6 +7086,23 @@ fn timeline_reorder_before_sketch_names_the_sketch_and_tracks_rename() {
     assert!(err_renamed.contains("unknown sketch `DrillPts` (it must come earlier in the timeline)"), "{err_renamed}");
 }
 
+#[test]
+fn a_feature_on_a_suppressed_sketch_says_it_is_suppressed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Ring", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 10, "name": "Boss"}));
+    let boss = s.doc.find_feature("Boss").unwrap().id;
+    let error = |s: &Session| s.model.result(boss).unwrap().error.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "Ring"}));
+    assert_eq!(error(&s).as_deref(), Some("unknown sketch `Ring` (it is suppressed)"));
+    let why = s.execute("solid.extrude", &json!({"sketch": "Ring", "distance": 3})).unwrap_err().to_string();
+    assert!(why.contains("`Ring` (it is suppressed)"), "{why}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Ring", "suppressed": false}));
+    assert_eq!(error(&s), None);
+}
+
 /// `select.set` looks a named body up and an item in the list by hash (#28631): the same reply,
 /// error and selection, in the same order, as the old search through every body and every
 /// listed item, kept here as the reference.
