@@ -73,14 +73,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
     let format = recorded_format(cmd, p)?;
     let params = step_params(cmd, p.get("params"))?;
-    let read = |format: &RecordedFormat| -> Result<Option<((Feature, Vec<Param>), Map<String, Value>)>> {
+    let read = |format: &RecordedFormat| -> Result<Option<(Recorded, Map<String, Value>)>> {
         let unwrapped = step_feature(raw, true, &s.doc, format);
         match recorded_feature(cmd, &unwrapped, format, &params) {
             Ok(f) => Ok(f.map(|f| (f, unwrapped))),
             Err(e) => {
                 let verbatim = step_feature(raw, false, &s.doc, format);
                 match recorded_feature(cmd, &verbatim, format, &params) {
-                    Ok(Some(f)) if raw.contains_key("definition") && serde_json::to_value(&f.0).is_ok_and(|v| v.get("definition").is_some()) => {
+                    Ok(Some(f))
+                        if raw.contains_key("definition") && serde_json::to_value(&f.feature).is_ok_and(|v| v.get("definition").is_some()) =>
+                    {
                         Ok(Some((f, verbatim)))
                     }
                     _ => Err(e),
@@ -94,17 +96,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
     };
-    let ((mut feature, params), step_raw) = read;
+    let (Recorded { mut feature, params, dropped }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
+    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
         error: r.and_then(|r| r.error.clone()),
-        warning: r.and_then(|r| r.warning.clone()),
+        warning: (!said.is_empty()).then(|| said.join("; ")),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -257,6 +260,15 @@ impl RecordedFormat {
     }
 }
 
+/// A `timeline.add` step as [`recorded_feature`] reads it.
+struct Recorded {
+    feature: Feature,
+    /// The model parameters the step brings.
+    params: Vec<Param>,
+    /// What to say of the feature's sizes that were dropped.
+    dropped: Option<String>,
+}
+
 /// The step's `format` and `format_pending`, read by the design reader's own
 /// [`Family::take_version`](solidcraft_doc::format::Family): a refusal names what is wrong with
 /// them as it would in a design file. A format this build has no steps for because a newer build
@@ -295,8 +307,16 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
 /// model parameters the step brings (`params`) are that design's then, and come back as the
 /// steps left them, so a parameter a step renames is renamed where the feature uses it too.
 /// `None` when the steps leave a name they could not resolve: see below.
-fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<(Feature, Vec<Param>)>> {
+///
+/// A feature as a design file has it says what its sizes were saved with
+/// ([`solidcraft_doc::SavedWith`]), which is settled here, as nobody sees the load warnings of the
+/// one-feature design below.
+fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat, params: &[Param]) -> Result<Option<Recorded>> {
     let mut raw = raw.clone();
+    let saved_with: Option<solidcraft_doc::SavedWith> = match raw.remove("distances_saved_with") {
+        None => None,
+        Some(note) => serde_json::from_value(note).map_err(|e| bad(cmd, format!("invalid feature: `distances_saved_with`: {e}")))?,
+    };
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
     raw.entry("name").or_insert(json!(""));
@@ -334,7 +354,8 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
-    Ok(Some((f, params)))
+    let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
+    Ok(Some(Recorded { feature: f, params, dropped }))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {
@@ -660,8 +681,8 @@ script_fields! {
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
-        newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
@@ -670,7 +691,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
-    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, studies, traces, exploded, item_numbers, mirrors],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors],
     other: [
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
@@ -736,6 +757,7 @@ fn timeline_steps(
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
         (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),
+        (doc.assembly.clash_review.is_empty(), "clash decisions and the saved clash check (assembly.clash_review.set, .save_check)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
@@ -1747,8 +1769,12 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
                 arg.insert("x".into(), json!(dir(*x)));
             }
         }
-        Snap::CircleCenter { pick, end, x, .. } => {
-            arg.insert("circle".into(), json!(world(*pick)));
+        Snap::CircleCenter { pick, face, end, past_chamfer, x } => {
+            let circle = if *past_chamfer { face.as_ref().map(|name| json!(name)) } else { None };
+            arg.insert("circle".into(), circle.unwrap_or_else(|| json!(world(*pick))));
+            if *past_chamfer {
+                arg.insert("past_chamfer".into(), json!(true));
+            }
             if let Some(end) = end {
                 arg.insert("end".into(), json!(end));
             }

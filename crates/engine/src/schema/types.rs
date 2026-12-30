@@ -990,9 +990,9 @@ keyword_param!(
     /// `solid.rib`'s and `solid.web`'s `direction`.
     RibDirectionParam,
     "direction",
-    &["in_plane", "plane", "normal"],
-    "in_plane or normal",
-    "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
+    &["in_plane", "plane", "normal", "custom"],
+    "in_plane, normal or custom",
+    "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
     /// Operation for a rib or web.
@@ -2654,7 +2654,7 @@ pub struct FeatureCommon {
 /// theirs, including a missing key.
 pub fn feature_common<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = Value::deserialize(d)?;
-    serde_path_to_error::deserialize(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
+    super::path_de::deserialize_value(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
 }
 
 /// Deserializes any flattened part of a contract as [`feature_common`] does `FeatureCommon`:

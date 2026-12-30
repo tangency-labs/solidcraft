@@ -1,6 +1,6 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
-use solidcraft_doc::drawing::dimension::{AngleArm, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::dimension::{AngleArm, Annotated, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
@@ -36,6 +36,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         extension_from_point: false,
     }
 }
@@ -74,6 +75,8 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         number: None,
         label: None,
         tolerance: None,
+        shows: Default::default(),
+        followed: None,
         second_line: None,
         warnings: Vec::new(),
         members: Vec::new(),
@@ -1235,7 +1238,8 @@ fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
         assert!(same_points(&tips, &rays.map(|ray| ray * 40.0)));
         let arcs = &on.layout.painted_dimension_lines;
         assert_eq!(arcs.len(), 2);
-        assert_eq!(&lines[2..], arcs.as_slice());
+        // At radius 40 the arc lands directly on both 60 mm edges, so no extension lines precede the arcs.
+        assert_eq!(lines.as_slice(), arcs.as_slice());
         if side == 0.0 {
             assert!(centre.dist(Vec2::new(0.0, 40.0)) < 1e-9);
             let stop = measured(value) / 2.0 + gap;
@@ -1954,10 +1958,11 @@ fn a_text_the_font_cant_set_has_no_box() {
 /// A radius and an angle name their own parts. The quarter arc of radius 5 from east to north, its text
 /// placed up and to the left (135Â°), 10 past the rim: its one extension line is the arc continued from
 /// its north end (0, 5), every point 5 from the centre; its one dimension line, the leader, starts at
-/// the centre; its arrow on the rim at 135Â°, pointing out. The angle between rays along +x and +y, 20
-/// out: its two rays are extension lines, each from 0.15 of 20 (3, at most three gaps) to the overshoot
-/// past the arc (22); its arc of radius 20 is its dimension line; its arrows at (20, 0) and (0, 20)
-/// point away from each other along the arc.
+/// the centre; its arrow on the rim at 135Â°, pointing out. The angle between segments [10, 50] along +x and +y: at radius 20 the arc lands on
+/// both segments (no extension lines); beyond them (60) or between the vertex and their near ends (5)
+/// each extension line leaves a 1 mm gap at the closest geometry end and overshoots 2 mm past the arc;
+/// on the other side (20) the ray whose edge lies behind the vertex extends from a 1 mm gap before
+/// that edge across the vertex.
 #[test]
 fn a_radial_and_an_angle_name_their_own_parts() {
     let fillet = DimensionKind::Radial { edge: edge(), diameter: false };
@@ -1974,15 +1979,33 @@ fn a_radial_and_an_angle_name_their_own_parts() {
 
     let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };
     let square = [[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]];
-    let layout = laid(&dimension(angle, 20.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
-    let extensions = lines_as(&layout, LineRole::Extension);
     let at = Vec2::new;
-    assert!(extensions.len() == 2 && same_points(extensions[0], &[at(3.0, 0.0), at(22.0, 0.0)]), "{layout:?}");
-    assert!(same_points(extensions[1], &[at(0.0, 3.0), at(0.0, 22.0)]), "{layout:?}");
+    // At radius 20 the arc lands directly on both segments [10, 50], so no extension lines are needed.
+    let layout = laid(&dimension(angle.clone(), 20.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
+    assert!(lines_as(&layout, LineRole::Extension).is_empty(), "{layout:?}");
     let along = lines_as(&layout, LineRole::Dimension);
     assert!(along.len() == 1 && along[0].iter().all(|p| close(p.len(), 20.0)), "{layout:?}");
     let arrows: Vec<Vec2> = layout.arrows.iter().flat_map(|(tip, dir)| [*tip, *dir]).collect();
     assert!(same_points(&arrows, &[at(20.0, 0.0), at(0.0, -1.0), at(0.0, 20.0), at(-1.0, 0.0)]), "{layout:?}");
+
+    // Beyond the far ends (radius 60): each extension line leaves a 1 mm gap at 50 and overshoots 2 mm past 60.
+    let far = laid(&dimension(angle.clone(), 60.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
+    let extensions = lines_as(&far, LineRole::Extension);
+    assert!(extensions.len() == 2 && same_points(extensions[0], &[at(51.0, 0.0), at(62.0, 0.0)]), "{far:?}");
+    assert!(same_points(extensions[1], &[at(0.0, 51.0), at(0.0, 62.0)]), "{far:?}");
+
+    // Between the vertex and the near ends (radius 5): each extension line leaves a 1 mm gap at 10 and overshoots to 3.
+    let near = laid(&dimension(angle, 5.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
+    let extensions = lines_as(&near, LineRole::Extension);
+    assert!(extensions.len() == 2 && same_points(extensions[0], &[at(9.0, 0.0), at(3.0, 0.0)]), "{near:?}");
+    assert!(same_points(extensions[1], &[at(0.0, 9.0), at(0.0, 3.0)]), "{near:?}");
+
+    // On the other side (radius 20): the +x ray lands on edge `a`, while the -y ray starts a 1 mm gap
+    // before edge `b`'s near end (0, 10) and runs across the vertex to (0, -22).
+    let other = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: true };
+    let flipped = laid(&dimension(other, 20.0, TextPlace::Centred), &read(&square, "90"), &view_at("1:1")).unwrap().layout;
+    let extensions = lines_as(&flipped, LineRole::Extension);
+    assert!(extensions.len() == 1 && same_points(extensions[0], &[at(0.0, 9.0), at(0.0, -22.0)]), "{flipped:?}");
 }
 
 /// The centre of a layout's first text box.
@@ -2403,8 +2426,8 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
 #[test]
 fn an_exact_dimension_draws_its_number_in_a_box() {
     let normal = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
-    let exact = Dimension { role: DimensionRole::Exact, ..normal.clone() };
     let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let exact = Resolved { shows: Annotated { role: DimensionRole::Exact, tolerance: None }, ..r.clone() };
     let closed = |on: &OnPaper| -> Vec<Vec<Vec2>> {
         on.group
             .items
@@ -2419,7 +2442,7 @@ fn an_exact_dimension_draws_its_number_in_a_box() {
     };
     let plain = laid(&normal, &r, &view_at("1:1")).unwrap();
     assert!(closed(&plain).is_empty());
-    let on = laid(&exact, &r, &view_at("1:1")).unwrap();
+    let on = laid(&normal, &exact, &view_at("1:1")).unwrap();
     let boxes = closed(&on);
     assert_eq!(boxes.len(), 1, "{boxes:?}");
     let around = &on.layout.text_boxes[0];

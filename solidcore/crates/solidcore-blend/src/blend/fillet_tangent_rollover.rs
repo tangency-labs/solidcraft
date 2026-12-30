@@ -28,8 +28,8 @@
 //! |------|----------|
 //! | [`tangent_rollover_supports`] | none (solidcore-native) |
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
-//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
-//! | [`rolled_edge_point`] | none (solidcore-native) |
+//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `band_within_cylinder_face`, `RolledBand` (private) | none (solidcore-native) |
+//! | [`rolled_edge_point`], [`rolled_chord_radius`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
 //! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
@@ -38,7 +38,10 @@
 //!
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
+use crate::blend::blend_corner::tight_corner::{edge_convexity_readonly, EdgeConvexity};
+use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
@@ -50,6 +53,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -158,13 +162,13 @@ pub fn tangent_rollover_supports(
             if d.cross(fd).length() > DIR_TOL {
                 continue;
             }
-            // its span along the filleted edge covers the filleted edge's
+            // it runs the filleted edge's whole length
             let far_ivl = edge::interval(target, e)?;
             let along = |p: Point3| (p - point).dot(d);
             let r0 = along(far_curve.evaluate_point(k, far_ivl.min())?);
             let r1 = along(far_curve.evaluate_point(k, far_ivl.max())?);
-            let [a, b] = ends.map(along);
-            if r0.min(r1) > a.min(b) + tol || r0.max(r1) < a.max(b) - tol {
+            let filleted_span = (filleted, ends.map(along));
+            if !runs_alongside(k, target, face, filleted_span, (e, [r0, r1]), tol)? {
                 continue;
             }
             // the far edge's point in the section, and how far along the face it lies
@@ -424,7 +428,7 @@ pub(crate) fn contact_beside_rolled_rail(
         return Ok(None);
     };
     let meet = offset_lines_meet(plane.offset(offset), beyond.offset(rolled_offset))
-        .or_else(|| offset_meet([plane, beyond], [offset, rolled_offset], tol));
+        .or_else(|| offset_meet([plane, beyond], [offset, rolled_offset], (0.0, 0.0), tol));
     let Some((centre, _)) = meet else {
         return Ok(None);
     };
@@ -439,7 +443,7 @@ pub(crate) fn contact_beside_rolled_rail(
 /// is the same in every such section, so a round between two of them has the same section at
 /// every point of its edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Profile {
+pub(crate) enum Profile {
     /// A plane: the points `q` with `n . q = h`.
     Line {
         /// The surface's unit normal.
@@ -556,14 +560,20 @@ impl Profile {
 /// The ball's centre in a section of the round between the profiles `profiles`, of offsets
 /// `offsets`: of the two points where the offset profiles meet (each pair of a line and a
 /// circle, or of two circles, meets in two points, mirror images across the line through the
-/// circles' centres, or square to the line through the circle's centre), the one on the
-/// origin's side of that mirror, which is the one nearer the origin (the edge's point, which
-/// both profiles hold: the branch that starts there at radius 0). `None` for two lines (the
-/// planes' closed form, [`planar_section`]), an offset circle of no radius above `tol`, offset
+/// circles' centres, or square to the line through the circle's centre), the one nearer
+/// `from`: the picked edge's point (the origin, held by both profiles) for a ball still on
+/// its own faces, or the smooth seam's point for a ball rolling onto the face beyond. The
+/// seam, not the old edge's point off that face, fixes the rolled branch. `None` for two lines
+/// (the planes' closed form, [`planar_section`]), an offset circle of no radius above `tol`, offset
 /// profiles that do not meet, and where the two points lie within `tol` of the same distance
-/// from the origin (the edge's point on the mirror: faces tangent there). With the centre, the
+/// from `from` (the starting point on the mirror: faces tangent there). With the centre, the
 /// sine of the angle the offset profiles cross at there (`None` where it is not above 0).
-fn offset_meet(profiles: [Profile; 2], offsets: [f64; 2], tol: f64) -> Option<((f64, f64), f64)> {
+fn offset_meet(
+    profiles: [Profile; 2],
+    offsets: [f64; 2],
+    from: (f64, f64),
+    tol: f64,
+) -> Option<((f64, f64), f64)> {
     let [p0, p1] = profiles;
     let [o0, o1] = offsets;
     let (q0, q1) = (p0.offset(o0), p1.offset(o1));
@@ -617,7 +627,10 @@ fn offset_meet(profiles: [Profile; 2], offsets: [f64; 2], tol: f64) -> Option<((
             ]
         }
     };
-    let [a, b] = points.map(|p| (p.0 * p.0 + p.1 * p.1).sqrt());
+    let [a, b] = points.map(|p| {
+        let v = (p.0 - from.0, p.1 - from.1);
+        (v.0 * v.0 + v.1 * v.1).sqrt()
+    });
     let apart = (a - b).abs();
     if apart.is_nan() || apart <= tol {
         return None;
@@ -675,7 +688,7 @@ pub(crate) fn prismatic_support_contains_point(
 ///
 /// Those of the evaluations, the drop and the planarity test; [`SolidError::Unported`] and a
 /// cancellation from reading the quadric.
-fn prismatic_profile(
+pub(crate) fn prismatic_profile(
     k: &Kernel,
     target: &Brep,
     face: FaceId,
@@ -932,7 +945,7 @@ fn cylinder_rollover_supports(
         y,
         tol,
     };
-    let Some((centre, sine)) = offset_meet(profiles, offsets, tol) else {
+    let Some((centre, sine)) = offset_meet(profiles, offsets, (0.0, 0.0), tol) else {
         // Rolling past the strip is a chance to build, never a new way to fail: where its
         // queries fail the round goes on as before, with no rollover; a cancel or a spent
         // budget still stops it.
@@ -1087,7 +1100,7 @@ fn nearest_far_edge(
         if e == filleted {
             continue;
         }
-        let Some(point) = full_span_line(k, target, e, d, ends, m, tol)? else {
+        let Some(point) = full_span_line(k, target, (face, filleted), e, d, ends, m, tol)? else {
             continue;
         };
         let t = section.to2(point);
@@ -1140,18 +1153,19 @@ fn offset_lines_meet(q0: Profile, q1: Profile) -> Option<((f64, f64), f64)> {
 /// face beyond its far edge. A side rolls over when its face's nearest other edge that runs the
 /// filleted edge's whole length, along its profile in the sense of the face (its binormal at the
 /// filleted edge, [`face_binormal`]), is tangent to the face beyond
-/// (`sm_TestManifoldTangentRollover` within `tangency_tol_rad`), the face beyond is a plane
-/// parallel to the edge whose offset by the ball (signed by the normals across the edge) does not
-/// fold, the other face is a plane, and the ball between those two planes' offsets (where the
-/// offset lines meet, as [`planar_section`] solves it) touches the face beyond past the far edge
-/// by more than the body's tolerance and the other face on its side of the filleted edge, and
+/// (`sm_TestManifoldTangentRollover` within `tangency_tol_rad`), the face beyond is a plane or
+/// circular cylinder parallel to the edge whose offset by the ball (signed by the normals
+/// across the edge) does not fold, the other face is a plane, and the ball between those
+/// supports' offsets touches the face beyond past the far edge by more than the body's
+/// tolerance and the other face on its side of the filleted edge, and
 /// the band between the far edge and that contact, all along the filleted edge, is proved
-/// within the face beyond as trimmed ([`band_within_plane_face`]: a lone round's rollover
-/// decided here is not proved again after the trace). The face rolled off then lies wholly
+/// within the face beyond as trimmed ([`band_within_plane_face`] or
+/// [`band_within_cylinder_face`]: a lone round's rollover decided here is not proved again
+/// after the trace). The face rolled off then lies wholly
 /// inside the round's band, as for a contact past the far edge ([`cylinder_rollover_supports`]).
-/// Faces beyond or other faces that are cylinders, and a contact not proved on the face beyond
-/// (past its own far edge: the ball would need a further face, which this closed form does not
-/// follow), are left as before (`None` on that side).
+/// A cylindrical other face or a contact not proved on the face beyond (past its own far
+/// edge: the ball would need a further face, which this closed form does not follow) is left
+/// as before (`None` on that side).
 ///
 /// # Errors
 ///
@@ -1219,10 +1233,22 @@ fn supports_past_unmet_strip(
             continue;
         }
         // the ball touching the other face and the face beyond
-        let Some((centre, sine)) = offset_lines_meet(
-            other_profile.offset(other_offset),
-            beyond_profile.offset(offset_beyond),
-        ) else {
+        let meet = match (other_profile, beyond_profile) {
+            (Profile::Line { .. }, Profile::Line { .. }) => offset_lines_meet(
+                other_profile.offset(other_offset),
+                beyond_profile.offset(offset_beyond),
+            ),
+            (Profile::Line { .. }, Profile::Circle { .. }) => offset_meet(
+                [other_profile, beyond_profile],
+                [other_offset, offset_beyond],
+                t,
+                tol,
+            ),
+            // Keep the other rail on a plane. Two rolled sides would need one joint
+            // decision, not two independent balls solved against the old opposite support.
+            _ => None,
+        };
+        let Some((centre, sine)) = meet else {
             continue;
         };
         let drift = section.drift(sine);
@@ -1248,7 +1274,19 @@ fn supports_past_unmet_strip(
             reach: past,
             margin: tol + drift,
         };
-        if !band_within_plane_face(k, target, section, beyond, &band)? {
+        let within = match beyond_profile {
+            Profile::Line { .. } => band_within_plane_face(k, target, section, beyond, &band)?,
+            Profile::Circle { .. } => band_within_cylinder_face(
+                k,
+                target,
+                section,
+                beyond,
+                beyond_profile,
+                contact,
+                &band,
+            )?,
+        };
+        if !within {
             continue;
         }
         // and its contact on the other face lies on that face's side of the filleted edge
@@ -1350,6 +1388,82 @@ fn band_within_plane_face(
     Ok(true)
 }
 
+/// The cylindrical counterpart of [`band_within_plane_face`]. Unrolled, the band is
+/// the rectangle between the smooth far ruling and the contact ruling, over the picked
+/// edge's span. The far edge's binormal fixes its angular sense. Every other boundary must
+/// be in an end plane (proved on its curve's control hull), or a ruling past the contact.
+/// Thus no boundary enters the connected band, which starts inside the face at the smooth
+/// edge. A hole or a slanted end is not proved here and leaves the round refused as before.
+#[allow(clippy::too_many_arguments)]
+fn band_within_cylinder_face(
+    k: &Kernel,
+    target: &Brep,
+    section: &FarEdgeSection,
+    face: FaceId,
+    profile: Profile,
+    contact: (f64, f64),
+    band: &RolledBand,
+) -> Result<bool> {
+    let Profile::Circle { c, radius, side } = profile else {
+        return Ok(false);
+    };
+    // Profile::travel measures from its origin: move that origin onto the far ruling.
+    let local = Profile::Circle {
+        c: (c.0 - band.far_point.0, c.1 - band.far_point.1),
+        radius,
+        side,
+    };
+    let from_far = |q: (f64, f64)| (q.0 - band.far_point.0, q.1 - band.far_point.1);
+    let Some(reach) = local.travel(band.into, from_far(contact), section.tol) else {
+        return Ok(false);
+    };
+    if !(reach.is_finite() && reach > band.margin) {
+        return Ok(false);
+    }
+    let [a, b] = section.ends.map(|p| (p - section.m).dot(section.d));
+    let (lo, hi) = (a.min(b), a.max(b));
+    for e in face_p4::edges(target, face, None, false, None)? {
+        k.check_cancelled(OP)?;
+        if e == band.far_edge {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let ivl = edge::interval(target, e)?;
+        let at = curve.evaluate_point(k, ivl.min())?;
+        let along = (at - section.m).dot(section.d);
+        if (along <= lo + section.tol || along >= hi - section.tol)
+            && curve
+                .is_on_plane(k, at, section.d, section.tol, Some(&ivl))?
+                .on_plane
+        {
+            continue;
+        }
+        let Some(point) = full_span_line(
+            k,
+            target,
+            (face, section.filleted),
+            e,
+            section.d,
+            section.ends,
+            section.m,
+            section.tol,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(travel) = local.travel(band.into, from_far(section.to2(point)), section.tol)
+        else {
+            return Ok(false);
+        };
+        if !(travel.is_finite() && travel > reach + band.margin) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The unit binormal of `face`'s edge use of `filleted` at the edge's parameter `t` (the face
 /// use's normal x the edge use's tangent, into the face, `SmEdgeuse::EvaluateBinormal` on the 3D
 /// curve), or `None` where the face has no edge use of it or the binormal is not found.
@@ -1386,16 +1500,81 @@ fn face_binormal(
     Ok(None)
 }
 
-/// The point of edge `e` at the station of `m` along the unit `d` (where it meets the plane
-/// square to `d` through `m`) when it is a line parallel to `d` (within [`DIR_TOL`]) whose
-/// span along `d` covers that of the points `ends` (within `tol`), else `None`.
+/// Whether the edge `far` of `face` runs the whole length of its edge `filleted`, both lines
+/// along one direction, each given with where its start and end lie along it: at each end it
+/// reaches as far (within `tol`), or one straight edge of the face joins the two ends. The face
+/// is then cut off at a slant there, and past that cut there is no face for the ball to roll
+/// off. The far edge has to pass the filleted edge's middle, where the section is taken. This
+/// second way holds for a convex edge only: what a concave edge's round adds past such a cut has
+/// no end to close it, and that round is refused for its size as before.
 ///
 /// # Errors
 ///
-/// Those of the curve's recogniser and the evaluations.
+/// Those of the topology queries and the curve's recogniser.
+fn runs_alongside(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    filleted: (EdgeId, [f64; 2]),
+    far: (EdgeId, [f64; 2]),
+    tol: f64,
+) -> Result<bool> {
+    let ([a, b], [r0, r1]) = (filleted.1, far.1);
+    let (low, high) = (r0.min(r1), r0.max(r1));
+    if low <= a.min(b) + tol && high >= a.max(b) - tol {
+        return Ok(true);
+    }
+    let middle = 0.5 * (a + b);
+    if !(low < middle - tol && high > middle + tol) {
+        return Ok(false);
+    }
+    // each edge's vertices, the one that lies lower along the direction first
+    let ordered = |(e, [from, to]): (EdgeId, [f64; 2])| -> Result<_> {
+        let (start, end) = edge::start_end_vertices(target, e)?;
+        Ok(if from <= to {
+            [start, end]
+        } else {
+            [end, start]
+        })
+    };
+    let ([a0, a1], [f0, f1]) = (ordered(filleted)?, ordered(far)?);
+    let edges = face_p4::edges(target, face, None, false, None)?;
+    let joined = |p, q| -> Result<bool> {
+        if p == q {
+            return Ok(false);
+        }
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(target, e)?;
+            if ((start, end) == (p, q) || (start, end) == (q, p))
+                && edge::curve(target, e)?.map_or(Ok(false), |c| {
+                    c.is_line(k, 3, CURVE_TOL).map(|line| line.is_some())
+                })?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !(low <= a.min(b) + tol || joined(a0, f0)?) || !(high >= a.max(b) - tol || joined(a1, f1)?) {
+        return Ok(false);
+    }
+    let convexity = edge_convexity_readonly(k, target, filleted.0)?;
+    Ok(convexity == Some(EdgeConvexity::Convex))
+}
+
+/// The point of `face`'s edge `e` at the station of `m` along the unit `d` (where it meets the
+/// plane square to `d` through `m`) when it is a line parallel to `d` (within [`DIR_TOL`]) that
+/// runs the whole length of the edge `filleted` between the points `ends`
+/// ([`runs_alongside`]), else `None`.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve's recogniser and the evaluations.
+#[allow(clippy::too_many_arguments)]
 fn full_span_line(
     k: &Kernel,
     target: &Brep,
+    (face, filleted): (FaceId, EdgeId),
     e: EdgeId,
     d: Vec3,
     ends: [Point3; 2],
@@ -1419,8 +1598,14 @@ fn full_span_line(
     let along = |p: Point3| (p - point).dot(d);
     let r0 = along(curve.evaluate_point(k, ivl.min())?);
     let r1 = along(curve.evaluate_point(k, ivl.max())?);
-    let [a, b] = ends.map(along);
-    if !(r0.min(r1) <= a.min(b) + tol && r0.max(r1) >= a.max(b) - tol) {
+    if !runs_alongside(
+        k,
+        target,
+        face,
+        (filleted, ends.map(along)),
+        (e, [r0, r1]),
+        tol,
+    )? {
         return Ok(None);
     }
     // where the line meets the plane square to `d` through `m`, along its own direction (within
@@ -1483,6 +1668,143 @@ pub fn rolled_edge_point(
         }
     }
     Ok(best.map(|(p, _)| p))
+}
+
+/// How many times [`rolled_chord_radius`] may double the radius to pass the one it looks for, and
+/// halve what is left between the two: past a double's 52 bits nothing is left to halve.
+const CHORD_STEPS: u32 = 64;
+
+/// The radius of the round `chord` wide from contact to contact along the straight concave edge
+/// `filleted` between two planes, where its ball rolls over a smooth far edge of one of them, or of
+/// both, onto a plane or a circular cylinder parallel to the edge ([`tangent_rollover_supports`]).
+/// Between the planes themselves the contacts lie `r |n0 - n1|` apart (the outward unit normals);
+/// past the far edge they draw nearer, so the ball is larger, and as the section is the same all
+/// along the edge, so is its radius: the round is one of constant radius. It is halved down to
+/// between the radius on the planes and one whose contacts lie further apart, or that no longer
+/// fits. `None` for any other edge, where no side rolls over at the radius on the planes, and where
+/// the ball found rolls onto other faces than at that radius.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and [`tangent_rollover_supports`].
+pub fn rolled_chord_radius(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    chord: f64,
+    tangency_tol_rad: f64,
+) -> Result<Option<f64>> {
+    if !(chord.is_finite() && chord > 0.0) {
+        return Ok(None);
+    }
+    let Some(u0) = edge::blend_edgeuse(k, target, filleted)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(target, u0)? else {
+        return Ok(None);
+    };
+    if !is_concave_edge(k, target, filleted)? {
+        return Ok(None);
+    }
+    let t = edge::interval(target, filleted)?.evaluate(0.5);
+    let sides = [outward(k, target, u0, t)?, outward(k, target, u1, t)?];
+    let faces = sides.map(|(face, _)| face);
+    let Some(section) = planar_section(k, target, filleted, faces, [1.0, 1.0])? else {
+        return Ok(None);
+    };
+    let PlanarSection { d, m, x, y, n2, .. } = section;
+    // the ball lies outside the body: its offset from each surface, along the surface's own normal
+    let mut signs = [1.0; 2];
+    for ((sign, &(a, b)), (_, out)) in signs.iter_mut().zip(&n2).zip(&sides) {
+        *sign = if (x * a + y * b).dot(*out) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+    }
+    let [s0, s1] = signs;
+    let [(a0, b0), (a1, b1)] = n2;
+    let flat = det::hypot(s0 * a0 - s1 * a1, s0 * b0 - s1 * b1);
+    let least = chord / flat;
+    if !least.is_finite() {
+        return Ok(None);
+    }
+    let rolls = |k: &Kernel, target: &mut Brep, r: f64| {
+        let offsets = [s0 * r, s1 * r];
+        tangent_rollover_supports(k, target, filleted, faces, offsets, tangency_tol_rad)
+    };
+    let Some(over) = rolls(k, target, least)? else {
+        return Ok(None);
+    };
+    if over.iter().flatten().any(|r| !r.prismatic_beyond) {
+        return Ok(None);
+    }
+    // the section's origin on a rolled-over edge, as in [`contact_beside_rolled_rail`]
+    let mut points = [None; 2];
+    for ((point, rolled), &face) in points.iter_mut().zip(&over).zip(&faces) {
+        if let Some(rolled) = rolled {
+            *point = rolled_edge_point(k, target, face, rolled.face, m, tangency_tol_rad)?;
+            if point.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(origin) = points.iter().flatten().next().copied() else {
+        return Ok(None);
+    };
+    let tol = target.tolerance();
+    let mut profiles = Vec::with_capacity(2);
+    for (((rolled, point), &face), sign) in over.iter().zip(&points).zip(&faces).zip(&mut signs) {
+        let (on, at) = match (rolled, point) {
+            (Some(rolled), Some(point)) => {
+                if rolled.opposite_normals {
+                    *sign = -*sign;
+                }
+                (rolled.face, *point)
+            }
+            _ => (face, m),
+        };
+        let Some(profile) = prismatic_profile(k, target, on, at, origin, [d, x, y], tol)? else {
+            return Ok(None);
+        };
+        profiles.push(profile);
+    }
+    let Ok([p0, p1]) = <[Profile; 2]>::try_from(profiles) else {
+        return Ok(None);
+    };
+    let [s0, s1] = signs;
+    // how far apart the contacts of the ball of radius `r` lie, where it fits
+    let width = |r: f64| {
+        let (o0, o1) = (s0 * r, s1 * r);
+        let (c, _) = offset_lines_meet(p0.offset(o0), p1.offset(o1))
+            .or_else(|| offset_meet([p0, p1], [o0, o1], (0.0, 0.0), tol))?;
+        let (a, b) = (p0.contact(o0, c)?, p1.contact(o1, c)?);
+        Some(det::hypot(a.0 - b.0, a.1 - b.1))
+    };
+    let short = |r: f64| width(r).is_some_and(|w| w < chord);
+    if !short(least) {
+        return Ok(None);
+    }
+    let (mut low, mut high) = (least, 2.0 * least);
+    for _ in 0..CHORD_STEPS {
+        if !short(high) {
+            break;
+        }
+        (low, high) = (high, 2.0 * high);
+    }
+    for _ in 0..CHORD_STEPS {
+        let middle = 0.5 * (low + high);
+        if short(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    // where no ball so wide fits, the last that does is still short of it
+    if width(low).is_none_or(|w| (w - chord).abs() > tol) {
+        return Ok(None);
+    }
+    Ok((rolls(k, target, low)? == Some(over)).then_some(low))
 }
 
 /// A guess of a rolling ball's section: the point dropped onto a face's surface for it, and
@@ -1607,7 +1929,10 @@ fn offset_folds(
 
 #[cfg(test)]
 mod tests {
-    use super::{prismatic_profile, seam_side_hint, section_seeds, Profile, SectionSeed};
+    use super::{
+        band_within_cylinder_face, full_span_line, offset_meet, prismatic_profile, seam_side_hint,
+        section_seeds, FarEdgeSection, Profile, RolledBand, SectionSeed,
+    };
     use crate::blend::fillet_solver::p1::FilletSolver;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
@@ -1616,6 +1941,90 @@ mod tests {
     use crate::primitive::api_curves::{create_arc, create_ellipse, create_line_segment};
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, FaceId};
+
+    /// Unrolling a cylinder must not let a rail run past the face's other boundary.
+    /// The R4 ball touches the R20 support at 120 degrees; a face ending at 122 degrees
+    /// does not hold that rail, while one ending at 119 degrees does. End arcs are proved
+    /// on their planes; no sampling of the cylindrical band decides acceptance.
+    #[test]
+    fn round_consumes_small_arc_only_with_contact_inside_the_trimmed_cylinder() {
+        let mut k = Kernel::default();
+        let h = (17.0_f64 * 17.0 - 9.5 * 9.5).sqrt();
+        let wall = h + (9.0_f64 - 2.5 * 2.5).sqrt();
+        let join = det::atan2(h, -9.5);
+        let far = Point3::new(12.0 - 20.0 * 9.5 / 17.0, 20.0 * h / 17.0, 3.0);
+        let m = Point3::new(0.0, wall, 3.0);
+        let centre_y = (16.0_f64 * 16.0 - 8.0 * 8.0).sqrt();
+        let contact = (2.0, 20.0 * centre_y / 16.0 - wall);
+        for (start, expected) in [(119.0, true), (122.0, false), (120.0, false)] {
+            let arc = Curve::from(
+                create_arc(Point3::new(12.0, 0.0, 0.0), 20.0, start, join.to_degrees()).unwrap(),
+            );
+            let b = create_linear_sweep(&mut k, &[Some(&arc)], Vec3::Z, 6.0, false).unwrap();
+            let face = *b.face_list().first().unwrap();
+            let ends = [m - Vec3::Z * 3.0, m + Vec3::Z * 3.0];
+            let far_edge = b
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    full_span_line(&k, &b, (face, e), e, Vec3::Z, ends, m, b.tolerance())
+                        .unwrap()
+                        .is_some_and(|p| p.distance(far) < b.tolerance())
+                })
+                .unwrap();
+            let section = FarEdgeSection {
+                filleted: far_edge,
+                d: Vec3::Z,
+                ends,
+                m,
+                x: Vec3::X,
+                y: Vec3::Y,
+                tol: b.tolerance(),
+            };
+            let far_point = section.to2(far);
+            let into = (h / 17.0, 9.5 / 17.0);
+            let band = RolledBand {
+                far_edge,
+                far_point,
+                into,
+                reach: (contact.0 - far_point.0) * into.0 + (contact.1 - far_point.1) * into.1,
+                margin: b.tolerance(),
+            };
+            let profile = Profile::Circle {
+                c: (12.0, -wall),
+                radius: 20.0,
+                side: 1.0,
+            };
+            assert_eq!(
+                band_within_cylinder_face(&k, &b, &section, face, profile, contact, &band).unwrap(),
+                expected,
+                "face ending at {start} degrees"
+            );
+        }
+    }
+
+    #[test]
+    fn round_consumes_small_arc_branch_is_selected_from_the_smooth_seam() {
+        let profiles = [
+            Profile::Line {
+                n: (1.0, 0.0),
+                h: 0.0,
+            },
+            Profile::Circle {
+                c: (12.0, 0.0),
+                radius: 20.0,
+                side: 1.0,
+            },
+        ];
+        let y = (16.0_f64 * 16.0 - 8.0 * 8.0).sqrt();
+        for sense in [-1.0, 1.0] {
+            let ((cx, cy), _) =
+                offset_meet(profiles, [4.0, -4.0], (0.0, sense * 16.0), 1e-8).unwrap();
+            assert!((cx - 4.0).abs() < 1e-12);
+            assert!((cy - sense * y).abs() < 1e-12);
+        }
+    }
 
     /// The R3 arc's extrusion is the same exact cylinder as a cylinder-kind support,
     /// although arc sweeps keep their extrusion kind by default. An ellipse's extrusion

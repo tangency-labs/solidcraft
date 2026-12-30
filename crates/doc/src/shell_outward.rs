@@ -2,8 +2,12 @@
 //! touch (#41893). Two of its faces can lie on each other, facing apart, and a point where they do
 //! names either: the walls it moves are told the kernel by number.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::DocError;
 use cad_values::Vec3;
+use solidcraft_geom::{Aabb3, PlaneGeom as _, Vec3Geom as _};
+use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::{Body, KernelError, PointClass};
 
 /// The faces of a body of several solids that a Shell moves, by number.
@@ -101,6 +105,313 @@ pub(crate) fn walls(b: &Body, open: &[usize]) -> std::result::Result<Option<Wall
     Ok((!walls.touched.is_empty()).then_some(walls))
 }
 
+/// Refuses where one of the faces `open` is on in `b` does not lie on its own surface any more in
+/// `moved`, `b` with its other faces moved: a face moves along with one it joins smoothly, a round
+/// with the flat beside it, and what would be the opening is walled up (#42230). Also where the walls
+/// beside it cover it whole.
+///
+/// # Errors
+/// That refusal; the kernel's, asked where a point or a face lies.
+pub(crate) fn stay_open(b: &Body, moved: &Body, open: &[Vec3]) -> crate::Result<()> {
+    let near = 10.0 * b.tolerance().max(moved.tolerance());
+    for q in open {
+        let Some((_, face)) = b.nearest_face(*q) else { continue };
+        // (a pick may lie a little off its face)
+        let q = b.face_surface_points(face, &[[q.x, q.y, q.z]])?.into_iter().flatten().next().map_or(*q, Vec3::from);
+        let from = FaceOrigin::Face { operand: 0, face };
+        let now: Vec<usize> = match moved.history() {
+            Some(history) => history.faces.iter().enumerate().filter(|(_, f)| f.origins.contains(&from)).map(|(i, _)| i).collect(),
+            None => (0..moved.face_count()).collect(),
+        };
+        if moved.face_within(q, near)?.is_some_and(|f| now.contains(&f)) {
+            continue;
+        }
+        // The point may lie under the wall of the face beside it: the surface tells then.
+        let mut stays = false;
+        for &f in &now {
+            let on = moved.face_surface_points(f, &[[q.x, q.y, q.z]])?;
+            stays |= on.iter().flatten().any(|p| (Vec3::from(*p) - q).length() <= near);
+        }
+        if !stays {
+            let at = format!("the opened face at [{:.3}, {:.3}, {:.3}]", q.x, q.y, q.z);
+            let picked: Vec<usize> = open.iter().filter_map(|q| b.nearest_face(*q)).map(|(_, f)| f).collect();
+            let smooth = joints(b, &picked, true)?.iter().any(|j| j.opened == face);
+            return Err(DocError::Invalid(if now.is_empty() && !smooth {
+                format!("{at} is covered whole by the walls beside it; make the shell thinner, or open the faces beside it too")
+            } else {
+                format!(
+                    "{at} joins the face beside it smoothly and moves with it, so a wall would close the opening; Tangent Chain opens every face it joins smoothly, the sides too"
+                )
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Where a closed face meets an opened one: a point of the edge between them, and one across the
+/// closed face from there.
+struct Joint {
+    closed: usize,
+    opened: usize,
+    smooth: bool,
+    at: Vec3,
+    /// The opened face's normal at `at`.
+    out: Vec3,
+    across: Vec3,
+}
+
+/// The polyline `points` with each piece cut in four: a straight edge has only its two ends.
+fn quarters(points: &[Vec3]) -> Vec<Vec3> {
+    let pieces = points.iter().zip(points.iter().skip(1));
+    pieces.flat_map(|(p, q)| [0.0, 0.25, 0.5, 0.75].map(|s| *p + (*q - *p) * s)).chain(points.last().copied()).collect()
+}
+
+/// Three places along an edge given by its `points`, which lie on its curve: points of its own, as
+/// one between two of them lies off a curved face. A straight edge has only its two ends, and there
+/// the places are between them.
+fn places_along(points: &[Vec3]) -> Vec<Vec3> {
+    let inner = points.get(1..points.len().saturating_sub(1)).filter(|inner| !inner.is_empty());
+    let from = inner.map_or_else(|| quarters(points).into_iter().skip(1).take(3).collect(), <[Vec3]>::to_vec);
+    let mut places: Vec<usize> = [1, 2, 3].map(|part| from.len() * part / 4).into();
+    places.dedup();
+    places.into_iter().filter_map(|i| from.get(i).copied()).collect()
+}
+
+/// The joints of the faces `open` of `b`, up to three points to an edge; with `smooth` the smooth ones only.
+fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joint>, KernelError> {
+    let edges = b.edge_faces_and_points();
+    let number = |f: &u32| usize::try_from(*f).ok();
+    let near = 10.0 * b.tolerance();
+    let opens: HashSet<usize> = open.iter().copied().collect();
+    let mut of_face: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (e, (faces, _)) in edges.iter().enumerate() {
+        for f in faces.iter().filter_map(number) {
+            of_face.entry(f).or_default().push(e);
+        }
+    }
+    // A flat has one normal: asked once, not at each edge of a plate with hundreds of holes.
+    let mut flats: HashMap<usize, Option<Vec3>> = HashMap::new();
+    let mut normal = |face: usize, at: Vec3| match *flats.entry(face).or_insert_with(|| b.planar_face(face).map(|p| p.normal())) {
+        Some(n) => Ok(Some(n)),
+        None => b.face_normal_at(face, at),
+    };
+    let mut out = Vec::new();
+    for (e, (faces, points)) in edges.iter().enumerate() {
+        let [f, g] = faces.as_slice() else { continue };
+        let (Some(f), Some(g)) = (number(f), number(g)) else { continue };
+        let (closed, opened) = match (opens.contains(&f), opens.contains(&g)) {
+            (false, true) => (f, g),
+            (true, false) => (g, f),
+            _ => continue,
+        };
+        let mut found = Vec::new();
+        for at in places_along(points) {
+            let Some(n) = normal(opened, at)? else { continue };
+            let joins = normal(closed, at)?.is_some_and(|m| (m - n).length() < 0.02);
+            if joins || !smooth {
+                found.push((at, n, joins));
+            }
+        }
+        if found.is_empty() {
+            continue;
+        }
+        // The way across leads to an edge of the closed face that doesn't start on this one, if it
+        // has such an edge: the others are nearest where they start.
+        let ends = |ps: &[Vec3]| ps.first().into_iter().chain(ps.last()).copied().collect::<Vec<_>>();
+        let here = ends(points);
+        let meets = |ps: &[Vec3]| ends(ps).iter().any(|p| here.iter().any(|q| (*p - *q).length() <= near));
+        let rest = || of_face.get(&closed).into_iter().flatten().filter(|o| **o != e).filter_map(|o| edges.get(*o)).map(|(_, ps)| ps);
+        let mut others: Vec<Vec3> = rest().filter(|ps| !meets(ps)).flat_map(|ps| quarters(ps)).collect();
+        if others.is_empty() {
+            others = rest().flat_map(|ps| quarters(ps)).collect();
+        }
+        for (at, out_there, smooth) in found {
+            let Some(across) = others.iter().copied().min_by(|p, q| (*p - at).length().total_cmp(&(*q - at).length())) else { continue };
+            out.push(Joint { closed, opened, smooth, at, out: out_there, across });
+        }
+    }
+    Ok(out)
+}
+
+/// For each of `points`, whether it lies on the outer side of the surface of the opened face of the
+/// joint `j`, more than `tol` from it.
+fn beyond(b: &Body, j: &Joint, points: &[Vec3], tol: f64) -> crate::Result<Vec<bool>> {
+    let at: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let feet = b.face_surface_points(j.opened, &at)?;
+    let past = |p: &Vec3, foot: Option<[f64; 3]>| {
+        foot.map(Vec3::from).is_some_and(|foot| {
+            let off = (*p - foot).length();
+            off > tol && (foot + j.out * off - *p).length() < off
+        })
+    };
+    Ok(points.iter().zip(feet).map(|(p, foot)| past(p, foot)).collect())
+}
+
+/// The first of `points`, each on a closed face of `b`, square to which `made`, `b` shelled with
+/// walls `out` outward and `inn` inward, has not the whole wall. A wall ends where the opened
+/// face beside it begins: past the surface of one it meets at an edge, or of a flat one, none is
+/// missed.
+fn bare(b: &Body, made: &Body, points: &[(usize, Vec3)], joints: &[Joint], (out, inn): (f64, f64)) -> crate::Result<Option<(usize, Vec3)>> {
+    let tol = 10.0 * b.tolerance().max(made.tolerance());
+    let (mut on, mut tried, mut outward) = (Vec::new(), Vec::new(), Vec::new());
+    let mut flats: HashMap<usize, Option<Vec3>> = HashMap::new();
+    for &(face, p) in points {
+        let flat = *flats.entry(face).or_insert_with(|| b.planar_face(face).map(|plane| plane.normal()));
+        let Some(n) = (if flat.is_some() { flat } else { b.face_normal_at(face, p)? }) else { continue };
+        for part in [0.4, 0.8] {
+            for (side, deep) in [(true, out * part), (false, -inn * part)] {
+                if deep != 0.0 {
+                    on.push((face, p));
+                    tried.push(p + n * deep);
+                    outward.push(side);
+                }
+            }
+        }
+    }
+    let ours = b.classify_points(&tried)?;
+    let there = made.classify_points(&tried)?;
+    // The points with no wall, each `(its place, face, point, where the wall should be)`.
+    let mut lacks = Vec::new();
+    for ((((&(face, p), &q), &side), ours), there) in on.iter().zip(&tried).zip(&outward).zip(ours).zip(there) {
+        // (outward, the part itself may be there already; inward, its far side may be nearer)
+        if there == PointClass::Outside && (ours == PointClass::Outside) == side {
+            lacks.push((lacks.len(), face, p, q));
+        }
+    }
+    // A wall ends at the surface of the opened face beside it.
+    for j in joints.iter().filter(|j| !j.smooth || b.planar_face(j.opened).is_some()) {
+        let (beside, rest): (Vec<_>, Vec<_>) = lacks.into_iter().partition(|(_, face, ..)| *face == j.closed);
+        lacks = rest;
+        if beside.is_empty() {
+            continue;
+        }
+        let from = beyond(b, j, &beside.iter().map(|(_, _, p, _)| *p).collect::<Vec<_>>(), tol)?;
+        let to = beyond(b, j, &beside.iter().map(|(.., q)| *q).collect::<Vec<_>>(), tol)?;
+        lacks.extend(beside.into_iter().zip(from).zip(to).filter(|((_, from), to)| *from || !*to).map(|((lack, _), _)| lack));
+    }
+    Ok(lacks.into_iter().min_by_key(|(place, ..)| *place).map(|(_, face, p, _)| (face, p)))
+}
+
+/// Points on the closed faces from each joint across them, closer to it at first.
+fn along<'a>(b: &Body, joints: impl Iterator<Item = &'a Joint>, wall: f64) -> crate::Result<Vec<(usize, Vec3)>> {
+    let mut out = Vec::new();
+    for j in joints {
+        let way = j.across - j.at;
+        let far = way.length();
+        let near = [0.25, 0.5, 1.0].into_iter().map(|w| w * wall / far).filter(|s| *s < 0.95);
+        let steps: Vec<[f64; 3]> = near
+            .chain((1..20).map(|i| f64::from(i) / 20.0))
+            .filter(|s| s.is_finite())
+            .map(|s| {
+                let p = j.at + way * s;
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        out.extend(b.face_surface_points(j.closed, &steps)?.into_iter().flatten().map(|p| (j.closed, Vec3::from(p))));
+    }
+    Ok(out)
+}
+
+/// A point of a closed face that joins one of the faces `open` smoothly, where its wall in `made`
+/// runs out thin toward the opening: the wall's surface there turns into the opened face's own.
+///
+/// # Errors
+/// The kernel's, asked about a face or a point.
+pub(crate) fn thin_beside(b: &Body, made: &Body, open: &[usize], out: f64, inn: f64) -> crate::Result<Option<Vec3>> {
+    if b.is_mesh() || open.is_empty() {
+        return Ok(None);
+    }
+    if joints(b, open, true)?.is_empty() {
+        return Ok(None);
+    }
+    let joints = joints(b, open, false)?;
+    let points = along(b, joints.iter().filter(|j| j.smooth), out + inn)?;
+    Ok(bare(b, made, &points, &joints, (out, inn))?.map(|(_, p)| p))
+}
+
+/// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).
+pub fn thin_wall_notice(p: Vec3) -> String {
+    format!("the wall beside the round at [{:.3}, {:.3}, {:.3}] runs out thin toward the opening; direction Inside keeps it whole", p.x, p.y, p.z)
+}
+
+/// The box round the faces `open` of `b` and where they are in `clear`, pushed out of the way: what
+/// the push goes through lies between. `None` if a face came or went, or has no box.
+fn passed(b: &Body, clear: &Body, open: &[usize]) -> Option<Aabb3> {
+    let (from, to) = (b.face_boxes()?, clear.face_boxes()?);
+    if from.len() != to.len() {
+        return None;
+    }
+    let mut all: Option<Aabb3> = None;
+    for &face in open {
+        let both = from.get(face)?.union(to.get(face)?);
+        all = Some(all.map_or(both, |z| z.union(&both)));
+    }
+    all
+}
+
+/// Whether `made`, `b` shelled with walls `out` outward and `inn` inward, is open at the faces
+/// `open`, picked at `picks`, and has the whole wall at every point tried of every other face:
+/// all along the opened ones, and where else `clear`, the hollow with its opened faces pushed out
+/// by `push`, can have gone through one.
+///
+/// # Errors
+/// The kernel's, asked about a face, a point or a solid.
+pub(crate) fn stands_open(
+    b: &Body,
+    (made, clear, push): (&Body, &Body, f64),
+    open: &[usize],
+    picks: &[Vec3],
+    (out, inn): (f64, f64),
+) -> crate::Result<bool> {
+    // A hollow no opening reaches is one shell more.
+    let near = 10.0 * b.tolerance();
+    let opened = b.lumps()?.iter().filter(|solid| picks.iter().any(|q| solid.nearest_face(*q).is_some_and(|(d, _)| d <= near))).count();
+    if made.shell_count() + opened > 2 * b.shell_count() {
+        return Ok(false);
+    }
+    let joints = joints(b, open, false)?;
+    let samples = b.area_samples(out + inn, 1500, solidcraft_kernel::api::AreaPart::ALL)?;
+    if samples.unsampled.iter().any(|f| !open.contains(f)) {
+        return Ok(false);
+    }
+    let mut points = along(b, joints.iter(), out + inn)?;
+    let passed = passed(b, clear, open).map(|z| z.inflated(push + out + inn));
+    let reached = |p: Vec3| passed.is_none_or(|z| z.contains(p));
+    points.extend(
+        samples
+            .points
+            .iter()
+            .filter(|s| s.area > 0.0 && !open.contains(&s.face) && reached(Vec3::from(s.point)))
+            .map(|s| (s.face, Vec3::from(s.point))),
+    );
+    Ok(bare(b, made, &points, &joints, (out, inn))?.is_none())
+}
+
+/// Whether `cut`, `outer` less the `cavity` with its opened faces pushed out through it, holds all that
+/// the cavity itself leaves of `outer`: the push went through no wall beside the opening (#42230).
+/// Nothing is measured where no wall stands past the flats `open` of the shelled body `b` and none
+/// of them joins a face smoothly, as on an open box: there was none to go through. A flat pushed
+/// off a round it joins smoothly takes the round along, and that cuts below the flat too.
+///
+/// # Errors
+/// The kernel's, asked for a volume or how far a body reaches.
+pub(crate) fn push_cut_no_wall(b: &Body, open: &[usize], outer: &Body, cavity: &Body, cut: &Body) -> std::result::Result<bool, KernelError> {
+    let mut clear = joints(b, open, true)?.is_empty();
+    for &face in open {
+        clear = clear
+            && match b.planar_face(face) {
+                Some(plane) => !solidcraft_kernel::reaches_past_plane(outer, &plane, outer.tolerance())?,
+                None => false,
+            };
+    }
+    if clear {
+        return Ok(true);
+    }
+    let whole = solidcraft_kernel::measure(outer)?.volume;
+    let left = whole - solidcraft_kernel::measure(cavity)?.volume;
+    Ok((solidcraft_kernel::measure(cut)?.volume - left).abs() <= 1e-8 * whole.abs())
+}
+
 /// The most a wall between `outer` and the `cavity` inside it can hold, with a millionth of `outer`
 /// to spare. Grown solids that touch can count a place twice in `outer`, so a wall can hold less.
 ///
@@ -126,4 +437,28 @@ pub(crate) fn none_overlap(made: &Body) -> std::result::Result<bool, KernelError
 /// Shell's refusal of walls that came out open, or left a solid full, where solids touch.
 pub(crate) fn not_solid() -> DocError {
     DocError::Invalid("the shell's walls don't come out right where the solids of this body touch; another thickness may work".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A curved edge is asked about at points of its own, whatever their number: one between two of
+    /// them lies off the curve, and the face there has no normal to give. A straight edge, given by
+    /// its ends alone, is asked about between them.
+    #[test]
+    fn a_curved_edge_is_looked_at_on_its_curve() {
+        let arc = |n: u32| -> Vec<Vec3> {
+            let at = |i: u32| f64::from(i) / f64::from(n - 1);
+            (0..n).map(|i| Vec3::new(at(i), at(i) * at(i), 0.0)).collect()
+        };
+        for (n, places) in [(3, vec![1]), (4, vec![1, 2]), (5, vec![1, 2, 3]), (6, vec![2, 3, 4]), (18, vec![5, 9, 13])] {
+            let points = arc(n);
+            let want: Vec<Vec3> = places.into_iter().map(|i| points[i]).collect();
+            assert_eq!(places_along(&points), want, "{n} points");
+        }
+        let straight = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)];
+        assert_eq!(places_along(&straight), [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0)));
+        assert!(places_along(&[]).is_empty());
+    }
 }
