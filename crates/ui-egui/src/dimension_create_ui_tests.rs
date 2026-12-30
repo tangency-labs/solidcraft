@@ -6727,13 +6727,13 @@ fn tied_lengths(window: bool) -> Harness {
     h.call("ui.prefs", json!({"dimension_input": if window { "window" } else { "view" }}));
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     for (line, y) in [("top", 20), ("low", 0)] {
-        h.app.run("sketch.line", json!({"points":[[0,y],[60,y]],"ids":[line]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,y],[60,y]],"ids":[line],"infer":true})).unwrap();
     }
     for (line, y) in [("top", 30), ("low", -10)] {
         h.app.run("sketch.dimension", json!({"entities":[line],"value":"60 mm","text_at":[30,y]})).unwrap();
     }
     for end in ["start", "end"] {
-        h.app.run("sketch.line", json!({"points":[format!("top.{end}"), format!("low.{end}")]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[format!("top.{end}"), format!("low.{end}")],"infer":true})).unwrap();
     }
     h.call("ui.view", json!({"view":"top"}));
     h.settle();
@@ -6752,7 +6752,7 @@ fn refused_65(window: bool) -> Harness {
     }
     h.settle();
     h.frames(3);
-    assert!(crate::dim_view::editing());
+    assert!(crate::dim_view::editing(), "window {window}: {:?}", h.app.status);
     h
 }
 
@@ -6870,4 +6870,29 @@ fn a_way_out_is_checked_again_when_the_sketch_changed() {
         assert_eq!(expression(&h, "d2").as_deref(), Some("60 mm"), "window {window}: the other dimension stays");
         crate::dim_view::cancel();
     }
+}
+
+/// The value may be a parameter's own row in the window: `width` drives `d1`, and `d2` refuses
+/// `width` at 65. The way out goes with the parameter, and `d1` keeps reading it (#44694).
+#[test]
+fn a_way_out_goes_with_a_parameter_row_of_the_window() {
+    let mut h = tied_lengths(true);
+    crate::dim_view::cancel();
+    h.app.run("parameters.add", json!({"name":"width","expression":"60 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name":"d1","expression":"width"})).unwrap();
+    crate::dim_view::edit_param(&h.app, "d1");
+    h.settle();
+    h.frames(3);
+    type_in_row(&mut h, "width", "65");
+    h.frames(3);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"dim:repair:reference"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dimwin:ok"}})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!((length(&h, "width"), length(&h, "d1")), (65.0, 65.0));
+    assert_eq!((expression(&h, "d1").as_deref(), expression(&h, "d2")), (Some("width"), None));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    crate::dim_view::cancel();
 }
