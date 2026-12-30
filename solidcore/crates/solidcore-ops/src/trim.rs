@@ -55,7 +55,6 @@ use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
 use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Grazes;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::{partition_face, sheet_face};
@@ -81,6 +80,7 @@ use crate::check::CheckLevel;
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
+use crate::region_keep::{NearestRegion, OnBothSides, Picked, RegionSide};
 use crate::session::{holding_grazes, read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
@@ -761,15 +761,10 @@ fn picked_regions(
     tolerance: f64,
     points: &[[f64; 3]],
 ) -> Result<Vec<usize>> {
-    // Each region's nearest face decides its distance. Two faces in the same region do not
-    // make a pick ambiguous (a point can lie on an original face join). Only the two nearest
-    // distinct regions matter. The second nearest distance never increases, so a discarded
-    // region's previous faces cannot enter a later nearest pair. A nearer face of that region
-    // is considered when it is visited, so discarding the previous minimum loses no candidate.
-    // Thus storage is bounded by the picks, not the product of picks and regions.
-    let mut distances: Vec<Vec<(usize, f64)>> = points.iter().map(|_| Vec::new()).collect();
+    // Storage is bounded by the picks, not the product of picks and regions.
+    let mut near = vec![NearestRegion::default(); points.len()];
     for (face, &r) in region.iter().enumerate() {
-        for (row, distance) in distances
+        for (near, distance) in near
             .iter_mut()
             .zip(cut.face_distances(order, face, points)?)
         {
@@ -779,27 +774,16 @@ fn picked_regions(
             if !distance.is_finite() {
                 return Err(Error::Unsupported("a trim region's distance is not finite"));
             }
-            if let Some((_, previous)) = row.iter_mut().find(|(id, _)| *id == r) {
-                *previous = previous.min(distance);
-            } else {
-                row.push((r, distance));
-            }
-            row.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            row.truncate(2);
+            near.see(r, distance);
         }
     }
-    let mut kept = Vec::new();
-    for row in distances {
-        let &(r, nearest) = row.first().ok_or(Error::Argument)?;
-        if row
-            .get(1)
-            .is_some_and(|(_, second)| are_same_to_tol(*second, nearest, tolerance))
-        {
-            return Err(Error::Unsupported(SHEET_PICK_ON_A_CUT));
-        }
-        kept.push(r);
-    }
-    Ok(kept)
+    near.iter()
+        .map(|near| match near.picked(tolerance) {
+            Picked::Region(r) => Ok(r),
+            Picked::OnACut => Err(Error::Unsupported(SHEET_PICK_ON_A_CUT)),
+            Picked::Nothing => Err(Error::Argument),
+        })
+        .collect()
 }
 
 /// Each region of `cut` (its record order `order`, `region` each record face's region) with its
@@ -825,21 +809,17 @@ fn region_sides(
     if classes.len() != region.len() {
         return Err(Error::Exception);
     }
-    // Each region's side so far, `None` while only boundary points were read.
-    let mut sides: BTreeMap<usize, Option<PointClass>> = BTreeMap::new();
+    let mut sides: BTreeMap<usize, RegionSide> = BTreeMap::new();
     for (&r, class) in region.iter().zip(classes) {
-        let side = sides.entry(r).or_insert(None);
-        match (class?, *side) {
-            (PointClass::OnBoundary, _) => {}
-            (class, None) => *side = Some(class),
-            (class, Some(was)) if class == was => {}
-            (_, Some(_)) => return Err(Error::Unsupported(REGION_ON_BOTH_SIDES)),
-        }
+        let side = sides.entry(r).or_default();
+        side.see(class?)
+            .map_err(|OnBothSides| Error::Unsupported(REGION_ON_BOTH_SIDES))?;
     }
     sides
         .into_iter()
         .map(|(r, side)| {
-            side.map(|s| (r, s))
+            side.told()
+                .map(|s| (r, s))
                 .ok_or(Error::Unsupported(SHEET_ON_THE_SOLID_BOUNDARY))
         })
         .collect()
@@ -1242,36 +1222,25 @@ fn keep_picked(
         }
     }
     let regions: Vec<usize> = (0..joined.len()).map(|i| region_of(&joined, i)).collect();
-    // for each point, its distance to each region: that of the region's nearest face
-    let mut nearest: Vec<BTreeMap<usize, f64>> = points.iter().map(|_| BTreeMap::new()).collect();
+    let mut nearest = vec![NearestRegion::default(); points.len()];
     for (face, &region) in regions.iter().enumerate() {
         let distances = cut.face_distances(&order, face, points)?;
-        for (row, d) in nearest.iter_mut().zip(distances) {
+        for (near, d) in nearest.iter_mut().zip(distances) {
             let Some(d) = d.filter(|d| d.is_finite()) else {
                 return Err(Error::Unsupported(
                     "the distance from a point to keep to a face of the cut body has no answer",
                 ));
             };
-            let least = row.entry(region).or_insert(d);
-            if d < *least {
-                *least = d;
-            }
+            near.see(region, d);
         }
     }
     let mut kept = HashSet::new();
-    for row in &nearest {
-        let mut by_distance: Vec<(f64, usize)> = row.iter().map(|(r, d)| (*d, *r)).collect();
-        by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(&(least, region)) = by_distance.first() else {
-            return Err(Error::Exception);
+    for near in &nearest {
+        match near.picked(tolerance) {
+            Picked::Region(region) => kept.insert(region),
+            Picked::OnACut => return Err(Error::Unsupported(PICK_ON_A_CUT)),
+            Picked::Nothing => return Err(Error::Exception),
         };
-        if by_distance
-            .get(1)
-            .is_some_and(|(next, _)| are_same_to_tol(*next, least, tolerance))
-        {
-            return Err(Error::Unsupported(PICK_ON_A_CUT));
-        }
-        kept.insert(region);
     }
     let dropped: Vec<usize> = regions
         .iter()

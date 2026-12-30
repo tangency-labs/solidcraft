@@ -128,12 +128,12 @@ pub fn trim_sheet_keep_with(body: &Body, sheet: &Body, keep: TrimKeep, ops: &She
 /// where the next is as near within the bodies' tolerance (the point is on the cut), or a distance
 /// isn't a finite number.
 fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<bool>> {
+    use solidcore_ops::region_keep::{NearestRegion, Picked};
     let tolerance = regions.iter().map(Body::tolerance).fold(sheet.tolerance(), f64::max);
     let mut kept = vec![false; regions.len()];
     for p in at {
-        let mut nearest: Option<(f64, &mut bool)> = None;
-        let mut next = f64::INFINITY;
-        for (region, kept) in regions.iter().zip(&mut kept) {
+        let mut near = NearestRegion::default();
+        for (i, region) in regions.iter().enumerate() {
             let measured = region.nearest_face(*p).filter(|(distance, _)| distance.is_finite());
             // (a stop looks like any other failure here: another kernel can't say which it was)
             let (distance, _) = measured.ok_or_else(|| {
@@ -143,20 +143,17 @@ fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<boo
                     KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into())
                 }
             })?;
-            match &nearest {
-                Some((least, _)) if *least <= distance => next = next.min(distance),
-                _ => {
-                    if let Some((least, _)) = nearest.replace((distance, kept)) {
-                        next = next.min(least);
-                    }
+            near.see(i, distance);
+        }
+        match near.picked(tolerance) {
+            Picked::Region(i) => {
+                if let Some(kept) = kept.get_mut(i) {
+                    *kept = true;
                 }
             }
+            Picked::OnACut => return Err(pick_on_the_cut()),
+            Picked::Nothing => {}
         }
-        let Some((least, kept)) = nearest else { continue };
-        if next - least <= tolerance {
-            return Err(pick_on_the_cut());
-        }
-        *kept = true;
     }
     Ok(kept)
 }
@@ -165,26 +162,27 @@ fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<boo
 /// inside each of its faces; a face on the solid's boundary tells nothing. Refused where that leaves
 /// a region's side open or its faces disagree, and where every region is on one side.
 fn regions_beside(regions: &[Body], solid: &Body, side: Vec3) -> Result<Vec<bool>> {
+    use solidcore_ops::PointClass;
+    use solidcore_ops::region_keep::{OnBothSides, RegionSide};
     use solidcore_ops::trim::{REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
-    let within = |p: Vec3| {
+    let class = |p: Vec3| {
         solid.classify_point(p).map(|class| match class {
-            crate::PointClass::Inside => Some(true),
-            crate::PointClass::Outside => Some(false),
-            crate::PointClass::OnBoundary => None,
+            crate::PointClass::Inside => PointClass::Inside,
+            crate::PointClass::Outside => PointClass::Outside,
+            crate::PointClass::OnBoundary => PointClass::OnBoundary,
         })
     };
-    let want = within(side)?.ok_or_else(|| solid_words(SOLID_PICK_ON_THE_BOUNDARY))?;
+    let want = class(side)?;
+    if want == PointClass::OnBoundary {
+        return Err(solid_words(SOLID_PICK_ON_THE_BOUNDARY));
+    }
     let mut kept = Vec::with_capacity(regions.len());
     for region in regions {
-        let mut told = None;
+        let mut side = RegionSide::default();
         for face in 0..region.face_count() {
-            let Some(inside) = within(region.point_inside_face(face)?)? else { continue };
-            if told.is_some_and(|was| was != inside) {
-                return Err(solid_words(REGION_ON_BOTH_SIDES));
-            }
-            told = Some(inside);
+            side.see(class(region.point_inside_face(face)?)?).map_err(|OnBothSides| solid_words(REGION_ON_BOTH_SIDES))?;
         }
-        kept.push(told.ok_or_else(|| solid_words(SHEET_ON_THE_SOLID_BOUNDARY))? == want);
+        kept.push(side.told().ok_or_else(|| solid_words(SHEET_ON_THE_SOLID_BOUNDARY))? == want);
     }
     if kept.iter().all(|k| *k) || !kept.contains(&true) {
         return Err(does_not_part(solid));
@@ -980,6 +978,7 @@ pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
 /// on the cut between them and refused, as the whole-sheet trim refuses it; equals in one region
 /// (a point on a join the cut does not run along) pick the first.
 fn closest_faces(body: &Body, at: &[Vec3], region: &[usize]) -> Result<Vec<usize>> {
+    use solidcore_ops::region_keep::{NearestRegion, Picked};
     let tol = touch_of(body);
     let gaps = crate::distance::points_to_every_face(at, body)?.ok_or_else(unmeasured)?;
     gaps.iter()
@@ -987,11 +986,12 @@ fn closest_faces(body: &Body, at: &[Vec3], region: &[usize]) -> Result<Vec<usize
             if gaps.iter().any(|d| !d.is_finite()) {
                 return Err(unmeasured());
             }
-            let (face, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).ok_or_else(unmeasured)?;
-            if gaps.iter().enumerate().any(|(f, e)| region.get(f) != region.get(face) && *e - *d <= tol) {
-                return Err(pick_on_the_cut());
+            let (face, _) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).ok_or_else(unmeasured)?;
+            let mut near = NearestRegion::default();
+            for (region, gap) in region.iter().zip(gaps) {
+                near.see(*region, *gap);
             }
-            Ok(face)
+            if near.picked(tol) == Picked::OnACut { Err(pick_on_the_cut()) } else { Ok(face) }
         })
         .collect()
 }

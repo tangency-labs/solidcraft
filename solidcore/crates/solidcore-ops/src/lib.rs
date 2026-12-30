@@ -150,6 +150,7 @@ pub use solidcore::feature_simplify;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
+pub mod region_keep;
 pub mod revolve_plane;
 pub mod round_end;
 pub mod ruled_strip;
