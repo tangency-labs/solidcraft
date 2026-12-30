@@ -791,7 +791,7 @@ pub(crate) fn canvas(
         let offset = pivot.pos_in_rect(&egui::Rect::from_min_size(Pos2::ZERO, size)).to_vec2();
         let rect = egui::Rect::from_min_size(at - offset, size);
         let rect = crate::place_gizmo::yield_box_in(ui, ids.0, b, rect);
-        let r = crate::canvas::value_box_in(ui, ids, label, value, (rect.min + offset, pivot), focus, false, box_place);
+        let r = crate::canvas::value_box_in(ui, ids, label, value, (rect.min + offset, pivot), focus, box_place);
         if let Some(r) = r {
             crate::scenario::publish_handle(&format!("canvas:{label}"), r.center());
         }

@@ -1719,6 +1719,9 @@ fn editor_with(
     solidcraft_theme::TabAccent::number_focus(ui, &response);
     t.input_bevel(ui, &response);
     let label = solidcraft_ui_text::tr_label(label(ui));
+    if completion {
+        super::name_value_field(ui.ctx(), response.id, label);
+    }
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), label);
         info.current_text_value = Some(value.clone());

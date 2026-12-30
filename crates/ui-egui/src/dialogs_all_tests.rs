@@ -6464,6 +6464,118 @@ fn extrude_two_sides_canvas_tab_moves_directly_from_distance_to_distance_2() {
     assert!(h.app.dialog.is_none(), "Enter from canvas Distance 2 applies Extrude");
 }
 
+/// The keyboard is in the depth box in the view when Extrude opens. Tab goes on to the control
+/// after Distance in the dialog, Shift+Tab to the one before it (#18121).
+#[test]
+fn tab_from_the_box_in_the_view_goes_on_in_the_extrude_dialog() {
+    let open = || {
+        let mut h = extrude_focus_fixture();
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+        h.frames(2);
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "12"})).unwrap();
+        h
+    };
+    let mut h = open();
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert!(extrude_control_focused(&h, "dialog:Operation"), "Tab: {:?}", h.ctx.memory(|m| m.focused()));
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, .. } if distance == "12"));
+    let mut h = open();
+    h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+    assert!(extrude_control_focused(&h, "dialog:Extent Type"), "Shift+Tab: {:?}", h.ctx.memory(|m| m.focused()));
+
+    // With two boxes in the view, the second one leads into the dialog.
+    let mut h = extrude_focus_fixture();
+    if let Kind::Extrude { direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    h.frames(3);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value2")));
+    h.frames(1);
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert!(extrude_control_focused(&h, "dialog:Operation"), "Tab: {:?}", h.ctx.memory(|m| m.focused()));
+}
+
+/// Tab reaches the rows below the visible part of a dialog, and the dialog scrolls to them (#18121).
+#[test]
+fn the_extrude_dialog_scrolls_to_the_control_tab_reaches() {
+    let mut h = extrude_focus_fixture();
+    h.call("ui.resize", json!({"width": 1280, "height": 480}));
+    h.frames(8);
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+    h.frames(2);
+    let mut scrolled = false;
+    for press in 0..12 {
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(30);
+        let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).expect("a focused control");
+        let body = scenario::rect_of("dialog:body:viewport").expect("the dialog's body");
+        if !body.x_range().contains(focused.rect.center().x) || focused.rect.top() > body.bottom() + 1.0 {
+            break;
+        }
+        assert!(
+            focused.rect.top() >= body.top() - 1.0 && focused.rect.bottom() <= body.bottom() + 1.0,
+            "press {press}: {:?} in {body:?}",
+            focused.rect
+        );
+        scrolled |= scenario::count_of("dialog:body:scroll_y").is_some_and(|y| y > 1.0);
+    }
+    assert!(scrolled, "some rows were below the visible part");
+}
+
+/// Alt+S sets Symmetric and goes back, Alt+R reverses, both while the depth is typed, and Enter
+/// applies: the keyboard-only extrude of #18121.
+#[test]
+fn keys_for_symmetric_and_reverse_work_while_the_depth_is_typed() {
+    let mut h = extrude_focus_fixture();
+    if h.app.dialog.as_ref().unwrap().items().is_empty() {
+        h.step(&json!({"click": {"world": [15, 10, 0]}})).unwrap();
+    }
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sc_canvas_value")));
+    h.frames(2);
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "30 mm"})).unwrap();
+    let direction = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Extrude { distance, direction, .. } => (distance.clone(), *direction),
+        _ => panic!("an extrude"),
+    };
+    // On a Mac the key types a character too, which must not reach the field.
+    let press = |h: &mut Harness, key: egui::Key, typed: &str| {
+        let modifiers = egui::Modifiers::ALT;
+        h.frame_with(vec![
+            egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers },
+            egui::Event::Text(typed.into()),
+            egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers },
+        ]);
+        h.frames(3);
+    };
+    press(&mut h, egui::Key::R, "®");
+    assert_eq!(direction(&h), ("30 mm".into(), 1), "reversed");
+    press(&mut h, egui::Key::R, "®");
+    assert_eq!(direction(&h), ("30 mm".into(), 0), "and back");
+    if let Kind::Extrude { direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    h.frames(3);
+    press(&mut h, egui::Key::S, "ß");
+    assert_eq!(direction(&h), ("30 mm".into(), 2), "symmetric");
+    press(&mut h, egui::Key::R, "®");
+    assert_eq!(direction(&h), ("30 mm".into(), 2), "symmetric has no direction to reverse");
+    assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!(h.app, "ui.dialog_reverse_none")));
+    press(&mut h, egui::Key::S, "ß");
+    assert_eq!(direction(&h), ("30 mm".into(), crate::dialogs::TWO_SIDES), "back to the direction it had");
+    press(&mut h, egui::Key::S, "ß");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Enter applies Extrude");
+    let bounds = solidcraft_engine::view::bounds(&h.app.session).unwrap();
+    assert!((bounds.min.z + 15.0).abs() < 1e-7 && (bounds.max.z - 15.0).abs() < 1e-7, "{bounds:?}");
+
+    // With no dialog open there is nothing to change.
+    press(&mut h, egui::Key::S, "ß");
+    assert_eq!(h.app.status.as_ref().map(|(text, _, _)| text.as_str()), Some(tr!(h.app, "ui.dialog_symmetric_none")));
+}
+
 /// A circle drawn partly past the top face its sketch is on is cut by the face's projected outline
 /// into a lens on the face and a crescent past it. Clicking one of them in Extrude builds that
 /// region alone, the one highlighted and counted, not the whole circle (#6724).

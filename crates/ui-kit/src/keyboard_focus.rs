@@ -105,6 +105,28 @@ pub fn text_edit_escape_owner(ctx: &egui::Context) -> Option<egui::Id> {
     ctx.data(|d| d.get_temp::<(u64, egui::Id)>(id)).filter(|(f, _)| *f == frame).map(|(_, owner)| owner)
 }
 
+fn tab_arrival_id() -> egui::Id {
+    egui::Id::unique("sc_keyboard_focus_tab_arrival")
+}
+
+/// Scroll to the control Tab has just reached in this scrolling part of a window, when it is
+/// outside what shows, `margin` clear of the edges. Called inside the `ScrollArea`, after its
+/// contents. It asks on every pass of the frame after the key, as a pass thrown away drops its
+/// scroll; later the contents stay where the user scrolls them.
+pub(crate) fn reveal_tab_arrival(ui: &egui::Ui, margin: f32) {
+    let ctx = ui.ctx();
+    let Some((viewport, frame, id)) = ctx.data(|d| d.get_temp::<(egui::ViewportId, u64, egui::Id)>(tab_arrival_id())) else { return };
+    if viewport != ctx.viewport_id() || ctx.cumulative_frame_nr() > frame + 1 || ctx.memory(|m| m.focused()) != Some(id) {
+        return;
+    }
+    let Some(control) = ctx.read_response(id).filter(|control| control.layer_id == ui.layer_id()) else { return };
+    let rect = control.rect.expand2(egui::vec2(0.0, margin));
+    let shown = ui.clip_rect();
+    if ui.min_rect().contains(control.rect.center()) && (rect.top() < shown.top() || rect.bottom() > shown.bottom()) {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
 fn focused_text_id() -> egui::Id {
     egui::Id::unique("sc_keyboard_focus_text")
 }
@@ -240,6 +262,10 @@ impl egui::Plugin for TabSelects {
             let by_pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_down() || i.pointer.any_released());
             let how = if by_tab { if by_pointer { Arrival::Pointer } else { Arrival::Tab } } else { Arrival::Handed };
             self.arriving.insert(viewport, (id, how, pass));
+            if matches!(how, Arrival::Tab) {
+                ctx.data_mut(|d| d.insert_temp(tab_arrival_id(), (viewport, frame, id)));
+                ctx.request_repaint();
+            }
         }
         // A box given the keyboard after it drew decides in the pass it next draws with it.
         if let Some((id, how, since)) = self.arriving.get(&viewport).copied() {

@@ -272,6 +272,22 @@ pub(crate) fn tab_passes_pick_fields(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<u64>(tab_past_picks_id())) == Some(pass)
 }
 
+#[derive(Clone)]
+struct ValueLabel(String);
+
+/// Note what the value field `id` is called, so a box in the view and the form's field for the same
+/// value can find each other.
+pub fn name_value_field(ctx: &egui::Context, id: egui::Id, label: &str) {
+    if ctx.data(|data| data.get_temp::<ValueLabel>(id)).is_none_or(|noted| noted.0 != label) {
+        ctx.data_mut(|data| data.insert_temp(id, ValueLabel(label.to_owned())));
+    }
+}
+
+/// What the value field `id` was called when it was last drawn.
+pub fn value_field_label(ctx: &egui::Context, id: egui::Id) -> Option<String> {
+    ctx.data(|data| data.get_temp::<ValueLabel>(id)).map(|noted| noted.0)
+}
+
 /// Only value boxes drawn this pass can receive the keyboard after a viewport pick.
 pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
     ctx.data(|data| data.get_temp::<(u64, Vec<(egui::Id, usize)>)>(egui::Id::unique("sc_canvas_value_focus")))
