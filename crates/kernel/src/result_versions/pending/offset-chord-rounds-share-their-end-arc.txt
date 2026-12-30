@@ -1,0 +1,1 @@
+offset: two rounds of a constant chord put back beside a moved face, where it runs on smoothly into one of another curvature, end on one arc (#17390)
