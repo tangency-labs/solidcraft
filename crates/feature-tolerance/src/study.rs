@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use shared_effect::Shared;
 
 mod closing;
+mod correlation;
 pub mod equation;
 mod limits;
 mod process;
@@ -45,6 +46,7 @@ mod spread;
 mod variable;
 
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
+pub use correlation::{CorrelationTable, VarianceTerm};
 pub use equation::{Equation, EquationKind, Linear, Term, Unbuilt};
 pub use limits::{Limit, Limits, Range};
 pub use process::{BoundedShape, NormalWidth, Process, ProcessRefusal, Shape, Spread};
@@ -66,8 +68,9 @@ pub const MAX_NAME: usize = 200;
 pub struct Study {
     pub variables: Vec<Variable>,
     pub closing_dimensions: Vec<ClosingDimension>,
-    /// What several variables vary by together. Without any, all are independent of each other.
+    /// Named causes, or a measured table. Without either, the variables are independent.
     pub shared_effects: Vec<SharedEffect>,
+    pub correlation: Option<CorrelationTable>,
 }
 
 /// Checks a study and evaluates every closing dimension, in the order given.

@@ -369,3 +369,139 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     p["definition"]["shared_effects"] = json!([{"name": "Setup", "sigma": "1 um", "acts_on": []}]);
     assert!(refusal(&p).contains("sigma"));
 }
+
+fn table_request(rho: f64) -> Value {
+    let mut p = gap("0.06 mm", "0.03 mm", json!({"lower": "0 mm", "upper": "0.05 mm"}));
+    let d = &mut p["definition"];
+    // Equal nominal sizes do not make these the same piece.
+    d["variables"][1]["nominal"] = d["variables"][0]["nominal"].clone();
+    d["variables"][0]["process"] = json!({"normal": {"std_dev": "0.02 mm"}});
+    d["variables"][1]["process"] = json!({"normal": {"std_dev": "10 um"}});
+    d["correlation"] = json!({"source": "Fixture 1", "variables": ["insert", "housing"], "matrix": [[1.0, rho], [rho, 1.0]]});
+    d["measures"].as_array_mut().unwrap().push(json!({
+        "id": "sum", "equation": {"linear": [{"variable": "housing", "factor": 1}, {"variable": "insert", "factor": 1}]}
+    }));
+    p
+}
+
+#[test]
+fn the_table_changes_only_the_prediction_and_keeps_the_sign_of_each_pair() {
+    let mut p = table_request(0.5);
+    let mut joint = run(&p);
+    assert_eq!(joint["correlation"], p["definition"]["correlation"]);
+    p["definition"].as_object_mut().unwrap().remove("correlation");
+    let independent = run(&p);
+    near(&independent["measures"][0]["prediction"]["std_dev"], 5e-4_f64.sqrt());
+    for (i, pair) in [(0, -0.0002), (1, 0.0002)] {
+        let prediction = &joint["measures"][i]["prediction"];
+        near(&prediction["std_dev"], (0.0005_f64 + pair).sqrt());
+        assert_eq!(prediction["variance_shares"], json!([]));
+        let terms = prediction["variance_terms"].as_array().unwrap();
+        assert_eq!(terms.len(), 3);
+        assert_eq!(terms[0]["variable"], "housing");
+        assert_eq!(terms[1]["variable"], "insert");
+        near(&terms[0]["contribution_mm2"], 0.0004);
+        near(&terms[1]["contribution_mm2"], 0.0001);
+        near(&terms[2]["contribution_mm2"], pair);
+        let mut pair_ids = [terms[2]["variable"].as_str().unwrap(), terms[2]["other"].as_str().unwrap()];
+        pair_ids.sort_unstable();
+        assert_eq!(pair_ids, ["housing", "insert"]);
+        joint["measures"][i]["prediction"] = independent["measures"][i]["prediction"].clone();
+    }
+    joint.as_object_mut().unwrap().remove("correlation");
+    assert_eq!(joint, independent);
+}
+
+#[test]
+fn singular_tables_cancel_or_double_the_spread() {
+    for (rho, gap, sum) in [(1.0, 0.0, 0.04), (-1.0, 0.04, 0.0)] {
+        let mut p = table_request(rho);
+        p["definition"]["variables"][1]["process"] = p["definition"]["variables"][0]["process"].clone();
+        let reply = run(&p);
+        near(&reply["measures"][0]["prediction"]["std_dev"], gap);
+        near(&reply["measures"][1]["prediction"]["std_dev"], sum);
+        let sample = crate::session().execute("tolerance.study.simulate", &p).unwrap();
+        let cancelled = if rho > 0.0 { 0 } else { 1 };
+        near(&sample["measures"][cancelled]["values"]["std_dev"], 0.0);
+    }
+}
+
+#[test]
+fn a_seeded_run_has_the_predicted_covariance_in_either_row_order() {
+    let mut p = table_request(0.5);
+    p["seed"] = json!(42);
+    p["trials"] = json!(10000);
+    let simulate = |p: &Value| crate::session().execute("tolerance.study.simulate", p).unwrap();
+    let trial = simulate(&p);
+    let variance = |i: usize| trial["measures"][i]["values"]["std_dev"].as_f64().unwrap().powi(2);
+    // The measures use the same pairs. Var(A+B) - Var(A-B) = 4 Cov(A,B).
+    let covariance = (variance(1) - variance(0)) / 4.0;
+    // Five standard errors of the unbiased estimates for joint normal draws.
+    let df = 9999.0_f64;
+    let se = ((0.0004 * 0.0001 + 0.0001 * 0.0001) / df).sqrt();
+    assert!((covariance - 0.0001).abs() < 5.0 * se, "{covariance}");
+    for (i, expected) in [(0, 0.0003), (1, 0.0007)] {
+        assert!((variance(i) - expected).abs() < 5.0 * expected * (2.0 / df).sqrt());
+    }
+    p["definition"]["variables"].as_array_mut().unwrap().reverse();
+    p["definition"]["correlation"]["variables"].as_array_mut().unwrap().reverse();
+    assert_eq!(simulate(&p)["measures"], trial["measures"]);
+}
+
+#[test]
+fn both_commands_refuse_inconsistent_or_unsupported_tables() {
+    let check = |p: &Value, message: &str| {
+        for cmd in ["tolerance.study.evaluate", "tolerance.study.simulate"] {
+            let why = crate::session().execute(cmd, p).unwrap_err().to_string();
+            assert!(why.contains("correlation") && why.contains(message), "{why}");
+        }
+    };
+    for (matrix, why) in [
+        (json!([[1.0, 0.1], [0.2, 1.0]]), "symmetric"),
+        (json!([[1.0, 0.0], [0.0, 0.99]]), "diagonal"),
+        (json!([[1, 1.01], [1.01, 1]]), "row 1, column 2"),
+        (json!([[1], [0, 1]]), "square"),
+    ] {
+        let mut p = table_request(0.5);
+        p["definition"]["correlation"]["matrix"] = matrix;
+        check(&p, why);
+    }
+    let mut p = table_request(0.5);
+    p["definition"]["correlation"]["variables"][0] = json!("lost");
+    check(&p, "lost");
+    p["definition"]["correlation"]["variables"][0] = json!("housing");
+    check(&p, "twice");
+    let mut p = table_request(0.5);
+    p["definition"]["variables"][0]["process"] = json!({"from_limits": {"shape": "uniform"}});
+    check(&p, "normal");
+    let mut p = table_request(0.5);
+    p["definition"]["shared_effects"] = json!([{"name":"Tool", "std_dev":"1 um", "acts_on":[{"variable":"insert", "factor":1}]}]);
+    check(&p, "shared_effects");
+    let mut p = table_request(0.5);
+    p["definition"]["correlation"]["source"] = json!(" ");
+    check(&p, "source");
+    let mut p = table_request(-0.9);
+    p["definition"]["variables"].as_array_mut().unwrap().push(size("pin", "30 mm", deviations("-0.06 mm", "0.06 mm")));
+    let table = &mut p["definition"]["correlation"];
+    table["variables"] = json!(["insert", "housing", "pin"]);
+    table["matrix"] = json!([[1, -0.9, -0.9], [-0.9, 1, -0.9], [-0.9, -0.9, 1]]);
+    check(&p, "positive semidefinite");
+}
+
+#[test]
+fn the_table_follows_ids_even_when_one_member_is_absent_from_the_measure() {
+    let mut p = table_request(0.5);
+    let d = &mut p["definition"];
+    d["variables"].as_array_mut().unwrap().push(size("pin", "30 mm", deviations("-0.06 mm", "0.06 mm")));
+    // The pin is a member of the joint process but enters neither measure.
+    d["correlation"]["variables"] = json!(["pin", "insert", "housing"]);
+    d["correlation"]["matrix"] = json!([[1, -0.25, 0.125], [-0.25, 1, 0.5], [0.125, 0.5, 1]]);
+    let first = run(&p);
+    near(&first["measures"][0]["prediction"]["std_dev"], 3e-4_f64.sqrt());
+    let simulate = |p: &Value| crate::session().execute("tolerance.study.simulate", p).unwrap();
+    let before = simulate(&p);
+    p["definition"]["correlation"]["variables"] = json!(["insert", "housing", "pin"]);
+    p["definition"]["correlation"]["matrix"] = json!([[1, 0.5, -0.25], [0.5, 1, 0.125], [-0.25, 0.125, 1]]);
+    assert_eq!(run(&p)["measures"], first["measures"]);
+    assert_eq!(simulate(&p)["measures"], before["measures"]);
+}

@@ -38,7 +38,7 @@ fn mixed(attempt: usize) -> Attempt {
 
 fn mixed_run(plan: &Plan) -> Simulation {
     let attempt = std::cell::Cell::new(0);
-    run(plan, &[], &[], Vec::new(), 1, NEVER, &|_, attempts| {
+    run(plan, &Sampling::default(), &[], Vec::new(), 1, NEVER, &|_, attempts| {
         attempts[0] = mixed(attempt.replace(attempt.get() + 1));
     })
     .unwrap()
@@ -68,7 +68,8 @@ fn one_failed_dimension_fails_the_assembly() {
         ([outside, outside], TrialCounts { outside: 1, ..TrialCounts::default() }),
         ([outside, apart], TrialCounts { not_assembled: 1, ..TrialCounts::default() }),
     ] {
-        let r = run(&Plan { trials: 1, ..Plan::new(1) }, &[], &[], Vec::new(), 2, NEVER, &|_, out| out.copy_from_slice(&attempts)).unwrap();
+        let r = run(&Plan { trials: 1, ..Plan::new(1) }, &Sampling::default(), &[], Vec::new(), 2, NEVER, &|_, out| out.copy_from_slice(&attempts))
+            .unwrap();
         assert_eq!(r.assembly, expected, "{attempts:?}");
     }
 }
@@ -401,4 +402,13 @@ fn parts_that_share_all_never_differ() {
     study.variables = vec![Variable::new("A", 30.0, limits), Variable::new("B", 30.0, limits)];
     study.shared_effects = vec![cause(0.1, &[(0, 1.0), (1, 1.0)])];
     assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
+}
+
+#[test]
+fn a_joint_draw_is_independent_of_batch_size() {
+    let mut study = gap(ZERO_TO_ONE);
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![1, 0], matrix: vec![vec![1.0, -0.5], vec![-0.5, 1.0]] });
+    let plan = Plan { trials: 1234, ..Plan::new(4) };
+    let run = |batch| simulate(&study, &Plan { batch, ..plan }, NEVER).unwrap();
+    assert_eq!(run(1), run(1024));
 }

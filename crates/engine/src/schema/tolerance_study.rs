@@ -240,6 +240,21 @@ pub struct StudySharedEffectInput {
     pub acts_on: Vec<StudyActsOnInput>,
 }
 
+/// Measured Pearson correlations between dimensions in a single assembly.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyCorrelation {
+    /// Where the correlations came from, for example "Seats measured in fixture 2".
+    #[schemars(length(min = 1, max = 200))]
+    pub source: String,
+    /// Distinct variable ids in row and column order. Each needs a normal process with positive spread.
+    #[schemars(length(min = 2, max = 256))]
+    pub variables: Vec<String>,
+    /// Dimensionless, square, symmetric and positive semidefinite, with ones on the diagonal.
+    #[schemars(length(min = 2, max = 256))]
+    pub matrix: Vec<Vec<f64>>,
+}
+
 /// A complete study: the sizes that vary and what they result in.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -255,10 +270,12 @@ pub struct StudyDefinition {
     /// Default: `from_limits`, normal with the limits at 3 standard deviations.
     #[serde(default)]
     pub default_process: Option<StudyProcessInput>,
-    /// What variables vary by together. Default: nothing; all are independent of each other. At most
-    /// 256.
+    /// Up to 256 named causes. Without these or a correlation table, sizes vary independently.
     #[serde(default)]
     pub shared_effects: Vec<StudySharedEffectInput>,
+    /// One group instead of named shared effects. All other variables remain independent.
+    #[serde(default)]
+    pub correlation: Option<StudyCorrelation>,
 }
 
 /// `tolerance.study.evaluate`: nominal value and worst case of the gaps a study describes, checked
@@ -445,6 +462,18 @@ pub struct StudyVarianceShare {
     pub share: f64,
 }
 
+/// A diagonal term or a signed pair of cross terms in the variance of a linear measure.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyVarianceTerm {
+    /// The variable's id.
+    pub variable: String,
+    /// Second id for a pair. Absent for the variable's own variance term.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+    /// In mm². A pair contributes twice the covariance times the two signed factors.
+    pub contribution_mm2: f64,
+}
+
 /// Expected failures in a million assemblies.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyExpectedOutside {
@@ -458,7 +487,7 @@ pub struct StudyExpectedOutside {
 }
 
 /// What production is expected to give, the variables independent of each other but for the study's
-/// `shared_effects`. A prediction: it cannot promise that every pair fits, as the worst case does.
+/// `shared_effects` or `correlation`. A prediction: it cannot promise that every pair fits, as the worst case does.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyPrediction {
     /// The mean. Its ends differ only when `limits_only` names variables: each may sit anywhere in
@@ -477,8 +506,11 @@ pub struct StudyPrediction {
     /// The ids of the variables of which only the limits are known.
     pub limits_only: Vec<String>,
     /// What each other variable adds to the variance, in the equation's order, then what each shared
-    /// effect on one of them adds.
+    /// effect on one of them adds. Empty for a measure that uses the table.
     pub variance_shares: Vec<StudyVarianceShare>,
+    /// For a measure that uses the table, individual terms and each nonzero correlation once, in mm².
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variance_terms: Vec<StudyVarianceTerm>,
     /// Expected failures. With `limits_only` variables each number is taken at the worst mean for
     /// it. Absent when no limit is given.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -520,6 +552,9 @@ pub struct StudyMeasureReport {
 /// `tolerance.study.evaluate`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyReply {
+    /// The source, variable ids and Pearson correlations used in the prediction, if supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<StudyCorrelation>,
     /// The definition's name. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

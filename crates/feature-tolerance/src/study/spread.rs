@@ -4,14 +4,14 @@ use cad_geom::process_spread::ProcessKind;
 use cad_geom::spread_sum::{Part, spread_sum};
 
 use super::shared_effect::Shared;
-use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
+use super::{Closing, ClosingRefusal, Range, Requirement, Variable, VarianceTerm};
 
 /// The statistical range reaches this many standard deviations to each side of the mean: 99.73 % of
 /// a normal distribution.
 pub const RANGE_SIGMAS: f64 = 3.0;
 
 /// The spread of a closing dimension, its variables independent of each other but for the study's
-/// shared effects. An equation that is not a sum is taken as straight near nominal, by its sensitivities.
+/// shared effects or its correlation table. An equation that is not a sum is taken as straight near nominal, by its sensitivities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosingSpread {
     /// The mean. A range, as each variable known only by its limits may sit anywhere in them; both
@@ -34,6 +34,8 @@ pub struct ClosingSpread {
     /// What each shared effect that acts on one of the variables adds, in the study's order. With
     /// `shares` they add up to 1.
     pub effect_shares: Vec<EffectShare>,
+    /// With a correlation table these replace the nonnegative shares.
+    pub variance_terms: Vec<VarianceTerm>,
     /// Without a requirement there is none.
     pub failures: Option<FailureRates>,
 }
@@ -78,6 +80,8 @@ impl ClosingSpread {
     ) -> Result<Option<Self>, ClosingRefusal> {
         let mut parts = Vec::with_capacity(closing.influences.len());
         let mut varying = Vec::new();
+        let group = shared.group.as_ref().filter(|g| closing.influences.iter().any(|i| g.members.contains(&i.variable)));
+        let mut weighted = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         for influence in &closing.influences {
@@ -94,15 +98,30 @@ impl ClosingSpread {
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
-            varying.push((parts.len(), influence.variable));
+            let mut sigma = shared.own(influence.variable, spread.sigma);
+            if let Some(group) = group {
+                weighted.push((influence.variable, influence.sensitivity * spread.sigma));
+                if group.members.contains(&influence.variable) {
+                    // Keep the mean here. The whole spread enters once through the group below.
+                    sigma = 0.0;
+                }
+            } else {
+                varying.push((parts.len(), influence.variable));
+            }
             let ends = spread.ends.map(|ends| {
                 let (a, b) = (moved(ends.min), moved(ends.max));
                 (a.min(b), a.max(b))
             });
-            parts.push(part(moved(spread.mean), influence.sensitivity * shared.own(influence.variable, spread.sigma), ends));
+            parts.push(part(moved(spread.mean), influence.sensitivity * sigma, ends));
         }
-        if varying.is_empty() {
+        if varying.is_empty() && weighted.is_empty() {
             return Ok(None);
+        }
+        let mut variance_terms = Vec::new();
+        if let Some(group) = group {
+            let (sigma, terms) = group.project(&weighted)?;
+            parts.push(part(0.0, sigma, None));
+            variance_terms = terms;
         }
         let effects = shared.parts(&closing.influences);
         let first_effect = parts.len();
@@ -128,6 +147,7 @@ impl ClosingSpread {
             limits_only,
             shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: share(at) }).collect(),
             effect_shares: effects.iter().zip(first_effect..).map(|(&(effect, _), at)| EffectShare { effect, share: share(at) }).collect(),
+            variance_terms,
             failures,
         }))
     }

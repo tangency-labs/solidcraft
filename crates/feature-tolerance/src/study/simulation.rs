@@ -12,6 +12,7 @@ use cad_geom::scatter::{mean_and_std_dev, quantile};
 pub use cad_geom::trial_counts::{FailureLimits, RateRange, TrialCounts};
 use thiserror::Error;
 
+use super::correlation::Group;
 use super::shared_effect::Shared;
 use super::{Closing, ClosingRefusal, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, effect, row};
 
@@ -150,10 +151,12 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         .map(|(index, d)| d.equation.closing(&study.variables).map_err(|why| StudyRefusal::Closing { index, name: d.name.clone(), why }))
         .collect::<Result<Vec<_>, _>>()?;
     let drawn = drawn(study, &closings)?;
-    let causes = causes(study, &drawn)?;
+    let causes = causes(study, &drawn.rows)?;
 
     let build_steps: u64 = study.closing_dimensions.iter().map(|d| d.equation.steps() as u64).sum();
-    let steps = (drawn.len() as u64 * DRAW_STEPS)
+    let mixing = drawn.group.as_ref().map_or(0, |g| g.members.len() * g.factor.sources());
+    let steps = (drawn.rows.len() as u64 * DRAW_STEPS)
+        .saturating_add(mixing as u64)
         .saturating_add(causes.iter().map(|c| DRAW_STEPS + c.moves.len() as u64).sum())
         .saturating_add(build_steps)
         .max(1);
@@ -189,15 +192,27 @@ struct Drawn {
     spread: Spread,
 }
 
+/// Group members come first, in factor order, even those absent from an equation.
+/// Otherwise adding a measure could change the random parts of an earlier one.
+#[derive(Default)]
+struct Sampling {
+    rows: Vec<Drawn>,
+    group: Option<Group>,
+}
+
 /// The variables that move a closing dimension, with their processes. One that cancels in each of them
 /// needs none. What shared effects add is taken out of the spreads; [`causes`] draws it.
-fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRefusal> {
+fn drawn(study: &Study, closings: &[Closing]) -> Result<Sampling, SimulationRefusal> {
     let shared = Shared::of(study)?;
     let moving = closings.iter().flat_map(|c| &c.influences).filter(|i| i.sensitivity != 0.0);
-    let used: BTreeSet<usize> = moving.map(|i| i.variable).collect();
+    let mut used: BTreeSet<usize> = moving.map(|i| i.variable).collect();
+    let members = shared.group.as_ref().map_or(&[][..], |g| g.members.as_slice());
+    for index in members {
+        used.remove(index);
+    }
     let mut columns = BTreeMap::new();
-    let mut drawn = Vec::with_capacity(used.len());
-    for (index, variable) in used.into_iter().filter_map(|index| Some((index, study.variables.get(index)?))) {
+    let mut drawn = Vec::with_capacity(members.len() + used.len());
+    for (index, variable) in members.iter().copied().chain(used).filter_map(|index| Some((index, study.variables.get(index)?))) {
         let name = || variable.name.clone();
         let refused = |why| StudyRefusal::Variable { index, name: name(), why: super::VariableRefusal::Process(why) };
         let spread = variable.spread().map_err(refused)?.ok_or_else(|| SimulationRefusal::NoProcess { index, name: name() })?;
@@ -208,7 +223,7 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRe
         let spread = Spread { sigma: shared.own(index, spread.sigma), ..spread };
         drawn.push(Drawn { variable: index, column, spread });
     }
-    Ok(drawn)
+    Ok(Sampling { rows: drawn, group: shared.group })
 }
 
 /// A shared effect to draw once an attempt.
@@ -257,7 +272,7 @@ fn judge(value: f64, requirement: Option<Requirement>, rounding: f64) -> Attempt
 /// and counts.
 fn run(
     plan: &Plan,
-    drawn: &[Drawn],
+    sampling: &Sampling,
     causes: &[Cause],
     mut sizes: Vec<f64>,
     closing_dimensions: usize,
@@ -266,6 +281,9 @@ fn run(
 ) -> Result<Simulation, SimulationRefusal> {
     let draws = Draws::new(plan.seed);
     let batch = plan.batch.clamp(1, MAX_BATCH);
+    let Sampling { rows: drawn, group } = sampling;
+    let mut independent = vec![0.0; group.as_ref().map_or(0, |g| g.factor.sources())];
+    let mut joint = vec![0.0; group.as_ref().map_or(0, |g| g.members.len())];
     let mut columns = vec![vec![0.0; batch]; drawn.len()];
     let mut cause_columns = vec![vec![0.0; batch]; causes.len()];
     let mut attempts = vec![Attempt::Unbuilt(Unbuilt::Unsolved); closing_dimensions];
@@ -278,13 +296,29 @@ fn run(
         }
         // At most `batch`, so it fits a usize.
         let count = (plan.trials - first).min(batch as u64) as usize;
-        for (one, column) in drawn.iter().zip(&mut columns) {
+        for (i, (one, column)) in drawn.iter().zip(&mut columns).enumerate() {
+            if (independent.len()..joint.len()).contains(&i) {
+                continue; // Singular matrix: fewer independent draws than rows.
+            }
             draws.fill(one.spread.kind, one.column, first, column);
         }
         for (cause, column) in causes.iter().zip(&mut cause_columns) {
             draws.fill(ProcessKind::Normal, cause.column, first, column);
         }
         for trial in 0..count {
+            if let Some(group) = group {
+                for (value, column) in independent.iter_mut().zip(&columns) {
+                    if let Some(&draw) = column.get(trial) {
+                        *value = draw;
+                    }
+                }
+                group.factor.correlate(&independent, &mut joint).map_err(|why| StudyRefusal::Correlation(why.to_string()))?;
+                for (&value, column) in joint.iter().zip(&mut columns) {
+                    if let Some(draw) = column.get_mut(trial) {
+                        *draw = value;
+                    }
+                }
+            }
             for (one, column) in drawn.iter().zip(&columns) {
                 if let (Some(size), Some(draw)) = (sizes.get_mut(one.variable), column.get(trial)) {
                     *size = one.spread.mean + one.spread.sigma * draw;

@@ -24,6 +24,7 @@ fn seats(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
             requirement: Some(Requirement { min: Some(-0.05), max: None }),
         }],
         shared_effects,
+        ..Study::default()
     }
 }
 
@@ -231,5 +232,22 @@ fn a_refused_effect_names_its_row() {
     for process in [Process::LimitsOnly, Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }] {
         study.variables[1].process = process;
         assert_eq!(said(&study), "shared effect `Same clamping`: row 2: `B` needs a normal `process`");
+    }
+}
+
+#[test]
+fn a_table_requires_finite_numbers_and_keeps_unrelated_spreads() {
+    let mut study = seats(0.01, -1.0, vec![]);
+    let independent = result(&study);
+    for rho in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0] {
+        // A and C share a source. C is absent from A - B, so B stays independent.
+        study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 2], matrix: vec![vec![1.0, rho], vec![rho, 1.0]] });
+        if rho.is_finite() {
+            let prediction = result(&study).spread.unwrap();
+            close(prediction.sigma, independent.spread.as_ref().unwrap().sigma);
+            assert_eq!(prediction.variance_terms.len(), 2);
+        } else {
+            assert!(evaluate(&study).unwrap_err().to_string().contains("finite"));
+        }
     }
 }

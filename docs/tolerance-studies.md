@@ -93,7 +93,9 @@ taken at the worst mean for it, so `outside_ppm` may be less than the two sides 
 bound, as long as every other variable is normal. A uniform or triangular process makes them an estimate,
 also together with `limits_only` variables: more parts can fail than they say.
 
-The variables are taken as independent of each other unless `shared_effects` says otherwise.
+Without shared effects or a correlation table the study assumes independent processes. The
+root-sum-square estimate then has no covariance terms. It can overestimate the spread of a
+difference and underestimate that of a sum when the parts move together.
 
 ## Parts that vary together
 
@@ -127,6 +129,43 @@ difference and double in a sum.
 - One part that appears twice in a chain is no shared effect: name the same variable in both rows.
 
 `tolerance.study.simulate` draws each effect once an attempt. The random values belong to its name.
+
+## Using measured correlations
+
+If measurements show that two dimensions vary together, supply one `correlation` table in the
+definition. Both commands return the table with its source. For the two seats above the input is
+
+```json
+"correlation": {
+  "source": "Paired measurements from fixture 1",
+  "variables": ["seat_a", "seat_b"],
+  "matrix": [[1, 0.5], [0.5, 1]]
+}
+```
+
+Rows and columns follow the same list of 2 to 256 distinct variable ids. Use a separate id for
+each part, even if two parts have the same nominal size. Each member needs a normal process with
+positive standard deviation. Variables outside the group remain independent. Choose either this
+table or `shared_effects` for one study, since both describe variation already in the spreads.
+
+The entries are dimensionless Pearson correlations of sizes in the same assembly. The matrix must
+be square and exactly symmetric, with a diagonal of ones and finite entries from −1 to 1.
+The pivoted Cholesky check accepts positive semidefinite matrices, including singular ones.
+For n rows the factorization allows roundoff of 64 n times double precision epsilon (2⁻⁵²),
+up to twice that in the final remainder. For example, two sizes can move in perfect unison.
+Three sizes cannot each have a correlation of −0.9 with both others.
+
+For a linear measure using the table, `prediction.variance_terms` lists (aᵢ σᵢ)² for each
+factor aᵢ and standard deviation σᵢ, then one signed term 2 aᵢ aⱼ σᵢ σⱼ ρᵢⱼ per correlated pair.
+The two seats contribute 0.0004 and 0.0001 mm². Their pair contributes −0.0002 mm² to A − B
+and +0.0002 mm² to A + B. The total comes from the factorization to avoid subtracting nearly
+equal terms. The pair belongs to both sizes, so `variance_shares` stays empty for these measures.
+A reply can report up to 65,536 terms across all measures. Split larger requests by measure.
+Neither the worst case nor the requirement check uses the table.
+
+The simulation draws one joint normal vector per attempt and uses it for all measures.
+It orders the table by the variables' draw numbers, derived from their ids by default.
+Reordering the variables or permuting the table's ids and both axes together preserves a seeded run.
 
 ## Simulating assemblies
 

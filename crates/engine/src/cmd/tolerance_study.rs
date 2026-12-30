@@ -18,7 +18,7 @@ use solidcraft_doc::DocError;
 use solidcraft_doc::expr::{self, Kind, Value as ParameterValue};
 use solidcraft_feature_tolerance::study::simulation::draw_number;
 use solidcraft_feature_tolerance::study::{
-    self, ActsOn, BoundedShape, Cause, Check, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear,
+    self, ActsOn, BoundedShape, Cause, Check, ClosingDimension, ClosingResult, ClosingSpread, CorrelationTable, Equation, Limit, Limits, Linear,
     MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_SHARED_EFFECTS, MAX_VARIABLES, NormalWidth, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect,
     Status, Study, StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
 };
@@ -26,11 +26,11 @@ use solidcraft_feature_tolerance::study::{
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyBoundedInput, StudyBoundedShape, StudyCause, StudyContribution, StudyDefinition, StudyEquationInput, StudyExpectedOutside,
+    StudyBoundedInput, StudyBoundedShape, StudyCause, StudyContribution, StudyCorrelation, StudyDefinition, StudyEquationInput, StudyExpectedOutside,
     StudyFromLimitsInput, StudyLimit, StudyLimitPair, StudyLimitsInput, StudyMeasureInput, StudyMeasureReport, StudyNominalInput, StudyNormalInput,
     StudyOutsideLimits, StudyPrediction, StudyProcessInput, StudyProcessReport, StudyProcessShape, StudyProcessSource, StudyRange,
-    StudySharedEffectInput, StudySides, StudyStatus, StudyTarget, StudyVariableInput, StudyVarianceShare, StudyViolation, ToleranceStudyParams,
-    ToleranceStudyReply,
+    StudySharedEffectInput, StudySides, StudyStatus, StudyTarget, StudyVariableInput, StudyVarianceShare, StudyVarianceTerm, StudyViolation,
+    ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -59,8 +59,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "definition: {name?, variables: [{id, name?, nominal: {expression: \"30 mm\"|parameter|formula}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\", process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3)}} (default) | {normal: {mean_offset?, std_dev | cp: number}} | {bounded: {shape?: uniform|triangular, lower, upper}} | \"limits_only\". Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Refusals name the row or measure. \
-     → name?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], expected_outside?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, name, source: variable|study|default, from_limits, distribution?, mean?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], in mm",
+    "definition: {name?, variables: [{id, name?, nominal: {expression: \"30 mm\"|parameter|formula}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\", process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on, or correlation?: {source, variables: [id], matrix: [[number]]} for joint normal sizes in that order. Otherwise variables are independent}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3)}} (default) | {normal: {mean_offset?, std_dev | cp: number}} | {bounded: {shape?: uniform|triangular, lower, upper}} | \"limits_only\". Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Refusals name the row or measure. \
+     → name?, correlation?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], variance_terms?: [{variable, other?, contribution_mm2}], expected_outside?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, name, source: variable|study|default, from_limits, distribution?, mean?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], in mm",
 )];
 
 pub(super) fn refused(why: StudyRefusal) -> EngineError {
@@ -254,7 +254,29 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     }
     let effects = definition.shared_effects.iter().enumerate();
     let shared_effects = effects.map(|(index, input)| shared_effect(index, input, &ids, lengths)).collect::<Result<Vec<_>>>()?;
-    Ok((Study { variables, closing_dimensions, shared_effects }, targets))
+    let correlation = definition.correlation.as_ref().map(|table| correlation_table(table, &ids)).transpose()?;
+    Ok((Study { variables, closing_dimensions, shared_effects, correlation }, targets))
+}
+
+fn correlation_table(table: &StudyCorrelation, ids: &BTreeMap<&str, usize>) -> Result<CorrelationTable> {
+    if table.source.trim().is_empty() || table.source.chars().nth(MAX_NAME).is_some() {
+        return Err(bad(READER, format!("`correlation.source` must have 1 to {MAX_NAME} characters")));
+    }
+    let n = table.variables.len();
+    if !(2..=MAX_VARIABLES).contains(&n) || table.matrix.len() != n || table.matrix.iter().any(|row| row.len() != n) {
+        return Err(bad(READER, format!("`correlation`: give 2 to {MAX_VARIABLES} variables and a square matrix of that size")));
+    }
+    let variables = table
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            ids.get(id.as_str())
+                .copied()
+                .ok_or_else(|| bad(READER, format!("`correlation`, row {}: variable `{}` is not defined in this study", i + 1, study::shown(id))))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CorrelationTable { variables, matrix: table.matrix.clone() })
 }
 
 /// A shared effect with its variables looked up by id.
@@ -393,6 +415,20 @@ impl Variables<'_> {
                     Some(StudyVarianceShare { variable: None, name: None, shared_effect, share: s.share })
                 }))
                 .collect(),
+            variance_terms: spread
+                .variance_terms
+                .iter()
+                .filter_map(|term| {
+                    Some(StudyVarianceTerm {
+                        variable: self.inputs.get(term.variable)?.id.clone(),
+                        other: match term.other {
+                            Some(index) => Some(self.inputs.get(index)?.id.clone()),
+                            None => None,
+                        },
+                        contribution_mm2: term.contribution,
+                    })
+                })
+                .collect(),
             expected_outside: spread.failures.map(|f| StudyExpectedOutside {
                 below_ppm: f.below * PPM,
                 above_ppm: f.above * PPM,
@@ -447,7 +483,14 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceStudyParams { definition } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
     let (study, targets) = read(&definition, &mut Lengths::of(s))?;
     let results = study::evaluate(&study).map_err(refused)?;
+    // A dense table can expand to a pair of long ids per term per measure. Limit the whole
+    // reply before copying ids. One full table, including its diagonal, always fits.
+    let mut terms = 0;
     for (index, ((dimension, target), result)) in study.closing_dimensions.iter().zip(&targets).zip(&results).enumerate() {
+        terms += result.spread.as_ref().map_or(0, |spread| spread.variance_terms.len());
+        if terms > MAX_VARIABLES * MAX_VARIABLES {
+            return Err(bad(CMD, "too many correlation terms to report: evaluate fewer measures together"));
+        }
         if target.is_some_and(|target| !(result.closing.nominal - target).is_finite()) {
             let why = study::ClosingRefusal::Overflow;
             return Err(refused(StudyRefusal::Closing { index, name: dimension.name.clone(), why }));
@@ -455,6 +498,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let variables = Variables::of(&definition, &study);
     let reply = ToleranceStudyReply {
+        correlation: definition.correlation.clone(),
         name: definition.name.clone(),
         satisfied: results.iter().all(|r| r.violations.is_empty()),
         measures: definition

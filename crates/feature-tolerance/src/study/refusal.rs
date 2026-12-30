@@ -24,6 +24,8 @@ pub enum StudyRefusal {
     SharedEffect { index: usize, name: String, why: SharedEffectRefusal },
     #[error("`shared_effects` accepts at most {MAX_SHARED_EFFECTS} items")]
     TooManySharedEffects,
+    #[error("`correlation`: {0}")]
+    Correlation(String),
 }
 
 /// Why a name is refused.

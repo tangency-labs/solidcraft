@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyDefinition, StudyProcessReport, StudySides};
+use super::tolerance_study::{StudyCorrelation, StudyDefinition, StudyProcessReport, StudySides};
 
 /// `tolerance.study.simulate`: draws parts from their processes, builds the measures from them and counts how the attempts end. The same request gives the same reply.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -106,6 +106,9 @@ pub struct SimulationMeasureReport {
 /// `tolerance.study.simulate`'s reply. A cancelled run is refused and has none.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceSimulationReply {
+    /// The source, variable ids and target Pearson correlations of the joint normal draws.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<StudyCorrelation>,
     /// The definition's name. Absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

@@ -13,6 +13,7 @@ use cad_geom::process_spread::ProcessKind;
 use cad_geom::shared_spread::{Load, own_spread, shared_part};
 use thiserror::Error;
 
+use super::correlation::Group;
 use super::refusal::name_refusal;
 use super::{Influence, NameRefusal, Study, StudyRefusal, Variable};
 
@@ -75,6 +76,7 @@ pub enum SharedEffectRefusal {
 
 /// A checked study's shared effects and what they leave to the variables.
 pub(super) struct Shared<'a> {
+    pub group: Option<Group>,
     pub effects: &'a [SharedEffect],
     /// The standard deviation each variable has of its own, for those an effect acts on.
     own: BTreeMap<usize, f64>,
@@ -110,7 +112,8 @@ impl<'a> Shared<'a> {
                 own.insert(acts.variable, left);
             }
         }
-        Ok(Self { effects, own })
+        let group = study.correlation.as_ref().map(|table| Group::check(table, study)).transpose()?;
+        Ok(Self { effects, own, group })
     }
 
     /// What `variable`, whose whole standard deviation is `sigma`, has of it on its own.
