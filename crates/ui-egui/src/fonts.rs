@@ -19,10 +19,11 @@ use crate::ui_kit::type_face::{
 };
 use solidcraft_look::fonts::{self as look, with_symbol_fallback};
 // The Thai, Hebrew and Arabic faces come only from the desktop's system font search (and the tests).
+use crate::ui_kit::type_face::ARABIC_FALLBACK;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ui_kit::type_face::SYMBOL_FALLBACK;
 #[cfg(any(test, not(target_arch = "wasm32")))]
-use crate::ui_kit::type_face::{ARABIC_FALLBACK, DEVANAGARI_FALLBACK, GEORGIAN_FALLBACK, HEBREW_FALLBACK, LAO_FALLBACK, THAI_FALLBACK};
+use crate::ui_kit::type_face::{DEVANAGARI_FALLBACK, GEORGIAN_FALLBACK, HEBREW_FALLBACK, LAO_FALLBACK, THAI_FALLBACK};
 
 fn all_families() -> impl Iterator<Item = FontFamily> {
     sans_families().into_iter().chain([FontFamily::Monospace])
@@ -118,7 +119,7 @@ pub fn with_ui_font(fonts: FontDefinitions, font: egui::FontData) -> FontDefinit
 
 /// [`with_ui_font`], with the medium, semibold and bold families led by `heavier` faces.
 pub fn with_ui_font_faces(mut fonts: FontDefinitions, font: egui::FontData, heavier: [Option<Arc<egui::FontData>>; 3]) -> FontDefinitions {
-    fonts.font_data.insert(UI_FONT.to_owned(), Arc::new(font));
+    fonts.font_data.insert(UI_FONT.to_owned(), Arc::new(with_half_leading(font)));
     for name in UI_FONT_WEIGHTS {
         fonts.font_data.remove(name);
     }
@@ -196,13 +197,56 @@ fn heavier_faces(name: &str) -> [Option<Arc<egui::FontData>>; 3] {
     for (face, preferences) in faces.iter_mut().zip(WEIGHT_PREFERENCES) {
         for &w in preferences.iter().filter(|w| **w >= weight).take_while(|w| **w > weight) {
             let Some(path) = siblings.get(&w) else { continue };
-            if let Some(found) = loaded.entry(w).or_insert_with(|| path.to_str().and_then(ui_font).map(Arc::new)) {
+            if let Some(found) = loaded.entry(w).or_insert_with(|| path.to_str().and_then(ui_font).map(with_half_leading).map(Arc::new)) {
                 *face = Some(found.clone());
                 break;
             }
         }
     }
     faces
+}
+
+/// `font` with half of its line gap above the text and half below it, as CSS does
+/// ("half-leading"). egui puts the whole gap below, so text centred in a button or a row sits high
+/// when its first face has a large one: Hiragino Sans, the Japanese face on macOS, has half an em.
+/// The gap moves into the ascent and the descent of this copy of the font, so the row height stays.
+/// A face without a line gap (IBM Plex) is unchanged.
+fn with_half_leading(mut font: egui::FontData) -> egui::FontData {
+    // Where a table keeps its ascender, its descender and its line gap, one i16 after the other.
+    const LINE_METRICS: [(&[u8; 4], usize); 2] = [(b"hhea", 4), (b"OS/2", 68)];
+    let edits: Vec<(usize, [u8; 6])> = {
+        let bytes = font.bytes();
+        let Ok(face) = ttf_parser::RawFace::parse(bytes, font.index) else { return font };
+        let split = |(tag, at): (&[u8; 4], usize)| {
+            let record = face.table_records.into_iter().find(|record| record.tag == ttf_parser::Tag::from_bytes(tag))?;
+            if usize::try_from(record.length).ok()? < at + 6 {
+                return None;
+            }
+            let start = usize::try_from(record.offset).ok()?.checked_add(at)?;
+            let &[a, b, c, d, e, f] = bytes.get(start..start.checked_add(6)?)? else { return None };
+            let (ascender, descender, gap) = (i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d]), i16::from_be_bytes([e, f]));
+            if gap <= 0 {
+                return None;
+            }
+            let above = gap / 2;
+            let below = gap - above;
+            let ascender = ascender.checked_add(above)?.to_be_bytes();
+            // Some fonts give the descender without its minus sign.
+            let descender = if descender > 0 { descender.checked_add(below)? } else { descender.checked_sub(below)? }.to_be_bytes();
+            Some((start, [ascender[0], ascender[1], descender[0], descender[1], 0, 0]))
+        };
+        LINE_METRICS.into_iter().filter_map(split).collect()
+    };
+    if !edits.is_empty() {
+        let mut bytes = font.bytes().to_vec();
+        for (start, metrics) in edits {
+            if let Some(place) = bytes.get_mut(start..start + metrics.len()) {
+                place.copy_from_slice(&metrics);
+            }
+        }
+        font.font = egui::FontData::from_owned(bytes).font;
+    }
+    font
 }
 
 /// `fonts` with `bytes` appended as the last fallback of every interface
@@ -215,7 +259,7 @@ pub fn with_cjk_fallback(fonts: egui::FontDefinitions, bytes: Vec<u8>) -> Option
 /// family. `None` when the bytes are not a font.
 fn with_fallback(mut fonts: egui::FontDefinitions, name: &str, bytes: Vec<u8>) -> Option<egui::FontDefinitions> {
     ttf_parser::Face::parse(&bytes, 0).ok()?;
-    fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+    fonts.font_data.insert(name.to_owned(), Arc::new(with_half_leading(egui::FontData::from_owned(bytes))));
     for family in all_families() {
         let list = fonts.families.entry(family).or_default();
         list.retain(|entry| entry != name);
@@ -338,7 +382,7 @@ pub fn needs_chinese_font(language: &str) -> bool {
     matches!(language, "zh" | "zh-TW")
 }
 
-/// Which on-demand web face a CJK UI language loads: `"zh"`, `"zh-TW"`, `"ja"` or `"ko"`.
+/// Which on-demand web face a script UI language loads: `"zh"`, `"zh-TW"`, `"ja"`, `"ko"` or `"fa"`.
 /// `None` when the language uses only the bundled Latin faces.
 pub fn web_script_font_kind(language: &str) -> Option<&'static str> {
     match language {
@@ -346,8 +390,28 @@ pub fn web_script_font_kind(language: &str) -> Option<&'static str> {
         "zh-TW" => Some("zh-TW"),
         "ja" => Some("ja"),
         "ko" => Some("ko"),
+        "fa" => Some("fa"),
         _ => None,
     }
+}
+
+/// Install the Arabic-script face fetched for the Persian web interface.
+pub fn install_web_arabic_font(ctx: &egui::Context, bytes: Vec<u8>, language: &str) -> bool {
+    let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else { return false };
+    if !"پچژگیک".chars().all(|c| face.glyph_index(c).is_some()) {
+        return false;
+    }
+    let fonts = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap_or_else(look::definitions);
+    let Some(mut fonts) = with_fallback(fonts, ARABIC_FALLBACK, bytes) else { return false };
+    for family in all_families() {
+        let Some(list) = fonts.families.get_mut(&family) else { continue };
+        list.retain(|name| name != ARABIC_FALLBACK);
+        let primary = list.iter().position(|name| [CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK].contains(&name.as_str()));
+        let at = primary.map_or(list.len(), |at| if needs_cjk_font(language) { at + 1 } else { at });
+        list.insert(at, ARABIC_FALLBACK.to_owned());
+    }
+    install(ctx, fonts);
+    true
 }
 
 /// Install the downloaded Japanese font with the CJK UI's shared mixed-script baseline.
@@ -652,7 +716,7 @@ fn system_fallbacks() -> &'static SystemFonts {
     SYSTEM_FONTS.get_or_init(|| {
         let cjk = find_system_cjk_font();
         let chinese = find_system_chinese_font().filter(|bytes| cjk.as_ref() != Some(bytes));
-        let hangul = first_candidate(fallback::HANGUL);
+        let hangul = first_candidate(fallback::HANGUL).filter(|bytes| cjk.as_ref() != Some(bytes));
         let lao = lao_font();
         let thai = first_candidate(fallback::THAI);
         let hebrew = hebrew_font();
@@ -979,7 +1043,7 @@ fn web_font_definitions(ui_font: &str, previous: Option<FontDefinitions>) -> Fon
         fonts = with_ui_font(fonts, font);
     }
     if let Some(prev) = previous {
-        for name in [CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK] {
+        for name in [ARABIC_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK] {
             if let Some(data) = prev.font_data.get(name).cloned() {
                 fonts.font_data.insert(name.to_owned(), data);
                 for family in all_families() {
@@ -1160,7 +1224,9 @@ mod tests {
         let fonts = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
         sans_families().map(|family| {
             let lead = fonts.font_data[&fonts.families[&family][0]].bytes();
-            faces.iter().find(|(_, bytes)| bytes.as_slice() == lead).map_or("other", |(name, _)| *name)
+            // As installed: a face with a line gap (Liberation Sans) has it split on the way in.
+            let installed = |bytes: &Vec<u8>| with_half_leading(egui::FontData::from_owned(bytes.clone()));
+            faces.iter().find(|(_, bytes)| installed(bytes).bytes() == lead).map_or("other", |(name, _)| *name)
         })
     }
 
@@ -1321,6 +1387,80 @@ mod tests {
         assert!(with_cjk_fallback(defaults, b"not a font".to_vec()).is_none());
     }
 
+    /// `font` with the line metrics of Hiragino Sans W3, the Japanese face on macOS, in the tables
+    /// they can come from: ascender 0.88, descender -0.12 and line gap `gap`, in ems.
+    fn with_hiragino_metrics(font: &[u8], gap: f32) -> Vec<u8> {
+        let mut font = font.to_vec();
+        let raw = ttf_parser::RawFace::parse(&font, 0).unwrap();
+        let em = f32::from(ttf_parser::Face::parse(&font, 0).unwrap().units_per_em());
+        let at = |tag: &[u8; 4], field: usize| {
+            raw.table_records.into_iter().find(|r| r.tag == ttf_parser::Tag::from_bytes(tag)).map(|r| r.offset as usize + field).unwrap()
+        };
+        for start in [at(b"hhea", 4), at(b"OS/2", 68)] {
+            for (i, value) in [0.88, -0.12, gap].into_iter().enumerate() {
+                font[start + 2 * i..start + 2 * i + 2].copy_from_slice(&((value * em).round() as i16).to_be_bytes());
+            }
+        }
+        font
+    }
+
+    /// The row height and the baseline of `text` at 14 points in the sans family.
+    fn row_height_and_baseline(fonts: egui::FontDefinitions, text: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), egui::Color32::WHITE));
+        (galley.size().y, galley.rows[0].glyphs[0].pos.y)
+    }
+
+    /// Half of a face's line gap goes above its text and half below, so a Japanese label drawn with
+    /// Hiragino Sans (line gap half an em) is centred in its button. With all of it below, it sat a
+    /// quarter of an em high.
+    #[test]
+    fn a_leading_face_with_a_line_gap_keeps_its_text_in_the_middle_of_the_row() {
+        let japanese = |gap: f32, half_leading: bool| {
+            let bytes = with_hiragino_metrics(look::PLEX_SANS, gap);
+            let mut fonts = with_cjk_fallback(look::definitions(), bytes.clone()).unwrap();
+            if !half_leading {
+                fonts.font_data.insert(CJK_FALLBACK.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            }
+            promote_font_to_front(&mut fonts, CJK_FALLBACK);
+            row_height_and_baseline(fonts, "a")
+        };
+        let (height, baseline) = japanese(0.0, true);
+        let (as_is_height, as_is_baseline) = japanese(0.5, false);
+        let (gap_height, gap_baseline) = japanese(0.5, true);
+        assert!((as_is_height - height - 7.0).abs() <= 0.1, "half an em at 14 points: {height} -> {as_is_height}");
+        assert!((as_is_baseline - baseline).abs() <= 0.1, "egui puts the whole gap below: {baseline} -> {as_is_baseline}");
+        assert!((gap_height - as_is_height).abs() <= 0.1, "the row keeps its height: {as_is_height} -> {gap_height}");
+        // Glyphs are placed on whole pixels, so 3.5 points is 3 or 4.
+        assert!((gap_baseline - baseline - 3.5).abs() <= 0.6, "half the gap is above the text: {baseline} -> {gap_baseline}");
+    }
+
+    /// Japanese words in an English interface stay on the Latin baseline, whatever the line gap of
+    /// the face that draws them.
+    #[test]
+    fn a_fallback_face_with_a_line_gap_stays_on_the_first_faces_baseline() {
+        let fallback = |gap: f32| {
+            let mut fonts = with_cjk_fallback(look::definitions(), with_hiragino_metrics(look::PLEX_SANS, gap)).unwrap();
+            // The first face is egui's icons, which have no "a", so the face with the gap draws it.
+            fonts.families.insert(egui::FontFamily::Proportional, vec!["egui-icons".to_owned(), CJK_FALLBACK.to_owned()]);
+            row_height_and_baseline(fonts, "a")
+        };
+        assert_eq!(fallback(0.5), fallback(0.0));
+    }
+
+    /// A face without a line gap, and bytes that are no font, pass through untouched.
+    #[test]
+    fn half_leading_leaves_a_face_without_a_line_gap_alone() {
+        let plain = with_hiragino_metrics(look::PLEX_SANS, 0.0);
+        assert_eq!(with_half_leading(egui::FontData::from_owned(plain.clone())).bytes(), plain.as_slice());
+        assert_eq!(with_half_leading(egui::FontData::from_static(look::PLEX_SANS)).bytes(), look::PLEX_SANS);
+        assert_eq!(with_half_leading(egui::FontData::from_static(b"not a font")).bytes(), b"not a font");
+        let gap = with_half_leading(egui::FontData::from_owned(with_hiragino_metrics(look::PLEX_SANS, 0.5)));
+        assert_eq!(with_half_leading(gap.clone()).bytes(), gap.bytes(), "a second pass changes nothing");
+    }
+
     #[test]
     fn a_chinese_ui_puts_the_chinese_face_before_the_japanese_one() {
         assert_eq!(
@@ -1430,6 +1570,8 @@ mod tests {
         let found = system_fallbacks();
         assert!(found.thai.as_ref().is_none_or(|bytes| has(bytes, "สวัสดี")));
         assert!(found.hangul.as_ref().is_none_or(|bytes| has(bytes, "안녕")));
+        // One collection serving both is kept once, as the Japanese fallback.
+        assert!(found.hangul.is_none() || found.hangul != found.cjk, "the Hangul fallback repeats the Japanese one");
     }
 
     /// The Hebrew interface (#3457): every Hebrew candidate this machine has that passes the
@@ -1610,6 +1752,57 @@ mod tests {
             read.reverse();
             let expected: Vec<Vec<char>> = text.split(' ').map(|word| char_set(word.chars().collect())).collect();
             assert_eq!(read, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn persian_web_font_draws_persian_letters_and_survives_preferences_changes() {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf")).to_vec();
+        let face = ttf_parser::Face::parse(&bytes, 0).unwrap();
+        for c in "پچژگیک".chars() {
+            assert!(face.glyph_index(c).is_some(), "Persian letter {c}");
+        }
+        let ctx = test_context();
+        assert!(!install_web_arabic_font(&ctx, vec![0, 1, 2], "fa"));
+        assert!(install_web_arabic_font(&ctx, bytes, "fa"));
+        assert_eq!(web_script_font_kind("fa"), Some("fa"));
+        assert_eq!(fallback_order("fa")[0], ARABIC_FALLBACK);
+        let installed = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
+        let preserved = web_font_definitions("", Some(installed));
+        assert!(preserved.font_data.contains_key(ARABIC_FALLBACK));
+        ctx.set_fonts(preserved);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for sample in ["پچژگ", "طراحی جدید", "ذخیره می شود", "ذخیره می\u{200c}شود", "عمق 20.5 mm"] {
+            let shown = solidcraft_ui_text::bidi::visual(sample);
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(shown.into_owned(), semibold(14.0), egui::Color32::WHITE));
+            assert!(!galley.rows.is_empty(), "{sample}");
+            assert!(galley.size().x > 0.0, "{sample}");
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&semibold(14.0), sample)), "{sample}");
+        }
+        let joined = ctx.fonts_mut(|f| f.layout_no_wrap("پژوهش".to_owned(), semibold(14.0), egui::Color32::WHITE)).size().x;
+        let separate: f32 =
+            "پژوهش".chars().map(|c| ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), semibold(14.0), egui::Color32::WHITE)).size().x).sum();
+        assert!(joined < separate, "connected Persian letters use shaped forms");
+    }
+
+    #[test]
+    fn cached_persian_font_keeps_the_active_cjk_face_first() {
+        let ctx = test_context();
+        let arabic = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf")).to_vec();
+        let script = japanese_font_bytes();
+        assert!(install_web_arabic_font(&ctx, arabic.clone(), "fa"));
+        for (language, primary) in [("ja", CJK_FALLBACK), ("zh", CHINESE_FALLBACK), ("zh-TW", CHINESE_FALLBACK), ("ko", HANGUL_FALLBACK)] {
+            assert!(install_web_script_fonts(&ctx, Some(script.clone()), Some(script.clone()), Some(script.clone()), language));
+            assert!(install_web_arabic_font(&ctx, arabic.clone(), language));
+            let fonts = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
+            for family in sans_families() {
+                let list = &fonts.families[&family];
+                let cjk = list.iter().position(|name| name == primary).unwrap();
+                let persian = list.iter().position(|name| name == ARABIC_FALLBACK).unwrap();
+                assert!(cjk < persian, "{language}: the active script face keeps priority");
+                assert_eq!(list.iter().filter(|name| name.as_str() == ARABIC_FALLBACK).count(), 1);
+            }
+            assert!(proportional_draws(&fonts, 'پ'), "Persian remains available as a fallback");
         }
     }
 
@@ -1904,7 +2097,10 @@ mod tests {
                     _ => None,
                 };
                 if let Some(bytes) = bytes {
-                    fonts = with_fallback(fonts, name, bytes).unwrap();
+                    fonts = with_fallback(fonts, name, bytes.clone()).unwrap();
+                    // The face as its file has it, line gap and all: this is about egui's baseline
+                    // for faces that differ, not about `with_half_leading`.
+                    fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
                 }
             }
 
@@ -2000,6 +2196,85 @@ mod tests {
 #[cfg(test)]
 mod cjk_loader_tests {
     use crate::ui_kit::type_face::*;
+
+    #[test]
+    fn persian_interface_still_fetches_japanese_text_once() {
+        crate::i18n::install();
+        for installed in [true, false] {
+            let mut loader = CjkFontLoader::default();
+            let mut language = "fa".to_owned();
+            assert!(loader.tick(&mut language, false));
+            loader.finished_for("fa", true, &mut language);
+            assert!(loader.watching_text(), "Persian does not supply Japanese glyphs");
+            assert!(loader.text_needs_font());
+            assert!(!loader.text_needs_font(), "Japanese starts only one request");
+            assert!(!loader.tick(&mut language, true), "the ready Persian face does not release the Japanese request");
+            assert_eq!(loader.status(), CjkFontStatus::Loading);
+            loader.finished_for("ja", installed, &mut language);
+            assert_eq!(language, "fa", "a Japanese result does not replace the Persian choice");
+            assert!(!loader.watching_text());
+            assert!(!loader.text_needs_font(), "success and failure both stop duplicate requests");
+            assert_eq!(loader.status(), if installed { CjkFontStatus::Installed } else { CjkFontStatus::Failed });
+        }
+    }
+
+    #[test]
+    fn cached_language_does_not_release_an_inflight_download() {
+        crate::i18n::install();
+        let mut loader = CjkFontLoader::default();
+        let mut language = "ko".to_owned();
+        assert!(loader.tick(&mut language, false));
+        loader.finished_for("ko", true, &mut language);
+        language = "fa".to_owned();
+        assert!(loader.tick(&mut language, false));
+        language = "ko".to_owned();
+        assert!(!loader.tick(&mut language, true));
+        language = "ja".to_owned();
+        assert!(!loader.tick(&mut language, false), "Persian is still downloading");
+        loader.finished_for("fa", true, &mut language);
+        assert!(loader.tick(&mut language, false), "Japanese starts after Persian finishes");
+        loader.finished_for("fa", false, &mut language);
+        assert_eq!(loader.status(), CjkFontStatus::Loading, "a stale Persian result cannot settle Japanese");
+        assert_eq!(language, "ja");
+        loader.finished_for("ja", true, &mut language);
+        assert!(!loader.tick(&mut language, true));
+        assert_eq!(loader.status(), CjkFontStatus::Installed);
+    }
+
+    #[test]
+    fn obsolete_persian_failure_keeps_the_cached_japanese_choice() {
+        crate::i18n::install();
+        let mut loader = CjkFontLoader::default();
+        let mut language = "ja".to_owned();
+        assert!(loader.tick(&mut language, false));
+        loader.finished_for("ja", true, &mut language);
+        language = "fa".to_owned();
+        assert!(loader.tick(&mut language, false));
+        language = "ja".to_owned();
+        assert!(!loader.tick(&mut language, true));
+        loader.finished_for("fa", false, &mut language);
+        assert_eq!(language, "ja");
+        assert_eq!(loader.persisted_language(&language), "ja");
+        assert!(!loader.tick(&mut language, true));
+        assert!(!loader.watching_text(), "the real Japanese face is already installed");
+    }
+
+    #[test]
+    fn failed_japanese_request_does_not_fail_a_new_persian_choice() {
+        crate::i18n::install();
+        let mut loader = CjkFontLoader::default();
+        let mut language = "ja".to_owned();
+        assert!(loader.tick(&mut language, false));
+        language = "fa".to_owned();
+        assert!(!loader.tick(&mut language, false));
+        loader.finished_for("ja", false, &mut language);
+        assert_eq!(language, "fa");
+        assert!(loader.tick(&mut language, false));
+        loader.finished_for("fa", true, &mut language);
+        assert!(!loader.watching_text(), "Japanese failure keeps its own retry guard");
+        assert!(!loader.text_needs_font());
+        assert_eq!(loader.persisted_language(&language), "fa");
+    }
 
     #[test]
     fn web_font_is_fetched_only_for_a_cjk_language() {
