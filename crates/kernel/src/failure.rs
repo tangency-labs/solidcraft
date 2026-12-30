@@ -75,6 +75,17 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     }
 }
 
+/// A result refused because it is not a closed solid, told by its code's name.
+#[must_use]
+pub fn not_a_closed_solid(code: &ErrorCode) -> bool {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.not_a_closed_solid(code),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
 /// `error` kept with `code` ([`code_for`] gives it for `error`), a code read before the error was
 /// reworded and before other kernel calls failed after it: the code of the failure `error` tells
 /// of, in the application's words. With no code, no error keeps one by association (its text may

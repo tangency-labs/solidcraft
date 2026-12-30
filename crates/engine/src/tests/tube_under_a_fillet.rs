@@ -1977,3 +1977,54 @@ fn a_round_past_a_low_step_s_flat_fills_no_hole_in_a_boss_beside_it() {
         }
     }
 }
+
+/// A step with a short tube inside a fillet of 5 at its foot, the tube's hole ending level with the
+/// floor, and a slot further along whose near side the fillet runs over (#43900, #44189).
+///
+/// The slot with upright sides keeps the fillet, and the tube's hole stays open. By hand: the step
+/// less the slot, plus the fillet's section times 40, less what of it lies over the slot (from 4.5 to
+/// 5 off the wall) and over the hole. The tube itself is inside the fillet. Beside a slot whose sides
+/// lean out the fillet is refused, and the part stays as it was: it was built with upright ends over
+/// the slot, 0.225 mm³ too large.
+#[test]
+fn a_fillet_over_a_short_tube_beside_a_slot_keeps_the_hole_or_is_refused() {
+    let part = |leaning: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, -11.5, 9], "radius": 0.5, "height": 1.4, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, -11.5, 10], "radius": 0.25, "height": 30, "operation": "cut"}));
+        if leaning {
+            let plane = json!({"origin": [0, -12, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[24, 6], [27, 6], [28.6, 10], [22.4, 10]], "closed": true}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "cut"}));
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+        }
+        s
+    };
+    let fillet = json!({"edges": [[3, -10, 10]], "radius": 5});
+
+    let mut s = part(false);
+    run(&mut s, "solid.fillet", fillet.clone());
+    // how high the fillet stands at `y` off the wall
+    let high = |y: f64| 5.0 - (25.0 - (5.0 - y) * (5.0 - y)).sqrt();
+    let strips = 20_000_u32;
+    let hole: f64 = (0..strips)
+        .map(|i| {
+            let across = 0.25 * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+            high(1.5 + across) * 2.0 * (0.0625 - across * across).sqrt() * 0.5 / f64::from(strips)
+        })
+        .sum();
+    let over_the_slot = 3.0 * (2.5 - 0.5 * (0.5 * 24.75_f64.sqrt() + 25.0 * 0.1_f64.det_asin()));
+    let want = 16_800.0 - 30.0 + 40.0 * 25.0 * (1.0 - PI / 4.0) - over_the_slot - hole;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-5, "{got} against {want}");
+
+    let mut s = part(true);
+    let before = volume(&mut s);
+    let refused = s.execute("solid.fillet", &fillet).expect_err("the ends would stand upright");
+    assert!(refused.to_string().contains("would remove the hole inside its band"), "{refused}");
+    assert!((volume(&mut s) - before).abs() < 1e-9);
+}
