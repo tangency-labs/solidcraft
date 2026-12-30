@@ -45826,7 +45826,9 @@ fn eval_feature_kind(
             st.bodies.push(reduced);
             Ok(())
         }
-        FeatureKind::MeshCut { body, plane, flip, keep, cap } => crate::mesh_cut::evaluate(doc, vals, f, st, warning, (body, plane), (*flip, *keep, *cap)),
+        FeatureKind::MeshCut { body, plane, flip, keep, cap } => {
+            crate::mesh_cut::evaluate(doc, vals, f, st, warning, (body, plane), (*flip, *keep, *cap))
+        }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;

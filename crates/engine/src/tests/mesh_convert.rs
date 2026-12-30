@@ -3771,3 +3771,302 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
         assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
     }
 }
+
+/// A 40 × 24 × 10 mm plate with one R3 corner and a ⌀6 bore about (12, 12), written to an STL file
+/// and inserted into a new design as mesh body `name` of a component of its own.
+fn plate_scan(name: &str) -> (Session, String) {
+    let mut solid = Session::default();
+    run(&mut solid, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 10, "body_name": "Plate"}));
+    run(&mut solid, "solid.fillet", json!({"edges": [[40, 24, 5]], "radius": 3}));
+    run(&mut solid, "solid.cylinder", json!({"base": [12, 12, 0], "radius": 3, "height": 10, "operation": "cut"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-cut-{name}-{}-{:?}.stl", std::process::id(), std::thread::current().id()));
+    run(&mut solid, "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": name}));
+    std::fs::remove_file(path).unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    (s, body)
+}
+
+/// The facets of mesh body `name`, each by its corners.
+fn facets_of(s: &Session, name: &str) -> Vec<[Vec3; 3]> {
+    let state = s.model.state();
+    let (positions, triangles) = state.body(name).unwrap().body.triangle_mesh().unwrap();
+    triangles.iter().map(|t| t.map(|i| positions[i as usize])).collect()
+}
+
+/// The volume inside `facets`: the signed tetrahedra to the origin.
+fn volume_of(facets: &[[Vec3; 3]]) -> f64 {
+    facets.iter().map(|[a, b, c]| a.dot(b.cross(*c)) / 6.0).sum()
+}
+
+type Corner = [u64; 3];
+
+/// The facets' edges with no facet facing the same way on the other side, by the points' exact
+/// coordinates, once each facet has been checked to have an area and to be there once.
+fn open_edges(facets: &[[Vec3; 3]]) -> Vec<(Corner, Corner)> {
+    // -0.0 and 0.0 are the same place.
+    let key = |p: Vec3| [p.x, p.y, p.z].map(|v| (v + 0.0).to_bits());
+    let mut edges = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for facet in facets {
+        let [a, b, c] = *facet;
+        assert!((b - a).cross(c - a).length() > 1e-9, "a facet with no area: {facet:?}");
+        let mut corners = facet.map(key);
+        corners.sort_unstable();
+        assert!(seen.insert(corners), "a facet twice: {facet:?}");
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            *edges.entry((key(from), key(to))).or_insert(0) += 1;
+        }
+    }
+    assert!(edges.values().all(|n| *n == 1), "an edge two facets run along the same way");
+    edges.keys().filter(|(from, to)| !edges.contains_key(&(*to, *from))).copied().collect()
+}
+
+/// How many separate loops `edges` make, each point having one way in and one way out.
+fn loops_of(edges: &[(Corner, Corner)]) -> usize {
+    let next: std::collections::BTreeMap<Corner, Corner> = edges.iter().copied().collect();
+    assert_eq!(next.len(), edges.len(), "a point two open edges leave");
+    let mut left: std::collections::BTreeSet<Corner> = next.keys().copied().collect();
+    let mut loops = 0;
+    while let Some(start) = left.pop_first() {
+        let mut at = next[&start];
+        while at != start {
+            assert!(left.remove(&at), "an open edge that ends nowhere");
+            at = next[&at];
+        }
+        loops += 1;
+    }
+    loops
+}
+
+#[test]
+fn a_cut_plate_has_two_closed_halves_that_add_up_to_it() {
+    let (mut s, body) = plate_scan("Halves");
+    let source = facets_of(&s, &body);
+    let whole = volume_of(&source);
+    // The bore and the round corner by the areas of their polygons: between the plate with sharp
+    // corners less the full bore, and the same with the bore's own polygon.
+    let exact = 10.0 * (40.0 * 24.0 - (9.0 - 9.0 * std::f64::consts::FRAC_PI_4) - 9.0 * std::f64::consts::PI);
+    assert!((whole - exact).abs() < 5.0, "{whole} for {exact}");
+    let explicit = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let reply = run(&mut s, "mesh.cut", json!({"body": body, "plane": explicit, "cap": true}));
+    assert_eq!(reply["source_triangles"], source.len());
+    assert_eq!(reply["loops"], 2);
+    assert!(reply.get("open").is_none(), "{reply}");
+    let caps = reply["cap_triangles"].as_u64().unwrap() as usize;
+    let names = ["positive", "negative"].map(|side| reply[side]["body"].as_str().unwrap().to_owned());
+    assert_eq!(names, [format!("{body} Positive Side"), format!("{body} Negative Side")]);
+    let check = |s: &Session| {
+        assert_eq!(facets_of(s, &body), source, "the mesh body stays as it is");
+        let halves = names.clone().map(|name| facets_of(s, &name));
+        for (half, (z, side)) in halves.iter().zip([([5.0, 10.0], "positive"), ([0.0, 5.0], "negative")]) {
+            assert_eq!(reply[side]["triangles"], half.len());
+            assert!(open_edges(half).is_empty(), "{side} is closed");
+            let heights = half.iter().flatten().map(|p| p.z);
+            assert_eq!([heights.clone().fold(f64::MAX, f64::min), heights.fold(f64::MIN, f64::max)], z);
+            assert!((volume_of(half) - whole / 2.0).abs() < 0.01, "{side}: {} of {whole}", volume_of(half));
+            // The cap has the area of the cut with the bore left open, facing out of its side.
+            let cap: Vec<_> = half.iter().filter(|facet| facet.iter().all(|p| p.z == 5.0)).collect();
+            assert_eq!(cap.len(), caps);
+            let area: f64 = cap.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).z / 2.0).sum();
+            let out = if side == "positive" { -1.0 } else { 1.0 };
+            assert!((area * out * 10.0 - whole).abs() < 0.05, "{side}: a cap of {area}");
+            let middle = |f: &[Vec3; 3]| (f[0] + f[1] + f[2]) / 3.0;
+            assert!(cap.iter().all(|f| (middle(f) - Vec3::new(12.0, 12.0, 5.0)).length() > 2.9), "nothing fills the bore");
+        }
+        let sum = volume_of(&halves[0]) + volume_of(&halves[1]);
+        assert!((sum - whole).abs() < 1e-6, "{sum} for {whole}");
+    };
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    // Each half goes out as a mesh file of its own and comes back closed, to the file's precision.
+    for name in &names {
+        let path = std::env::temp_dir().join(format!("solidcraft-cut-half-{}-{:?}.stl", std::process::id(), std::thread::current().id()));
+        run(&mut s, "file.save_mesh", json!({"path": path, "bodies": [name]}));
+        let mut back = Session::default();
+        run(&mut back, "file.insert_mesh", json!({"path": path}));
+        std::fs::remove_file(path).unwrap();
+        let read = facets_of(&back, &back.model.state().bodies[0].name);
+        assert_eq!(read.len(), facets_of(&s, name).len());
+        assert!(open_edges(&read).is_empty());
+        assert!((volume_of(&read) - whole / 2.0).abs() < 0.02);
+    }
+    // The other mesh tools take a half as well.
+    run(&mut s, "mesh.convert", json!({"body": names[0]}));
+    assert!(!s.model.state().body(&names[0]).unwrap().body.is_mesh());
+}
+
+#[test]
+fn an_uncapped_cut_leaves_an_outer_loop_and_the_bores() {
+    let (mut s, body) = plate_scan("Rims");
+    let plane = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let reply = run(&mut s, "mesh.cut", json!({"body": body, "plane": plane}));
+    assert_eq!((&reply["loops"], &reply["cap_triangles"]), (&json!(2), &json!(0)));
+    for side in ["positive", "negative"] {
+        let half = facets_of(&s, reply[side]["body"].as_str().unwrap());
+        let open = open_edges(&half);
+        assert_eq!(loops_of(&open), 2, "{side}");
+        assert!(open.iter().all(|(from, _)| f64::from_bits(from[2]) == 5.0), "{side}: only the cut is open");
+        assert!(half.iter().all(|facet| facet.iter().any(|p| p.z != 5.0)), "{side}: nothing lies in the cut");
+    }
+}
+
+#[test]
+fn a_cut_through_points_or_along_edges_divides_nothing_there() {
+    // The box's faces have points every 3 mm: at 6 mm the cut runs along edges only, and a cut on
+    // the slant through the box's own edges runs through points and along edges.
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let level = json!({"origin": [0, 0, 6], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let slant = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [half, 0, half]});
+    for (case, plane, divides) in [("along edges", level, false), ("corner to corner", slant, true)] {
+        let mut s = subdivided_box();
+        let before = facets_of(&s, "Mesh");
+        let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane, "cap": true}));
+        assert_eq!(reply["loops"], 1, "{case}");
+        let halves = ["positive", "negative"].map(|side| facets_of(&s, reply[side]["body"].as_str().unwrap()));
+        let caps = reply["cap_triangles"].as_u64().unwrap() as usize;
+        assert!(halves.iter().all(|half| open_edges(half).is_empty()), "{case}");
+        let volumes = halves.each_ref().map(|half| volume_of(half));
+        assert!((volumes[0] - 864.0).abs() < 1e-6 && (volumes[1] - 864.0).abs() < 1e-6, "{case}: {volumes:?}");
+        assert_eq!(halves[0].len() + halves[1].len() - 2 * caps > before.len(), divides, "{case}");
+        // The colour goes with each side.
+        let state = s.model.state();
+        for side in ["positive", "negative"] {
+            assert_eq!(state.body(reply[side]["body"].as_str().unwrap()).unwrap().body.color(), Some([0.2, 0.5, 0.8]), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_leaves_an_open_scans_own_openings_and_says_what_it_cannot_cap() {
+    // A box without its lid and without one wall, cut across the missing wall: one contour that
+    // starts and ends at the opening.
+    let facets: Vec<_> =
+        box_facets([0.; 3], [30., 20., 10.]).into_iter().filter(|f| !f.iter().all(|p| p[2] == 10.) && !f.iter().all(|p| p[0] == 30.)).collect();
+    let mut s = mesh_of_facets(&facets);
+    let before = open_edges(&facets_of(&s, "Mesh"));
+    let plane = json!({"origin": [0, 0, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane, "cap": true}));
+    assert_eq!((&reply["loops"], &reply["cap_triangles"]), (&json!(0), &json!(0)));
+    assert_eq!(reply["open"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!((&reply["open"][0]["closed"], &reply["open"][0]["reason"]), (&json!(false), &json!("chain")));
+    assert!(reply["warning"].as_str().unwrap().contains("ends at an opening of the mesh"), "{reply}");
+    let upper = open_edges(&facets_of(&s, reply["positive"]["body"].as_str().unwrap()));
+    // The lid's rim is as open as before, edge for edge.
+    let rim: Vec<_> = before.iter().filter(|(a, b)| f64::from_bits(a[2]) == 10. && f64::from_bits(b[2]) == 10.).collect();
+    assert_eq!(rim.len(), 3);
+    assert!(rim.iter().all(|edge| upper.contains(edge)));
+    // Cut the other way, below the opening's reach, an open tray still has one loop to fill.
+    let facets: Vec<_> = box_facets([0.; 3], [30., 20., 10.]).into_iter().filter(|f| !f.iter().all(|p| p[2] == 10.)).collect();
+    let mut s = mesh_of_facets(&facets);
+    let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane, "cap": true}));
+    assert_eq!(reply["loops"], 1);
+    let [upper, lower] = ["positive", "negative"].map(|side| facets_of(&s, reply[side]["body"].as_str().unwrap()));
+    assert!(open_edges(&lower).is_empty() && (volume_of(&lower) - 2400.0).abs() < 1e-3);
+    assert_eq!(open_edges(&upper).len(), 4, "the lid stays off");
+}
+
+#[test]
+fn a_cut_that_misses_the_mesh_changes_nothing() {
+    let mut s = subdivided_box();
+    let before = (s.doc.to_json(), s.can_undo());
+    // Past the box, and on its lid, which it only touches.
+    for z in [40.0, 12.0] {
+        let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let err = s.execute("mesh.cut", &json!({"body": "Mesh", "plane": plane})).unwrap_err().to_string();
+        assert!(err.contains("does not cut"), "{err}");
+    }
+    for (params, why) in [
+        (json!({"body": "Mesh"}), "plane"),
+        (json!({"body": "Mesh", "plane": "XY", "keep": "left"}), "keep"),
+        (json!({"body": "Mesh", "plane": "XY", "cap": "yes"}), "cap"),
+        (json!({"body": "Gone", "plane": "XY"}), "Gone"),
+        (json!({"body": "Mesh", "plane": {"origin": [0, 0, "nan"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}), ""),
+    ] {
+        let err = s.execute("mesh.cut", &params).unwrap_err().to_string();
+        assert!(err.contains(why), "{params}: {err}");
+    }
+    assert_eq!((s.doc.to_json(), s.can_undo()), before);
+}
+
+#[test]
+fn a_cut_follows_its_plane_and_keeps_the_side_asked_for() {
+    let mut s = subdivided_box();
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let heights = |s: &Session, name: &str| {
+        let z: Vec<f64> = facets_of(s, name).iter().flatten().map(|p| p.z).collect();
+        [z.iter().copied().fold(f64::MAX, f64::min), z.iter().copied().fold(f64::MIN, f64::max)]
+    };
+    let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane(4.0), "keep": "negative", "cap": true, "body_name": "Foot"}));
+    let feature = reply["feature"].clone();
+    assert_eq!(reply["created_bodies"], json!(["Foot"]));
+    assert!(reply.get("positive").is_none());
+    assert_eq!(heights(&s, "Foot"), [0.0, 4.0]);
+    let redefine = |s: &mut Session, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": "mesh.cut", "params": params}));
+    };
+    // The plane moved, then turned round: the side keeps its name.
+    redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "keep": "negative", "cap": true}));
+    assert_eq!(heights(&s, "Foot"), [0.0, 7.0]);
+    redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "flip": true, "keep": "negative", "cap": true}));
+    assert_eq!(heights(&s, "Foot"), [7.0, 12.0]);
+    redefine(&mut s, json!({"body": "Mesh", "plane": plane(7.0), "keep": "both", "cap": true}));
+    assert_eq!(heights(&s, "Foot"), [0.0, 7.0]);
+    assert_eq!(heights(&s, "Mesh Positive Side"), [7.0, 12.0]);
+    assert_eq!(heights(&s, "Mesh"), [0.0, 12.0]);
+}
+
+#[test]
+fn a_mesh_in_a_component_is_cut_where_the_plane_meets_it() {
+    let (mut s, body) = plate_scan("Scan");
+    run(&mut s, "occurrence.copy", json!({"component": "Scan", "translate": [0, 40, 7]}));
+    s.doc_mut().body_offsets.insert(body.clone(), solidcraft_doc::rigid(Vec3::new(7.0, 3.0, 2.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    let context = (s.active_component, s.active_occurrence_path.clone());
+    let owner = s.doc.model_body_component(s.model.state().body(&body).unwrap());
+    let second = s.world_state().unwrap().bodies.iter().find(|b| b.name != body).unwrap().name.clone();
+    // The first stands from z = 2 to 12, the second from 9 to 19; each is cut 3 mm above its foot.
+    run(&mut s, "construct.plane.offset", json!({"plane": "XY", "offset": 5, "name": "Level"}));
+    for (case, named, plane, z) in [
+        ("first", &body, json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 5.0),
+        ("first, by a construction plane", &body, json!("Level"), 5.0),
+        ("second", &second, json!({"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 12.0),
+    ] {
+        let reply = run(&mut s, "mesh.cut", json!({"body": named, "plane": plane, "keep": "negative", "cap": true}));
+        assert_eq!((s.active_component, s.active_occurrence_path.clone()), context, "{case}");
+        let lower = reply["negative"]["body"].as_str().unwrap();
+        assert_eq!(s.doc.model_body_component(s.model.state().body(lower).unwrap()), owner, "{case}");
+        for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+            let world = s.world_state().unwrap();
+            let mut boxes: Vec<_> = world.bodies.iter().filter(|b| b.definition_name() == lower).map(|b| b.mesh().bounds()).collect();
+            boxes.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+            // The other placement shows the same piece in its own place.
+            let foot = if case == "second" { z - 3.0 - 7.0 } else { z - 3.0 };
+            let at = boxes.iter().map(|b| [b.min.x, b.min.y, b.min.z, b.max.z]).collect::<Vec<_>>();
+            for (got, want) in at.iter().zip([[7.0, 3.0, foot, foot + 3.0], [7.0, 43.0, foot + 7.0, foot + 10.0]]) {
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{case}: {got:?} for {want:?}");
+            }
+            assert_eq!(at.len(), 2, "{case}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A plane that only the first placement reaches misses the second.
+    let low = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    assert!(s.execute("mesh.cut", &json!({"body": second, "plane": low})).is_err());
+}
+
+#[test]
+fn splitting_a_mesh_names_the_command_that_cuts_one() {
+    let mut s = subdivided_box();
+    let plane = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let err = s.execute("solid.split_body", &json!({"body": "Mesh", "plane": plane})).unwrap_err().to_string();
+    assert!(err.contains("mesh.cut"), "{err}");
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let err = s.execute("mesh.cut", &json!({"body": "Block", "plane": plane})).unwrap_err().to_string();
+    assert!(err.contains("`Block` is a solid body") && err.contains("solid.split_body"), "{err}");
+}

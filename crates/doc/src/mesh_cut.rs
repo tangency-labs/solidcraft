@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cad_geom::plane_geom::PlaneGeom as _;
 use cad_values::{Plane, Vec3};
 use solidcraft_kernel::{self as kernel, MeshCutOpen, MeshCutRim};
 
@@ -28,10 +29,21 @@ pub struct MeshCutReport {
     pub positive: Option<String>,
     /// The body of the other side, when kept.
     pub negative: Option<String>,
+    /// The way the plane faces, from the negative side to the positive one.
+    pub normal: Vec3,
     /// The contours of the cut.
     pub rims: Vec<MeshCutRim>,
     /// The triangles that fill the loops, each side's having the same ones.
     pub caps: Vec<[Vec3; 3]>,
+}
+
+impl MeshCutReport {
+    /// The middle of the cut's longest contour, where its direction is shown.
+    pub fn middle(&self) -> Option<Vec3> {
+        let points = &self.rims.iter().max_by_key(|rim| rim.points.len())?.points;
+        let bounds = points.iter().fold(None, |all: Option<(Vec3, Vec3)>, p| Some(all.map_or((*p, *p), |(lo, hi)| (lo.min(*p), hi.max(*p)))));
+        bounds.map(|(lo, hi)| (lo + hi) / 2.0)
+    }
 }
 
 /// The warning for contours left open where a cap was asked for: how many, and why.
@@ -141,7 +153,7 @@ pub(crate) fn evaluate(
             *point = crate::apply_point(offset, *point);
         }
     }
-    st.mesh_cuts.insert(f.id, Arc::new(MeshCutReport { source: body.to_string(), triangles, positive, negative, rims, caps }));
+    st.mesh_cuts.insert(f.id, Arc::new(MeshCutReport { source: body.to_string(), triangles, positive, negative, normal, rims, caps }));
     Ok(())
 }
 

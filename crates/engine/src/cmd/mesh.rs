@@ -1,18 +1,22 @@
 //! Imported mesh bodies: parametric reconstruction, and a stack of sections sketched through
 //! one.
 
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{FeatureKind, MeshConvertMethod};
+use solidcraft_doc::{FeatureKind, MeshConvertMethod, MeshCutKeep, PlaneRef};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
     CommandSpec,
-    features::{add_feature, check_expr},
+    features::{add_feature, add_feature_in, check_expr},
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshCutOpenContour, MeshCutParams, MeshCutPiece, MeshCutReason, MeshCutResult, MeshReduceParams, MeshReduceResult,
+    MeshSectionStackParams, MeshSectionStackResult, SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -21,6 +25,7 @@ use crate::{
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
+const MESH_CUT_CONTRACT: TypedContract<MeshCutParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
 
 /// Why the section at the stack's end has no slab, in a reply's `skipped`: every stack that
@@ -38,6 +43,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.cut", "Cut Mesh", crate::checked!("mesh.cut", cut)).begins_edit()
+        .icon("mesh_cut")
+        .enabled(not_in_sketch)
+        .contract(&MESH_CUT_CONTRACT)
+        .output(output_schema_for::<MeshCutResult>)
+        .params("body?: mesh body name (default: the selected mesh body); plane: as sketch.create's plane; flip?: bool (default false: the plane faces the other way); keep?: positive (the side the plane faces), negative or both (default), each a mesh body of its own; cap?: bool (default false: fill the closed loops of the cut, holes left open; a contour that can't be filled stays open and is listed in `open`); name?, body_name?, body_names?: cut a mesh body with a plane. The triangles the plane crosses are divided, all others and the mesh's own openings stay as they are, and so does the mesh body. A plane that misses the mesh is refused → positive?, negative?, source_triangles, loops, open?, cap_triangles"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -555,6 +566,170 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["original_triangles"] = original.into();
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
+    Ok(result)
+}
+
+/// Cut a mesh body with a plane. The feature goes into the mesh body's component, as a reduction does.
+fn cut(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mesh.cut";
+    let given = target(s, p, cmd)?;
+    let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    if !source.body.is_mesh() {
+        return Err(bad(cmd, format!("`{given}` is {}, not a mesh body: solid.split_body and surface.trim cut it", kind_of(source))));
+    }
+    let owner = s.doc.model_body_component(source);
+    if !s.doc.component_within(owner, s.active_component) {
+        let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+        return Err(bad(cmd, format!("activate component '{name}' first")));
+    }
+    if p.get("plane").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`plane` is required: the plane to cut with, as sketch.create takes it"));
+    }
+    let flag = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(_) => bool_(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    };
+    let (flip, cap) = (flag("flip")?, flag("cap")?);
+    let keep = match p.get("keep") {
+        None | Some(Value::Null) => MeshCutKeep::Both,
+        Some(v) => MeshCutKeep::deserialize(v).map_err(|_| bad(cmd, "`keep` must be positive, negative or both"))?,
+    };
+    // The other placement of the mesh body's component that `body` names, if it names one.
+    let placed = if given == body {
+        None
+    } else {
+        let frames = s.placed_document().body_frames_with_source(&state);
+        frames.into_iter().find(|(name, ..)| *name == given).map(|(_, _, _, path, _)| path)
+    };
+    // A lone kept negative side is the feature's second body: its name goes there.
+    let mut named = std::borrow::Cow::Borrowed(p);
+    if keep == MeshCutKeep::Negative {
+        let mut names = crate::params::string_list(cmd, p, "body_names")?;
+        if names.is_empty() {
+            names.extend(str_(p, "body_name").map(str::to_owned));
+        }
+        if !names.is_empty() {
+            names.insert(0, String::new());
+            let p = named.to_mut();
+            p["body_names"] = json!(names);
+            if let Some(o) = p.as_object_mut() {
+                o.remove("body_name");
+            }
+        }
+    }
+    let kind = |plane| FeatureKind::MeshCut { body: body.clone().into(), plane, flip, keep, cap };
+    let result = if owner == s.active_component && placed.is_none() {
+        let on_face = super::sketch::face::is_face(p);
+        let plane = super::sketch::plane_ref(s, p, cmd)?;
+        if on_face {
+            super::sketch::face::capture_positions(s, &plane)?;
+        }
+        add_feature_in(s, &named, kind(plane), !on_face)?
+    } else {
+        cut_there(s, p, &named, owner, placed, kind)?
+    };
+    cut_reply(s, result)
+}
+
+/// Adds the cut made by `kind` to component `owner`, not the active one, or cuts as the mesh stands
+/// in the placement `path`. `p` gives the plane where the active component has it.
+fn cut_there(
+    s: &mut Session,
+    p: &Value,
+    named: &Value,
+    owner: u64,
+    path: Option<Vec<u64>>,
+    kind: impl FnOnce(PlaneRef) -> FeatureKind,
+) -> Result<Value> {
+    let cmd = "mesh.cut";
+    let on_face = super::sketch::face::is_face(p);
+    let one_place = path.is_none();
+    // What the plane is given in: the active component, or the world.
+    let active = s.active_component_frame();
+    let from = if crate::frames::mapped() { active } else { solidcraft_doc::IDENTITY };
+    let given = if on_face { None } else { Some(super::sketch::plane_ref(s, p, cmd)?) };
+    // An origin plane is the active component's, and a construction plane follows its component as
+    // that is placed first: neither says where the plane is for another placement of the mesh.
+    let by_name = match &given {
+        Some(plane @ PlaneRef::Origin { .. }) => Some(plane),
+        Some(plane @ PlaneRef::Construction { .. }) if !one_place => Some(plane),
+        _ => None,
+    };
+    let resolved = match by_name {
+        Some(plane) => {
+            let vals = s.doc.evaluation_values();
+            let state = s.model.state();
+            let plane = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(state.as_ref())).map_err(|e| bad(cmd, e.to_string()))?;
+            Some(solidcraft_doc::map_plane(&active, &plane).ok_or_else(|| bad(cmd, "the active component's placement is singular"))?)
+        }
+        None => None,
+    };
+    let saved = (s.active_component, s.active_occurrence_path.take());
+    (s.active_component, s.active_occurrence_path) = (owner, path);
+    let result = (|| {
+        let to_owner = solidcraft_doc::mat_inverse(&s.active_component_frame())
+            .ok_or_else(|| bad(cmd, "the mesh body's component is in a singular frame, so it can't be cut there"))?;
+        let plane = match (given, resolved) {
+            (None, _) => {
+                let plane = super::sketch::plane_ref(s, p, cmd)?;
+                super::sketch::face::capture_positions(s, &plane)?;
+                plane
+            }
+            (Some(named), Some(world)) => {
+                let into_owner = solidcraft_doc::mat_mul(&to_owner, &active);
+                if solidcraft_doc::is_identity(&into_owner) {
+                    named
+                } else {
+                    PlaneRef::Custom {
+                        plane: solidcraft_doc::map_plane(&to_owner, &world).ok_or_else(|| bad(cmd, "the plane can't be placed there"))?,
+                    }
+                }
+            }
+            (Some(plane), None) => plane,
+        };
+        let mut kind = kind(plane);
+        if !on_face && resolved.is_none() {
+            let into_owner = solidcraft_doc::mat_mul(&to_owner, &from);
+            if !solidcraft_doc::is_identity(&into_owner) {
+                kind.transform_geometry(&into_owner);
+            }
+        }
+        add_feature_in(s, named, kind, false)
+    })();
+    (s.active_component, s.active_occurrence_path) = saved;
+    result
+}
+
+/// `mesh.cut`'s reply: the feature's, with what the cut found.
+fn cut_reply(s: &Session, mut result: Value) -> Result<Value> {
+    let cmd = "mesh.cut";
+    let state = s.model.state();
+    let feature = result["feature"].as_u64();
+    let report = feature.and_then(|id| state.mesh_cuts.get(&id)).ok_or_else(|| bad(cmd, "the cut made no mesh body"))?;
+    let piece = |name: &Option<String>| {
+        let name = name.as_ref()?;
+        let triangles = state.body(name)?.body.triangle_mesh()?.1.len();
+        Some(MeshCutPiece { body: name.clone(), triangles })
+    };
+    for (key, side) in [("positive", piece(&report.positive)), ("negative", piece(&report.negative))] {
+        if let Some(side) = side {
+            result[key] = json!(side);
+        }
+    }
+    let open: Vec<MeshCutOpenContour> = report
+        .rims
+        .iter()
+        .filter(|rim| rim.open.is_some() || !rim.closed)
+        .map(|rim| MeshCutOpenContour { closed: rim.closed, points: rim.points.len(), reason: rim.open.map(MeshCutReason::from) })
+        .collect();
+    result["source_triangles"] = report.triangles.into();
+    result["loops"] = report.rims.iter().filter(|rim| rim.closed).count().into();
+    result["cap_triangles"] = report.caps.len().into();
+    if !open.is_empty() {
+        result["open"] = json!(open);
+    }
     Ok(result)
 }
 
