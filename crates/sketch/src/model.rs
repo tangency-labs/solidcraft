@@ -1051,6 +1051,17 @@ pub struct Constraint {
     pub count: Option<u32>,
 }
 
+/// The most an arc's end may lie off the circle through its start for the arc still to be run
+/// through both its points, mm.
+const ARC_END_REACH: f64 = 0.1;
+
+/// The centre an arc from `a` to `b` round `c` is built about. A sketch whose constraints don't
+/// hold can keep `b` off the circle through `a`. The next curve starts at `b`, so the outline would
+/// be open there (#33175). A solved sketch holds the two radii equal and keeps its centre.
+fn center_through(c: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    cad_geom::sketch::arc_centre_through(c, (a, b), crate::CONSISTENT, ARC_END_REACH)
+}
+
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
 /// flag is off by default, so a sketch shows everything, with grid and snap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2761,6 +2772,7 @@ impl Sketch {
             CurveKind::Line { a, b } => Some(Seg2::Line { a: self.point(a)?, b: self.point(b)? }),
             CurveKind::Arc { c, a, b } => {
                 let (c, pa, pb) = (self.point(c)?, self.point(a)?, self.point(b)?);
+                let c = center_through(c, pa, pb);
                 let start = (pa - c).angle();
                 let mut sweep = (pb - c).angle() - start;
                 while sweep <= 1e-12 {

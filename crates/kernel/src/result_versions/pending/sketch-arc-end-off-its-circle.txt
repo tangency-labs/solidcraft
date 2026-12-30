@@ -1,0 +1,1 @@
+sketch: an arc whose end lies up to 0.1 mm off its circle runs through both its points, so the outline closes (#33175)
