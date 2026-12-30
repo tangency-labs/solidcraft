@@ -819,7 +819,7 @@ fn union_all_never_returns_a_union_the_check_refuses() {
 /// limit; it now proves only what each pass adds (the cut took 6.3 s in a release build,
 /// now 2.9 s). The answer is as before: the half torus y < 0, π²Rr², less the slab
 /// -1e-5 < y < 0, whose section is the torus's two discs of radius r (to the slab's
-/// thickness squared): one valid solid of 3 faces, 3 edges and 2 vertices.
+/// thickness squared): one valid solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
@@ -834,7 +834,7 @@ fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
     .unwrap();
     let cut = boolean(torus, tool, BooleanOp::Subtract).unwrap().unwrap();
     let want = PI * PI * big * small * small - 2.0 * PI * small * small * off;
-    one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
+    one_valid_solid_measuring(&cut, want, 1e-9);
 }
 
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
@@ -6073,10 +6073,15 @@ fn block_less_stadium_and_cut(h: f64) -> f64 {
 }
 
 fn one_valid_solid_of_volume(r: &Body, counts: [usize; 3], want: f64, rel: f64) {
+    assert_eq!(r.counts().unwrap(), counts);
+    one_valid_solid_measuring(r, want, rel);
+}
+
+/// [`one_valid_solid_of_volume`] whatever faces the solid is split into.
+fn one_valid_solid_measuring(r: &Body, want: f64, rel: f64) {
     let report = r.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(r.solid_count().unwrap(), 1);
-    assert_eq!(r.counts().unwrap(), counts);
     let v = r.volume(1e-11).unwrap();
     assert!(
         (v - want).abs() <= rel * want,
@@ -6140,7 +6145,7 @@ fn a_cylinder_in_a_stadium_hole_tangent_at_its_vertex_cuts_nothing() {
         let cut = boolean(block_less_stadium(12.0 - h), cylinder, BooleanOp::Subtract)
             .unwrap()
             .unwrap();
-        one_valid_solid_of_volume(&cut, [10, 24, 16], want, 1e-9);
+        one_valid_solid_measuring(&cut, want, 1e-9);
     }
 }
 

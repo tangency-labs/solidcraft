@@ -3343,8 +3343,9 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
-/// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
+/// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
+/// perimeter. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
@@ -3396,6 +3397,9 @@ fn measure_rows(
         let kept = measured_item_rows(app, host, &keep, items, *dual, true);
         measure_spacing_rows(app, host, sp, *dual);
         return kept;
+    }
+    if crate::dialogs::measured_circle(r).is_some() {
+        return measure_circle_rows(app, host, &keep, r, show, *dual);
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
@@ -3530,6 +3534,45 @@ fn measure_rows(
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
+/// A single circle's size: the lines any item has, its diameter and radius to choose, each with the
+/// Keep button of its value. The chosen one is drawn on the circle in the view; clicked again, it is put
+/// away. `measurement.add`'s parameters for the button pressed.
+fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, r: &Value, show: &mut Option<Shown>, dual: bool) -> Option<Value> {
+    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
+    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
+    let (lines, of): (Vec<_>, Vec<_>) = crate::quick_measure::item_values(app, &r["items"][0], dual).into_iter().unzip();
+    let rows = lines
+        .into_iter()
+        .zip(&of)
+        .enumerate()
+        .map(|(k, (line, value))| {
+            let choice = choices.get(k);
+            solidcraft_ui_intent::form::Readout {
+                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
+                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
+                selected: choice.map(|(_, which)| Some(*which) == current),
+                action: value.and_then(|_| keep.action(Some(0))),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let (mut chosen, mut hovered, mut acted) = (None, None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+        acted: &mut acted,
+    };
+    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
+    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
+        *show = (current != Some(*which)).then_some(*which);
+    }
+    keep.params((*of.get(acted?)?)?, Some(0))
+}
+
 /// Follow the distance actually shown, even when the previous choice is unavailable.
 fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
     let part = r.get("part_offsets")?;
@@ -3537,6 +3580,7 @@ fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
         Shown::Min => "delta",
         Shown::Max => "max_delta",
         Shown::Centre => "center_delta",
+        Shown::Diameter | Shown::Radius => return None,
     };
     Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
 }

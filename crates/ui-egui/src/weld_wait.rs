@@ -596,19 +596,15 @@ pub(crate) fn tick_save_all(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Whether the first command of the queue still waits: for its beads, or for what refuses every command meanwhile or
 /// was asked for before it (a file operation, a dialog's OK). A save waits for all that is [`still_comes`].
-pub(crate) fn holds(app: &SolveApp, ctx: &egui::Context) -> bool {
+pub(crate) fn holds(app: &SolveApp) -> bool {
     let Some((id, ..)) = app.deferred_queue.first().filter(|(id, ..)| waiting(app) || is_save(id)) else { return false };
-    let holds = app.weld_ahead.dragging()
+    app.weld_ahead.dragging()
         || app.applying.is_some()
         || app.saving.is_some()
         || app.file_picker.is_some()
         || app.file_load_holds()
         || crate::edit_in_place::saving_finish_host(app)
-        || if is_save(id) { still_comes(app) } else { needs_beads(app, id) };
-    if holds {
-        ctx.request_repaint_after(std::time::Duration::from_millis(60));
-    }
-    holds
+        || if is_save(id) { still_comes(app) } else { needs_beads(app, id) }
 }
 
 /// Nothing waits once the queue is empty.

@@ -13,8 +13,9 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
-//! frame stays shown until then ([`crate::joint_drag::Released`]).
+//! its box, which waits closed for the outcome (#29138), a feature's value changed on the model
+//! ([`crate::feature_dims`], #13480), and a part drag's release, whose last frame stays shown until
+//! then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
@@ -31,6 +32,9 @@
 use serde_json::Value;
 
 use crate::SolveApp;
+
+/// Sets a parameter or a feature's value.
+const CHANGE: &str = "parameters.change";
 
 /// The web app's worker that evaluates history commands ahead of the page
 /// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
@@ -823,7 +827,11 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let param_changes = (id == CHANGE).then(|| params.clone());
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        if let Some(params) = param_changes {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
         self.heavy_finished(serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,
@@ -832,13 +840,39 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Whether a changed value is still computing, or waits its turn.
+    fn change_is_on_its_way(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.command.0 == CHANGE) || self.deferred_queue.iter().any(|(id, _, _)| id == CHANGE)
+    }
+
+    /// Land the values changed and not in yet, with what was asked for before them, waiting for the
+    /// rest of their evaluation: a save writes the design with them, as it did when they computed
+    /// on the window thread. During a file operation, which refuses commands, they land after it.
+    pub(crate) fn land_changes(&mut self) {
+        while self.change_is_on_its_way() && !self.file_operation_runs() {
+            let ahead = (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len());
+            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some())) {
+                Some((_, true)) => return,
+                Some((serial, false)) => self.finish_heavy(serial),
+                None => _ = self.start_next_queued(),
+            }
+            if ahead == (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len()) {
+                return;
+            }
+        }
+    }
+
     /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
-    fn start_next_queued(&mut self, ctx: &egui::Context) -> bool {
+    fn start_next_queued(&mut self) -> bool {
         // One computed whole waits in the queue while it could not land; the others go past it.
         let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
         let Some(next) = next.filter(|_| self.deferred.is_none()) else { return false };
         // (the first one may wait for a weld's bead, and those behind it for their turn)
-        if crate::weld_wait::holds(self, ctx) {
+        if crate::weld_wait::holds(self) {
+            return false;
+        }
+        // A quick one would be refused during a file operation: it lands after.
+        if self.file_operation_runs() && self.deferred_queue.get(next).is_some_and(|(id, _, _)| id == CHANGE) {
             return false;
         }
         let (id, params, serial) = self.deferred_queue.remove(next);
@@ -882,8 +916,10 @@ impl SolveApp {
         crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
-        // written, and its part go back: it lands after, or before the save that follows.
-        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+        // written, and its part go back: it lands after, or before the save that follows. So does a
+        // changed value.
+        let waits = |job: &Deferred| job.command.0 == CHANGE || self.released.as_ref().is_some_and(|r| r.is(job.serial));
+        if self.deferred.as_ref().is_some_and(waits) && self.file_operation_runs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -977,7 +1013,7 @@ impl SolveApp {
         let since = crate::now_ms();
         let wait = self.apply_off_thread;
         let waiting = self.deferred_queue.len();
-        while self.start_next_queued(ctx)
+        while self.start_next_queued()
             && self.deferred_queue.first().is_some_and(|(id, _, _)| crate::paste_job::runs(id))
             && let Some(wait) = wait
         {
@@ -994,7 +1030,9 @@ impl SolveApp {
         // The queue goes on by itself, whether or not anything on screen moves
         // (#42177 review).
         if self.deferred.is_none() && self.deferred_queue.iter().any(|(id, _, _)| !self.whole_waits(id)) {
-            if !crate::weld_wait::holds(self, ctx) {
+            if crate::weld_wait::holds(self) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            } else {
                 ctx.request_repaint();
             }
         } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
