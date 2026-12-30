@@ -1,0 +1,1 @@
+blend: a small round or chamfer where a face turns away smoothly at the edge's end builds at full size, where "largest that fits" made a smaller one (#15388)
