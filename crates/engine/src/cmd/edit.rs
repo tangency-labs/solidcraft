@@ -287,6 +287,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          → document_id, revision (both as document.revision gives them, read in the same call), features: [what feature gives for each, plus component: \
          its component's id, 0 for the root], missing: [the ids that name no feature]",
     ),
+    CommandSpec::new("timeline.inspect_pick", "Inspect Pick at Checkpoint", crate::checked!("timeline.inspect_pick", super::pick_history::run))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&PICK_CONTRACT)
+        .output(output_schema_for::<crate::schema::edit::PickEvidence>)
+        .params(
+            "feature: id|name, index: zero-based pick, checkpoint: user checkpoint id, path?: occurrence ids from the root, \
+             outline?: include both input outlines → saved reference, source body and checkpoint point in world mm",
+        ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
@@ -402,6 +411,7 @@ const SUPPRESS_CONTRACT: TypedContract<TimelineSuppressParams> = TypedContract::
 const EDIT_CONTRACT: TypedContract<TimelineEditParams> = TypedContract::new();
 const CONVERT_BLEND_CONTRACT: TypedContract<ConvertBlendParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<TimelineInspectParams> = TypedContract::new();
+const PICK_CONTRACT: TypedContract<crate::schema::edit::InspectPickParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<TimelineGroupParams> = TypedContract::new();
 const UNGROUP_CONTRACT: TypedContract<TimelineUngroupParams> = TypedContract::new();
 const RENAME_GROUP_CONTRACT: TypedContract<TimelineRenameGroupParams> = TypedContract::new();
@@ -2943,6 +2953,40 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+/// Names a feature edit moves between its inputs (`d1` and `d2` swapped): every rule and
+/// expression that reads one follows it to the input it moved to, as a rename does (#44370).
+fn follow_moved_input_names(s: &mut Session, old: &[String], new: &[String]) -> Result<()> {
+    let sorted = |names: &[String]| {
+        let mut names = names.to_vec();
+        names.sort();
+        names
+    };
+    if old == new || sorted(old) != sorted(new) {
+        return Ok(());
+    }
+    // By way of spare names, so that no name is taken while another moves onto it.
+    let mut moved = Vec::new();
+    let mut spare = 0_usize;
+    for (from, to) in old.iter().zip(new).filter(|(from, to)| from != to && !from.is_empty()) {
+        let mut held = format!("moved_input_{spare}");
+        while s.doc.has_parameter(&held) {
+            spare += 1;
+            held = format!("moved_input_{spare}");
+        }
+        s.doc_mut().rename_param(from, &held)?;
+        super::parameters::rename_pending(s, &|key| (key == from).then_some(held.as_str()))?;
+        moved.push((held, to));
+    }
+    for (held, to) in moved {
+        if to.is_empty() {
+            continue;
+        }
+        s.doc_mut().rename_param(&held, to)?;
+        super::parameters::rename_pending(s, &|key| (key == held).then_some(to.as_str()))?;
+    }
+    Ok(())
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -2960,6 +3004,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
         }
     }
+    // Names the edit itself moves are followed before the feature is read, so its own expressions
+    // follow too. An edit that gives none keeps each name with its input (`matching_input_names`).
+    let f = match set.get("param_names").and_then(|names| serde_json::from_value::<Vec<String>>(names.clone()).ok()) {
+        Some(names) => {
+            follow_moved_input_names(s, &f.param_names, &names)?;
+            s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?
+        }
+        None => f,
+    };
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);

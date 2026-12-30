@@ -182,6 +182,7 @@ pub mod step_links;
 pub mod step_package;
 mod step_pmi;
 pub mod step_xml;
+pub mod step_xml_pmi;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.
