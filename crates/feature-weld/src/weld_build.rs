@@ -9366,11 +9366,19 @@ fn beside_opening(p: &Picked, q: [f64; 3], points: &[Vec3], parts: &[(&str, &Bod
     let places = |way: f64| (1..).map(move |k| picked + way * step * f64::from(k)).take_while(move |t| (0.0..=length).contains(t));
     // each way from the pick: the part the first stretch lies on, how near it starts and its middle
     let stretch = |way: f64| {
-        let mut ahead = places(way).skip_while(|&t| on(t).is_none());
-        let first = ahead.next()?;
-        let part = on(first)?;
-        let last = ahead.take_while(|&t| on(t) == Some(part)).last().unwrap_or(first);
-        Some((part, (first - picked).abs(), (first + last) / 2.0))
+        let mut ahead = places(way).peekable();
+        loop {
+            let first = ahead.find(|&t| on(t).is_some())?;
+            let part = on(first)?;
+            let mut last = None;
+            while let Some(t) = ahead.next_if(|&t| on(t) == Some(part)) {
+                last = Some(t);
+            }
+            // a touch at one place (an edge's end against a wall) is no support under it
+            if let Some(last) = last {
+                return Some((part, (first - picked).abs(), (first + last) / 2.0));
+            }
+        }
     };
     let (one, other) = (stretch(-1.0)?, stretch(1.0)?);
     let (_, _, middle) = if one.1 <= other.1 { one } else { other };

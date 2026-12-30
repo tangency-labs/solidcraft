@@ -11185,3 +11185,28 @@ fn a_fillet_picked_over_a_hole_in_its_joint_is_the_one_picked_beside_it_44344() 
         }
     }
 }
+
+/// #44344: a stiffener 2 mm above the floor of a U channel touches the channel's walls with one
+/// point at each end of its lower edge. Those are no stretches it stands on: the weld picked in
+/// the middle, where the half-millimetre places land on both ends, is the one picked off them.
+#[test]
+fn an_edge_touching_a_part_at_its_two_ends_is_read_where_it_is_picked_44344() {
+    let web = block([0.0, 40.0, 2.0], [120.0, 50.0, 52.0]);
+    let mut channel = block([-10.0, 0.0, -10.0], [130.0, 90.0, 50.0]);
+    let inside = block([0.0, -1.0, 0.0], [120.0, 91.0, 51.0]);
+    channel = solidcraft_kernel::boolean(&channel, &inside, BoolOp::Cut).unwrap().unwrap();
+    let picked = |x: f64| {
+        let p = [x, 40.0, 2.0];
+        let line = vec![edge_pick("web", web.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)];
+        let s = saved("fillet", &[("z", 6.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        build_weld(&s, &[("web", &web), ("channel", &channel)]).map(|got| (volume_of(&got.bodies), format!("{:?}", got.notices)))
+    };
+    let (middle, beside) = (picked(60.0), picked(57.3));
+    match (middle, beside) {
+        (Ok((a, told)), Ok((b, said))) => {
+            assert!((a - b).abs() < 1e-3, "{a}, not {b}");
+            assert_eq!(told, said);
+        }
+        (a, b) => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+    }
+}
