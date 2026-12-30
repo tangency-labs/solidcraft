@@ -163,7 +163,7 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
-pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
+pub use band_features::{lost_beside, with_bores_unread, with_features_kept, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,

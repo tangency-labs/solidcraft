@@ -1,0 +1,1 @@
+offset: a face moved beside a round at a wall's foot over a short floor keeps the pins and holes in that floor, without a ledge (#40807)
