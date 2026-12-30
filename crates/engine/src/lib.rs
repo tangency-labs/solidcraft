@@ -104,6 +104,7 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
+pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
@@ -2209,6 +2210,10 @@ pub struct Session {
     /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
+    /// Optional deadline bounding how long an import check wait may block a caller (such as a window
+    /// control request). `None` (the default for CLI / scripts / standalone sessions) waits until the
+    /// check finishes or is stopped.
+    import_check_wait_limit: Option<std::time::Duration>,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
     /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
     defer_edit_refresh: bool,
@@ -2227,6 +2232,8 @@ pub struct Session {
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
     joint_issues: Arc<JointIssues>,
+    /// Whether a solve has filled `joint_issues` since the design was opened: opening solves nothing.
+    joint_issues_known: bool,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
     /// their occurrences keep the parts where they are before it solves them (#26624).
     hold_after_body_move: std::collections::BTreeSet<u64>,
@@ -2286,6 +2293,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
+    /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
+    measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -3498,6 +3508,7 @@ impl Session {
             stamp_as: None,
             background_checks: false,
             answers_import_checks: true,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -3607,6 +3618,7 @@ impl Session {
             joints_settled: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             names_in_file: None,
@@ -3629,6 +3641,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -4938,7 +4951,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// or the clearance and interference checks and kept measurements. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -4952,6 +4965,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.measured_cache.lock() {
             cache.clear();
         }
         self.set_validation(validation);
@@ -5077,6 +5093,17 @@ impl Session {
     /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
+    }
+
+    /// Bound how long an insert or open may wait for SMLib's import check before returning while the
+    /// check continues in the background. `None` (the default) waits until finished or stopped.
+    pub fn set_import_check_wait_limit(&mut self, limit: Option<std::time::Duration>) {
+        self.import_check_wait_limit = limit;
+    }
+
+    /// Maximum wait configured by [`Session::set_import_check_wait_limit`], or `None` when unlimited.
+    pub fn import_check_wait_limit(&self) -> Option<std::time::Duration> {
+        self.import_check_wait_limit
     }
 
     /// Whether an insert or an open answers with what SMLib's check of its parts found
@@ -5629,6 +5656,17 @@ impl Session {
         &self.joint_issues
     }
 
+    /// [`Session::joint_issues`] to compare a change with: of a design just opened, whose joints nothing
+    /// has solved yet, they are read now, or a joint that was saved failing would pass for one the change
+    /// broke (#43993). Solves at most once, and never without joints.
+    pub(crate) fn joint_issues_before_a_change(&mut self) -> Arc<JointIssues> {
+        if !self.joint_issues_known && !self.doc.assembly.joints.is_empty() {
+            self.joint_issues = Arc::new(JointIssues::of(&solidcraft_doc::joints::solve(&self.doc, &self.model.state())));
+            self.joint_issues_known = true;
+        }
+        self.joint_issues.clone()
+    }
+
     /// The joints were just solved for this design and model and the design moved to the
     /// solution: the refresh after the command need not solve them again unless the model
     /// changes (see [`Session::solve_joints`]). `joint.reach` says so after its own solve, which
@@ -5656,6 +5694,7 @@ impl Session {
     /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
     pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
         self.joints_placed();
+        self.joint_issues_known = true;
         let issues = JointIssues::of(solved);
         if *self.joint_issues != issues {
             self.joint_issues = Arc::new(issues);
@@ -6058,15 +6097,15 @@ impl Session {
         if restored.is_empty() {
             return;
         }
+        let mut renamed = Vec::new();
         for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                if kept {
-                    feature.kept_names = names;
-                } else {
-                    feature.body_names = names;
-                }
+                let stored = if kept { &mut feature.kept_names } else { &mut feature.body_names };
+                renamed.extend(solidcraft_doc::measurements::renamed_in_place(id, stored, &names));
+                *stored = names;
             }
         }
+        self.doc_mut().rename_measured_bodies(&renamed);
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
         // the old fingerprints, so downstream features see the restored names immediately.
         self.refresh();
@@ -6251,8 +6290,11 @@ impl Session {
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
+        // A body back from a suppression whose name another one was given meanwhile has a new name.
+        let mut taken = Vec::new();
         for (id, names) in pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.body_names, &names));
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
@@ -6265,9 +6307,11 @@ impl Session {
         }
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.kept_names, &names));
                 f.kept_names = names;
             }
         }
+        doc.rename_measured_bodies(&taken);
         for (id, names) in split_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.split_names = names;
@@ -7310,6 +7354,18 @@ impl Session {
             }
             _ => None,
         };
+        // The joints that fail now, to compare with: an edit can take away what one holds (#43993).
+        let joints_before = matches!(
+            spec.id,
+            "timeline.edit"
+                | "timeline.redefine"
+                | "timeline.suppress"
+                | "timeline.reorder"
+                | "timeline.reorder_many"
+                | "timeline.move_many"
+                | "solid.convert_blend"
+        )
+        .then(|| self.joint_issues_before_a_change());
         // With the history rolled back the features after the marker are not built: a suppress
         // checks them on the whole history, as a delete does (#3471).
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
@@ -7765,6 +7821,9 @@ impl Session {
                 }
                 if let Some(warned) = warned_before {
                     cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
+                }
+                if let Some(before) = joints_before {
+                    cmd::add_failing_joints(&mut v, self, &before);
                 }
                 if outermost && live.is_none() && self.replacements == replacements {
                     let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
@@ -8272,6 +8331,7 @@ impl Session {
             stop: Default::default(),
             is_copy: false,
             answers_import_checks: true,
+            import_check_wait_limit: None,
             redo_watch: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -8301,6 +8361,7 @@ impl Session {
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             answers_import_checks: false,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -8415,6 +8476,7 @@ impl Session {
             joints_settled: self.joints_settled.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
+            joint_issues_known: self.joint_issues_known,
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
@@ -8439,6 +8501,7 @@ impl Session {
             clearance_cache: self.clearance_cache.clone(),
             cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
+            measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
@@ -8613,6 +8676,7 @@ impl Session {
             forms_prototype: None,
             background_checks: false,
             answers_import_checks: false,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -8725,6 +8789,7 @@ impl Session {
             joints_settled: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,
@@ -8747,6 +8812,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -9374,7 +9440,13 @@ impl Session {
     pub(crate) fn trim_undo_history_with(&mut self, max_steps: usize, max_superseded_bytes: usize, min_steps: usize) -> usize {
         let mut evict = self.undo.len().saturating_sub(max_steps);
         let remaining = &self.undo[evict..];
-        if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+        // Payloads are read from a design's features alone: of steps that share theirs, as those of a drag do,
+        // one is read for all.
+        let has_payload = |(i, step): (usize, &Snapshot)| {
+            let before = i.checked_sub(1).and_then(|i| remaining.get(i));
+            !before.is_some_and(|before| before.doc.features.shared_with(&step.doc.features)) && doc_has_import_payload(&step.doc)
+        };
+        if remaining.len() > min_steps && remaining.iter().enumerate().any(has_payload) {
             let mut seen_steps = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
             let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
@@ -9385,16 +9457,16 @@ impl Session {
             // none is hashed.
             let (mut counted, mut keys) = (Vec::new(), Vec::new());
             import_payload_keys(&self.doc, &mut counted);
-            // The design read last: a step that holds it again (steps that share one design, as
-            // those that only show or hide do) is not read again. Its keys are the ones counted.
-            let mut read_last = Arc::as_ptr(&self.doc);
+            // The features read last: a step that holds them again (steps that share one design, as
+            // those that only show or hide do, or its features) is not read again. Its keys are the ones counted.
+            let mut read_last = &self.doc.features;
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                let added = if std::ptr::eq(Arc::as_ptr(&step.doc), read_last) {
+                let added = if step.doc.features.shared_with(read_last) {
                     0
                 } else {
-                    read_last = Arc::as_ptr(&step.doc);
+                    read_last = &step.doc.features;
                     import_payload_keys(&step.doc, &mut keys);
                     if keys == counted {
                         0
@@ -9611,6 +9683,7 @@ impl Session {
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
+        self.joint_issues_known = computed.joint_issues_known;
         self.release_left();
         if !self.is_copy
             && let Ok(Some(prev)) = prev_world_cache.into_inner()
@@ -9985,7 +10058,7 @@ impl Session {
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
         let v = serde_json::to_value(items).unwrap_or(Value::Null);
-        cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+        cmd::measure_selections(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 
     /// Run a script: a JSON array of `{"command": id, "params": {...}}` (or an object with a
@@ -10647,6 +10720,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         browser_order,
         named_views,
         named_selections,
+        measurements,
         home_view,
         saved_sections,
         notes,
@@ -10730,6 +10804,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_order == b.browser_order
         && *named_views == b.named_views
         && *named_selections == b.named_selections
+        && *measurements == b.measurements
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes
