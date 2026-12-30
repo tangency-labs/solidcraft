@@ -1686,6 +1686,17 @@ impl Document {
             Some(saved) => self.attachment_face_indices(anchor, author, state, body, saved)?,
             None => self.anchored_face_indices(state, body, &anchor.target)?,
         };
+        // The attachment keeps its face. Where the point it was picked at lies on another
+        // feature's face now (a join that made one face of two parted again), it says so.
+        let moved_off = facing.and_then(|(_, at)| {
+            let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+            let other = crate::name_lookup::face_at_pick_instead(body, &indices, crate::apply_point(&to_body, at))?;
+            Some(crate::name_lookup::picked_on_another("face", &anchor.target.name, crate::naming::face_names(body).get(other)?))
+        });
+        let note = match (note, moved_off) {
+            (Some(note), Some(moved_off)) => Some(format!("{note}; {moved_off}")),
+            (note, moved_off) => note.or(moved_off),
+        };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
         let plane = self

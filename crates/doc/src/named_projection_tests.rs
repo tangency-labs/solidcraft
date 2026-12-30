@@ -1150,6 +1150,146 @@ fn a_projected_edge_keeps_its_curve_where_a_cut_put_a_vertex_on_it() {
     }
 }
 
+/// #44698: a 30 × 20 slab 3 high, its sides tapered by `T`, with a block of the same outline 21 high
+/// joined on top. At `T` = 0 each side of the block is in one plane with the slab's side under it,
+/// so the join makes one face of the two, named after the slab's (feature 2), and each upright
+/// corner is one edge 24 long. A sketch projects the front left corner edge picked on the block's
+/// part (`[0, 0, 12]`), the front face picked on the block's part too (`[15, 0, 12]`), and the back
+/// left corner edge picked on the slab's part (`[0, 20, 1.5]`). Another sketch is placed on the
+/// front face at `[15, 0, 12]`.
+///
+/// At `T` = 1° the slab's sides lean out and the block's stay upright: each side and each corner
+/// is two again. The names find the slab's pieces, and the links and the sketch plane keep them:
+/// the front left edge link keeps the slab's corner, from `z` = 0 to 3. The picks on the block's
+/// part lie on the block's pieces now, which no name of the slab's finds: its corner edge from
+/// `z` = 3 to 24 at `x` = `y` = 0, between its sides drawn by the lines `l1` and `l4`, and its
+/// front side, drawn by `l1` (feature 4). Each of those references says so. The pick on the slab's
+/// part still lies on the slab's piece: that one says nothing.
+#[test]
+fn a_reference_picked_on_a_join_an_edit_parts_again_says_where_its_pick_lies() {
+    let point = |id: &str, x: f64, y: f64| serde_json::json!({"fixed": false, "id": id, "pos": [x, y]});
+    let line = |id: &str, a: usize, b: usize| serde_json::json!({"a": a, "b": b, "construction": false, "id": id, "type": "line"});
+    let outline = |id: u64, name: &str, plane: serde_json::Value| {
+        serde_json::json!({
+            "id": id, "name": name, "type": "sketch", "plane": plane,
+            "sketch": {
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0., 0.]},
+                    point("p1", 0., 0.), point("p2", 30., 0.), point("p3", 30., 20.), point("p4", 0., 20.)
+                ],
+                "curves": [line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 4), line("l4", 4, 1)],
+                "constraints": [], "counters": {"k": 0, "l": 4, "p": 4}
+            }
+        })
+    };
+    let raised = serde_json::json!({"type": "custom", "plane": {"origin": [0., 0., 3.], "x_dir": [1., 0., 0.], "y_dir": [0., 1., 0.]}});
+    let doc = Document {
+        features: serde_json::from_value(serde_json::json!([
+            outline(1, "Base", serde_json::json!({"name": "XY", "type": "origin"})),
+            {
+                "id": 2, "name": "Slab", "type": "extrude", "body_names": ["Body1"], "operation": "new_body", "sketch": 1,
+                "extent": {"convention": "total_distance", "direction": "positive", "distance": "3", "taper": "T"},
+                "profiles": {"type": "all"}
+            },
+            outline(3, "Up", raised),
+            {
+                "id": 4, "name": "Block", "type": "extrude", "operation": "join", "sketch": 3,
+                "extent": {"convention": "total_distance", "direction": "positive", "distance": "21"},
+                "profiles": {"type": "all"}
+            },
+        ]))
+        .unwrap(),
+        params: vec![crate::Param { name: "T".into(), expr: "0 deg".into(), unit: "deg".into(), comment: String::new(), model: false }],
+        ..Document::default()
+    };
+    let mut doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let body = state.body("Body1").unwrap();
+
+    // The sketch beside the front face, and its links as Project makes them.
+    let side = Plane::new(Vec3::new(0., -5., 0.), Vec3::X, Vec3::Z).unwrap();
+    let (on_block, on_slab, front) = (Vec3::new(0., 0., 12.), Vec3::new(0., 20., 1.5), Vec3::new(15., 0., 12.));
+    let mut sketch = Sketch::default();
+    let mut links = Vec::new();
+    for source in [
+        LinkSource::Edge { body: "Body1".into(), at: on_block },
+        LinkSource::Edge { body: "Body1".into(), at: on_slab },
+        LinkSource::Face { body: "Body1".into(), at: front },
+    ] {
+        let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &state, &side, LinkKind::Project, &source).unwrap();
+        let edge_name = crate::project::resolved_edge_name(&state, &resolved);
+        let face_name = match (&resolved.source, resolved.face_index) {
+            (LinkSource::Face { at, .. }, Some(index)) => body.picked_face_name(index, *at),
+            (LinkSource::Face { at, .. }, None) => crate::naming::face_name_at_body(body, *at),
+            _ => None,
+        };
+        let link = sketch.add_link(LinkKind::Project, resolved.source.clone(), &resolved.geom).unwrap();
+        sketch.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
+        let held = sketch.links.iter_mut().find(|l| l.id == link).unwrap();
+        held.edge_name = edge_name;
+        held.face_name = face_name;
+        links.push(link);
+    }
+    let names: Vec<_> = sketch.links.iter().map(|l| (l.edge_name.clone(), l.face_name.clone())).collect();
+    assert_eq!(
+        names,
+        [
+            (Some("F2:side:l1|F2:side:l4".to_string()), None),
+            (Some("F2:side:l3|F2:side:l4".to_string()), None),
+            (None, Some("F2:side:l1".to_string()))
+        ],
+        "the join names each side after the slab's"
+    );
+    let beside = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: side }, sketch }, Some("Beside")).unwrap();
+
+    // The sketch on the front face, as Create Sketch puts it there.
+    let index = body.body.face_at_point(front).unwrap().unwrap();
+    let picked = body.body.face_plane(index).or_else(|| body.body.planar_face(index)).unwrap();
+    let anchor = doc.capture_face_anchor_at((&*state, front), body, index, &picked, &[], 0, &[]).unwrap();
+    let plane =
+        PlaneRef::Face { plane: picked, at: front, name: body.picked_face_name(index, front), anchor: Some(Box::new(anchor)), centred: false };
+    let on_face = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch: Sketch::default() }, Some("OnFace")).unwrap();
+
+    model.evaluate(&doc);
+    for id in [beside, on_face] {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+    }
+
+    doc.set_param("T", "1 deg", None, None).unwrap();
+    model.evaluate(&doc);
+    let said = |id: u64| {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        result.warning.clone().unwrap_or_default()
+    };
+    let beside_said = said(beside);
+    let edge = "projected edge `F2:side:l1|F2:side:l4` is no longer where it was picked: the point lies on edge \
+                `F4:side:l1|F4:side:l4` now; pick that edge again if it is the one meant";
+    let face = "projected face `F2:side:l1` is no longer where it was picked: the point lies on face `F4:side:l1` now; \
+                pick that face again if it is the one meant";
+    assert!(beside_said.contains(edge) && beside_said.contains(face), "{beside_said}");
+    assert!(!beside_said.contains("F2:side:l3|F2:side:l4"), "the pick on the slab's part is still on its piece: {beside_said}");
+    let on_face_said = said(on_face);
+    assert!(
+        on_face_said.contains(
+            "face `F2:side:l1` is no longer where it was picked: the point lies on face `F4:side:l1` now; pick that face again if it is the one meant"
+        ),
+        "{on_face_said}"
+    );
+
+    // The name still decides: the edge link keeps the slab's corner, 3 high.
+    let state = model.state();
+    let solved = state.sketches.iter().find(|s| s.feature == beside).unwrap();
+    let curves = solved.sketch.link_curves(&links[0]);
+    let [curve] = curves.as_slice() else { panic!("{curves:?}") };
+    let Some(LinkGeom::Line(a, b)) = solved.sketch.curve_link_geom(*curve) else { panic!("not a line") };
+    let (low, high) = (a.y.min(b.y), a.y.max(b.y));
+    assert!(low.abs() < 1e-6 && (high - 3.).abs() < 1e-6, "{a:?} {b:?}");
+}
+
 /// #22522: the pieces of a split edge are read as one curve only where they are one: end to end
 /// on the same line, circle or spline, in whatever order and direction the body lists them.
 #[test]

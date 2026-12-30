@@ -25,7 +25,8 @@ and follows it through every later feature. That covers a Cut's walls and floor
 (`F5:side:l1`, `F5:top`), a chamfer face (`F7:blend(…)`), each copy a pattern or mirror makes
 (`F4:top@F6.2`: the seed's face and the copy's number, which its place in the pattern keeps
 when a count changes), a side wall a Join merged from two
-features (named after the first, answering to the other), the pieces a later feature split
+features (named after the first, answering to the other; when an edit parts the two walls again,
+the sketch stays on the first's, and says so where it was placed on the other's), the pieces a later feature split
 a face into (all pieces of one name on one oriented plane are that face), the face Split Body
 cuts with a plane (`F4:section` on each part: a construction plane, a sketch line or a plane given
 outright, so a sketch on it follows the plane when a parameter moves it), and the faces of a

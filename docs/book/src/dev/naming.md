@@ -125,7 +125,13 @@ exactly one edge runs between them it is that edge, even after a split of one of
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
-and the sketch says so. When no edge has the name any more the link is lost and keeps its last
+and the sketch says so. An edge along faces a join merged from two features' coplanar faces is
+named after the first feature's faces. When an edit parts the faces again (a taper on one of
+them), the name finds the first feature's piece of the edge, and the link keeps it. Where the
+link's point lies on the other feature's piece then, the sketch says that the edge is no longer
+where it was picked and names the edge the point lies on. A projected face, and the face a
+sketch or a plane is placed on, do the same.
+When no edge has the name any more the link is lost and keeps its last
 geometry, as it does for a face: it does not take whichever edge is nearest now. The sketch then
 fails, naming every such link by its source and curves (`DocError::LostProjections`), never by
 the persistent name. `Model::failed_sketch_shown` builds it with those links marked lost, for
