@@ -40740,8 +40740,16 @@ fn extrude_to_next(
     Ok(out)
 }
 
+/// The flat faces of `body` that lie at a tool's start: those with a point inside them within `tol` of it
+/// (`dist_to_start` 0 there). A tool's start cap, or what a cut left of it.
+fn flat_faces_at_start(body: &Body, dist_to_start: &impl Fn(Vec3) -> f64, tol: f64) -> Vec<usize> {
+    let flat = |face: &usize| matches!(kernel::face_surface(body, *face), Some(kernel::FaceSurface::Plane { .. }));
+    (0..body.face_count()).filter(flat).filter(|face| body.point_inside_face(*face).is_ok_and(|p| dist_to_start(p) < tol)).collect()
+}
+
 /// Tools run through `target`, cut back to its surface: each tool less the body, keeping the
-/// piece(s) that touch the start (`dist_to_start` 0 there).
+/// piece(s) that touch the start (`dist_to_start` 0 there): a piece with some of the tool's start cap,
+/// or one that meets that cap along an edge or at a corner, where the body's surface runs through it.
 fn trim_to_body(
     tools: Vec<Traced>,
     target: &ModelBody,
@@ -40757,10 +40765,11 @@ fn trim_to_body(
         let lineages = crate::lineage::Lineage::lumps(&cut.body, cut.lineage.as_ref(), &lumps);
         for (lump, lineage) in lumps.into_iter().zip(lineages) {
             let tol = (lump.size() * 1e-4).max(1e-6);
-            let touches = lump
-                .mesh(&solidcraft_kernel::MeshTolerance::chord((lump.size() * 1e-2).max(1e-2)))
-                .map(|m| m.positions.iter().any(|q| dist_to_start(*q) < tol))
-                .unwrap_or(false);
+            let touches = !flat_faces_at_start(&lump, &dist_to_start, tol).is_empty() || {
+                let start = flat_faces_at_start(&t.body, &dist_to_start, tol);
+                let all: Vec<usize> = (0..lump.face_count()).collect();
+                !start.is_empty() && kernel::faces_closest(&t.body, &start, &lump, &all)?.is_some_and(|d| d.distance < tol)
+            };
             if touches {
                 out.push(Traced { body: lump, lineage, recipe: None });
             }
@@ -48884,6 +48893,30 @@ mod world_placement_cache_tests {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+
+    /// A tool cut back to a body keeps what touches its start (#42580). A cylinder of radius 10 lies along y
+    /// with its axis at the start, z = 0; the tool runs from there to z = 30 over y = 0 to 5. Over x = 0 to 10
+    /// what is left above the cylinder meets the start along the line x = 10 alone, and is kept:
+    /// 5 (10 · 30 - π 10² / 4) mm³. Over x = 0 to 9.9 it comes down to z = √(100 - 9.9²) = 1.41 and no
+    /// farther, and over x = 0 to 12 it stands on the start between 10 and 12.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_tool_cut_back_to_a_body_keeps_the_piece_that_meets_its_start_along_an_edge() {
+        let round = kernel::cylinder(Vec3::new(0.0, -20.0, 0.0), Vec3::Y, 10.0, 40.0).unwrap();
+        let target = ModelBody::new("Round".into(), round, 1);
+        let trimmed = |x: f64| {
+            let tool = Traced { body: kernel::box_solid(Vec3::ZERO, Vec3::new(x, 5.0, 30.0)).unwrap(), lineage: None, recipe: None };
+            trim_to_body(vec![tool], &target, |q| q.z.abs(), ModelBody::traced)
+        };
+        let quarter = std::f64::consts::PI * 100.0 / 4.0;
+        for (x, area) in [(10.0, 300.0 - quarter), (12.0, 360.0 - quarter)] {
+            let kept = trimmed(x).unwrap();
+            assert_eq!(kept.len(), 1, "x {x}");
+            let volume = kernel::measure(&kept[0].body).unwrap().volume;
+            assert!((volume - 5.0 * area).abs() < 1e-6 * volume, "x {x}: {volume}, by hand {}", 5.0 * area);
+        }
+        assert!(trimmed(9.9).is_err_and(|e| e.to_string().contains("nothing lies between the profile and the To object")));
+    }
 
     /// The top face of a box with one rounded top edge chains to the round and on to the side
     /// it rolls into; the other sides meet at sharp edges and stay out.
