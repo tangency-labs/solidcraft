@@ -17280,6 +17280,20 @@ fn combine_keep_tools_and_new_component() {
     assert!(rel(solidcraft_kernel::measure(&a.body).unwrap().volume, 4000.0) < 1e-9);
 }
 
+/// A cut that splits the target leaves pieces of one result: New Component takes them all.
+#[test]
+fn combine_new_component_takes_every_piece_of_the_target() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [10, -5, -5], "length": 5, "width": 30, "height": 30, "body_name": "Saw"}));
+    let r = run(&mut s, "solid.combine", json!({"target": "A", "tools": ["Saw"], "operation": "cut", "new_component": true}));
+    let comp = r["component"].as_u64().unwrap_or(0);
+    assert!(comp > 0, "{r}");
+    let st = s.model.state();
+    let pieces: Vec<_> = st.bodies.iter().map(|b| (b.name.as_str(), s.doc.body_component(&b.name, b.feature))).collect();
+    assert_eq!(pieces, [("A", comp), ("A (1)", comp)], "{r}");
+}
+
 /// A Combine cut with an offset grows the tool before it cuts (#3774): a 10 mm cube inside a
 /// 40 × 40 × 20 block, offset `gap`, cuts the cube (10 + 2 gap)³ out of the block's 32000 mm³ and
 /// leaves the tool as it is. The offset follows its parameter.

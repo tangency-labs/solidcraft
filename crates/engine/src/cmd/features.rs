@@ -5779,7 +5779,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));
         let c = s.execute("component.create", &json!({"name": name, "activate": false}))?;
-        super::component::transfer_constructor_result(s, &json!({"bodies": [target], "component": c["component"]}))?;
+        // Every piece of it: a cut may leave the target in several bodies.
+        let mut bodies = vec![json!(target)];
+        bodies.extend(out["created_bodies"].as_array().into_iter().flatten().cloned());
+        super::component::transfer_constructor_result(s, &json!({"bodies": bodies, "component": c["component"]}))?;
         out["component"] = c["component"].clone();
     }
     Ok(out)
