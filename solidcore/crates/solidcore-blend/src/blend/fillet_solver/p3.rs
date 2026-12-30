@@ -197,7 +197,8 @@ fn tsect_guess(
 }
 
 /// `domain` of `surface`, the base surface of the solver's side `side`, held to the edge's fan
-/// where that side is rolled onto an edge; `None` where that changes nothing.
+/// where that side is rolled onto an edge: past the fan the ball rests on no edge. `None` where
+/// nothing of `domain` lies within the fan.
 ///
 /// Not upstream (SolidCraft #43469): a trace's domains are extended past the faces, and past the
 /// fan of an edge too. Another section lies there, with the ball on the far side of the edge. The
@@ -214,7 +215,7 @@ fn domain_within_fan(
     domain: &Extent2d,
 ) -> Result<Option<Extent2d>> {
     let Some(rolled) = solver.rolled_edges.get(side).copied().flatten() else {
-        return Ok(None);
+        return Ok(Some(*domain));
     };
     let own = surface.natural_uv_domain_with_nurb(k)?;
     let mut held = *domain;
@@ -228,7 +229,7 @@ fn domain_within_fan(
             held.max.y = held.max.y.min(own.max.y);
         }
     }
-    Ok((held != *domain && !held.has_negative_area()).then_some(held))
+    Ok((!held.has_negative_area()).then_some(held))
 }
 
 /// `sm_FindFilletTsectPnt(pFilSolver, cpSurf1, cpSurf2, rPntToDrop, rTraceDir,
@@ -237,7 +238,7 @@ fn domain_within_fan(
 /// points whose offset point lies on the plane through `pnt_to_drop` normal to `trace_dir`
 /// (`PointOnPlaneSolve`, given the target `brep` holding the solver's edge uses) and stores
 /// `trace_dir` as the curve derivative of `new_tsect`. On an edge the section is looked for within
-/// the edge's fan first ([`domain_within_fan`]).
+/// the edge's fan ([`domain_within_fan`]).
 ///
 /// # Errors
 ///
@@ -279,7 +280,7 @@ pub fn find_fillet_tsect_pnt(
 pub fn find_fillet_tsect_pnt_in(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    mut brep: Option<&mut Brep>,
+    brep: Option<&mut Brep>,
     surf1: &Surface,
     surf2: &Surface,
     pnt_to_drop: Point3,
@@ -330,33 +331,20 @@ pub fn find_fillet_tsect_pnt_in(
     // (virtual: the solver's override, the base's in unit blend.fillet_solver_p2)
     let fan1 = domain_within_fan(ops.solver(), k, 0, surf1, &domain1)?;
     let fan2 = domain_within_fan(ops.solver(), k, 1, surf2, &domain2)?;
-    let mut found_solution = false;
-    if fan1.is_some() || fan2.is_some() {
-        found_solution = ops.point_on_plane_solve(
-            k,
-            brep.as_deref_mut(),
-            pnt_to_drop,
-            trace_dir,
-            &fan1.unwrap_or(domain1),
-            &fan2.unwrap_or(domain2),
-            uv1,
-            uv2,
-            new_tsect,
-        )?;
-    }
-    if !found_solution {
-        found_solution = ops.point_on_plane_solve(
+    let found_solution = match (fan1, fan2) {
+        (Some(fan1), Some(fan2)) => ops.point_on_plane_solve(
             k,
             brep,
             pnt_to_drop,
             trace_dir,
-            &domain1,
-            &domain2,
+            &fan1,
+            &fan2,
             uv1,
             uv2,
             new_tsect,
-        )?;
-    }
+        )?,
+        _ => false,
+    };
     if !found_solution {
         return Err(
             SolidError::blend_solver(OP_F, SolverFailure::CrossSectionNotFound)
