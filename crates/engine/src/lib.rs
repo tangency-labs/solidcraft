@@ -6965,7 +6965,7 @@ impl Session {
         let keep = unsolvable == Unsolvable::Keep;
         let mut kept = std::collections::BTreeSet::new();
         let mut kept_why = Vec::new();
-        let mut flipped_any = false;
+        let mut accepted_flips = std::collections::BTreeSet::new();
         for r in &self.model.results {
             // A value a 3D dimension or point of this sketch cannot take (#10608) is refused like
             // one that conflicts; an error from upstream is not the edit's to refuse.
@@ -7055,6 +7055,12 @@ impl Session {
                     Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
                     Ok(_) => {}
                 }
+                // Expression-placed points can move across a side without changing driving
+                // dimension values. Accept the flip here too when the user opted in.
+                if allow_flip && r.error.is_none() && k.report.ok() && !k.report.folded.is_empty() {
+                    accepted_flips.insert(r.id);
+                    continue;
+                }
                 let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
@@ -7062,7 +7068,7 @@ impl Session {
                 // When the user explicitly opted into flipping constraints, accept a solve whose
                 // only issue is flipped orientations; genuine conflicts remain refused.
                 if allow_flip && k.report.ok() && !k.report.folded.is_empty() {
-                    flipped_any = true;
+                    accepted_flips.insert(r.id);
                 } else {
                     // A configuration is switched to anyway (#28994): the sketch keeps the shape it
                     // had, since a sketch that didn't solve is never stored as solved
@@ -7102,7 +7108,7 @@ impl Session {
         self.kept_sketches = kept_why;
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let mut refreshed_before = Arc::as_ptr(&self.doc) as usize;
-        let adopted = self.model.edited_sketches_with_flips(&self.doc, allow_flip).any(|s| !kept.contains(&s.feature));
+        let adopted = self.model.edited_sketches_with_flips(&self.doc, &accepted_flips).any(|s| !kept.contains(&s.feature));
         let mut solved = solved;
         if adopted {
             if let Ok(mut index) = self.placement_index_cache.lock() {
@@ -7111,8 +7117,8 @@ impl Session {
             self.forget_consumed_sketches();
             self.forget_hardware_holes();
             self.forget_dirty_answer();
-            self.model.adopt_solved_sketches_shared_except_with_flips(&mut self.doc, &kept, allow_flip);
-            if flipped_any {
+            self.model.adopt_solved_sketches_shared_except_with_flips(&mut self.doc, &kept, &accepted_flips);
+            if !accepted_flips.is_empty() {
                 // Re-evaluate once from the newly adopted flipped positions so `report.folded`
                 // and its feature warning clear cleanly and path texts relay on the new geometry.
                 refreshed_before = Arc::as_ptr(&self.doc) as usize;

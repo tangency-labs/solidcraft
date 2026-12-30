@@ -4249,4 +4249,39 @@ fn parameters_change_allow_flip_adopts_flipped_sketch_cleanly_and_undoes() {
     assert_eq!(undo_after, undo_before + 1);
     run(&mut s, "edit.undo", json!({}));
     assert!(top_triangle_turn(&s), "undo must restore unflipped top triangle");
+
+    // Delete form ignores unrelated keys including malformed `allow_flip`.
+    run(&mut s, "parameters.add", json!({"name": "spare_flip_test", "expression": "1 mm"}));
+    run(&mut s, "parameters.change", json!({"delete": "spare_flip_test", "allow_flip": "yes"}));
+
+    // Driven dimensions ignore `allow_flip` per schema contract.
+    run(&mut s, "sketch.dimension", json!({"entities": ["a", "f"], "driven": true, "allow_flip": "yes"}));
+}
+
+/// Moving a fixed point placed by an expression across a line's side is refused without
+/// `allow_flip` and accepted + cleanly stored with `allow_flip: true`.
+#[test]
+fn parameters_change_allow_flip_covers_expression_placed_point() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    // Line `base` pivots about the origin with length 20 (1 DOF); `p` is fixed at `[0, h]`.
+    // `PointLineDistance(p, base) = 10` locks `base` horizontal (not redundant) with `p` above it.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["base"]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "base.start", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["base"], "type": "length", "value": 20}));
+    let p = run(&mut s, "sketch.point", json!({"point": ["0", "h"], "fixed": true}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities": [p, "base"], "type": "distance", "value": 10}));
+
+    // Moving `h` from 10 mm to -10 mm flips `p` to the other side of `base`: refused by default.
+    let err = s.execute("parameters.change", &json!({"name": "h", "expression": "-10 mm"})).unwrap_err().to_string();
+    assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
+    assert!((pt(&s, &p).y - 10.0).abs() < 1e-6);
+
+    // With `allow_flip: true`, the flip is accepted, stored cleanly, and leaves no warning.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "-10 mm", "allow_flip": true}));
+    assert!((pt(&s, &p).y + 10.0).abs() < 1e-6, "p should flip to y=-10, got {:?}", pt(&s, &p));
+    let sketch_id = s.active_sketch.unwrap();
+    let result = s.model.results.iter().find(|r| r.id == sketch_id).unwrap();
+    assert!(result.warning.is_none(), "adopted flipped sketch must have no warning: {:?}", result.warning);
+    assert!(result.state.sketch(sketch_id).unwrap().report.keeps_orientation());
 }

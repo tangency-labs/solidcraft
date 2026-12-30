@@ -104,6 +104,7 @@ fn places(amount: f64) -> usize {
 /// the session, so nothing reaches the design.
 struct Existing {
     doc: Arc<solidcraft_engine::doc::Document>,
+    sketch_id: Option<u64>,
     param: String,
     expr: String,
     /// The parameter rows' changes it was worked out with (see [`parameter_changes`]).
@@ -187,6 +188,7 @@ pub(super) fn forget() {
 /// the value is refused, and why the rows' changes are.
 fn existing(
     app: &SolveApp,
+    sketch_id: Option<u64>,
     param: &str,
     expr: &str,
     changes: &Changes,
@@ -195,7 +197,12 @@ fn existing(
     EXISTING.with(|cell| {
         let mut cell = cell.borrow_mut();
         let current = cell.as_ref().is_some_and(|x| {
-            Arc::ptr_eq(&x.doc, &app.session.doc) && x.param == param && x.expr == expr && &x.changes == changes && x.allow_flip == allow_flip
+            Arc::ptr_eq(&x.doc, &app.session.doc)
+                && x.sketch_id == sketch_id
+                && x.param == param
+                && x.expr == expr
+                && &x.changes == changes
+                && x.allow_flip == allow_flip
         });
         if !current {
             let expression = crate::length_input::expression(&app.session.doc, expr, kind(&app.session.doc, param));
@@ -217,17 +224,16 @@ fn existing(
                         params["allow_flip"] = json!(true);
                     }
                     match scratch.execute("parameters.change", &params) {
-                        Ok(_) => (
-                            app.session.active_sketch.and_then(|id| scratch.world_state().ok()?.sketches.iter().find(|s| s.feature == id).cloned()),
-                            None,
-                            None,
-                        ),
+                        Ok(_) => {
+                            (sketch_id.and_then(|id| scratch.world_state().ok()?.sketches.iter().find(|s| s.feature == id).cloned()), None, None)
+                        }
                         Err(e) => (None, Some(shown_error("parameters.change", &e.to_string())), None),
                     }
                 }
             };
             *cell = Some(Existing {
                 doc: app.session.doc.clone(),
+                sketch_id,
                 param: param.to_string(),
                 expr: expr.to_string(),
                 changes: changes.clone(),
@@ -243,26 +249,27 @@ fn existing(
 
 /// Draw what the open window's value moves in the sketch, in the preview colour, over the sketch
 /// as it is. A value OK would refuse shows nothing. Also paints the flipped preview when the
-/// inline box has opted into flipping constraints for an existing dimension.
+/// inline box has opted into flipping constraints for an existing dimension (including finished
+/// sketches edited from the model view).
 pub(super) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some((param, (expr, changes), allow_flip, draft)) = EDIT.with(|edit| {
+    let Some((sketch, param, (expr, changes), allow_flip, draft)) = EDIT.with(|edit| {
         let edit = edit.borrow();
         let e = edit.as_ref()?;
         let allow_flip = e.allow_flip();
         if !shows_window(app, e) && !(e.draft.is_none() && allow_flip) {
             return None;
         }
+        let sketch = e.sketch.or(app.session.active_sketch)?;
         let draft = e.draft.as_ref().map(|d| (d.sketch, d.preview.clone(), d.error.is_some()));
         let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
-        Some((e.param.clone(), (e.expr.clone(), changes), allow_flip, draft))
+        Some((sketch, e.param.clone(), (e.expr.clone(), changes), allow_flip, draft))
     }) else {
         return;
     };
-    let Some(sketch) = app.session.active_sketch else { return };
     let after = match draft {
         Some((id, preview, false)) => preview.sketches.iter().find(|s| s.feature == id).cloned(),
         Some((_, _, true)) => None,
-        None => existing(app, &param, &expr, &changes, allow_flip).0,
+        None => existing(app, Some(sketch), &param, &expr, &changes, allow_flip).0,
     };
     let state = app.session.world_state().ok();
     let changes = after.and_then(|after| crate::preview::sketch_changes(state.as_ref().and_then(|state| state.sketch(sketch)), &after));
@@ -321,7 +328,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
         Some(draft) => (kind(&draft.preview_doc, &e.param), draft.error.clone(), None),
         None => {
             let changes = parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params).unwrap_or_default();
-            let (_, error, row_error) = existing(app, &e.param, &e.expr, &changes, e.allow_flip());
+            let (_, error, row_error) = existing(app, e.sketch.or(app.session.active_sketch), &e.param, &e.expr, &changes, e.allow_flip());
             (kind(&app.session.doc, &e.param), error, row_error)
         }
     };
@@ -473,7 +480,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 }
                 super::taper_hint(ui, app, e);
                 let flip_msg = e.flip.as_ref().map(super::flip_warning_text);
-                if let Some(error) = e.create_variable.as_ref().map(|offer| offer.error.as_str()).or(flip_msg.as_deref()).or(error.as_deref()) {
+                if let Some(error) = e.create_variable.as_ref().map(|offer| offer.error.as_str()).or(error.as_deref()).or(flip_msg.as_deref()) {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                 }
                 let create = super::create_variable_button(ui, e.create_variable.as_ref());

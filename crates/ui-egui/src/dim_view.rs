@@ -1941,14 +1941,20 @@ fn sync_draft_flip(e: &mut Edit) {
 }
 
 /// Clear any active flip opt-in and restore the pre-flip draft preview if one was saved.
+/// Invalidates `checked_expr` so replacing an expression with identical text still re-evaluates
+/// and restores the flip warning/offer on the next frame.
 fn clear_flip(e: &mut Edit) {
     e.flip = None;
     if let Some(draft) = e.draft.as_mut() {
+        let was_allowed = draft.allow_flip;
         draft.allow_flip = false;
         if let Some((preview, preview_doc)) = draft.unflipped_preview.take() {
             draft.preview = preview;
             draft.preview_doc = preview_doc;
             draft.solve = next_solve();
+            draft.checked_expr.clear();
+        } else if was_allowed {
+            draft.checked_expr.clear();
         }
     }
 }
@@ -2952,6 +2958,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             keep
         });
         if model {
+            window::paint(app, painter, proj);
             edit_box(app, ui.ctx());
         }
         return;
@@ -3365,6 +3372,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     let after: String = edit.expr.chars().skip(end).collect();
     edit.expr = format!("{before}{name}{after}");
     edit.create_variable = None;
+    clear_flip(edit);
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
@@ -3817,8 +3825,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         .create_variable
                         .as_ref()
                         .map(|offer| offer.error.as_str())
-                        .or(flip_msg.as_deref())
                         .or_else(|| e.draft.as_ref().and_then(|d| d.error.as_deref()))
+                        .or(flip_msg.as_deref())
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
@@ -5757,9 +5765,16 @@ mod tests {
         place_ninth.then(|| h.app.run("sketch.dimension", json!({"entities": ["c", "f"]})).unwrap()["param"].as_str().unwrap().to_string())
     }
 
-    fn linkage_top_turn(sk: &solidcraft_engine::sketch::Sketch) -> bool {
-        let p = |id: &str| sk.points[sk.resolve_point(id).unwrap()].pos;
-        (p("e") - p("d")).cross(p("f") - p("d")) > 0.0
+    /// Whether `sk` has flipped any constraint orientation relative to the unflipped baseline `before`,
+    /// delegated to the sketch solver's own orientation check (no geometric math in the UI crate).
+    fn sketch_flipped(sk: &solidcraft_engine::sketch::Sketch, before: &solidcraft_engine::sketch::Sketch) -> bool {
+        let mut probe = before.clone();
+        for p in &mut probe.points {
+            if let Some(i) = sk.resolve_point(&p.id) {
+                p.pos = sk.points[i].pos;
+            }
+        }
+        !solidcraft_engine::sketch::flips_from_stored(&probe, before).is_empty()
     }
 
     #[test]
@@ -5770,10 +5785,10 @@ mod tests {
             let mut h = crate::scenario::Harness::new();
             h.app.preferences.dimension_input = if use_window { crate::prefs::DimensionInput::Window } else { crate::prefs::DimensionInput::View };
             setup_linkage_flip(&mut h, false);
-            let sk0 = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-            let c_pos = sk0.points[sk0.resolve_point("c").unwrap()].pos;
-            let f_pos = sk0.points[sk0.resolve_point("f").unwrap()].pos;
-            assert!(linkage_top_turn(sk0), "top triangle starts unflipped");
+            let before = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+            let c_pos = before.points[before.resolve_point("c").unwrap()].pos;
+            let f_pos = before.points[before.resolve_point("f").unwrap()].pos;
+            assert!(!sketch_flipped(&before, &before), "top triangle starts unflipped");
             h.call("ui.view", json!({"view": "top"}));
 
             // Place the 9th aligned dimension between c and f with FLIP_CF (flips top triangle d-e-f).
@@ -5797,14 +5812,14 @@ mod tests {
             let flipped_offer = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).expect("offer stays visible");
             assert!(flipped_offer.allowed, "flag is set after clicking Flip constraints");
             assert!(flip_warning_text(&flipped_offer).contains(&flipped_offer.constraints));
-            let preview_turn = EDIT
+            let preview_flipped = EDIT
                 .with(|e| {
                     let e = e.borrow();
                     let d = e.as_ref()?.draft.as_ref()?;
-                    Some(linkage_top_turn(&d.preview.sketch(d.sketch)?.sketch))
+                    Some(sketch_flipped(&d.preview.sketch(d.sketch)?.sketch, &before))
                 })
                 .expect("flipped draft preview");
-            assert!(!preview_turn, "preview should show flipped top triangle");
+            assert!(preview_flipped, "preview should show flipped top triangle");
 
             // Clicking "Revert flip" clears the flag, reverts preview, and keeps editor open.
             h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
@@ -5812,14 +5827,14 @@ mod tests {
             assert!(editing(), "clicking Revert flip must NOT complete dimension input (use_window={use_window})");
             let reverted = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).expect("offer stays visible after revert");
             assert!(!reverted.allowed, "Revert flip must clear the flag");
-            let reverted_turn = EDIT
+            let reverted_flipped = EDIT
                 .with(|e| {
                     let e = e.borrow();
                     let d = e.as_ref()?.draft.as_ref()?;
-                    Some(linkage_top_turn(&d.preview.sketch(d.sketch)?.sketch))
+                    Some(sketch_flipped(&d.preview.sketch(d.sketch)?.sketch, &before))
                 })
                 .expect("reverted draft preview");
-            assert!(reverted_turn, "reverted preview should restore unflipped top triangle");
+            assert!(!reverted_flipped, "reverted preview should restore unflipped top triangle");
 
             // Pressing Enter while reverted is still refused and keeps the editor open.
             h.step(&json!({"key": "Enter"})).unwrap();
@@ -5834,7 +5849,7 @@ mod tests {
             h.settle();
             assert!(!editing(), "Enter after Flip constraints must complete input: {:?}", h.app.status);
             let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-            assert!(!linkage_top_turn(sk), "committed top triangle should be flipped");
+            assert!(sketch_flipped(sk, &before), "committed top triangle should be flipped");
             cancel();
         }
     }
@@ -5850,6 +5865,7 @@ mod tests {
             let mut h = crate::scenario::Harness::new();
             h.app.preferences.dimension_input = if use_window { crate::prefs::DimensionInput::Window } else { crate::prefs::DimensionInput::View };
             let param = setup_linkage_flip(&mut h, true).unwrap();
+            let before = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
             h.call("ui.view", json!({"view": "top"}));
 
             // Open the existing c-f dimension for editing and type FLIP_CF (flips top triangle d-e-f).
@@ -5891,7 +5907,7 @@ mod tests {
             h.settle();
             assert!(!editing(), "Enter after Flip constraints must commit: {:?}", h.app.status);
             let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-            assert!(!linkage_top_turn(sk), "committed top triangle should be flipped");
+            assert!(sketch_flipped(sk, &before), "committed top triangle should be flipped");
             cancel();
         }
     }

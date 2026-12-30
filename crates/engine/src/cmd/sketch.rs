@@ -6495,10 +6495,14 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`half_axes` must be true or false")),
     };
-    let allow_flip = match p.get("allow_flip") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad(cmd, "`allow_flip` must be true or false")),
+    let allow_flip = if driven {
+        false
+    } else {
+        match p.get("allow_flip") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad(cmd, "`allow_flip` must be true or false")),
+        }
     };
     let mut axis = None;
     let mut scaled = None;
