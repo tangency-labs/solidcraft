@@ -918,9 +918,10 @@ fn add_step_bytes(
     if solidcraft_io::step_xml::is_xml(bytes) {
         return step_xml::add(s, path, name, options, bytes, profiled);
     }
-    let mut not_rebuilt = None;
+    let (mut not_rebuilt, mut sketches) = (None, None);
     if options.history && solidcraft_io::is_freecad_path(path) {
-        match solidcraft_io::native_cad_design(bytes, path) {
+        let mut history = solidcraft_io::native_cad_history(bytes, path);
+        match history.design(bytes, path) {
             // Inserting the rebuilt design can still fail: the target design may be at its
             // feature limit, or a rebuilt feature may not build beside what it holds. The
             // file's solids then come in as before, with the reason, and the design stays as
@@ -937,22 +938,29 @@ fn add_step_bytes(
             }
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
+        // The file's sketches come in instead, from the history already read.
+        sketches = Some(history.into_sketches());
     }
-    let mut sf =
-        match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index, Default::default()) {
-            Ok(sf) => sf,
-            // A FreeCAD file with no solid or surface to import, only sketches (#26882).
-            Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
-                Some(sketches) => return add_sketches_alone(s, path, name, options, sketches, bytes),
-                None => return Err(EngineError::Other(format!("{path}: {e}"))),
-            },
-        };
-    let freecad_history = not_rebuilt.is_some();
+    let read = solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index, Default::default());
+    let mut sf = match read {
+        Ok(sf) => sf,
+        // A FreeCAD file with no solid or surface to import, only sketches (#26882).
+        Err(e) => {
+            let alone = match sketches {
+                Some(sketches) => sketches.alone.then_some(sketches.read),
+                None => solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten(),
+            };
+            return match alone {
+                Some(sketches) => add_sketches_alone(s, path, name, options, sketches, bytes),
+                None => Err(EngineError::Other(format!("{path}: {e}"))),
+            };
+        }
+    };
     sf.warnings.splice(0..0, not_rebuilt);
     *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
     let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
-    if freecad_history {
-        add_freecad_sketches(s, path, bytes, &mut reply);
+    if let Some(sketches) = sketches {
+        add_freecad_sketches(s, sketches.read, &mut reply);
     }
     Ok(reply)
 }
@@ -962,9 +970,9 @@ fn add_step_bytes(
 /// constraints that keep their geometry) → `history: "sketches"` and their ids in
 /// `features_added`. What cannot come in is a warning; if adding them fails, the design keeps
 /// the solids alone.
-fn add_freecad_sketches(s: &mut Session, path: &str, bytes: &[u8], reply: &mut Value) {
+fn add_freecad_sketches(s: &mut Session, sketches: std::result::Result<solidcraft_io::NativeDesign, String>, reply: &mut Value) {
     let Some(component) = reply["component"].as_u64() else { return };
-    let warnings = match solidcraft_io::native_cad_sketches(bytes, path) {
+    let warnings = match sketches {
         Err(why) => vec![format!("the file's sketches were not imported: {why}")],
         Ok(design) => {
             let before = DesignSnapshot::of(s);
