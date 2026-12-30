@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Feature, FeatureKind};
-use solidcraft_io::vfs::name_key;
+use solidcraft_io::vfs::{is_combining_mark, name_key};
 
 use crate::occurrences::OccurrencePlacement;
 use crate::{Sel, Session};
@@ -133,39 +133,36 @@ impl Pattern {
     }
 }
 
-/// A part of a name that [`name_key`] spells on its own: where it is, and that spelling.
+/// A part of a name that [`name_key`] spells on its own: where it is, its lower case, and that
+/// spelling.
 struct Piece {
     start: usize,
     end: usize,
+    lower: String,
     key: String,
 }
 
-/// `name` cut into characters, keeping together those that compose into one.
+/// `name` cut into characters, each letter keeping the marks after it, and characters that compose
+/// into one kept together.
 fn pieces(name: &str) -> Vec<Piece> {
     // Far more than any letter takes: it keeps a name of nothing but marks quick.
     const MAX_PIECE_BYTES: usize = 64;
-    // A mark can compose with a letter past another mark: how many pieces back it is looked for.
-    const MAX_PIECES_BACK: usize = 4;
     let mut pieces: Vec<Piece> = Vec::new();
     for (start, c) in name.char_indices().take(MAX_NAME_CHARS) {
         let end = start + c.len_utf8();
         let lower: String = c.to_lowercase().collect();
         let key = name_key(&lower);
-        let mut tail = String::new();
-        let composes = (1..=pieces.len().min(MAX_PIECES_BACK)).find_map(|back| {
-            let piece = pieces.get(pieces.len() - back)?;
-            tail.insert_str(0, &piece.key);
-            let joined = name_key(&format!("{tail}{lower}"));
-            (tail.len() < MAX_PIECE_BYTES && joined != format!("{tail}{key}")).then_some((back, joined))
-        });
-        if let Some((back, joined)) = composes {
-            pieces.truncate(pieces.len() - (back - 1));
-            if let Some(last) = pieces.last_mut() {
-                (last.end, last.key) = (end, joined);
+        if let Some(last) = pieces.last_mut().filter(|last| last.lower.len() < MAX_PIECE_BYTES) {
+            let joined = name_key(&format!("{}{lower}", last.lower));
+            // Marks are put in one order, and may compose past one another: they stay together.
+            if lower.starts_with(is_combining_mark) || joined != format!("{}{key}", last.key) {
+                last.end = end;
+                last.lower.push_str(&lower);
+                last.key = joined;
                 continue;
             }
         }
-        pieces.push(Piece { start, end, key });
+        pieces.push(Piece { start, end, lower, key });
     }
     pieces
 }

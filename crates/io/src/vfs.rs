@@ -1353,6 +1353,12 @@ pub fn name_key(name: &str) -> String {
     name.to_lowercase().nfc().collect()
 }
 
+/// Whether `c` is a mark that Unicode orders and composes with the letter before it (its canonical
+/// combining class is not zero), so [`name_key`] spells it only together with that letter.
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
+}
+
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
 /// rules on every platform (a design made on one system is opened on another).
 #[derive(Clone, Debug, PartialEq, Eq)]
