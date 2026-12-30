@@ -1660,7 +1660,7 @@ fn a_reach_box_holds_every_placed_point() {
             chord: 0.0,
             outlines: Outlines::default(),
             curved: super::CurvedPart::default(),
-            axis: std::sync::Arc::default(),
+            round: std::sync::Arc::default(),
             body,
         };
         for k in 0..60 {
