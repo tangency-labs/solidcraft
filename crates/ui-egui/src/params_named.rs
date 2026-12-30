@@ -1083,8 +1083,16 @@ pub(super) fn edit_scale(ctx: &egui::Context, d: &mut ParamsDialog) {
         }
         d.group_action = Some(("parameters.scale", params));
     } else if closed || action == ui_kit::Action::Cancel {
-        d.redesign.scale = None;
+        cancel_scale(d);
         d.error = None;
+    }
+}
+
+/// Close the Scale prompt. Its command may still wait for a running computation: that goes too.
+pub(super) fn cancel_scale(d: &mut ParamsDialog) {
+    d.redesign.scale = None;
+    if d.group_action.as_ref().is_some_and(|(command, _)| *command == "parameters.scale") {
+        d.group_action = None;
     }
 }
 

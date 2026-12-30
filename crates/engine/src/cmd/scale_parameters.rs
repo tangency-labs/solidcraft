@@ -42,90 +42,147 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The parameters' values before and after, with the factor at one value.
+struct World {
+    now: Values,
+    after: Values,
+    factor: f64,
+}
+
+impl World {
+    /// The value `e` gives `def` once what it reads has changed, when that is `def`'s old value
+    /// times the factor. `None` too when `def` has no old value here.
+    fn scaled_by(&self, def: &ParamDef, e: &str, doc_len: f64) -> Option<bool> {
+        let to = self.now.get(&def.name)?.v * self.factor;
+        Some(value_with(def, e, &self.after, doc_len).is_some_and(|v| (v.v - to).abs() <= 1e-9 * to.abs().max(1e-6)))
+    }
+
+    /// Whether what it reads has changed.
+    fn changed(&self, name: &str) -> bool {
+        self.now.get(name) != self.after.get(name)
+    }
+
+    /// `def` with the expression `e` from now on. One that has no value has none here.
+    fn write(&mut self, def: &ParamDef, e: &str, doc_len: f64) {
+        match value_with(def, e, &self.after, doc_len) {
+            Some(v) => drop(self.after.insert(def.name.clone(), v)),
+            None => drop(self.after.remove(&def.name)),
+        }
+    }
+}
+
+fn value_with(def: &ParamDef, e: &str, values: &Values, doc_len: f64) -> Option<expr::Value> {
+    let def = ParamDef { expr: e.to_string(), ..def.clone() };
+    expr::eval_def(&def, &reads(values), doc_len).ok()
+}
+
+fn factor_value(formula: &str, values: &Values, doc_len: f64) -> std::result::Result<f64, String> {
+    let value = expr::eval_with_defaults(formula, &reads(values), expr::Defaults::for_unit("", doc_len))
+        .and_then(|v| v.to_kind(Kind::Unitless))
+        .map_err(|why| why.to_string())?;
+    if value.is_finite() && value > 0.0 { Ok(value) } else { Err("must be more than 0".into()) }
+}
+
 fn plan(s: &Session, input: &ParamScaleParams) -> Result<Plan> {
     let live_driven = s.model.state().driven_params();
     let now = s.doc.param_values_with(Some(&live_driven)).0;
     let doc_len = expr::unit_info(s.doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map_or(1.0, |(_, mm)| mm);
-    let formula = input.factor.trim();
+    let typed = input.factor.trim();
+    let formula = typed.strip_prefix('=').unwrap_or(typed).trim();
     super::features::typed(formula).map_err(|why| bad(CMD, format!("`factor`: {why}")))?;
-    let value = expr::eval_with_defaults(formula, &reads(&now), expr::Defaults::for_unit("", doc_len))
-        .and_then(|v| v.to_kind(Kind::Unitless))
-        .map_err(|why| bad(CMD, format!("`factor`: {why}")))?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(bad(CMD, "`factor` must be more than 0"));
-    }
+    let value = factor_value(formula, &now, doc_len).map_err(|why| bad(CMD, format!("`factor`: {why}")))?;
     let read_by_factor = expr::references(formula);
     let factor = Factor { value, formula: (!read_by_factor.is_empty()).then_some(formula) };
 
     let defs = s.doc.param_defs();
     let index: BTreeMap<&str, usize> = defs.iter().enumerate().map(|(i, d)| (d.name.as_str(), i)).collect();
     let references: Vec<Vec<String>> = defs.iter().map(|d| expr::references(&d.expr)).collect();
+    let order = in_order(&index, &references);
     let behind_factor = behind(&read_by_factor, &index, &references);
     let picked = picked(s, input, &now, &behind_factor)?;
 
-    let mut after = now.clone();
+    // The design as it is, and as it would be with each parameter the factor reads much smaller and
+    // much larger: an expression that scales in all of them goes on following the factor.
+    let mut worlds = vec![World { after: now.clone(), now, factor: value }];
+    for name in &read_by_factor {
+        for times in [0.01, 100.0] {
+            let Some(design) = worlds.first() else { continue };
+            let mut other = World { now: design.now.clone(), after: design.now.clone(), factor: value };
+            let Some(v) = other.after.get_mut(name) else { continue };
+            v.v *= times;
+            for i in &order {
+                let (Some(def), Some(read)) = (defs.get(*i), references.get(*i)) else { continue };
+                if def.name != *name && !s.doc.is_driven_param(&def.name) && read.iter().any(|r| other.changed(r)) {
+                    other.write(def, &def.expr, doc_len);
+                }
+            }
+            if let Ok(factor) = factor_value(formula, &other.after, doc_len) {
+                worlds.push(World { now: other.after.clone(), after: other.after, factor });
+            }
+        }
+    }
+
     let mut plan = Plan { changes: Map::new(), following: Vec::new(), left: Vec::new() };
     // What a parameter reads comes before it, so its new value is known by then.
-    for i in in_order(&index, &references) {
+    for i in order {
         let (Some(def), Some(read)) = (defs.get(i), references.get(i)) else { continue };
-        let was = now.get(&def.name).copied();
-        let same = |v: f64, to: f64| (v - to).abs() <= 1e-9 * to.abs().max(1e-6);
-        let with = |e: &str| {
-            let def = ParamDef { expr: e.to_string(), ..def.clone() };
-            expr::eval_def(&def, &reads(&after), doc_len).ok()
-        };
-        let Some(was) = was.filter(|_| picked.contains(&def.name)) else {
+        if !picked.contains(&def.name) {
             // Not to be scaled: it goes with what it reads.
-            if read.iter().any(|r| now.get(r) != after.get(r))
-                && let Some(v) = with(&def.expr)
-            {
-                after.insert(def.name.clone(), v);
+            for w in &mut worlds {
+                if !s.doc.is_driven_param(&def.name) && read.iter().any(|r| w.changed(r)) {
+                    w.write(def, &def.expr, doc_len);
+                }
             }
             continue;
-        };
-        let to = was.v * factor.value;
-        let scales = |e: &str| with(e).filter(|v| same(v.v, to));
-        let measured = read.iter().find(|r| s.doc.is_driven_param(r));
+        }
+        // A measured dimension behind it changes only with the shape, by an amount not known here.
+        let measured = behind(read, &index, &references).into_iter().find(|r| s.doc.is_driven_param(r));
         // As it is, when what it reads takes it there; else its own sizes scaled; else worked out
         // from what it read before, and scaled as a whole.
-        let new = if let Some(d) = measured {
-            Err(format!("it reads the measured dimension `{d}`"))
-        } else if let Some(v) = scales(&def.expr) {
-            Ok((None, v))
-        } else {
+        let ways = || {
             let sizes = expr::scaled(&def.expr, &factor);
-            let whole = || rescaled(&def.expr, read, &factor, &now, &after);
-            sizes
-                .and_then(|e| scales(&e).map(|v| (Some(e), v)))
-                .or_else(|| Some(whole()).and_then(|e| scales(&e).map(|v| (Some(e), v))))
-                .ok_or_else(|| "it reads a parameter that changes in another proportion".to_string())
+            [Some(def.expr.clone()), sizes, Some(rescaled(&def.expr, read, &factor, &worlds))].into_iter().flatten()
         };
-        match new {
-            Ok((expression, v)) => {
-                after.insert(def.name.clone(), v);
-                match expression {
-                    Some(e) => drop(plan.changes.insert(def.name.clone(), Value::String(e))),
-                    None if value != 1.0 => plan.following.push(def.name.clone()),
-                    None => {}
+        let scales_now = |e: &String| worlds.first().and_then(|w| w.scaled_by(def, e, doc_len)) == Some(true);
+        let scales_always = |e: &String| scales_now(e) && worlds.iter().all(|w| w.scaled_by(def, e, doc_len) != Some(false));
+        let found = if let Some(d) = measured {
+            Err(format!("it reads the measured dimension `{d}`"))
+        } else if let Some(e) = ways().find(scales_always) {
+            Ok((e, true))
+        } else {
+            let e = ways().find(scales_now).map(|e| (e, false));
+            e.ok_or_else(|| "it reads a parameter that changes in another proportion".to_string())
+        };
+        let written = match found {
+            Ok((e, always)) if e == def.expr => {
+                if value != 1.0 || (always && factor.formula.is_some()) {
+                    plan.following.push(def.name.clone());
                 }
+                e
+            }
+            Ok((e, _)) => {
+                plan.changes.insert(def.name.clone(), Value::String(e.clone()));
+                e
             }
             Err(why) => {
-                if let Some(v) = with(&def.expr) {
-                    after.insert(def.name.clone(), v);
-                }
                 plan.left.push(ParamLeftAlone { name: def.name.clone(), why });
+                def.expr.clone()
             }
+        };
+        for w in &mut worlds {
+            w.write(def, &written, doc_len);
         }
     }
     Ok(plan)
 }
 
 /// The parameters to scale: those named, else every user parameter that is a length and that the
-/// factor doesn't read.
+/// factor doesn't read. A dimension of a sketch or feature is no user parameter.
 fn picked(s: &Session, input: &ParamScaleParams, now: &Values, behind_factor: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let Some(names) = &input.names else {
         let length = |name: &str| now.get(name).is_some_and(|v| v.kind() == Some(Kind::Length));
-        let all: BTreeSet<String> = s.doc.params.iter().map(|p| p.name.clone()).filter(|n| length(n) && !behind_factor.contains(n)).collect();
+        let all: BTreeSet<String> =
+            s.doc.params.iter().filter(|p| !p.model).map(|p| p.name.clone()).filter(|n| length(n) && !behind_factor.contains(n)).collect();
         return if all.is_empty() { Err(bad(CMD, "the design has no user parameter that is a length: give `names`")) } else { Ok(all) };
     };
     if names.is_empty() {
@@ -136,7 +193,7 @@ fn picked(s: &Session, input: &ParamScaleParams, now: &Values, behind_factor: &B
         if s.doc.text_param(name).is_some() {
             return Err(bad(CMD, format!("`{name}` is a text")));
         }
-        if s.doc.param(name).is_none() {
+        if s.doc.param(name).is_none_or(|p| p.model) {
             return Err(bad(CMD, format!("`{name}` is not a user parameter")));
         }
         if behind_factor.contains(name) {
@@ -152,10 +209,10 @@ fn picked(s: &Session, input: &ParamScaleParams, now: &Values, behind_factor: &B
 
 /// `e` multiplied by `factor`, with each scaled parameter it reads divided by it again:
 /// `n * 1 mm + w` × 2, when `w` is scaled too, is `(n * 1 mm + (w / 2)) * 2`.
-fn rescaled(e: &str, read: &[String], factor: &Factor<'_>, now: &Values, after: &Values) -> String {
+fn rescaled(e: &str, read: &[String], factor: &Factor<'_>, worlds: &[World]) -> String {
     let by = factor.operand();
     let undone: BTreeMap<&str, String> =
-        read.iter().filter(|r| now.get(*r) != after.get(*r)).map(|r| (r.as_str(), format!("({r} / {by})"))).collect();
+        read.iter().filter(|r| worlds.iter().any(|w| w.changed(r))).map(|r| (r.as_str(), format!("({r} / {by})"))).collect();
     let e = expr::rename_references(e, &|name| undone.get(name).map(String::as_str));
     format!("({}) * {by}", e.trim())
 }

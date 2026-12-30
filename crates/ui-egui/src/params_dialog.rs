@@ -541,7 +541,7 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         d.group_name = None;
-        d.redesign.scale = None;
+        redesign::cancel_scale(d);
         d.redesign.naming = None;
         d.redesign.demote = None;
         d.renaming = None;
@@ -2546,10 +2546,13 @@ mod tests {
             assert!(h.app.params.as_ref().unwrap().redesign.scale.is_some());
         };
         open(&mut h);
+        // Pressed while something was being worked out: Escape takes that back too.
+        h.app.params.as_mut().unwrap().group_action = Some(("parameters.scale", json!({"factor": "2"})));
         escape_key(&mut h, true);
         escape_key(&mut h, false);
         h.frames(4);
         assert!(h.app.params.as_ref().expect("only the prompt closes").redesign.scale.is_none());
+        assert_eq!(expressions(&h), ["20 mm", "width / 2", "12", "1.5 mm"]);
         open(&mut h);
         h.step(&json!({"text":"wide"})).unwrap();
         h.step(&json!({"key":"Enter"})).unwrap();

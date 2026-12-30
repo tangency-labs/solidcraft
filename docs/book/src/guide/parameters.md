@@ -83,9 +83,14 @@ first (Ctrl or ⌘ click).
 - In any other formula its own sizes are multiplied (`width + 5 mm` becomes `width + 10 mm`), or the
   whole formula when that isn't enough.
 - A factor that uses a parameter stays linked: with the factor `size`, `20 mm` becomes
-  `20 mm * size`, and changing `size` later scales the design again.
+  `20 mm * size`, and changing `size` later scales the design again. The sizes in other formulas are
+  linked too: `max(width, 15 mm)` becomes `max(width, (15 mm * size))`.
 
-Dimensions typed as plain numbers in sketches and features are not user parameters and keep their
+Some lengths keep their value: those the factor itself uses, those that use a measured (driven)
+dimension, directly or through another parameter, and those that use a parameter changing in another
+proportion. The window then lists them under **Not scaled**.
+
+Dimensions of sketches and features are not user parameters: one typed as a plain number keeps its
 size. To scale the finished bodies instead, use Scale.
 
 ## Naming a value as you type it

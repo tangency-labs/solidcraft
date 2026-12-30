@@ -4483,6 +4483,51 @@ fn a_factor_that_reads_a_parameter_stays_linked() {
     assert!(why.contains("the factor reads `size`"), "{why}");
 }
 
+/// It stays linked for every value the parameter gets later: `=size` is `size`, a factor that is 1
+/// now is written too, and 15 mm beside `w` is scaled although `w` alone gives 40 mm now.
+#[test]
+fn a_linked_factor_scales_at_every_later_value() {
+    let list = [("w", "20 mm", "mm"), ("half", "w / 2", "mm"), ("edge", "max(w, 15 mm)", "mm")];
+    for (size, factor) in [("2", "=size"), ("1", "size")] {
+        let mut s = with_parameters(&[("size", size, ""), list[0], list[1], list[2]]);
+        let r = run(&mut s, "parameters.scale", json!({"factor": factor}));
+        assert_eq!(r["expressions"], json!({"w": "20 mm * size", "edge": "max(w, (15 mm * size))"}), "{size}: {r}");
+        assert_eq!(r["following"], json!(["half"]), "{size}: {r}");
+        for (size, w) in [("0.5", 10.0), ("3", 60.0)] {
+            run(&mut s, "parameters.change", json!({"name": "size", "expression": size}));
+            assert_eq!(list.map(|(name, ..)| value_of(&mut s, name)), [w, w / 2.0, w]);
+        }
+    }
+}
+
+/// A sketch's own dimensions keep their size, and so does what reads a measured one, near or far:
+/// the 30 x 40 rectangle, 50 across, becomes 60 x 40.
+#[test]
+fn scaling_leaves_sketch_dimensions_and_what_reads_a_measured_one() {
+    let mut s = with_parameters(&[("span", "30 mm", "mm")]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "span"}));
+    let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    let height = height["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.add", json!({"name": "near", "expression": "diag + 1 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "far", "expression": "near + 5 mm"}));
+    assert_eq!((value_of(&mut s, "near"), value_of(&mut s, "far"), value_of(&mut s, &height)), (51.0, 56.0, 40.0));
+    let why = err(&mut s, "parameters.scale", json!({"factor": 2, "names": [height]}));
+    assert!(why.contains("is not a user parameter"), "{why}");
+    let r = run(&mut s, "parameters.scale", json!({"factor": 2}));
+    assert_eq!(r["expressions"], json!({"span": "60 mm"}), "{r}");
+    let left: Vec<&str> = r["left"].as_array().unwrap().iter().filter_map(|l| l["name"].as_str()).collect();
+    assert_eq!(left, ["near", "far"], "{r}");
+    assert_eq!(value_of(&mut s, &height), 40.0);
+    // 60² + 40² = 5200.
+    let across = 5200f64.sqrt();
+    assert!((value_of(&mut s, "far") - across - 6.0).abs() < 1e-6, "{}", value_of(&mut s, "far"));
+}
+
 #[test]
 fn a_bad_scale_changes_nothing() {
     let mut s = with_parameters(&[("w", "20 mm", "mm"), ("n", "3", "")]);
