@@ -507,6 +507,11 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A reference names a feature that was deleted: a `what` (say "construction point"), called
+    /// `name` when it was deleted (#28953). The feature using it fails, and another `pick` (say
+    /// "point") takes its place: no move in the timeline brings it back.
+    #[error("the {what} `{name}` was deleted; pick another {pick}")]
+    Deleted { what: &'static str, name: String, pick: &'static str },
     /// A loft connector's point on a section names a curve or an edge the section no longer has
     /// (deleted, or no longer part of the section): the loft fails rather than drop the
     /// connector, and the user moves or removes it (#16528). `connector` and `section` count from

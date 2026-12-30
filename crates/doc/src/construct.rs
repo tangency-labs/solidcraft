@@ -431,14 +431,14 @@ fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> + Clone {
 }
 
 /// The construction feature `id` as built, if it comes earlier in the timeline; else an error
-/// naming it ([`Document::feature_label`]).
-fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId) -> Result<&'a ConstructGeom> {
-    ctx.st
-        .construct
-        .iter()
-        .find(|c| c.feature == id.0)
-        .map(|c| &c.geom)
-        .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
+/// naming it ([`Document::feature_label`]), or saying that the `what` another `pick` replaces was
+/// deleted ([`Document::deleted_reference`]).
+fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId, (what, pick): (&'static str, &'static str)) -> Result<&'a ConstructGeom> {
+    ctx.st.construct.iter().find(|c| c.feature == id.0).map(|c| &c.geom).ok_or_else(|| {
+        ctx.doc
+            .deleted_reference(id.0, what, pick)
+            .unwrap_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
+    })
 }
 
 /// The component of the construction feature `feature`, whose frame its geometry is in. A deleted
@@ -927,7 +927,7 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             }
             best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
-        GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
+        GeoRef::ConstructPoint { feature } => match construct(ctx, *feature, ("construction point", "point"))? {
             ConstructGeom::Point(p) => Ok(*p),
             _ => Err(bad(format!("`{}` is not a point", ctx.doc.feature_label(feature.0)))),
         },
@@ -1572,7 +1572,7 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             };
             Ok((Vec3::ZERO, d))
         }
-        GeoRef::Axis { feature } => match construct(ctx, *feature)? {
+        GeoRef::Axis { feature } => match construct(ctx, *feature, ("construction axis", "axis"))? {
             ConstructGeom::Axis { origin, dir } => Ok((*origin, *dir)),
             _ => Err(bad(format!("`{}` is not an axis", ctx.doc.feature_label(feature.0)))),
         },
@@ -1623,14 +1623,17 @@ pub enum ObjectAt {
 
 /// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane or a sketch later in the
 /// timeline is refused: it would be read as it is defined, and moving it would not rebuild the
-/// extrude.
+/// extrude. One that was deleted is refused as deleted, by the name it had
+/// ([`Document::deleted_reference`]): no move in the timeline brings it back.
 pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     use crate::walk::Walk;
     let mut later = None;
     r.walk_refs(&mut |item| {
+        // A deleted feature is not later: finding it below refuses it as deleted.
         if let crate::feature_refs::Ref::Feature(id) = item
             && later.is_none()
             && !ctx.st.construct.iter().any(|c| c.feature == id.0)
+            && ctx.doc.deleted_feature_name(id.0).is_none()
         {
             later = Some(id.0);
         }
@@ -1653,7 +1656,10 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             if ctx.st.sketch(*sketch).is_none() {
                 return Err(match ctx.doc.feature(*sketch) {
                     Some(f) => bad(format!("`{}` must come before the feature that uses it in the timeline", f.name)),
-                    None => bad("the sketch of the picked point is no longer in the design: pick the point again"),
+                    None => ctx
+                        .doc
+                        .deleted_reference(*sketch, "sketch", "point")
+                        .unwrap_or_else(|| bad("the sketch of the picked point is no longer in the design: pick the point again")),
                 });
             }
             Ok(ObjectAt::Point(point(ctx, g)?))

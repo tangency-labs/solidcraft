@@ -13337,7 +13337,7 @@ fn ms_since(start: web_time::Instant) -> f64 {
 /// failed, a corner refused after its surfaces were built), but these types came back the same
 /// every time they were measured:
 /// - the input a feature reads before it builds anything (a name that is unknown, a reference
-///   to reselect, a projection whose source is gone);
+///   to reselect, a projection whose source is gone, a feature that was deleted);
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
 ///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
@@ -13381,6 +13381,7 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
                 | DocError::Unknown(_)
                 | DocError::Reselect { .. }
                 | DocError::LostProjections { .. }
+                | DocError::Deleted { .. }
         )
 }
 
@@ -23430,13 +23431,12 @@ fn construction_axis_in_with(
     author: u64,
     frame: Option<&Mat>,
 ) -> Result<(Vec3, Vec3)> {
-    // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
+    // A missing axis is named as the design knew it (#28953); a deleted one is refused as deleted.
     let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.feature == feature.0)
-        .ok_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))?;
+    let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+        doc.and_then(|d| d.deleted_reference(feature.0, "construction axis", "axis"))
+            .unwrap_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))
+    })?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
         return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
@@ -26337,12 +26337,6 @@ fn revolve_to_at(
     component: u64,
     r: &crate::ObjectRef,
 ) -> Result<crate::construct::ObjectAt> {
-    // A deleted plane leaves nothing to name it by, so the error says it is gone.
-    if let crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } = &r.0
-        && doc.feature(feature.0).is_none()
-    {
-        return Err(DocError::Invalid("revolve to plane: the plane it turns to was deleted; pick another plane".into()));
-    }
     if let crate::construct::GeoRef::Plane { plane } = &r.0
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
