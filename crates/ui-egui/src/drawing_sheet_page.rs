@@ -927,6 +927,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = gdt_clicks && response.clicked() && !response.double_clicked();
         crate::drawing_workspace::gdt::on_sheet(app, &painter, at, sheet, hover, HOVER_BAND / at.scale, &view.objects, clicked);
     }
+    // A manual weld tool picks what it points at, then places the elbow; an open editor previews changes.
+    let weld_open = owns_tools && crate::drawing_workspace::weld_open(app);
+    let weld_clicks = weld_open && crate::drawing_workspace::weld_takes_clicks(app);
+    if weld_open {
+        let clicked = weld_clicks && response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::weld::on_sheet(app, &painter, at, sheet, hover, HOVER_BAND / at.scale, clicked);
+    }
     let placing_dimension = owns_tools && crate::drawing_workspace::placing_dimension(app);
     // What is placed on the sheet under the pointer (a dimension's text, a note, a GD&T frame, a
     // table…) comes before the tool's pick, as a sketch dimension's text does: it lights up and
@@ -998,7 +1005,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_centre_mark
         || placing_centre_line
         || placing_tag
-        || gdt_clicks;
+        || gdt_clicks
+        || weld_clicks;
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -1061,6 +1069,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 | ObjectKind::RevisionTag
                 | ObjectKind::FeatureFrame
                 | ObjectKind::DatumFeature
+                | ObjectKind::WeldAnnotation
         );
         let kind = opens.then(|| crate::drawing_workspace::page_for(&drawing, hit.object)).flatten();
         // A dimension's or a note's text is edited where it is, as a sketch dimension's value is.
