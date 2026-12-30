@@ -1353,6 +1353,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         features,
@@ -1456,6 +1457,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
         && (features.shared_with(&b.features)
