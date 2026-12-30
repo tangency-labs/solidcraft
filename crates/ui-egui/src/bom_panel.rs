@@ -353,6 +353,10 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
         ui.push_id(id, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             let response = ui_kit::checkbox(ui, label, value);
+            let visible = response.rect.intersect(ui.clip_rect());
+            if visible.is_positive() {
+                solidcraft_ui_registry::publish_target(id, visible);
+            }
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         });
     }
@@ -370,9 +374,9 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     for (index, warning) in bom["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
         ui_kit::text(ui, &crate::i18n::tr_diagnostic(warning), ui_kit::Text::Note(&format!("bom-warning:{index}")));
     }
-    table(ui, d, rows);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
+    table(ui, d, rows);
     d.picked.and_then(|i| rows.get(i)).cloned()
 }
 

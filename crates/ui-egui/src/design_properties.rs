@@ -1081,6 +1081,55 @@ mod tests {
     }
 
     #[test]
+    fn the_path_identifies_a_use_but_the_override_belongs_to_the_shared_assembly() {
+        let mut h = Harness::new();
+        let base = h.app.run("component.create", json!({"name":"Frame"})).unwrap();
+        let seat = h.app.run("component.create", json!({"name":"Seat"})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component":"Frame","translate":[50,0,0]})).unwrap();
+        let path = json!([copy["occurrence"], seat["occurrence"]]);
+        super::open_object(&mut h.app, "occurrence.properties", &json!({"occurrence":seat["occurrence"],"path":path}), String::new());
+        h.frames(4);
+        assert!(h.widget("This placement belongs to the subassembly. Changing it affects every use of that subassembly.").is_some());
+        h.step(&json!({"widget":"Override"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:Override:Reference"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.execute("assembly.bom", &json!({})).unwrap()["total_occurrences"], 0);
+        // The other use still reaches the excluded seat through the Browser.
+        h.app.session.selection =
+            vec![solidcraft_engine::Sel::Occurrence { path: vec![base["occurrence"].as_u64().unwrap(), seat["occurrence"].as_u64().unwrap()] }];
+        h.frames(3);
+        assert!(h.widget("Reference").is_some());
+        assert!(h.widget("A reference on this path excludes this placement from the count.").is_some());
+    }
+
+    #[test]
+    fn properties_do_not_offer_an_edit_inside_a_linked_design() {
+        let mut h = Harness::new();
+        let file = h.dir.join("Mount.sc");
+        let mut source = solidcraft_engine_app::session();
+        source.execute("component.create", &json!({"name":"Pin"})).unwrap();
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        source.execute("component.activate", &json!({"component":0})).unwrap();
+        source.execute("file.save", &json!({"path":file})).unwrap();
+        h.app.run("component.insert_design", json!({"path":file,"structure":true})).unwrap();
+        let doc = &h.app.session.doc;
+        let pin = doc.occurrences.iter().find(|o| doc.link_keeping_occurrence(o.id).is_some()).unwrap();
+        let parent = doc.occurrences.iter().find(|o| o.component == pin.parent).unwrap();
+        let params = json!({"occurrence":pin.id, "path":[parent.id,pin.id]});
+        super::open_object(&mut h.app, "occurrence.properties", &params, String::new());
+        h.frames(4);
+        assert!(h.widget("This placement is read-only. Edit it in the linked design.").is_some());
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget":"Override"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::handle_at("dialog:Override:Reference").is_none());
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
     fn properties_note_a_mass_override_next_to_the_computed_mass() {
         let mut h = Harness::new();
         h.app.run("component.create", json!({"name": "Motor"})).unwrap();
