@@ -1234,6 +1234,14 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let target = if flip { value + std::f64::consts::PI } else { value };
             out.push(wrap_angle(ang - target) * scale.max(1e-6));
         }
+        AnglePoints { a, vertex, b, value } => {
+            let pv = s.p(vertex);
+            let (la, da) = cad_geom::sketch::apart_along(pv, s.p(a), None);
+            let (lb, db) = cad_geom::sketch::apart_along(pv, s.p(b), None);
+            let ang = cad_geom::label_place::direction(db) - cad_geom::label_place::direction(da);
+            let scale = 0.5 * (la + lb);
+            out.push(wrap_angle(ang - value) * scale.max(1e-6));
+        }
         Smooth { a, b } => {
             let Some((pa, pb)) = s.sk.smooth_ends(a, b) else {
                 out.extend([0.0, 0.0]);
@@ -1298,6 +1306,12 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (da, db) = (a1 - a0, b1 - b0);
             let ang = da.cross(db).det_atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
             ang.rem_euclid(std::f64::consts::TAU)
+        }
+        AnglePoints { a, vertex, b, .. } => {
+            let pv = s.p(vertex);
+            let da = cad_geom::sketch::line_direction(pv, s.p(a))?;
+            let db = cad_geom::sketch::line_direction(pv, s.p(b))?;
+            (cad_geom::label_place::direction(db) - cad_geom::label_place::direction(da)).rem_euclid(std::f64::consts::TAU)
         }
         ArcLength { c, .. } => s.arc_length(c),
         LinearDiameter { p, l, .. } => {
@@ -1770,6 +1784,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
                 vec![L(l), R(c)]
             }
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
+            AnglePoints { a, vertex, b, .. } => vec![P(a), P(vertex), P(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
             EqualLineArc { a, b } => vec![L(a), C(b)],
             // Two ellipses compare their centres, major-axis ends and minor radii.
@@ -3381,11 +3396,12 @@ pub fn keep_sides_at_zero(sk: &mut Sketch, before: &[Vec2]) {
 /// order with the solved positions. So does an angle with its lines
 /// ([`keep_driven_angles_inside`]).
 pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
-    use ConstraintKind::{Angle, Distance, DistanceX, DistanceY};
+    use ConstraintKind::{Angle, AnglePoints, Distance, DistanceX, DistanceY};
     if let (DistanceX { p, q, .. }, DistanceX { p: sp, q: sq, .. })
     | (DistanceY { p, q, .. }, DistanceY { p: sp, q: sq, .. })
     | (Distance { p, q, .. }, Distance { p: sp, q: sq, .. })
-    | (Angle { a: p, b: q, .. }, Angle { a: sp, b: sq, .. }) = (stored, solved)
+    | (Angle { a: p, b: q, .. }, Angle { a: sp, b: sq, .. })
+    | (AnglePoints { a: p, b: q, .. }, AnglePoints { a: sp, b: sq, .. }) = (stored, solved)
     {
         (*p, *q) = (*sp, *sq);
     }
@@ -4639,7 +4655,7 @@ fn value_at(kind: &ConstraintKind, old: f64, new: f64, t: f64) -> f64 {
         return new;
     }
     match kind {
-        ConstraintKind::LineAngle { .. } | ConstraintKind::Angle { .. } => old + wrap_angle(new - old) * t,
+        ConstraintKind::LineAngle { .. } | ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. } => old + wrap_angle(new - old) * t,
         _ => old + (new - old) * t,
     }
 }
@@ -5948,6 +5964,13 @@ fn solve_inner(
                 ConstraintKind::LineAngle { l, .. } => Some([l, l]),
                 _ => None,
             };
+            let collapsed_arms = match **k {
+                ConstraintKind::AnglePoints { a, vertex, b, .. } => [a, b].into_iter().any(|arm| {
+                    let original = sk.point(vertex).zip(sk.point(arm)).map_or(1.0, |(pv, pa)| cad_geom::sketch::apart_along(pv, pa, None).0);
+                    cad_geom::sketch::apart_along(now.p(vertex), now.p(arm), None).0 < ACCEPT * original
+                }),
+                _ => false,
+            };
             if angular_lines.is_some_and(|lines| {
                 lines.iter().any(|&l| {
                     let (a, b) = now.line(l);
@@ -5957,7 +5980,8 @@ fn solve_inner(
                     };
                     a.dist(b) < ACCEPT * original
                 })
-            }) {
+            }) || collapsed_arms
+            {
                 if let Some(c) = sk.constraints.get(*ci)
                     && !failing.contains(&c.id)
                 {
@@ -6341,7 +6365,7 @@ fn solve_inner(
 /// A solve does this. Call it where the lines moved and no solve follows; the stored values must
 /// still be the ones from before.
 pub fn keep_driven_angles_inside(sk: &mut Sketch) {
-    let angle = |c: &crate::model::Constraint| c.driven && matches!(c.kind, ConstraintKind::Angle { .. });
+    let angle = |c: &crate::model::Constraint| c.driven && matches!(c.kind, ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. });
     if !sk.constraints.iter().any(angle) {
         return;
     }
@@ -6355,8 +6379,9 @@ pub fn keep_driven_angles_inside(sk: &mut Sketch) {
         .map(|c| angle(c) && c.kind.value().is_some_and(|v| !past_half(v)) && measure(&state, &c.kind).is_some_and(past_half))
         .collect();
     for (c, _) in sk.constraints.iter_mut().zip(crossed).filter(|(_, crossed)| *crossed) {
-        if let ConstraintKind::Angle { a, b, .. } = &mut c.kind {
-            std::mem::swap(a, b);
+        match &mut c.kind {
+            ConstraintKind::Angle { a, b, .. } | ConstraintKind::AnglePoints { a, b, .. } => std::mem::swap(a, b),
+            _ => {}
         }
     }
 }
@@ -6389,7 +6414,7 @@ impl DrivenReadings {
     /// Puts the angles back into `sk`, the same sketch in another pose that is solved again. That
     /// solve measures them anew, as it does the rest; only an angle depends on what it read before.
     pub fn restore_angles(&self, sk: &mut Sketch) {
-        self.put_back(sk, |kind| matches!(kind, ConstraintKind::Angle { .. }));
+        self.put_back(sk, |kind| matches!(kind, ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. }));
     }
 
     /// A dimension that is gone, or whose points and curves have other numbers since (a solve

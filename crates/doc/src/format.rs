@@ -3715,6 +3715,24 @@ mod tests {
     }
 
     #[test]
+    fn three_point_angle_dimension_roundtrips_with_format_pending() {
+        use cad_values::Vec2;
+        use solidcraft_sketch::{ConstraintKind, Sketch};
+        let mut d = Document::new("three point angle");
+        let ang = d.new_model_param("60 deg", "deg").unwrap();
+        let mut sketch = Sketch::new();
+        let p0 = sketch.add_point(Vec2::new(30.0, 0.0), None).unwrap();
+        let pv = sketch.add_point(Vec2::ZERO, None).unwrap();
+        let p2 = sketch.add_point(Vec2::new(15.0, 25.980762), None).unwrap();
+        sketch.add_constraint(ConstraintKind::AnglePoints { a: p0, vertex: pv, b: p2, value: std::f64::consts::FRAC_PI_3 }, Some(ang)).unwrap();
+        d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let saved: Value = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(saved["format"], format_string(FORMAT));
+        assert_eq!(saved["features"][0]["sketch"]["constraints"][0]["type"], "angle_points");
+        assert_eq!(read(&saved.to_string()).unwrap(), d);
+    }
+
+    #[test]
     fn bulk_input_repair_preserves_existing_names_and_reuses_surplus_names() {
         let mut d = Document::new("input repair");
         d.set_param("d2", "1", None, None).unwrap();

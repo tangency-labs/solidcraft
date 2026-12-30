@@ -759,6 +759,13 @@ pub enum ConstraintKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
+    /// Angle at `vertex` from ray `vertex -> a` to ray `vertex -> b`, radians, counter-clockwise.
+    AnglePoints {
+        a: usize,
+        vertex: usize,
+        b: usize,
+        value: f64,
+    },
     /// Curvature continuity (G2) where curves `a` and `b` share an end point: tangent and
     /// equal curvature.
     Smooth {
@@ -819,7 +826,8 @@ impl ConstraintKind {
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
             | PatternSpacing { value, .. }
-            | Angle { value, .. } => Some(value),
+            | Angle { value, .. }
+            | AnglePoints { value, .. } => Some(value),
             _ => None,
         }
     }
@@ -843,12 +851,16 @@ impl ConstraintKind {
             | LinearDiameter { value, .. }
             | OffsetDistance { value, .. }
             | PatternSpacing { value, .. }
-            | Angle { value, .. } => *value = v,
+            | Angle { value, .. }
+            | AnglePoints { value, .. } => *value = v,
             _ => {}
         }
     }
     pub fn is_angle(&self) -> bool {
-        matches!(self, ConstraintKind::Angle { .. } | ConstraintKind::LineAngle { .. } | ConstraintKind::ArcSweep { .. })
+        matches!(
+            self,
+            ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. } | ConstraintKind::LineAngle { .. } | ConstraintKind::ArcSweep { .. }
+        )
     }
     /// Short type name for listings.
     pub fn name(&self) -> &'static str {
@@ -880,7 +892,7 @@ impl ConstraintKind {
             | PatternSpacing { .. } => "LinearDimension",
             Radius { .. } => "RadialDimension",
             Diameter { .. } => "DiameterDimension",
-            Angle { .. } | LineAngle { .. } | ArcSweep { .. } => "AngularDimension",
+            Angle { .. } | AnglePoints { .. } | LineAngle { .. } | ArcSweep { .. } => "AngularDimension",
             SlotOverallLength { .. } => "LinearDimension",
             Smooth { .. } => "Smooth",
             ArcLength { .. } => "ArcLengthDimension",
@@ -909,6 +921,7 @@ impl ConstraintKind {
                 (vec![], vec![a, b])
             }
             Angle { a, b, .. } | SlotOverallLength { a, b, .. } => (vec![], vec![a, b]),
+            AnglePoints { a, vertex, b, .. } => (vec![a, vertex, b], vec![]),
             Midpoint { p, l } | PointLineDistance { p, l, .. } => (vec![p], vec![l]),
             LineCircleDistance { l, c, .. } => (vec![], vec![l, c]),
             PointCircleDistance { p, c, .. } => (vec![p], vec![c]),
@@ -974,6 +987,11 @@ impl ConstraintKind {
             Angle { a, b, .. } | SlotOverallLength { a, b, .. } => {
                 fc(a);
                 fc(b);
+            }
+            AnglePoints { a, vertex, b, .. } => {
+                fp(a);
+                fp(vertex);
+                fp(b);
             }
             Midpoint { p, l } | PointLineDistance { p, l, .. } => {
                 fp(p);
@@ -1910,6 +1928,14 @@ impl Sketch {
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;
+            }
+            AnglePoints { a, vertex, b, value } => {
+                if !value.is_finite() {
+                    return Err(SketchError::Invalid("angle must be finite".into()));
+                }
+                if a == vertex || b == vertex || a == b {
+                    return Err(SketchError::Invalid("a three-point angle needs three distinct points".into()));
+                }
             }
             PointAlong { p, c, at } => {
                 if !(at.is_finite() && (0.0..=1.0).contains(&at)) {

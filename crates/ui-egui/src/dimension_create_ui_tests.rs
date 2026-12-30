@@ -6808,3 +6808,140 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
 }
+
+/// #10137 / PR #10774 review: in default Dimension mode, clicking a third sketch point or a line
+/// midpoint after picking two points must still pin the two-point distance text without error.
+#[test]
+fn default_two_point_dimension_still_pins_text_when_clicking_a_third_point_or_midpoint() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [40, 0]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [20, 30]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -25], [40, -25]], "connect": false})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.app.cam.target = cad_values::Vec3::new(20.0, 5.0, 0.0);
+    h.settle();
+
+    // Case 1: third click on a bare sketch point pins the 2-point distance text cleanly.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [40, 0, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::live() == Some(false), "two point picks open a live distance draft");
+    h.step(&json!({"click": {"world": [20, 30, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing() && crate::dim_view::live().is_none(), "clicking a third point pins the distance text");
+    assert!(h.app.status.as_ref().is_none_or(|(_, err)| !err), "no error on third point placement: {:?}", h.app.status);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(
+        sk.constraints.iter().any(|c| matches!(
+            c.kind,
+            solidcraft_engine::sketch::ConstraintKind::Distance { .. } | solidcraft_engine::sketch::ConstraintKind::DistanceX { .. }
+        )),
+        "two-point distance dimension was created"
+    );
+    assert!(
+        !sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::AnglePoints { .. })),
+        "default mode did not hijack placement into a three-point angle"
+    );
+
+    // Case 2: third click on a line midpoint also pins the distance text without error.
+    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [40, 0, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, -25, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing() && crate::dim_view::live().is_none(), "clicking a line midpoint pins the distance text");
+    assert!(h.app.status.as_ref().is_none_or(|(_, err)| !err), "no error on midpoint placement: {:?}", h.app.status);
+}
+
+/// #10137: preselecting three bare sketch points and starting Sketch Dimension creates an angle
+/// dimension at the middle point.
+#[test]
+fn preselected_three_points_create_an_angle_dimension() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let p1 = h.app.run("sketch.point", json!({"point": [30, 0]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+    let pv = h.app.run("sketch.point", json!({"point": [0, 0]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+    let p2 = h.app.run("sketch.point", json!({"point": [0, 30]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.app.cam.target = cad_values::Vec3::new(15.0, 15.0, 0.0);
+    h.settle();
+
+    h.app.session.selection = vec![Sel::SketchPoint { id: p1 }, Sel::SketchPoint { id: pv }, Sel::SketchPoint { id: p2 }];
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(3), "three preselected points seed tool picks");
+    h.step(&json!({"click": {"world": [18, 18, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "placing opens the angle value editor");
+    h.step(&json!({"type": "60"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let angle = sk
+        .constraints
+        .iter()
+        .find_map(|c| match c.kind {
+            solidcraft_engine::sketch::ConstraintKind::AnglePoints { value, .. } => Some(value.to_degrees()),
+            _ => None,
+        })
+        .expect("three-point angle constraint created");
+    assert!((angle - 60.0).abs() < 1e-4, "expected 60 deg, got {angle}");
+}
+
+/// #10137: toggling the opt-in Three-point angle option in the Sketch Palette lets three clicks
+/// define an angle at the middle point without opening a two-point distance after click two.
+#[test]
+fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [30, 0]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 0]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, 30]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.app.cam.target = cad_values::Vec3::new(15.0, 15.0, 0.0);
+    h.settle();
+
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    crate::dim_view::set_three_point_angle(&mut h.app, true);
+    h.frames(2);
+    assert!(!crate::dim_view::supports_orientation(&h.app, h.app.tool.as_ref().unwrap()), "orientation hides in 3-point angle mode");
+
+    h.step(&json!({"click": {"world": [30, 0, 0]}})).unwrap();
+    h.frames(2);
+    assert!(!crate::dim_view::editing());
+    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    h.frames(2);
+    assert!(!crate::dim_view::editing(), "second click holds vertex and waits for third point");
+    h.step(&json!({"click": {"world": [0, 30, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "third click opens the live angle draft");
+    h.step(&json!({"type": "45"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let angle = sk
+        .constraints
+        .iter()
+        .find_map(|c| match c.kind {
+            solidcraft_engine::sketch::ConstraintKind::AnglePoints { value, .. } => Some(value.to_degrees()),
+            _ => None,
+        })
+        .expect("three-point angle constraint created");
+    assert!((angle - 45.0).abs() < 1e-4, "expected 45 deg, got {angle}");
+}

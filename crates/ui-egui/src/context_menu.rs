@@ -3607,7 +3607,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     v.push(act("ui.delete", "Delete", "delete").key("Del"));
     let mut dimension = json!({ "entities": ents });
     crate::dim_view::ellipse_as_before(app.preferences.ellipse_axes, &mut dimension);
-    v.push(cmd(app, "sketch.dimension", "Sketch Dimension").with(dimension).on(ents.len() <= 2));
+    v.push(cmd(app, "sketch.dimension", "Sketch Dimension").with(dimension).on(ents.len() <= 2 || (curves.is_empty() && points.len() == 3)));
     // One arc alone: Sketch Dimension gives its radius, this its length along the curve (#6039).
     if let [arc] = ents.as_slice()
         && ss.sketch.curve_index(arc).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
@@ -7822,6 +7822,47 @@ mod workspace_menu_tests {
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_diameter"));
         h.app.start("sketch.toggle_diameter");
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+    }
+
+    #[test]
+    fn context_menu_enables_sketch_dimension_for_three_selected_points() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let p1 = h.app.run("sketch.point", json!({"point": [30, 0]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+        let pv = h.app.run("sketch.point", json!({"point": [0, 0]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+        let p2 = h.app.run("sketch.point", json!({"point": [0, 30]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+        let p3 = h.app.run("sketch.point", json!({"point": [30, 30]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
+        let l1 = h.app.run("sketch.line", json!({"points": [[0, -10], [20, -10]], "connect": false})).unwrap()["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Four points: Sketch Dimension stays disabled.
+        h.app.session.selection = vec![
+            Sel::SketchPoint { id: p1.clone() },
+            Sel::SketchPoint { id: pv.clone() },
+            Sel::SketchPoint { id: p2.clone() },
+            Sel::SketchPoint { id: p3 },
+        ];
+        let dim_four = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.dimension").expect("dimension item");
+        assert!(!dim_four.enabled, "four points must keep Sketch Dimension disabled");
+
+        // Mixed curve + two points: Sketch Dimension stays disabled.
+        h.app.session.selection =
+            vec![Sel::SketchCurve { id: l1, sketch: None }, Sel::SketchPoint { id: pv.clone() }, Sel::SketchPoint { id: p2.clone() }];
+        let dim_mixed = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.dimension").expect("dimension item");
+        assert!(!dim_mixed.enabled, "curve plus two points must keep Sketch Dimension disabled");
+
+        // Three sketch points: Sketch Dimension is enabled and creates a three-point angle.
+        h.app.session.selection = vec![Sel::SketchPoint { id: p1 }, Sel::SketchPoint { id: pv }, Sel::SketchPoint { id: p2 }];
+        let dim_three = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.dimension").expect("dimension item");
+        assert!(dim_three.enabled, "three sketch points enable Sketch Dimension");
+        run_item(&mut h.app, &dim_three, egui::pos2(0.0, 0.0));
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert!(
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::AnglePoints { .. })),
+            "context menu creates three-point angle dimension"
+        );
     }
 
     #[test]

@@ -557,7 +557,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         // with no frame yet in the sketch (between midpoints the command adds) keeps the spot the
         // preview showed.
         let in_clicked_sector = |kind: &ConstraintKind, stored: Vec2, pointer: Vec2| {
-            let angle = matches!(kind, ConstraintKind::Angle { .. });
+            let angle = matches!(kind, ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. });
             let Some(frame) = unsolved_frame(app, kind) else { return !angle };
             let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
             if angle {
@@ -774,8 +774,8 @@ fn dimension_draft(
     radial_diameter: Option<bool>,
 ) -> Result<(String, String, DimensionDraft), String> {
     let sketch = app.session.active_sketch.ok_or("Edit a sketch to add a dimension")?;
-    if entities.is_empty() || entities.len() > 2 || at.is_some_and(|at| !at.x.is_finite() || !at.y.is_finite()) {
-        return Err("Pick one edge or two endpoints, then place the dimension".into());
+    if entities.is_empty() || entities.len() > 3 || at.is_some_and(|at| !at.x.is_finite() || !at.y.is_finite()) {
+        return Err("Pick one edge, two entities, or three points, then place the dimension".into());
     }
     let radial_diameter = radial_curve_default(app, &entities).and(radial_diameter);
     // A dimension the sketch can't take (it would over-constrain it) becomes a driven one,
@@ -1250,7 +1250,7 @@ pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
 /// spline, or two lines) is picked. A circle or arc picked with a point or another circle or arc
 /// is a linear target: the dimension goes to its edge.
 pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) -> bool {
-    if tool.kind != crate::tools::Kind::Dimension {
+    if tool.kind != crate::tools::Kind::Dimension || tool.three_point_angle {
         return false;
     }
     if tool.picks.is_empty() {
@@ -1348,6 +1348,20 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
         }
         e.fresh = FRESH;
     });
+}
+
+/// Toggle three-point angle mode on the active Dimension tool (#10137), dropping any
+/// in-progress picks or live draft so the next three point clicks define an angle at the middle
+/// point.
+pub(crate) fn set_three_point_angle(app: &mut SolveApp, on: bool) {
+    let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) else { return };
+    if tool.three_point_angle == on {
+        return;
+    }
+    tool.three_point_angle = on;
+    tool.picks.clear();
+    tool.point_picks.clear();
+    cancel();
 }
 
 /// Keep the inline dimension editor focused after changing orientation in the Sketch Palette.
@@ -2090,7 +2104,7 @@ fn middle_spot_follows_click(app: &SolveApp, key: &str, draft: &DimensionDraft, 
 /// (stored form), in the sketch as the design holds it before the dimension is solved: the one
 /// `sketch.dimension` reads `text_at` against. None for any other dimension.
 fn unsolved_sector(app: &SolveApp, kind: &ConstraintKind, pointer: Vec2) -> Option<DimFrame> {
-    if !matches!(kind, ConstraintKind::Angle { .. }) {
+    if !matches!(kind, ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. }) {
         return None;
     }
     let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
@@ -2101,9 +2115,10 @@ fn unsolved_sector(app: &SolveApp, kind: &ConstraintKind, pointer: Vec2) -> Opti
 /// vertex): where the value is chooses which of the four sectors at the vertex the command
 /// measures (review of #29997), so the spot must lie well inside `sector`, the one the pointer
 /// chose before the solve, and not within a tenth of its sweep of either line. True for every
-/// dimension but an angle between two lines; false for one whose sector is unknown.
+/// dimension but an angle between two lines or three points; false for one whose sector is
+/// unknown.
 fn keeps_sector(kind: &ConstraintKind, sector: Option<DimFrame>, spot: Vec2) -> bool {
-    if !matches!(kind, ConstraintKind::Angle { .. }) {
+    if !matches!(kind, ConstraintKind::Angle { .. } | ConstraintKind::AnglePoints { .. }) {
         return true;
     }
     let Some(DimFrame::Angular { d0, sweep, .. }) = sector else { return false };

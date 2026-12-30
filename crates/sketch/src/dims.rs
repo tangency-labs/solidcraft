@@ -289,6 +289,13 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let (d0, d1) = (da * s, db * s);
             DimFrame::Angular { vertex, d0, sweep: d0.cross(d1).det_atan2(d0.dot(d1)).rem_euclid(std::f64::consts::TAU) }
         }
+        AnglePoints { a, vertex, b, .. } => {
+            let (pa, pv, pb) = (sk.point(a)?, sk.point(vertex)?, sk.point(b)?);
+            let d0 = cad_geom::sketch::line_direction(pv, pa)?;
+            let d1 = cad_geom::sketch::line_direction(pv, pb)?;
+            let sweep = (cad_geom::label_place::direction(d1) - cad_geom::label_place::direction(d0)).rem_euclid(std::f64::consts::TAU);
+            DimFrame::Angular { vertex: pv, d0, sweep }
+        }
         _ => return None,
     })
 }
@@ -519,6 +526,15 @@ pub fn dim_reach(sk: &Sketch, k: &ConstraintKind) -> [Option<(Vec2, Vec2)>; 2] {
         LinearDiameter { p, l, .. } => (p, l, false),
         LineCircleDistance { l, .. } => return [line_ends(sk, l), None],
         Angle { a, b, .. } => return [line_ends(sk, a), line_ends(sk, b)],
+        AnglePoints { a, vertex, b, .. } => {
+            let line_between = |u: usize, v: usize| {
+                sk.curves.iter().enumerate().find_map(|(i, c)| match c.kind {
+                    CurveKind::Line { a: p, b: q } if (p == u && q == v) || (p == v && q == u) => line_ends(sk, i),
+                    _ => None,
+                })
+            };
+            return [line_between(vertex, a), line_between(vertex, b)];
+        }
         LineAngle { l, value } => {
             let seg = line_ends(sk, l);
             return if value < 0.0 { [seg, None] } else { [None, seg] };

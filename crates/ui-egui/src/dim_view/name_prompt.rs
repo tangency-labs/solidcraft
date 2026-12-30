@@ -127,7 +127,7 @@ fn measures(kind: &ConstraintKind) -> &'static str {
         ArcLength { .. } => "arc_length",
         Radius { .. } => "radius",
         Diameter { .. } | LinearDiameter { .. } => "diameter",
-        Angle { .. } | LineAngle { .. } => "angle",
+        Angle { .. } | AnglePoints { .. } | LineAngle { .. } => "angle",
         ArcSweep { .. } => "sweep",
         OffsetDistance { .. } => "offset",
         _ => "distance",

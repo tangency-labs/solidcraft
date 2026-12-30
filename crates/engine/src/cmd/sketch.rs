@@ -4506,6 +4506,9 @@ fn in_plain_words(sk: &Sketch, kind: &ConstraintKind) -> Option<String> {
         ConstraintKind::PointOnCurve { p, c } => format!("{} is held on {}", point(p)?, curve(c)?),
         ConstraintKind::Fix { p } => format!("{} is fixed", point(p)?),
         ConstraintKind::Angle { a, b, .. } => format!("the angle between {} and {} is dimensioned", curve(a)?, curve(b)?),
+        ConstraintKind::AnglePoints { a, vertex, b, .. } => {
+            format!("the angle at {} between {} and {} is dimensioned", point(vertex)?, point(a)?, point(b)?)
+        }
         ConstraintKind::LineAngle { l, .. } => format!("the angle of {} is dimensioned", curve(l)?),
         ConstraintKind::PointLineDistance { p, l, .. } => format!("the distance from {} to {} is dimensioned", point(p)?, curve(l)?),
         _ => return None,
@@ -6330,8 +6333,8 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let asked = p.get("entities");
     let p = &super::sketch_project::project_entities(s, p, cmd)?;
     let ents = string_list(cmd, p, "entities")?;
-    if ents.is_empty() || ents.len() > 2 {
-        return Err(bad(cmd, "`entities` must list one or two sketch entities"));
+    if ents.is_empty() || ents.len() > 3 {
+        return Err(bad(cmd, "`entities` must list one to three sketch entities"));
     }
     let ty = str_(p, "type").unwrap_or("auto").to_ascii_lowercase();
     let ty = match (ty.as_str(), str_(p, "orientation").map(str::to_ascii_lowercase).as_deref()) {
@@ -6478,6 +6481,10 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             Some(r) => Some(ent(r)?),
             None => None,
         };
+        let e2 = match ents.get(2) {
+            Some(r) => Some(ent(r)?),
+            None => None,
+        };
         let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
         let is_circle = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. }));
         let is_round = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
@@ -6492,275 +6499,318 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let mut alt: Option<(ConstraintKind, f64)> = None;
         // A free line measured to a linked one (an origin axis, a projected edge): (line, link).
         let mut keep_parallel: Option<(usize, usize)> = None;
-        let (mut k, mut cur): (ConstraintKind, f64) = match (e0, e1) {
-            ((None, Some(c)), None) if ty == "sweep" => {
-                let angle = arc_len(sk, c).zip(sk.radius(c)).map(|(len, r)| len / r).ok_or_else(|| bad(cmd, "sweep needs an arc"))?;
-                let angle = if sk.curves.get(c).is_some_and(|c| c.reversed) { -angle } else { angle };
-                (ConstraintKind::ArcSweep { c, value: angle }, angle)
-            }
-            ((None, Some(c)), None) if is_line(c) => {
-                let (a, b) = line_pts(sk, c).unwrap_or_default();
-                // An ellipse's axis is a construction axis, not a free line: its length, the
-                // whole axis, wherever the text is.
-                let ty = if ty == "auto" && sk.is_ellipse_axis(c) { "length" } else { ty.as_str() };
-                match auto_orientation(ty, a, b, text_at) {
-                    "angle" => {
-                        let angle = (b - a).angle();
-                        (ConstraintKind::LineAngle { l: c, value: angle }, angle)
-                    }
-                    "horizontal" => {
-                        (ConstraintKind::DistanceX { p: line_ends(sk, c).0, q: line_ends(sk, c).1, value: (b.x - a.x).abs() }, (b.x - a.x).abs())
-                    }
-                    "vertical" => {
-                        (ConstraintKind::DistanceY { p: line_ends(sk, c).0, q: line_ends(sk, c).1, value: (b.y - a.y).abs() }, (b.y - a.y).abs())
-                    }
-                    _ => (ConstraintKind::Length { l: c, value: a.dist(b) }, a.dist(b)),
+        let (mut k, mut cur): (ConstraintKind, f64) = match (e0, e1, e2) {
+            ((Some(p0), None), Some((Some(p1), None)), Some((Some(p2), None))) => {
+                if !matches!(ty.as_str(), "auto" | "angle") {
+                    return Err(bad(cmd, "three points can only define an angle dimension"));
+                }
+                if p0 == p1 || p2 == p1 || p0 == p2 {
+                    return Err(bad(cmd, "a three-point angle dimension needs three distinct points"));
+                }
+                let (pa, pv, pb) = (
+                    sk.point(p0).ok_or_else(|| bad(cmd, "unknown sketch point"))?,
+                    sk.point(p1).ok_or_else(|| bad(cmd, "unknown sketch point"))?,
+                    sk.point(p2).ok_or_else(|| bad(cmd, "unknown sketch point"))?,
+                );
+                let Some(da) = cad_geom::sketch::line_direction(pv, pa) else {
+                    return Err(bad(cmd, "the outer points cannot coincide with the vertex"));
+                };
+                let Some(db) = cad_geom::sketch::line_direction(pv, pb) else {
+                    return Err(bad(cmd, "the outer points cannot coincide with the vertex"));
+                };
+                let tau = std::f64::consts::TAU;
+                let a0 = cad_geom::label_place::direction(da);
+                let ccw = (cad_geom::label_place::direction(db) - a0).rem_euclid(tau);
+                if ccw <= 1e-9 || tau - ccw <= 1e-9 {
+                    return Err(bad(cmd, "the two outer points lie on the same ray from the middle point"));
+                }
+                let direct = (ConstraintKind::AnglePoints { a: p0, vertex: p1, b: p2, value: ccw }, ccw);
+                let reflex = (ConstraintKind::AnglePoints { a: p2, vertex: p1, b: p0, value: tau - ccw }, tau - ccw);
+                if let Some(dt) = text_at.and_then(|t| cad_geom::sketch::line_direction(pv, t)) {
+                    let off = (cad_geom::label_place::direction(dt) - a0).rem_euclid(tau);
+                    if off <= ccw { direct } else { reflex }
+                } else if ccw <= std::f64::consts::PI {
+                    alt = Some(reflex);
+                    direct
+                } else {
+                    alt = Some(direct);
+                    reflex
                 }
             }
-            ((None, Some(c)), None) if ty == "arc_length" || ty == "arclength" => {
-                let len = arc_len(sk, c).ok_or_else(|| bad(cmd, "arc length needs an arc"))?;
-                (ConstraintKind::ArcLength { c, value: len }, len)
-            }
-            ((None, Some(c)), None) if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Ellipse { .. })) => {
-                // Ellipse: the major radius is the centre–axis-end distance, the minor its own.
-                let Some(CurveKind::Ellipse { c: cp, m, r }) = sk.curves.get(c).map(|x| x.kind.clone()) else {
-                    return Err(bad(cmd, "ellipse"));
-                };
-                // A half-axis, chosen by where the text is: the distance from the centre to an
-                // axis end (the ellipse's own major end when its major axis is gone), or the
-                // minor radius when its minor axis is gone or it never had one.
-                if matches!(ty.as_str(), "major" | "minor") || (ty == "auto" && half_axes) {
-                    let (major, minor) = sk.ellipse_axis_lines(c).unwrap_or((None, None));
-                    let ends = (m, major.map(|(_, m2)| m2), minor.map(|(_, n1, n2)| [n1, n2]));
-                    // With one half-axis already held, the other is the only one left to guess.
-                    let ty = match (ty.as_str(), half_axes_held(sk, c, cp, m, major, minor)) {
-                        ("auto", (true, false)) => "minor".to_string(),
-                        ("auto", (false, true)) => "major".to_string(),
-                        _ => ty.clone(),
+            (_, _, Some(_)) => return Err(bad(cmd, "a three-point angle dimension needs three points")),
+            (e0, e1, None) => match (e0, e1) {
+                ((None, Some(c)), None) if ty == "sweep" => {
+                    let angle = arc_len(sk, c).zip(sk.radius(c)).map(|(len, r)| len / r).ok_or_else(|| bad(cmd, "sweep needs an arc"))?;
+                    let angle = if sk.curves.get(c).is_some_and(|c| c.reversed) { -angle } else { angle };
+                    (ConstraintKind::ArcSweep { c, value: angle }, angle)
+                }
+                ((None, Some(c)), None) if is_line(c) => {
+                    let (a, b) = line_pts(sk, c).unwrap_or_default();
+                    // An ellipse's axis is a construction axis, not a free line: its length, the
+                    // whole axis, wherever the text is.
+                    let ty = if ty == "auto" && sk.is_ellipse_axis(c) { "length" } else { ty.as_str() };
+                    match auto_orientation(ty, a, b, text_at) {
+                        "angle" => {
+                            let angle = (b - a).angle();
+                            (ConstraintKind::LineAngle { l: c, value: angle }, angle)
+                        }
+                        "horizontal" => {
+                            (ConstraintKind::DistanceX { p: line_ends(sk, c).0, q: line_ends(sk, c).1, value: (b.x - a.x).abs() }, (b.x - a.x).abs())
+                        }
+                        "vertical" => {
+                            (ConstraintKind::DistanceY { p: line_ends(sk, c).0, q: line_ends(sk, c).1, value: (b.y - a.y).abs() }, (b.y - a.y).abs())
+                        }
+                        _ => (ConstraintKind::Length { l: c, value: a.dist(b) }, a.dist(b)),
+                    }
+                }
+                ((None, Some(c)), None) if ty == "arc_length" || ty == "arclength" => {
+                    let len = arc_len(sk, c).ok_or_else(|| bad(cmd, "arc length needs an arc"))?;
+                    (ConstraintKind::ArcLength { c, value: len }, len)
+                }
+                ((None, Some(c)), None) if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Ellipse { .. })) => {
+                    // Ellipse: the major radius is the centre–axis-end distance, the minor its own.
+                    let Some(CurveKind::Ellipse { c: cp, m, r }) = sk.curves.get(c).map(|x| x.kind.clone()) else {
+                        return Err(bad(cmd, "ellipse"));
                     };
-                    let (which, end) = ellipse_half_axis(sk, cp, ends, r, &ty, text_at, previous_axis.as_deref());
-                    axis = Some(which);
-                    match end {
-                        Some(end) => {
-                            let d = sk.point(cp).zip(sk.point(end)).map(|(a, b)| a.dist(b)).unwrap_or(0.0);
-                            (ConstraintKind::Distance { p: cp, q: end, value: d }, d)
-                        }
-                        None => (ConstraintKind::Radius { c, value: r }, r),
-                    }
-                } else {
-                    (ConstraintKind::Radius { c, value: r }, r)
-                }
-            }
-            ((None, Some(c)), None) => {
-                let r = sk.radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
-                let diameter = ty == "diameter" || (ty != "radius" && is_circle(c));
-                if diameter { (ConstraintKind::Diameter { c, value: 2.0 * r }, 2.0 * r) } else { (ConstraintKind::Radius { c, value: r }, r) }
-            }
-            ((Some(a), None), Some((Some(b), None))) => {
-                let (pa, pb) = (sk.point(a).unwrap_or_default(), sk.point(b).unwrap_or_default());
-                let orientation = if ents.iter().all(|id| id.starts_with("mid:")) {
-                    midpoint_orientation(&ty, pa, pb, text_at)
-                } else {
-                    auto_orientation(&ty, pa, pb, text_at)
-                };
-                match orientation {
-                    "horizontal" => (ConstraintKind::DistanceX { p: a, q: b, value: (pb.x - pa.x).abs() }, (pb.x - pa.x).abs()),
-                    "vertical" => (ConstraintKind::DistanceY { p: a, q: b, value: (pb.y - pa.y).abs() }, (pb.y - pa.y).abs()),
-                    _ => (ConstraintKind::Distance { p: a, q: b, value: pa.dist(pb) }, pa.dist(pb)),
-                }
-            }
-            ((Some(q), None), Some((None, Some(l)))) | ((None, Some(l)), Some((Some(q), None))) if is_line(l) => {
-                let (a, b) = line_pts(sk, l).unwrap_or_default();
-                let pq = sk.point(q).unwrap_or_default();
-                let d = (b - a).normalized().map(|d| d.cross(pq - a).abs()).unwrap_or(0.0);
-                if diameter_about(sk, l, &ty) {
-                    (ConstraintKind::LinearDiameter { p: q, l, value: 2.0 * d }, 2.0 * d)
-                } else {
-                    (ConstraintKind::PointLineDistance { p: q, l, value: d }, d)
-                }
-            }
-            // An arc and one of its own end points (or a point on that end): its length (#754).
-            ((Some(q), None), Some((None, Some(c)))) | ((None, Some(c)), Some((Some(q), None))) if arc_end(sk, c, q) => {
-                let len = arc_len(sk, c).ok_or_else(|| bad(cmd, "arc length needs an arc"))?;
-                (ConstraintKind::ArcLength { c, value: len }, len)
-            }
-            ((None, Some(a)), Some((None, Some(b)))) if ty == "overall_length" => {
-                let current = sk
-                    .center(a)
-                    .zip(sk.center(b))
-                    .zip(sk.radius(a).zip(sk.radius(b)))
-                    .map(|((ca, cb), (ra, rb))| ca.dist(cb) + ra + rb)
-                    .ok_or_else(|| bad(cmd, "overall slot length needs two arc caps"))?;
-                (ConstraintKind::SlotOverallLength { a, b, value: current }, current)
-            }
-            ((None, Some(a)), Some((None, Some(b)))) if is_line(a) && is_line(b) => {
-                let (a0, a1) = line_pts(sk, a).unwrap_or_default();
-                let (b0, b1) = line_pts(sk, b).unwrap_or_default();
-                let (da, db) = (a1 - a0, b1 - b0);
-                if taper {
-                    taper_angle(sk, a, b)?
-                } else if da.cross(db).abs() < 1e-9 * da.len() * db.len() && ty != "angle" {
-                    // Parallel lines: distance between them (a diameter about a centerline).
-                    // The reference is a centerline, else an origin or sketch axis in either pick
-                    // order, so the free line is the one kept parallel to it. Other linked lines
-                    // (a projected edge) keep the pick order and get no Parallel.
-                    let linked = |c: usize| sk.curves.get(c).is_some_and(|c| c.link.is_some());
-                    let axis = |c| dimension_axis(sk, c);
-                    // A centerline comes first, then an axis, whichever was picked first.
-                    let centerline = |c: usize| sk.curves.get(c).is_some_and(|c| c.centerline);
-                    let a_ref = centerline(a) || (!centerline(b) && axis(a) && !linked(b));
-                    let (a, b, b0) = if a_ref { (a, b, b0) } else { (b, a, a0) };
-                    let (bq, _) = line_ends(sk, b);
-                    let (a0, a1) = line_pts(sk, a).unwrap_or_default();
-                    let d = (a1 - a0).normalized().map(|d| d.cross(b0 - a0).abs()).unwrap_or(0.0);
-                    if diameter_about(sk, a, &ty) {
-                        (ConstraintKind::LinearDiameter { p: bq, l: a, value: 2.0 * d }, 2.0 * d)
-                    } else {
-                        if axis(a) && !linked(b) {
-                            keep_parallel = Some((b, a));
-                        }
-                        (ConstraintKind::PointLineDistance { p: bq, l: a, value: d }, d)
-                    }
-                } else {
-                    match (text_at, angle_from_shared_end(a, b, (a0, a1), (b0, b1))) {
-                        (Some(t), _) => angle_by_sector(a, b, (a0, a1), (b0, b1), t).ok_or_else(|| bad(cmd, "cannot place that angle"))?,
-                        // Two lines from one point (two radii, a corner) measure the angle
-                        // between them, from that point towards their other ends (#2724).
-                        (None, Some((between, supplement))) => {
-                            alt = Some(supplement);
-                            between
-                        }
-                        (None, None) => {
-                            let mut ang = da.cross(db).det_atan2(da.dot(db));
-                            let (mut ka, mut kb) = (a, b);
-                            if ang < 0.0 {
-                                ang = -ang;
-                                std::mem::swap(&mut ka, &mut kb);
+                    // A half-axis, chosen by where the text is: the distance from the centre to an
+                    // axis end (the ellipse's own major end when its major axis is gone), or the
+                    // minor radius when its minor axis is gone or it never had one.
+                    if matches!(ty.as_str(), "major" | "minor") || (ty == "auto" && half_axes) {
+                        let (major, minor) = sk.ellipse_axis_lines(c).unwrap_or((None, None));
+                        let ends = (m, major.map(|(_, m2)| m2), minor.map(|(_, n1, n2)| [n1, n2]));
+                        // With one half-axis already held, the other is the only one left to guess.
+                        let ty = match (ty.as_str(), half_axes_held(sk, c, cp, m, major, minor)) {
+                            ("auto", (true, false)) => "minor".to_string(),
+                            ("auto", (false, true)) => "major".to_string(),
+                            _ => ty.clone(),
+                        };
+                        let (which, end) = ellipse_half_axis(sk, cp, ends, r, &ty, text_at, previous_axis.as_deref());
+                        axis = Some(which);
+                        match end {
+                            Some(end) => {
+                                let d = sk.point(cp).zip(sk.point(end)).map(|(a, b)| a.dist(b)).unwrap_or(0.0);
+                                (ConstraintKind::Distance { p: cp, q: end, value: d }, d)
                             }
-                            // Two lines make two angles, θ and 180° − θ, whichever way they were
-                            // drawn: the acute one unless the value asks for the other.
-                            let direct = (ConstraintKind::Angle { a: ka, b: kb, value: ang, flip: false }, ang);
-                            let supplement =
-                                (ConstraintKind::Angle { a: kb, b: ka, value: std::f64::consts::PI - ang, flip: true }, std::f64::consts::PI - ang);
-                            let (acute, obtuse) = if ang <= std::f64::consts::FRAC_PI_2 { (direct, supplement) } else { (supplement, direct) };
-                            alt = Some(obtuse);
-                            acute
+                            None => (ConstraintKind::Radius { c, value: r }, r),
+                        }
+                    } else {
+                        (ConstraintKind::Radius { c, value: r }, r)
+                    }
+                }
+                ((None, Some(c)), None) => {
+                    let r = sk.radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                    let diameter = ty == "diameter" || (ty != "radius" && is_circle(c));
+                    if diameter { (ConstraintKind::Diameter { c, value: 2.0 * r }, 2.0 * r) } else { (ConstraintKind::Radius { c, value: r }, r) }
+                }
+                ((Some(a), None), Some((Some(b), None))) => {
+                    let (pa, pb) = (sk.point(a).unwrap_or_default(), sk.point(b).unwrap_or_default());
+                    let orientation = if ents.iter().all(|id| id.starts_with("mid:")) {
+                        midpoint_orientation(&ty, pa, pb, text_at)
+                    } else {
+                        auto_orientation(&ty, pa, pb, text_at)
+                    };
+                    match orientation {
+                        "horizontal" => (ConstraintKind::DistanceX { p: a, q: b, value: (pb.x - pa.x).abs() }, (pb.x - pa.x).abs()),
+                        "vertical" => (ConstraintKind::DistanceY { p: a, q: b, value: (pb.y - pa.y).abs() }, (pb.y - pa.y).abs()),
+                        _ => (ConstraintKind::Distance { p: a, q: b, value: pa.dist(pb) }, pa.dist(pb)),
+                    }
+                }
+                ((Some(q), None), Some((None, Some(l)))) | ((None, Some(l)), Some((Some(q), None))) if is_line(l) => {
+                    let (a, b) = line_pts(sk, l).unwrap_or_default();
+                    let pq = sk.point(q).unwrap_or_default();
+                    let d = (b - a).normalized().map(|d| d.cross(pq - a).abs()).unwrap_or(0.0);
+                    if diameter_about(sk, l, &ty) {
+                        (ConstraintKind::LinearDiameter { p: q, l, value: 2.0 * d }, 2.0 * d)
+                    } else {
+                        (ConstraintKind::PointLineDistance { p: q, l, value: d }, d)
+                    }
+                }
+                // An arc and one of its own end points (or a point on that end): its length (#754).
+                ((Some(q), None), Some((None, Some(c)))) | ((None, Some(c)), Some((Some(q), None))) if arc_end(sk, c, q) => {
+                    let len = arc_len(sk, c).ok_or_else(|| bad(cmd, "arc length needs an arc"))?;
+                    (ConstraintKind::ArcLength { c, value: len }, len)
+                }
+                ((None, Some(a)), Some((None, Some(b)))) if ty == "overall_length" => {
+                    let current = sk
+                        .center(a)
+                        .zip(sk.center(b))
+                        .zip(sk.radius(a).zip(sk.radius(b)))
+                        .map(|((ca, cb), (ra, rb))| ca.dist(cb) + ra + rb)
+                        .ok_or_else(|| bad(cmd, "overall slot length needs two arc caps"))?;
+                    (ConstraintKind::SlotOverallLength { a, b, value: current }, current)
+                }
+                ((None, Some(a)), Some((None, Some(b)))) if is_line(a) && is_line(b) => {
+                    let (a0, a1) = line_pts(sk, a).unwrap_or_default();
+                    let (b0, b1) = line_pts(sk, b).unwrap_or_default();
+                    let (da, db) = (a1 - a0, b1 - b0);
+                    if taper {
+                        taper_angle(sk, a, b)?
+                    } else if da.cross(db).abs() < 1e-9 * da.len() * db.len() && ty != "angle" {
+                        // Parallel lines: distance between them (a diameter about a centerline).
+                        // The reference is a centerline, else an origin or sketch axis in either pick
+                        // order, so the free line is the one kept parallel to it. Other linked lines
+                        // (a projected edge) keep the pick order and get no Parallel.
+                        let linked = |c: usize| sk.curves.get(c).is_some_and(|c| c.link.is_some());
+                        let axis = |c| dimension_axis(sk, c);
+                        // A centerline comes first, then an axis, whichever was picked first.
+                        let centerline = |c: usize| sk.curves.get(c).is_some_and(|c| c.centerline);
+                        let a_ref = centerline(a) || (!centerline(b) && axis(a) && !linked(b));
+                        let (a, b, b0) = if a_ref { (a, b, b0) } else { (b, a, a0) };
+                        let (bq, _) = line_ends(sk, b);
+                        let (a0, a1) = line_pts(sk, a).unwrap_or_default();
+                        let d = (a1 - a0).normalized().map(|d| d.cross(b0 - a0).abs()).unwrap_or(0.0);
+                        if diameter_about(sk, a, &ty) {
+                            (ConstraintKind::LinearDiameter { p: bq, l: a, value: 2.0 * d }, 2.0 * d)
+                        } else {
+                            if axis(a) && !linked(b) {
+                                keep_parallel = Some((b, a));
+                            }
+                            (ConstraintKind::PointLineDistance { p: bq, l: a, value: d }, d)
+                        }
+                    } else {
+                        match (text_at, angle_from_shared_end(a, b, (a0, a1), (b0, b1))) {
+                            (Some(t), _) => angle_by_sector(a, b, (a0, a1), (b0, b1), t).ok_or_else(|| bad(cmd, "cannot place that angle"))?,
+                            // Two lines from one point (two radii, a corner) measure the angle
+                            // between them, from that point towards their other ends (#2724).
+                            (None, Some((between, supplement))) => {
+                                alt = Some(supplement);
+                                between
+                            }
+                            (None, None) => {
+                                let mut ang = da.cross(db).det_atan2(da.dot(db));
+                                let (mut ka, mut kb) = (a, b);
+                                if ang < 0.0 {
+                                    ang = -ang;
+                                    std::mem::swap(&mut ka, &mut kb);
+                                }
+                                // Two lines make two angles, θ and 180° − θ, whichever way they were
+                                // drawn: the acute one unless the value asks for the other.
+                                let direct = (ConstraintKind::Angle { a: ka, b: kb, value: ang, flip: false }, ang);
+                                let supplement = (
+                                    ConstraintKind::Angle { a: kb, b: ka, value: std::f64::consts::PI - ang, flip: true },
+                                    std::f64::consts::PI - ang,
+                                );
+                                let (acute, obtuse) = if ang <= std::f64::consts::FRAC_PI_2 { (direct, supplement) } else { (supplement, direct) };
+                                alt = Some(obtuse);
+                                acute
+                            }
                         }
                     }
                 }
-            }
-            // A line and a circle or arc: the distance from the line to its edge (#1803), or to
-            // its far edge, the side that faces away from the line (#26202).
-            ((None, Some(l)), Some((None, Some(c)))) | ((None, Some(c)), Some((None, Some(l)))) if is_line(l) && is_round(c) => {
-                let (a, b) = line_pts(sk, l).unwrap_or_default();
-                let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
-                let d = (b - a).normalized().map(|u| u.cross(centre - a).abs()).ok_or_else(|| bad(cmd, "that line has no length"))?;
-                if far(c) {
-                    far_taken = true;
-                    (ConstraintKind::LineCircleDistance { l, c, value: d + r, inside: false, far: true }, d + r)
-                } else {
-                    // A line that cuts the circle measures how far its edge reaches past the line.
-                    let inside = d < r;
-                    let gap = (d - r).abs();
-                    (ConstraintKind::LineCircleDistance { l, c, value: gap, inside, far: false }, gap)
-                }
-            }
-            // A point and a circle or arc: the distance from the point to its edge, along the
-            // radius through the point (#4064), or with `far` to its far edge, across the centre.
-            // Either measures along x or y as `type` says, or with auto as where the text is
-            // says, by the rule two points follow.
-            ((Some(q), None), Some((None, Some(c)))) | ((None, Some(c)), Some((Some(q), None))) if is_round(c) => {
-                let own_centre = matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) if *centre == q);
-                if own_centre {
-                    return Err(bad(cmd, "that point is the circle's own centre: dimension its radius or diameter instead"));
-                }
-                let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
-                let at = sk.point(q).unwrap_or_default();
-                let far = far(c);
-                far_taken = far;
-                let axis = match (ty.as_str(), text_at) {
-                    ("horizontal", _) => LinearAxis::Horizontal,
-                    ("vertical", _) => LinearAxis::Vertical,
-                    ("auto", Some(t)) => {
-                        let aligned = ConstraintKind::PointCircleDistance { p: q, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
-                        solidcraft_sketch::circles_axis(sk, &aligned, t)
+                // A line and a circle or arc: the distance from the line to its edge (#1803), or to
+                // its far edge, the side that faces away from the line (#26202).
+                ((None, Some(l)), Some((None, Some(c)))) | ((None, Some(c)), Some((None, Some(l)))) if is_line(l) && is_round(c) => {
+                    let (a, b) = line_pts(sk, l).unwrap_or_default();
+                    let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                    let d = (b - a).normalized().map(|u| u.cross(centre - a).abs()).ok_or_else(|| bad(cmd, "that line has no length"))?;
+                    if far(c) {
+                        far_taken = true;
+                        (ConstraintKind::LineCircleDistance { l, c, value: d + r, inside: false, far: true }, d + r)
+                    } else {
+                        // A line that cuts the circle measures how far its edge reaches past the line.
+                        let inside = d < r;
+                        let gap = (d - r).abs();
+                        (ConstraintKind::LineCircleDistance { l, c, value: gap, inside, far: false }, gap)
                     }
-                    _ => LinearAxis::Aligned,
-                };
-                let d = cad_geom::sketch::apart_along(centre, at, axis.dir()).0;
-                // A point within the circle, or within its reach along the axis, measures how far
-                // inside its near edge it lies.
-                let inside = !far && d < r;
-                let gap = cad_geom::sketch::circle_edge_gap(d, r, inside, far);
-                (ConstraintKind::PointCircleDistance { p: q, c, value: gap, inside, far, axis }, gap)
-            }
-            // Two circles or arcs: the gap between their edges, how far they overlap, or the
-            // narrowest gap between the inner one and the outer one, as they lie now (#4064). A
-            // circle `far` names is measured to its far edge, the side that faces away from the
-            // other one: both far edges give the overall extent of the two (#26202). Any of these
-            // measures along x or y as `type` says, or with auto as where the text is says, by the
-            // rule two points follow ([`solidcraft_sketch::circles_axis`]).
-            ((None, Some(a)), Some((None, Some(b)))) if is_round(a) && is_round(b) => {
-                if a == b {
-                    return Err(bad(cmd, "pick two different circles or arcs"));
                 }
-                let round = |c: usize| sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"));
-                let ((ca, ra), (cb, rb)) = (round(a)?, round(b)?);
-                let apart = |axis: LinearAxis| cad_geom::sketch::apart_along(ca, cb, axis.dir()).0;
-                let inside = |d: f64| d + ra.min(rb) <= ra.max(rb);
-                let (far_a, far_b) = (far(a), far(b));
-                far_taken = far_a || far_b;
-                // One inside the other, a far edge measures nothing their gap does not.
-                if far_taken && inside(apart(LinearAxis::Aligned)) {
-                    return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other"));
-                }
-                let axis = match (ty.as_str(), text_at) {
-                    ("horizontal", _) => LinearAxis::Horizontal,
-                    ("vertical", _) => LinearAxis::Vertical,
-                    ("auto", Some(t)) => {
-                        let circles = TwoCircles::picked(apart(LinearAxis::Aligned), ra, rb, far_a, far_b);
-                        let aligned = ConstraintKind::CircleCircleDistance { a, b, value: 0.0, circles, axis: LinearAxis::Aligned };
-                        let axis = solidcraft_sketch::circles_axis(sk, &aligned, t);
-                        // Where the circles lie one inside the other along that axis, a far edge
-                        // stays aligned rather than refuse the place; near edges stay aligned where
-                        // along that axis they would cross or nest, so the gap picked keeps its
-                        // meaning. An explicit horizontal or vertical measures that overlap.
-                        let changes = |axis: LinearAxis| TwoCircles::of(apart(axis), ra, rb) != TwoCircles::of(apart(LinearAxis::Aligned), ra, rb);
-                        let near_changes = !far_taken && !slot_caps(sk, a, b) && changes(axis);
-                        if (far_taken && inside(apart(axis))) || near_changes { LinearAxis::Aligned } else { axis }
+                // A point and a circle or arc: the distance from the point to its edge, along the
+                // radius through the point (#4064), or with `far` to its far edge, across the centre.
+                // Either measures along x or y as `type` says, or with auto as where the text is
+                // says, by the rule two points follow.
+                ((Some(q), None), Some((None, Some(c)))) | ((None, Some(c)), Some((Some(q), None))) if is_round(c) => {
+                    let own_centre = matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) if *centre == q);
+                    if own_centre {
+                        return Err(bad(cmd, "that point is the circle's own centre: dimension its radius or diameter instead"));
                     }
-                    _ => LinearAxis::Aligned,
-                };
-                let d = apart(axis);
-                if far_taken && inside(d) {
-                    return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other along the dimension"));
-                }
-                let caps = matches!(ty.as_str(), "auto" | "distance" | "horizontal" | "vertical") && slot_caps(sk, a, b);
-                // A slot's two arc caps, both to their outer edges: the slot's overall length.
-                if caps && far_a && far_b && axis.is_aligned() {
-                    let overall = d + ra + rb;
-                    (ConstraintKind::SlotOverallLength { a, b, value: overall }, overall)
-                }
-                // A slot's two arc caps: the centre-to-centre distance (the slot's length), not
-                // the gap between the inner edges (#7464).
-                else if caps && !far_a && !far_b {
-                    let centre = |c: usize| match sk.curves.get(c).map(|x| &x.kind) {
-                        Some(CurveKind::Arc { c, .. }) => Some(*c),
-                        _ => None,
+                    let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                    let at = sk.point(q).unwrap_or_default();
+                    let far = far(c);
+                    far_taken = far;
+                    let axis = match (ty.as_str(), text_at) {
+                        ("horizontal", _) => LinearAxis::Horizontal,
+                        ("vertical", _) => LinearAxis::Vertical,
+                        ("auto", Some(t)) => {
+                            let aligned = ConstraintKind::PointCircleDistance { p: q, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
+                            solidcraft_sketch::circles_axis(sk, &aligned, t)
+                        }
+                        _ => LinearAxis::Aligned,
                     };
-                    let (pa, pb) = centre(a).zip(centre(b)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
-                    match axis {
-                        LinearAxis::Aligned => (ConstraintKind::Distance { p: pa, q: pb, value: d }, d),
-                        LinearAxis::Horizontal => (ConstraintKind::DistanceX { p: pa, q: pb, value: d }, d),
-                        LinearAxis::Vertical => (ConstraintKind::DistanceY { p: pa, q: pb, value: d }, d),
-                    }
-                } else {
-                    let circles = TwoCircles::picked(d, ra, rb, far_a, far_b);
-                    let gap = circles.gap(d, ra, rb).max(0.0);
-                    (ConstraintKind::CircleCircleDistance { a, b, value: gap, circles, axis }, gap)
+                    let d = cad_geom::sketch::apart_along(centre, at, axis.dir()).0;
+                    // A point within the circle, or within its reach along the axis, measures how far
+                    // inside its near edge it lies.
+                    let inside = !far && d < r;
+                    let gap = cad_geom::sketch::circle_edge_gap(d, r, inside, far);
+                    (ConstraintKind::PointCircleDistance { p: q, c, value: gap, inside, far, axis }, gap)
                 }
-            }
-            _ => return Err(bad(cmd, "cannot dimension that combination of entities")),
+                // Two circles or arcs: the gap between their edges, how far they overlap, or the
+                // narrowest gap between the inner one and the outer one, as they lie now (#4064). A
+                // circle `far` names is measured to its far edge, the side that faces away from the
+                // other one: both far edges give the overall extent of the two (#26202). Any of these
+                // measures along x or y as `type` says, or with auto as where the text is says, by the
+                // rule two points follow ([`solidcraft_sketch::circles_axis`]).
+                ((None, Some(a)), Some((None, Some(b)))) if is_round(a) && is_round(b) => {
+                    if a == b {
+                        return Err(bad(cmd, "pick two different circles or arcs"));
+                    }
+                    let round = |c: usize| sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"));
+                    let ((ca, ra), (cb, rb)) = (round(a)?, round(b)?);
+                    let apart = |axis: LinearAxis| cad_geom::sketch::apart_along(ca, cb, axis.dir()).0;
+                    let inside = |d: f64| d + ra.min(rb) <= ra.max(rb);
+                    let (far_a, far_b) = (far(a), far(b));
+                    far_taken = far_a || far_b;
+                    // One inside the other, a far edge measures nothing their gap does not.
+                    if far_taken && inside(apart(LinearAxis::Aligned)) {
+                        return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other"));
+                    }
+                    let axis = match (ty.as_str(), text_at) {
+                        ("horizontal", _) => LinearAxis::Horizontal,
+                        ("vertical", _) => LinearAxis::Vertical,
+                        ("auto", Some(t)) => {
+                            let circles = TwoCircles::picked(apart(LinearAxis::Aligned), ra, rb, far_a, far_b);
+                            let aligned = ConstraintKind::CircleCircleDistance { a, b, value: 0.0, circles, axis: LinearAxis::Aligned };
+                            let axis = solidcraft_sketch::circles_axis(sk, &aligned, t);
+                            // Where the circles lie one inside the other along that axis, a far edge
+                            // stays aligned rather than refuse the place; near edges stay aligned where
+                            // along that axis they would cross or nest, so the gap picked keeps its
+                            // meaning. An explicit horizontal or vertical measures that overlap.
+                            let changes =
+                                |axis: LinearAxis| TwoCircles::of(apart(axis), ra, rb) != TwoCircles::of(apart(LinearAxis::Aligned), ra, rb);
+                            let near_changes = !far_taken && !slot_caps(sk, a, b) && changes(axis);
+                            if (far_taken && inside(apart(axis))) || near_changes { LinearAxis::Aligned } else { axis }
+                        }
+                        _ => LinearAxis::Aligned,
+                    };
+                    let d = apart(axis);
+                    if far_taken && inside(d) {
+                        return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other along the dimension"));
+                    }
+                    let caps = matches!(ty.as_str(), "auto" | "distance" | "horizontal" | "vertical") && slot_caps(sk, a, b);
+                    // A slot's two arc caps, both to their outer edges: the slot's overall length.
+                    if caps && far_a && far_b && axis.is_aligned() {
+                        let overall = d + ra + rb;
+                        (ConstraintKind::SlotOverallLength { a, b, value: overall }, overall)
+                    }
+                    // A slot's two arc caps: the centre-to-centre distance (the slot's length), not
+                    // the gap between the inner edges (#7464).
+                    else if caps && !far_a && !far_b {
+                        let centre = |c: usize| match sk.curves.get(c).map(|x| &x.kind) {
+                            Some(CurveKind::Arc { c, .. }) => Some(*c),
+                            _ => None,
+                        };
+                        let (pa, pb) = centre(a).zip(centre(b)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                        match axis {
+                            LinearAxis::Aligned => (ConstraintKind::Distance { p: pa, q: pb, value: d }, d),
+                            LinearAxis::Horizontal => (ConstraintKind::DistanceX { p: pa, q: pb, value: d }, d),
+                            LinearAxis::Vertical => (ConstraintKind::DistanceY { p: pa, q: pb, value: d }, d),
+                        }
+                    } else {
+                        let circles = TwoCircles::picked(d, ra, rb, far_a, far_b);
+                        let gap = circles.gap(d, ra, rb).max(0.0);
+                        (ConstraintKind::CircleCircleDistance { a, b, value: gap, circles, axis }, gap)
+                    }
+                }
+                _ => return Err(bad(cmd, "cannot dimension that combination of entities")),
+            },
         };
         if !far_ids.is_empty() && !far_taken {
             return Err(bad(cmd, "`far` takes a circle or arc measured from a point, a line or another circle or arc"));
