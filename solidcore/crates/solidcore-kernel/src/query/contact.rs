@@ -370,7 +370,7 @@ struct FacePieces {
     depth_patches: Option<BezierPatches>,
     /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
     /// (then no piece is dropped).
-    trims: Option<Vec<TrimPart>>,
+    trims: Option<Vec<Arc<TrimPart>>>,
     planar_box: Option<([f64; 3], [f64; 3])>,
     /// The cylinder, cone or sphere the face lies on, about the common point.
     round: Option<Implicit>,
@@ -456,14 +456,66 @@ const TRIM_PARTS: usize = 16;
 
 /// A part of a UV trim curve: the box `[u0, u1, v0, v1]` it lies in, the points whose hull,
 /// each coordinate widened by `widen`, holds it too.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct TrimPart {
     bounds: [f64; 4],
     pts: Vec<[f64; 2]>,
     widen: f64,
+    /// Its homogeneous control points and the error each coordinate may carry; none for a part
+    /// known by its box alone.
+    net: Vec<[f64; 3]>,
+    err: f64,
 }
 
 impl TrimPart {
+    /// The part of the homogeneous control points `net`, every coordinate within `err`.
+    fn of(net: Vec<[f64; 3]>, err: f64) -> Self {
+        let size = net.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let wmin = net.iter().fold(f64::INFINITY, |m, q| m.min(q[2]));
+        let pts: Vec<[f64; 2]> = net.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in &pts {
+            for (k, &v) in q.iter().enumerate() {
+                if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
+                    *l = l.min(v);
+                    *h = h.max(v);
+                }
+            }
+        }
+        // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
+        let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
+            + gamma(2) * size / wmin;
+        Self {
+            bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
+            pts,
+            widen,
+            net,
+            err,
+        }
+    }
+
+    /// The longer side of its box.
+    fn size(&self) -> f64 {
+        let [u0, u1, v0, v1] = self.bounds;
+        (u1 - u0).max(v1 - v0)
+    }
+
+    /// Its two halves, whose hulls stand off the curve by a quarter as much; `None` for a straight
+    /// part, which is its hull, and for one no wider than its error.
+    fn halves(&self) -> Option<[Self; 2]> {
+        if self.net.len() < 3 || self.size() <= 16.0 * self.widen {
+            return None;
+        }
+        let size = self
+            .net
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let err = self.err + gamma(3 * self.net.len()) * size;
+        let (left, right) = split_net(&self.net, 0.5);
+        Some([Self::of(left, err), Self::of(right, err)])
+    }
+
     /// Whether the part may meet the rectangle `[u0, u1, v0, v1]`: its box meets it, and no
     /// line through two consecutive points of its hull (the last back to the first)
     /// separates the hull from it. The box of an arc's part stands off the arc by about the
@@ -602,6 +654,30 @@ fn nurb_parts(
     segment_parts(segments, &poll).map(Some)
 }
 
+/// The control points of a Bézier segment's parts before and after `t`: de Casteljau on its
+/// homogeneous points.
+fn split_net(points: &[[f64; 3]], t: f64) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let mut level = points.to_vec();
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    while let (Some(&f), Some(&l)) = (level.first(), level.last()) {
+        left.push(f);
+        right.push(l);
+        level = level
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some([
+                    (1.0 - t) * a[0] + t * b[0],
+                    (1.0 - t) * a[1] + t * b[1],
+                    (1.0 - t) * a[2] + t * b[2],
+                ]),
+                _ => None,
+            })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
+}
+
 /// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
 /// with the parts they box, polling once per box.
 fn segment_parts(
@@ -611,29 +687,6 @@ fn segment_parts(
     let mut out = Vec::new();
     for pts in segments {
         let size = pts.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let wmin = pts.iter().fold(f64::INFINITY, |m, q| m.min(q[2]));
-        // the right part from t: de Casteljau at t on the homogeneous points
-        let cut = |p: &[[f64; 3]], t: f64| -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
-            let mut level = p.to_vec();
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            while let (Some(&f), Some(&l)) = (level.first(), level.last()) {
-                left.push(f);
-                right.push(l);
-                level = level
-                    .windows(2)
-                    .filter_map(|w| match w {
-                        [a, b] => Some([
-                            (1.0 - t) * a[0] + t * b[0],
-                            (1.0 - t) * a[1] + t * b[1],
-                            (1.0 - t) * a[2] + t * b[2],
-                        ]),
-                        _ => None,
-                    })
-                    .collect();
-            }
-            right.reverse();
-            (left, right)
-        };
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
             [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
@@ -648,27 +701,10 @@ fn segment_parts(
             let (part, next) = if i + 1 == parts {
                 (rest.clone(), Vec::new())
             } else {
-                cut(&rest, t)
+                split_net(&rest, t)
             };
             rest = next;
-            let pts: Vec<[f64; 2]> = part.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
-            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for q in &pts {
-                for (k, &v) in q.iter().enumerate() {
-                    if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
-                        *l = l.min(v);
-                        *h = h.max(v);
-                    }
-                }
-            }
-            // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
-            let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
-                + gamma(2) * size / wmin;
-            out.push(TrimPart {
-                bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
-                pts,
-                widen,
-            });
+            out.push(TrimPart::of(part, err));
         }
     }
     Ok(out)
@@ -735,7 +771,7 @@ fn trim_parts(
             out.push(TrimPart {
                 bounds,
                 pts: vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
-                widen: 0.0,
+                ..TrimPart::default()
             });
         }
     }
@@ -883,7 +919,8 @@ impl Prepared {
             let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_parts(k, b, f, keep_patches, poll)?;
+            let trims = trim_parts(k, b, f, keep_patches, poll)?
+                .map(|parts| parts.into_iter().map(Arc::new).collect());
             let planar_box = if keep_patches {
                 None
             } else {
@@ -5079,6 +5116,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cone_just_clear_of_its_pocket_is_told_apart_at_its_rim() {
+        use crate::boolean::api_brep::boolean_difference;
+        // A cone of half-angle atan(1/2) above a pocket of the same angle, lifted by h along the
+        // axis: h / sqrt(5) clear all round. The plane of its base runs on past the rim into the
+        // pocket's wall, nearer to the rim than the hull of a sixty-fourth of the circle is, 0.02.
+        for lift in [1e-3, 1e-2, 0.05] {
+            let mut k = Kernel::default();
+            let block =
+                create_box(&mut k, Point3::new(-25.0, -25.0, 0.0), 50.0, 50.0, 38.0).unwrap();
+            let hollow = create_cone(&mut k, Point3::new(0.0, 0.0, 2.0), 0.0, 19.0, 38.0).unwrap();
+            let pocket = boolean_difference(&mut k, block, hollow).unwrap();
+            let at = Point3::new(0.0, 0.0, 2.0 + lift);
+            let cone = create_cone(&mut k, at, 0.0, 16.0, 32.0).unwrap();
+            let mut pocket = GapBody::new(&k, pocket).unwrap();
+            let mut cone = GapBody::new(&k, cone).unwrap();
+            let clear = lift / 5.0_f64.sqrt();
+            let identity = cad_geom::affine::IDENTITY;
+            for (cutoff, wanted) in [(0.5 * clear, Verdict::No), (2.0 * clear, Verdict::Yes)] {
+                let placement = GapPlacement::new(&identity, &identity, 1e-5, cutoff)
+                    .unwrap()
+                    .settling_for(0.16, 0);
+                k.set_cancel_token(crate::kernel::CancelToken::with_fuel(10_000));
+                let gap = placed_gap(&k, &mut pocket, &mut cone, &placement)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(gap.verdict, wanted, "{lift} at {cutoff}: {gap:?}");
+                assert!(
+                    gap.lower <= clear + 1e-9 && clear - 1e-9 <= gap.upper,
+                    "{lift}: {gap:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_pin_across_a_shaft_is_measured_from_the_hole_in_it() {
         use crate::boolean::api_brep::boolean_difference;
         use crate::primitive::api_primitives::{create_cylinder, create_cylinder_on};
@@ -5196,7 +5268,7 @@ mod tests {
         let part = TrimPart {
             bounds: [lo[0], hi[0], lo[1], hi[1]],
             pts,
-            widen: 0.0,
+            ..TrimPart::default()
         };
         // a small square in the box's outer corner, 0.05 outside the circle
         let corner = [hi[0] - 0.01, hi[0], hi[1] - 0.01, hi[1]];

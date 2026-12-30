@@ -32,9 +32,9 @@ pub(super) struct FaceCell {
     /// The cells it is split into, made once: many pairs split the same cell, and so does every
     /// search of a [`GapBody`].
     pub(super) parts: OnceLock<Vec<Arc<FaceCell>>>,
-    /// The parts of the face's trim curves that may cross the piece, by index; `None` where the
-    /// face has none to test.
-    pub(super) crossing: Option<Vec<usize>>,
+    /// The parts of the face's trim curves that may cross the piece, none longer than it; `None`
+    /// where the face has none to test.
+    pub(super) crossing: Option<Vec<Arc<TrimPart>>>,
     /// What encloses the part of the piece on the face: the piece's own hull, or the hull of the
     /// piece cut back to the face's side of its trims ([`trimmed_hull`]).
     pub(super) hull: Hull,
@@ -228,7 +228,7 @@ impl<'a> Side<'a> {
         let (hull, normal) = match &self.stand {
             None => (cell.hull.clone(), cell.normal),
             Some(stand) => {
-                let mut points = Vec::with_capacity(cell.hull.points.len());
+                let mut points = Vec::new();
                 let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
                 let mut size = 0.0_f64;
                 for &[x, y, z] in &cell.hull.points {
@@ -672,11 +672,8 @@ pub(super) fn cell_of(
     within: Option<&FaceCell>,
 ) -> Result<Option<FaceCell>> {
     let crossing = fp.trims.as_ref().map(|parts| {
-        let may_cross = |i: &usize| parts.get(*i).is_some_and(|t| t.may_meet(piece.uv));
-        match within.and_then(|c| c.crossing.as_ref()) {
-            Some(known) => known.iter().copied().filter(may_cross).collect::<Vec<_>>(),
-            None => (0..parts.len()).filter(may_cross).collect(),
-        }
+        let known = within.and_then(|c| c.crossing.as_ref()).unwrap_or(parts);
+        trims_across(known, piece.uv)
     });
     // (a quarter of a piece that no trim crosses is on the face as that piece is)
     let settled = within.is_some_and(|c| c.crossing.as_ref().is_some_and(Vec::is_empty));
@@ -704,6 +701,28 @@ pub(super) fn cell_of(
     }))
 }
 
+/// The parts of `known` that may cross the rectangle `uv`, halved until none is longer than it. The
+/// hull of a longer one stands off its curve by more than the rectangle's size, however small that
+/// is: beside a rim no piece would be told off the face.
+fn trims_across(known: &[Arc<TrimPart>], uv: [f64; 4]) -> Vec<Arc<TrimPart>> {
+    let [u0, u1, v0, v1] = uv;
+    let size = (u1 - u0).max(v1 - v0);
+    let mut open: Vec<Arc<TrimPart>> = known.iter().rev().cloned().collect();
+    let mut out = Vec::new();
+    while let Some(part) = open.pop() {
+        if !part.may_meet(uv) {
+            continue;
+        }
+        let halves = (part.size() > size).then(|| part.halves()).flatten();
+        if let Some([first, second]) = halves {
+            open.extend([Arc::new(second), Arc::new(first)]);
+        } else {
+            out.push(part);
+        }
+    }
+    out
+}
+
 /// Whether a point is classified outside the face; a classification that fails decides nothing.
 pub(super) fn off_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, uv: Point2) -> Result<bool> {
     match face_classify_uv(k, b, fp.face, uv) {
@@ -714,7 +733,7 @@ pub(super) fn off_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, uv: Point2) ->
 }
 
 /// The most trim parts whose directions [`trimmed_hull`] cuts a piece along.
-pub(super) const TRIM_CUTS: usize = 8;
+const TRIM_CUTS: usize = 8;
 
 /// The hull of the part of a piece on its face, where the face's trims cut off a corner of
 /// it. A piece across a hole's rim carries its surface on into the hole, up to the pin in it, and is as
@@ -729,11 +748,8 @@ pub(super) fn trimmed_hull(
     b: &mut Brep,
     fp: &FacePieces,
     piece: &Piece,
-    crossing: &[usize],
+    crossing: &[Arc<TrimPart>],
 ) -> Result<Option<Hull>> {
-    let Some(parts) = &fp.trims else {
-        return Ok(None);
-    };
     let [u0, u1, v0, v1] = piece.uv;
     if !(u1 > u0 && v1 > v0) {
         return Ok(None);
@@ -747,14 +763,17 @@ pub(super) fn trimmed_hull(
     // strip across this one.
     let crossing: Vec<(&TrimPart, Vec<[f64; 2]>)> = crossing
         .iter()
-        .filter_map(|&i| parts.get(i))
-        .map(|t| (t, t.within(piece.uv)))
+        .map(|t| (t.as_ref(), t.within(piece.uv)))
         .filter(|(_, points)| !points.is_empty())
         .collect();
     let mut off: [Option<bool>; 4] = [None; 4];
     let mut kept: Vec<[f64; 2]> = corners.to_vec();
-    let step = crossing.len().div_ceil(TRIM_CUTS).max(1);
-    for (part, _) in crossing.iter().step_by(step) {
+    // As many of them, evenly spread, as cut the piece.
+    let mut cuts: Vec<usize> = (0..TRIM_CUTS)
+        .map(|i| i * crossing.len() / TRIM_CUTS)
+        .collect();
+    cuts.dedup();
+    for (part, _) in cuts.iter().filter_map(|&i| crossing.get(i)) {
         let (Some(p), Some(q)) = (part.pts.first(), part.pts.last()) else {
             continue;
         };
@@ -898,7 +917,7 @@ pub(super) fn below(
     height: impl Fn(&[f64; 2]) -> f64,
     most: f64,
 ) -> Vec<[f64; 2]> {
-    let mut out = Vec::with_capacity(points.len() + 1);
+    let mut out = Vec::new();
     let next = points.iter().skip(1).chain(points.first());
     for (p, q) in points.iter().zip(next) {
         let (hp, hq) = (height(p), height(q));
@@ -935,18 +954,16 @@ pub(super) fn cells_of(
     Ok(out)
 }
 
-/// The most cells one cell of several pieces is split into, and the most points its hull has before
-/// its box stands for it.
-const FAN: usize = 4;
+/// The most points the hull of a cell of several pieces has before its box stands for it.
 const HULL_POINTS: usize = 128;
 
 /// A face of several pieces as one cell. Where the face lies on a cylinder, a cone or a sphere, its
 /// distance from another cell is often settled without telling its pieces apart ([`round_gap`]). The
-/// hundreds of pieces of a thread's flank hang in a tree, neighbours together.
+/// hundreds of pieces of a thread's flank hang in a tree, four neighbours together.
 pub(super) fn whole_face(mut cells: Vec<Arc<FaceCell>>) -> FaceCell {
-    while cells.len() > 2 * FAN {
+    while cells.len() > 8 {
         cells = cells
-            .chunks(FAN)
+            .chunks(4)
             .map(|few| Arc::new(joined(few.to_vec())))
             .collect();
     }
