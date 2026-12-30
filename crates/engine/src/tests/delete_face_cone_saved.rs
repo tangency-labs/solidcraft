@@ -42,7 +42,7 @@ fn a_chamfered_holes_wall_delete_0_69_0_refused_runs_the_cone_to_its_apex_when_o
     assert!(rel(volume(&mut s), chamfered) < 1e-6, "the chamfered plate is as saved: {}", volume(&mut s));
 }
 
-/// `delete-face-filled-over-a-chamfer-0.76.0-scx.sc`, saved by a prerelease on scx 0.4.0
+/// `delete-face-filled-over-a-chamfer-0.76.0-scx.sc`, saved by a build on scx 0.4.0 before decision 245
 /// (`solidcraft-cli run --save`): the 40 x 30 x 20 plate with a hole of radius 10, its top rim
 /// chamfered 1, a Delete Face on the hole's wall alone, and a block 10 x 10 x 5 beside it. That
 /// version took the chamfer along unasked and filled the hole: 24000. Now the chamfer is never taken
@@ -84,6 +84,24 @@ fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
     let want = if refused { chamfered } else { 24000.0 - 1331.0 * PI / 3.0 };
     let got = of(&mut s, "Plate");
     assert!(rel(got, want) < 1e-6, "the rebuild, refused {refused}: {got} against {want}");
+}
+
+/// The same file with each step's result numbers set to this build's opens as one this build saved: no step
+/// is made again. A rebuild would not give the filled plate, so the plate would come out differently and be
+/// said; nothing is said, and no body is kept beside the timeline.
+#[test]
+fn a_design_with_this_builds_numbers_opens_without_a_rebuild() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-filled-over-a-chamfer-0.76.0-scx.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": crate::tests::retagged(&path, dir.path())}));
+    assert_eq!(s.model.last_recomputed, 0, "opening evaluated features again");
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    assert!(s.doc.find_feature("Plate Saved Model").is_none());
+    assert_eq!(error_of(&s, "DeleteFace1"), None);
+    let all = run(&mut s, "inspect.measure", json!({}));
+    let plate = all["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Plate").and_then(|b| b["volume_mm3"].as_f64()).unwrap();
+    assert!(rel(plate, 24000.0) < 1e-6, "as saved: {plate}");
 }
 
 /// `delete-face-cone-past-floor-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
