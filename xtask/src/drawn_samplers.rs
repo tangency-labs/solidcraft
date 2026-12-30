@@ -5,10 +5,14 @@
 //! non-test Rust of every app crate and the adapter and finds:
 //! - `sampling`: a function with a `for` loop over a range (`a..b`, `a..=b`), or a range iterator
 //!   (`(0..=n).map(|i| ..)`), whose body evaluates a curve or surface by a method named in
-//!   [`EVALUATORS`], outside the scx_tess wrappers ([`WRAPPERS`]);
+//!   [`EVALUATORS`], outside the scx_tess wrappers ([`WRAPPERS`]). A call whose every parameter is
+//!   a written number (`s.point_at(0.5)`, `s.point_at(if back { 0.0 } else { 1.0 })`) reads one
+//!   place of each curve the loop comes to, an end or its middle, and samples none ([`fixed`]);
 //! - `tolerance`: an `f64` or `f32` `const` or `static` whose name holds `TOL` or `EPS`, outside
 //!   the tolerance home ([`TOLERANCE_HOMES`]) and the engine's table of preference defaults
-//!   ([`PREFERENCE_DEFAULTS`]).
+//!   ([`PREFERENCE_DEFAULTS`]). A private constant that the file uses only as a share of what it
+//!   is a slack on (`limit * (1.0 - RATIO_TOL)`) has no unit, so none of scx's lengths and angles
+//!   can stand for it, and is not found ([`only_a_share`]).
 //!
 //! [`LIST`] holds today's (seeded 2026-12-18), `<path>:<scope> <kind>`, and only shrinks: a site it
 //! does not list fails, and a listed site that is gone fails until its line goes.
@@ -54,6 +58,79 @@ fn evaluates_expr(e: &syn::Expr, bound: Vec<String>) -> bool {
     evaluates(&syn::Block { brace_token: Default::default(), stmts: vec![syn::Stmt::Expr(e.clone(), None)] }, bound)
 }
 
+/// Whether `e` is a written number, or a choice between written numbers: the same place on every
+/// curve, whatever a loop comes to.
+fn fixed(e: &syn::Expr) -> bool {
+    let block = |b: &syn::Block| matches!(b.stmts.as_slice(), [syn::Stmt::Expr(e, None)] if fixed(e));
+    match e {
+        syn::Expr::Lit(l) => matches!(l.lit, syn::Lit::Float(_) | syn::Lit::Int(_)),
+        syn::Expr::Paren(p) => fixed(&p.expr),
+        syn::Expr::Unary(u) => matches!(u.op, syn::UnOp::Neg(_)) && fixed(&u.expr),
+        syn::Expr::Block(b) => block(&b.block),
+        syn::Expr::If(i) => block(&i.then_branch) && i.else_branch.as_ref().is_some_and(|(_, e)| fixed(e)),
+        _ => false,
+    }
+}
+
+/// Whether the non-test code of `file` uses the constant `name` only as a share of what it is a
+/// slack on: every use is the `name` of `x * (1.0 - name)` or `x * (1.0 + name)`, and there is one.
+/// A use inside a macro's arguments can't be read, and counts as another.
+fn only_a_share(file: &syn::File, name: &str) -> bool {
+    struct Uses<'a> {
+        name: &'a str,
+        all: usize,
+        shares: usize,
+    }
+    impl Uses<'_> {
+        fn is_name(&self, e: &syn::Expr) -> bool {
+            matches!(e, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == self.name))
+        }
+        /// `1.0 - name` or `1.0 + name`.
+        fn beside_one(&self, e: &syn::Expr) -> bool {
+            match e {
+                syn::Expr::Paren(p) => self.beside_one(&p.expr),
+                syn::Expr::Binary(b) => {
+                    let one = matches!(&*b.left, syn::Expr::Lit(l) if matches!(&l.lit, syn::Lit::Float(f) if f.base10_parse::<f64>().is_ok_and(|one| one == 1.0)));
+                    matches!(b.op, syn::BinOp::Add(_) | syn::BinOp::Sub(_)) && one && self.is_name(&b.right)
+                }
+                _ => false,
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Uses<'_> {
+        fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+            if !test_only(&i.attrs) {
+                visit::visit_item_mod(self, i);
+            }
+        }
+        fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+            if !test_only(&i.attrs) {
+                visit::visit_item_fn(self, i);
+            }
+        }
+        fn visit_expr(&mut self, e: &'ast syn::Expr) {
+            if self.is_name(e) {
+                self.all += 1;
+            }
+            visit::visit_expr(self, e);
+        }
+        fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+            if matches!(b.op, syn::BinOp::Mul(_)) {
+                self.shares += usize::from(self.beside_one(&b.left)) + usize::from(self.beside_one(&b.right));
+            }
+            visit::visit_expr_binary(self, b);
+        }
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            if m.tokens.to_string().split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == self.name) {
+                self.all += 1;
+            }
+        }
+    }
+    let mut uses = Uses { name, all: 0, shares: 0 };
+    uses.visit_file(file);
+    uses.all > 0 && uses.all == uses.shares
+}
+
 /// The names `p` binds.
 fn pattern_names(p: &syn::Pat) -> Vec<String> {
     struct N(Vec<String>);
@@ -91,13 +168,14 @@ fn mentions(e: &syn::Expr, bound: &[String]) -> bool {
 /// varies with the loop (`c.eval(&t)`, `t` the loop's index or made from it); a call whose every
 /// argument borrows something the loop does not vary, such as `model.evaluate(&doc)`, evaluates a
 /// document, not a geometry (engine `unsuppressed_but_lost`, main #34227; coordinator, c20). A
-/// call with no argument still counts. `bound`: the loop's names and those made from them.
+/// call with no argument still counts, and one at written numbers only ([`fixed`]) does not.
+/// `bound`: the loop's names and those made from them.
 fn at_a_parameter(args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>, bound: &[String]) -> bool {
-    args.is_empty()
-        || args.iter().any(|a| match a {
-            syn::Expr::Reference(r) => mentions(&r.expr, bound),
-            _ => true,
-        })
+    let varies = |a: &syn::Expr| match a {
+        syn::Expr::Reference(r) => mentions(&r.expr, bound),
+        _ => true,
+    };
+    args.is_empty() || (args.iter().any(varies) && !args.iter().all(fixed))
 }
 
 /// Whether `block` (a loop's body, the loop binding `bound`) calls one of [`EVALUATORS`] at a
@@ -130,6 +208,8 @@ pub fn sites(source: &str) -> Result<Vec<(String, &'static str, usize)>, String>
         scope: Vec<String>,
         fns: usize,
         out: Vec<(String, &'static str, usize)>,
+        /// The private constants that are only a share ([`only_a_share`]).
+        shares: Vec<String>,
     }
     impl Finder {
         fn add(&mut self, name: Option<&syn::Ident>, kind: &'static str, line: usize) {
@@ -145,7 +225,7 @@ pub fn sites(source: &str) -> Result<Vec<(String, &'static str, usize)>, String>
         fn constant(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident, ty: &syn::Type) {
             let name = ident.to_string();
             let float = matches!(type_name(ty).as_str(), "f64" | "f32");
-            if !test_only(attrs) && float && (name.contains("TOL") || name.contains("EPS")) {
+            if !test_only(attrs) && float && (name.contains("TOL") || name.contains("EPS")) && !self.shares.contains(&name) {
                 self.add(Some(ident), "tolerance", ident.span().start().line);
             }
         }
@@ -218,7 +298,15 @@ pub fn sites(source: &str) -> Result<Vec<(String, &'static str, usize)>, String>
         }
     }
     let ast = syn::parse_file(source).map_err(|e| format!("cannot parse Rust source: {e}"))?;
-    let mut f = Finder { scope: Vec::new(), fns: 0, out: Vec::new() };
+    let mut f = Finder { scope: Vec::new(), fns: 0, out: Vec::new(), shares: Vec::new() };
+    for item in &ast.items {
+        if let syn::Item::Const(c) = item
+            && matches!(c.vis, syn::Visibility::Inherited)
+            && only_a_share(&ast, &c.ident.to_string())
+        {
+            f.shares.push(c.ident.to_string());
+        }
+    }
     f.visit_file(&ast);
     Ok(f.out)
 }
@@ -356,6 +444,40 @@ mod tests {
                 "crates/kernel/src/iso.rs:stepped sampling"
             ]
         );
+    }
+
+    /// A walk along an outline that reads each piece at its middle and at its end samples nothing
+    /// (`SurfaceSheet::round_ends`); one written number beside a parameter that varies still does.
+    #[test]
+    fn a_curve_read_at_a_written_place_is_not_sampled() {
+        let src = "fn walked(segs: &[Seg], back: bool) { for m in 1..segs.len() { let s = &segs[m]; s.point_at(0.5); s.point_at(if back { 0.0 } else { 1.0 }); } }\n\
+                   fn corners(p: &[Patch]) { for k in 0..4 { p[k].eval(1.0, -0.5, 1, 0); } }\n\
+                   fn chosen(c: &Curve, t: f64) { for k in 0..4 { c.point_at(if k > 2 { t } else { 1.0 }); } }\n\
+                   fn iso(s: &Surface, n: usize) { for i in 0..n { s.eval(0.0, i as f64); } }";
+        assert_eq!(found(src).keys().collect::<Vec<_>>(), ["crates/kernel/src/iso.rs:chosen sampling", "crates/kernel/src/iso.rs:iso sampling"]);
+    }
+
+    /// A slack that is only ever a share of the limit it loosens has no unit. Taken off a length
+    /// or a number, public, unused, or named in a macro, a constant is still a tolerance.
+    #[test]
+    fn a_slack_that_is_only_a_share_is_no_tolerance() {
+        let share =
+            "const RATIO_TOL: f64 = 1e-6;\nfn chunky(a: f64, least: f64) -> bool { a < least * (1.0 - RATIO_TOL) || a > (1.0 + RATIO_TOL) * 9.0 }\n";
+        assert!(found(share).is_empty(), "{:?}", found(share));
+        let tests = "#[cfg(test)] mod tests { fn t() { let _ = 3.0 - super::RATIO_TOL; } }";
+        assert!(found(&format!("{share}{tests}")).is_empty());
+        for more in [
+            "fn near(a: f64) -> bool { a < RATIO_TOL }",
+            "fn near(a: f64) -> bool { a < 0.5 - RATIO_TOL }",
+            "fn near(a: f64) -> bool { a < 1.0 - RATIO_TOL }",
+            "fn near(a: f64) { debug_assert!(a < RATIO_TOL); }",
+            "const TWICE: f64 = 2.0 * RATIO_TOL;",
+        ] {
+            let found = found(&format!("{share}{more}"));
+            assert_eq!(found.keys().collect::<Vec<_>>(), ["crates/kernel/src/iso.rs:RATIO_TOL tolerance"], "{more}");
+        }
+        assert_eq!(found(&format!("pub {share}")).len(), 1);
+        assert_eq!(found("const RATIO_TOL: f64 = 1e-6;").len(), 1);
     }
 
     /// The workspace has no drawn sampling loop or tolerance constant beyond the list.
