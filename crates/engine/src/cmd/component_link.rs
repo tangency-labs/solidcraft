@@ -11831,6 +11831,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A joint on one of the two pieces a slot leaves of a linked plate's top (#44006): it stays on its
+    /// own piece where the piece still has its name, also when the slot moved past the pick, and it
+    /// never goes to the other piece without a word.
+    #[test]
+    fn a_joint_on_a_piece_of_a_linked_face_does_not_go_to_the_other_piece_without_a_word() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-joint-piece-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A slot 4 mm wide across the plate's whole depth, from `x` on.
+        let slot = |x: f64| json!({"length": 4, "width": 60, "height": 5, "corner": [x, -10, 6], "operation": "cut", "name": "Slot"});
+        // Where the slot goes, whether it is made again for that, the middle of the piece the joint is
+        // on then (x), and whether that is said. The slot starts at 30: the left piece's middle is 15.
+        let cases = [
+            ("moved a little", 28.0, false, 14.0, false),
+            ("moved past the pick", 8.0, false, 4.0, false),
+            ("made again as it was", 30.0, true, 15.0, false),
+            ("made again, moved a little", 28.0, true, 14.0, true),
+            // The other piece now lies under the pick, and nothing tells the two apart: it is said.
+            ("made again, moved past the pick", 8.0, true, 36.0, true),
+        ];
+        for (case, x, again, middle, told) in cases {
+            let path = dir.join(format!("{}.sc", case.replace([' ', ','], "-")));
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            run(&mut part, "solid.box", slot(30.0));
+            run(&mut part, "file.save", json!({"path": path}));
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+            run(&mut s, "component.create", json!({"name": "Peg", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "base": [100, 0, 0], "operation": "new", "body_name": "Peg"}));
+            let sides = json!({"type": "rigid", "name": "Hold", "a": {"occurrence": "Base:1", "face": [15, 20, 10]}, "b": {"occurrence": "Peg:1", "face": [100, 0, 0]}});
+            run(&mut s, "joint.create", sides);
+            if again {
+                run(&mut part, "timeline.delete", json!({"feature": "Slot"}));
+                run(&mut part, "solid.box", slot(x));
+            } else {
+                run(&mut part, "timeline.redefine", json!({"feature": "Slot", "command": "solid.box", "params": slot(x)}));
+            }
+            run(&mut part, "file.save", json!({}));
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert_eq!(update["updated"], json!(["Base"]), "{case}: {update}");
+            let list = run(&mut s, "joint.list", json!({}));
+            assert_eq!(list["errors"], json!([]), "{case}: {list}");
+            let at = list["joints"][0]["frame_a"]["origin"][0].as_f64().unwrap();
+            assert!((at - middle).abs() < 1e-6, "{case}: the joint is at x = {at}, not {middle}: {update}");
+            let lines = update["warnings"].as_array().unwrap();
+            let said = lines.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("joint Hold is now on a face that is not in the same place")));
+            assert_eq!((said, lines.len()), (told, usize::from(told)), "{case}: {update}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A feature of a linked part deleted and made again as it was: after Update Links what this
     /// design put on its faces and edges finds them where they were, as its joints do (#43702): a
     /// fillet on the boss's rim, a sketch on its top, a hole in it and an extrude up to it, its rim
