@@ -194,6 +194,7 @@ pub(super) fn ruled_walls_meeting(
     let mut guesses = [None, None];
     let mut found = None;
     let mut reach = 0.0_f64;
+    let mut one_foot = false;
     let near = tolerance / 4.0;
     for step in 0..STEPS {
         let [on_a, on_b] = &mut guesses;
@@ -214,18 +215,26 @@ pub(super) fn ruled_walls_meeting(
             // the feet of the edge lie either side of the crossing, apart along the walls: it is
             // as near to them as they are to each other, but for the walls' bend
             reach = 10.0 * apart.max(tolerance);
+            // each wall's foot of the edge is where that wall alone would put the moved edge:
+            // as near as this, the middle of the two is within the tolerance of both
+            one_foot = apart <= 2.0 * tolerance;
         }
         let close = level(a.at - p).length() <= near && level(b.at - p).length() <= near;
-        // the walls' tangent lines in the section, crossed; walls that run on into each other
-        // have one line there, and the middle of their feet is on both
+        // the walls' tangent lines in the section, crossed. Walls that run on into each other have
+        // one line there, or lines whose crossing only the walls' rounding places: the middle of
+        // the feet is on both, and stands for the crossing only where the edge's own feet are one
+        // point within the tolerance. Farther apart it would be a point on both walls beside
+        // their edge, and the meeting is left alone.
         let apart = level(b.at - a.at);
         let sine = a.way.cross(b.way).dot(along);
         let middle = (a.at + b.at) * 0.5;
         let on = apart.cross(b.way).dot(along) / sine;
         let next = if sine.abs() > ONE_LINE_SINE && on.abs() <= reach {
             a.at + a.way * on
-        } else {
+        } else if one_foot {
             middle
+        } else {
+            return Ok(None);
         };
         let next = at + level(next - at);
         // At a small angle a point close to both walls may still lie far along them from where
