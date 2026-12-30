@@ -2713,6 +2713,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
                 radians_trig: false,
                 units: None,
+                coordinates: Default::default(),
             });
             "equations"
         };

@@ -162,8 +162,8 @@ fn what_is_kept_on_a_second_placement_follows_too() {
     assert_eq!(read(&mut s), all_ok(2), "link broken");
 }
 
-/// A linked design that places a part twice brings one body back, placed twice (#39552). A datum, a frame and a named
-/// selection on the second one stay where they were: on that body, by the way down to that placement. What is
+/// A linked design that places a part twice brings one body back, placed twice (#39552). A datum, a frame, a named
+/// selection and a kept measurement on the second one stay where they were: on that body, by the way down to that placement. What is
 /// projected from the first stays; what is projected from the second reads lost, and is said to.
 #[test]
 fn what_is_kept_on_a_part_the_linked_design_places_twice_follows_to_that_placement() {
@@ -176,7 +176,8 @@ fn what_is_kept_on_a_part_the_linked_design_places_twice_follows_to_that_placeme
     let mut s = Session::default();
     let linked = run(&mut s, "component.insert_design", json!({"path": file, "name": "Rig"}));
     let (comp, occ) = (linked["component"].as_u64().unwrap(), s.doc.occurrences[0].id);
-    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": [100, 0, 0], "capture": true}));
     let body_at = |s: &Session, y: f64| {
         let world = s.world_state().unwrap();
         let at = |b: &&ModelBody| (b.body.exact_bounds().unwrap().min.y - y).abs() < 1e-6;
@@ -198,10 +199,22 @@ fn what_is_kept_on_a_part_the_linked_design_places_twice_follows_to_that_placeme
     let copy = body_at(&s, 50.0);
     let items = json!([{"type": "face", "body": copy, "point": [125, 55, 8]}, {"type": "body", "name": copy}]);
     run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+    // Kept measurements: from the front of the first to the front of the second, and the second's volume (30 x 20 x 8).
+    let front_of = |s: &Session, y: f64| json!({"type": "face", "body": body_at(s, y), "at": [125.0, y, 4.0]});
+    let across = json!([front_of(&s, 0.0), front_of(&s, 50.0)]);
+    run(&mut s, "measurement.add", json!({"value": "distance", "items": across}));
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": copy}]}));
+    let measured = |s: &mut Session| {
+        let list = run(s, "measurement.list", json!({}));
+        let near = |i: usize, unit: &str, want: f64| list["measurements"][i][unit].as_f64().is_some_and(|n| (n - want).abs() < 1e-6);
+        assert!(near(0, "mm", 50.0) && near(1, "mm3", 4800.0), "{list}");
+    };
+    measured(&mut s);
     assert_eq!(read(&mut s), all_ok(6), "linked");
 
     let out = run(&mut s, "component.break_link", json!({"component": comp}));
     assert_eq!(out["history"], true, "{out}");
+    measured(&mut s);
     assert_eq!(s.model.state().bodies.len(), 1, "one body, placed twice");
     let warnings = out["warnings"].as_array().unwrap();
     assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("1 projection on annotation planes"), "{out}");
