@@ -707,6 +707,49 @@ fn a_shapes_size_typed_as_a_definition_defines_the_parameter() {
     assert_eq!(s.doc.params.len(), 1);
 }
 
+/// #44118: with a radius and a diameter of the same size, the one that defines or names a parameter
+/// is the one the shape keeps. A name in the diameter was dropped. Where the radius is to be kept as
+/// well, or is a number, a diameter that defines a parameter is refused.
+#[test]
+fn a_diameter_beside_a_radius_keeps_the_parameter_it_defines() {
+    let is_radius = |k: &ConstraintKind| matches!(k, ConstraintKind::Radius { .. });
+    let is_diameter = |k: &ConstraintKind| matches!(k, ConstraintKind::Diameter { .. });
+    for (command, params) in [("sketch.circle.center", json!({"center":[0,0]})), ("sketch.polygon.circumscribed", json!({"center":[0,0],"sides":6}))]
+    {
+        let sized = |radius: Value, diameter: Value| {
+            let mut s = session();
+            run(&mut s, "parameters.add", json!({"name":"w","expression":"10 mm"}));
+            let mut p = params.clone();
+            p["radius"] = radius;
+            p["diameter"] = diameter;
+            let out = s.execute(command, &p).map_err(|e| e.to_string());
+            (s, out)
+        };
+        // The diameter drives the shape, and the shape follows it.
+        for (diameter, name) in [("d = 10 mm", "d"), ("w", "w")] {
+            let (mut s, out) = sized(json!("5 mm"), json!(diameter));
+            out.unwrap_or_else(|e| panic!("{command} {diameter}: {e}"));
+            assert_eq!(driving(&s, is_diameter), name, "{command} {diameter}");
+            run(&mut s, "parameters.change", json!({"name":name,"expression":"12 mm"}));
+            close(measure(&s, is_diameter), 12.0);
+        }
+        // The radius drives it, as before.
+        for (radius, diameter, name) in
+            [(json!("r = 5 mm"), json!("10 mm"), "r"), (json!("r = 5 mm"), json!(10), "r"), (json!("w / 2"), json!("w"), "w / 2")]
+        {
+            let (s, out) = sized(radius.clone(), diameter);
+            out.unwrap_or_else(|e| panic!("{command} {radius}: {e}"));
+            assert_eq!(driving(&s, is_radius), name, "{command} {radius}");
+        }
+        for radius in [json!("r = 5 mm"), json!("w / 2"), json!(5)] {
+            let (s, out) = sized(radius.clone(), json!("d = 10 mm"));
+            let e = out.unwrap_err();
+            assert!(e.contains("not both") && e.contains("`d`"), "{command} {radius}: {e}");
+            assert!(sketch(&s).curves.is_empty() && s.doc.params.len() == 1, "{command} {radius}");
+        }
+    }
+}
+
 /// A drawing sheet's shape defines no parameter of the design: refused, as its dimensions do.
 #[test]
 fn a_size_on_a_drawing_sheet_that_defines_a_parameter_is_refused() {
@@ -718,6 +761,7 @@ fn a_size_on_a_drawing_sheet_that_defines_a_parameter_is_refused() {
     for (command, params) in [
         ("sketch.circle.center", json!({"center":[20,20],"radius":"r = 5"})),
         ("sketch.slot.center_to_center", json!({"p0":[20,20],"p1":[60,20],"width":"w = 5"})),
+        ("sketch.point", json!({"point":["x = 5", 20]})),
     ] {
         let e = s.execute(command, &params).unwrap_err().to_string();
         assert!(e.contains("cannot define source parameters"), "{command}: {e}");

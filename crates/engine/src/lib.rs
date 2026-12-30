@@ -7581,7 +7581,7 @@ impl Session {
         // A value typed as `name = expression` defines the user parameter `name` (#4071), in the
         // same undo step; a refused definition fails the command, which leaves the design as it was.
         let r = match r {
-            Ok((v, live_edit)) if params::has_definition(params) => self.define_inline(spec.id, v).map(|v| (v, live_edit)),
+            Ok((v, live_edit)) if params::has_definition(params) => self.define_inline(&before.doc, spec.id, v).map(|v| (v, live_edit)),
             r => r,
         };
         let r = match r {
@@ -8009,9 +8009,10 @@ impl Session {
 
     /// Store the definitions a command left in the design (`Document::define_inline`): its
     /// result names them, `defined` the first (as `sketch.dimension` does) and `definitions` all.
-    fn define_inline(&mut self, id: &str, mut v: Value) -> Result<Value> {
+    /// `before`: the design the command was given, whose own texts are left as they are.
+    fn define_inline(&mut self, before: &solidcraft_doc::Document, id: &str, mut v: Value) -> Result<Value> {
         let mut doc = (*self.doc).clone();
-        let defined = doc.define_inline().map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
+        let defined = doc.define_inline(before).map_err(|e| EngineError::BadParams { cmd: id.to_string(), msg: e.to_string() })?;
         frames::name_box_corner(&mut doc);
         let Some(first) = defined.first() else {
             // Only definitions of parameters that already exist, typed again as they were made:

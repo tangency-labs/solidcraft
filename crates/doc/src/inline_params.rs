@@ -94,6 +94,13 @@ impl Found {
     }
 }
 
+/// How a bare number in the formula of a point's coordinate `e` is read, so that naming it moves
+/// nothing: in the design's unit beside a parameter, as the rebuild reads it (#39384), else in mm, as
+/// the command does. (The command writes the unit after a coordinate that is only a number.)
+fn coordinate_reads(e: &str) -> Reads<'static> {
+    if expr::references(e).is_empty() { Reads::Millimetres } else { Reads::Typed(Kind::Length) }
+}
+
 /// A bare number in the design's length unit, as a typed length reads it.
 fn with_unit(rhs: &str, units: &str) -> String {
     if units != "mm" && expr::is_bare_number(rhs) { format!("{} {units}", rhs.trim()) } else { rhs.to_string() }
@@ -107,13 +114,36 @@ impl Document {
         self.param(&d.name).is_some_and(|p| !p.model && p.expr.trim() == d.expression.trim() && d.unit.as_ref().is_none_or(|u| *u == p.unit))
     }
 
+    /// The coordinates of sketch points, 2D and 3D, that hold a definition as text: the sketch, the
+    /// point (in 3D the constraint that places it) and the text.
+    fn coordinate_definitions(&self) -> std::collections::BTreeSet<(u64, String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for f in &self.features {
+            let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+            let points =
+                sketch.points.iter().flat_map(|p| p.exprs.as_deref().map(|e| e.list()).unwrap_or_default().into_iter().map(|e| (&p.id, e.1)));
+            let wires = sketch.wire_constraints.iter().flat_map(|c| match &c.kind {
+                solidcraft_sketch::WireConstraintKind::Fix { exprs: Some(e), .. } => e.list().into_iter().map(|e| (&c.id, e.1)).collect(),
+                _ => Vec::new(),
+            });
+            let texts = points.chain(wires).filter(|(_, e)| expr::definition(e).is_some());
+            out.extend(texts.map(|(owner, e)| (f.id, owner.clone(), e.clone())));
+        }
+        out
+    }
+
     /// Store every value typed as `name = expression`: the user parameter `name` with that
     /// expression (a bare number read as the value would read it, in that unit), and `name`
     /// where the text was. A name that is taken or reserved is refused (unless it is a user
     /// parameter defined exactly so, which the text then names), as is a definition where
     /// none can be made: in a parameter's own expression or a configuration cell. All or nothing:
     /// on an error the design is unchanged.
-    pub fn define_inline(&mut self) -> Result<Vec<Defined>> {
+    ///
+    /// `before` is the design as it was before the command. Until coordinates could define a
+    /// parameter, a sketch point typed as `x = w / 2` kept that text and follows `w` by it. Such a
+    /// point is left as it is: nobody asks for its `x` now, and the name can be another's.
+    pub fn define_inline(&mut self, before: &Document) -> Result<Vec<Defined>> {
+        let kept = before.coordinate_definitions();
         // Where a definition is refused: a parameter's expression defines nothing else (the
         // parameters command renames the parameter instead), nor does a configuration row.
         let defines = |t: &str| expr::definition(t).or_else(|| expr::halved_definition(t)).map(|(n, _)| n.to_string());
@@ -141,7 +171,30 @@ impl Document {
                 let reads = if role == ExprRole::Placement && kind == Kind::Length { Reads::Millimetres } else { Reads::Typed(kind) };
                 found.take_expr(e, reads);
             });
+            let id = f.id;
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                let new = |owner: &str, e: &str| expr::definition(e).is_some() && !kept.contains(&(id, owner.to_string(), e.to_string()));
+                let defines =
+                    |p: &solidcraft_sketch::SPoint| p.exprs.as_deref().is_some_and(|e| e.list().iter().any(|(_, e)| expr::definition(e).is_some()));
+                // The points are shared between copies of the sketch until one is changed.
+                let named = if sketch.points.iter().any(defines) { sketch.points.iter_mut().collect() } else { Vec::new() };
+                for p in named {
+                    for e in p.exprs.as_deref_mut().map(|exprs| exprs.list_mut()).unwrap_or_default() {
+                        if new(&p.id, e) {
+                            let reads = coordinate_reads(e);
+                            found.take(e, reads);
+                        }
+                    }
+                }
+                for c in &mut sketch.wire_constraints {
+                    let solidcraft_sketch::WireConstraintKind::Fix { exprs: Some(exprs), .. } = &mut c.kind else { continue };
+                    for e in exprs.list_mut() {
+                        if new(&c.id, e) {
+                            let reads = coordinate_reads(e);
+                            found.take(e, reads);
+                        }
+                    }
+                }
                 for p in &mut sketch.patterns {
                     if let Some(e) = p.count_expression.as_mut() {
                         found.take(e, Reads::Typed(Kind::Unitless));
