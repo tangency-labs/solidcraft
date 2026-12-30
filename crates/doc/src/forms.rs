@@ -42,10 +42,29 @@ pub use weld_seam::RefinedWeldSeam;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Imported {
+    /// The name of the file, without its folders: a design that is passed on tells nobody where
+    /// its author keeps their files. Designs saved before that hold the whole path, and lose it
+    /// when they are read.
+    #[serde(deserialize_with = "name_of_file")]
     pub file: String,
     pub object: String,
 }
+
+/// The last part of `path`, whichever system wrote it.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path)
+}
+
+fn name_of_file<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<String, D::Error> {
+    String::deserialize(from).map(|path| file_name(&path).to_owned())
+}
+
 impl Imported {
+    /// The record of an import of `object` from the file at `path`.
+    pub fn new(path: &str, object: &str) -> Self {
+        Self { file: file_name(path).into(), object: object.into() }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.file.is_empty()
             || self.file.len() > 4096

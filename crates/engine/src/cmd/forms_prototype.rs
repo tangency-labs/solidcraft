@@ -2491,6 +2491,31 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(solidcraft_io::backup_path(&path));
     }
+    /// A design holds the name of the .blend a Form came from, not the folders it was in (#44796),
+    /// and one saved with the whole path loses it when it is opened.
+    #[test]
+    fn a_design_keeps_the_name_of_an_imported_blend_but_not_its_folder() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-blend-private-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("cage.blend");
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [4.; 3], ..Default::default() }.build().unwrap();
+        let object = solidcraft_io::blend::Object { name: "Handle".into(), cage, levels: 2 };
+        std::fs::write(&source, solidcraft_io::blend::write(&[object]).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("form.blend.import", &json!({"path":source})).unwrap();
+        let record = s.forms_prototype.as_ref().unwrap().imported.clone().unwrap();
+        assert_eq!((record.file.as_str(), record.object.as_str()), ("cage.blend", "Handle"), "before it is finished");
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let saved = serde_json::to_string(s.doc.as_ref()).unwrap();
+        let record = |file: &str| format!("{{\"file\":{},\"object\":\"Handle\"}}", json!(file));
+        assert!(saved.contains(&record("cage.blend")) && !saved.contains("private-folder"), "{saved}");
+        for path in ["C:/Users/someone/cage.blend", "C:\\Users\\someone\\cage.blend", "/home/someone/cage.blend", "cage.blend"] {
+            let old = saved.replace(&record("cage.blend"), &record(path));
+            let opened: crate::doc::Document = serde_json::from_str(&old).unwrap();
+            assert_eq!(serde_json::to_string(&opened).unwrap(), saved, "{path}");
+        }
+    }
     #[test]
     fn blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame() {
         use solidcraft_feature_forms::primitives::Parameters;
