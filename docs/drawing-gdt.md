@@ -182,6 +182,30 @@ lengths. They are not changed: make the plane and its dimensions again.
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
 
+## Select an annotation on the model
+
+Click a feature control frame, a datum feature or a dimension of an annotation plane, in the view or
+in the Browser, to see what it is about. Pointing at it shows the same for as long as the pointer is
+there.
+
+- The faces and edges it is on take the selection colour.
+- The datums of a frame light in the datum colours, by their place in the frame: the first red, the
+  second green, the third blue. Each has its letter on its face, and its cell in the frame has the
+  same colour. In a frame to B, A, C, datum B is red.
+- A datum also lights the frames that use it, each in the colour the datum has there.
+- An annotation whose face is gone says so. Nothing else lights in its place.
+
+Select a face or an edge instead, and everything required of it lights: its dimensions, frames and
+datums. A frame that only uses the face as a datum lights in that datum's colour.
+
+What belongs to the selection but is hidden is counted at the foot of the view, for example
+**2 more are hidden**. **Show** opens the eyes that hide it, as one undo step; until then every eye
+stays as you set it.
+
+A double-click opens a frame or datum in its window, or a dimension's value where it stands. Esc lets
+go of the selection, and Delete removes the selected annotation. The datum colours are the
+theme tokens `datum_1`, `datum_2` and `datum_3`; each colour vision setting has its own three.
+
 ## Flatness checks on the model
 
 For flatness on a face, `annotation.frame.add` and `annotation.frame.edit` take

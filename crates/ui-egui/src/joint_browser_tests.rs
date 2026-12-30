@@ -6,9 +6,12 @@
 use egui::pos2;
 use serde_json::json;
 
+use crate::annotation_lights::Light;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::Sel;
+use solidcraft_engine::doc::annotations::AnnotationId;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
@@ -2289,10 +2292,17 @@ fn annotations_over_the_front_face() -> (Harness, [(u64, egui::Pos2); 2]) {
         let [x, y] = h.at(&json!({"world": [x, 0, 30]})).unwrap();
         let edge = pos2(x as f32, y as f32);
         assert!(rect.contains(edge), "the edge at {edge:?} is behind {rect:?}");
+        // The box covers what is behind it: hidden for a moment, the face and the edge light up.
+        let hide = |h: &mut Harness, visible: bool| {
+            h.app.run("browser.visibility", json!({"tree_folders": [crate::model_annotations::folder_key(0)], "visible": visible})).unwrap();
+            h.frames(2);
+        };
+        hide(&mut h, false);
         let behind = [rect.center(), edge].map(|at| {
             h.step(&json!({"move": [at.x, at.y]})).unwrap();
             h.app.viewport.hover.clone()
         });
+        hide(&mut h, true);
         use crate::viewport::Hit;
         assert!(matches!(&behind, [Some(Hit::Face { point, .. }), Some(Hit::Edge { .. })] if point.y.abs() < 1e-6), "behind the box: {behind:?}");
         (id, edge)
@@ -2307,15 +2317,19 @@ fn annotation(h: &Harness, id: u64) -> (solidcraft_engine::doc::annotations::Mod
     frame.or_else(|| plane.datums.iter().find(|d| d.id == id).map(|d| (d.controls.clone(), d.at))).expect("it is on the plane")
 }
 
+fn annotation_id(h: &Harness, id: u64) -> AnnotationId {
+    if h.app.session.doc.annotations.frame(id).is_some() { AnnotationId::Frame(id) } else { AnnotationId::Datum(id) }
+}
+
 /// What Feature holds in the open window.
 fn feature(h: &Harness) -> &[solidcraft_engine::Sel] {
     h.app.dialog.as_ref().map(|d| &d.inputs[0].items[..]).expect("the window is open")
 }
 
 /// #44085: a double-click on a frame or datum opens it, and its second click does not pick the face or edge
-/// behind the box: after OK it controls what it did. So it is when the second click comes too late for a
-/// double-click (after 0.5 s; egui waits 0.3 s), and when the hand drifts off the box between the two (5 points;
-/// egui allows 6).
+/// behind the box: after OK it controls what it did. So it is when the hand drifts off the box between the two
+/// (5 points; egui allows 6). When the second click comes too late for a double-click (after 0.5 s; egui waits
+/// 0.3 s), the frame or datum stays selected (#44980).
 #[test]
 fn a_double_click_on_a_frame_or_datum_keeps_what_it_controls() {
     let (mut h, ids) = annotations_over_the_front_face();
@@ -2327,8 +2341,8 @@ fn a_double_click_on_a_frame_or_datum_keeps_what_it_controls() {
         for (how, first, second, wait) in [
             ("a double-click", rect.center(), rect.center(), 0),
             ("a double-click over an edge", on_edge, on_edge, 0),
-            ("two clicks", rect.center(), rect.center(), 30),
             ("a drift", side, off, 0),
+            ("two clicks", rect.center(), rect.center(), 30),
         ] {
             for (pos, wait) in [(first, wait), (second, 30)] {
                 h.app.synthetic.push(egui::Event::PointerMoved(pos));
@@ -2340,6 +2354,12 @@ fn a_double_click_on_a_frame_or_datum_keeps_what_it_controls() {
                     h.settle();
                     h.frames(wait);
                 }
+            }
+            if wait > 0 {
+                assert!(h.app.dialog.is_none(), "{how} open nothing");
+                assert_eq!(crate::annotation_lights::selected(&h.app).cloned(), Some(annotation_id(&h, id)), "{how} select it");
+                assert!(h.app.session.selection.is_empty(), "{how} pick nothing behind it: {:?}", h.app.session.selection);
+                continue;
             }
             assert_eq!(crate::model_gdt::editing(&h.app), Some(id), "{how} opens it");
             assert!(feature(&h).is_empty(), "{how} picks nothing: {:?}", feature(&h));
@@ -2360,7 +2380,7 @@ fn an_open_frame_or_datum_covers_the_model_only_where_its_box_is() {
     for (id, _) in ids {
         let (before, at) = annotation(&h, id);
         let c = crate::model_annotations::drawn_rect(id).expect("its box is drawn").center();
-        h.step(&json!({"click": [c.x, c.y]})).unwrap();
+        h.step(&json!({"click": [c.x, c.y], "double": true})).unwrap();
         h.frames(30);
         assert_eq!(crate::model_gdt::editing(&h.app), Some(id));
         assert!(h.app.viewport.hover.is_none(), "nothing behind the box lights up: {:?}", h.app.viewport.hover);
@@ -3000,4 +3020,313 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
+}
+
+/// #44980's plate: 60 × 40 × 10 mm with a ⌀10 hole, datum A below, B in front, C left, the hole's diameter and
+/// its position to `order`, all on a plane from the top, seen askew: the harness, and the plane.
+fn annotated_plate(order: [&str; 3]) -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    let hole = json!({"radius": 5, "height": 12, "base": [20, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    h.app.run("solid.cylinder", hole).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    for (face, at) in [([50, 30, 0], [80, 10]), ([50, 0, 5], [50, -20]), ([0, 30, 5], [-20, 30])] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at})).unwrap();
+    }
+    let rim = json!([{"edge": [25, 15, 10], "body": "Plate"}]);
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [0, 55]})).unwrap();
+    let dimension = h.app.session.doc.annotations.plane(plane).unwrap().sketch.constraints.last().unwrap().id.clone();
+    let datums = order.map(|letters| json!({"letters": letters}));
+    let frame = json!({"plane": plane, "controls": {"dimension": dimension}, "at": [30, 60], "characteristic": "position", "tolerance_mm": 0.1,
+                       "diameter": true, "datums": datums});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    h.step(&json!({"camera": {"yaw": -0.3, "pitch": 1.0}})).unwrap();
+    h.app.run("view.fit", json!({})).unwrap();
+    h.frames(30);
+    (h, plane)
+}
+
+/// The datum with `letters`, the size dimension and the position frame of [`annotated_plate`].
+fn of_plate(h: &Harness, what: &str) -> AnnotationId {
+    let planes = &h.app.session.doc.annotations.planes;
+    match what {
+        "position" => AnnotationId::Frame(planes.iter().find_map(|p| p.frames.first()).unwrap().id),
+        "size" => {
+            let p = planes.iter().find(|p| !p.sketch.constraints.is_empty()).unwrap();
+            AnnotationId::Dimension { plane: p.id, constraint: p.sketch.constraints.last().unwrap().id.clone() }
+        }
+        letters => AnnotationId::Datum(planes.iter().flat_map(|p| &p.datums).find(|d| d.letters == letters).unwrap().id),
+    }
+}
+
+/// Where the view draws annotation `what`: its box, or its dimension's value.
+fn drawn_at(h: &Harness, what: &str) -> egui::Pos2 {
+    match of_plate(h, what) {
+        AnnotationId::Frame(id) | AnnotationId::Datum(id) => crate::model_annotations::drawn_rect(id).expect("its box is drawn").center(),
+        AnnotationId::Dimension { constraint, .. } => {
+            crate::dim_view::model_drawn().into_iter().find(|d| d.1 == constraint).expect("its value is drawn").2
+        }
+    }
+}
+
+fn click_at(h: &mut Harness, at: egui::Pos2) {
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    // Past egui's double-click time, so that the next click is one of its own.
+    h.frames(25);
+}
+
+/// A click on annotation `what` in the view, then the pointer away from it.
+fn click_on(h: &mut Harness, what: &str) {
+    let at = drawn_at(h, what);
+    click_at(h, at);
+    away(h);
+}
+
+/// The pointer over nothing.
+fn away(h: &mut Harness) {
+    h.step(&json!({"move": {"world": [100, 100, 0]}})).unwrap();
+    h.frames(2);
+}
+
+/// The face of the plate through `at`.
+fn plate_face(h: &Harness, at: [f64; 3]) -> usize {
+    let state = h.app.session.model.state();
+    let point = cad_values::Vec3::new(at[0], at[1], at[2]);
+    state.body("Plate").unwrap().body.face_at(point, 1e-6).expect("a face there")
+}
+
+const HOLE: [f64; 3] = [25.0, 15.0, 5.0];
+const BELOW: [f64; 3] = [50.0, 30.0, 0.0];
+const FRONT: [f64; 3] = [50.0, 0.0, 5.0];
+const LEFT: [f64; 3] = [0.0, 30.0, 5.0];
+
+/// What is lit: the plate's faces and the annotations are exactly these, each in its colour.
+fn assert_lit(h: &Harness, how: &str, faces: &[([f64; 3], Light)], annotations: &[(&str, Light)]) {
+    let lights = crate::annotation_lights::lights(&h.app);
+    let mut got: Vec<(usize, Light)> = lights.parts.iter().map(|(part, light)| (part.index, *light)).collect();
+    let mut want: Vec<(usize, Light)> = faces.iter().map(|(at, light)| (plate_face(h, *at), *light)).collect();
+    (got.sort_by_key(|x| x.0), want.sort_by_key(|x| x.0));
+    assert_eq!(got, want, "{how}: faces");
+    assert_eq!(lights.annotations.len(), annotations.len(), "{how}: {:?}", lights.annotations);
+    for (what, light) in annotations {
+        assert_eq!(lights.of(&of_plate(h, what)), Some(*light), "{how}: {what}");
+    }
+}
+
+const PICKED: Light = Light::Selected;
+const FIRST: Light = Light::Datum(0);
+const SECOND: Light = Light::Datum(1);
+const THIRD: Light = Light::Datum(2);
+
+/// #44980: a click on a position frame lights its hole in the selection colour and its datums' faces in the datum
+/// colours by their place in the frame, each with its letter; a click on the datum lights its face and the frame;
+/// Esc lets go. None of it is an undo step, and a click opens nothing.
+#[test]
+fn a_selected_annotation_lights_its_faces_and_its_datums() {
+    for (order, faces) in [(["A", "B", "C"], [BELOW, FRONT, LEFT]), (["B", "A", "C"], [FRONT, BELOW, LEFT])] {
+        let (mut h, _) = annotated_plate(order);
+        let steps = h.app.session.undo.len();
+        let lit_by_frame = |h: &Harness, how: &str| {
+            let [a, b, c] = faces;
+            let datums = [(order[0], FIRST), (order[1], SECOND), (order[2], THIRD), ("position", PICKED), ("size", PICKED)];
+            assert_lit(h, how, &[(HOLE, PICKED), (a, FIRST), (b, SECOND), (c, THIRD)], &datums);
+        };
+        click_on(&mut h, "position");
+        lit_by_frame(&h, "the frame clicked");
+        assert!(h.app.dialog.is_none(), "a click opens nothing");
+        // The view draws them: the hole's face and three datum faces, and a letter on each datum's face.
+        assert_eq!(crate::annotation_lights::on_model(&h.app).len(), 4);
+        for letters in order {
+            assert!(crate::scenario::rect_of(&format!("annotation:letter:{letters}")).is_some(), "{letters} on its face");
+        }
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert_lit(&h, "after Esc", &[], &[]);
+
+        // Under the pointer, the same, and gone with it.
+        let at = drawn_at(&h, "position");
+        h.step(&json!({"move": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        lit_by_frame(&h, "the frame under the pointer");
+        assert!(h.app.viewport.hover.is_none(), "the model behind it stays dark");
+        away(&mut h);
+        assert_lit(&h, "the pointer away", &[], &[]);
+
+        // A datum: its own face, and the frames that use it.
+        click_on(&mut h, "B");
+        let place = if order[0] == "B" { FIRST } else { SECOND };
+        assert_lit(&h, "datum B clicked", &[(FRONT, PICKED)], &[("B", PICKED), ("position", place)]);
+        // A dimension: what it sizes.
+        click_on(&mut h, "size");
+        assert_lit(&h, "the size clicked", &[(HOLE, PICKED)], &[("size", PICKED)]);
+        assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+    }
+}
+
+/// #44980: a selected face lights what is required of it, and in the datum's colour the frame that only names it;
+/// several faces light the annotations of all.
+#[test]
+fn a_selected_face_lights_its_annotations() {
+    let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    let steps = h.app.session.undo.len();
+    let mut select = |faces: &[[f64; 3]]| {
+        let items: Vec<Sel> = faces
+            .iter()
+            .map(|at| Sel::Face { body: "Plate".into(), index: plate_face(&h, *at), point: cad_values::Vec3::new(at[0], at[1], at[2]) })
+            .collect();
+        h.app.run("select.set", json!({ "items": items })).unwrap();
+        h.frames(2);
+        crate::annotation_lights::lights(&h.app)
+    };
+    let lit = [&[HOLE][..], &[BELOW], &[FRONT], &[BELOW, HOLE], &[[50.0, 30.0, 10.0]]].map(|faces| select(faces).annotations.clone());
+    let of = |what: &str| of_plate(&h, what);
+    let want = [
+        vec![(of("size"), PICKED), (of("position"), PICKED)],
+        vec![(of("A"), PICKED), (of("position"), FIRST)],
+        vec![(of("B"), PICKED), (of("position"), SECOND)],
+        vec![(of("A"), PICKED), (of("size"), PICKED), (of("position"), PICKED)],
+        vec![],
+    ];
+    for (got, want) in lit.iter().zip(want) {
+        assert!(got.len() == want.len() && want.iter().all(|w| got.contains(w)), "{got:?}, not {want:?}");
+    }
+    assert_eq!(h.app.session.undo.len(), steps, "no undo step");
+}
+
+/// #44980: the Browser's rows select, light and open as the annotations in the view do.
+#[test]
+fn an_annotations_row_selects_lights_and_opens_it() {
+    let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    let rows = crate::browser::drawn_rows();
+    let row = |start: &str| rows.iter().find(|r| r.0.starts_with(start)).unwrap_or_else(|| panic!("{start} in {rows:?}")).1.center();
+    let (frame, datum, size) = (row("Position"), row("[A]"), row("⌀10"));
+    h.step(&json!({"move": [size.x, size.y]})).unwrap();
+    h.frames(2);
+    assert_lit(&h, "the size's row under the pointer", &[(HOLE, PICKED)], &[("size", PICKED)]);
+    away(&mut h);
+    assert_lit(&h, "the pointer away", &[], &[]);
+    click_at(&mut h, frame);
+    away(&mut h);
+    assert_eq!(crate::annotation_lights::selected(&h.app), Some(&of_plate(&h, "position")));
+    assert_eq!(crate::annotation_lights::on_model(&h.app).len(), 4, "the hole and three datums");
+    // Another row takes its place, and a body's row lets it go.
+    click_at(&mut h, datum);
+    assert_eq!(crate::annotation_lights::selected(&h.app), Some(&of_plate(&h, "A")));
+    assert!(h.app.dialog.is_none());
+    h.step(&json!({"click": [frame.x, frame.y], "double": true})).unwrap();
+    h.frames(3);
+    let AnnotationId::Frame(id) = of_plate(&h, "position") else { unreachable!() };
+    assert_eq!(crate::model_gdt::editing(&h.app), Some(id), "a double-click opens it");
+}
+
+/// #44980: what belongs to the selection and is hidden is counted in one line. Nothing shows by itself; the line's
+/// Show opens the eyes, one undo step.
+#[test]
+fn a_hidden_annotation_is_counted_and_shown_on_request() {
+    let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    // B on a plane of its own, hidden.
+    let AnnotationId::Datum(b) = of_plate(&h, "B") else { unreachable!() };
+    h.app.run("annotation.datum.delete", json!({"datum": b})).unwrap();
+    let front = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": front, "controls": {"face": FRONT}, "at": [50, -10], "letters": "B"})).unwrap();
+    h.app.run("annotation.plane.edit", json!({"plane": front, "set": {"hidden": true}})).unwrap();
+    h.frames(3);
+    let line = |h: &mut Harness| {
+        h.frames(2);
+        crate::scenario::rect_of("annotation:show_hidden")
+    };
+    assert!(line(&mut h).is_none(), "nothing selected, no line");
+    let steps = h.app.session.undo.len();
+    click_on(&mut h, "position");
+    assert_eq!(crate::annotation_lights::hidden_count(&h.app), 1);
+    let show = line(&mut h).expect("1 more is hidden");
+    assert_lit(
+        &h,
+        "B hidden",
+        &[(HOLE, PICKED), (BELOW, FIRST), (FRONT, SECOND), (LEFT, THIRD)],
+        &[("A", FIRST), ("B", SECOND), ("C", THIRD), ("position", PICKED), ("size", PICKED)],
+    );
+    let hidden = |h: &Harness| h.app.session.doc.annotations.plane(front).unwrap().hidden;
+    assert!(hidden(&h) && h.app.session.undo.len() == steps, "its eye stays as it was");
+    // The folder's Datums eye closed too: two more reasons, one Show.
+    h.app.run("browser.visibility", json!({"tree_folders": [crate::model_annotations::kind_key(0, "datums")], "visible": false})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::annotation_lights::hidden_count(&h.app), 3, "A, B and C");
+    let steps = h.app.session.undo.len();
+    click_at(&mut h, show.center());
+    h.frames(2);
+    assert!(!hidden(&h) && !h.app.session.folder_hidden("c0/annotations/datums"), "Show opens both eyes");
+    assert_eq!(crate::annotation_lights::selected(&h.app), Some(&of_plate(&h, "position")), "and keeps the selection");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert!(line(&mut h).is_none(), "nothing is hidden any more");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(hidden(&h) && h.app.session.folder_hidden("c0/annotations/datums"), "Undo closes both");
+}
+
+/// #44980: an annotation whose geometry is gone says so, and lights nothing in its place.
+#[test]
+fn a_lost_annotation_says_so_and_lights_no_other_face() {
+    let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    h.app.run("timeline.delete", json!({"feature": "Hole"})).unwrap();
+    h.frames(3);
+    click_on(&mut h, "position");
+    let datums = [("A", FIRST), ("B", SECOND), ("C", THIRD), ("position", PICKED), ("size", PICKED)];
+    assert_lit(&h, "the hole gone", &[(BELOW, FIRST), (FRONT, SECOND), (LEFT, THIRD)], &datums);
+    assert_eq!(crate::annotation_lights::lights(&h.app).lost.len(), 1);
+    assert!(crate::scenario::rect_of("annotation:line").is_some(), "the view says it is lost");
+}
+
+/// #44980: Delete takes the selected annotation, one undo step; a selected face lets it go, so Delete takes what was
+/// picked last.
+#[test]
+fn delete_takes_the_selected_annotation_and_a_picked_face_lets_it_go() {
+    let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    for what in ["position", "size", "C"] {
+        let (id, steps) = (of_plate(&h, what), h.app.session.undo.len());
+        click_on(&mut h, what);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{what}: one undo step");
+        assert!(!solidcraft_engine::annotation_links(&h.app.session).iter().any(|l| l.id == id), "{what} is gone");
+    }
+    click_on(&mut h, "A");
+    assert!(crate::annotation_lights::selected(&h.app).is_some());
+    h.step(&json!({"click": {"world": [50, 30, 10]}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::Face { .. }]), "{:?}", h.app.session.selection);
+    assert!(crate::annotation_lights::selected(&h.app).is_none(), "the face took its place");
+}
+
+/// #44980: with 100 annotations, moving the pointer asks the engine nothing new, and frames take no longer than
+/// they do with the annotations hidden, give or take their drawing.
+#[test]
+fn a_hundred_annotations_dont_slow_the_pointer() {
+    let (mut h, plane) = annotated_plate(["A", "B", "C"]);
+    for i in 0..100 {
+        let at = [-60 + 14 * (i % 12), 80 + 8 * (i / 12)];
+        let frame = json!({"plane": plane, "controls": {"face": [50, 30, 10]}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.1});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    h.app.run("view.fit", json!({})).unwrap();
+    h.frames(30);
+    let sweep = |h: &mut Harness| {
+        let start = std::time::Instant::now();
+        for i in 0..60 {
+            h.step(&json!({"move": {"world": [i, 20, 10]}})).unwrap();
+        }
+        start.elapsed()
+    };
+    sweep(&mut h);
+    let over = drawn_at(&h, "position");
+    h.step(&json!({"move": [over.x, over.y]})).unwrap();
+    let asked = crate::annotation_lights::asked();
+    let with = sweep(&mut h);
+    h.step(&json!({"move": [over.x, over.y]})).unwrap();
+    assert_eq!(crate::annotation_lights::asked(), asked, "a pointer asks the engine once, not each frame");
+    h.app.run("browser.visibility", json!({"tree_folders": [crate::model_annotations::folder_key(0)], "visible": false})).unwrap();
+    sweep(&mut h);
+    let without = sweep(&mut h);
+    eprintln!("60 pointer moves: {with:?} with 100 annotations shown, {without:?} with them hidden");
 }

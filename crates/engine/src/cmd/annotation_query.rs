@@ -47,28 +47,28 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(QUERY, "Query Annotatio
     .params("on?: {face: a face} | {edge: an edge} | {name: a persistent name, body?, path?}; feature?: id or name of the step that made it; component?: id; plane?: id; kind?: frame|datum|dimension; status?: ok|lost|ambiguous|suppressed|failed|unmeasurable; needs_attention?; members?; limit? (1 to 1000, default 200); offset? → {items: [{id, kind, component, plane, text, standard: {name, from: chosen|units}, status, findings?, …}], total, offset, truncated}: what is required of the model, each requirement once. A wall or a rim of a hole asks about the whole hole: its size, its tolerances and each datum they use, once each (through says which tolerances use it). id (frame/7, datum/5, dimension/4/k1) stays the same when steps move, names change or the design is opened again. A tolerance has characteristic, tolerance_mm, zone, modifiers and datums in order, each with its id; a dimension measures, nominal, upper, lower, unit (mm|deg), fit and role; one on a dimension has of. findings are annotation.check's. One whose face is gone or suppressed stays, and says why; name finds it by the name it was saved with. targets, the faces, edges and corners it is on, has only those not found unless members: true. Read-only.")];
 
 /// An annotation plane with its dimensions as the model has them now.
-struct Host<'a> {
-    plane: &'a AnnotationPlane,
-    now: PlaneNow,
+pub(super) struct Host<'a> {
+    pub(super) plane: &'a AnnotationPlane,
+    pub(super) now: PlaneNow,
 }
 
 #[derive(Clone, Copy)]
-enum Record<'a> {
+pub(super) enum Record<'a> {
     Dimension(&'a Constraint),
     Datum(&'a ModelDatum),
     Frame(&'a ModelFrame),
 }
 
-struct Row<'a> {
-    host: &'a Host<'a>,
-    record: Record<'a>,
+pub(super) struct Row<'a> {
+    pub(super) host: &'a Host<'a>,
+    pub(super) record: Record<'a>,
     /// The frames that brought a datum in that isn't itself on what was asked about.
-    through: Vec<u64>,
+    pub(super) through: Vec<u64>,
 }
 
 impl Host<'_> {
     /// What is on the plane, in `annotation.list`'s order.
-    fn records(&self) -> impl Iterator<Item = Record<'_>> {
+    pub(super) fn records(&self) -> impl Iterator<Item = Record<'_>> {
         self.dimensions().map(Record::Dimension).chain(self.controlled())
     }
 
@@ -98,7 +98,7 @@ impl Record<'_> {
     }
 
     /// What a datum feature or a frame is on.
-    fn controls(&self) -> Option<&ModelControls> {
+    pub(super) fn controls(&self) -> Option<&ModelControls> {
         match self {
             Record::Dimension(_) => None,
             Record::Datum(d) => Some(&d.controls),
@@ -107,7 +107,7 @@ impl Record<'_> {
     }
 
     /// The dimension this is, or is on.
-    fn constraint(&self) -> Option<&str> {
+    pub(super) fn constraint(&self) -> Option<&str> {
         match (self, self.controls()) {
             (Record::Dimension(c), _) => Some(&c.id),
             (_, Some(ModelControls::Dimension { constraint })) => Some(constraint),
@@ -179,7 +179,7 @@ impl Row<'_> {
 }
 
 /// The face or edge a query is about.
-struct Asked {
+pub(super) struct Asked {
     /// What the model has for it now: all of a hole, for a hole.
     parts: Vec<ReferencePart>,
     /// The name it has, or had when it was saved.
@@ -209,6 +209,20 @@ impl Asked {
             OnParam { name: Some(name), face: None, edge: None, body, path } => Asked::named(s, name, body, path),
             _ => Err(bad(QUERY, "`on` takes one of `face`, `edge` and `name`, and `body` and `path` only with `name`")),
         }
+    }
+
+    /// Face (or edge) `index` of `body`, one of the model's own bodies, at the placement `path`. None when
+    /// the model has no name for it.
+    pub(super) fn picked(s: &Session, body: &solidcraft_doc::ModelBody, edge: bool, index: usize, path: Vec<u64>) -> Option<Asked> {
+        let name = if edge { solidcraft_doc::naming::edge_names(body).get(index).cloned() } else { solidcraft_doc::naming::face_names(body).get(index).cloned() };
+        let name = name.filter(|name| !name.is_empty())?;
+        let (at, origin_feature) = (body.name.clone(), body.feature);
+        let parts = if edge {
+            s.doc.feature_parts(&s.model, Reference::Edge(&ModelEdge { body: at, origin_feature, name: name.clone(), path: path.clone() }))
+        } else {
+            s.doc.feature_parts(&s.model, Reference::Face(&ModelFace { body: at, origin_feature, name: name.clone(), path: path.clone() }))
+        };
+        Some(Asked { parts, name, body: Some(body.name.clone()), maker: Some(origin_feature), path })
     }
 
     fn named(s: &Session, name: String, body: Option<String>, path: Vec<u64>) -> Result<Asked> {
@@ -257,6 +271,22 @@ impl Asked {
         self.parts.iter().any(|asked| if path.is_empty() { s.doc.is_part_at(&s.model, part, saved_in, asked) } else { part == asked })
     }
 
+    /// Says of a row on one of `hosts` whether it is on what is asked about: `annotation.query`'s
+    /// answer and the view's ([`super::annotation_links::annotations_on`]).
+    pub(super) fn finder<'a>(&'a self, s: &'a Session, hosts: &'a [Host<'a>]) -> impl Fn(&Row<'_>) -> bool + 'a {
+        // The dimensions that measure it, so what is on one of them is asked once.
+        let measured: BTreeSet<(u64, &str)> = hosts
+            .iter()
+            .flat_map(|h| h.dimensions().map(move |c| (h, c)))
+            .filter(|(h, c)| self.is_measured(s, h, c))
+            .map(|(h, c)| (h.plane.id, c.id.as_str()))
+            .collect();
+        move |row| match (row.record.constraint(), row.record.controls()) {
+            (Some(constraint), _) => measured.contains(&(row.host.plane.id, constraint)),
+            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| self.is(s, row.host.plane.component, r, saved_maker(c)))),
+        }
+    }
+
     /// Whether a dimension measures it: by one of the faces and edges it is taken from, or as the
     /// distance between two flat faces, also while the other one is gone.
     fn is_measured(&self, s: &Session, host: &Host<'_>, c: &Constraint) -> bool {
@@ -271,7 +301,7 @@ impl Asked {
 }
 
 /// The feature that made the body `controls` is on, as it was saved with it. `None` on a dimension.
-fn saved_maker(controls: &ModelControls) -> Option<u64> {
+pub(super) fn saved_maker(controls: &ModelControls) -> Option<u64> {
     match controls {
         ModelControls::Face { face, .. } => Some(face.origin_feature),
         ModelControls::Edge { edge, .. } => Some(edge.origin_feature),
@@ -283,7 +313,7 @@ fn saved_maker(controls: &ModelControls) -> Option<u64> {
 /// is saved on it is lost then, and is still asked about with each piece. None for a corner, which is
 /// no part of a face or an edge, and where the name says no step and the body isn't the one that
 /// feature `maker` made.
-fn parts(s: &Session, reference: &ReferenceResult, maker: Option<u64>) -> Vec<ReferencePart> {
+pub(super) fn parts(s: &Session, reference: &ReferenceResult, maker: Option<u64>) -> Vec<ReferencePart> {
     let Some(now) = s.model.state().body(&reference.body).map(|b| b.feature) else { return Vec::new() };
     let origin_feature = maker.filter(|_| made_by(s, &reference.name).is_none()).unwrap_or(now);
     let (body, name, path) = (reference.body.clone(), reference.name.clone(), reference.path.clone());
@@ -334,17 +364,8 @@ fn query(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rows: Vec<Row<'_>> = hosts.iter().flat_map(|host| host.records().map(move |record| Row { host, record, through: Vec::new() })).collect();
     if let Some(on) = request.on {
         let asked = Asked::read(s, on)?;
-        // The dimensions that measure it, so what is on one of them is asked once.
-        let measured: BTreeSet<(u64, &str)> = hosts
-            .iter()
-            .flat_map(|h| h.dimensions().map(move |c| (h, c)))
-            .filter(|(h, c)| asked.is_measured(s, h, c))
-            .map(|(h, c)| (h.plane.id, c.id.as_str()))
-            .collect();
-        rows = with_their_datums(rows, |row| match (row.record.constraint(), row.record.controls()) {
-            (Some(constraint), _) => measured.contains(&(row.host.plane.id, constraint)),
-            (None, controls) => controls.is_some_and(|c| references(c).iter().any(|r| asked.is(s, row.host.plane.component, r, saved_maker(c)))),
-        });
+        let on = asked.finder(s, &hosts);
+        rows = with_their_datums(rows, |row| on(row));
         if rows.is_empty() && asked.parts.is_empty() {
             let (at, there) = if asked.path.is_empty() { ("of the model", "") } else { ("at that `path`", " there") };
             return Err(bad(QUERY, format!("no face or edge {at} is called `{}`, and no annotation is saved on one{there}", asked.name)));

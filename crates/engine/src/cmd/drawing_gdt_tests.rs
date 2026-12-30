@@ -7366,3 +7366,141 @@ fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
     assert_eq!(literal["record"], 202);
     assert_eq!(literal["text"], "10");
 }
+
+// #44980: what a selected annotation lights, and what a selected face or edge lights of its annotations.
+
+/// A 60 × 40 × 10 mm plate with a ⌀10 hole through it, in component `component` (0: the root): datum A below,
+/// B in front, C left, the hole's diameter and its position to A, B, C on that diameter. The plate stands at the
+/// origin, the hole at (20, 15).
+struct Plate {
+    plane: u64,
+    datums: [u64; 3],
+    dimension: String,
+    position: u64,
+}
+
+fn annotated_plate(s: &mut Session, component: u64) -> Plate {
+    let hole = json!({"radius": 5, "height": 12, "base": [20, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    if component != 0 {
+        run(s, "component.activate", json!({"component": component}));
+    }
+    run(s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "operation": "new"}));
+    run(s, "solid.cylinder", hole);
+    let plane = run(s, "annotation.plane.add", json!({"on": {"view": "top"}, "component": component}))["plane"].as_u64().unwrap();
+    let datums = [([50, 30, 0], [70, 0]), ([50, 0, 5], [50, -15]), ([0, 30, 5], [-15, 30])].map(|(face, at)| {
+        run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at}))["id"].as_u64().unwrap()
+    });
+    let entities = json!([{"edge": [25, 15, 10], "body": "Plate"}]);
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [30, 50]}));
+    let dimension = s.doc.annotations.plane(plane).unwrap().sketch.constraints.last().unwrap().id.clone();
+    let position = position_on(s, plane, &dimension, ["A", "B", "C"]);
+    Plate { plane, datums, dimension, position }
+}
+
+fn position_on(s: &mut Session, plane: u64, dimension: &str, datums: [&str; 3]) -> u64 {
+    let datums = datums.map(|letters| json!({"letters": letters}));
+    let frame = json!({"plane": plane, "controls": {"dimension": dimension}, "at": [30, 60], "characteristic": "position", "tolerance_mm": 0.1,
+                       "diameter": true, "datums": datums});
+    run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
+}
+
+/// The face of body `body` in the view through `at`, exactly.
+fn face_through(s: &Session, body: &str, at: [f64; 3]) -> LinkedPart {
+    let world = s.world_state().unwrap();
+    let body = world.body(body).unwrap();
+    let index = body.body.face_at(Vec3::new(at[0], at[1], at[2]), 1e-6).unwrap();
+    LinkedPart { body: body.name.clone(), edge: false, index }
+}
+
+fn link_of(s: &Session, id: AnnotationId) -> AnnotationLink {
+    annotation_links(s).into_iter().find(|link| link.id == id).unwrap()
+}
+
+#[test]
+fn an_annotation_points_at_its_faces_and_its_datums_in_the_frames_order() {
+    let mut s = Session::default();
+    let p = annotated_plate(&mut s, 0);
+    let dimension = AnnotationId::Dimension { plane: p.plane, constraint: p.dimension.clone() };
+    let hole = face_through(&s, "Plate", [25.0, 15.0, 5.0]);
+    let frame = link_of(&s, AnnotationId::Frame(p.position));
+    assert_eq!((&frame.parts, &frame.lost, &frame.dimension), (&vec![hole.clone()], &None, &Some(dimension.clone())));
+    let [a, b, c] = p.datums;
+    assert_eq!(frame.datums, [vec![a], vec![b], vec![c]]);
+    assert_eq!(link_of(&s, dimension).parts, [hole]);
+    for (datum, at) in [(a, [50.0, 30.0, 0.0]), (b, [50.0, 0.0, 5.0]), (c, [0.0, 30.0, 5.0])] {
+        assert_eq!(link_of(&s, AnnotationId::Datum(datum)).parts, [face_through(&s, "Plate", at)]);
+    }
+    // To B, A, C the order is the frame's, not the letters'.
+    let swapped = position_on(&mut s, p.plane, &p.dimension, ["B", "A", "C"]);
+    assert_eq!(link_of(&s, AnnotationId::Frame(swapped)).datums, [vec![b], vec![a], vec![c]]);
+    // A letter no datum has leaves its place empty and the others theirs.
+    run(&mut s, "annotation.datum.delete", json!({"datum": a}));
+    assert_eq!(link_of(&s, AnnotationId::Frame(p.position)).datums, [vec![], vec![b], vec![c]]);
+}
+
+#[test]
+fn a_face_has_what_is_on_it_and_what_only_names_it_as_a_datum() {
+    let mut s = Session::default();
+    let p = annotated_plate(&mut s, 0);
+    let [a, b, _] = p.datums;
+    let dimension = AnnotationId::Dimension { plane: p.plane, constraint: p.dimension.clone() };
+    let on = |id: AnnotationId| AnnotationOn { id, datum: None };
+    let through = |place: usize| AnnotationOn { id: AnnotationId::Frame(p.position), datum: Some(place) };
+    let has = |s: &Session, picked: &[LinkedPart], want: &[AnnotationOn]| {
+        let got = annotations_on(s, picked);
+        assert!(got.len() == want.len() && want.iter().all(|w| got.contains(w)), "{picked:?}: {got:?}, not {want:?}");
+    };
+    let hole = face_through(&s, "Plate", [25.0, 15.0, 5.0]);
+    let below = face_through(&s, "Plate", [50.0, 30.0, 0.0]);
+    let front = face_through(&s, "Plate", [50.0, 0.0, 5.0]);
+    has(&s, std::slice::from_ref(&hole), &[on(dimension.clone()), on(AnnotationId::Frame(p.position))]);
+    has(&s, std::slice::from_ref(&below), &[on(AnnotationId::Datum(a)), through(0)]);
+    has(&s, std::slice::from_ref(&front), &[on(AnnotationId::Datum(b)), through(1)]);
+    // Several faces: what is on one of them counts as on it, also when another only names it.
+    has(&s, &[hole, below], &[on(dimension), on(AnnotationId::Frame(p.position)), on(AnnotationId::Datum(a))]);
+    // Nothing is asked of the top face, and an unknown body has nothing.
+    let top = face_through(&s, "Plate", [50.0, 30.0, 10.0]);
+    has(&s, &[top], &[]);
+    has(&s, &[LinkedPart { body: "Nowhere".into(), edge: false, index: 0 }], &[]);
+}
+
+#[test]
+fn a_lost_annotation_points_at_nothing_and_says_why() {
+    let mut s = Session::default();
+    let p = annotated_plate(&mut s, 0);
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    for id in [AnnotationId::Frame(p.position), AnnotationId::Dimension { plane: p.plane, constraint: p.dimension.clone() }] {
+        let link = link_of(&s, id);
+        assert!(link.parts.is_empty() && link.lost.is_some(), "{link:?}");
+    }
+    let datum = link_of(&s, AnnotationId::Datum(p.datums[0]));
+    assert_eq!((datum.parts.len(), datum.lost), (1, None), "the datums stay on their faces");
+}
+
+/// A part placed twice: its annotations are drawn on its first placement and light that one; a face picked on
+/// either has them.
+#[test]
+fn an_annotation_of_a_part_placed_twice_points_at_one_placement() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part", "parent": 0, "grounded": false}));
+    let component = made["component"].as_u64().unwrap();
+    let p = annotated_plate(&mut s, component);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component}))["occurrence"].as_u64().unwrap();
+    move_by(&mut s, second, [100, 0, 0]);
+    let world = s.world_state().unwrap();
+    let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let on = |at: [f64; 3]| {
+        let point = Vec3::new(at[0], at[1], at[2]);
+        let body = world.bodies.iter().find(|b| b.body.face_at(point, 1e-6).is_some()).unwrap();
+        face_through(&s, &body.name, at)
+    };
+    let (first, other) = (on([25.0, 15.0, 5.0]), on([125.0, 15.0, 5.0]));
+    assert_ne!(first.body, other.body);
+    let frame = link_of(&s, AnnotationId::Frame(p.position));
+    assert_eq!(frame.parts, std::slice::from_ref(&first), "one placement, not both");
+    for picked in [first, other] {
+        assert_eq!(annotations_on(&s, std::slice::from_ref(&picked)).len(), 2, "{picked:?}: the dimension and the frame");
+    }
+}

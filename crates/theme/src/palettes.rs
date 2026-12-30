@@ -207,6 +207,9 @@ impl Tokens {
             principal_axis_1: Color32::from_rgb(190, 50, 190),
             principal_axis_2: Color32::from_rgb(0, 150, 150),
             principal_axis_3: Color32::from_rgb(220, 140, 0),
+            datum_1: Color32::from_rgb(222, 64, 62),
+            datum_2: Color32::from_rgb(70, 180, 68),
+            datum_3: Color32::from_rgb(62, 34, 208),
             construction_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 70),
             construction_geom: icon_primary(strokes::CONSTRUCTION_PRIMARY[0]),
             body: Color32::from_rgb(176, 186, 198),
@@ -541,6 +544,10 @@ impl Tokens {
         let negative = [0.85, 0.40, 0.05];
         t.axis_x = Color32::from_rgb(200, 40, 40);
         t.axis_y = Color32::from_rgb(120, 210, 80);
+        // Dark red, light green and dark blue: apart by lightness where red and green merge.
+        t.datum_1 = Color32::from_rgb(150, 10, 25);
+        t.datum_2 = Color32::from_rgb(174, 230, 154);
+        t.datum_3 = Color32::from_rgb(10, 5, 135);
         t.preview_sketch = Color32::from_rgb(80, 185, 145);
         // Keep undrafted's faces: green merges with the cut preview's red for a red-green loss.
         t.sel_face_kept = Color32::from_rgb(25, 95, 45);
@@ -585,6 +592,10 @@ impl Tokens {
         t.form_accent = if dark { Color32::from_rgb(150, 140, 210) } else { Color32::from_rgb(115, 73, 170) };
         // Green and blue status lights merge for tritan vision; use rose for working.
         t.agent_busy = Color32::from_rgb(232, 150, 190);
+        // A lighter green, apart from the blue by lightness, and a red without yellow.
+        t.datum_1 = Color32::from_rgb(216, 28, 79);
+        t.datum_2 = Color32::from_rgb(51, 224, 63);
+        t.datum_3 = Color32::from_rgb(76, 0, 193);
         t.preview_sketch = Color32::from_rgb(125, 180, 105);
         // Keep undrafted's faces: the green merges with the selection and preview blues for a
         // blue-yellow loss; a dark green stands apart by lightness.

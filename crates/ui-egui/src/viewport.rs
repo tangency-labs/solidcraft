@@ -586,6 +586,8 @@ pub struct ViewportState {
     pub edit_feature: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// The frame, datum or dimension selected and the one under the pointer (`annotation_lights`).
+    pub(crate) annotations: crate::annotation_lights::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
     pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
@@ -11943,6 +11945,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         hash_sel(&item, &mut h);
         colour.to_array().hash(&mut h);
     }
+    crate::annotation_lights::hash(app, &mut h);
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
     followed_names_known(app).hash(&mut h);
@@ -13384,7 +13387,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
     }
     let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
-    for (x, colour) in align_lit {
+    // And the faces and edges an annotation lights (#44980).
+    let annotated = crate::annotation_lights::on_model(app);
+    for (x, colour) in align_lit.iter().chain(&annotated) {
         match x {
             Sel::Face { body, index, .. } => {
                 if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
@@ -14515,7 +14520,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // So does an annotation plane's dimension the GD&T tool's Feature takes: its value text lies
     // over the model.
     let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
-    let cand = if hover_glyph.is_some() || over_dimension { None } else { cand };
+    // And a frame's, a datum's or a dimension's own text, which a click selects (#44980).
+    let over_annotation = crate::annotation_lights::hover(app, ui.ctx().viewport_id(), &proj, over_view.filter(|_| hover_glyph.is_none() && !navigating));
+    let cand = if hover_glyph.is_some() || over_dimension || over_annotation { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
@@ -15345,8 +15352,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p, resp.double_clicked()) {
-                // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
-                // placed frame or datum opened in it.
+                // The GD&T tool's place on its plane, or a plane dimension picked into its Feature.
+            } else if app.tool.is_none()
+                && app.dialog.is_none()
+                && crate::annotation_lights::click(app, ui.ctx().viewport_id(), &proj, p, resp.double_clicked())
+            {
+                // A frame, a datum or a dimension of an annotation plane: selected, or a frame or datum opened in
+                // its tool on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
@@ -16462,6 +16474,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
+    crate::annotation_lights::show(app, ui, &painter, &proj);
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());
     }

@@ -346,6 +346,12 @@ fn groups(t: &Tokens) -> Vec<Group> {
             &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
             &[("viewport_top", t.viewport_top)],
         ),
+        // The datums of a lit tolerance frame on the model, beside the faces it controls (#44980).
+        group(
+            "datums",
+            &[("datum_1", t.datum_1), ("datum_2", t.datum_2), ("datum_3", t.datum_3), ("sel_face", t.sel_face)],
+            &[("body", t.body), ("viewport_top", t.viewport_top)],
+        ),
         group(
             "assembly Move",
             &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
@@ -905,6 +911,9 @@ fn each_mode_changes_only_its_table() {
     let red_green_both = [
         "axis_x",
         "axis_y",
+        "datum_1",
+        "datum_2",
+        "datum_3",
         "figure_axis_x",
         "figure_axis_y",
         "figure_axis_z",
@@ -937,6 +946,9 @@ fn each_mode_changes_only_its_table() {
             false,
             ColorVision::Tritan,
             set(&[
+                "datum_1",
+                "datum_2",
+                "datum_3",
                 "figure_axis_x",
                 "figure_axis_y",
                 "figure_axis_z",
@@ -961,6 +973,9 @@ fn each_mode_changes_only_its_table() {
             true,
             ColorVision::Tritan,
             set(&[
+                "datum_1",
+                "datum_2",
+                "datum_3",
                 "figure_axis_x",
                 "figure_axis_y",
                 "figure_axis_z",
@@ -1008,9 +1023,20 @@ fn every_mode_keeps_colours_apart_for_its_eye() {
                 }
             }
             assert_eq!(left, left_as_they_are(mode, dark), "{mode:?}, dark {dark}: {report:#?}");
+            // The three datums, on faces at any angle to the light against each other.
+            let part = |c: Color32| rgb(c).map(|v| f32::from(v) / 255.0);
+            let [first, second, third] = on.datums().map(part);
             // Draft and Accessibility, for faces at any angle to the light against each other.
             let a = &on.analysis;
-            let shaded = [(a.draft[0], a.draft[1]), (a.draft[0], a.draft[2]), (a.draft[1], a.draft[2]), (a.access[0], a.access[1])];
+            let shaded = [
+                (a.draft[0], a.draft[1]),
+                (a.draft[0], a.draft[2]),
+                (a.draft[1], a.draft[2]),
+                (a.access[0], a.access[1]),
+                (first, second),
+                (first, third),
+                (second, third),
+            ];
             for (p, q) in shaded {
                 for x in LIT {
                     for y in LIT {

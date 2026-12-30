@@ -103,6 +103,8 @@ pub(crate) struct Frame {
     /// them: the timeline sets `hover_feature` earlier in the frame.
     last_feature: Option<u64>,
     last_joint: Option<u64>,
+    /// The frame, datum or dimension a row lit last frame (#44980), cleared as `last_joint` is.
+    last_annotation: Option<solidcraft_engine::doc::annotations::AnnotationId>,
     /// The Origin item a row named last frame (#15658), cleared as `last_joint` is.
     last_origin: Option<String>,
     plane_underlay: Option<String>,
@@ -343,6 +345,11 @@ fn expire_hover(app: &mut SolveApp) -> (Vec<String>, Option<String>) {
     {
         app.viewport.hover_joint = None;
     }
+    if let Some(annotation) = app.tree.content.last_annotation.take()
+        && app.viewport.annotations.row.as_ref() == Some(&annotation)
+    {
+        app.viewport.annotations.row = None;
+    }
     if let Some(origin) = app.tree.content.last_origin.take()
         && app.viewport.hover_origin.as_ref() == Some(&origin)
     {
@@ -543,6 +550,7 @@ pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // Keep the previous contribution until finalization: floating viewports paint before
     // their overlaid panels. Expire only our contribution, leaving other producers intact.
+    let annotation_before = app.viewport.annotations.row.clone();
     let lit_before = (app.viewport.hover_feature, app.viewport.hover_joint, app.viewport.hover_origin.clone());
     let (old_bodies, old_plane) = expire_hover(app);
     // Egui's response hit testing supplies pointer ownership, including occlusion and capture.
@@ -586,6 +594,10 @@ pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
             app.viewport.hover_joint = Some(joint);
             app.tree.content.last_joint = Some(joint);
         }
+        if let Some(annotation) = &actions.hover_annotation {
+            app.viewport.annotations.row = Some(annotation.clone());
+            app.tree.content.last_annotation = Some(annotation.clone());
+        }
         if let Some(origin) = &actions.hover_origin {
             app.viewport.hover_origin = Some(origin.clone());
             app.tree.content.last_origin = Some(origin.clone());
@@ -594,6 +606,7 @@ pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if old_bodies != app.tree.content.last_bodies
         || old_plane != app.tree.content.last_plane
+        || annotation_before != app.viewport.annotations.row
         || lit_before != (app.viewport.hover_feature, app.viewport.hover_joint, app.viewport.hover_origin.clone())
     {
         ctx.request_repaint();

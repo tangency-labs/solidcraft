@@ -1135,6 +1135,18 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: link_path(link).to_vec() })
 }
 
+/// The text of dimension `constraint` of annotation plane `plane` as the view writes it: what it reads
+/// `now` ([`PlaneNow::reading`]; a plane with no links reads as saved) in the design's length unit, or in
+/// degrees, with its tolerance.
+pub fn plane_dimension_text(doc: &Document, plane: &AnnotationPlane, now: Option<&PlaneNow>, constraint: &str) -> Option<String> {
+    let c = plane.sketch.constraints.iter().find(|c| c.id == constraint)?;
+    let value = match now {
+        Some(now) => now.reading(plane, constraint),
+        None => solidcraft_sketch::measure_dimension(&plane.sketch, &c.kind),
+    };
+    Some(dimension_text(c, value?, solidcraft_doc::display_units::unit_scale(&doc.units).0))
+}
+
 /// A plane or sketch dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
 /// window shows it, or degrees for an angle; ⌀ for a diameter, R for a radius), then its tolerance as
 /// the view shows it.

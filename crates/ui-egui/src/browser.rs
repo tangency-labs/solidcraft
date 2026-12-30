@@ -2031,6 +2031,8 @@ pub(crate) struct Actions {
     /// The feature or sketch whose row is under the pointer (#14263).
     pub(crate) hover_feature: Option<u64>,
     pub(crate) hover_joint: Option<u64>,
+    /// The frame, datum or dimension whose row is under the pointer, lit in the view (#44980).
+    pub(crate) hover_annotation: Option<solidcraft_engine::doc::annotations::AnnotationId>,
     drop: Option<(crate::semantic_content::ContentSource, DropAction)>,
     /// What the selection and the 3D view's pointer light in the tree.
     lit: Lit,
@@ -6698,6 +6700,7 @@ pub(crate) fn sketch_dims(
     }
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
+    let lights = if annotation { crate::annotation_lights::lights(app) } else { Default::default() };
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
@@ -6717,6 +6720,8 @@ pub(crate) fn sketch_dims(
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
         let col = if annotation && crate::model_gdt::dimension_picked(app, id, &c.id) {
             tk.accent
+        } else if let Some(light) = lights.of_dimension(id, &c.id) {
+            light.colour(&tk)
         } else if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {

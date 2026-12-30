@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.annotation_more_hidden": "{count} more are hidden",
+    "ui.annotation_one_hidden": "1 more is hidden",
+    "ui.annotation_show_hidden": "Show"
+  },
+  "ar": {
+    "ui.annotation_more_hidden": "{count} عناصر أخرى مخفية",
+    "ui.annotation_one_hidden": "عنصر واحد آخر مخفي",
+    "ui.annotation_show_hidden": "إظهار"
+  },
+  "de": {
+    "ui.annotation_more_hidden": "{count} weitere sind ausgeblendet",
+    "ui.annotation_one_hidden": "1 weitere ist ausgeblendet",
+    "ui.annotation_show_hidden": "Einblenden"
+  },
+  "he": {
+    "ui.annotation_more_hidden": "עוד {count} פריטים מוסתרים",
+    "ui.annotation_one_hidden": "עוד פריט אחד מוסתר",
+    "ui.annotation_show_hidden": "הצגה"
+  },
+  "ja": {
+    "ui.annotation_more_hidden": "ほかに {count} 件が非表示です",
+    "ui.annotation_one_hidden": "ほかに 1 件が非表示です",
+    "ui.annotation_show_hidden": "表示"
+  },
+  "ko": {
+    "ui.annotation_more_hidden": "{count}개가 더 숨겨져 있습니다",
+    "ui.annotation_one_hidden": "1개가 더 숨겨져 있습니다",
+    "ui.annotation_show_hidden": "표시"
+  },
+  "vi": {
+    "ui.annotation_more_hidden": "Còn {count} mục nữa đang ẩn",
+    "ui.annotation_one_hidden": "Còn 1 mục nữa đang ẩn",
+    "ui.annotation_show_hidden": "Hiện"
+  },
+  "zh": {
+    "ui.annotation_more_hidden": "还有 {count} 项已隐藏",
+    "ui.annotation_one_hidden": "还有 1 项已隐藏",
+    "ui.annotation_show_hidden": "显示"
+  }
+}

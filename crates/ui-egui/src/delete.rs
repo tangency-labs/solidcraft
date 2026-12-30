@@ -113,6 +113,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
+    // So does a frame, datum or dimension of an annotation plane selected (#44980).
+    if crate::annotation_lights::delete_selected(app) {
+        return;
+    }
     // An automatic centre mark or line picked on the sheet is hidden from its view (#34859).
     if crate::drawing_sheet_page::auto_marks::hide_picked(app) {
         return;
@@ -138,6 +142,7 @@ pub fn nothing_to_delete(app: &SolveApp) -> bool {
     is_empty(&selection_params(app))
         && edited_joint(app).is_none()
         && app.viewport.notes.selected.is_none()
+        && crate::annotation_lights::selected(app).is_none()
         && crate::drawing_sheet_page::auto_marks::picked(app).is_none()
         && crate::browser::weld_to_delete(app).is_none()
         && !crate::section_look_at::deletable(app)

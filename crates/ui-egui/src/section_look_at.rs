@@ -35,6 +35,7 @@ pub(crate) fn pick(app: &mut SolveApp, section: Section) {
     crate::browser::let_go_of_picks(app);
     crate::browser::let_go_of_welds(app);
     crate::model_notes::select(app, None);
+    app.viewport.annotations.clear();
     crate::sketch3d::pick(app, None);
     app.tree.clear_folder_pick();
     app.tree.picked_components.clear();
@@ -50,6 +51,7 @@ pub(crate) fn picked(app: &SolveApp) -> Option<&Section> {
     let t = &app.tree;
     let alone = !app.session.has_selection()
         && app.viewport.notes.selected.is_none()
+        && crate::annotation_lights::selected(app).is_none()
         && crate::browser::selected_weld(app).is_none()
         && !matches!(crate::browser::picked_named(app), Some(RenameWhat::View(_) | RenameWhat::Selection(_)))
         && t.picked_components.is_empty()

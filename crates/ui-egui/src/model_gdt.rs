@@ -868,13 +868,7 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
             }
             true
         }
-        None => match model_annotations::hit(app, proj, p) {
-            Some((id, _)) => {
-                edit(app, id);
-                true
-            }
-            None => false,
-        },
+        None => false,
     }
 }
 

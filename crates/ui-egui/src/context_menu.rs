@@ -4319,6 +4319,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         && app.dialog.is_none()
         && let Some(id) = crate::model_annotations::drawn_at(at)
     {
+        crate::annotation_lights::select_placed(app, id);
         return open_for(app, at, Target::Annotation { id });
     }
     // And an annotation plane's dimension text: its menu deletes it (#29110).
@@ -4326,6 +4327,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         && app.dialog.is_none()
         && let Some((plane, id)) = crate::dim_view::plane_dimension_at(at)
     {
+        crate::annotation_lights::select(app, solidcraft_engine::doc::annotations::AnnotationId::Dimension { plane, constraint: id.clone() });
         return open_for(app, at, Target::PlaneDimension { plane, id });
     }
     app.menu.opened = Some((at, held));

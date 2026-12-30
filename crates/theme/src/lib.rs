@@ -1325,6 +1325,12 @@ pub struct Tokens {
     pub principal_axis_2: Color32,
     pub principal_axis_3: Color32,
     /// Construction planes.
+    /// The datums of the tolerance frame selected or under the pointer, in the frame's order: first,
+    /// second and third (#44980). They fill the datum's face, its box and its cell in the frame, always
+    /// with its letter.
+    pub datum_1: Color32,
+    pub datum_2: Color32,
+    pub datum_3: Color32,
     pub construction_plane: Color32,
     /// Construction axes and points.
     pub construction_geom: Color32,
@@ -1582,6 +1588,11 @@ impl Tokens {
         [self.principal_axis_1, self.principal_axis_2, self.principal_axis_3]
     }
 
+    /// The datum colours, first to third.
+    pub const fn datums(&self) -> [Color32; 3] {
+        [self.datum_1, self.datum_2, self.datum_3]
+    }
+
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
     /// from the view's own dark or light ([`viewport_dark`]).
     pub fn get() -> Tokens {
@@ -1781,6 +1792,9 @@ impl Tokens {
             principal_axis_1: view.principal_axis_1,
             principal_axis_2: view.principal_axis_2,
             principal_axis_3: view.principal_axis_3,
+            datum_1: view.datum_1,
+            datum_2: view.datum_2,
+            datum_3: view.datum_3,
             construction_plane: view.construction_plane,
             construction_geom: view.construction_geom,
             body: view.body,

@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
+use solidcraft_engine::doc::annotations::{AnnotationId, AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
@@ -45,7 +45,7 @@ const TEXT_VIEW_SHARE: f32 = 0.025;
 const LAYOUT_TEXT_MM: f32 = drawing_scene::gdt::TEXT_HEIGHT_MM as f32;
 /// Screen points per paper mm at the smallest size: leaders, arrowheads and marks are drawn at
 /// their sizes in points times `scale / BASE_PIXELS_PER_MM`.
-const BASE_PIXELS_PER_MM: f32 = TEXT_MIN_PT / LAYOUT_TEXT_MM;
+pub(crate) const BASE_PIXELS_PER_MM: f32 = TEXT_MIN_PT / LAYOUT_TEXT_MM;
 
 /// Screen points per millimetre of an annotation's paper drawing in a view tile of `view` (points)
 /// at UI scale `ui_scale`: the size is on screen, never in model space, so a frame reads the same
@@ -61,6 +61,9 @@ pub(crate) fn pixels_per_mm(view: Rect, ui_scale: f32) -> f32 {
 pub(crate) fn view_pixels_per_mm(app: &SolveApp, proj: &Proj) -> f32 {
     pixels_per_mm(proj.rect, app.preferences.ui_scale)
 }
+
+/// How strongly the datum cells of a selected frame are tinted: the letter in them stays easy to read.
+const DATUM_CELL_TINT: f32 = 0.22;
 
 /// What an annotation is, for its leader's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +93,15 @@ pub(crate) struct Placed {
     shown: bool,
     /// Its plane, for the edge-on fade.
     plane: cad_values::Plane,
+}
+
+impl Placed {
+    fn annotation(&self) -> AnnotationId {
+        match self.kind {
+            Kind::Frame => AnnotationId::Frame(self.id),
+            Kind::Datum => AnnotationId::Datum(self.id),
+        }
+    }
 }
 
 /// One annotation plane as it was last worked out.
@@ -254,6 +266,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let editing = crate::model_gdt::editing(app);
     let scale = view_pixels_per_mm(app, proj);
     let grow = scale / BASE_PIXELS_PER_MM;
+    let lights = crate::annotation_lights::lights(app);
     for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
@@ -263,7 +276,21 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
-        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.on_face, p.kind, &p.layout, ink, fade, scale);
+        let end = p.end.and_then(|e| proj.to_screen(e));
+        match lights.of(&p.annotation()) {
+            None => paint_box(painter, rect, end, p.on_face, p.kind, &p.layout, ink, fade, scale),
+            // Lit (#44980): a ring round the box and its leader in the colour; the text stays as it was,
+            // so it reads the same.
+            Some(light) => {
+                let colour = light.colour(&t).gamma_multiply(fade);
+                paint_plate(painter, rect, end, p.on_face, p.kind, colour, fade, scale);
+                if lights.about == Some(p.annotation()) && p.kind == Kind::Frame {
+                    paint_datum_cells(painter, rect, &p.layout, fade, scale);
+                }
+                crate::drawing_workspace::gdt::paint_layout(painter, rect, &p.layout, ink);
+                painter.rect_stroke(rect.expand(pad(scale)), 2.0, Stroke::new(2.0 * grow.sqrt(), colour), egui::StrokeKind::Outside);
+            }
+        }
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
             let c = rect.right_top() + vec2(8.0, -2.0) * grow;
@@ -290,11 +317,31 @@ pub(crate) fn paint_box(
     fade: f32,
     scale: f32,
 ) {
+    paint_plate(painter, rect, end, on_face, kind, ink, fade, scale);
+    crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
+}
+
+/// What lies under a box's text: its leader to `end` in `ink`, and the panel colour faded by `fade`.
+#[allow(clippy::too_many_arguments)]
+fn paint_plate(painter: &egui::Painter, rect: Rect, end: Option<Pos2>, on_face: bool, kind: Kind, ink: egui::Color32, fade: f32, scale: f32) {
     if let Some(end) = end {
         leader(painter, rect, end, kind, on_face, ink, scale / BASE_PIXELS_PER_MM);
     }
     painter.rect_filled(rect.expand(pad(scale)), 2.0, Tokens::get().panel.gamma_multiply(fade));
-    crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
+}
+
+/// The datum cells of the selected frame at `rect`, each in the colour its datum has on the model: a
+/// light tint under the letter and a solid bar at the foot of the cell.
+fn paint_datum_cells(painter: &egui::Painter, rect: Rect, layout: &gdt::Layout, fade: f32, scale: f32) {
+    let t = Tokens::get();
+    // The characteristic and the tolerance come first.
+    for (place, cell) in layout.compartments.iter().skip(2).enumerate() {
+        let colour = crate::annotation_lights::datum_colour(&t, place).gamma_multiply(fade);
+        let at = |p: Vec2| pos2(rect.left() + p.x as f32 * scale, rect.bottom() - p.y as f32 * scale);
+        let cell = Rect::from_two_pos(at(cell.min), at(cell.max));
+        painter.rect_filled(cell, 0.0, colour.gamma_multiply(DATUM_CELL_TINT));
+        painter.rect_filled(cell.with_min_y(cell.bottom() - 0.6 * scale), 0.0, colour);
+    }
 }
 
 /// The panel margin around a box at `scale` points per paper mm, which also counts as the box
@@ -350,6 +397,11 @@ pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
 #[cfg(test)]
 pub(crate) fn drawn_rect(id: u64) -> Option<Rect> {
     DRAWN.with(|d| d.borrow().iter().find(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect))
+}
+
+/// Where frame or datum `id`'s box was drawn last in the view tile `at` is in (screen).
+pub(crate) fn drawn_box(id: u64, at: Pos2) -> Option<Rect> {
+    DRAWN.with(|d| d.borrow().iter().find(|(tile, drawn, _)| *drawn == id && tile.contains(at)).map(|(_, _, rect)| *rect))
 }
 
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
@@ -534,12 +586,16 @@ pub(crate) fn browser_rows(
     let worked = worked(app);
     let lost = |id: u64| worked.all.iter().any(|p| p.id == id && p.lost);
     let plane_lost = |id: u64| worked.planes.iter().any(|p| p.id == id && p.lost);
+    let dimension_lost = |plane: &u64, constraint: &str| {
+        worked.planes.iter().any(|p| p.id == *plane && (p.lost || p.now.as_ref().is_some_and(|now| now.is_lost(constraint))))
+    };
+    let lights = crate::annotation_lights::lights(app);
     let standard = app.session.doc.annotations.standard_in_use(component, &app.session.doc.units);
     for plane in planes {
         let plane_key = format!("annotation_plane:{}", plane.id);
         let plane_open = is_open(app, &plane_key, true);
         let plane_notes = notes_on(app, component, Some(plane.id));
-        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty() || !plane_notes.is_empty();
+        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty() || !plane.sketch.constraints.is_empty() || !plane_notes.is_empty();
         let r = node_row(
             rows,
             Spec { key: &plane_key, ..Default::default() },
@@ -579,13 +635,20 @@ pub(crate) fn browser_rows(
         let children = plane
             .datums
             .iter()
-            .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), DATUMS))
-            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)));
+            .map(|d| (AnnotationId::Datum(d.id), "drawing_datum", format!("[{}]", d.letters), DATUMS))
+            .chain(plane.frames.iter().map(|f| (AnnotationId::Frame(f.id), "drawing_gdt", frame_label(f, standard), FRAMES)))
+            .chain(dimension_labels(app, &plane, &worked).into_iter().map(|(constraint, label)| {
+                (AnnotationId::Dimension { plane: plane.id, constraint }, "dimension", label, DIMENSIONS)
+            }));
         for (id, icon, label, kind) in children {
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
-            let child_key = format!("annotation:{id}");
-            let warn = lost(id);
+            let (child_key, warn) = match &id {
+                AnnotationId::Frame(id) | AnnotationId::Datum(id) => (format!("annotation:{id}"), lost(*id)),
+                AnnotationId::Dimension { plane, constraint } => (format!("annotation:{plane}:{constraint}"), dimension_lost(plane, constraint)),
+            };
+            // Lit as the view lights it (#44980): the bar in its colour, whatever hides it in the view.
+            let light = lights.of(&id);
             let r = node_row(
                 rows,
                 Spec { key: &child_key, ..Default::default() },
@@ -595,16 +658,25 @@ pub(crate) fn browser_rows(
                     label: &label,
                     name: true,
                     dim: plane.hidden || !folder_shown || kind_hidden,
+                    selected: crate::annotation_lights::selected(app) == Some(&id),
+                    mark: if light.is_some() { crate::ui_kit::Mark::Here } else { crate::ui_kit::Mark::None },
+                    colour_bar: light.map(|light| light.colour(&Tokens::get())),
                     status: warn.then_some(crate::ui_kit::Status::Warning),
                     ..Default::default()
                 },
             );
-            if let Some(at) = r.secondary {
-                menu = Some((at, crate::context_menu::Target::Annotation { id }));
+            if r.hovered {
+                acts.hover_annotation = Some(id.clone());
             }
-            // A double-click opens it in its tool, in Annotate mode.
-            if r.double {
-                crate::model_gdt::edit(app, id);
+            if let Some(at) = r.secondary {
+                crate::annotation_lights::select(app, id.clone());
+                menu = Some((at, crate::annotation_lights::menu(&id)));
+            }
+            // A click selects it, as one in the view does; a double-click opens it in its tool, in Annotate mode.
+            match id {
+                AnnotationId::Frame(id) | AnnotationId::Datum(id) if r.double => crate::model_gdt::edit(app, id),
+                id if r.clicked => crate::annotation_lights::select(app, id),
+                _ => {}
             }
         }
         // The notes on the plane, after its frames, read faded when the Notes eye hides them.
@@ -815,6 +887,14 @@ fn note_label(text: &str) -> String {
         label.push('…');
     }
     label
+}
+
+/// The dimensions of `plane` as the Browser lists them: id, and the text the view writes. A dimension
+/// whose geometry is gone has the value it was saved with.
+fn dimension_labels(app: &SolveApp, plane: &AnnotationPlane, worked: &Worked) -> Vec<(String, String)> {
+    let now = worked.planes.iter().find(|p| p.id == plane.id).and_then(|p| p.now.as_ref());
+    let text = |id: &str| solidcraft_engine::plane_dimension_text(&app.session.doc, plane, now.map(|n| &**n), id);
+    plane.sketch.constraints.iter().filter_map(|c| Some((c.id.clone(), text(&c.id)?))).collect()
 }
 
 /// A frame's row: its characteristic's name, then its tolerance and datums as the frame reads

@@ -3070,6 +3070,28 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Its body, as an index into the model state's bodies.
+    pub fn body(&self) -> usize {
+        self.body
+    }
+
+    /// The occurrences its body is placed through, from the root; empty when the reference names none.
+    pub fn path(&self) -> &[u64] {
+        &self.path
+    }
+
+    /// It is an edge, not a face.
+    pub fn is_edge(&self) -> bool {
+        self.edge
+    }
+
+    /// Its index among its body's faces, or edges.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoints {
