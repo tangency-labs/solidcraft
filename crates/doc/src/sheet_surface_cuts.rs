@@ -3746,6 +3746,8 @@ struct TakenCorner {
     holds: Vec<Region2>,
     /// The stretch of the tangent line between the two, from the bend's end out.
     line: [Vec2; 2],
+    /// The flat, turned so that `line` runs along x from the origin.
+    along: Rigid2,
 }
 
 /// What of a [`TakenCorner`] goes with a cut (see [`Slots::corners_with`]).
@@ -3783,8 +3785,10 @@ fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<
         if corner {
             let Some(joint) = sk.sheet.joints.get(trim.joint) else { continue };
             let anchor = if joint.a.panel == trim.panel { &joint.a } else { &joint.b };
-            let end = (trim.joint, place.vector(anchor.dir).dot(along) > 0.0);
-            out.corners.extend(slot.into_iter().map(|region| TakenCorner { panel: trim.panel, end, region, holds: past.clone(), line: trim.line }));
+            let Some(turned) = Rigid2::onto(trim.line[0], along, Vec2::ZERO, Vec2::X) else { continue };
+            let end = (trim.joint, turned.vector(place.vector(anchor.dir)).x > 0.0);
+            let taken = |region| TakenCorner { panel: trim.panel, end, region, holds: past.clone(), line: trim.line, along: turned };
+            out.corners.extend(slot.into_iter().map(taken));
             continue;
         }
         out.slots.extend(slot.into_iter().map(|region| Slot { panel: trim.panel, region, past: past.clone(), along }));
@@ -3836,13 +3840,13 @@ impl Slots {
         let mut out = Vec::new();
         for corner in self.corners.iter().filter(|corner| of.is_none_or(|p| p == corner.panel) && !corner.holds.is_empty()) {
             let [from, to] = corner.line;
-            let (length, Some(way)) = (from.dist(to), (to - from).normalized()) else { continue };
-            if slanted(&own, way) {
+            if slanted(&own, to - from) {
                 continue;
             }
+            // How far along the line the panel still lies beside it.
             let held = past_cut(&corner.holds, gone, tol)?;
-            let ends = held.iter().flat_map(|r| &r.outer.segs).flat_map(|s| extremes(s, &[way]));
-            let reach = ends.map(|q| (q - from).dot(way)).fold(0.0, f64::max);
+            let reach = held.iter().map(|r| loop_box(&corner.along.region(r).outer).max.x).fold(0.0, f64::max);
+            let length = from.dist(to);
             if length - reach <= tol * 100.0 {
                 continue;
             }
@@ -3850,10 +3854,10 @@ impl Slots {
                 out.push(GoneCorner { region: corner.region.clone(), end: Some(corner.end) });
                 continue;
             }
-            // Past where the panel ends beside it, as far across as the corner reaches.
-            let across = loop_box(&corner.region.outer).size().len();
-            let (a, b, side) = (from + way * reach, to + way * across, way.perp() * across);
-            let past = Region2 { outer: Loop2::polygon(&[a - side, b - side, b + side, a + side]).ccw(), holes: Vec::new() };
+            let around = loop_box(&corner.along.region(&corner.region).outer).inflated(length);
+            let (lo, hi) = (Vec2::new(reach, around.min.y), around.max);
+            let outer = Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]).ccw();
+            let past = corner.along.inverse().region(&Region2 { outer, holes: Vec::new() });
             let part = planar_regions_boolean(std::slice::from_ref(&corner.region), &[past], BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
             out.extend(part.into_iter().map(|region| GoneCorner { region, end: None }));
         }
