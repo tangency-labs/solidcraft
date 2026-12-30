@@ -384,6 +384,19 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 thread_local! {
     static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// What [`refusing_ends_elsewhere`] keeps no blend of with an end on another edge's ball.
+    static OWN_ENDS_ONLY: std::cell::Cell<Option<OwnEndsOnly>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A body [`refusing_ends_elsewhere`] watches.
+#[derive(Clone, Copy)]
+struct OwnEndsOnly {
+    key: usize,
+    /// How many times its B-rep had been open to change when the watch began.
+    edits: u64,
+    /// Whether a blend of it was refused.
+    refused: bool,
 }
 
 fn body_key(body: &Body) -> usize {
@@ -415,6 +428,66 @@ pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
     EXPECT_UNCHANGED.with(|c| {
         c.get()
             .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// `f`, a blend of `body`, during which a result with an end on another edge's ball
+/// ([`solidcore::blend::fillet_executive::session::ends_elsewhere`]) is not kept: the body is put
+/// back, the call answers [`Error::ChangedMeanwhile`], and the second answer is true. Then no
+/// other change of the body is kept in `f` either: what a retry in it makes of the refusal is not
+/// what `f` alone would have built. Only while the body is as it was when it had been open to
+/// change `edits` times: once `f` has changed it, all is kept as without this. So is all that has
+/// no such end.
+pub(crate) fn refusing_ends_elsewhere<T>(
+    body: &Body,
+    edits: u64,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
+    let of = OwnEndsOnly {
+        key: body_key(body),
+        edits,
+        refused: false,
+    };
+    watching_ends(Some(of), f)
+}
+
+/// `f`, with nothing refused that [`refusing_ends_elsewhere`] refuses.
+pub(crate) fn keeping_ends_elsewhere<T>(f: impl FnOnce() -> T) -> T {
+    watching_ends(None, f).0
+}
+
+fn watching_ends<T>(of: Option<OwnEndsOnly>, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<OwnEndsOnly>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OWN_ENDS_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OWN_ENDS_ONLY.with(|c| c.replace(of)));
+    let made =
+        solidcore::blend::fillet_executive::session::watching_ends_elsewhere(of.is_some(), f);
+    let refused = OWN_ENDS_ONLY.with(|c| c.get().is_some_and(|of| of.refused));
+    (made, refused)
+}
+
+/// Whether the change of `body` about to be kept, its lock held with the count `edits` from before
+/// that change, is one [`refusing_ends_elsewhere`] refuses, noted there if so.
+pub(crate) fn refused_for_its_ends(body: &Body, edits: u64) -> bool {
+    OWN_ENDS_ONLY.with(|c| {
+        let Some(of) = c.get() else {
+            return false;
+        };
+        let refused = of.key == body_key(body)
+            && of.edits == edits
+            && (of.refused || solidcore::blend::fillet_executive::session::ends_elsewhere());
+        if refused {
+            c.set(Some(OwnEndsOnly {
+                refused: true,
+                ..of
+            }));
+        }
+        refused
     })
 }
 
@@ -667,7 +740,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen || changed_since_expected(self, held.edits) {
+        if held.edits != seen
+            || changed_since_expected(self, held.edits)
+            || refused_for_its_ends(self, held.edits)
+        {
             return false;
         }
         expected_change_kept(self);

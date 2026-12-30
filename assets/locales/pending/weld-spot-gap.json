@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.weld.notice.said_spot_gap_rule": "قاعدة ورش: لا يحدد أي معيار فجوة",
+    "ui.weld.notice.said_spot_weld": "لحام النقطة"
+  },
+  "de": {
+    "ui.weld.notice.said_spot_gap_rule": "eine Werkstattregel: Keine Norm nennt einen Spalt",
+    "ui.weld.notice.said_spot_weld": "eine Punktschweißung"
+  },
+  "en": {
+    "ui.weld.notice.said_spot_gap_rule": "a shop rule: no standard gives a gap",
+    "ui.weld.notice.said_spot_weld": "a spot weld"
+  },
+  "he": {
+    "ui.weld.notice.said_spot_gap_rule": "כלל סדנה: אין תקן שקובע מרווח",
+    "ui.weld.notice.said_spot_weld": "ריתוך נקודה"
+  },
+  "ja": {
+    "ui.weld.notice.said_spot_gap_rule": "現場の目安で、隙間を定めた規格はありません",
+    "ui.weld.notice.said_spot_weld": "スポット溶接"
+  },
+  "ko": {
+    "ui.weld.notice.said_spot_gap_rule": "현장 기준이며, 틈새를 정한 규격은 없습니다",
+    "ui.weld.notice.said_spot_weld": "점용접"
+  },
+  "vi": {
+    "ui.weld.notice.said_spot_gap_rule": "quy tắc xưởng: không tiêu chuẩn nào quy định khe hở",
+    "ui.weld.notice.said_spot_weld": "mối hàn điểm"
+  },
+  "zh": {
+    "ui.weld.notice.said_spot_gap_rule": "车间惯例：没有标准规定间隙",
+    "ui.weld.notice.said_spot_weld": "点焊"
+  }
+}

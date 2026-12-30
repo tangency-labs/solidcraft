@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The json! of the export tool's arguments is past the default of 128.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;
@@ -24,6 +26,7 @@ mod plugin_tools;
 mod prompts;
 mod resources;
 mod server;
+mod shared_design;
 mod skill_reference;
 mod step_delta;
 mod step_log;
@@ -99,17 +102,9 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
     // Only a server started without any explicit `--allow-path` follows whichever design is open
     // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
     let follow_open_design = allowed.is_empty();
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(d) = recovery
-        && std::fs::create_dir_all(&d).is_ok()
-    {
-        roots.push(d);
-    }
-    if let Some(d) = scratch_dir() {
-        roots.push(d);
-    }
-    roots.extend(allowed);
-    PathScope::new(roots).with_follow_open_design(follow_open_design)
+    let (work, named) = solidcraft_engine::recovery::own_and_named(allowed);
+    let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir()).chain(work);
+    PathScope::of_agent(own, named).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -122,6 +117,7 @@ static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::
 pub fn scratch_dir() -> Option<PathBuf> {
     SCRATCH_DIR
         .get_or_init(|| {
+            use solidcraft_engine::recovery::SCRATCH_PREFIX;
             let b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             let mut b = b;
@@ -129,7 +125,7 @@ pub fn scratch_dir() -> Option<PathBuf> {
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
             let made = (0..16u32).find_map(|i| {
-                let d = vfs::temp_dir().join(format!("solidcraft-mcp-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
+                let d = vfs::temp_dir().join(format!("{SCRATCH_PREFIX}{}-{:x}", std::process::id(), seed.wrapping_add(i)));
                 b.create(&d).ok().map(|()| d)
             });
             if let Some(d) = &made {

@@ -114,7 +114,7 @@ fn place(app: &mut SolveApp, draft: Draft, point: Vec2) {
     let at = point - centre;
     let params = json!({"view": ids::encode(draft.view), "edge": draft.picked.edge(), "at": [at.x, at.y]});
     if let Err(error) = app.run("drawing.balloon.add", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.balloon.add", &error);
     }
 }
 
@@ -188,7 +188,7 @@ pub(super) fn editor(app: &mut SolveApp, ctx: &egui::Context, selected: u64) {
             close_panel(app);
         }
         Ok(_) => {}
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, "drawing.balloon.edit", &error),
     }
 }
 
