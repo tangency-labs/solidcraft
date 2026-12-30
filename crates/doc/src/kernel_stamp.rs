@@ -308,6 +308,19 @@ pub fn stamp(model: &Model) -> Option<DesignKernel> {
     Some(DesignKernel { route, versions: solidcraft_kernel::kernel_route().versions, names: name_digests(model) })
 }
 
+/// What a recovery copy of `doc` records of the kernel it runs on, for the copy to open on it again;
+/// `None` for a design that runs on the program's, whose copy records what the design holds. The
+/// copy is written without the model, so it says nothing of the names.
+pub fn of_a_copy(doc: &crate::Document) -> Option<(Option<DesignKernel>, Option<KeptOnSolidcore>)> {
+    doc.runs_on.name()?;
+    let kernel = doc.runs_on.run(|| {
+        let route = solidcraft_kernel::route_spelling();
+        (!route.is_empty()).then(|| DesignKernel { route, versions: solidcraft_kernel::kernel_route().versions, names: BTreeMap::new() })
+    });
+    let kept = if kernel.is_none() { KeptOnSolidcore::of(doc) } else { None };
+    Some((kernel, kept))
+}
+
 /// Per feature that built (`F<id>`), a digest of the face and edge names of the bodies it made
 /// or changed: each such body's name, then its face names and its edge names, each sorted.
 /// A feature that failed, was skipped or changed no body has none.

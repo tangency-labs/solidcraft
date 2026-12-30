@@ -498,6 +498,61 @@ fn a_design_with_a_link_solidcore_saved_opens_on_solidcore() {
     assert_eq!(not_the_probes(&s).len(), 1, "{}", said(&s));
 }
 
+/// The recovery copy of a new design opens on the kernel the design ran on, also with a step that
+/// fails there; the copy of one kept on solidcore says so again.
+#[test]
+fn a_recovered_design_opens_on_the_kernel_it_ran_on() {
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let post = json!({"base": [50, 0, 0], "radius": 5, "height": 10});
+    solidcraft_kernel::held_kernel::with_for_designs(probe(), || {
+        let mut s = Session::new_design("New");
+        run(&mut s, "solid.box", a_block());
+        s.keep_failed_features = true;
+        let _ = s.execute("solid.cylinder", &post);
+        let failing = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!((s.doc.features.len(), failing(&s)), (2, 1), "the probe makes no cylinder");
+        let back = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&s).unwrap(), None).unwrap();
+        assert_eq!((back.doc.runs_on.name(), back.doc.runs_on.instead_of().is_some(), failing(&back)), (Some("probe"), false, 1));
+
+        let mut old = Session::default();
+        run(&mut old, "solid.box", a_block());
+        run(&mut old, "solid.cylinder", post.clone());
+        let kept = Session::opened_at((*old.doc).clone(), None, None);
+        assert_eq!((kept.doc.runs_on.name(), kept.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(false)));
+        let back = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&kept).unwrap(), None).unwrap();
+        assert_eq!((back.doc.runs_on.name(), back.doc.runs_on.instead_of().map(|of| of.known)), (Some("solidcore"), Some(true)));
+    });
+}
+
+/// A design given as text runs on the kernel that can build it, and no file it links is read, on
+/// either kernel, though the linked design is there to read.
+#[test]
+fn a_design_given_as_text_reads_no_linked_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    let mut assembly = Session::default();
+    let link = run(&mut assembly, "component.insert_design", json!({"path": path("part.sc")}));
+    run(&mut assembly, "file.save", json!({"path": path("assembly.json"), "linked_bodies": false}));
+    let read = || solidcraft_io::read_design(&std::fs::read(path("assembly.json")).unwrap()).unwrap();
+    let absolute = |mut doc: solidcraft_doc::Document| {
+        for link in doc.links.values_mut() {
+            link.path = path("part.sc");
+        }
+        doc
+    };
+    let bodies = |s: &Session| s.model.state().bodies.len();
+    assert_eq!(bodies(&Session::opened_at(absolute(read()), None, None)), 1, "a file's design reads it");
+    let text = || Session::opened_from_text(absolute(read()), Default::default());
+    assert_eq!((bodies(&text()), link["feature"].is_u64()), (0, true));
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    assert_eq!(bodies(&solidcraft_kernel::held_kernel::with_for_designs(probe(), text)), 0);
+    let block = || Session::opened_from_text((*part.doc).clone(), Default::default());
+    assert_eq!(solidcraft_kernel::held_kernel::with_for_designs(probe(), block).doc.runs_on.name(), Some("probe"));
+}
+
 /// A design stays on the designs' kernel with a step that fails there if it was saved on it, or if the
 /// step fails on solidcore as well: the cylinder without a height does.
 #[test]

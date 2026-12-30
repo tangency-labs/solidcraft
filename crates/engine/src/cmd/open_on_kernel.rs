@@ -128,6 +128,11 @@ pub(super) fn kept_in(path: &str) -> Option<SavedModel> {
     solidcraft_io::read_kept_model(&solidcraft_io::read_container_bytes(path)?)
 }
 
+/// [`Session::opened_from_text`].
+pub(crate) fn opened_from_text(doc: Document, validation: solidcraft_kernel::Validation) -> Session {
+    already_read(doc, None, |doc, saved| Session::opened_validating(doc, saved, validation))
+}
+
 /// [`on_its_kernel`] for `doc`, already read. One that has a kernel of its own, as a linked design has
 /// its assembly's, is opened there and nowhere else. `saved`, read on the kernels of this thread, is
 /// left out on any other: its bodies are theirs.

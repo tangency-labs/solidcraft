@@ -3603,7 +3603,7 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if left.is_some() {
         room_beside(app)?;
     }
-    let session = Session::opened_at_validating(doc, None, None, app.session.validation());
+    let session = Session::opened_from_text(doc, app.session.validation());
     open_tab(app, session)?;
     if left.is_none() {
         close(app, replaced, true);
