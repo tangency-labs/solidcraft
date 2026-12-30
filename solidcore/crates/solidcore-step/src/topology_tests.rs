@@ -3,6 +3,7 @@
 //! their geometry's sense), each read, validated, spot-checked and its faces' sides checked
 //! against the material; hostile files are errors, never panics. Expected values are analytic.
 
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt::Write as _;
 
 use super::*;
@@ -16530,4 +16531,86 @@ fn a_pcurve_that_runs_ahead_of_its_edge_is_made_from_the_healed_sheet() {
     let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
     // 0.001 mm with the healed sheet, 0.22 mm with the sheet as it is.
     assert!(widest < 2e-3, "{widest}");
+}
+
+/// A 10 x 8 x 3 mm plate with one corner cut off by a side 2.8 µm wide, in a file stating
+/// 0.01 mm. With `spline` false the side's top edge is a LINE; otherwise it is a cubic spline
+/// 1 µm long written off that edge: it runs across the edge's direction, from 1 µm inside the
+/// plate to a hair past the edge, so both vertices project just inside one of its ends.
+/// `Some(true)` writes its control points and the edge's sense the other way.
+fn plate_with_a_hair_side(spline: Option<bool>) -> p21::Exchange {
+    const H: f64 = 3.0;
+    let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.002, 8.0], [0.0, 7.998]];
+    let n = corners.len();
+    let at = |i: usize, z: f64| [corners[i % n][0], corners[i % n][1], z];
+    let mut w = W::default();
+    let low: Vec<u64> = (0..n).map(|i| w.vertex(at(i, 0.0))).collect();
+    let high: Vec<u64> = (0..n).map(|i| w.vertex(at(i, H))).collect();
+    let mut bottom = Vec::new();
+    let mut top = Vec::new();
+    let mut up = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        bottom.push(w.line_edge((low[i], at(i, 0.0)), (low[j], at(j, 0.0)), true, 1.0));
+        up.push(w.line_edge((low[i], at(i, 0.0)), (high[i], at(i, H)), true, 1.0));
+        let (a, z) = (at(i, H), at(j, H));
+        let Some(reversed) = spline.filter(|_| i == 3) else {
+            top.push(w.line_edge((high[i], a), (high[j], z), true, 1.0));
+            continue;
+        };
+        // `d` mm from the middle of the edge into the plate.
+        let inward = |d: f64| [0.5 * (a[0] + z[0]) + d * FRAC_1_SQRT_2, 0.5 * (a[1] + z[1]) - d * FRAC_1_SQRT_2, H];
+        let mut points = [1.0e-3, 2.0e-3, 1e-4, -3e-11].map(|d| w.pt(inward(d)));
+        if reversed {
+            points.reverse();
+        }
+        let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&points)));
+        top.push(w.add(format!("EDGE_CURVE('',#{},#{},#{curve},{})", high[i], high[j], b(!reversed))));
+    }
+    let mut faces = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let oes = [w.oe(bottom[i], true), w.oe(up[j], true), w.oe(top[i], false), w.oe(up[i], false)];
+        let along = sub3(at(j, 0.0), at(i, 0.0));
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane(at(i, 0.0), [along[1], -along[0], 0.0], along);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    for (edges, forward, z, normal) in [(&top, true, H, 1.0), (&bottom, false, 0.0, -1.0)] {
+        let mut oes: Vec<u64> = edges.iter().map(|&e| w.oe(e, forward)).collect();
+        if !forward {
+            oes.reverse();
+        }
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, normal], [1.0, 0.0, 0.0]);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('hair side',#{shell})"));
+    w.file_with_uncertainty(&[solid], 0.01)
+}
+
+/// tangency-labs/solidcraft#44361: a spline shorter than the file's tolerance, its ends apart,
+/// between two vertices that project to no run along it, was taken for a piece of a closed
+/// curve and refused ("its length not settled"): the two faces beside it were left out and the
+/// plate had no volume. It is the chord between its vertices, so the plate reads as the one
+/// written with a LINE there.
+#[test]
+fn a_spline_edge_shorter_than_the_tolerance_reads_as_its_chord() {
+    let line = one_solid(&plate_with_a_hair_side(None));
+    for reversed in [false, true] {
+        let s = one_solid(&plate_with_a_hair_side(Some(reversed)));
+        assert!(!s.sheet, "{reversed}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 7, 15, 10], "{reversed}");
+        // Every edge is a line between the same two vertices as in the LINE plate.
+        for (e, l) in s.brep.edges.iter().zip(&line.brep.edges) {
+            assert!(matches!(e.curve, BCurve::Line { .. }), "{reversed}: {:?}", e.curve);
+            assert_eq!(e.vertices, l.vertices, "{reversed}");
+        }
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let volume = body.mass_properties(1e-9).unwrap().volume;
+        // The 10 x 8 rectangle less the corner's 2 µm x 2 µm triangle, 3 mm thick.
+        let whole = (80.0 - 0.5 * 0.002 * 0.002) * 3.0;
+        assert!((volume - whole).abs() < 1e-6, "{reversed}: {volume} vs {whole}");
+    }
 }
