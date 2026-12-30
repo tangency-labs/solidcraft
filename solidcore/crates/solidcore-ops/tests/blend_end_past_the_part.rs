@@ -3,9 +3,8 @@
 //! cylinder a little past the part's end. The search for the chamfer's end started one ball
 //! radius along the end edge instead, which on a narrow flat is past the flat's other edge, and
 //! found the mirror image of the end there: the chamfer ran along both edges, and only the
-//! cut-off chip was left, or far too much was taken off. These are parts on which the attempts before
-//! the one that ends at the edge are refused; where one of those builds the mirror image, it stays
-//! (#41907 is open for that).
+//! cut-off chip was left, or far too much was taken off. On most of these parts the attempts before the
+//! one that ends at the edge are refused; on the app's body the first of them builds the chip.
 //!
 //! The volumes are worked out apart from the kernel. At each height the chamfer runs straight
 //! from the flat to the cylinder, between the contacts of the ball that touches both from inside,
@@ -59,8 +58,8 @@ fn beyond(at: [f64; 3], lean: f64) -> Body {
 }
 
 impl Shaft {
-    /// The volume left after a chamfer of `d` on the flat's edge at `side` (1: +X, -1: -X).
-    fn chamfered(&self, side: f64, d: f64) -> f64 {
+    /// The part, and the flat's edge at `side` (1: +X, -1: -X).
+    fn part_and_edge(&self, side: f64) -> (Body, usize) {
         all_fixes();
         let rod = make_cylinder([0.0; 3], self.radius, self.height).unwrap();
         rod.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], self.seam.to_radians()).unwrap())
@@ -75,6 +74,12 @@ impl Shaft {
         let x = side * (self.radius * self.radius - y * y).sqrt();
         let (sin, cos) = turn.sin_cos();
         let edge = edge_at(&part, [x * cos - y * sin, x * sin + y * cos, z]);
+        (part, edge)
+    }
+
+    /// The volume left after a chamfer of `d` on the flat's edge at `side`.
+    fn chamfered(&self, side: f64, d: f64) -> f64 {
+        let (part, edge) = self.part_and_edge(side);
         blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
         assert!(part.check(CheckLevel::All).unwrap().is_valid());
         volume(&part)
@@ -123,6 +128,72 @@ fn chamfers_on_the_leaning_flats_other_edge_and_turned() {
             (got - want).abs() < 1e-3,
             "side {side}, turned {turn}, seam {seam}, chamfer {d}: {got} against {want}"
         );
+    }
+}
+
+/// #41907's part as the app cuts it (its body at the chamfer, kept with every bit), on the flat's
+/// other edge. There the first attempt is not refused: one of the four ends of its borders is on the
+/// flat's other edge, and it left the chip, 10.5874. The attempt that ends on the edge's own ball
+/// comes before it.
+#[test]
+fn a_chamfer_that_built_its_mirror_image_gives_way_to_its_own() {
+    all_fixes();
+    let bytes = include_bytes!("data/issue_41907_shaft_with_a_leaning_flat_from_the_app.smb");
+    let z = 0.37 * REPORT.height;
+    let y = REPORT.lean * z - REPORT.off;
+    let x = (REPORT.radius * REPORT.radius - y * y).sqrt();
+    for (side, d, want) in [
+        (-1.0, 1.9, 21_009.535_470),
+        (1.0, 1.9, 21_009.535_470),
+        (-1.0, 3.513, 20_975.426_463),
+    ] {
+        let part = Body::from_smb(bytes.to_vec(), true).unwrap();
+        let edge = edge_at(&part, [side * x, y, z]);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&part);
+        assert!(
+            (got - want).abs() < 1e-3,
+            "side {side}, chamfer {d}: {got} against {want}"
+        );
+    }
+}
+
+/// Two parts whose flat leans more, on the edge where the app's chamfer left only the strip it cuts off
+/// (70.4445 and 65.8205, no message). Each is right or refused, never the strip.
+#[test]
+fn chamfers_beside_a_flat_that_leans_more_never_leave_the_strip() {
+    for (height, off, lean, d, want) in [
+        (31.174, 8.442_173, 0.179_193, 2.2975, 8_093.897_264),
+        (28.897, 9.392_817, 0.163_161, 2.4179, 8_118.086_111),
+    ] {
+        for turn in [0.0, 100.0] {
+            let shaft = Shaft {
+                radius: 10.0,
+                height,
+                off,
+                lean,
+                seam: 0.0,
+                turn,
+            };
+            let (part, edge) = shaft.part_and_edge(-1.0);
+            let whole = volume(&part);
+            match blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+                Ok(_) => {
+                    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+                    let got = volume(&part);
+                    assert!(
+                        (got - want).abs() < 1e-7 * want,
+                        "height {height}, turned {turn}: {got} against {want}"
+                    );
+                }
+                Err(e) => {
+                    println!("height {height}, turned {turn}: refused, {e}");
+                    let got = volume(&part);
+                    assert!((got - whole).abs() < 1e-9 * whole, "{got}, was {whole}");
+                }
+            }
+        }
     }
 }
 
