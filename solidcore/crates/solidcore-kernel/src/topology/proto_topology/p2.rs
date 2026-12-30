@@ -3676,7 +3676,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 .flatten()
                 .filter(|&x| x != pv)
                 .filter_map(|x| self.proto_vertex(x))
-                .flat_map(|x| x.vertex_definitions())
+                .flat_map(ProtoVertex::vertex_definitions)
                 .filter_map(|&vd| self.vertex_def(vd)?.src_topo(side));
             let of_the_seam = e
                 .edge_definitions()
