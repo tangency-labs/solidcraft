@@ -4240,7 +4240,7 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
     ];
     vec![
         Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
-        Item::submenu("ui.updateNamedSelection", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh", update),
+        Item::submenu("ui.updateNamedSelection", tr!("ui.named_selection_update"), "refresh", update),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
