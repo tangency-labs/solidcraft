@@ -888,6 +888,27 @@ fn weld_done_on_the_previewed_weld_places_its_preview_or_says_its_refusal() {
     assert_eq!(app.session.doc.welds.len(), 1, "nothing placed");
 }
 
+/// The preview is built on the design's own kernel, because OK places its beads as they are: on the
+/// probe, which makes no fillet's bead, the panel says whose refusal it is, shows no bead of
+/// solidcore's, and OK places nothing.
+#[test]
+fn the_preview_of_a_weld_is_built_on_the_designs_own_kernel() {
+    use solidcraft_engine::kernel::held_kernel::WorkKernel;
+    for (runs_on, builds) in [(RunsOn::default(), true), (RunsOn::only(WorkKernel::only(Arc::new(solidcraft_kernel_probe::ProbeKernel))), false)] {
+        let mut app = app();
+        let picks = tee(&mut app, 0);
+        Arc::make_mut(&mut app.session.doc).runs_on = runs_on;
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        d.inputs[0].items = picks;
+        follow_picks(&mut app, &mut d);
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        assert_eq!(!state.preview.0.lock().unwrap().beads.is_empty(), builds, "{:?}", state.why);
+        assert_eq!(state.why.as_ref().map(|why| why.contains(solidcraft_kernel_probe::NAME)), (!builds).then_some(true), "{:?}", state.why);
+        let placed = app.run("weld.create", request(&d).unwrap());
+        assert_eq!((placed.is_ok(), app.session.doc.welds.len()), (builds, usize::from(builds)), "{placed:?}");
+    }
+}
+
 /// F9: a preview made on another copy of the world, every part the very same shape (a world placed
 /// or evaluated again), is still the preview of the weld Done places: not built again.
 #[test]
