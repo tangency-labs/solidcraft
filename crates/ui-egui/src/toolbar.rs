@@ -4233,7 +4233,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
-                    crate::dialogs::cancel(app);
+                    crate::dialogs::escape(app);
                 } else if crate::thickness_job::cancel(app) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.

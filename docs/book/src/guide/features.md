@@ -869,10 +869,17 @@ to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
-A design can keep several named sections and switch between them. In the Section Analysis
-dialog, **Saved sections** lists them: click one to show it in place of the section on show,
-type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
-delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
+To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
+Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
+press **Save as…**. Save the design to keep the named section for the next time you open it.
+
+In the browser's **Analysis** folder, click the eye beside the name to restore the cuts that
+were visible when you saved the section. If only some are visible, the eye brings back the
+missing cuts alongside the others. Click again to hide the group. To replace the current cuts
+instead, click the name under **Saved sections** in the dialog. Use **Rename** or **×** there
+to rename or delete a section.
+
+Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
@@ -1004,12 +1011,16 @@ edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"widt
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
-→ {"type": "extrude", "type_name": "ExtrudeFeature",
+→ {"type": "extrude", "type_name": "ExtrudeFeature", "design_units": "mm",
    "definition": {"sketch": 1, "profiles": {"type": "all"}, "operation": "new_body",
                   "extent": {"distance": "10", "direction": "positive"}},
    "inputs": [{"label": "Distance", "param": "d1", "expression": "10", "unit": "mm"}], …}
 {"command": "timeline.edit", "params": {"feature": "Slab", "set": {"extent": {"distance": "12"}}}}
 ```
+
+`design_units` is the unit of the design. A length typed as arithmetic without a unit, such as
+`1/4`, is read in it. `timeline.add` reads `design_units` too, so a feature copied into a design
+with other units keeps its size.
 
 `inputs` lists the feature's named inputs. `parameters.change {name: "d1", expression}` sets one
 of those directly. Optional fields that are not set do not appear in the definition; they can

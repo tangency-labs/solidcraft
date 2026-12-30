@@ -329,7 +329,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
+        .params(concat!("a, b: two lines (same length), two circles/arcs (same radius), two ellipses (both half-axes alike), or a 2D line and a circular arc (the line matches the length along the arc). In 3D, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included. Or curves: [a 2D pair as above, or 3 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -5504,19 +5504,27 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
     let made = constrain(s, p, cmd, |sk| {
-        two_curves(sk, p, cmd)
-            .and_then(|ab| two_different(cmd, ab))
-            .and_then(|ab| equal_kinds(sk, ab, cmd))
-            .map(|(a, b)| ConstraintKind::Equal { a, b })
+        let (a, b) = two_different(cmd, two_curves(sk, p, cmd)?)?;
+        equal_kind(sk, a, b, cmd)
     })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
 }
 
-/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
-/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
-/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
-/// was; only a new Equal is refused.
-fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+/// A line and an arc compare lengths (#37699). Store the line first regardless of pick order.
+fn equal_line_arc(sk: &Sketch, a: usize, b: usize) -> Option<ConstraintKind> {
+    match (&sk.curves.get(a)?.kind, &sk.curves.get(b)?.kind) {
+        (CurveKind::Line { .. }, CurveKind::Arc { .. }) => Some(ConstraintKind::EqualLineArc { a, b }),
+        (CurveKind::Arc { .. }, CurveKind::Line { .. }) => Some(ConstraintKind::EqualLineArc { a: b, b: a }),
+        _ => None,
+    }
+}
+
+/// Ordinary Equal compares lengths, radii or both half-axes (#24228). It reads any other
+/// curve's radius as 0. Designs that saved such a pair keep it as it was.
+fn equal_kind(sk: &Sketch, a: usize, b: usize, cmd: &str) -> Result<ConstraintKind> {
+    if let Some(kind) = equal_line_arc(sk, a, b) {
+        return Ok(kind);
+    }
     #[derive(PartialEq)]
     enum Size {
         Length,
@@ -5530,10 +5538,17 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
         _ => None,
     };
     match (size(a), size(b)) {
-        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        (Some(x), Some(y)) if x == y => Ok(ConstraintKind::Equal { a, b }),
         _ => {
             let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
-            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+            Err(bad(
+                cmd,
+                format!(
+                    "`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses. A line can also match the length along a circular arc.",
+                    name(a),
+                    name(b)
+                ),
+            ))
         }
     }
 }
@@ -5573,11 +5588,12 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
-            equal_kinds(sk, (first, c), cmd)?;
-            let already =
-                sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
-            if !already {
-                out.push(add_c(sk, ConstraintKind::Equal { a: first, b: c })?);
+            let kind = equal_kind(sk, first, c, cmd)?;
+            if rest.len() > 1 && matches!(kind, ConstraintKind::EqualLineArc { .. }) {
+                return Err(bad(cmd, "Equal takes a line and a circular arc only as a pair"));
+            }
+            if sk.same_constraint(&kind).is_none() {
+                out.push(add_c(sk, kind)?);
             }
         }
         Ok(out)

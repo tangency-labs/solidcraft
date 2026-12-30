@@ -4313,6 +4313,48 @@ mod tests {
         assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "D", "E", "F"]));
     }
 
+    /// The side History's range over a folded folder takes what the folder holds, as the bottom
+    /// History's does. A folded folder that ends a range has its features after it.
+    #[test]
+    fn side_history_shift_click_takes_a_folded_folders_features() {
+        let mut h = Harness::new();
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for (i, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+            let corner = [i as f64 * 15.0, 0.0, 0.0];
+            // D belongs to a component of its own, to leave out of the History further down.
+            if name == "D" {
+                h.app.run("component.create", json!({"name": "Part"})).unwrap();
+            }
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body", "name": name}))
+                .unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        let pair = h.app.run("timeline.group", json!({"name": "Pair", "features": ["C", "D"]})).unwrap();
+        let pair = solidcraft_engine::doc::ids::ObjectId::from_json(&pair["group"]).unwrap();
+        crate::timeline_folders::set_open(&mut h.app, pair, false);
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(4);
+        let ids =
+            |h: &Harness, names: &[&str]| -> Vec<u64> { names.iter().map(|n| h.app.session.doc.find_feature(n).map(|f| f.id).unwrap()).collect() };
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline:E"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "D", "E"]), "across the folder");
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-folder:Pair"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B"]), "down to the folder");
+        h.step(&json!({"click": {"handle": "timeline:E"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline-folder:Pair"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["C", "D", "E"]), "up to the folder");
+        assert!(crate::scenario::handle_at("timeline:C").is_none(), "the folder stays folded");
+        // What the History leaves out stays out of the range.
+        h.app.run("component.hide_history", json!({"component": "Part"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "timeline:B"}})).unwrap();
+        h.step(&json!({"click": {"handle": "timeline:E"}, "shift": true})).unwrap();
+        assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["B", "C", "E"]), "without the hidden component");
+    }
+
     /// Copy on a feature outside the selection copies that feature alone: the right-click
     /// selects it first.
     #[test]
