@@ -1258,7 +1258,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     // The sides the sheets face as they are built today, saved for every rebuild after. A build
     // that fails says why as the feature is made, below.
     let old = s.redefining.and_then(|id| s.doc.feature(id));
-    let kept = old.map(|old| kept_sides(old, &s.model.state(), &input.name, &points)).unwrap_or_default();
+    let kept = old.map(|old| solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state(), old, &input.name, &points)).unwrap_or_default();
     let sheet_sides = match mid::sides_to_save(&input.body, &opts, &analysis, &points, &build, stitch, faces_one_way, &kept) {
         Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(e.into()),
         sides => sides.unwrap_or_default(),
@@ -1279,31 +1279,6 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         sheet_sides,
     };
     add_feature(s, p, kind)
-}
-
-/// The sides the Midsurface `old` saves, for the pairs `points` of the solid `body` it is on in `state`: an edit
-/// keeps the side a sheet faces. Empty where `old` saves none, or is on another body.
-pub(super) fn kept_sides(
-    old: &solidcraft_doc::Feature,
-    state: &solidcraft_doc::ModelState,
-    body: &str,
-    points: &[[[f64; 3]; 2]],
-) -> Vec<solidcraft_doc::midsurface::SheetSide> {
-    let FeatureKind::SurfaceMidsurface { body: Some(on), faces, sheet_sides, .. } = &old.kind else { return Vec::new() };
-    let Some(solid) = state.body(body).filter(|_| **on == *body && faces.len() == 2 * sheet_sides.len()) else { return Vec::new() };
-    // The faces as they are now, by the names saved with them: a change before the feature may have
-    // moved them off the points saved.
-    let now = |k: usize, at: cad_values::Vec3| {
-        let named = old.face_names.get(k).filter(|name| !name.is_empty());
-        let (_, at) = named.and_then(|name| solidcraft_doc::naming::face_pick_on_body(state, body, name, at)).unwrap_or((0, at));
-        [at.x, at.y, at.z]
-    };
-    let had: Vec<[[f64; 3]; 2]> =
-        faces.as_chunks::<2>().0.iter().enumerate().map(|(pair, [a, b])| [now(2 * pair, a.0), now(2 * pair + 1, b.0)]).collect();
-    if had.is_empty() {
-        return Vec::new();
-    }
-    solidcraft_doc::midsurface::sides_of_same_walls(&solid.body, &had, sheet_sides, points)
 }
 
 fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {

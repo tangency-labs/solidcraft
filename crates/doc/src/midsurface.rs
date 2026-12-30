@@ -7096,11 +7096,18 @@ pub(crate) fn read_sides<'de, D: serde::Deserializer<'de>>(d: D) -> std::result:
     })
 }
 
-/// A face of a sheet body: a point inside it, and the pair it was made for (its place among those asked
-/// for) with the face of the pair it faces, where the kernel tells.
+/// A face of a sheet body: a point inside it, the pair it was made for (its place among those asked for),
+/// and the face of the pair it faces, where the kernel tells.
 struct SheetFace {
     at: Vec3,
-    of: Option<(usize, SheetSide)>,
+    pair: Option<usize>,
+    side: Option<SheetSide>,
+}
+
+impl SheetFace {
+    fn of(&self) -> Option<(usize, SheetSide)> {
+        self.pair.zip(self.side)
+    }
 }
 
 /// What the kernel answered, `None` where it had no answer.
@@ -7127,11 +7134,9 @@ impl Made {
         let mut faces = Vec::with_capacity(sheets.len());
         for (f, sheet) in sheets.into_iter().enumerate() {
             let same = |pair: &[usize; 2]| self.walls.get(sheet.sheet).is_some_and(|wall| pair == wall || *pair == [wall[1], wall[0]]);
-            let of = match self.asked.iter().position(same) {
-                Some(pair) => side_faced(solid, self.asked.get(pair), body, f, sheet.at)?.map(|side| (pair, side)),
-                None => None,
-            };
-            faces.push(SheetFace { at: sheet.at, of });
+            let pair = self.asked.iter().position(same);
+            let side = side_faced(solid, pair.and_then(|pair| self.asked.get(pair)), body, f, sheet.at)?;
+            faces.push(SheetFace { at: sheet.at, pair, side });
         }
         Ok(Some(faces))
     }
@@ -7144,7 +7149,7 @@ impl Made {
     fn sides(&self, solid: &Body, bodies: &[Body]) -> Result<Vec<SheetSide>> {
         let mut sides: Vec<Option<SheetSide>> = vec![None; self.asked.len()];
         for place in 0..bodies.len() {
-            for (pair, side) in self.faces(solid, bodies, place)?.into_iter().flatten().filter_map(|face| face.of) {
+            for (pair, side) in self.faces(solid, bodies, place)?.into_iter().flatten().filter_map(|face| face.of()) {
                 if let Some(slot) = sides.get_mut(pair) {
                     *slot = Some(if slot.is_none_or(|had| had == side) { side } else { SheetSide::Unknown });
                 }
@@ -7243,9 +7248,11 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
             unturned |= sides.iter().any(|side| side.is_said());
             continue;
         };
+        let told = |pair: usize| sides.get(pair).is_some_and(|side| side.is_said());
+        unturned |= faces.iter().any(|face| face.side.is_none() && face.pair.is_some_and(told));
         // Whether face `f` faces the other way than saved, and the pair it is of.
         let over = |f: &usize| {
-            let (pair, side) = faces.get(*f)?.of?;
+            let (pair, side) = faces.get(*f)?.of()?;
             let saved = sides.get(pair).filter(|saved| saved.is_said())?;
             Some((pair, *saved != side))
         };
@@ -7268,7 +7275,7 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
         against.extend(overruled);
     }
     if unturned {
-        built.notes.push("its sheets could not all be turned to the sides saved: check which way they face".into());
+        built.notes.push("not all of its sheets could be compared with the sides saved, or turned to them: check which way they face".into());
     }
     if !against.is_empty() {
         against.sort_unstable();
@@ -7292,8 +7299,9 @@ fn turn_at(built: &mut Built, place: usize, turn: &[Vec3]) -> Result<bool> {
     // The place in `body` of each face of the turned one: the kernel may list them in another order.
     let mut places: Vec<usize> = Vec::with_capacity(turned.face_count());
     for f in 0..turned.face_count() {
-        let at = known(turned.point_inside_face(f).map(Some))?;
-        places.extend(at.and_then(|at| face_at(body, array(at))));
+        if let Some(at) = known(turned.point_inside_face(f).map(Some))? {
+            places.extend(known(body.face_at_point(at))?);
+        }
     }
     let mut once = places.clone();
     once.sort_unstable();

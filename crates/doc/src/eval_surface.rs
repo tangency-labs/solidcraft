@@ -302,26 +302,58 @@ fn midsurface_asked(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Resul
 
 type MidsurfaceAsked = (crate::midsurface::Options, crate::midsurface::Build, Vec<[[f64; 3]; 2]>);
 
-/// The sides the Midsurface `f` saves, built on the state `before` it: those `kept`, one a pair or none, and
-/// for the other pairs the side their sheets face ([`crate::midsurface::sides_to_save`]).
-///
-/// # Errors
-/// As the feature's evaluation.
-pub fn midsurface_sides(
+/// The solid the Midsurface `f` of `doc` is built on in the state `before` it, `f` with its points on the
+/// faces it names there, and the values it is evaluated with.
+fn midsurface_solid(doc: &Document, before: &ModelState, f: &Feature) -> Result<(ModelBody, Feature, BTreeMap<String, Value>)> {
+    let at = doc.feature_index(f.id).unwrap_or(doc.features.len());
+    let vals = super::evaluation_values_for_state(doc, at, before, &doc.param_defs(), &doc.driven_params()).0;
+    let named = super::with_named_face_points(doc, &vals, before, f)?.map_or_else(|| f.clone(), |(f, _)| f);
+    let FeatureKind::SurfaceMidsurface { body, faces, .. } = &named.kind else { return Err(DocError::Invalid("not a Midsurface".into())) };
+    let solid = before.bodies.get(body_at(before, body, &crate::plain(faces))?).cloned();
+    Ok((solid.ok_or_else(|| DocError::Invalid("body".into()))?, named, vals))
+}
+
+/// The sides the Midsurface `was` saves, for the pairs `points` of the body `solid` in the state `before` it:
+/// an edit keeps the side a sheet faces ([`crate::midsurface::sides_of_same_walls`]). Empty where `was`
+/// saves none, or is on another body.
+#[must_use]
+pub fn midsurface_kept_sides(
     doc: &Document,
     before: &ModelState,
-    f: &Feature,
-    kept: &[crate::midsurface::SheetSide],
-) -> Result<Vec<crate::midsurface::SheetSide>> {
-    let (vals, _) = doc.param_values();
-    let named = super::with_named_face_points(doc, &vals, before, f)?;
-    let kind = named.as_ref().map_or(&f.kind, |(f, _)| &f.kind);
-    let (opts, build, points) = midsurface_asked(&vals, kind)?;
-    let FeatureKind::SurfaceMidsurface { body, faces, stitch, bridge_root_fillets, faces_one_way, .. } = kind else { return Ok(Vec::new()) };
-    let i = body_at(before, body, &crate::plain(faces))?;
-    let solid = &before.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?.body;
-    let analysis = crate::midsurface::analyze_with(solid, &opts, *bridge_root_fillets)?;
-    crate::midsurface::sides_to_save(solid, &opts, &analysis, &points, &build, *stitch, *faces_one_way, kept)
+    was: &Feature,
+    solid: &str,
+    points: &[[[f64; 3]; 2]],
+) -> Vec<crate::midsurface::SheetSide> {
+    let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &was.kind else { return Vec::new() };
+    if sheet_sides.is_empty() {
+        return Vec::new();
+    }
+    let Ok((on, was, vals)) = midsurface_solid(doc, before, was) else { return Vec::new() };
+    match midsurface_asked(&vals, &was.kind) {
+        Ok((_, _, had)) if on.name == *solid && had.len() == sheet_sides.len() => {
+            crate::midsurface::sides_of_same_walls(&on.body, &had, sheet_sides, points)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The sides the Midsurface `f`, `was` before an edit, saves on the state `before` it: those `was` saves for the
+/// same pairs of the same solid, and for the other pairs the side their sheets face as `f` builds
+/// ([`crate::midsurface::sides_to_save`]). Where it does not build, those of `was` alone.
+///
+/// # Errors
+/// Stopped work, or no solid to build on.
+pub fn midsurface_sides(doc: &Document, before: &ModelState, f: &Feature, was: &Feature) -> Result<Vec<crate::midsurface::SheetSide>> {
+    let (solid, f, vals) = midsurface_solid(doc, before, f)?;
+    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok(Vec::new()) };
+    let (opts, build, points) = midsurface_asked(&vals, &f.kind)?;
+    let kept = midsurface_kept_sides(doc, before, was, &solid.name, &points);
+    let made = crate::midsurface::analyze_with(&solid.body, &opts, *bridge_root_fillets)
+        .and_then(|analysis| crate::midsurface::sides_to_save(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &kept));
+    match made {
+        Err(DocError::Kernel(e @ kernel::KernelError::Stopped(_))) => Err(e.into()),
+        made => Ok(made.unwrap_or(kept)),
+    }
 }
 
 pub(super) fn eval(

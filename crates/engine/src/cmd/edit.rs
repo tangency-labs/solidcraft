@@ -3814,8 +3814,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`sheet_sides` can't be set: a Midsurface saves the side each sheet faces as it is made"));
     }
     // A Midsurface saves the side of each sheet, one a pair: an edit that gives other pairs, or another
-    // solid, keeps the sides of those that stay and saves the others' as they build. One that fails has
-    // none to save, and says why when it is built below.
+    // solid, keeps the sides of those that stay and saves the others' as they build.
     if let (
         FeatureKind::SurfaceMidsurface { body: was_on, faces: was, sheet_sides: saved, .. },
         FeatureKind::SurfaceMidsurface { body: on, faces, .. },
@@ -3824,10 +3823,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         && (was, was_on) != (faces, on)
     {
         s.flush_deferred_edits();
-        let before = s.model.state_before(id);
-        let points: Vec<[[f64; 3]; 2]> = faces.as_chunks::<2>().0.iter().map(|[a, b]| [a, b].map(|at| [at.0.x, at.0.y, at.0.z])).collect();
-        let kept = on.as_ref().map(|on| super::surface::kept_sides(&f, &before, on, &points)).unwrap_or_default();
-        let sides = solidcraft_doc::midsurface_sides(&s.doc, &before, &nf, &kept).unwrap_or_default();
+        let sides = match solidcraft_doc::midsurface_sides(&s.doc, &s.model.state_before(id), &nf, &f) {
+            Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(e.into()),
+            sides => sides.unwrap_or_default(),
+        };
         if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut nf.kind {
             *sheet_sides = sides;
         }

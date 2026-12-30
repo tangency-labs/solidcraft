@@ -2499,3 +2499,48 @@ fn every_saved_midsurface_opens_facing_as_it_was_saved() {
     }
     assert_eq!(kept, ["midsurface-leaning-ribs-0.67.0.sc"]);
 }
+
+/// A plate's midsurface saved facing the other way than the kernel makes it keeps that side through scripted
+/// edits that name the same pair another way: its two points swapped in an inch design, where the limit
+/// `1/4` is a quarter inch and no quarter millimetre; the solid no longer named, with one solid there; and,
+/// suppressed, with limits it can't be built with, given back after. A plate 2 in x 1.5 in x 1/8 in.
+#[test]
+fn a_scripted_edit_of_the_same_pair_keeps_its_side() {
+    let plate = || {
+        let mut s = design(&[
+            ("document.units", json!({"units": "in"})),
+            ("solid.box", json!({"length": "2 in", "width": "1.5 in", "height": "1/8 in", "corner": [0, 0, 0], "body_name": "Part"})),
+            ("surface.midsurface", json!({"body": "Part", "max_thickness": "1/4", "body_name": "Mid", "name": "Halfway"})),
+        ]);
+        let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+        let up = facings(&s)[0].1.z > 0.0;
+        s = reopened_with(&s, &json!([if sides == ["first"] { "second" } else { "first" }]));
+        assert_eq!(facings(&s)[0].1.z > 0.0, !up);
+        (s, !up)
+    };
+    let points = |s: &Session| -> Vec<[f64; 3]> {
+        let picks = s.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+        picks.iter().rev().map(|p| [p.x, p.y, p.z]).collect()
+    };
+    let edit = |s: &mut Session, set: Value| {
+        let e = s.execute("timeline.edit", &json!({"feature": "Halfway", "set": set}));
+        e.unwrap_or_else(|e| panic!("{set}: {e}"))
+    };
+
+    let (mut s, up) = plate();
+    let swapped = points(&s);
+    edit(&mut s, json!({"faces": swapped}));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "its points swapped");
+
+    let (mut s, up) = plate();
+    edit(&mut s, json!({"body": null}));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "its solid not named");
+
+    let (mut s, up) = plate();
+    s.execute("timeline.suppress", &json!({"feature": "Halfway"})).unwrap_or_else(|e| panic!("{e}"));
+    let swapped = points(&s);
+    edit(&mut s, json!({"faces": swapped, "max_thickness": "0.01 in"}));
+    edit(&mut s, json!({"max_thickness": "1/4"}));
+    s.execute("timeline.suppress", &json!({"feature": "Halfway", "suppressed": false})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((facings(&s)[0].1.z > 0.0, halfway_warning(&s).as_str()), (up, ""), "while it could not be built");
+}
