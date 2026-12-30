@@ -1,0 +1,1 @@
+blend: a round that runs out of its faces over a face it moves is refused where the moved face's nearest crossing with a neighbour came out without length, not built on the next crossing out (#44991)
