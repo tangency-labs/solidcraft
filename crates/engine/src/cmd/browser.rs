@@ -4757,6 +4757,7 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
     let taken: BTreeSet<String> = pairs.iter().map(|(_, new)| new).filter(|new| gone.contains(*new)).cloned().collect();
     if !taken.is_empty() {
         s.doc_mut().forget_bodies(&taken);
+        s.doc_mut().lose_note_links(&taken, fid);
     }
     if apply_feature_body_renames(s, "timeline.redefine", fid, pairs, &renames, &st).is_err() {
         s.doc = before;

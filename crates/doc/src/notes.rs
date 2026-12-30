@@ -213,6 +213,16 @@ impl NoteLink {
         }
     }
 
+    fn body_maker_mut(&mut self) -> Option<&mut u64> {
+        match self {
+            NoteLink::Face { face, .. } => Some(&mut face.origin_feature),
+            NoteLink::Edge { edge, .. } => Some(&mut edge.origin_feature),
+            NoteLink::Corner { point, .. } => Some(&mut point.origin_feature),
+            NoteLink::Body { origin_feature, .. } => Some(origin_feature),
+            NoteLink::Plane { .. } | NoteLink::Feature { .. } => None,
+        }
+    }
+
     fn path_mut(&mut self) -> &mut Vec<u64> {
         match self {
             NoteLink::Face { face, .. } => &mut face.path,
@@ -429,6 +439,18 @@ impl Document {
         for link in self.notes.iter_mut().filter_map(|n| n.link.as_mut()) {
             if link.body() == Some(body) && link.body_maker() == Some(feature) {
                 *link.path_mut() = path.to_vec();
+            }
+        }
+    }
+
+    /// An edit of `feature` takes the bodies `gone` away and gives their names to others it makes: the
+    /// links to the ones gone name no maker now, so they are lost and never find those others.
+    pub fn lose_note_links(&mut self, gone: &std::collections::BTreeSet<String>, feature: u64) {
+        for link in self.notes.iter_mut().filter_map(|n| n.link.as_mut()) {
+            if link.body().is_some_and(|body| gone.contains(body))
+                && let Some(maker) = link.body_maker_mut().filter(|maker| **maker == feature)
+            {
+                *maker = 0;
             }
         }
     }

@@ -489,6 +489,49 @@ fn moving_a_note_never_links_it_to_another_body_of_the_same_name() {
     assert_at(&listed(&mut s)[0], [4.0, 5.0, 6.0]);
 }
 
+/// #34414: an edit that takes a body away and gives its name to another body of the same feature
+/// loses the notes on the one gone, where they were. The other body's notes go along with its name.
+#[test]
+fn a_note_is_lost_when_an_edit_gives_its_bodys_name_to_another() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Feet"}));
+    for x in [0, 40] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 20]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let both = json!([{"point": [10, 10]}, {"point": [50, 10]}]);
+    let feet =
+        |profiles: Value, names: Value| json!({"sketch": "Feet", "distance": 10, "profiles": profiles, "operation": "new", "body_names": names});
+    let made = run(&mut s, "solid.extrude", feet(both.clone(), json!(["Foot", "Leg"])))["feature"].clone();
+    run(&mut s, "note.add", json!({"text": "body", "link": {"body": "Foot", "offset": [1, 2, 3]}}));
+    run(&mut s, "note.add", json!({"anchor": [10, 10, 10], "text": "face", "link": true}));
+    run(&mut s, "note.add", json!({"anchor": [50, 10, 10], "text": "leg", "link": true}));
+    let edit = |s: &mut Session, params: Value| run(s, "timeline.redefine", json!({"feature": made, "command": "solid.extrude", "params": params}));
+    let check = |s: &mut Session, want: [(&str, &str); 3], when: &str| {
+        let notes = listed(s);
+        let now: Vec<_> = notes.iter().map(|n| (n["link"]["body"].as_str().unwrap(), n["link"]["status"].as_str().unwrap())).collect();
+        assert_eq!(now, want, "{when}");
+        for (note, at) in notes.iter().zip([[1.0, 2.0, 3.0], [10.0, 10.0, 10.0], [50.0, 10.0, 10.0]]) {
+            assert_at(note, at);
+        }
+    };
+    let before = [("Foot", "ok"), ("Foot", "ok"), ("Leg", "ok")];
+    check(&mut s, before, "made");
+
+    edit(&mut s, feet(both, json!(["Leg", "Foot"])));
+    check(&mut s, [("Leg", "ok"), ("Leg", "ok"), ("Foot", "ok")], "names traded");
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, before, "undone");
+
+    edit(&mut s, feet(json!([{"point": [50, 10]}]), json!(["Foot"])));
+    let after = [("Foot", "lost"), ("Foot", "lost"), ("Foot", "ok")];
+    check(&mut s, after, "name taken");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut reopened, after, "reopened");
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, before, "undone again");
+}
+
 /// #34414: edits left for later keep each note's place once they are evaluated, whatever evaluates
 /// them: a link lost after that leaves its note there.
 #[test]
