@@ -56,8 +56,9 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    fillet_cut_free, may_rest_on_edges, outward_move,
+    rounds_left_on_edges as rounds_left_on_edges_of, slide_with_fillets, OffsetFacesExecutive,
+    OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
 use solidcore::offset::thin_features::shell_brep_with_walls;
@@ -1551,9 +1552,10 @@ fn transform_face_once(
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
                 Err(_) => {}
             }
-            // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat and
-            // the pieces of fillet beside it then move as one, where nothing is in the way
-            match slid_out_with_fillets(k, b, picked, by, contract, expect, kept) {
+            // (solidcraft#38382, solidcraft#42585) a slot or a notch through the fillet stops
+            // that: the flat and the pieces of fillet beside it then move as one, out or in,
+            // where nothing is in the way
+            match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1590,7 +1592,8 @@ fn transform_face_once(
 /// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
 /// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
 /// as it came in, where the move does not take the face off its plane, no such fillet is beside
-/// the face, a move in has no such room, or the body made does not meet `expect` under `contract`;
+/// the face, a piece of one stands cut free of it ([`fillet_cut_free`]), a move in has no such
+/// room, or the body made does not meet `expect` under `contract`;
 /// the operation's error only where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
@@ -1615,7 +1618,14 @@ fn moved_with_fillets(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
-            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+            let found = exec.collect(k, b, &[picked], tol)?;
+            if found.is_empty() {
+                return Ok(Ok(false));
+            }
+            // (tangency-labs/solidcraft#43159 review) a piece of such a fillet that slots cut free
+            // of the flat is none of those found: the move would leave it where it was
+            let taken: Vec<FaceId> = found.iter().filter_map(|x| x.blend).collect();
+            if fillet_cut_free(k, b, picked, &taken)? {
                 return Ok(Ok(false));
             }
             if out < 0.0 {
@@ -1640,14 +1650,14 @@ fn moved_with_fillets(
     )
 }
 
-/// Moves the flat face `picked` of `b` out by `by` as one with the pieces of fillet in its inside
-/// corners ([`slide_out_with_fillets`]). `false`, with `b` as it came in, where that move does not
-/// apply or the body made does not meet `expect` under `contract`; the operation's error only
+/// Moves the flat face `picked` of `b` by `by`, out or in, as one with the pieces of fillet in its
+/// inside corners ([`slide_with_fillets`]). `false`, with `b` as it came in, where that move does
+/// not apply or the body made does not meet `expect` under `contract`; the operation's error only
 /// where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
 /// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
-fn slid_out_with_fillets(
+fn slid_with_fillets(
     k: &mut Kernel,
     b: &mut Brep,
     picked: FaceId,
@@ -1658,7 +1668,7 @@ fn slid_out_with_fillets(
 ) -> solidcore::Result<Result<bool>> {
     b.with_rollback(
         |b| {
-            if !slide_out_with_fillets(k, b, picked, by)? {
+            if !slide_with_fillets(k, b, picked, by)? {
                 return Ok(Ok(false));
             }
             let moved = std::mem::take(b);
