@@ -114,6 +114,49 @@ fn a_value_changed_on_the_model_computes_off_the_window_thread() {
     assert_eq!(volume(&mut h), v);
 }
 
+/// A value changed on the model is not lost to a save (#13480): one started while the change still
+/// computes writes the design with it, and a change that is done while a save runs waits for its end.
+#[test]
+fn a_value_changed_on_the_model_is_not_lost_to_a_save() {
+    let mut h = block_boss_hole();
+    // Asked of the session: the window refuses commands while a save runs.
+    let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    let path = std::env::temp_dir().join(format!("solidcraft-value-and-save-{}.scraft", std::process::id()));
+    // Two changes: the second waits its turn, and both are in the file.
+    crate::feature_dims::change(&mut h.app, &length, "65 mm".into());
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    crate::save_job::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut h) - before - 2000.0).abs() < 1.0, "in before the save");
+    for _ in 0..500 {
+        if h.app.saving.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut saved = solidcraft_engine_app::session();
+    saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let v = saved.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    // A save under way when the change is done.
+    crate::feature_dims::change(&mut h.app, &length, "80 mm".into());
+    let (_held, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    for _ in 0..30 {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_some(), "waits for the save");
+    h.app.saving = None;
+    until_settled(&mut h);
+    assert!((volume(&mut h) - before - 4000.0).abs() < 1.0);
+}
+
 /// A parameter change computed off the window thread runs here without computing a feature
 /// again, even with the evaluation cache emptied meanwhile (a design whose states pass its
 /// budget): it evaluates once before its sketch stores the new solution and once after, and the
