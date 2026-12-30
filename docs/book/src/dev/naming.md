@@ -89,6 +89,20 @@ it across Update Links exactly as it would inside the part, and says so when the
 the face. Every linked face still answers to `face:<k>`, so references made before keep finding
 their face by place; Update Links warns about joints that do.
 
+A face the part names otherwise, though it is the same face in the same place (a feature of the
+part deleted and made again as it was names its faces after its new number), is found under its new
+name. For a name the design uses that no face of the body has or answers to any more, Update Links
+looks on the same body for the one face that lies on the same surface, is bounded by the same edges
+and covers a point inside the old face, facing the same way there (a face whose box does not meet
+the old face's, or on another kind of surface, is turned away first); when there is exactly one,
+and the body had no face of its name before, the design's features, named selections and drawings
+that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+only what a copy of it would remap as a face or edge name changes, never a name a person gave a
+feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
+face: what names it still says it is lost. Joints and sketches on a linked
+face are found again by their own picks, on the same surface at the point picked; a sketch's
+projection of the face it sits on takes the name its attachment then has.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
@@ -98,6 +112,9 @@ is not known exactly (a loft's sides, a coil's or pipe's generated profile, a ho
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
 longer lies on the face says so: `face ... was found by geometry, not exact history; check it`.
+The feature on which a solid loses its history says so too, on its own row in the timeline
+(`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
+features never report one.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean.
