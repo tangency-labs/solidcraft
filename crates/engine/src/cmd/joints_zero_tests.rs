@@ -46,17 +46,28 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 /// A grounded base and an arm on joint `J` of `kind`, away from the origin and at a slant.
 fn arm(kind: &str, flip: bool) -> Session {
+    arm_at(kind, flip, &[], None)
+}
+
+/// [`arm`] with `parameters` (name, expression), and the joint made at `values`, which may follow
+/// them: a joint keeps a value's expression from when it is made, and `joint.drive` works one out
+/// once.
+fn arm_at(kind: &str, flip: bool, parameters: &[(&str, String)], values: Option<Value>) -> Session {
     let mut s = Session::default();
+    for (name, expression) in parameters {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
     part(&mut s, "Base", [0.0, 0.0, 0.0]);
     part(&mut s, "Arm", [7.0, 3.0, 5.0]);
     let g = occ(&s, "Base");
     run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
     let at = |o: &str, p: [f64; 3]| json!({"occurrence": o, "point": p, "z": [0.6, 0, 0.8], "x": [0, 1, 0]});
-    run(
-        &mut s,
-        "joint.create",
-        json!({"type": kind, "name": "J", "a": at("Base", [1.0, 2.0, 3.0]), "b": at("Arm", [7.0, 3.0, 5.0]), "flip": flip, "offset": 4, "angle": 25}),
-    );
+    let (a, b) = (at("Base", [1.0, 2.0, 3.0]), at("Arm", [7.0, 3.0, 5.0]));
+    let mut p = json!({"type": kind, "name": "J", "a": a, "b": b, "flip": flip, "offset": 4, "angle": 25});
+    if let Some(values) = values {
+        p["values"] = values;
+    }
+    run(&mut s, "joint.create", p);
     s
 }
 
@@ -132,15 +143,13 @@ fn one_undo_step_and_saved_with_the_design() {
 #[test]
 fn expressions_keep_following_their_parameters() {
     for (kind, unit) in [("slider", "mm"), ("revolute", "deg")] {
-        let mut plain = arm(kind, true);
-        for (name, n) in [("gap", 12.0), ("rest", 20.0), ("most", 90.0)] {
-            run(&mut plain, "parameters.add", json!({"name": name, "expression": format!("{n} {unit}")}));
-        }
+        let parameters = [("gap", 12), ("rest", 20), ("most", 90)].map(|(name, n)| (name, format!("{n} {unit}")));
+        let mut plain = arm_at(kind, true, &parameters, Some(json!(["rest + gap"])));
         let held = if kind == "slider" { "offset" } else { "angle" };
         run(&mut plain, "joint.edit", json!({"joint": "J", held: "gap / 2"}));
         run(&mut plain, "joint.limits", json!({"joint": "J", "min": "-most", "max": "most"}));
-        run(&mut plain, "joint.drive", json!({"joint": "J", "value": "rest + gap"}));
         let typed = plain.doc.assembly.joints[0].exprs.clone();
+        assert_eq!(typed.value(0), Some("rest + gap"));
         let mut zeroed = plain.scratch();
         run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
         same_places(&plain, &zeroed, kind);
@@ -322,10 +331,8 @@ fn captured_positions_stay_where_they_are() {
     same_places(&plain, &zeroed, "reverted, never captured");
 }
 
-/// A motion study keyed with numbers, an expression and a formula plays the same, a trace along
-/// the joint keeps its bounds' places, and a simulator's drive holds the same position.
-#[test]
-fn studies_traces_and_drive_targets_shift_with_the_value() {
+/// An arm on a slider with a motion study, a kept trace along the joint and a simulator's drive.
+fn studied() -> Session {
     let mut plain = arm("slider", true);
     run(&mut plain, "parameters.add", json!({"name": "far", "expression": "50 mm"}));
     run(
@@ -335,9 +342,18 @@ fn studies_traces_and_drive_targets_shift_with_the_value() {
     );
     run(&mut plain, "joint.dynamics", json!({"joint": "J", "drive_stiffness": 100, "drive_target": 0.02}));
     let at = place(&plain, "Arm", Vec3::new(7.0, 3.0, 5.0));
-    run(&mut plain, "motion.trace", json!({"occurrence": "Arm", "point": [at.x, at.y, at.z], "joint": "J", "from": 0, "to": "far", "samples": 3}));
+    let p = json!({"occurrence": "Arm", "point": [at.x, at.y, at.z], "joint": "J", "from": 0, "to": "far", "samples": 3});
+    run(&mut plain, "motion.trace.keep", p);
     run(&mut plain, "joint.drive", json!({"joint": "J", "value": 15}));
-    let mut zeroed = plain.scratch();
+    plain
+}
+
+/// A motion study keyed with numbers, an expression and a formula plays the same, a trace along
+/// the joint keeps its bounds' places, and a simulator's drive holds the same position.
+#[test]
+fn studies_traces_and_drive_targets_shift_with_the_value() {
+    // Two designs, not a scratch copy: a copy doesn't refresh its traces.
+    let (mut plain, mut zeroed) = (studied(), studied());
     let r = run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
     assert_eq!(r["shifted"]["motion_studies"], json!(["Push"]), "{r}");
     assert_eq!(r["shifted"]["traces"].as_array().map(Vec::len), Some(1), "{r}");
@@ -402,7 +418,10 @@ fn a_value_that_places_another_part_is_refused() {
         run(&mut s, "parameters.name_joint_value", json!({"joint": "Turn", "name": "turn"}));
         run(&mut s, "parameters.add", json!({"name": "reach", "expression": "turn / 1 deg * 1 mm"}));
         let value = if through { "reach" } else { "turn / 2 deg * 1 mm" };
-        run(&mut s, "joint.drive", json!({"joint": "Slide", "value": value}));
+        // Made again at the expression, which it then follows: `joint.drive` works one out once.
+        run(&mut s, "joint.delete", json!({"joint": "Slide"}));
+        let at = |o: &str| json!({"occurrence": o, "point": [40, 0, 0], "z": [1, 0, 0]});
+        run(&mut s, "joint.create", json!({"type": "slider", "name": "Slide", "a": at("Base"), "b": at("Slide"), "flip": true, "values": [value]}));
         let e = refused(&mut s, json!({"joint": "Turn"}));
         assert!(e.contains("joint Slide (distance)") && e.contains("joint.motion_link"), "{e}");
         // The reader's own zero is free to set: nothing reads it.
