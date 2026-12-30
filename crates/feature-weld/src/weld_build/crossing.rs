@@ -299,11 +299,13 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
     // a leg goes no farther down a bar's side than three quarters of the way to its middle: past
     // that the collar's flat end would come out of the bar's side
     let largest = 0.75 * r1.min(r2);
-    if legs.iter().any(|z| *z > largest) {
+    if let Some((k, &leg)) = legs.iter().enumerate().find(|(_, z)| **z > largest) {
         let fits = |v: f64| (v * 10.0).floor() / 10.0;
+        // the leg over the limit, by the name it was given
+        let key = ["z1", "z2"].into_iter().nth(k).filter(|key| s.size.contains_key(*key)).unwrap_or("z");
         return Err(match size {
             FilletSize::Throat(a) => WeldBuildRefusal::TooLarge { key: "a", asked: a, fits: fits(largest / SQRT_2 - dip) },
-            FilletSize::Legs([z, _]) => WeldBuildRefusal::TooLarge { key: "z", asked: z, fits: fits(largest) },
+            FilletSize::Legs(_) => WeldBuildRefusal::TooLarge { key, asked: leg, fits: fits(largest) },
         });
     }
     let across = |r: f64, z: f64| (r * r - (r - z) * (r - z)).sqrt();
