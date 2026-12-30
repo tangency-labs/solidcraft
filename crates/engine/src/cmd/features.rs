@@ -4971,7 +4971,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 format!("({old}) + ({more})")
             };
             // A blend with a size per edge is built from those: only the pressed face's one changes.
-            // `radius` or `distance` stays the first edge's.
+            // `radius` or `distance` stays the first edge's, except where faces are picked too: their
+            // edges are the size it gives.
             let mut set = json!({});
             let new = match &f.kind {
                 FeatureKind::Fillet { edge_radii: own, .. } | FeatureKind::Chamfer { edge_distances: own, .. } if !own.is_empty() => {
@@ -4997,7 +4998,8 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                     let new = grown(s, radius);
                     *radius = Expr::new(new.clone());
                     set[if key == "distance" { "edge_distances" } else { "edge_radii" }] = json!(radii);
-                    if i == 0 {
+                    let on_faces = matches!(&f.kind, FeatureKind::Fillet { faces, .. } | FeatureKind::Chamfer { faces, .. } if !faces.is_empty());
+                    if i == 0 && !on_faces {
                         set[key] = json!(new);
                     }
                     new
@@ -13147,6 +13149,15 @@ mod corner_tests {
         run(&mut s, "solid.chamfer", &p);
         let want = 12000.0 - 20.0 * 4.0 - 15.0 * 9.0 + shared(2.0, 3.0) - 2.0 * (20.0 + 15.0) + 4.0 * shared(1.0, 1.0);
         assert!(near(volume(&s), want), "with a face: {} against {want}", volume(&s));
+        // One edge picked at two points: with two distances it is refused, with one it is one chamfer.
+        let twice = |list: Value| {
+            let mut s = plate();
+            let p = json!({"edges": [[10, 0, 10], [12, 0, 10]], "distance": 1, "edge_distances": list, "tangent_chain": false});
+            s.execute("solid.chamfer", &p).map(|_| volume(&s)).map_err(|e| e.to_string())
+        };
+        let e = twice(json!([1, 2])).unwrap_err();
+        assert!(e.contains("one edge is picked twice, with the distances 1 and 2 mm"), "{e}");
+        assert!(near(twice(json!([2, 2])).unwrap(), 12000.0 - 20.0 * 4.0));
         // A chamfer in an inside corner that runs past its wall, beside one of another distance.
         let step = |list: Value| {
             let mut s = Session::default();

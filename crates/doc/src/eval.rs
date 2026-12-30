@@ -22996,6 +22996,28 @@ fn own_sizes_miscounted(kind: &FeatureKind, sizes: usize, edges: usize) -> DocEr
     DocError::Invalid(format!("`{field}` gives {sizes} {what} for {edges} picked edges: one per edge, in the order of `edges`"))
 }
 
+/// Refuses two different distances for one edge, picked twice at different points: the chamfer
+/// can't tell which one is meant. `points` are the picks found on `body`, each with its index in
+/// `sizes`.
+fn one_distance_per_edge(body: &kernel::Body, points: &[(usize, Vec3)], sizes: &[f64]) -> Result<()> {
+    let at: Vec<Vec3> = points.iter().map(|&(_, p)| p).collect();
+    let middles = kernel::blend_edge_middles(body, &at)?;
+    let mut seen: Vec<(Vec3, f64)> = Vec::with_capacity(middles.len());
+    for (&(i, _), middle) in points.iter().zip(middles) {
+        let Some(&size) = sizes.get(i) else { continue };
+        match seen.iter().find(|(m, _)| *m == middle) {
+            Some(&(_, other)) if other != size => {
+                return Err(DocError::Invalid(format!(
+                    "one edge is picked twice, with the distances {other} and {size} mm (`edge_distances`): pick each edge once"
+                )));
+            }
+            Some(_) => {}
+            None => seen.push((middle, size)),
+        }
+    }
+    Ok(())
+}
+
 /// Why a blend with a size per edge is refused where one of its picks is lost.
 fn own_size_lost(kind: &FeatureKind) -> String {
     let (what, field) = if matches!(kind, FeatureKind::Chamfer { .. }) { ("distance", "edge_distances") } else { ("radius", "edge_radii") };
@@ -45337,6 +45359,9 @@ fn eval_feature_kind(
                     let mut seen_picks = std::collections::BTreeSet::new();
                     if res.points.len() + res.suppressed_count != idx.len() || res.points.iter().any(|(i, _)| !seen_picks.insert(*i)) {
                         return Err(DocError::Invalid(own_size_lost(&f.kind)));
+                    }
+                    if matches!(f.kind, FeatureKind::Chamfer { .. }) {
+                        one_distance_per_edge(&mb.body, &res.points, all)?;
                     }
                     for &(i, p) in &res.points {
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
