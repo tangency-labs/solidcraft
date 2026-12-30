@@ -18,7 +18,8 @@ use solidcraft_sketch::Sketch;
 
 use super::{ModelState, SolvedSketch};
 use crate::config::ExactSketchCurves;
-use crate::{DocError, Document, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, Result};
+use crate::expr::{Kind, Value};
+use crate::{DocError, Document, FeatureKind, LoftConnector, LoftConnectorAt, LoftConnectorPoint, LoftEndLeave, Result};
 
 /// A loft section as its shape control reads it: the sketch it is drawn in (in the frame the loft
 /// is built in) and its segments as the loft hands them to the kernel.
@@ -47,17 +48,20 @@ impl Document {
 
     /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
-    /// holds is left as it is. A section of such a Surface Loft that lists its curves takes the
+    /// holds is left as it is. One given by an expression that has to move takes its place as a
+    /// number: the expression was a share of the whole curve. A section of such a Surface Loft that lists its curves takes the
     /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
     pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
         // The curves the cut made: none when it only shortened a curve.
         let made: Vec<usize> =
             (0..after.curves.len()).filter(|&i| after.curves.get(i).is_some_and(|c| before.curve_index(&c.id).is_none())).collect();
+        let vals = self.param_values().0;
         let moved = |point: &LoftConnectorPoint| -> Option<LoftConnectorPoint> {
-            let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), point.at)?;
+            let given = place_of(&point.at, &vals).ok()?;
+            let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), given)?;
             let tolerance = on_section_tolerance(&sketch_curve_pieces(before, before.curve_index(&point.curve)?));
             let kept = after.curve_index(&point.curve);
-            if kept.and_then(|i| on_curve(&sketch_curve_pieces(after, i), point.at)).is_some_and(|q| q.dist(p) <= tolerance) {
+            if kept.and_then(|i| on_curve(&sketch_curve_pieces(after, i), given)).is_some_and(|q| q.dist(p) <= tolerance) {
                 return None;
             }
             kept.into_iter()
@@ -65,7 +69,7 @@ impl Document {
                 .filter_map(|i| {
                     let (at, distance) = curve_fraction(&sketch_curve_pieces(after, i), p, None)?;
                     let curve = after.curves.get(i)?.id.clone();
-                    (distance <= tolerance).then_some((distance, LoftConnectorPoint { curve, at }))
+                    (distance <= tolerance).then_some((distance, LoftConnectorPoint { curve, at: at.into() }))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, point)| point)
@@ -161,6 +165,26 @@ fn on_section_tolerance(segs: &[Seg2]) -> f64 {
     1e-6 * segs.iter().map(|s| s.length()).sum::<f64>().max(1.0)
 }
 
+/// Where on its curve a connector's point is, its expression worked out with the parameters `vals`.
+fn place_of(at: &LoftConnectorAt, vals: &BTreeMap<String, Value>) -> Result<f64> {
+    match at {
+        LoftConnectorAt::Number(at) => Ok(*at),
+        LoftConnectorAt::Expr(text) => super::val(vals, text, Kind::Unitless),
+    }
+}
+
+/// A loft's `connectors` with every place a number (#44657).
+///
+/// # Errors
+/// An expression that can't be worked out, or isn't a plain number.
+pub(crate) fn worked_out(connectors: &[LoftConnector], vals: &BTreeMap<String, Value>) -> Result<Vec<LoftConnector>> {
+    let mut connectors = connectors.to_vec();
+    for point in connectors.iter_mut().flat_map(|connector| &mut connector.points) {
+        point.at = place_of(&point.at, vals)?.into();
+    }
+    Ok(connectors)
+}
+
 /// The kernel's shape control for a loft's `connectors` and `leave` on its `sections` (in the
 /// feature's order).
 ///
@@ -196,7 +220,10 @@ pub(crate) fn circle_start_connector(sections: &[ShapeSection]) -> Option<LoftCo
                     let (_, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, point).ok()??;
                     Some(distance <= tol)
                 };
-                [0.0, 0.25, 0.5].into_iter().all(|at| on_section(at) == Some(true)).then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0 })
+                [0.0, 0.25, 0.5]
+                    .into_iter()
+                    .all(|at| on_section(at) == Some(true))
+                    .then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0.into() })
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -247,13 +274,14 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
 /// of the named curve's (#36244), unless `nearest` asks for the first of them, as before.
 pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection, nearest: bool) -> Result<kernel::LoftPoint> {
     let id = &point.curve;
-    if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
+    let at = point.at.number();
+    if !(at.is_finite() && (0.0..=1.0).contains(&at)) {
         return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
     }
     let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
     let ci = sec.ss.sketch.curve_index(id).ok_or_else(lost)?;
     let pieces = curve_pieces(sec.ss, ci);
-    let p = on_curve(&pieces, point.at).ok_or_else(lost)?;
+    let p = on_curve(&pieces, at).ok_or_else(lost)?;
     let (found, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, sec.ss.plane.to_world(p))?.ok_or_else(lost)?;
     if !(distance <= on_section_tolerance(sec.segs)) {
         return Err(lost());
@@ -261,7 +289,7 @@ pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &Sha
     if nearest {
         return Ok(found);
     }
-    Ok(own_place(sec, &pieces, p, point.at)?.unwrap_or(found))
+    Ok(own_place(sec, &pieces, p, at)?.unwrap_or(found))
 }
 
 /// The place of `p`, a point of the sketch curve drawn as `pieces`, on a segment of `sec` that is
@@ -646,7 +674,7 @@ fn proposed(
 ) -> std::result::Result<Vec<kernel::LoftPoint>, String> {
     let k = at.section;
     let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
-    let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction };
+    let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction.into() };
     let q = resolved(0, k, &point, sec, false).map_err(|_| format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1))?;
     kernel::loft_paired_points(secs, joins, rails, shape, ring, k, q)
         .map_err(|e| e.to_string())?
@@ -769,8 +797,13 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
 /// itself refuses of its connectors.
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
+    let connectors = match kind {
+        FeatureKind::Loft { connectors, .. } | FeatureKind::SurfaceLoft { connectors, .. } => connectors.as_slice(),
+        _ => &[],
+    };
+    let connectors = &worked_out(connectors, &doc.param_values().0)?;
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, leave, continuity, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -825,7 +858,6 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             rails,
             rail_fit,
             centerline,
-            connectors,
             leave,
             continuity,
             measured_spacing,
@@ -1069,13 +1101,14 @@ fn space_connector(c: usize, connector: &LoftConnector, sections: &[SpaceShown])
         .zip(sections)
         .enumerate()
         .map(|(s, (point, sec))| {
-            if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
+            let at = point.at.number();
+            if !(at.is_finite() && (0.0..=1.0).contains(&at)) {
                 return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
             }
             let id = &point.curve;
             let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
             let piece = sec.curves.iter().position(|(k, _)| k == id).ok_or_else(lost)?;
-            let along = sec.turned(piece, point.at).ok_or_else(lost)?.fraction;
+            let along = sec.turned(piece, at).ok_or_else(lost)?.fraction;
             sec.point(piece, along).ok_or_else(lost)
         })
         .collect()

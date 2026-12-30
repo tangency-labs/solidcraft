@@ -6180,7 +6180,33 @@ pub struct LoftConnector {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftConnectorPoint {
     pub curve: String,
-    pub at: f64,
+    pub at: LoftConnectorAt,
+}
+
+/// Where on its curve a loft connector's point is: a number, or an expression worked out on each
+/// rebuild (#44657), saved as its text (`format/pending/loft-connector-expression.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LoftConnectorAt {
+    Number(f64),
+    Expr(Expr),
+}
+
+impl LoftConnectorAt {
+    /// The fraction given as a number. An expression has none until it is worked out: not a
+    /// number, which every reader refuses as it does a fraction outside 0 to 1.
+    pub fn number(&self) -> f64 {
+        match self {
+            Self::Number(at) => *at,
+            Self::Expr(_) => f64::NAN,
+        }
+    }
+}
+
+impl From<f64> for LoftConnectorAt {
+    fn from(at: f64) -> Self {
+        Self::Number(at)
+    }
 }
 
 /// How a loft leaves its first section or arrives at its last (#16528), against the loft

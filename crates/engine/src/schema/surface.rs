@@ -1068,7 +1068,7 @@ fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
         "type": "object",
         "properties": {
             "curve": {"description": "The id of a curve of the section's sketch.", "type": "string", "minLength": 1, "maxLength": 256},
-            "at": {"description": "The fraction of the curve's own parameter in its drawn direction, 0 at its start and 1 at its end.", "type": "number", "minimum": 0, "maximum": 1}
+            "at": {"description": "The fraction of the curve's own parameter in its drawn direction, 0 at its start and 1 at its end: a number, or an expression as text (`share / 2`), worked out on each rebuild.", "type": ["number", "string"], "minimum": 0, "maximum": 1}
         },
         "required": ["curve", "at"],
         "additionalProperties": false

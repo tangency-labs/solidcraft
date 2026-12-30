@@ -27682,7 +27682,8 @@ fn feature_tools_with_constructor(
                     && *continuity == [kernel::Continuity::G0; 2]
                     && secs.iter().all(|(_, r)| r.holes.is_empty());
                 let kept_starts = (keep_starts && connectors.is_empty()).then(|| loft_shape::circle_start_connector(&shaped)).flatten();
-                let connectors = kept_starts.as_ref().map_or(connectors.as_slice(), std::slice::from_ref);
+                let given = loft_shape::worked_out(connectors, vals)?;
+                let connectors = kept_starts.as_ref().map_or(given.as_slice(), std::slice::from_ref);
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,

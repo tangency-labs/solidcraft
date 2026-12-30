@@ -168,8 +168,24 @@ impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::MeshConvertMethod {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
-// A loft connector names the sections' own curves and edges, and holds no expression.
-impl Walk for crate::document::LoftConnector {}
+// A loft connector names the sections' own curves; a point's place on its curve can be an
+// expression (#44657). One given as a number isn't one, so it becomes no model parameter.
+impl Walk for crate::document::LoftConnector {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        for point in &self.points {
+            if let crate::document::LoftConnectorAt::Expr(at) = &point.at {
+                f(("Connector (0 to 1)", at, Kind::Unitless, ExprRole::Input));
+            }
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        for point in &mut self.points {
+            if let crate::document::LoftConnectorAt::Expr(at) = &mut point.at {
+                f(("Connector (0 to 1)", at, Kind::Unitless, ExprRole::Input));
+            }
+        }
+    }
+}
 impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}

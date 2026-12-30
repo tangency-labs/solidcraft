@@ -6,8 +6,8 @@ use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::hole_clearance::clearance_size_name;
 pub use solidcraft_doc::hole_clearance::{clearance_diameter, clearance_sizes};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
-    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorAt, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation,
+    PlaneRef, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
-            "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
+            "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter, a number or an expression: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
             "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
@@ -10563,7 +10563,7 @@ pub(crate) const MAX_LOFT_CONNECTORS: usize = 64;
 
 /// A loft's `connectors` as given (not `null`; #16528), checked as far as they can be without the
 /// design: a list of at most [`MAX_LOFT_CONNECTORS`], each a list of 2…50 points (one a section,
-/// in order) `{curve: id, at}`, `at` a number from 0 to 1. The error is the
+/// in order) `{curve: id, at}`, `at` a number from 0 to 1 or an expression. The error is the
 /// message without the command's name.
 pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftConnector>, String> {
     let list = v.as_array().ok_or("`connectors` must be a list of connectors, each a list of points {curve, at}, one on each section in order")?;
@@ -10593,7 +10593,12 @@ fn loft_connector_point(v: &Value) -> std::result::Result<LoftConnectorPoint, &'
     if o.keys().any(|k| !matches!(k.as_str(), "curve" | "at")) {
         return Err("takes only `curve` and `at` (a section picked from a body's edges takes no connector yet)");
     }
-    let at = o.get("at").and_then(Value::as_f64).filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or("needs `at`: a number from 0 to 1")?;
+    let at = match o.get("at") {
+        // Worked out with the design's parameters, and held to 0 to 1, as the loft is built.
+        Some(Value::String(_)) => crate::params::expr(v, "at").map(LoftConnectorAt::Expr),
+        given => given.and_then(Value::as_f64).filter(|x| (0.0..=1.0).contains(x)).map(LoftConnectorAt::Number),
+    };
+    let at = at.ok_or("needs `at`: a number from 0 to 1, or an expression")?;
     let curve = match o.get("curve") {
         Some(Value::String(id)) if !id.is_empty() && id.len() <= 256 => id.clone(),
         _ => return Err("needs `curve`: the id of a curve of the section's sketch"),

@@ -13655,7 +13655,7 @@ fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
         let sk = s.doc.sketch(feature).unwrap();
         let ci = sk.curve_index(&point.curve).unwrap();
         let pieces = sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
-        (point.curve.clone(), point.at, solidcraft_kernel::profile_curve_point(&pieces, point.at).unwrap())
+        (point.curve.clone(), point.at.number(), solidcraft_kernel::profile_curve_point(&pieces, point.at.number()).unwrap())
     };
     let builds = |s: &Session, what: &str| {
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
