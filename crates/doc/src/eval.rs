@@ -22498,6 +22498,10 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
+    // Each named pick that finds one edge: the edge its name finds, and the edge taken. They differ
+    // where the pick decided against the name's number.
+    let mut named_and_taken: Vec<(usize, usize)> = Vec::new();
+    let mut only_by_place = 0usize;
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -22550,6 +22554,7 @@ pub(crate) fn blend_edges_on(
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
                 if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
+                    only_by_place += 1;
                     out.push((i, p));
                     continue;
                 }
@@ -22592,12 +22597,14 @@ pub(crate) fn blend_edges_on(
         };
         // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
         // or by other numbers of its faces (#26833).
+        let by_name = hit.edge;
         let hit = match hit.on_point {
             false if unmoved => {
                 at_pick(stored, Some(hit.edge)).map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true })
             }
             _ => hit,
         };
+        named_and_taken.push((by_name, hit.edge));
         if let Some(note) = hit.note(stored) {
             notes.push(note);
         }
@@ -22606,6 +22613,12 @@ pub(crate) fn blend_edges_on(
         // at the end of its edge, where the edges that meet there are as near.
         out.push((i, off_the_ends(mb, hit.edge, hit.point)));
     }
+    if other_edges_by_name(&f.kind, &named_and_taken) {
+        notes.push(other_edge_by_name_note(&f.kind, edges.len()));
+    }
+    if only_by_place > 0 {
+        notes.push(only_by_place_note(&f.kind, edges.len()));
+    }
     if out.is_empty() && suppressed_count == 0 && !collect_lost {
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
@@ -22613,6 +22626,60 @@ pub(crate) fn blend_edges_on(
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
     Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
+}
+
+/// Whether blend `kind` would take other edges by its picks' names than it takes now, of each pick
+/// (the edge its name finds, the edge taken). Names that only trade edges among the blend's own
+/// picks give the same edges, so they matter only where something belongs to one pick: a radius of
+/// its own, or a corner set back, which is found by the picks that met there ([`setback_corners`]).
+fn other_edges_by_name(kind: &FeatureKind, picks: &[(usize, usize)]) -> bool {
+    if picks.iter().all(|(named, taken)| named == taken) {
+        return false;
+    }
+    let per_pick = matches!(kind, FeatureKind::Fillet { edge_radii, setbacks, .. } if !edge_radii.is_empty() || !setbacks.is_empty());
+    let named: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.0).collect();
+    let taken: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.1).collect();
+    per_pick || named != taken
+}
+
+/// What blend `kind` is called in its own messages.
+fn blend_word(kind: &FeatureKind) -> &'static str {
+    match kind {
+        FeatureKind::Chamfer { .. } => "chamfer",
+        FeatureKind::Dogbone { .. } => "dogbone",
+        _ => "fillet",
+    }
+}
+
+/// What blend `kind` with `picks` picked edges says when an edge is taken where it was picked and
+/// its saved name finds another one ([`crate::name_lookup::retied_edge`]). The pick decides only
+/// while the body is as it was picked on, so the next size change goes by the name.
+fn other_edge_by_name_note(kind: &FeatureKind, picks: usize) -> String {
+    let blend = blend_word(kind);
+    if picks == 1 {
+        format!(
+            "This {blend} is at the place where its edge was picked, but the edge's saved name now finds another edge. At the next size change it can move there. Edit the {blend} and pick the edge again."
+        )
+    } else {
+        format!(
+            "This {blend} is at the places where its edges were picked, but the saved name of at least one of them now finds another edge. At the next size change it can move there. Edit the {blend} and pick its edges again."
+        )
+    }
+}
+
+/// What blend `kind` with `picks` picked edges says when an edge is taken where it was picked and
+/// its saved name finds none (#22418): after the next size change nothing may find it.
+fn only_by_place_note(kind: &FeatureKind, picks: usize) -> String {
+    let blend = blend_word(kind);
+    if picks == 1 {
+        format!(
+            "The edge of this {blend} is found only by the place where it was picked: its saved name finds no edge now. At the next size change the {blend} can fail. Edit the {blend} and pick the edge again."
+        )
+    } else {
+        format!(
+            "At least one edge of this {blend} is found only by the place where it was picked: its saved name finds no edge now. At the next size change the {blend} can fail. Edit the {blend} and pick its edges again."
+        )
+    }
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
