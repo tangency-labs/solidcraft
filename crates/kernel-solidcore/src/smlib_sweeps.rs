@@ -135,7 +135,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 
 mod imp {
     use cad_geom::det::DetMath;
-    use cad_geom::path_corner::{CollapsedMitre, CornerSide, MitreAdjustment, PathCorner, SectionReach};
+    use cad_geom::path_corner::{CornerSide, LostRuns, MitreAdjustment, PathCorner, SectionReach, one_line, turns_into};
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -1790,24 +1790,92 @@ mod imp {
         Brep::extrude(&outline, p(cut.direction), cut.height, 0.0, DraftCorner::default(), true).map(Some).map_err(|e| failed("mitre", e))
     }
 
-    /// Continue a plane cutter on the direct mitre of the outer runs
-    /// after the middle offset run disappears. The kernel computes the event and change;
-    /// this only sequences the two exact booleans.
-    fn adjusted_mitre_cutter(cut: Brep, corner: Option<CollapsedMitre>, side: CornerSide, section: &Plane, pieces: &[Piece]) -> Result<Brep> {
-        let Some(corner) = corner.filter(|c| c.is_square(section, side)) else { return Ok(cut) };
-        let at = corner.at(side);
+    /// How far the profile on `section` reaches at the end of a run that `lost` follows.
+    fn lost_reach(lost: &LostRuns, section: &Plane, pieces: &[Piece]) -> SectionReach {
+        let at = lost.at();
         let reach = |d: Vec3| reach_along(section.origin, section.x, section.y, pieces, at, d);
-        let (inward, axis) = (corner.inward(side), corner.axis());
-        let reach = SectionReach { inner: reach(inward), outer: reach(-inward), up: reach(axis), down: reach(-axis) };
-        let Some(change) = corner.adjustment(side, &reach) else { return Ok(cut) };
-        let (prism, op) = match change {
-            MitreAdjustment::Remove(p) => (p, solidcraft_smlib::BooleanOp::Subtract),
-            MitreAdjustment::Add(p) => (p, solidcraft_smlib::BooleanOp::Union),
-        };
-        let outline = prism.outline.segs.iter().map(|s| curve(&prism.plane, s)).collect::<Result<Vec<_>>>()?;
-        let prism = Brep::extrude(&outline, p(prism.direction), prism.height, 0.0, DraftCorner::default(), true)
-            .map_err(|e| failed("mitre adjustment", e))?;
-        combined(&cut, &prism, op, "mitre adjustment")
+        let (inward, axis) = (lost.inward(), lost.axis());
+        SectionReach { inner: reach(inward), outer: reach(-inward), up: reach(axis), down: reach(-axis) }
+    }
+
+    /// Continue a plane cutter on the mitres of the runs that are left where the profile outruns
+    /// those past the corner. The kernel computes the changes; this only sequences the exact
+    /// booleans, one for each lost run that changes this end.
+    fn adjusted_mitre_cutter(cut: Brep, lost: Option<&LostRuns>, section: &Plane, pieces: &[Piece]) -> Result<Brep> {
+        let Some(lost) = lost.filter(|l| l.is_square(section)) else { return Ok(cut) };
+        lost.adjustments(&lost_reach(lost, section, pieces)).into_iter().try_fold(cut, |cut, change| {
+            let (prism, op) = match change {
+                MitreAdjustment::Remove(p) => (p, solidcraft_smlib::BooleanOp::Subtract),
+                MitreAdjustment::Add(p) => (p, solidcraft_smlib::BooleanOp::Union),
+            };
+            let outline = prism.outline.segs.iter().map(|s| curve(&prism.plane, s)).collect::<Result<Vec<_>>>()?;
+            let prism = Brep::extrude(&outline, p(prism.direction), prism.height, 0.0, DraftCorner::default(), true)
+                .map_err(|e| failed("mitre adjustment", e))?;
+            combined(&cut, &prism, op, "mitre adjustment")
+        })
+    }
+
+    /// Whether the profile carried along `route[range]` enters what `lost` changes of the cut at the
+    /// corner where the profile stands on `section` ([`adjusted_mitre_cutter`]), as
+    /// [`segments_overlap_mitre_box`] says of the cut on the plane.
+    fn segments_overlap_adjustments(
+        plane: &Plane,
+        pieces: &[Piece],
+        route: &[crate::PathSeg],
+        range: &std::ops::Range<usize>,
+        lost: Option<&LostRuns>,
+        section: &Plane,
+    ) -> bool {
+        let Some(lost) = lost.filter(|l| l.is_square(section)) else { return false };
+        lost.adjustments(&lost_reach(lost, section, pieces)).into_iter().any(|change| {
+            let (MitreAdjustment::Remove(prism) | MitreAdjustment::Add(prism)) = change;
+            let (mut low, mut high) = (Vec2::new(f64::MAX, f64::MAX), Vec2::new(f64::MIN, f64::MIN));
+            for q in prism.outline.segs.iter().map(Seg2::start) {
+                low = Vec2::new(low.x.min(q.x), low.y.min(q.y));
+                high = Vec2::new(high.x.max(q.x), high.y.max(q.y));
+            }
+            let Plane { origin, x, y } = prism.plane;
+            let around = MitreBox { at: origin, u: x, v: y, n: prism.direction, u0: low.x, u1: high.x, v0: low.y, v1: high.y, depth: prism.height };
+            segments_overlap_mitre_box(plane, pieces, route, range.clone(), &around)
+        })
+    }
+
+    /// The path of a closed sweep that starts partway along a straight run, taken from that run's
+    /// start instead, with its runs and the profile's plane there: where the profile outruns
+    /// neighbouring runs so far that an end of that run comes past the path's start. Its two parts
+    /// swept on their own would keep material there that is behind the other one's mitre. `whole`
+    /// are the runs with those two parts as one. `None` where the path can stay as it is.
+    fn from_the_run_start(
+        plane: &Plane,
+        pieces: &[Piece],
+        path: &[crate::PathSeg],
+        runs: &[std::ops::Range<usize>],
+        whole: &[&[crate::PathSeg]],
+        start: Vec3,
+    ) -> Option<(Plane, Vec<crate::PathSeg>, Vec<std::ops::Range<usize>>)> {
+        let &[line @ crate::PathSeg::Line { a, .. }] = whole.first().copied()? else { return None };
+        let [_, between @ .., last] = runs else { return None };
+        // The two parts may be a hair out of line, or the corner hardly one: then they stay two.
+        if !turns_into(path.get(last.start.checked_sub(1)?)?, &line, start) {
+            return None;
+        }
+        let passed = [CornerSide::Before, CornerSide::After].into_iter().any(|side| {
+            LostRuns::new(whole, true, 0, side).is_some_and(|ends| {
+                let section = moved_plane(plane, ends.at() - start);
+                ends.is_square(&section) && ends.passes(start, &lost_reach(&ends, &section, pieces))
+            })
+        });
+        if !passed {
+            return None;
+        }
+        let mut route = vec![line];
+        let mut stretches: Vec<std::ops::Range<usize>> = std::iter::once(0..route.len()).collect();
+        for run in between {
+            let from = route.len();
+            route.extend_from_slice(path.get(run.clone())?);
+            stretches.push(from..route.len());
+        }
+        Some((moved_plane(plane, a - start), route, stretches))
     }
 
     /// Center, axis, and sweep angle of `s` when it is a circular arc, else `None`.
@@ -2010,8 +2078,8 @@ mod imp {
         /// The runs into and out of the corner, this one among them, and which of the two it is.
         runs: Option<(&'a [crate::PathSeg], &'a [crate::PathSeg])>,
         side: CornerSide,
-        /// The run past the corner, where the profile outruns it and its neighbours meet.
-        lost: Option<CollapsedMitre>,
+        /// This end of the run, where the profile outruns the ones past the corner.
+        lost: Option<&'a LostRuns>,
         /// How far the two runs are carried on past their other ends ([`run_leads`]).
         past: [f64; 2],
         /// Route index separating the corner stretch from the rest of the run: exclusive end for
@@ -2035,7 +2103,7 @@ mod imp {
             Some(cut) => cut,
             None => mitre_cutter_solid(&run_mitre_box(corner_pose, pieces, m))?,
         };
-        let cut = adjusted_mitre_cutter(cut, m.lost, m.side, corner_pose, pieces)?;
+        let cut = adjusted_mitre_cutter(cut, m.lost, corner_pose, pieces)?;
         cut_at_corner(piece, &cut, m.mitre.at)
     }
 
@@ -2137,7 +2205,10 @@ mod imp {
             }
             let entry_pose = moved_plane(plane, m.dir * -m.lead);
             let cutter = run_mitre_box(&entry_pose, pieces, m);
-            segments_overlap_mitre_box(plane, pieces, route, s..route.len(), &cutter).then_some(s)
+            let rest = s..route.len();
+            (segments_overlap_mitre_box(plane, pieces, route, rest.clone(), &cutter)
+                || segments_overlap_adjustments(plane, pieces, route, &rest, m.lost, &entry_pose))
+            .then_some(s)
         });
         let exit_split = mitres.exit.and_then(|m| {
             let s = m.split;
@@ -2147,7 +2218,10 @@ mod imp {
             let end_affine = carried_along(route, route_len)?;
             let exit_pose = moved_plane(&placed(plane, &end_affine), m.dir * -m.lead);
             let cutter = run_mitre_box(&exit_pose, pieces, m);
-            segments_overlap_mitre_box(plane, pieces, route, 0..s, &cutter).then_some(s)
+            let rest = 0..s;
+            (segments_overlap_mitre_box(plane, pieces, route, rest.clone(), &cutter)
+                || segments_overlap_adjustments(plane, pieces, route, &rest, m.lost, &exit_pose))
+            .then_some(s)
         });
         if !reached.iter().any(|r| *r) && entry_split.is_none() && exit_split.is_none() {
             let (mut brep, motions) = swept(plane, pieces, route, translate)?;
@@ -2474,29 +2548,27 @@ mod imp {
             run_leads(plane, pieces, path, runs, closing, |turn, ahead| mitre_lead(&offsets, reach, turn, ahead))?
         };
         // The runs as the path's shape has them: round a closed path that starts partway along a
-        // run, the last run and the first are one.
+        // run, the last run and the first are one, and a straight run drawn in several lines is one line.
         let mut whole: Vec<Vec<crate::PathSeg>> = runs.iter().map(|r| path.get(r.clone()).unwrap_or_default().to_vec()).collect();
         let joined = closed && closing.is_none() && whole.len() > 1;
         if joined
             && let Some(end) = whole.pop()
             && let Some(first) = whole.first_mut()
         {
-            *first = match (&*end, &**first) {
-                (&[crate::PathSeg::Line { a, .. }], &[crate::PathSeg::Line { b, .. }]) => vec![crate::PathSeg::Line { a, b }],
-                (end, first) => [end, first].concat(),
-            };
+            *first = [end.as_slice(), first.as_slice()].concat();
         }
-        // Run `i - n` of the `n` whole ones, going on round a closed path.
-        let whole_at = |i: usize| {
-            let i = if closed { i.checked_rem(whole.len()) } else { i.checked_sub(whole.len()) };
-            i.and_then(|i| whole.get(i)).map(Vec::as_slice)
-        };
-        // The mitre past that run, where the profile outruns it and its neighbours meet.
-        let lost = |i: usize| {
-            let ([a], [b], [c]) = (whole_at(i.checked_sub(1)?)?, whole_at(i)?, whole_at(i + 1)?) else { return None };
-            let outside = [i.checked_sub(2).and_then(whole_at).and_then(<[_]>::last), whole_at(i + 2).and_then(<[_]>::first)];
-            CollapsedMitre::new([a, b, c], outside)
-        };
+        for run in &mut whole {
+            if let Some(line) = one_line(run) {
+                *run = vec![line];
+            }
+        }
+        let whole: Vec<&[crate::PathSeg]> = whole.iter().map(Vec::as_slice).collect();
+        if joined
+            && !translate
+            && let Some((plane, path, runs)) = from_the_run_start(plane, pieces, path, runs, &whole, start)
+        {
+            return cornered(&plane, pieces, &path, &runs, translate, near);
+        }
         // How far the runs `before` and `after` a corner are carried on past their other ends.
         let past = |before: usize, after: usize| [leads.get(before).map_or(0.0, |l| l[0]), leads.get(after).map_or(0.0, |l| l[1])];
         for (ri, run) in runs.iter().enumerate() {
@@ -2514,8 +2586,9 @@ mod imp {
             let before = ri.checked_sub(1).unwrap_or(runs.len().saturating_sub(1));
             let after = if ri + 1 < runs.len() { ri + 1 } else { 0 };
             let run_at = |i: usize| runs.get(i).and_then(|r| path.get(r.clone()));
-            // This run's place for `whole_at`.
-            let place = whole.len() + if joined && ri + 1 == runs.len() { 0 } else { ri };
+            // This run's place in `whole`, and its two ends where the profile outruns others.
+            let place = if joined && ri + 1 == runs.len() { 0 } else { ri };
+            let lost_at = |side| LostRuns::new(&whole, closed, place, side);
             // The plane halving the corner at the run's end, its corner axis, and the turn there.
             let exit = next.map(|t2| mitre_of(b1, t1, t2)).transpose()?;
             // Each piece's sweep says where it left the profile: half-way along it each wall lies
@@ -2550,6 +2623,8 @@ mod imp {
                 let lead = usize::from(pre > 0.0);
                 let entry_segs = segs.iter().take_while(|s| matches!(s, crate::PathSeg::Line { .. })).count().max(1);
                 let exit_segs = segs.iter().rev().take_while(|s| matches!(s, crate::PathSeg::Line { .. })).count().max(1);
+                let lost_before = entry.and_then(|_| lost_at(CornerSide::After));
+                let lost_after = exit.and_then(|_| lost_at(CornerSide::Before));
                 let run_mitres = RunMitres {
                     entry: entry.map(|m| RunMitre {
                         mitre: m,
@@ -2559,7 +2634,7 @@ mod imp {
                         adjacent_arc: arc_spec(first),
                         runs: run_at(before).map(|b| (b, segs)),
                         side: CornerSide::After,
-                        lost: place.checked_sub(1).and_then(lost),
+                        lost: lost_before.as_ref(),
                         past: past(before, ri),
                         split: if entry_segs == segs.len() { route.len() } else { lead + entry_segs },
                         corner_seg: lead,
@@ -2572,7 +2647,7 @@ mod imp {
                         adjacent_arc: arc_spec(last),
                         runs: run_at(after).map(|a| (segs, a)),
                         side: CornerSide::Before,
-                        lost: lost(place + 1),
+                        lost: lost_after.as_ref(),
                         past: past(ri, after),
                         split: if exit_segs == segs.len() { 0 } else { lead + segs.len() - exit_segs },
                         corner_seg: lead + segs.len() - 1,

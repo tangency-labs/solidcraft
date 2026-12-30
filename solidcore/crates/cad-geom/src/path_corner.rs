@@ -23,6 +23,12 @@
 //! ([`PathCorner::turns_back`]). Beside an arc that bends in tighter than the section reaches, part
 //! of the section never comes past the plane: the walls behind it at the corner run on behind it
 //! round the whole arc, and no cut on the plane parts the two.
+//!
+//! Between straight runs that plane stops holding where the section reaches so far to a side that a
+//! run past the corner has no length left there: from that level on the runs that are left meet each
+//! other ([`LostRuns`]).
+
+use std::collections::BTreeSet;
 
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
@@ -219,6 +225,10 @@ const GOES_ON: f64 = 4.0;
 /// Two feet stand opposite each other at the end of a segment where the directions in from them are
 /// opposite but for this (radians): the joints of a smooth side may be out of tangent by as much.
 const OPPOSED: f64 = 1e-3;
+
+/// Two runs this near in line (the sine of the angle between them) cross too far off to say where
+/// their mitre lies: it is followed from a point known to lie on it.
+const NEARLY_IN_LINE: f64 = 1e-3;
 
 /// Lengths no edge of a cut is made for (mm).
 const NO_LENGTH: f64 = 1e-9;
@@ -563,189 +573,546 @@ pub struct PathCorner {
     past: [f64; 2],
 }
 
-/// Three straight runs whose two opposite turns can eliminate the middle offset run.
-/// After that event the outer runs meet each other, rather than the eliminated run.
+/// One run of the path between two of its corners, as [`LostRuns`] follows its offset outward.
 #[derive(Clone, Copy, Debug)]
-pub struct CollapsedMitre {
-    frame: Plane,
-    sides: [Step; 3],
-    /// The straight runs before the first and after the last of the three, where there are any.
-    outside: [Option<Step>; 2],
-    meeting: Vec2,
+struct OffsetRun {
+    /// The segments at its start and its end, each where it is a line in the path's plane: the
+    /// same one for a straight run.
+    first: Option<Step>,
+    last: Option<Step>,
+    /// The runs that meet its start and its end; `None` at a free end of the path.
+    beside: [Option<usize>; 2],
+    /// A point its start and its end pass, each with the level they do so at: the path's own
+    /// corners at first, then where this run met the one that was left beside it.
+    passes: [(Vec2, f64); 2],
+    /// It goes on past the lines at its ends (into an arc, say). It is taken to last, and an end's
+    /// mitre changes only while the end stays on its line.
+    bends: bool,
+    /// No mitre at its start or its end is changed: beside a segment that is no line in the plane
+    /// (both ends of a straight run then), where the end leaves the line of a run that `bends`, at
+    /// a run lost at a free end, or at one lost between two that face each other.
+    fixed: [bool; 2],
+    /// The run before it when it was lost.
+    into: Option<usize>,
+    /// Whether a run between opposite turns was lost at the corner at its end.
+    opposite: bool,
+    /// The bits of the level it is lost at beside the runs that meet it now.
+    due: Option<u64>,
+}
+
+impl OffsetRun {
+    /// Whether its start (`end` 0) or its end (`end` 1) still stands on its line at `p`.
+    fn stays_on_line(&self, end: usize, p: Vec2) -> bool {
+        if !self.bends {
+            return true;
+        }
+        if end == 0 {
+            self.first.is_some_and(|l| l.along(p) <= l.length - FLAT)
+        } else {
+            self.last.is_some_and(|l| l.along(p) >= FLAT)
+        }
+    }
+}
+
+/// The loss of one run ([`LostRuns`]).
+#[derive(Clone, Copy, Debug)]
+struct Loss {
     level: f64,
+    /// Where its two ends meet then, and with them the runs beside it.
+    meeting: Vec2,
+}
+
+/// The neighbouring runs lost in one place at one level ([`LostRuns`]): most often a single one.
+#[derive(Clone, Debug)]
+struct LostTogether {
+    runs: Vec<usize>,
+    meeting: Vec2,
+    /// The two runs that meet there; `None` where these have no mitre to go on with.
+    beside: Option<[usize; 2]>,
+    /// Whether the path turns both ways on from the one of those two to the other.
+    opposite: bool,
+}
+
+/// How one end of a straight run is cut where the section reaches so far to a side that runs
+/// beside it have no length left there.
+///
+/// At the level `d` (how far to that side) a run lies on its line moved `d` square to itself, and
+/// ends where that line crosses the moved lines of the two runs it meets: on the planes halving
+/// its corners. With the turns `a` and `b` at its ends, positive toward the side, a run `L` long
+/// is `L - d (tan(a/2) + tan(b/2))` long there. Where that comes to nothing the run is lost, and
+/// from that level on the two runs beside it meet each other, on the plane halving the angle
+/// between their own lines. That corner turns by `a + b`, so both of them have another length
+/// from there on, and the next loss is found from it. A run is lost only if the sum of the two
+/// tangents is positive, and then `a + b` is too: each new corner turns toward the side, and as
+/// long as `a + b` is less than half a turn its two runs have a mitre.
+///
+/// Neighbours lost in the same place are lost together, as the two sides of an even V in the path
+/// are: each of them has no length there, so neither can go on without the other. The two runs
+/// beside them then turn by the sum of all the turns between, which may be nothing (they carry on
+/// in line, and the plane between them is square to both) or away from the side.
+///
+/// So a run's end lies on one plane after another: up to the first loss beside it on the plane
+/// halving its corner, from there to the next loss on the one it shares with the run it meets
+/// then, and so on, each plane starting on the line where the last one was left. That holds for
+/// any number of lost runs, in whatever order they go, and for a run that is lost later itself:
+/// from its own loss on its start lies past its end, and nothing of it is left.
+///
+/// A run that starts or ends in a line and goes on in another way (into an arc, say) is met on that
+/// line like a straight one, as long as the end stays on it as far as the cuts reach. Part of the
+/// line is left then, so the run is not lost.
+///
+/// Left alone, as without this: a stretch of lost runs that all turn toward the side at both
+/// ends (the runs beside them cover each other there), one where a run at the path's free end is
+/// lost, one whose two outer runs come to face each other, and one beside a run that meets it in no
+/// line of the plane, or whose end leaves its line.
+#[derive(Clone, Debug)]
+pub struct LostRuns {
+    frame: Plane,
+    /// Every segment's `left` is 1: a level counts as positive to the left of the path.
+    runs: Vec<OffsetRun>,
+    kept: usize,
+    side: CornerSide,
+    /// The run past the corner.
+    past: usize,
+    line: Step,
+    corner: Vec2,
 }
 
 /// How a plane cutter changes after an offset run disappears.
 #[derive(Clone, Debug)]
 pub enum MitreAdjustment {
-    /// Remove this prism from the cutter, extending the surviving sweep run.
+    /// Remove this prism from the cutter, extending the sweep run.
     Remove(MitreCut),
-    /// Add this prism to the cutter, shortening the surviving sweep run.
+    /// Add this prism to the cutter, shortening the sweep run.
     Add(MitreCut),
 }
 
-impl CollapsedMitre {
-    /// The event between three connected coplanar lines with opposite turns. `outside` are the
-    /// spans before the first and after the last, `None` at the path's free ends. `None` for
-    /// other spans, neighbours that are no line in the same plane, or parallel outer lines.
+impl LostRuns {
+    /// The end of the run `kept` of `runs` (a path's runs from corner to corner, `closed` where the
+    /// last meets the first at a corner): its far end for [`CornerSide::Before`], where it comes
+    /// into the corner, its start for [`CornerSide::After`]. `None` at a free end of the path, where
+    /// that run is no line in the path's plane at this end, and where the one past the corner is not
+    /// a single line.
     #[must_use]
-    pub fn new(spans: [&PathSpan; 3], outside: [Option<&PathSpan>; 2]) -> Option<Self> {
-        let [a, b, c] = spans;
-        let (_, into) = a.tangents()?;
-        let (along, _) = b.tangents()?;
+    pub fn new(
+        runs: &[&[PathSpan]],
+        closed: bool,
+        kept: usize,
+        side: CornerSide,
+    ) -> Option<LostRuns> {
+        let beside = |i: usize| {
+            let before = if i > 0 {
+                Some(i - 1)
+            } else if closed {
+                runs.len().checked_sub(1)
+            } else {
+                None
+            };
+            let after = if i + 1 < runs.len() {
+                Some(i + 1)
+            } else if closed {
+                Some(0)
+            } else {
+                None
+            };
+            [before, after]
+        };
+        let [before, after] = beside(kept);
+        let past = match side {
+            CornerSide::Before => after?,
+            CornerSide::After => before?,
+        };
+        let single = |i: usize| match runs.get(i).copied() {
+            Some([span]) => Some(span),
+            _ => None,
+        };
+        single(past)?;
+        // The plane is that of the corner before the run past this one; where that run is the first
+        // of an open path, that of this corner.
+        let [before, _] = beside(past);
+        let (before, middle) = match before {
+            Some(before) => (before, past),
+            None => (past, kept),
+        };
+        let middle = runs.get(middle)?.first()?;
+        let (_, into) = runs.get(before)?.last()?.tangents()?;
+        let (along, _) = middle.tangents()?;
         let axis = into.cross(along).normalized()?;
         let frame = Plane {
-            origin: b.start(),
+            origin: middle.start(),
             x: into,
             y: axis.cross(into),
         };
-        let straight = |span| match on_plane(span, &frame, axis)? {
-            line @ Seg2::Line { .. } => Step::new(&line, 1.0),
+        let straight = |span: &PathSpan| match on_plane(span, &frame, axis) {
+            Some(line @ Seg2::Line { .. }) => Step::new(&line, 1.0),
             _ => None,
         };
-        let mut sides = [straight(a)?, straight(b)?, straight(c)?];
-        let [before, after] = outside;
-        let mut outside = [None; 2];
-        if let Some(span) = before {
-            outside[0] = Some(straight(span)?);
-        }
-        if let Some(span) = after {
-            outside[1] = Some(straight(span)?);
-        }
-        let [first, middle, last] = sides;
-        if first.to.dist(middle.from) > FLAT
-            || middle.to.dist(last.from) > FLAT
-            || middle.ways[1].cross(last.ways[0]) >= 0.0
-        {
-            return None;
-        }
-        // On the first bisector p(d) = h*d (its corner is the frame origin).
-        // The third offset line reaches it when n2.p(d) - n2.c = d.
-        let h = *both_at(&first, &middle, 1.0).first()?;
-        let n = last.normals()[0];
-        let level = n.dot(last.from) / (n.dot(h) - 1.0);
-        if !level.is_finite() || level == 0.0 {
-            return None;
-        }
-        let meeting = h * level;
-        // The disappearing side may lie on either side of the path.
-        for side in sides.iter_mut().chain(outside.iter_mut().flatten()) {
-            side.left = level.signum();
-        }
-        // Parallel outer offsets have no continuing bisector.
-        let [first, _, last] = sides;
-        if first.normals()[0].cross(last.normals()[0]) == 0.0 {
-            return None;
-        }
-        Some(Self {
-            frame,
-            sides,
-            outside,
-            meeting,
-            level: level.abs(),
-        })
-    }
-
-    /// The corner at the end of the incoming outer run or start of the outgoing one.
-    #[must_use]
-    pub fn at(&self, side: CornerSide) -> Vec3 {
-        let [_, middle, _] = self.sides;
-        self.frame.to_world(match side {
-            CornerSide::Before => middle.from,
-            CornerSide::After => middle.to,
-        })
-    }
-
-    /// The offset direction on an outer run toward the disappearing side.
-    #[must_use]
-    pub fn inward(&self, side: CornerSide) -> Vec3 {
-        let [first, _, last] = self.sides;
-        let n = match side {
-            CornerSide::Before => first.normals()[0],
-            CornerSide::After => last.normals()[0],
+        let mut all: Vec<OffsetRun> = runs
+            .iter()
+            .enumerate()
+            .map(|(i, spans)| OffsetRun {
+                first: spans.first().and_then(straight),
+                last: spans.last().and_then(straight),
+                beside: beside(i),
+                passes: [
+                    spans.first().map(PathSpan::start),
+                    spans.last().map(PathSpan::end),
+                ]
+                .map(|p| (p.map_or(Vec2::ZERO, |p| frame.to_local(p)), 0.0)),
+                bends: spans.len() != 1,
+                fixed: [false; 2],
+                into: None,
+                opposite: false,
+                due: None,
+            })
+            .collect();
+        let meet = |a: Option<Step>, b: Option<Step>| {
+            a.zip(b).is_some_and(|(a, b)| {
+                a.to.dist(b.from) <= FLAT && a.ways[0].cross(b.ways[0]) != 0.0
+            })
         };
+        let known: Vec<[bool; 2]> = all
+            .iter()
+            .map(|run| {
+                let [before, after] = run.beside.map(|j| j.map(|j| all.get(j).copied()));
+                let start = before.is_none_or(|b| meet(b.and_then(|b| b.last), run.first));
+                let end = after.is_none_or(|a| meet(run.last, a.and_then(|a| a.first)));
+                if run.bends {
+                    [start, end]
+                } else {
+                    [run.first.is_some() && start && end; 2]
+                }
+            })
+            .collect();
+        for (run, known) in all.iter_mut().zip(known) {
+            run.fixed = known.map(|k| !k);
+        }
+        let gone = all.get(past)?;
+        Some(LostRuns {
+            frame,
+            line: match side {
+                CornerSide::Before => all.get(kept)?.last?,
+                CornerSide::After => all.get(kept)?.first?,
+            },
+            corner: match side {
+                CornerSide::Before => gone.first?.from,
+                CornerSide::After => gone.last?.to,
+            },
+            runs: all,
+            kept,
+            side,
+            past,
+        })
+    }
+
+    /// The path's corner at this end of the run.
+    #[must_use]
+    pub fn at(&self) -> Vec3 {
+        self.frame.to_world(self.corner)
+    }
+
+    /// The unit direction square to the run toward the left of the path about
+    /// [`LostRuns::axis`]: a section's `inner` reach here is along it, its `outer` one against it.
+    #[must_use]
+    pub fn inward(&self) -> Vec3 {
+        let n = self.line.normals()[0];
         self.frame.x * n.x + self.frame.y * n.y
     }
 
-    /// The prism's axis, perpendicular to the path plane.
+    /// The prisms' axis, perpendicular to the path's plane.
     #[must_use]
     pub fn axis(&self) -> Vec3 {
         self.frame.x.cross(self.frame.y)
     }
 
-    /// Whether the section is square to the selected outer run, so its points keep
-    /// their signed offset and height throughout the two turns.
+    /// Whether the section at the corner is square to the run, so its points keep their signed
+    /// offset and height all along the path.
     #[must_use]
-    pub fn is_square(&self, section: &Plane, side: CornerSide) -> bool {
-        let [first, _, last] = self.sides;
-        let t = match side {
-            CornerSide::Before => first.ways[0],
-            CornerSide::After => last.ways[0],
-        };
+    pub fn is_square(&self, section: &Plane) -> bool {
+        let t = self.line.ways[0];
         let way = self.frame.x * t.x + self.frame.y * t.y;
         section
             .x
             .cross(section.y)
             .normalized()
             .is_some_and(|n| n.cross(way).len() <= SMOOTH)
-            && section.height(self.at(side)).abs() <= FLAT
+            && section.height(self.at()).abs() <= FLAT
     }
 
-    /// Whether both outer runs still have length at `level`, between their mitre and their
-    /// corners with the runs outside. Where one of them has gone too, other runs meet there and
-    /// this event alone says nothing about the cut.
-    fn outer_runs_last(&self, level: f64) -> bool {
-        let [first, _, last] = self.sides;
-        let [before, after] = self.outside;
-        let corner = |a: &Step, b: &Step| both_at(a, b, level).first().copied();
-        let ends = || {
-            let mitre = corner(&first, &last)?;
-            let start = match before {
-                Some(b) => corner(&b, &first)?,
-                None => first.from,
-            };
-            let end = match after {
-                Some(a) => corner(&last, &a)?,
-                None => last.to,
-            };
-            Some((
-                (mitre - start).dot(first.ways[0]),
-                (end - mitre).dot(last.ways[0]),
-            ))
+    /// How far the end two runs share moves for each unit of the level on `side` (1 the left, -1
+    /// the right): along the plane halving their corner, square to the one run at a free end.
+    fn shift(before: Option<Step>, after: Option<Step>, side: f64) -> Option<Vec2> {
+        let normal = |s: Step| s.normals()[0] * side;
+        match (before.map(normal), after.map(normal)) {
+            (Some(n), Some(m)) => Some((n + m) * (1.0 / (1.0 + n.dot(m)))),
+            (one, None) | (None, one) => one,
+        }
+    }
+
+    /// The loss of run `i` on `side` beside the runs that meet it in `now`; `None` where it lasts.
+    fn loss(now: &[OffsetRun], i: usize, side: f64) -> Option<Loss> {
+        let lasts = |r: &OffsetRun| r.bends || r.fixed != [false; 2] || r.into.is_some();
+        let run = now.get(i).filter(|r| !lasts(r))?;
+        let line = run.first?;
+        let [before, after] = run.beside;
+        let before = match before {
+            Some(j) => Some(now.get(j)?.last?),
+            None => None,
         };
-        ends().is_some_and(|(a, b)| a > NO_LENGTH && b > NO_LENGTH)
+        let after = match after {
+            Some(j) => Some(now.get(j)?.first?),
+            None => None,
+        };
+        let t = line.ways[0];
+        let [(start, from), (end, to)] = run.passes;
+        let start_moves = Self::shift(before, Some(line), side)?;
+        let end_moves = Self::shift(Some(line), after, side)?;
+        // It is (end - start) . t long, less what its two ends come nearer: the sum of the
+        // tangents of half its turns for each unit of the level.
+        let nearer = start_moves.dot(t) - end_moves.dot(t);
+        let level =
+            ((end - start).dot(t) + start_moves.dot(t) * from - end_moves.dot(t) * to) / nearer;
+        (nearer > 0.0 && level.is_finite()).then(|| Loss {
+            level,
+            meeting: start + start_moves * (level - from),
+        })
     }
 
-    /// Beyond the collapse, end the run on the outer runs' bisector. Change the cutter
-    /// rather than the body, so the original profile still decides where material lies.
-    /// `None` where an outer run is gone already when the middle one collapses: the cut there is
-    /// that of the runs that are left.
-    #[must_use]
-    pub fn adjustment(&self, side: CornerSide, section: &SectionReach) -> Option<MitreAdjustment> {
+    /// Run `i`, lost next on `side`, with the runs beside it lost in the same place.
+    fn lost_together(now: &[OffsetRun], i: usize, side: f64) -> Option<LostTogether> {
+        let meeting = Self::loss(now, i, side)?.meeting;
+        let mut runs = vec![i];
+        let mut beside = [None; 2];
+        for (end, last) in beside.iter_mut().enumerate() {
+            let mut at = *now.get(i)?.beside.get(end)?;
+            // (round a closed path it may come back to where it set out)
+            while let Some(j) = at.filter(|j| *j != i) {
+                let here =
+                    Self::loss(now, j, side).is_some_and(|l| l.meeting.dist(meeting) <= FLAT);
+                if !here {
+                    break;
+                }
+                runs.push(j);
+                at = *now.get(j)?.beside.get(end)?;
+            }
+            *last = at;
+        }
+        let mut lost = LostTogether {
+            runs,
+            meeting,
+            beside: None,
+            opposite: false,
+        };
+        let [Some(before), Some(after)] = beside else {
+            return Some(lost);
+        };
+        // Three runs round a closed path have no fourth to go on with.
+        if before == i || before == after || now.get(before)?.beside[0] == Some(after) {
+            return Some(lost);
+        }
+        let (mut whole, mut toward, mut away) = (0.0_f64, false, false);
+        let mut at = before;
+        while at != after {
+            let run = now.get(at)?;
+            let next = run.beside[1]?;
+            let (a, b) = (run.last?.ways[0], now.get(next)?.first?.ways[0]);
+            let turn = crate::det::atan2(a.cross(b), a.dot(b)) * side;
+            whole += turn;
+            toward |= turn > 0.0;
+            away |= turn < 0.0;
+            lost.opposite |= run.opposite;
+            at = next;
+        }
+        lost.opposite |= toward && away;
+        let goes_on = whole.abs() < std::f64::consts::PI - SMOOTH;
+        lost.beside = goes_on.then_some([before, after]);
+        Some(lost)
+    }
+
+    /// Where the runs `before` and `after` meet at `level` on `side`, from the point `from` of
+    /// their mitre on.
+    fn meet_at(before: Step, after: Step, from: Vec2, side: f64, level: f64) -> Option<Vec2> {
+        let toward = |s: Step| Step { left: side, ..s };
+        let (a, b) = (before.ways[0], after.ways[0]);
+        let at = if a.cross(b).abs() < NEARLY_IN_LINE && a.dot(b) > 0.0 {
+            let on = level - side * before.level(from);
+            Some(from + Self::shift(Some(before), Some(after), side)? * on)
+        } else {
+            both_at(&toward(before), &toward(after), level)
+                .first()
+                .copied()
+        };
+        at.filter(|p| p.is_finite())
+    }
+
+    /// Fixes the end the runs `p` and `q` share from the point `from` on where it leaves the line of
+    /// one of them that bends before the level `reach` on `side`. Both runs' cuts are left alone
+    /// then, since each asks this of both.
+    fn keep_on_lines(now: &mut [OffsetRun], [p, q]: [usize; 2], from: Vec2, side: f64, reach: f64) {
+        let (Some(before), Some(after)) = (now.get(p).copied(), now.get(q).copied()) else {
+            return;
+        };
+        if !before.bends && !after.bends {
+            return;
+        }
+        let far = before
+            .last
+            .zip(after.first)
+            .and_then(|(a, b)| Self::meet_at(a, b, from, side, reach));
+        // (it moves straight from the one point to the other)
+        let stays = |run: &OffsetRun, end: usize| {
+            far.is_some_and(|far| run.stays_on_line(end, from) && run.stays_on_line(end, far))
+        };
+        if let Some(run) = now.get_mut(p) {
+            run.fixed[1] |= !stays(&before, 1);
+        }
+        if let Some(run) = now.get_mut(q) {
+            run.fixed[0] |= !stays(&after, 0);
+        }
+    }
+
+    /// The losses at this end of the run on `side` before the level `inner`: where each starts to
+    /// count and the run it meets from there on. Empty where the run itself is lost but no run
+    /// beside this end of it was before; `None` where nothing changes ([`LostRuns`]). The cuts
+    /// go on to the level `reach`.
+    fn losses(&self, side: f64, inner: f64, reach: f64) -> Option<Vec<(Vec2, usize)>> {
+        let mut runs = self.runs.clone();
+        for (p, run) in self.runs.iter().enumerate() {
+            if let Some(q) = run.beside[1] {
+                Self::keep_on_lines(&mut runs, [p, q], run.passes[1].0, side, reach);
+            }
+        }
+        let mut due = BTreeSet::new();
+        let mut level = 0.0_f64;
+        let mut changes: Vec<(Vec2, usize)> = Vec::new();
+        let mut moved: Vec<usize> = (0..runs.len()).collect();
+        loop {
+            for i in moved {
+                let next = Self::loss(&runs, i, side).map(|l| l.level.max(level).to_bits());
+                let Some(run) = runs.get_mut(i) else { continue };
+                if let Some(old) = run.due {
+                    due.remove(&(old, i));
+                }
+                run.due = next;
+                due.extend(next.map(|bits| (bits, i)));
+            }
+            // (the bits of positive numbers are in the numbers' order)
+            let Some((bits, i)) = due.pop_first() else {
+                break;
+            };
+            level = f64::from_bits(bits);
+            if inner <= level {
+                break;
+            }
+            let lost = Self::lost_together(&runs, i, side)?;
+            for j in &lost.runs {
+                let run = runs.get_mut(*j)?;
+                if let Some(old) = run.due.take() {
+                    due.remove(&(old, *j));
+                }
+                match lost.beside {
+                    Some([p, _]) => run.into = Some(p),
+                    None => run.fixed = [true; 2],
+                }
+            }
+            let Some([p, q]) = lost.beside else {
+                moved = Vec::new();
+                continue;
+            };
+            let before = runs.get_mut(p)?;
+            before.beside[1] = Some(q);
+            before.passes[1] = (lost.meeting, level);
+            before.opposite |= lost.opposite;
+            let after = runs.get_mut(q)?;
+            after.beside[0] = Some(p);
+            after.passes[0] = (lost.meeting, level);
+            Self::keep_on_lines(&mut runs, [p, q], lost.meeting, side, reach);
+            let met = match self.side {
+                CornerSide::Before => (p == self.kept).then_some(q),
+                CornerSide::After => (q == self.kept).then_some(p),
+            };
+            if let Some(met) = met {
+                match changes.last_mut() {
+                    // Two losses in one place are one.
+                    Some((at, run)) if at.dist(lost.meeting) <= FLAT => *run = met,
+                    _ => changes.push((lost.meeting, met)),
+                }
+            }
+            moved = vec![p, q];
+        }
+        // The two runs that last on either side of this corner and of all that was lost there.
+        let mut before = match self.side {
+            CornerSide::Before => self.kept,
+            CornerSide::After => self.past,
+        };
+        while let Some(into) = runs.get(before)?.into {
+            before = into;
+        }
+        let before = runs.get(before)?;
+        let after = runs.get(before.beside[1]?)?;
+        (before.opposite && !before.fixed[1] && !after.fixed[0]).then_some(changes)
+    }
+
+    /// Where the run ends at `level` on `side` where it meets the run `other`, from the point
+    /// `from` of their mitre on.
+    fn mitre_at(&self, other: usize, from: Vec2, side: f64, level: f64) -> Option<Vec2> {
+        let other = self.runs.get(other)?;
+        let (before, after) = match self.side {
+            CornerSide::Before => (self.line, other.first?),
+            CornerSide::After => (other.last?, self.line),
+        };
+        Self::meet_at(before, after, from, side, level)
+    }
+
+    /// The two sides of the path, 1 for the left and -1 for the right, each with how far `section`
+    /// reaches there and how far the cuts do.
+    fn reaches(section: &SectionReach) -> impl Iterator<Item = (f64, f64, f64)> {
         let SectionReach {
             inner,
             outer,
             up,
             down,
         } = *section;
-        if ![inner, outer, up, down].iter().all(|x| x.is_finite())
-            || inner <= self.level
-            || !self.outer_runs_last(self.level)
-            || !self.outer_runs_last(inner)
-        {
-            return None;
-        }
-        let [first, middle, last] = self.sides;
-        let reach = inner + 0.05 * (inner + outer.max(0.0)) + 1e-3;
-        let old = match side {
-            CornerSide::Before => both_at(&first, &middle, reach),
-            CornerSide::After => both_at(&middle, &last, reach),
-        };
-        let old = *old.first()?;
-        let new = *both_at(&first, &last, reach).first()?;
-        if !old.is_finite() || !new.is_finite() {
-            return None;
-        }
+        let finite = [inner, outer, up, down].iter().all(|x| x.is_finite());
+        [(1.0, inner, outer), (-1.0, outer, inner)]
+            .into_iter()
+            .filter(move |(_, inner, _)| finite && *inner > 0.0)
+            .map(|(side, inner, outer)| {
+                let spare = 0.05 * (inner + outer.max(0.0)) + 1e-3;
+                (side, inner, inner + spare)
+            })
+    }
+
+    /// The changes to the cutter on the plane halving the corner, to be made in this order: past
+    /// each loss the run's end goes on along the plane it shares with the run it meets then.
+    /// They change the cutter rather than the body, so the profile still decides where material
+    /// lies. Empty where that plane holds for the whole section, and where the cut is not known.
+    #[must_use]
+    pub fn adjustments(&self, section: &SectionReach) -> Vec<MitreAdjustment> {
+        Self::reaches(section)
+            .filter_map(|(side, inner, reach)| {
+                let changes = self.losses(side, inner, reach)?;
+                let mut old = self.mitre_at(self.past, self.corner, side, reach)?;
+                let mut out = Vec::new();
+                for (meeting, other) in changes {
+                    let new = self.mitre_at(other, meeting, side, reach)?;
+                    // (what was lost may have turned the path by nothing on the whole)
+                    if old.dist(new) > FLAT {
+                        out.push(self.adjustment([meeting, old, new], section));
+                    }
+                    old = new;
+                }
+                Some(out)
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The change from the plane through `meeting` and `old` to the one through `meeting` and
+    /// `new`.
+    fn adjustment(&self, triangle: [Vec2; 3], section: &SectionReach) -> MitreAdjustment {
+        let [_, old, new] = triangle;
+        let (up, down) = (section.up, section.down);
         let axis = self.axis();
         let pad = 0.05 * (up + down).max(0.0) + 1e-3;
         let prism = MitreCut {
@@ -753,19 +1120,46 @@ impl CollapsedMitre {
                 origin: self.frame.origin - axis * (down + pad),
                 ..self.frame
             },
-            outline: Loop2::polygon(&[self.meeting, old, new]).ccw(),
+            outline: Loop2::polygon(&triangle).ccw(),
             direction: axis,
             height: up + down + 2.0 * pad,
             near_plane: false,
         };
-        let extends = match side {
-            CornerSide::Before => (new - old).dot(first.ways[0]) > 0.0,
-            CornerSide::After => (new - old).dot(last.ways[0]) < 0.0,
+        let on = (new - old).dot(self.line.ways[0]);
+        let extends = match self.side {
+            CornerSide::Before => on > 0.0,
+            CornerSide::After => on < 0.0,
         };
-        Some(if extends {
+        if extends {
             MitreAdjustment::Remove(prism)
         } else {
             MitreAdjustment::Add(prism)
+        }
+    }
+
+    /// Whether this end of the run comes past the point `at` of the run at some level of `section`,
+    /// beside losses that change a cut here: a run swept in two parts from such a point would keep
+    /// material there that belongs to neither side of it.
+    #[must_use]
+    pub fn passes(&self, at: Vec3, section: &SectionReach) -> bool {
+        let at = self.frame.to_local(at);
+        Self::reaches(section).any(|(side, inner, reach)| {
+            let Some(changes) = self.losses(side, inner, reach) else {
+                return false;
+            };
+            // It moves straight from each loss to the next.
+            let (from, last) = changes.last().copied().unwrap_or((self.corner, self.past));
+            changes
+                .iter()
+                .map(|(meeting, _)| *meeting)
+                .chain(self.mitre_at(last, from, side, inner))
+                .any(|p| {
+                    let on = (p - at).dot(self.line.ways[0]);
+                    match self.side {
+                        CornerSide::Before => on < -FLAT,
+                        CornerSide::After => on > FLAT,
+                    }
+                })
         })
     }
 }
@@ -1147,6 +1541,34 @@ impl PathCorner {
     }
 }
 
+/// `spans`, which follow each other, as the one line they are drawn along; `None` where one of them
+/// is no line, leaves that line or runs back on it.
+#[must_use]
+pub fn one_line(spans: &[PathSpan]) -> Option<PathSpan> {
+    let (a, b) = (spans.first()?.start(), spans.last()?.end());
+    let along = (b - a).normalized()?;
+    let on_it = |span: &PathSpan| match *span {
+        PathSpan::Line { a: from, b: to } => {
+            along.cross(to - a).len() <= NO_LENGTH && along.dot(to - from) > 0.0
+        }
+        _ => false,
+    };
+    spans.iter().all(on_it).then_some(PathSpan::Line { a, b })
+}
+
+/// Whether `line` is a straight run through `at` that a path coming from `before` turns into at a
+/// corner: `false` where `at` lies beside it, or where `before` runs on into it (within 1e-3 rad).
+#[must_use]
+pub fn turns_into(before: &PathSpan, line: &PathSpan, at: Vec3) -> bool {
+    let PathSpan::Line { a, b } = *line else {
+        return false;
+    };
+    let (Some(along), Some((_, coming))) = ((b - a).normalized(), before.tangents()) else {
+        return false;
+    };
+    along.cross(at - a).len() <= NO_LENGTH && coming.dot(along) < crate::det::cos(1e-3)
+}
+
 /// `span` on the plane of `frame`, whose unit normal is `axis`; `None` where it is no line or arc
 /// in that plane.
 fn on_plane(span: &PathSpan, frame: &Plane, axis: Vec3) -> Option<Seg2> {
@@ -1340,32 +1762,69 @@ mod tests {
         assert!(c.cut(CornerSide::After, &reach(4.0, 1.0), 2.0).is_none());
     }
 
+    /// The path through `points`, one line for each run.
+    fn runs(points: &[[f64; 2]], mirror: f64) -> Vec<[PathSpan; 1]> {
+        let at = |p: [f64; 2]| [p[0], mirror * p[1]];
+        points
+            .iter()
+            .zip(points.iter().skip(1))
+            .map(|(a, b)| [line(at(*a), at(*b))])
+            .collect()
+    }
+
+    fn end_of(runs: &[[PathSpan; 1]], kept: usize, side: CornerSide) -> Option<LostRuns> {
+        let runs: Vec<&[PathSpan]> = runs.iter().map(<[_; 1]>::as_slice).collect();
+        LostRuns::new(&runs, false, kept, side)
+    }
+
+    /// The section reaching `inner` to the left of the path as it is not mirrored.
+    fn to_the_side(end: &LostRuns, mirror: f64, inner: f64) -> SectionReach {
+        if end.axis().z * mirror > 0.0 {
+            reach(inner, 0.0)
+        } else {
+            reach(0.0, inner)
+        }
+    }
+
+    /// How far to the side of run `i` of `points` a corner of a prism lies.
+    fn level_of(points: &[[f64; 2]], i: usize, mirror: f64, p: Vec3) -> f64 {
+        let (a, b) = (Vec2::from(points[i]), Vec2::from(points[i + 1]));
+        let n = (b - a).normalized().unwrap().perp();
+        n.dot(Vec2::new(p.x, mirror * p.y) - a)
+    }
+
     /// The path (0, 0), (40, 0), (40, 5), then 6 long at 45 degrees, then up. The second run
     /// goes at d1 = 5 / (2 - sqrt(2)) = 8.536 to the left. From there the third shortens at both
     /// ends by (sqrt(2) - 1) for each unit of d, so it goes at d1 + 3 / (sqrt(2) - 1) = 15.778.
-    /// Below that the outer runs' mitre holds; past it the first and the fourth run meet, which
-    /// this event doesn't describe.
+    /// Below that the outer runs' mitre holds; past it the first and the fourth run meet.
     #[test]
-    fn a_mitre_past_a_second_lost_run_is_left_alone() {
+    fn a_mitre_goes_on_past_a_second_lost_run() {
         let end = [40.0 + 18.0_f64.sqrt(), 5.0 + 18.0_f64.sqrt()];
+        let path = [
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 5.0],
+            end,
+            [end[0], end[1] + 30.0],
+        ];
         for mirror in [1.0, -1.0] {
-            let at = |p: [f64; 2]| [p[0], mirror * p[1]];
-            let path = [
-                line([0.0, 0.0], [40.0, 0.0]),
-                line([40.0, 0.0], at([40.0, 5.0])),
-                line(at([40.0, 5.0]), at(end)),
-            ];
-            let up = line(at(end), at([end[0], end[1] + 30.0]));
-            let c = CollapsedMitre::new(path.each_ref(), [None, Some(&up)])
-                .unwrap_or_else(|| panic!("mirror {mirror}: no event"));
-            for side in [CornerSide::Before, CornerSide::After] {
-                for (inner, holds) in [(8.0, false), (12.0, true), (15.7, true), (15.8, false)] {
-                    assert_eq!(
-                        c.adjustment(side, &reach(inner, 1.0)).is_some(),
-                        holds,
-                        "mirror {mirror}, {side:?}, inner {inner}"
-                    );
-                }
+            let runs = runs(&path, mirror);
+            for (kept, side, counts) in [
+                (0, CornerSide::Before, [0, 1, 1, 2]),
+                (2, CornerSide::After, [0, 1, 1, 1]),
+                (3, CornerSide::After, [0, 0, 0, 1]),
+                (1, CornerSide::Before, [0; 4]),
+                (2, CornerSide::Before, [0; 4]),
+            ] {
+                let c = end_of(&runs, kept, side).unwrap();
+                let got = [8.0, 12.0, 15.7, 15.8]
+                    .map(|inner| c.adjustments(&to_the_side(&c, mirror, inner)).len());
+                assert_eq!(got, counts, "mirror {mirror}, run {kept}, {side:?}");
+                // To the other side of the path no run is lost.
+                assert!(
+                    c.adjustments(&to_the_side(&c, -mirror, 30.0)).is_empty(),
+                    "mirror {mirror}, run {kept}, {side:?}"
+                );
             }
         }
     }
@@ -1375,51 +1834,413 @@ mod tests {
         // Offset corners: (40-d,d), (40-d,5+(sqrt(2)-1)*d).
         // They meet at d=5/(2-sqrt(2)). Beyond that event the outer lines
         // y=d and y=x-35+sqrt(2)*d meet at (35+(1-sqrt(2))*d,d).
-        let root = 2.0_f64.sqrt();
+        let level = 5.0 / (2.0 - 2.0_f64.sqrt());
+        let path = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0]];
         for mirror in [1.0, -1.0] {
-            let path = [
-                line([0.0, 0.0], [40.0, 0.0]),
-                line([40.0, 0.0], [40.0, mirror * 5.0]),
-                line([40.0, mirror * 5.0], [70.0, mirror * 35.0]),
-            ];
-            let c = CollapsedMitre::new(path.each_ref(), [None; 2])
-                .unwrap_or_else(|| panic!("mirror {mirror}: no event"));
-            assert!((c.level - 5.0 / (2.0 - root)).abs() < 1e-12, "{mirror}");
-            for side in [CornerSide::Before, CornerSide::After] {
+            let runs = runs(&path, mirror);
+            for (kept, side) in [(0, CornerSide::Before), (2, CornerSide::After)] {
+                let c = end_of(&runs, kept, side).unwrap();
                 assert!(
-                    c.adjustment(side, &reach(8.0, 0.0)).is_none(),
+                    c.adjustments(&to_the_side(&c, mirror, 8.0)).is_empty(),
                     "{mirror}: {side:?}"
                 );
-                let change = c
-                    .adjustment(side, &reach(20.0, 0.0))
-                    .unwrap_or_else(|| panic!("mirror {mirror}, side {side:?}: no adjustment"));
-                let ((CornerSide::Before, MitreAdjustment::Remove(relief))
-                | (CornerSide::After, MitreAdjustment::Add(relief))) = (side, change)
+                let changes = c.adjustments(&to_the_side(&c, mirror, 20.0));
+                let ((CornerSide::Before, [MitreAdjustment::Remove(relief)])
+                | (CornerSide::After, [MitreAdjustment::Add(relief)])) = (side, changes.as_slice())
                 else {
-                    panic!("mirror {mirror}, side {side:?}: wrong cutter change")
+                    panic!("mirror {mirror}, side {side:?}: wrong cutter change {changes:?}")
                 };
                 // Its two rays share the exact event point. The third vertex is on
                 // the virtual bisector, n0.p = n2.(p-c), not the vanished line.
-                let [first, _, last] = c.sides;
-                let vertices: Vec<Vec2> = relief.outline.segs.iter().map(Seg2::start).collect();
+                let levels = |p: Vec3| [0, 1, 2].map(|i| level_of(&path, i, mirror, p));
+                let vertices: Vec<[f64; 3]> = relief
+                    .outline
+                    .segs
+                    .iter()
+                    .map(|s| levels(relief.plane.to_world(s.start())))
+                    .collect();
                 assert!(
-                    vertices.iter().any(|p| p.dist(c.meeting) < 1e-12),
+                    vertices
+                        .iter()
+                        .any(|l| l.iter().all(|l| (l - level).abs() < 1e-12)),
                     "{mirror}: {side:?}"
                 );
                 assert!(
-                    vertices.iter().any(|p| {
-                        (first.level(*p) - last.level(*p)).abs() < 1e-12 && first.level(*p) > 20.0
-                    }),
+                    vertices
+                        .iter()
+                        .any(|[first, _, last]| (first - last).abs() < 1e-12 && *first > 20.0),
                     "{mirror}: {side:?}"
                 );
             }
         }
-        let same_turn = [
-            line([0.0, 0.0], [40.0, 0.0]),
-            line([40.0, 0.0], [40.0, 5.0]),
-            line([40.0, 5.0], [10.0, 35.0]),
+        // Three runs that turn one way cover each other where the middle one is gone.
+        let same_turn = runs(&[[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [10.0, 35.0]], 1.0);
+        let c = end_of(&same_turn, 0, CornerSide::Before).unwrap();
+        assert!(c.adjustments(&reach(20.0, 0.0)).is_empty());
+    }
+
+    /// Paths that lose the three runs between their first and their last one, in each order the
+    /// three can go in. A run's length at the level `d` falls by tan(a/2) + tan(b/2) for each unit
+    /// of `d`, `a` and `b` the turns at its ends then, and the corner left by a lost run turns by
+    /// the sum of its two; the levels below follow from that by hand, one loss after another.
+    ///
+    /// Each end of each run is then cut on one plane after another. A change to its cutter starts
+    /// at a point that lies at the level of the loss from three runs: its own, the lost one and
+    /// the one it meets from there on. The change's other two corners lie past the section, one as
+    /// far from the run as from the lost one and one as far as from the next.
+    #[test]
+    fn each_end_goes_from_plane_to_plane_as_three_runs_are_lost() {
+        type Row = ([[f64; 2]; 6], [usize; 3], [f64; 3]);
+        #[rustfmt::skip]
+        let rows: [Row; 6] = [
+            ([[0.0, 0.0], [30.0, 0.0], [33.0, -1.0], [31.0, 3.0], [31.0, 9.0], [42.0, 40.0]], [1, 2, 3], [1.404249, 2.427051, 10.871676]),
+            ([[0.0, 0.0], [30.0, 0.0], [29.0, -4.0], [35.0, 1.0], [36.0, 1.0], [54.0, 35.0]], [1, 3, 2], [2.313087, 4.166120, 6.959871]),
+            ([[0.0, 0.0], [30.0, 0.0], [36.0, 3.0], [34.0, 5.0], [35.0, 8.0], [40.0, 39.0]], [2, 1, 3], [3.676185, 4.814061, 10.516540]),
+            ([[0.0, 0.0], [30.0, 0.0], [35.0, 2.0], [39.0, 1.0], [37.0, 6.0], [52.0, 36.0]], [2, 3, 1], [2.525791, 5.392889, 9.401775]),
+            ([[0.0, 0.0], [30.0, 0.0], [32.0, 1.0], [35.0, 3.0], [36.0, 3.0], [42.0, 39.0]], [3, 1, 2], [1.837048, 7.495391, 9.185242]),
+            ([[0.0, 0.0], [30.0, 0.0], [33.0, -2.0], [34.0, -6.0], [39.0, -9.0], [45.0, 21.0]], [3, 2, 1], [3.180718, 4.174516, 9.620699]),
         ];
-        assert!(CollapsedMitre::new(same_turn.each_ref(), [None; 2]).is_none());
+        let mut wrong = Vec::new();
+        for (path, order, levels) in &rows {
+            for mirror in [1.0, -1.0] {
+                let runs = runs(path, mirror);
+                for (kept, side) in (0..5).flat_map(|i| {
+                    [(i, CornerSide::Before), (i, CornerSide::After)]
+                        .into_iter()
+                        .filter(move |(i, side)| {
+                            (*i, *side) != (0, CornerSide::After)
+                                && (*i, *side) != (4, CornerSide::Before)
+                        })
+                }) {
+                    // The runs this end meets one after another, each till it is lost.
+                    let step = |i: usize, left: &[usize]| {
+                        if side == CornerSide::Before {
+                            left.iter().copied().find(|j| *j > i)
+                        } else {
+                            left.iter().copied().rev().find(|j| *j < i)
+                        }
+                    };
+                    let mut left: Vec<usize> = (0..5).collect();
+                    let mut want = Vec::new();
+                    for (lost, level) in order.iter().zip(levels) {
+                        let old = step(kept, &left);
+                        left.retain(|i| i != lost);
+                        if kept == *lost {
+                            break;
+                        }
+                        if old == Some(*lost) {
+                            want.push((*level, *lost, step(kept, &left).unwrap()));
+                        }
+                    }
+                    let c = end_of(&runs, kept, side).unwrap();
+                    let got = c.adjustments(&to_the_side(&c, mirror, 12.0));
+                    let mut right = got.len() == want.len();
+                    for (change, (level, old, new)) in got.iter().zip(&want) {
+                        let (MitreAdjustment::Remove(prism) | MitreAdjustment::Add(prism)) = change;
+                        let corners: Vec<[f64; 3]> = prism
+                            .outline
+                            .segs
+                            .iter()
+                            .map(|s| prism.plane.to_world(s.start()))
+                            .map(|p| [kept, *old, *new].map(|i| level_of(path, i, mirror, p)))
+                            .collect();
+                        let past = 12.0 + 0.6 + 1e-3;
+                        let is = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                        right &= corners.len() == 3
+                            && corners.iter().any(|c| c.iter().all(|l| is(*l, *level)))
+                            && corners.iter().any(|c| is(c[0], past) && is(c[1], past))
+                            && corners.iter().any(|c| is(c[0], past) && is(c[2], past));
+                    }
+                    if !right {
+                        wrong.push(format!(
+                            "{path:?}, mirror {mirror}, run {kept}, {side:?}: want {want:?}, got {got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Runs whose lines all pass 6 to the right of the origin are all lost there at the level 6,
+    /// each of them `6 (tan(a/2) + tan(b/2))` long between its turns `a` and `b`. The two long
+    /// runs beside them then go on together from the origin, on the plane halving the angle
+    /// between them: they may be in line, or turn away from the side.
+    ///
+    /// Past the spot the run ends on that plane, so `h` further out it is `h tan(w/2)` shorter, `w`
+    /// the turn on the whole, where its own corner of the turn `t` made it `h tan(t/2)` shorter.
+    /// The change is the triangle between the two: `h^2 |tan(w/2) - tan(t/2)| / 2`. For 0, -50, 50
+    /// and 0 degrees, `h` = 4.501, it adds 4.501^2 tan(25) / 2 = 4.7235, all of what lies behind
+    /// the plane x = 0 there.
+    ///
+    /// Any two turns beside each other here go toward the side together, else the run between them
+    /// had no length. So three runs, between four turns, never leave the path in line on the whole;
+    /// two and four can.
+    #[test]
+    fn runs_lost_in_one_place_are_lost_together() {
+        let spot = 6.0_f64;
+        let inner = 10.0_f64;
+        let past = inner * 1.05 + 1e-3;
+        // The headings of the runs, degrees.
+        let rows: [&[f64]; 6] = [
+            &[0.0, -50.0, 50.0, 0.0],
+            &[17.0, -33.0, 67.0, 17.0],
+            &[15.0, -50.0, 50.0, -15.0],
+            &[-15.0, -50.0, 50.0, 15.0],
+            &[0.0, -60.0, 20.0, -30.0, 30.0],
+            &[0.0, -60.0, 20.0, -30.0, 40.0, 0.0],
+        ];
+        let mut wrong = Vec::new();
+        for headings in rows {
+            let ways: Vec<Vec2> = headings
+                .iter()
+                .map(|h| Vec2::from_angle(h.to_radians()))
+                .collect();
+            let last = ways.len() - 1;
+            let mut path: Vec<Vec2> = ways
+                .iter()
+                .zip(ways.iter().skip(1))
+                .map(|(a, b)| (a.perp() + b.perp()) * (-spot / (1.0 + a.dot(*b))))
+                .collect();
+            path.insert(0, path[0] - ways[0] * 30.0);
+            path.push(path[last] + ways[last] * 30.0);
+            let path: Vec<[f64; 2]> = path.into_iter().map(<[f64; 2]>::from).collect();
+            let turned = headings[last] - headings[0];
+            let halving = ways[0].perp() + ways[last].perp();
+            for mirror in [1.0, -1.0] {
+                let runs = runs(&path, mirror);
+                for (kept, side, beside, other, turn) in [
+                    (0, CornerSide::Before, 1, last, headings[1] - headings[0]),
+                    (
+                        last,
+                        CornerSide::After,
+                        last - 1,
+                        0,
+                        headings[last] - headings[last - 1],
+                    ),
+                ] {
+                    let c = end_of(&runs, kept, side).unwrap();
+                    let before = c.adjustments(&to_the_side(&c, mirror, 5.9));
+                    let got = c.adjustments(&to_the_side(&c, mirror, inner));
+                    // The run ends sooner from there on where the path turns more on the whole
+                    // than at its own corner.
+                    let prism = match got.as_slice() {
+                        [MitreAdjustment::Add(prism)] if turned > turn => prism,
+                        [MitreAdjustment::Remove(prism)] if turned < turn => prism,
+                        _ => {
+                            wrong.push(format!("{headings:?}, {mirror}, {side:?}: {got:?}"));
+                            continue;
+                        }
+                    };
+                    let corners: Vec<Vec3> = prism
+                        .outline
+                        .segs
+                        .iter()
+                        .map(|s| prism.plane.to_world(s.start()))
+                        .collect();
+                    let out =
+                        |i: usize, p: Vec3| (level_of(&path, i, mirror, p) - past).abs() < 1e-9;
+                    let halves = |p: Vec3| halving.cross(Vec2::new(p.x, mirror * p.y)).abs() < 1e-9;
+                    let old = |p: &Vec3| out(kept, *p) && out(beside, *p);
+                    let new = |p: &Vec3| out(kept, *p) && out(other, *p) && halves(*p);
+                    let bend = |turn: f64| crate::det::tan((0.5 * turn).to_radians());
+                    let beyond = past - spot;
+                    let area = 0.5 * beyond * beyond * (bend(turned) - bend(turn)).abs();
+                    // (the prism starts below the path's plane, by its pad)
+                    let right = before.is_empty()
+                        && corners.len() == 3
+                        && (prism.outline.signed_area() - area).abs() < 1e-9
+                        && corners.iter().any(|p| far(p.x, p.y) < 1e-9)
+                        && corners.iter().any(old)
+                        && corners.iter().any(new);
+                    if !right {
+                        wrong.push(format!(
+                            "{headings:?}, mirror {mirror}, {side:?}: {before:?}, then {got:?}"
+                        ));
+                    }
+                }
+                // Nothing is left of the ones between past the spot, so no cut of theirs changes.
+                for kept in 1..last {
+                    for side in [CornerSide::Before, CornerSide::After] {
+                        let c = end_of(&runs, kept, side).unwrap();
+                        let got = c.adjustments(&to_the_side(&c, mirror, inner));
+                        if !got.is_empty() {
+                            wrong.push(format!(
+                                "{headings:?}, mirror {mirror}, run {kept}, {side:?}: {got:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The V of the headings -50 and 50 above with its tip cut off by a level run at y = -8. That
+    /// run goes first, where it meets the V's tip: `-8 + d = -(6 - d) / cos(50)`, so at the level
+    /// 2.4011. The two sides of the V then meet each other and go at the origin, at the level 6,
+    /// where three runs are gone and the path turns by nothing on the whole. The outer runs are cut
+    /// as beside the whole V: the plane x = 0 in place of the one at 25 degrees to it.
+    #[test]
+    fn three_lost_runs_may_leave_the_path_in_line() {
+        let tilt = 50.0_f64.to_radians();
+        let top = 6.0 * crate::det::tan(0.5 * tilt);
+        let low = (6.0 / crate::det::cos(tilt) - 8.0) / crate::det::tan(tilt);
+        let path = [
+            [-top - 30.0, -6.0],
+            [-top, -6.0],
+            [-low, -8.0],
+            [low, -8.0],
+            [top, -6.0],
+            [top + 30.0, -6.0],
+        ];
+        for mirror in [1.0, -1.0] {
+            let runs = runs(&path, mirror);
+            for (kept, side) in [(0, CornerSide::Before), (4, CornerSide::After)] {
+                let c = end_of(&runs, kept, side).unwrap();
+                for inner in [2.3, 2.5, 5.9] {
+                    let got = c.adjustments(&to_the_side(&c, mirror, inner));
+                    assert!(got.is_empty(), "{mirror}, {side:?}, {inner}: {got:?}");
+                }
+                let got = c.adjustments(&to_the_side(&c, mirror, 10.0));
+                let [MitreAdjustment::Add(prism)] = got.as_slice() else {
+                    panic!("{mirror}, {side:?}: {got:?}")
+                };
+                // From the origin up to the reach, 10.501 from the outer runs' line.
+                let area = 0.5 * 4.501 * 4.501 * crate::det::tan(0.5 * tilt);
+                assert!((prism.outline.signed_area() - area).abs() < 1e-9);
+                for y in [0.0, 4.501] {
+                    let here = |s: &Seg2| {
+                        let p = prism.plane.to_world(s.start());
+                        far(p.x, mirror * p.y - y) < 1e-9
+                    };
+                    let any = prism.outline.segs.iter().any(here);
+                    assert!(any, "{mirror}, {side:?}: no corner at (0, {y}) in {got:?}");
+                }
+            }
+        }
+    }
+
+    /// Where a stretch of lost runs reaches a free end of the path, or one of the runs that would
+    /// be left beside it is not straight, the cut is left alone.
+    #[test]
+    fn lost_runs_beside_what_is_not_known_change_nothing() {
+        // The last run is sqrt(2) long and 0.414 longer for each unit of d while the second one is
+        // there, up to 8.536. From then on it is as much shorter: it goes at 20.485.
+        let short = runs(&[[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [41.0, 6.0]], 1.0);
+        let c = end_of(&short, 0, CornerSide::Before).unwrap();
+        assert_eq!(c.adjustments(&reach(20.0, 0.0)).len(), 1);
+        assert!(c.adjustments(&reach(21.0, 0.0)).is_empty());
+        // The last run bends on after sqrt(2). At the level d its start is (0.5858 d - 10) / sqrt(2)
+        // along it, 1.628 where the cuts end (d = 21.001): on the arc by then. So neither of the two
+        // runs that meet there is cut in another way.
+        let first = [line([0.0, 0.0], [40.0, 0.0])];
+        let middle = [line([40.0, 0.0], [40.0, 5.0])];
+        let bent = [
+            line([40.0, 5.0], [41.0, 6.0]),
+            arc([41.0, 6.0], [31.0, 16.0], 0.5),
+        ];
+        for (kept, side) in [(0, CornerSide::Before), (2, CornerSide::After)] {
+            let c = LostRuns::new(&[&first, &middle, &bent], false, kept, side).unwrap();
+            assert!(c.adjustments(&reach(20.0, 0.0)).is_empty(), "{side:?}");
+        }
+        // One that sets out on an arc has no line to meet the first run on.
+        let round = [arc([40.0, 5.0], [30.0, 15.0], 0.5)];
+        let c = LostRuns::new(&[&first, &middle, &round], false, 0, CornerSide::Before).unwrap();
+        assert!(c.adjustments(&reach(20.0, 0.0)).is_empty());
+    }
+
+    /// The path (0, 0), (40, 0), (40, 5), (70, 35) with its last run going on into an arc after
+    /// 21 sqrt(2), or the first one coming out of an arc at x = 10: the lost run's place is far from
+    /// both, so each end is cut as beside the straight run.
+    #[test]
+    fn a_run_that_bends_further_on_is_met_on_its_line() {
+        let first = [line([0.0, 0.0], [40.0, 0.0])];
+        let middle = [line([40.0, 0.0], [40.0, 5.0])];
+        let last = [line([40.0, 5.0], [70.0, 35.0])];
+        let out_of_arc = [
+            arc([0.0, 10.0], [10.0, 10.0], FRAC_PI_2),
+            line([10.0, 0.0], [40.0, 0.0]),
+        ];
+        let into_arc = [
+            line([40.0, 5.0], [61.0, 26.0]),
+            arc([61.0, 26.0], [51.0, 36.0], 0.5),
+        ];
+        let one = |runs: [&[PathSpan]; 3], kept: usize, side: CornerSide| {
+            let c = LostRuns::new(&runs, false, kept, side).unwrap();
+            assert!(c.adjustments(&reach(8.0, 0.0)).is_empty(), "{side:?}");
+            let mut got = c.adjustments(&reach(20.0, 0.0));
+            assert_eq!(got.len(), 1, "{side:?}: {got:?}");
+            let (extends, prism) = match got.remove(0) {
+                MitreAdjustment::Remove(prism) => (true, prism),
+                MitreAdjustment::Add(prism) => (false, prism),
+            };
+            let corners: Vec<Vec3> = prism
+                .outline
+                .segs
+                .iter()
+                .map(|s| prism.plane.to_world(s.start()))
+                .collect();
+            (extends, corners)
+        };
+        for (kept, side) in [(0, CornerSide::Before), (2, CornerSide::After)] {
+            let (extends, corners) = one([&first, &middle, &last], kept, side);
+            for runs in [
+                [&first[..], &middle[..], &into_arc[..]],
+                [&out_of_arc[..], &middle[..], &last[..]],
+                [&out_of_arc[..], &middle[..], &into_arc[..]],
+            ] {
+                let (also, found) = one(runs, kept, side);
+                assert_eq!(also, extends, "{side:?}");
+                assert_eq!(found.len(), corners.len(), "{side:?}");
+                for p in &corners {
+                    let near = found.iter().any(|q| q.dist(*p) < 1e-9);
+                    assert!(near, "{side:?}: no {p:?} in {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_turns_into_a_line_at_a_corner_only() {
+        let (run, at_it) = (line([0.0, 0.0], [10.0, 0.0]), at(4.0, 0.0));
+        assert!(turns_into(&line([0.0, 5.0], [0.0, 0.0]), &run, at_it));
+        // On along the run, and a hair out of line with it.
+        assert!(!turns_into(&line([-5.0, 0.0], [0.0, 0.0]), &run, at_it));
+        assert!(!turns_into(&line([-5.0, 1e-3], [0.0, 0.0]), &run, at_it));
+        // Beside the run, and no line at all.
+        assert!(!turns_into(
+            &line([0.0, 5.0], [0.0, 0.0]),
+            &run,
+            at(4.0, 0.1)
+        ));
+        assert!(!turns_into(&run, &arc([0.0, 0.0], [0.0, 5.0], 1.0), at_it));
+    }
+
+    #[test]
+    fn lines_drawn_one_after_another_are_one_line() {
+        let (a, b, c) = ([1.0, 2.0], [4.0, 6.0], [7.0, 10.0]);
+        assert_eq!(one_line(&[line(a, b), line(b, c)]), Some(line(a, c)));
+        assert_eq!(one_line(&[line(a, b)]), Some(line(a, b)));
+        assert_eq!(one_line(&[line(a, b), line(b, [7.0, 10.001])]), None);
+        // Back on itself, or not a line at all.
+        assert_eq!(one_line(&[line(a, c), line(c, b)]), None);
+        assert_eq!(one_line(&[arc(a, b, 1.0)]), None);
+        assert_eq!(one_line(&[]), None);
+    }
+
+    /// The second run, x = 40 from y = 0 to 5, starts at y = d on the left at the level d, so its
+    /// start comes past its middle from d = 2.5 on. Nothing is asked for while no run is lost.
+    #[test]
+    fn an_end_says_where_it_passes_a_point_of_its_run() {
+        let path = runs(&[[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0]], 1.0);
+        let c = end_of(&path, 1, CornerSide::After).unwrap();
+        assert!(c.passes(at(40.0, 2.5), &reach(20.0, 0.0)));
+        assert!(!c.passes(at(40.0, 2.5), &reach(8.0, 0.0)));
+        // The first run ends at x = 40 - 8.536 there, and at 35 - 0.414 d from then on.
+        let c = end_of(&path, 0, CornerSide::Before).unwrap();
+        assert!(c.passes(at(30.0, 0.0), &reach(20.0, 0.0)));
+        assert!(!c.passes(at(20.0, 0.0), &reach(20.0, 0.0)));
     }
 
     #[test]

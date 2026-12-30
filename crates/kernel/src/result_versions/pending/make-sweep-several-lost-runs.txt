@@ -1,0 +1,1 @@
+make: a sweep's runs meet directly past two or more neighbouring runs its profile outruns, and a closed path may start partway along one (#45145)
