@@ -57386,3 +57386,77 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// SolidCraft #4499: a post on a wall, chamfered below but for a thin ledge, with a notch that cuts
+/// the ledge in two. The upright's round goes on over the post's rounded top and ends below on the
+/// ledge, continued under it into the chamfer. Only the half of the ledge it ends on is laid open:
+/// the other lies in the same plane, and the round never comes to it.
+#[test]
+fn an_upright_that_ends_on_a_notched_ledge_is_rounded() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (long, deep, high, top) = (30.0, 11.0, 20.0, 1.0);
+    // the ledge's depth, the notch's sides along it and the round's radius
+    let cases = [
+        (0.01, [12.0, 18.0], 0.05),
+        (0.01, [12.0, 18.0], 0.5),
+        (0.1, [12.0, 18.0], 0.2),
+        (0.1, [12.0, 18.0], 0.5),
+        (0.1, [4.0, 27.0], 0.5),
+        (0.4, [2.0, 9.0], 0.8),
+    ];
+    for (ledge, notch, r) in cases {
+        let wall = make_box([0.0, 8.0, -20.0], [long, 3.0, 40.0]).unwrap();
+        let post = make_box([0.0; 3], [long, 8.0, high]).unwrap();
+        let b = boolean(wall, post, BooleanOp::Union).unwrap().unwrap();
+        let under = edge_at(&b, [0.5 * long, 8.0, 0.0]);
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[under],
+            &[8.0 - ledge],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let tool = make_box([notch[0], -1.0, -10.0], [notch[1] - notch[0], 4.0, 14.0]).unwrap();
+        let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let front = edge_at(&b, [0.5 * long, 0.0, high]);
+        blend(&b, Blend::Round, &[front], &[top], &[], Corners::Filled).unwrap();
+        let before = volume(&b);
+        // what a square corner's round takes off per length: along the upright and the top's side,
+        // and round the arc between them, about whose centre its centroid runs (Pappus)
+        let taken = (1.0 - PI / 4.0) * r * r;
+        let centroid = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        let along = taken * ((high - top) + (deep - top) + 0.5 * PI * (top - centroid));
+        // and under the ledge, where the round runs on down to the chamfer (45 degrees, so as far
+        // down as it is past the ledge): the round's section times that depth, integrated over
+        // what of the round is wider than the ledge
+        let past: f64 = r - ledge;
+        let left = (r * r - past * past).sqrt();
+        let under_it = 0.5 * r * past * past
+            - 0.5 * past * (past * left + r * r * (past / r).asin())
+            + (r.powi(3) - left.powi(3)) / 3.0;
+        let want = along + under_it;
+        for x in [0.0, long] {
+            let case = format!("ledge {ledge}, notch {notch:?}, radius {r}, at x = {x}");
+            let b = b.copy().unwrap();
+            let arc = top - top * 0.5_f64.sqrt();
+            let chain = [
+                edge_at(&b, [x, 0.0, 0.5 * high]),
+                edge_at(&b, [x, arc, high - arc]),
+                edge_at(&b, [x, 0.5 * deep, high]),
+            ];
+            blend(&b, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let took = before - volume(&b);
+            assert!(
+                (took - want).abs() < 1e-6 * want,
+                "{case}: {took}, want {want}"
+            );
+        }
+    }
+}

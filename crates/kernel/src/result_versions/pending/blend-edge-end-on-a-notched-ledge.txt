@@ -1,0 +1,1 @@
+blend: a constant fillet on an edge that ends on a narrow ledge which a notch parts in two builds, where it was refused (#4499)
