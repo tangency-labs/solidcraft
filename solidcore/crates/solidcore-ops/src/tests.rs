@@ -252,6 +252,82 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     );
 }
 
+/// tangency-labs/solidcraft#42935: a body whose trim runs along its edge at another speed is
+/// written out with a trim that runs with it, and the record's own check accepts it.
+///
+/// A box's trim is the straight line from `a` to `b` in its face's plane, L mm long. It is written
+/// again as the quadratic of `a`, a middle point `d / (L / 2)` of the way past the line's middle,
+/// and `b`: the same line, but its middle control point carries the weight 2 s (1 - s), 1/2 at the
+/// middle, so the trim's middle lies `d` from the edge's, and its ends on the edge's. Within the
+/// edge's tolerance it stays as it is, three control points and all; past it, it is fitted again.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own trim, not ops computing geometry
+fn a_trim_that_slipped_along_its_edge_is_written_out_running_with_it() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::topology::brep::create_missing_uv_trim_curves;
+    use solidcore::Vec3;
+    use solidcore_record::brep::{Curve2, Loop};
+    all_fixes();
+    let k = solidcore::Kernel::default();
+    let written = |slip: f64| {
+        let body = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let mut brep = body.into_inner();
+        create_missing_uv_trim_curves(&k, &mut brep).unwrap();
+        let (eu, trim) = brep
+            .edgeuses()
+            .iter()
+            .find_map(|(id, eu)| Some((id, eu.uv_trim_curve.as_ref()?.clone())))
+            .unwrap();
+        let ivl = trim.natural_interval();
+        let a = trim.evaluate_point(&k, ivl.min()).unwrap();
+        let b = trim.evaluate_point(&k, ivl.max()).unwrap();
+        let (a, b) = (Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0));
+        let along = b - a;
+        // (a box's planes have unit axes, so a length in (u, v) is one in mm)
+        let middle = a + along * (0.5 + 2.0 * slip / along.length());
+        let mut slipped = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[a, middle, b],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[ivl.min(), ivl.max()],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        slipped.convert_to_2d().unwrap();
+        brep.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(Curve::from(slipped));
+        let (record, _) = Body::new(brep).to_record().unwrap();
+        // the uses that still have a trim of three control points
+        let kept = record
+            .faces
+            .iter()
+            .flat_map(|f| &f.loops)
+            .filter_map(|l| match l {
+                Loop::Edges { edges } => Some(edges),
+                Loop::Vertex { .. } => None,
+            })
+            .flatten()
+            .filter(|u| matches!(&*u.pcurve, Curve2::Spline { points, .. } if points.len() == 3))
+            .count();
+        (record, kept)
+    };
+    let tolerance = written(0.0).0.edges[0].tolerance;
+    let mut wrong = Vec::new();
+    for share in [0.0, 0.5, 0.99, 1.01, 2.0, 50.0] {
+        let (record, kept) = written(share * tolerance);
+        let checked = crate::record_check::agreement(&record);
+        if checked.is_err() || kept != usize::from(share < 1.0) {
+            wrong.push(format!("{share} of {tolerance}: {kept} kept, {checked:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A 10 x 20 x 30 box's record whose first face's first use has its pcurve moved off its edge by
 /// `bulge` s (1 - s)^2 mm, `s` running from 0 to 1 along the edge: the face is a plane and the edge
 /// a line, so the use's pcurve is a straight line in (u, v), and it is written again as the cubic

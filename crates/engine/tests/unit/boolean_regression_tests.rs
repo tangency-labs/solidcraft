@@ -11002,3 +11002,126 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// #42935: two parts turned from one profile, the spline edge of the second `d` further out, and
+/// the second cut off at x = 250, where no control point lies; then the first is cut out of it. A
+/// trim of the thin shell that is left ran along its edge at another speed: the shell was right,
+/// and Check Body said it was wrong, without a word from the cut.
+///
+/// The volume, worked out by hand. In the unscaled profile a point of the spline edge is
+/// r = y + 100 from the axis, and the spline is the uniform clamped cubic of its eight points. On
+/// its parts j + u, 0 <= u <= 1,
+///
+///   x = 180u - 90u^2 + 25u^3,        r = 300 + 120u - 225u^2 + 205/2 u^3,
+///   x = 115 + 75u - 15u^2 + 5u^3,    r = 595/2 - 45/2 u + 165/2 u^2 - 275/6 u^3,
+///   x = 180 + 60u,                   r = 935/3 + 5u - 55u^2 + 115/3 u^3,
+///   x = 240 + 60u + 5/2 u^3,         r = 300 + 10u + 60u^2 - 125/3 u^3.
+///
+/// The integrals of r dx over the first three are 143215/4, 58880/3 and 18325, together
+/// 885065/12. The fourth reaches x = 250 at the one root s of s^3 + 24s = 4, and adds
+/// 18000s + 300s^2 + 1950s^3 - 2425/4 s^4 + 90s^5 - 625/12 s^6. With I their sum, about 76768.812,
+/// the shell between r and r + d is
+///
+///   pi * integral of ((r + d)^2 - r^2) dx = pi (2 d I + 250 d^2),
+///
+/// 9.64705 mm^3 at d = 0.00002. A profile `f` times as large has f^2 I and 250 f in their place.
+///
+/// Whether a row has to build is what the issue saw at 400 mm. A row it did not see may be refused,
+/// but no row may give a body that Check Body calls wrong, or one of another size.
+#[test]
+fn close_turned_parts_cut_off_between_two_points_leave_a_sound_shell() {
+    use std::f64::consts::PI;
+    const POINTS: [[f64; 2]; 8] =
+        [[0.0, 200.0], [60.0, 240.0], [120.0, 170.0], [180.0, 230.0], [240.0, 180.0], [300.0, 250.0], [350.0, 210.0], [400.0, 200.0]];
+    // s^3 + 24s - 4 rises all the way: Newton from 4 / 24, above the root
+    let s = (0..8).fold(4.0_f64 / 24.0, |s, _| s - (s * s * s + 24.0 * s - 4.0) / (3.0 * s * s + 24.0));
+    let last = s * (18000.0 + s * (300.0 + s * (1950.0 + s * (-2425.0 / 4.0 + s * (90.0 - s * 625.0 / 12.0)))));
+    let under = 885_065.0 / 12.0 + last;
+    assert!((under - 76_768.812).abs() < 1e-3, "{under}");
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Placed {
+        AsDrawn,
+        Turned,
+        Mirrored,
+    }
+    use Placed::{AsDrawn, Mirrored, Turned};
+    let mut wrong = Vec::new();
+    for (f, d, placed, builds) in [
+        // the issue's
+        (1.0_f64, 0.00002_f64, AsDrawn, true),
+        // to both sides of its distance
+        (1.0, 0.000015, AsDrawn, true),
+        (1.0, 0.000019, AsDrawn, false),
+        (1.0, 0.000021, AsDrawn, false),
+        (1.0, 0.000025, AsDrawn, true),
+        (1.0, 0.001, AsDrawn, true),
+        // turned and moved, and drawn towards -x
+        (1.0, 0.00002, Turned, false),
+        (1.0, 0.000025, Turned, false),
+        (1.0, 0.00002, Mirrored, false),
+        (1.0, 0.000025, Mirrored, false),
+        // to both sides of its size
+        (0.7, 0.00002, AsDrawn, false),
+        (0.95, 0.00002, AsDrawn, false),
+        (1.05, 0.00002, AsDrawn, false),
+        (1.25, 0.00002, AsDrawn, false),
+        (1.25, 0.000015, AsDrawn, false),
+        (2.0, 0.00002, AsDrawn, false),
+    ] {
+        let case = format!("{} mm, {d} apart, {placed:?}", 400.0 * f);
+        let side = if placed == Mirrored { -1.0 } else { 1.0 };
+        let mut session = crate::session();
+        let mut run = |command: &str, params: Value| {
+            session.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        for (body, out) in [("P", 0.0), ("Q", d)] {
+            let end = side * 400.0 * f;
+            let top = 200.0 * f + out;
+            let points: Vec<[f64; 2]> = POINTS.iter().map(|[x, y]| [side * x * f, y * f + out]).collect();
+            let sketch = format!("S{body}");
+            run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}));
+            run("sketch.spline.control_point", json!({"points": points}));
+            for line in [[[end, top], [end, 0.0]], [[end, 0.0], [0.0, 0.0]], [[0.0, 0.0], [0.0, top]]] {
+                run("sketch.line", json!({"points": line}));
+            }
+            run("sketch.finish", json!({}));
+            let axis = json!({"origin": [0.0, -100.0 * f, 0.0], "dir": [1, 0, 0]});
+            run("solid.revolve", json!({"sketch": sketch, "axis": axis, "operation": "new", "body_name": body}));
+        }
+        let (long, wide) = (1000.0 * f, 2000.0 * f);
+        let from = if placed == Mirrored { -250.0 * f - long } else { 250.0 * f };
+        let corner = [from, -1000.0 * f, -1000.0 * f];
+        run("solid.box", json!({"corner": corner, "length": long, "width": wide, "height": wide, "operation": "cut", "targets": ["Q"]}));
+        if placed == Turned {
+            for (axis, angle) in [([0, 0, 1], 40), ([1, 0, 0], 23)] {
+                run("solid.move", json!({"bodies": ["P", "Q"], "origin": [0, 0, 0], "axis": axis, "angle": angle}));
+            }
+            run("solid.move", json!({"bodies": ["P", "Q"], "translate": [130.0, -70.0, 45.0]}));
+        }
+
+        if let Err(e) = session.execute("solid.combine", &json!({"target": "Q", "tools": ["P"], "operation": "cut"})) {
+            if builds {
+                wrong.push(format!("{case}: refused: {e}"));
+            }
+            continue;
+        }
+        let checked = match session.execute("inspect.check_body", &json!({"bodies": ["Q"]})) {
+            Ok(checked) => checked,
+            Err(e) => {
+                wrong.push(format!("{case}: Check Body: {e}"));
+                continue;
+            }
+        };
+        if checked["bodies"][0]["errors"].as_u64() != Some(0) || checked["complete"].as_bool() != Some(true) {
+            wrong.push(format!("{case}: {checked}"));
+        }
+        let want = PI * (2.0 * d * f * f * under + 250.0 * f * d * d);
+        let got = volume(&session, "Q");
+        // (the shell is the difference of two walls that hold some 7e7 mm^3 each)
+        if (got - want).abs() > 2e-3 * want {
+            wrong.push(format!("{case}: {got} mm^3, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

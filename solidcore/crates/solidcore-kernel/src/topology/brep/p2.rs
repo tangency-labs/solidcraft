@@ -14,6 +14,7 @@
 //! | [`set_tolerance`]            | `SmBrep::SetTolerance` (`SM_USE_OLDTOL`)  |
 //! | [`rebuild_uv_trim_curves`]   | `SmBrep::RebuildUVTrimCurves`             |
 //! | [`create_missing_uv_trim_curves`] | (not upstream) the kernel's own UV trim curve for every edge use on a face that holds none |
+//! | [`refit_slipped_uv_trim_curves`] | (not upstream) a new fit for every UV trim curve that has slipped along its edge |
 //! | [`check_and_fix_uv_trim_curves`] | `sm_CheckAndFixUVTrimCurves` (file static) |
 //! | [`swap_uv`]                  | `SmBrep::SwapUV`                          |
 //! | [`notify`], [`NotifyArg`], [`brep_ref`] | `SmBrep::Notify`               |
@@ -579,6 +580,35 @@ pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
         eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
     }
     Ok(())
+}
+
+/// (Not upstream, tangency-labs/solidcraft#42935) Fits again every UV trim curve that has slipped
+/// along its edge by more than a body written out as data allows
+/// (`refit_slipped_trim` of `topology::edgeuse::p3`), after [`create_missing_uv_trim_curves`]. Every
+/// other trim stays as it is, to the bit, and so does a slipped one that cannot be replaced: this
+/// step refuses no body. Whether any trim was replaced.
+///
+/// Nothing is done while a file is read ([`Kernel::with_sampled_trim_raise`]): its trims are made
+/// as it is read and checked against its own edges, and the work it may do is limited.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id met by the walk; a stop the caller asked for
+/// ([`SolidError::is_cancelled`]).
+pub fn refit_slipped_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    if !k.caches.prove_lazy_trim_raise {
+        return Ok(false);
+    }
+    let mut any = false;
+    for eu in edgeuses(b, None)? {
+        match eu3::refit_slipped_trim(k, b, eu) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(refitted) => any |= refitted,
+            // the trim stays: what it was refused for is found where it is checked
+            Err(_) => {}
+        }
+    }
+    Ok(any)
 }
 
 /// `sm_CheckAndFixUVTrimCurves` (file static, called by `SmBrep::ReadFromFile`):

@@ -562,16 +562,26 @@ const COINCIDENT_EDGE_TESTS: &[&str] = &["SmFace::Test #33 Face has Coincident E
 pub(crate) const COINCIDENT_EDGES_NOTE: &str =
     "two of its edges would lie on each other, where the bodies overlap or touch by very little: make them overlap more, or move them apart.";
 
+/// SMLib's tests of which side of a body's faces is the outside.
+const OUTSIDE_TESTS: &[&str] = &["Bad Infinite Region"];
+
+/// What a refusal of a boolean's result for [`OUTSIDE_TESTS`] means, and what to change (#42935).
+pub(crate) const OUTSIDE_NOTE: &str =
+    "its inside cannot be told from its outside, as where faces of the two bodies are too close: move them further apart, or make them meet.";
+
 /// `detail`, the check of a boolean's result, led by what it means in plain words when the
-/// result has two edges lying on each other ([`COINCIDENT_EDGE_TESTS`]) and no operand (`checks`,
-/// as [`refuses`] takes them) fails the same test, so the step made them; the check's own text
-/// follows as the details. Any other refusal is `detail` as it is.
+/// result has two edges lying on each other ([`COINCIDENT_EDGE_TESTS`]) or no clear outside
+/// ([`OUTSIDE_TESTS`]) and no operand (`checks`, as [`refuses`] takes them) fails the same test,
+/// so the step made it; the check's own text follows as the details. Any other refusal is
+/// `detail` as it is.
 pub(crate) fn with_boolean_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
-    let coincident = |text: &str| COINCIDENT_EDGE_TESTS.iter().any(|test| text.contains(test));
-    if !coincident(detail) || checks.iter().any(|c| c.as_ref().is_ok_and(|c| coincident(&c.text))) {
-        return detail.to_string();
+    for (tests, note) in [(COINCIDENT_EDGE_TESTS, COINCIDENT_EDGES_NOTE), (OUTSIDE_TESTS, OUTSIDE_NOTE)] {
+        let fails = |text: &str| tests.iter().any(|test| text.contains(test));
+        if fails(detail) && !checks.iter().any(|c| c.as_ref().is_ok_and(|c| fails(&c.text))) {
+            return format!("{note}\n{}", detail.trim_start());
+        }
     }
-    format!("{COINCIDENT_EDGES_NOTE}\n{}", detail.trim_start())
+    detail.to_string()
 }
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
@@ -1902,6 +1912,19 @@ mod tests {
         assert!(plain.contains("SMLib boolean: SMLib's check refuses the result: two of its edges would lie on each other"), "{e}");
         assert!(plain.contains("make them overlap more, or move them apart"), "{e}");
         assert!(details.contains(test), "{e}");
+    }
+
+    /// A cut whose result has no clear outside says that the bodies' faces are too close, before
+    /// the check's test names; a body that came in that way is not put down to the cut (#42935).
+    #[test]
+    fn a_result_without_a_clear_outside_says_the_faces_are_too_close() {
+        let report = |text: &str| Ok(solidcraft_smlib::CheckReport { failures: 1, text: text.into() });
+        let test = "SmBrep::Test #8 Bad Infinite Region: m_pInfiniteRegion is incorrect [owner SmBrep]";
+        let said = with_boolean_note(test, &[report(""), report("")]);
+        assert!(said.starts_with(OUTSIDE_NOTE) && said.ends_with(test), "{said}");
+        assert_eq!(with_boolean_note(test, &[report(test), report("")]), test);
+        let other = "SmEdge::Test #7 Bad Edge Length: less than edge tolerance [owner SmEdge]";
+        assert_eq!(with_boolean_note(other, &[report(""), report("")]), other);
     }
 
     /// A box with one corner moved off its three edges: SMLib's check refuses it. Under each_step

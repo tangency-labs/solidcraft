@@ -2895,45 +2895,7 @@ fn refit_raising_trim(
         return Ok(created);
     }
     let fit = zone_tol3d(k, REFIT_SHARE * fit_tolerance(k, b, e)?);
-    let (v0, v1) = crate::topology::edge::start_end_vertices(b, e)?;
-    let mut held = Vec::new();
-    for v in [v0, v1].into_iter().flatten() {
-        held.push((v, b.vertex(v)?.tolerance));
-    }
-    let edge_tol = b.edge(e)?.tolerance;
-    let interval = crate::topology::edge::interval(b, e)?;
-    // the other uses' trims as they are: a drop that shortens the edge trims them too
-    // (`trim_other_uv_curves`), and they are put back with the edge's interval
-    let mut others = Vec::new();
-    for x in crate::topology::edge::edgeuses(b, e, None, None)? {
-        if x != eu {
-            if let Some(c) = b.edgeuse(x)?.uv_trim_curve.as_ref() {
-                others.push((x, c.clone()));
-            }
-        }
-    }
-    let tight = ignored(create_uv_trim_curve_fitted(
-        k,
-        b,
-        eu,
-        want_deviation,
-        None,
-        Some(fit),
-    ))?;
-    crate::topology::edge::set_tolerance(b, e, edge_tol, false, false)?;
-    for (v, t) in held {
-        crate::topology::vertex::set_tolerance(b, v, t, false, false)?;
-    }
-    // (a drop that does not take the edge's start trims the edge, and the edge's other trims,
-    // to the pieces it takes: `created` is for the whole edge, so the refit's trim is refused
-    // and the edge and its other trims kept whole)
-    if crate::topology::edge::interval(b, e)? != interval {
-        crate::topology::edge::set_interval(b, e, &interval)?;
-        for (x, c) in others {
-            b.edgeuse_mut(x)?.uv_trim_curve = Some(c);
-        }
-        return Ok(created);
-    }
+    let tight = fitted_trim_edge_kept(k, b, eu, want_deviation, fit)?;
     let Some(tight) = tight else {
         return Ok(created);
     };
@@ -2946,6 +2908,276 @@ fn refit_raising_trim(
     } else {
         created
     })
+}
+
+/// Not upstream: a trim of `eu` fitted at `fit`, returned and not attached, with the edge as it was
+/// before: its tolerance and its vertices' (a drop at a larger tolerance raises them), its interval
+/// and the trims of its uses. `None` where no trim is made, or where the drop does not take the
+/// edge's start and trims the edge, and its other trims, to the pieces it takes.
+///
+/// # Errors
+///
+/// The hard statuses of [`create_uv_trim_curve`]; the edge is put back before they are returned.
+fn fitted_trim_edge_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    want_deviation: bool,
+    fit: f64,
+) -> Result<Option<CreatedUvTrimCurve>> {
+    let Some(e) = edge(b, eu)? else {
+        return Ok(None);
+    };
+    let (v0, v1) = crate::topology::edge::start_end_vertices(b, e)?;
+    let mut held = Vec::new();
+    for v in [v0, v1].into_iter().flatten() {
+        held.push((v, b.vertex(v)?.tolerance));
+    }
+    let edge_tol = b.edge(e)?.tolerance;
+    let interval = crate::topology::edge::interval(b, e)?;
+    // the uses' trims as they are: a drop that shortens the edge trims them too
+    // (`trim_other_uv_curves`), and they are put back with the edge's interval
+    let mut trims = Vec::new();
+    for x in crate::topology::edge::edgeuses(b, e, None, None)? {
+        if let Some(c) = b.edgeuse(x)?.uv_trim_curve.as_ref() {
+            trims.push((x, c.clone()));
+        }
+    }
+    let made = create_uv_trim_curve_fitted(k, b, eu, want_deviation, None, Some(fit));
+    crate::topology::edge::set_tolerance(b, e, edge_tol, false, false)?;
+    for (v, t) in held {
+        crate::topology::vertex::set_tolerance(b, v, t, false, false)?;
+    }
+    // (such a trim is not for the whole edge, so it is refused)
+    if crate::topology::edge::interval(b, e)? != interval {
+        crate::topology::edge::set_interval(b, e, &interval)?;
+        for (x, c) in trims {
+            b.edgeuse_mut(x)?.uv_trim_curve = Some(c);
+        }
+        ignored(made)?;
+        return Ok(None);
+    }
+    ignored(made)
+}
+
+/// Not upstream (tangency-labs/solidcraft#42935): the largest distance between the edge curve
+/// `curve` over `ivl` and the image of `trim` on `surface` at the start, the middle and the end. It
+/// is what a body written out as data is held to: a trim there has its edge's parameter. The trim is
+/// read at the edge's own parameter, its ends where it stops short of them, as it is written out
+/// (`curve::from_parameters::record_trim`); a trim on another interval altogether (an end more than
+/// a quarter of `ivl` from the edge's, as the unit interval of an edge far off its face) at the same
+/// share of its own.
+fn written_trim_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+) -> Result<f64> {
+    let own = trim.natural_interval();
+    let near = |x: f64, t: f64| (x - t).abs() < 0.25 * ivl.length();
+    let on_edge = near(own.min(), ivl.min()) && near(own.max(), ivl.max());
+    let mut most = 0.0_f64;
+    for share in [0.0, 0.5, 1.0] {
+        let t = if on_edge {
+            own.clamp_value(ivl.evaluate(share))
+        } else {
+            own.evaluate(share)
+        };
+        let w = trim.evaluate_point(k, t)?;
+        let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+        let gap = (curve.evaluate_point(k, ivl.evaluate(share))? - p).length();
+        if !gap.is_finite() {
+            return Ok(f64::INFINITY);
+        }
+        most = most.max(gap);
+    }
+    Ok(most)
+}
+
+/// Not upstream (tangency-labs/solidcraft#42935): fits the trim `eu` holds again where its image
+/// has slipped along its edge, and says whether it did.
+///
+/// The kernel asks of a trim that its image lies on its edge, not that the two are at the same
+/// place at the same parameter. A body written out as data asks for both, within twice the zone
+/// tolerance of the edge (the largest of its own, the B-rep's and its faces'). A cut between two
+/// turned parts 2e-5 apart kept a trim that was 1.65e-4 from its edge at equal parameters, where
+/// 8e-5 is allowed: the body was right, and Check Body refused it.
+///
+/// Only a trim past that limit ([`written_trim_gap`]) is touched. Its replacement is fitted at an
+/// eighth of the zone, then at [`REFIT_SHARE`] of it, and is taken only when
+///
+/// - it lies on the same turn of a closed surface as the old trim, at both ends and the middle, so
+///   a use of a seam stays on its side;
+/// - its own check passes on the surface;
+/// - its distance from the edge at equal parameters is proved within the zone, or, where nothing
+///   encloses that distance, twice the largest one sampled is.
+///
+/// A replacement that ends where the old trim ends is tried first: the loop then closes in the
+/// surface's parameters as it did. Where none is taken the old trim stays. The edge, its
+/// tolerance and its vertices do not change.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the evaluations and of
+/// [`create_uv_trim_curve`]. The body is as it was before the call then.
+pub(crate) fn refit_slipped_trim(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<bool> {
+    let (zone, ivl) = {
+        let Some(old) = b.edgeuse(eu)?.uv_trim_curve.as_ref() else {
+            return Ok(false);
+        };
+        let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+            return Ok(false);
+        };
+        let rec = b.edge(e)?;
+        let Some(curve) = rec.curve.as_ref() else {
+            return Ok(false);
+        };
+        let mut zone = rec.tolerance.max(b.tolerance());
+        for f in crate::topology::edge::faces(b, e, None)? {
+            let t = crate::topology::face::p2::tolerance(b, f)?;
+            if t.is_finite() {
+                zone = zone.max(t);
+            }
+        }
+        if !(zone.is_finite() && zone > 0.0) {
+            return Ok(false);
+        }
+        if written_trim_gap(k, surface, curve, old, &rec.interval)? <= 2.0 * zone {
+            return Ok(false);
+        }
+        (zone, rec.interval)
+    };
+    for fit in [zone / 8.0, REFIT_SHARE * zone] {
+        let made = k.with_held_trim_raise_ref(|k| fitted_trim_edge_kept(k, b, eu, false, fit))?;
+        let Some(made) = made else {
+            continue;
+        };
+        if let Some(trim) = unslipped_trim(k, b, eu, &made.curve, &ivl, fit, zone)? {
+            set_uv_trim_curve(b, eu, UvTrimCurveArg::New(Box::new(trim)), 0.0, true, None)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream: `made`, a trim of `eu` fitted at `fit`, as it may replace the trim `eu` holds
+/// ([`refit_slipped_trim`]): on the old trim's turn, checked, and within `zone` of the edge at
+/// equal parameters. `None` where it may not.
+fn unslipped_trim(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    made: &Curve,
+    ivl: &Extent1d,
+    fit: f64,
+    zone: f64,
+) -> Result<Option<Curve>> {
+    use crate::geom::assert_array::ObjectKey;
+    use crate::nurbs::math::NOW;
+    let Some(old) = b.edgeuse(eu)?.uv_trim_curve.as_ref() else {
+        return Ok(None);
+    };
+    let Some((e, surface)) = trim_pair_surface(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    let Some(turn) = turn_onto(k, &surface, old, made)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let sides = [domain.u_interval(), domain.v_interval()];
+    let base = b_spline_part(made)?;
+    let cpts = base.control_points()?;
+    let rational = cpts.iter().any(|c| c.w != NOW);
+    let mut points: Vec<TrimPoint> = Vec::new();
+    for c in cpts {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let at = [
+            onto_side(c.x / w + turn[0], &sides[0]),
+            onto_side(c.y / w + turn[1], &sides[1]),
+        ];
+        points.push((at, w));
+    }
+    // the replacement with the old trim's ends, then with its own
+    let own = old.natural_interval();
+    let (first, last) = (
+        old.evaluate_point(k, own.min())?,
+        old.evaluate_point(k, own.max())?,
+    );
+    let mut pinned = points.clone();
+    if let Some(p) = pinned.first_mut() {
+        p.0 = [first.x, first.y];
+    }
+    if let Some(p) = pinned.last_mut() {
+        p.0 = [last.x, last.y];
+    }
+    for net in [&pinned, &points] {
+        let trim = with_control_points(&base, net, rational)?;
+        let valid = ignored(trim.assert_valid_on(k, None, true, ObjectKey(0), Some(&surface)))?;
+        if !valid.unwrap_or(false) {
+            continue;
+        }
+        let trim = Curve::from(trim);
+        if written_trim_gap(k, &surface, curve, &trim, ivl)? > zone {
+            continue;
+        }
+        let proved = trim_same_parameter_deviation_bound(k, b, eu, &trim, fit, [zone, zone], None)?
+            .filter(|bound| bound.is_finite());
+        let within = match proved {
+            Some(bound) => bound <= zone,
+            None => sampled_same_parameter_gap(k, &surface, curve, &trim, ivl)?
+                .is_some_and(|seen| 2.0 * seen <= zone),
+        };
+        if within {
+            return Ok(Some(trim));
+        }
+    }
+    Ok(None)
+}
+
+/// Not upstream: the whole periods of a closed `surface` that take `made` onto the turn `old` lies
+/// on, in `u` and `v`. `None` where the start, the middle and the end do not agree on them: the two
+/// trims then run differently round the surface.
+fn turn_onto(k: &Kernel, surface: &Surface, old: &Curve, made: &Curve) -> Result<Option<[f64; 2]>> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let period = |param, length: f64| -> Result<Option<f64>> {
+        let closed = surface.is_closed(k, &domain, param, None, false)?.0;
+        Ok((closed && length > 0.0).then_some(length))
+    };
+    let periods = [
+        period(SurfParamType::U, domain.u_interval().length())?,
+        period(SurfParamType::V, domain.v_interval().length())?,
+    ];
+    let (from, to) = (made.natural_interval(), old.natural_interval());
+    let mut turn: Option<[f64; 2]> = None;
+    for share in [0.5, 0.0, 1.0] {
+        let p = made.evaluate_point(k, from.evaluate(share))?;
+        let q = old.evaluate_point(k, to.evaluate(share))?;
+        let whole = |period: Option<f64>, apart: f64| {
+            period.map_or(0.0, |period| (apart / period).round() * period)
+        };
+        let here = [whole(periods[0], q.x - p.x), whole(periods[1], q.y - p.y)];
+        match turn {
+            None => turn = Some(here),
+            Some(turn) if turn == here => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(turn)
+}
+
+/// Not upstream: `x`, or the end of `side` it lies past by no more than the rounding of a whole
+/// period added to it.
+fn onto_side(x: f64, side: &Extent1d) -> f64 {
+    let rounding = 1e-9 * (1.0 + side.length().abs());
+    if side.contains_value(x, rounding) {
+        x.max(side.min()).min(side.max())
+    } else {
+        x
+    }
 }
 
 /// Not upstream: the knots an edge's curve may have before the proof of a new trim's distance from
@@ -7123,6 +7355,101 @@ mod tests {
         assert_eq!(
             raise, proved,
             "raised by {raise:e} where the proof raises by {proved:e} (end gap {ends:e})"
+        );
+    }
+
+    /// tangency-labs/solidcraft#42935: a trim whose last point is drawn back along it leaves its
+    /// edge at equal parameters. Up to twice the zone tolerance it stays as it is; past that it is
+    /// fitted again and runs with its edge within the zone, and the edge, its vertices and its
+    /// other trims are as they were.
+    #[test]
+    fn a_trim_that_slipped_past_twice_the_zone_is_fitted_again() {
+        let (k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        let (e, eu, trim) = edges.first().cloned().expect("a sphere edge");
+        let mut zone = b.edge(e).unwrap().tolerance.max(b.tolerance());
+        for f in crate::topology::edge::faces(&b, e, None).unwrap() {
+            zone = zone.max(crate::topology::face::p2::tolerance(&b, f).unwrap());
+        }
+        let ends = crate::topology::edge::start_end_vertices(&b, e).unwrap();
+        // the gap of every trim of the edge, and the tolerances
+        let state = |b: &Brep| {
+            let rec = b.edge(e).unwrap();
+            let gaps: Vec<(EdgeuseId, f64)> = crate::topology::edge::edgeuses(b, e, None, None)
+                .unwrap()
+                .into_iter()
+                .filter_map(|x| {
+                    let t = b.edgeuse(x).unwrap().uv_trim_curve.as_ref()?;
+                    let (_, surface) = trim_pair_surface(b, x).unwrap().unwrap();
+                    let curve = rec.curve.as_ref().unwrap();
+                    let gap = written_trim_gap(&k, &surface, curve, t, &rec.interval).unwrap();
+                    Some((x, gap))
+                })
+                .collect();
+            let vertices: Vec<f64> = [ends.0, ends.1]
+                .into_iter()
+                .flatten()
+                .map(|v| b.vertex(v).unwrap().tolerance)
+                .collect();
+            (gaps, rec.tolerance, vertices)
+        };
+        let gap_of = |b: &Brep| state(b).0.into_iter().find(|g| g.0 == eu).unwrap().1;
+        let sound = state(&b);
+        assert!(
+            gap_of(&b) <= 2.0 * zone,
+            "the primitive's own trim: {:e}",
+            gap_of(&b)
+        );
+        assert!(!refit_slipped_trim(&k, &mut b, eu).unwrap());
+        assert_eq!(state(&b), sound);
+
+        let base = b_spline_part(&trim).unwrap();
+        let cpts = base.control_points().unwrap().to_vec();
+        let rational = cpts.iter().any(|c| c.w != crate::nurbs::math::NOW);
+        let drawn_back = |share: f64| {
+            let mut points: Vec<TrimPoint> = cpts
+                .iter()
+                .map(|c| {
+                    let w = if rational { c.w } else { 1.0 };
+                    ([c.x / w, c.y / w], w)
+                })
+                .collect();
+            let ([x, y], _) = points[0];
+            let last = points.last_mut().unwrap();
+            last.0 = [
+                last.0[0] + share * (x - last.0[0]),
+                last.0[1] + share * (y - last.0[1]),
+            ];
+            Curve::from(with_control_points(&base, &points, rational).unwrap())
+        };
+        let (mut kept, mut refitted) = (0, 0);
+        for i in 0..14 {
+            // from about 2e-9 of the trim to about 2e-5 of it, on an edge some 37 mm long
+            let slipped = drawn_back(2e-9 * f64::from(1 << i));
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(slipped);
+            let before = state(&b);
+            let gap = gap_of(&b);
+            let did = refit_slipped_trim(&k, &mut b, eu).unwrap();
+            assert_eq!(
+                did,
+                gap > 2.0 * zone,
+                "a gap of {gap:e} in a zone of {zone:e}"
+            );
+            if did {
+                refitted += 1;
+                assert!(gap_of(&b) <= zone, "left {:e} of {gap:e}", gap_of(&b));
+            } else {
+                kept += 1;
+                assert_eq!(state(&b), before);
+            }
+            let (gaps, tolerance, vertices) = state(&b);
+            assert_eq!((tolerance, &vertices), (sound.1, &sound.2));
+            for (now, was) in gaps.iter().zip(&sound.0).filter(|(now, _)| now.0 != eu) {
+                assert_eq!(now, was, "another use's trim changed");
+            }
+        }
+        assert!(
+            kept > 0 && refitted > 0,
+            "{kept} kept, {refitted} fitted again"
         );
     }
 

@@ -19,7 +19,9 @@ use solidcore::primitive::api_primitives as primitives;
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
+use solidcore::topology::brep::p2::{
+    create_missing_uv_trim_curves, is_manifold_solid, refit_slipped_uv_trim_curves,
+};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
@@ -1272,13 +1274,16 @@ impl Body {
             // raises attaching one makes (`create_missing_uv_trim_curves`, as a proof's first
             // step): where it made none, the B-rep is the one the proof and template stood for,
             // so the body keeps them and the next operation on it is not made to prove it again
+            // (a trim fitted again because it had slipped changes no count and no tolerance, so it is
+            // looked for here: tangency-labs/solidcraft#42935)
+            let refitted = refit_slipped_uv_trim_curves(k, b)?;
             let before = RayState::of(b);
             match to_record(k, b) {
                 Ok((record, order)) => out = Some(f(b, record, order)?),
                 Err(Unsupported::Kernel(e)) => return Err(e),
                 Err(e) => refusal = Some(refused(e)),
             }
-            if RayState::of(b) == before {
+            if !refitted && RayState::of(b) == before {
                 *kept = proof;
             }
             Ok(())

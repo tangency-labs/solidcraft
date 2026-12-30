@@ -58,7 +58,8 @@ pub use p10::{
     TopologyEnv, HEALER_VERSION,
 };
 pub use p2::{
-    create_missing_uv_trim_curves, is_manifold_solid, is_sheet, shell_vertices, ArenaNotifyState,
+    create_missing_uv_trim_curves, is_manifold_solid, is_sheet, refit_slipped_uv_trim_curves,
+    shell_vertices, ArenaNotifyState,
 };
 pub use p3::{
     api_brep_copy, delete_face, new_brep, orient_trimmed_surfaces, topology_ref,

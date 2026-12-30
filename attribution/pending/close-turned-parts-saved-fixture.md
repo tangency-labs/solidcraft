@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/close-turned-parts-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a part cut out of one turned 0.00002 mm larger, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
