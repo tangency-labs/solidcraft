@@ -28,7 +28,7 @@ const OP: &str = "heal::narrow_sides";
 
 /// What an edge's distance from a face, or a vertex's from a curve or face, may be to its tolerance:
 /// the check allows half (`SmBrep` tests #0 to #4), and the heal the same.
-const GAP_SHARE: f64 = 0.5;
+pub(super) const GAP_SHARE: f64 = 0.5;
 
 /// The scale of the gaps' proofs, as a fraction of the tolerance the edge holds: a tighter bound
 /// changes nothing.
@@ -36,7 +36,7 @@ const GAP_FLOOR: f64 = 5e-3;
 
 /// The most an edge's tolerance may be to its body's: the check refuses 1000 times
 /// (`SmBrep` test #59), here with a hundredth of room.
-const MOST_TO_THE_BODY: f64 = 0.99 * LARGE_SMALL_SIZE_RATIO;
+pub(super) const MOST_TO_THE_BODY: f64 = 0.99 * LARGE_SMALL_SIZE_RATIO;
 
 /// A side that can become one edge once the edges at its corners hold what they need.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +111,7 @@ pub fn stated(tolerance: f64) -> f64 {
 }
 
 /// An edge's two distinct vertices, `None` for a closed edge.
-fn two_ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
+pub(super) fn two_ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
     Ok(match edge::start_end_vertices(b, e)? {
         (Some(v), Some(w)) if v != w => Some([v, w]),
         _ => None,
@@ -119,7 +119,7 @@ fn two_ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
 }
 
 /// The distance between an edge's ends, 0 for a closed one.
-fn chord(b: &Brep, e: EdgeId) -> Result<f64> {
+pub(super) fn chord(b: &Brep, e: EdgeId) -> Result<f64> {
     Ok(match two_ends(b, e)? {
         Some([v, w]) => vertex::point(b, v)?.distance(vertex::point(b, w)?),
         None => 0.0,
@@ -237,7 +237,7 @@ fn side_at(
 
 /// A proved bound of how far edge `e` lies off the faces it bounds, mm; `None` where one is not
 /// enclosed, or for a curve with no spline of its own.
-fn edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+pub(super) fn edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
     let Some(curve) = b_spline_of(curve_of(b, e)?) else {
         return Ok(None);
     };

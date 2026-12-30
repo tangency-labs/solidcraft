@@ -214,6 +214,34 @@ impl TrackpadCoast {
     }
 }
 
+/// The bracketed scroll gesture as it stood before the events of one pass (`window`, `pass`):
+/// two camera views drawn in one pass, as the model view and the Endplate Connector's sketch,
+/// read the same events, and each must start from the same gesture, or the second finds it
+/// ended by the first and takes the swipe's last moves for a mouse's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GestureStart {
+    window: egui::ViewportId,
+    pass: u64,
+    gesture: bool,
+    bracketed: bool,
+    coast: TrackpadCoast,
+}
+
+/// Put the gesture back as this pass began, or note it for the views still to come.
+fn gesture_at_pass_start(app: &mut SolveApp, ctx: &egui::Context) {
+    let (window, pass) = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    let v = &mut app.viewport;
+    match v.trackpad_start {
+        Some(s) if s.window == window && s.pass == pass => {
+            (v.trackpad_gesture, v.trackpad_gesture_bracketed, v.trackpad_coast) = (s.gesture, s.bracketed, s.coast);
+        }
+        _ => {
+            let (gesture, bracketed, coast) = (v.trackpad_gesture, v.trackpad_gesture_bracketed, v.trackpad_coast);
+            v.trackpad_start = Some(GestureStart { window, pass, gesture, bracketed, coast });
+        }
+    }
+}
+
 /// Match egui's wheel units and modifier routing, without its temporal smoothing.
 ///
 /// `gesture` tracks an ongoing bracketed trackpad scroll (`Start` … `End`):
@@ -391,7 +419,7 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
     if !radians.is_finite() {
         return;
     }
-    let selected = selection_pivot(app);
+    let selected = app.viewport.selection_preview_centre.or_else(|| selection_pivot(app));
     let pivot = match app.preferences.navigation.orbit_around {
         _ if selected.is_some() => selected,
         OrbitAround::ViewCentre => None,
@@ -576,7 +604,10 @@ fn zoom_point(app: &mut SolveApp, rect: Rect, point: Option<Pos2>, surface: bool
         // Toward the model's surface under the cursor, else the target's depth.
         // Only the faces are asked for: the pick behind them also searches edges, vertices and
         // sketches, and its cache never holds from one notch to the next.
-        if surface && let Some(q) = crate::viewport::surface_under(app, &proj, p) {
+        if surface
+            && app.viewport.selection_preview_centre.is_none()
+            && let Some(q) = crate::viewport::surface_under(app, &proj, p)
+        {
             return q;
         }
         let (o, d) = proj.ray(p);
@@ -722,7 +753,8 @@ fn zoom_key(key: egui::Key) -> Option<bool> {
 /// selected face, plane or sketch. Alt+← → roll the view 15° about the line of sight (with Shift
 /// a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
 /// an arrow keeps turning the view at a steady rate (`step_key_hold`); the operating system's key
-/// repeat does nothing. Not while a menu, the command box or a focused widget has the keys.
+/// repeat does nothing. Not while a menu, the command box or a focused widget has the keys; the
+/// arrows a focused Browser takes never get here (`browser::takes_key`).
 /// Returns whether the key was used.
 pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, repeat: bool) -> bool {
     use egui::Key;
@@ -733,16 +765,6 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     }
     if mods.alt {
         return roll_key(app, key, mods, ctrl, repeat);
-    }
-    // The Browser has the keyboard (its last click was on a row): plain arrows move through its
-    // tree instead of turning the view (#17931).
-    if app.preferences.navigation.browser_arrow_keys
-        && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)
-        && !ctrl
-        && !mods.shift
-        && app.tree.content.browser_focused()
-    {
-        return false;
     }
     let result = crate::render_workspace::result_active(app);
     if key == Key::Num8 && ctrl && !mods.shift && !result {
@@ -837,7 +859,7 @@ pub(crate) fn step_key_hold(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(hold) = app.viewport.key_hold else { return };
     let (down, dt) = ctx.input(|i| (i.key_down(hold.key), f64::from(i.unstable_dt)));
-    if !down || view_keys_blocked(app, ctx, None) {
+    if !down || view_keys_blocked(app, ctx, None) || crate::browser::has_keyboard(app, ctx) {
         app.viewport.key_hold = None;
         return;
     }
@@ -903,7 +925,9 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
-    remember_selection_pivot(app);
+    if app.viewport.selection_preview_centre.is_none() {
+        remember_selection_pivot(app);
+    }
     consume_middle_paste(app, ui, rect, resp);
     let input = handle_input(app, ui, rect, resp, canvas.into());
     hold_perspective_distance(app);
@@ -1090,7 +1114,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
     let input_rect = rect;
-    let rect = crate::render_workspace::camera_rect(app, rect);
+    let preview = app.viewport.selection_preview_centre.is_some();
+    let rect = if preview { rect } else { crate::render_workspace::camera_rect(app, rect) };
     let picking = caps.pick;
     let (hover, scroll, mods, middle, secondary_raw, primary_down, primary_pressed, primary_released, delta) = ui.input(|i| {
         (
@@ -1110,7 +1135,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Pan, Orbit and Zoom Mode follow the pointer over the toolbars and panels around the view
     // too, as their key still turns them off there; only the view's own input stops at them.
     let toggled_hover = hover.filter(|_| app.viewport.nav_toggle.is_some());
-    let hover = hover.filter(|p| !crate::shell::covered(app, *p));
+    let hover = hover.filter(|p| preview || !crate::shell::covered(app, *p));
     let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
     let (middle_press, tapped) = if release.is_some() { ui.input(|i| middle_chord_start(app, i)) } else { (None, false) };
     // A drag that starts this frame starts where its button went down: the pointer's motion before
@@ -1128,9 +1153,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // The right button belongs to the marking menu while it is open.
     let secondary_down = secondary_raw && app.viewport.context_menu.is_none();
     // The axis view handles its own clicks; the model underneath must not see them.
-    let axes = if caps.orbit { axis_rect(app, input_rect) } else { Rect::NOTHING };
+    let axes = if caps.orbit && !preview { axis_rect(app, input_rect) } else { Rect::NOTHING };
     // So is the View angles readout under it (#6032).
-    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect).filter(|_| caps.orbit && app.preferences.show_view_angles);
+    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect).filter(|_| caps.orbit && !preview && app.preferences.show_view_angles);
     let nav_bar = app.viewport.layout.as_ref().filter(|layout| layout.viewport == input_rect).map_or(Rect::NOTHING, |layout| layout.navigation);
     let on_control = |p| axes.contains(p) || nav_bar.contains(p) || readout.is_some_and(|r| r.contains(p));
     // Floating windows and menus own input over the model, including wheel navigation. egui's
@@ -1166,10 +1191,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     });
     app.viewport.nav_pointer = drag_pointer;
     // Sketch snap suppression is set once in `viewport::show` from preferences.
-    let middle_double = middle_double_click(app, ui, rect, inside, hover);
+    let middle_double = middle_double_click(app, ui, rect, inside && !preview, hover);
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
-    middle_click_recentre(app, ui, inside, rect, middle_double);
+    middle_click_recentre(app, ui, inside && !preview, rect, middle_double);
     // A release and a new press can share a frame. Only retire the old chord once its
     // release has been classified, then arm the fresh press for a click or a drag.
     if let Some(at) = middle_press {
@@ -1233,6 +1258,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let zoom_modifier = app.preferences.navigation.trackpad_zoom_modifier.modifiers();
     let level_key = crate::prefs::level_key::active(app);
     let always_zoom = app.preferences.browser_wheel_always_zooms();
+    gesture_at_pass_start(app, ui.ctx());
     let viewport = &mut app.viewport;
     let raw = ui.input(|i| {
         immediate_wheel(
@@ -1515,7 +1541,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A camera drag that started in free space keeps its capture when it crosses a panel.
     let press_in_view = middle_press
         .or_else(|| ui.input(|input| input.pointer.press_origin()))
-        .is_some_and(|at| input_rect.contains(at) && !on_control(at) && !crate::shell::covered(app, at));
+        .is_some_and(|at| input_rect.contains(at) && !on_control(at) && (preview || !crate::shell::covered(app, at)));
     // A second button held during a middle drag switches it to the preset's chord while it is held
     // (NX: middle + right pans, middle + left zooms, #22063); letting go goes back to the middle
     // drag's own mode.
@@ -2164,7 +2190,9 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
-    let pivot = if around_cursor {
+    let pivot = if let Some(centre) = app.viewport.selection_preview_centre {
+        Some(centre)
+    } else if around_cursor {
         match app.preferences.navigation.orbit_around {
             // A CATIA middle click's point overrides the origin, for the snap as for the turn.
             crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() && selection_pivot(app).is_none() => Some(Vec3::ZERO),
@@ -2504,6 +2532,10 @@ pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
+    // Read-only previews have no pickable surfaces. Never use a point from the model behind them.
+    if let Some(centre) = app.viewport.selection_preview_centre {
+        return (Some(centre), (Some(centre), None));
+    }
     // A CATIA middle click chose the point to turn about (#14589).
     if let Some(p) = centred_pivot(app) {
         return (Some(p), (Some(p), None));
@@ -2640,6 +2672,9 @@ pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
 /// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
 /// chosen or selected point to turn about.
 fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
+    if app.viewport.selection_preview_centre.is_some() {
+        return;
+    }
     if app.preferences.navigation.orbit_around == OrbitAround::ViewCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
         find_lost_view_middle(app, rect, kept_at);
     }
@@ -8959,6 +8994,217 @@ mod view_key_tests {
         assert!(!h.app.tree.content.browser_focused(), "a click in the view takes the keyboard back");
         let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
         assert!(yaw.abs() > 0.1, "and the arrows turn the view: {yaw}");
+    }
+
+    /// Three boxes from the front, with the keyboard on the first one's Browser row.
+    fn browser_on_the_first_of_three_boxes() -> Harness {
+        let mut h = Harness::new();
+        h.app.preferences.navigation.look_at_anim = false;
+        for x in [0, 30, 60] {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "base": [x, 0, 0]})).unwrap();
+        }
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "row:Body1"}})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "a click on a row gives the Browser the keyboard");
+        h
+    }
+
+    /// Shift+Down in the Browser takes the next row into the selection and leaves the view alone; it
+    /// used to turn the view a quarter turn as well. The same with Ctrl (pan) and Alt (roll).
+    #[test]
+    fn the_browser_keeps_the_arrows_with_shift_ctrl_or_alt_held() {
+        let mut h = browser_on_the_first_of_three_boxes();
+        let before = h.app.cam;
+        for (bodies, last) in [(2, "Body2"), (3, "Body3")] {
+            h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.cam, before, "Shift+Down does not turn the view");
+            let selected = format!("{:?}", h.app.session.selection);
+            assert!(h.app.session.selection.len() == bodies && selected.contains(last), "Shift+Down extends the selection: {selected}");
+        }
+        for key in ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] {
+            for held in [json!({"shift": true}), json!({"cmd": true, "ctrl": true}), json!({"alt": true}), json!({"alt": true, "shift": true})] {
+                let mut step = held.clone();
+                step["key"] = json!(key);
+                h.step(&step).unwrap();
+                h.frames(2);
+                assert_eq!(h.app.cam, before, "{key} with {held} leaves the view alone");
+            }
+        }
+        assert!(h.app.viewport.key_hold.is_none());
+
+        // The preference off, or a click in the view, gives the view every one of them back.
+        h.app.preferences.navigation.browser_arrow_keys = false;
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft", "shift": true}));
+        assert!(yaw.abs() > 1.0, "with the preference off Shift+Left turns the view: {yaw}");
+        h.app.preferences.navigation.browser_arrow_keys = true;
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft", "shift": true}));
+        assert!(yaw.abs() < 1e-9, "on again, the Browser still has the keyboard: {yaw}");
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        h.step(&json!({"click": [rect.right() - 60.0, rect.center().y]})).unwrap();
+        h.frames(2);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft", "shift": true}));
+        assert!(yaw.abs() > 1.0, "after a click in the view Shift+Left turns it: {yaw}");
+        let target = h.app.cam.target;
+        h.step(&json!({"key": "ArrowRight", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_ne!(h.app.cam.target, target, "and Ctrl+Right pans it");
+    }
+
+    /// An arrow held down in the view stops turning it when a click gives the Browser the keyboard:
+    /// the key's repeats step through the rows from then on.
+    #[test]
+    fn a_held_arrow_stops_turning_the_view_when_the_browser_takes_the_keyboard() {
+        let mut h = front_view();
+        h.app.synthetic.push(arrow(true, false));
+        h.frames(40);
+        assert!(h.app.viewport.key_hold.is_some(), "the arrow turns the view while held");
+        h.step(&json!({"click": {"handle": "row:Body1"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.viewport.key_hold.is_none(), "the Browser has the keyboard now");
+        let before = h.app.cam;
+        h.frames(20);
+        assert_eq!(h.app.cam, before, "and the view stays still with the key still down");
+    }
+
+    /// A hidden Browser does not keep the arrows from the view, and does not take them back when it
+    /// is shown again after a click in the view.
+    #[test]
+    fn a_hidden_browser_leaves_the_arrows_to_the_view() {
+        let mut h = browser_on_the_first_of_three_boxes();
+        h.app.ui.show_browser = false;
+        h.settle();
+        assert!(!crate::browser::has_keyboard(&h.app, &h.ctx), "a hidden Browser has no keyboard");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "the arrows turn the view: {yaw}");
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        h.step(&json!({"click": [rect.right() - 60.0, rect.center().y]})).unwrap();
+        h.frames(2);
+        h.app.ui.show_browser = true;
+        h.settle();
+        assert!(crate::scenario::handle_at("row:Body1").is_some(), "the Browser is back");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "the click in the view was the last one: {yaw}");
+    }
+
+    /// What opens over the Browser by a key, with no click that would take the keyboard from its
+    /// rows, has the keys alone: command search, a row's menu and Preferences. They used to step
+    /// through the rows as well. Closed again, the Browser still has the keyboard.
+    #[test]
+    fn the_browser_leaves_the_keys_to_a_search_a_menu_or_a_window_over_it() {
+        let mut h = browser_on_the_first_of_three_boxes();
+        let picked = h.app.session.selection.clone();
+        let before = h.app.cam;
+        let press = |h: &mut Harness, what: &str| {
+            for key in ["ArrowDown", "ArrowUp", "ArrowDown"] {
+                h.step(&json!({"key": key})).unwrap();
+                h.frames(2);
+                assert_eq!(h.app.session.selection, picked, "{key} in {what} does not move through the Browser");
+                assert_eq!(h.app.cam, before, "{key} in {what} does not turn the view");
+            }
+        };
+        h.call("ui.palette", json!({"text": "box"}));
+        h.frames(3);
+        press(&mut h, "command search");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        assert!(!h.app.ui.palette_open);
+
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        press(&mut h, "Preferences");
+        h.app.prefs_window.shell.open = false;
+        h.settle();
+
+        h.step(&json!({"click": {"handle": "row:Body1"}, "button": "right"})).unwrap();
+        h.frames(2);
+        assert!(h.app.viewport.context_menu.is_some(), "the row's menu is open");
+        press(&mut h, "the row's menu");
+        crate::context_menu::close(&mut h.app);
+        h.settle();
+
+        h.step(&json!({"key": "ArrowDown"})).unwrap();
+        h.frames(2);
+        assert!(format!("{:?}", h.app.session.selection).contains("Body2"), "the Browser has the keys again: {:?}", h.app.session.selection);
+        assert_eq!(h.app.cam, before);
+    }
+
+    /// Enter bound to a command: on a Browser item it only opens the item, and on a folder, which it
+    /// does not open, or with the view holding the keyboard, it runs the command.
+    #[test]
+    fn enter_on_a_browser_row_does_not_also_run_the_command_bound_to_it() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.box", "Enter", false).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.active_sketch.is_some(), "Enter opens the sketch");
+        let last = |h: &Harness| h.app.last_command.as_ref().map(|c| c.0.clone());
+        assert_ne!(last(&h).as_deref(), Some("solid.box"), "and does not start Box");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(3);
+
+        h.step(&json!({"click": {"browser": "Sketches"}})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "on the Sketches folder");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!(last(&h).as_deref(), Some("solid.box"), "a folder leaves Enter to its command");
+        assert!(h.app.session.active_sketch.is_none());
+    }
+
+    /// Enter in the same frame as an arrow is about the row the arrow leads to, for the Browser and
+    /// for the command bound to Enter alike: onto an item it only opens it, onto a folder it only runs
+    /// the command. Before, one direction did both and the other did nothing.
+    #[test]
+    fn enter_with_an_arrow_in_one_frame_is_about_the_row_moved_to() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.box", "Enter", false).unwrap();
+        h.frames(3);
+        let last = |h: &Harness| h.app.last_command.as_ref().map(|c| c.0.clone());
+        let together = |h: &mut Harness, arrow: egui::Key| {
+            let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            h.app.synthetic.extend([key(arrow, true), key(egui::Key::Enter, true), key(arrow, false), key(egui::Key::Enter, false)]);
+            h.frames(5);
+        };
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key": "ArrowUp"})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx) && !crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "on the folder");
+        together(&mut h, egui::Key::ArrowDown);
+        assert!(h.app.session.active_sketch.is_some(), "Down and Enter open the sketch");
+        assert_ne!(last(&h).as_deref(), Some("solid.box"), "and do not start Box");
+
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        assert!(crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "on the sketch");
+        together(&mut h, egui::Key::ArrowUp);
+        assert_eq!(last(&h).as_deref(), Some("solid.box"), "Up onto the folder leaves Enter to its command");
+        assert!(h.app.session.active_sketch.is_none(), "and does not open the sketch");
+    }
+
+    /// The first arrow after a command closes the Browser is the view's, with no frame drawn between.
+    #[test]
+    fn the_first_arrow_after_the_browser_is_closed_turns_the_view() {
+        let mut h = browser_on_the_first_of_three_boxes();
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9, "the Browser has the arrows: {yaw}");
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "closed, the arrow turns the view: {yaw}");
     }
 
     /// #33290: an open window keeps the view keys even with nothing in it focused (Preferences on

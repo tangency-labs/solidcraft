@@ -554,3 +554,54 @@ fn a_curve_id_that_a_design_file_cannot_keep_is_refused() {
     let file = solidcraft_io::write_design(&s.doc).unwrap_or_else(|e| panic!("the design saves: {e}"));
     assert_eq!(pick(&solidcraft_io::read_design(&file).unwrap()), pick(&s.doc), "and opens with the pick as it was saved");
 }
+
+/// #30888: a hull with leaning sides, its section offset 7 outwards and extruded. The rounds of the
+/// section are splines, whose number of points follows their radius, and their faces have no name.
+/// With other radii they had new ids, and the offset failed: "source vanished". Now the outline
+/// keeps its ids and the plate is the one the same steps make with those radii from the start.
+#[test]
+fn an_offset_of_a_leaning_hulls_section_follows_the_rounds() {
+    let (long, wide, high, lean) = (2000.0, 1000.0, 600.0, 8.0_f64);
+    // Half way up, a side has moved out by this much.
+    let out = lean.to_radians().det_tan() * high / 2.0;
+    let hull = |radii: [f64; 2]| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [long, wide]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": high, "taper": lean, "body_name": "Hull"}));
+        let fore = json!([[-out, -out, high / 2.0], [-out, wide + out, high / 2.0]]);
+        run(&mut s, "solid.fillet", json!({"body": "Hull", "edges": fore, "radius": radii[0]}));
+        run(&mut s, "solid.fillet", json!({"body": "Hull", "edges": [[long + out, wide + out, high / 2.0]], "radius": radii[1]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 200, "name": "Cut"}));
+        let section = run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Hull"}]}))["created"]["curves"].clone();
+        // The side is the first curve's, so the far wall goes first and the point beyond it.
+        let cut = sketch(&s);
+        let far = |c: &solidcraft_sketch::Curve| matches!(c.kind, CurveKind::Line { a, b } if cut.points[a].pos.x.min(cut.points[b].pos.x) > long);
+        let mut picks: Vec<&str> = cut.curves.iter().map(|c| c.id.as_str()).collect();
+        let first = cut.curves.iter().position(far).unwrap();
+        picks.swap(0, first);
+        run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 7, "side": [long + 100.0, 400]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 5, "operation": "new_body", "profiles": "all", "body_name": "Plate"}));
+        (s, section)
+    };
+    let plate = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].clone();
+        let plate = bodies.as_array().unwrap().iter().find(|b| b["name"] == "Plate").unwrap_or_else(|| panic!("{when}: {bodies}"));
+        plate["volume_mm3"].as_f64().unwrap()
+    };
+    let (mut edited, section) = hull([240.0, 420.0]);
+    for radii in [[190.0, 420.0], [60.0, 300.0], [280.0, 510.0]] {
+        for (feature, radius) in ["Fillet1", "Fillet2"].iter().zip(radii) {
+            run(&mut edited, "timeline.edit", json!({"feature": feature, "set": {"radius": format!("{radius} mm")}}));
+        }
+        let when = format!("{radii:?}");
+        let (got, want) = (plate(&mut edited, &when), plate(&mut hull(radii).0, &when));
+        assert!((got - want).abs() < 1e-6 * want, "{when}: {got}, not {want}");
+        let cut = edited.doc.find_feature("Cut").unwrap().id;
+        let ids: Vec<String> = edited.model.state().sketch(cut).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect();
+        assert!(section.as_array().unwrap().iter().all(|id| ids.iter().any(|i| id == i.as_str())), "{when}: {section} is now {ids:?}");
+    }
+}
