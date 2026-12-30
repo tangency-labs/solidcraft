@@ -4230,7 +4230,7 @@ pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
 pub(crate) struct WindowTitle {
     initialized: bool,
     design: Option<(String, String, bool)>,
-    /// The kernel the title names: the one the router asks first, when it is not solidcore.
+    /// The kernel the title names: the one the shown design runs on, when it is not solidcore.
     kernel: Option<String>,
 }
 
@@ -4282,7 +4282,7 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         format!("{} · {window}", locale.design_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
-    let kernel = solidcraft_engine::kernel::held_kernel::first();
+    let kernel = app.session.doc.runs_on.run(solidcraft_engine::kernel::held_kernel::first);
     if let Some(title) = app.window_title.update(name, shown_unsaved(app), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
@@ -5718,6 +5718,28 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The title, the diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_title_and_the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &mut SolveApp| {
+            let title = title_commands(app).pop().unwrap_or_default();
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [title.contains("SolidCraft (probe)"), ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&mut app), [false; 3]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&mut app), [true; 3]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&mut app), [false; 3]);
     }
 
     #[test]
