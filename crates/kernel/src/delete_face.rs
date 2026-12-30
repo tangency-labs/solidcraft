@@ -219,7 +219,12 @@ fn grown(body: &Body, faces: &[usize], closed_rims_too: bool) -> Result<Grown> {
         let LeftOver { open, closed } = left_over_faces(body, &del);
         if closed_rims_too { vec![open.into_iter().chain(closed).collect()] } else { vec![open] }
     };
-    let lump = || vec![fallen_lump(body, &del)];
+    // A pin's wall is all that is left of it, and keeps its rim: it stays, as above.
+    let lump = || {
+        let rest = fallen_lump(body, &del);
+        let stays = !closed_rims_too && left_over_faces(body, &del).closed.iter().any(|f| rest.contains(f));
+        if stays { Vec::new() } else { vec![rest] }
+    };
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
     let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 5] = [
@@ -263,33 +268,38 @@ fn with_undersides(body: &Body, del: &BTreeSet<usize>, mut undersides: Vec<usize
     }
 }
 
-/// The faces [`Growth::Emptied`] adds, round by round (main: at most 3 rounds, each adding the
-/// neighbours the corner solve of the selection so far leaves with fewer than three corners).
-/// The corner solve is the old kernel's own; `scx_local::delete_faces` gives no face it shrinks
-/// to nothing, so the rule yields no selection to try: no face is guessed.
+/// The faces [`Growth::Emptied`] adds, round by round: at most 3 rounds, each adding the flat
+/// neighbours that closing the gap of the selection so far leaves with fewer than three corners
+/// ([`scx_local::emptied_rounds`]). None where that cannot be worked out.
 fn emptied_rounds(body: &Body, del: &BTreeSet<usize>) -> Vec<Vec<usize>> {
-    // scx gap: no corner solve naming the faces a heal empties (scx_local::delete_faces).
-    log::debug!(
-        "Delete Face grown by Emptied: {} (faces {del:?} of {})",
-        crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, "the corner solve naming the faces a heal shrinks to nothing"),
-        body.face_count()
-    );
-    Vec::new()
+    let Ok((scx, ids)) = picked_in_scx(body, del) else { return Vec::new() };
+    match with_cx(|cx| scx_local::emptied_rounds(scx, &ids, cx)) {
+        Ok(rounds) => rounds.iter().map(|added| indices(body, added)).collect(),
+        Err(e) => {
+            log::debug!("Delete Face grown by Emptied: {e:?} (faces {del:?} of {})", body.face_count());
+            Vec::new()
+        }
+    }
 }
 
 /// The rest of the boss or pocket the picks are on, where what is left of it cannot stand
-/// ([`Growth::Lump`]). Main finds its faces from the picks across edges, bounded by whole inner
-/// loops of faces outside it, and asks the kernel whether what is left still closes round
-/// (`lump::stands`); scx has no such test yet, so the rule yields no face (an empty selection,
-/// never tried): a face is never deleted that the rule cannot justify.
+/// ([`Growth::Lump`]): its faces across edges from the picks, bounded by whole inner loops of faces
+/// outside it, where they no longer close round ([`scx_local::fallen_lump`]). None otherwise: a face
+/// is never deleted that the rule cannot justify.
 fn fallen_lump(body: &Body, del: &BTreeSet<usize>) -> Vec<usize> {
-    // scx PF4915: lump::stands (not in gate 988).
-    log::debug!(
-        "Delete Face grown by Lump: {} (faces {del:?} of {})",
-        crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, "PF4915 lump::stands, whether what is left of a boss or pocket closes round"),
-        body.face_count()
-    );
-    Vec::new()
+    let Ok((scx, ids)) = picked_in_scx(body, del) else { return Vec::new() };
+    scx_local::fallen_lump(scx, &ids).map_or_else(Vec::new, |added| indices(body, &added))
+}
+
+/// The body and the faces `del` of it as scx holds them.
+fn picked_in_scx<'a>(body: &'a Body, del: &BTreeSet<usize>) -> Result<(&'a scx_brep::Brep, Vec<FaceId>)> {
+    Ok((body.scx()?, del.iter().map(|&f| body.face_id(f)).collect::<Result<_>>()?))
+}
+
+/// The indices of scx's `faces` in `body`; none where one of them is not the body's, as a
+/// selection short of a face is not the rule's.
+fn indices(body: &Body, faces: &[FaceId]) -> Vec<usize> {
+    faces.iter().map(|&f| body.face_index(f)).collect::<Option<_>>().unwrap_or_default()
 }
 
 /// The edges (indices) of each face of `body`.
@@ -2919,8 +2929,7 @@ mod tests {
     }
 
     /// A lump the corner solve shrinks to nothing goes with the pick: any one face of a tetra on
-    /// a plate, or a ramp wedge's slope, gives the plate back. Waits on scx for the corner solve
-    /// (`emptied_rounds` yields nothing until then).
+    /// a plate, or a ramp wedge's slope, gives the plate back.
     #[test]
     fn one_face_of_a_tetra_or_a_ramp_takes_the_faces_the_heal_empties() {
         use super::Growth;
@@ -2978,9 +2987,12 @@ mod tests {
     }
 
     /// What is left of a boss or pocket that no longer closes round goes whole: a box boss short
-    /// of a side or its top, a ramp short of a side, a truncated pyramid short of a side, a pin
-    /// short of its top, a pocket short of a wall or its floor. Each gives the plate back. Waits
-    /// on scx PF4915 (`lump::stands`; `fallen_lump` yields nothing until then).
+    /// of a side or its top, a ramp short of a side, a truncated pyramid short of a side, a pocket
+    /// short of a wall or its floor. Each gives the plate back.
+    ///
+    /// Test change: a pin short of its top is no such case here. Its wall keeps its closed rim and is
+    /// never taken along (decision 245, `a_face_that_keeps_a_closed_rim_is_named_and_never_taken_along`).
+    /// The solid its top stands for takes it.
     #[test]
     fn a_boss_or_pocket_that_cannot_stand_goes_whole() {
         use super::Growth;
@@ -3016,7 +3028,6 @@ mod tests {
             ("box boss top", &boss, Vec3::new(30.0, 20.0, 20.0), 4),
             ("ramp side", &ramp, Vec3::new(35.0, 10.0, 12.0), 3),
             ("truncated pyramid side", &frustum, Vec3::new(22.5, 20.0, 12.5), 4),
-            ("pin top", &pin, Vec3::new(30.0, 20.0, 20.0), 1),
             ("pocket wall", &pocket, Vec3::new(20.0, 20.0, 7.0), 4),
             ("pocket floor", &pocket, Vec3::new(30.0, 20.0, 5.0), 4),
         ];
@@ -3024,6 +3035,11 @@ mod tests {
             let face = body.nearest_face(at).unwrap().1;
             grows_to_the_plate(name, body, face, added, Growth::Lump, 24000.0);
         }
+        let top = pin.nearest_face(Vec3::new(30.0, 20.0, 20.0)).unwrap().1;
+        assert!(super::delete_faces_grown(&pin, &[top]).map_or(true, |g| g.added.is_empty()));
+        let whole = super::delete_faces_grown_whole(&pin, &[top]).unwrap();
+        assert_eq!(whole.added.len(), 1);
+        assert!((volume(&whole.body) - 24000.0).abs() < 1e-6 * 24000.0);
     }
 
     /// A lump that still closes round, or is not a lump on a base, keeps the plain refusal word
