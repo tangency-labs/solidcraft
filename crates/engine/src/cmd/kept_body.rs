@@ -877,21 +877,32 @@ pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String
 
 /// What `doc.open` says of the bodies the design was saved with kept as they were saved (their base
 /// features `saved_with`; one the open keeps itself it says itself): each one shown, with a rebuilt
-/// one to use, is still kept, and Use Rebuilt Body still shows the rebuilt one.
+/// one to use ([`rebuilt_built`]), is still kept, and Use Rebuilt Body still shows the rebuilt one.
 pub(crate) fn said_on_open(s: &Session, saved_with: &[u64]) -> Vec<String> {
     let kept = kept_as_saved(&s.doc);
+    let worked = |id: u64| s.model.result(id).is_some_and(|r| !r.skipped && r.error.is_none());
+    let finished = s.model.state();
     let mut said = Vec::new();
     for (at, k) in kept.iter().enumerate() {
-        // One a later pair takes away is not shown.
-        let again = kept.iter().skip(at + 1).any(|later| later.remove.is_some() && later.rebuilt == k.body);
-        let shown = !again && s.model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none());
-        let Some(base) = s.doc.feature(k.base).filter(|_| shown && k.remove.is_some() && saved_with.contains(&k.base)) else { continue };
+        // Not shown where a later pair takes it away (not one rolled back behind the history marker),
+        // or a later step uses it up or removes it.
+        let again = kept.iter().skip(at + 1).any(|later| later.remove.is_some_and(worked) && later.rebuilt == k.body);
+        let shown = !again && worked(k.base) && finished.body(&k.body).is_some();
+        let to_use = shown && saved_with.contains(&k.base) && rebuilt_built(&s.model, k);
+        let Some(base) = s.doc.feature(k.base).filter(|_| to_use) else { continue };
         said.push(format!(
             "{} is shown as it was saved. The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Use Rebuilt Body shows the rebuilt one instead",
             k.body, base.name
         ));
     }
     said
+}
+
+/// Whether the features before the kept body `k` build the rebuilt body its Remove feature takes
+/// away in `model`: what Use Rebuilt Body switches to. One with no Remove, or whose Remove takes
+/// only others away, has none.
+fn rebuilt_built(model: &solidcraft_doc::Model, k: &KeptBody) -> bool {
+    k.remove.is_some_and(|remove| model.state_before(remove).body(&k.rebuilt).is_some())
 }
 
 /// Take out of a reply's `errors` what the Remove feature of a kept body gave before its list was
@@ -1139,8 +1150,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
     let kept = s.kept_as_saved();
     let (chosen, mut dropped) = chosen_bodies(&kept, names.as_ref().filter(|v| !v.is_null()), &model)?;
     // One whose Remove takes only others away goes, and those come back.
-    let is_built = |k: &KeptBody| k.remove.is_some_and(|remove| model.state_before(remove).body(&k.rebuilt).is_some());
-    let (chosen, unbuilt): (Vec<_>, Vec<_>) = chosen.into_iter().partition(is_built);
+    let (chosen, unbuilt): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|k| rebuilt_built(&model, k));
     dropped.extend(unbuilt);
     let gone: BTreeSet<u64> = chosen.iter().chain(&dropped).flat_map(|k| [Some(k.base), k.remove]).flatten().collect();
     let staying: Vec<String> = kept.iter().filter(|k| !gone.contains(&k.base)).map(|k| shown_name(&kept, k).to_string()).collect();
