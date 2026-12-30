@@ -48,6 +48,264 @@ use solidcore_ops::{
     EdgeOverflow, Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
+/// A 32 x 24 x 8 base and a 32 x 8 x 10 wall. The inside foot is parallel to X,
+/// at y = +/-8, z = 8. `side` mirrors the entire part across y = 0.
+/// Also returns the ball's exact record before Join, for identifying its faces afterward.
+fn wall_with_loose_ball(side: f64, off: [f64; 2], radius: f64) -> (Body, [f64; 3], Record) {
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+
+    let base_y = if side < 0.0 { -24.0 } else { 0.0 };
+    let wall_y = if side < 0.0 { -8.0 } else { 0.0 };
+    let label = format!("side {side}, off {off:?}, radius {radius}");
+    let base = make_box([0.0, base_y, 0.0], [32.0, 24.0, 8.0])
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let wall = make_box([0.0, wall_y, 8.0], [32.0, 8.0, 10.0])
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let body = boolean(base, wall, BooleanOp::Union)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"))
+        .unwrap_or_else(|| panic!("{label}: empty wall join"));
+    let center = [16.0, side * (8.0 + off[0]), 8.0 + off[1]];
+    let ball = make_sphere(center, radius).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let (ball_record, _) = ball
+        .to_record()
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let body = boolean(body, ball, BooleanOp::Union)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"))
+        .unwrap_or_else(|| panic!("{label}: empty ball join"));
+    (body, [3.0, side * 8.0, 8.0], ball_record)
+}
+
+/// The initial ball is clear of the wall and base by 0.25. Its centre is (0.5, 0.5)
+/// from the inside foot in section. The R4 rolling centre is (4, 4); the ball's nearest
+/// distance to that axis is 3.5 sqrt(2) - 0.25 > 4, so the entire ball is in the fill.
+/// The base and wall hold 8704 mm^3; the round adds 32 * 4^2 * (1 - pi/4).
+/// A chord of 4 sqrt(2) makes the same round. A D4 chamfer adds 32 * 4^2 / 2
+/// and also contains the ball (0.5 + 0.5 + 0.25 sqrt(2) < 4).
+#[test]
+fn inside_blends_unite_a_separate_ball_their_fill_swallows() {
+    all_fixes();
+    for side in [-1.0, 1.0] {
+        for (kind, size, added) in [
+            (Blend::Round, 4.0, 512.0 - 128.0 * PI),
+            (Blend::Chord, 4.0 * 2.0_f64.sqrt(), 512.0 - 128.0 * PI),
+            (Blend::Chamfer, 4.0, 256.0),
+        ] {
+            let label = format!("{kind:?}, side {side}");
+            let (body, foot, _) = wall_with_loose_ball(side, [0.5, 0.5], 0.25);
+            assert_eq!(
+                body.solid_count()
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}")),
+                2,
+                "{label}: before"
+            );
+            let edge = edge_at(&body, foot);
+            let made = blend(&body, kind, &[edge], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(made.dropped, [false], "{label}");
+            assert!(!made.made.is_empty(), "{label}: blend faces keep their log");
+            body.check_solid()
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(
+                body.solid_count()
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}")),
+                1,
+                "{label}"
+            );
+            let want = 8704.0 + added;
+            let got = volume(&body);
+            assert!((got - want).abs() < 1e-5, "{label}: {got}, want {want}");
+        }
+    }
+}
+
+/// Partial contact as in the report, at different sizes: in the YZ section the ball's
+/// centre is (1.2, 1.4), its radius 0.5. Its distance from the R4 axis is sqrt(14.6),
+/// so it crosses the cylinder (sqrt(14.6) - 0.5 < 4 < sqrt(14.6) + 0.5).
+/// Both the common volume and the part outside the fill are positive. The total must lie
+/// strictly between 9216 - 128 pi and that plus 4 pi * 0.5^3 / 3. Joining the ball
+/// after the round is an independent path to the same union, never an expected value recorded
+/// from this test's output.
+#[test]
+fn a_round_reaching_part_of_a_loose_ball_counts_the_common_volume_once() {
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+
+    all_fixes();
+    for side in [-1.0, 1.0] {
+        let (body, foot, _) = wall_with_loose_ball(side, [1.2, 1.4], 0.5);
+        let edge = edge_at(&body, foot);
+        blend(&body, Blend::Round, &[edge], &[4.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("side {side}: {e:?}"));
+        body.check_solid()
+            .unwrap_or_else(|e| panic!("side {side}: {e:?}"));
+        assert_eq!(
+            body.solid_count()
+                .unwrap_or_else(|e| panic!("side {side}: {e:?}")),
+            1,
+            "side {side}"
+        );
+
+        let base_y = if side < 0.0 { -24.0 } else { 0.0 };
+        let wall_y = if side < 0.0 { -8.0 } else { 0.0 };
+        let base = make_box([0.0, base_y, 0.0], [32.0, 24.0, 8.0])
+            .unwrap_or_else(|e| panic!("base, side {side}: {e:?}"));
+        let wall = make_box([0.0, wall_y, 8.0], [32.0, 8.0, 10.0])
+            .unwrap_or_else(|e| panic!("wall, side {side}: {e:?}"));
+        let rounded = boolean(base, wall, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("wall join, side {side}: {e:?}"))
+            .unwrap_or_else(|| panic!("wall join empty, side {side}"));
+        let edge = edge_at(&rounded, foot);
+        blend(
+            &rounded,
+            Blend::Round,
+            &[edge],
+            &[4.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("round first, side {side}: {e:?}"));
+        let ball = make_sphere([16.0, side * 9.2, 9.4], 0.5)
+            .unwrap_or_else(|e| panic!("ball, side {side}: {e:?}"));
+        let joined = boolean(rounded, ball, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("join last, side {side}: {e:?}"))
+            .unwrap_or_else(|| panic!("join last empty, side {side}"));
+        let got = volume(&body);
+        let bare = 9216.0 - 128.0 * PI;
+        assert!(got > bare && got < bare + PI / 6.0, "side {side}: {got}");
+        assert!(
+            (got - volume(&joined)).abs() < 1e-5,
+            "side {side}: {got} vs join last {}",
+            volume(&joined)
+        );
+    }
+}
+
+/// The neighbouring case stays separate: (3, 3) is sqrt(2) from the R4 axis, and
+/// sqrt(2) + 0.25 < 4, so the whole ball is on the empty side of the round. Its
+/// 4 pi * 0.25^3 / 3 = pi/48 mm^3 is kept once, with every original face and edge.
+/// Thus 32 * 24 * 8 + 32 * 8 * 10 + 32 * (16 - 4 pi) + pi/48
+/// = 9216 - 128 pi + pi/48 mm^3, in two solids. The optional second ball has
+/// section centre (0.5, 0.5): 3.5 sqrt(2) - 0.25 > 4, so it is entirely swallowed
+/// and contributes no extra volume or boundary. Mirroring Y preserves both conclusions.
+#[test]
+fn a_round_leaves_an_unreached_loose_ball_and_its_history_untouched() {
+    use solidcore_ops::history::{recorded, Change, FaceOrigin, Made};
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+
+    all_fixes();
+    for (side, reached) in [(-1.0, false), (1.0, false), (-1.0, true), (1.0, true)] {
+        let label = format!("side {side}, reached ball {reached}");
+        let (body, foot, clear) = wall_with_loose_ball(side, [3.0, 3.0], 0.25);
+        // A second ball at x = 8 is swallowed, forcing a real union while this one stays.
+        let (body, swallowed) = if reached {
+            let ball = make_sphere([8.0, side * 8.5, 8.5], 0.25)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let (record, _) = ball
+                .to_record()
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let joined = boolean(body, ball, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: empty join"));
+            (joined, Some(record))
+        } else {
+            (body, None)
+        };
+        assert_eq!(
+            body.solid_count()
+                .unwrap_or_else(|e| panic!("{label}: {e:?}")),
+            if reached { 3 } else { 2 },
+            "{label}: before"
+        );
+        let (before, order) = body
+            .to_record()
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        // A sphere's parameters are its exact rational net, even when its surface label
+        // is Sphere. Match each primitive face exactly, without assuming a label or order.
+        let ball_faces = |primitive: &Record| -> Vec<usize> {
+            assert!(!primitive.faces.is_empty(), "{label}: primitive faces");
+            primitive
+                .faces
+                .iter()
+                .map(|face| {
+                    let matches: Vec<_> = before
+                        .faces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.parameters() == face.parameters())
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert_eq!(matches.len(), 1, "{label}: primitive face kept by Join");
+                    matches[0]
+                })
+                .collect()
+        };
+        let balls = ball_faces(&clear);
+        let swallowed: Vec<_> = swallowed.as_ref().map(ball_faces).unwrap_or_default();
+        let edge = edge_at(&body, foot);
+        let history = recorded(&body, &order, Made::Plain, || {
+            blend(&body, Blend::Round, &[edge], &[4.0], &[], Corners::Filled).map(|_| ())
+        })
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        body.check_solid()
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(
+            body.solid_count()
+                .unwrap_or_else(|e| panic!("{label}: {e:?}")),
+            2,
+            "{label}"
+        );
+        let want = 9216.0 - 128.0 * PI + PI / 48.0;
+        assert!((volume(&body) - want).abs() < 1e-5, "{label}");
+        let (after, _) = body
+            .to_record()
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(history.faces.len(), after.faces.len(), "{label}");
+        assert_eq!(history.edges.len(), after.edges.len(), "{label}");
+        for (e, edge) in before.edges.iter().enumerate() {
+            if edge.uses.iter().any(|u| balls.contains(&(u.face as usize))) {
+                let kept: Vec<_> = history
+                    .edges
+                    .iter()
+                    .filter(|from| from.contains(&e))
+                    .collect();
+                assert_eq!(kept.len(), 1, "{label}: edge {e}");
+                assert_eq!(kept[0].as_slice(), &[e], "{label}: edge {e} origins");
+            }
+            if edge
+                .uses
+                .iter()
+                .any(|u| swallowed.contains(&(u.face as usize)))
+            {
+                assert!(
+                    history.edges.iter().all(|from| !from.contains(&e)),
+                    "{label}: swallowed edge {e}"
+                );
+            }
+        }
+        for ball in balls {
+            let kept: Vec<_> = history
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face(ball)))
+                .collect();
+            assert_eq!(kept.len(), 1, "{label}: face {ball}");
+            let (i, face) = kept[0];
+            assert_eq!(face.origins, [FaceOrigin::Face(ball)], "{label}: origins");
+            assert_eq!(face.change, Change::Kept, "{label}: face {ball}");
+            assert_eq!(after.faces[i].parameters(), before.faces[ball].parameters());
+        }
+        for ball in swallowed {
+            assert!(
+                history
+                    .faces
+                    .iter()
+                    .all(|f| !f.origins.contains(&FaceOrigin::Face(ball))),
+                "{label}: swallowed face {ball}"
+            );
+        }
+    }
+}
+
 /// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
 /// on its side at `phase` plus whole turns of 2 pi / `count` from +Y, cut from z = 2 up,
 /// each scallop's floor edge rounded at 5.

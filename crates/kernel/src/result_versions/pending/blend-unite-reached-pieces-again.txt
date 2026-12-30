@@ -1,0 +1,1 @@
+blend: a fillet or inside chamfer that runs into a separate piece joins it again, where 0.78.0 had that taken out and left two pieces (#42713)
