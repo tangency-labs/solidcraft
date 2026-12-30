@@ -2337,7 +2337,8 @@ fn inspect_reads_several_features_at_one_revision() {
     assert_eq!(items[0], listed(&mut s, sketch, 0));
     assert_eq!(
         run(&mut s, "timeline.inspect", json!({"feature": sketch})),
-        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "error": null, "id": sketch, "inputs": [], "name": "Sketch1",
+        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "design_units": "mm", "error": null, "id": sketch, "inputs": [],
+            "name": "Sketch1",
             "omitted": [{"field": "sketch", "what": "the sketch geometry (sketch.inspect; edit it with the sketch commands)"}],
             "rolled_back": true, "suppressed": false, "type": "sketch", "type_name": "Sketch", "warning": null})
     );
@@ -8650,4 +8651,39 @@ fn timeline_edit_names_the_refused_field_and_points_to_redefine() {
     );
     let def = run(&mut s, "timeline.inspect", json!({"feature": "TROUS_D4_x6"}))["definition"].clone();
     assert!(def["to_ref"].is_object(), "{def}");
+}
+
+/// A construction plane offset from a face saves where the face was when the plane was made. When
+/// the plane is not built, what uses it fails instead of going back there.
+#[test]
+fn what_uses_an_unbuilt_plane_on_a_face_fails_instead_of_going_back_to_where_the_face_was() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "rise", "expression": "6 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [4, 4, 40], "body_name": "Nub"}));
+    let step = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": "rise", "corner": [25, 5, 10], "operation": "join", "targets": ["Base"]}),
+    );
+    let step = step["feature"].clone();
+    let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 10, 16]}, "offset": 2, "name": "P"}))["feature"].clone();
+    run(&mut s, "solid.mirror", json!({"bodies": ["Nub"], "plane": "P"}));
+    let copy_height = |s: &Session| {
+        let state = s.model.state();
+        state.bodies.iter().find(|b| b.name == "Nub (2)").map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.z)
+    };
+    let failing = |reply: &Value| -> Vec<String> {
+        reply["failing"].as_array().into_iter().flatten().filter_map(|f| f["feature"].as_str().map(String::from)).collect()
+    };
+    // The plane is at 10 + 16 + 2 = 28 once the step is taller; the nub's middle is at 41.5.
+    run(&mut s, "parameters.change", json!({"name": "rise", "expression": "16 mm"}));
+    assert!((copy_height(&s).unwrap() - 14.5).abs() < 1e-6, "{:?}", copy_height(&s));
+    for (suppressed, broken) in [(&plane, &["Mirror1"][..]), (&step, &["P", "Mirror1"][..])] {
+        let reply = run(&mut s, "timeline.suppress", json!({"feature": suppressed}));
+        assert_eq!(failing(&reply), broken, "{reply}");
+        assert_eq!(copy_height(&s), None, "no copy where the face used to be");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((copy_height(&s).unwrap() - 14.5).abs() < 1e-6, "{:?}", copy_height(&s));
+    }
 }
