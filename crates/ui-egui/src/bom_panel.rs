@@ -613,7 +613,7 @@ mod tests {
         let bom = h.app.session.execute("assembly.bom", &json!({"path":csv})).unwrap();
         assert_eq!(bom["rows"][0]["count"], 2);
         assert_eq!(super::row_quantity(&bom["rows"][0]), "8 pcs");
-        let file = std::fs::read_to_string(csv).unwrap();
+        let file = std::fs::read_to_string(&csv).unwrap();
         let fields: Vec<_> = file.lines().nth(1).unwrap().split(',').collect();
         assert_eq!((fields[4], fields[7]), ("\"2\"", "\"8\""));
         h.app.run("component.create", json!({"name":"Cord","virtual":true,"bom_quantity":"150 mm"})).unwrap();
