@@ -281,6 +281,7 @@ pub use file::use_import_cache_dir;
 pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use frame_gusset::gusset_largest_sizes;
 pub use frame_rotate_member::{lines_to_touch, member_touching};
 pub use gears::gear_diameters;
 #[doc(hidden)]
@@ -422,6 +423,7 @@ mod point_cloud_deviation;
 mod pulleys;
 #[cfg(test)]
 mod pulleys_tests;
+pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;

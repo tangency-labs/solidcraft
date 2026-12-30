@@ -1844,6 +1844,257 @@ fn a_convex_round_larger_than_the_round_beyond_is_not_rolled_over() {
     }
 }
 
+/// The rim of a recess with `sides` equal sides, 6 from its middle, in a plate whose top runs
+/// through a concave round of 3 up into a wall (solidcraft#42295). The side at x = 0 faces the
+/// round, its foot `gap` away.
+mod recess_rim_beside_a_round {
+    use super::*;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    const ROUND: f64 = 3.0;
+    const INNER: f64 = 6.0;
+
+    /// The direction of side `i`, from the recess's middle.
+    fn side(sides: usize, i: usize) -> [f64; 2] {
+        let a = 2.0 * PI * i as f64 / sides as f64;
+        [det::cos(a), det::sin(a)]
+    }
+
+    /// The middle of the rim's edge on side `i`.
+    fn middle(sides: usize, i: usize) -> [f64; 3] {
+        let [c, s] = side(sides, i);
+        [INNER * c - INNER, INNER * s, 0.0]
+    }
+
+    fn plate(sides: usize, gap: f64) -> Body {
+        let outer = INNER / det::cos(PI / sides as f64);
+        let corners: Vec<[f64; 2]> = (0..sides)
+            .map(|i| {
+                let a = (2 * i + 1) as f64 * PI / sides as f64;
+                [outer * det::cos(a) - INNER, outer * det::sin(a)]
+            })
+            .collect();
+        plate_with(gap, &corners)
+    }
+
+    /// The plate with the recess of the outline `corners`, the round's foot at `x = gap`.
+    fn plate_with(gap: f64, corners: &[[f64; 2]]) -> Body {
+        let foot = gap + ROUND;
+        let floor = make_box([-20.0, -16.0, -10.0], [20.0 + foot, 32.0, 10.0]).unwrap();
+        let wall = make_box([foot, -16.0, -10.0], [8.0, 32.0, 30.0]).unwrap();
+        let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_at(&b, [foot, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[ROUND], &[], Corners::Filled).unwrap();
+        let point = |i: usize| {
+            let [x, y] = corners[i % corners.len()];
+            Vec2::new(x, y)
+        };
+        let segs = (0..corners.len())
+            .map(|i| Seg2::Line {
+                a: point(i),
+                b: point(i + 1),
+            })
+            .collect();
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let tool = extrude_planar_regions(&Plane::XY, &[outline], -5.0, 5.0).unwrap();
+        boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    /// The plate's top at `x`, and how high a ball of radius `r` under it has its centre there.
+    fn heights(gap: f64, r: f64, x: f64) -> (f64, f64) {
+        let past = (x - gap).max(0.0);
+        let under = |d: f64| ROUND - (d * d - past * past).sqrt();
+        (under(ROUND), under(ROUND + r))
+    }
+
+    /// The highest point over `(x, y)` that a ball reaches rolling in the material along side
+    /// `i`; `None` over the recess's side of it. A place `d` from the side is reached from
+    /// further in where the ball that touches the top there is clear of the side. Else the ball
+    /// touches the side: its centre is `r` from it, and somewhere along it the ball is highest.
+    fn reached(sides: usize, i: usize, gap: f64, r: f64, [x, y]: [f64; 2]) -> Option<f64> {
+        let [c, s] = side(sides, i);
+        let d = (x + INNER) * c + y * s - INNER;
+        let along = y * c - (x + INNER) * s;
+        if d <= 0.0 {
+            return None;
+        }
+        let (top, _) = heights(gap, r, x);
+        if d + r * (x - gap).max(0.0) / ROUND * c >= r {
+            return Some(top);
+        }
+        let half = (r * r - (r - d) * (r - d)).sqrt();
+        let ball = |t: f64| {
+            let (_, centre) = heights(gap, r, (INNER + r) * c - t * s - INNER);
+            centre + (half * half - (along - t) * (along - t)).max(0.0).sqrt()
+        };
+        let (mut low, mut high) = (along - half, along + half);
+        for _ in 0..50 {
+            let third = (high - low) / 3.0;
+            if ball(low + third) < ball(high - third) {
+                low += third;
+            } else {
+                high -= third;
+            }
+        }
+        Some(ball(0.5 * (low + high)).min(top))
+    }
+
+    /// What rounds of `r` on the sides `picked` take: the height between the top and the highest
+    /// ball, over the ground beside each side out to the bisectors of the corners. A side not
+    /// picked keeps the top whole. With the distance `r t^2` the integrand is smooth at the side,
+    /// where the ball's height has a square root.
+    fn taken(sides: usize, picked: &[usize], gap: f64, r: f64) -> f64 {
+        const N: usize = 240;
+        let widen = det::tan(PI / sides as f64);
+        let mut sum = 0.0;
+        for i in 0..sides {
+            let [c, s] = side(sides, i);
+            for j in 0..N {
+                let t = (j as f64 + 0.5) / N as f64;
+                let d = r * t * t;
+                let width = 2.0 * (INNER + d) * widen;
+                for k in 0..N {
+                    let v = width * ((k as f64 + 0.5) / N as f64 - 0.5);
+                    let at = [(INNER + d) * c - v * s - INNER, (INNER + d) * s + v * c];
+                    let (top, _) = heights(gap, r, at[0]);
+                    let left = [i, (i + 1) % sides, (i + sides - 1) % sides]
+                        .into_iter()
+                        .filter_map(|n| {
+                            let kept = reached(sides, n, gap, r, at)?;
+                            Some(if picked.contains(&n) { kept } else { top })
+                        })
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    sum += (top - left) * 2.0 * r * t / N as f64 * width / N as f64;
+                }
+            }
+        }
+        sum
+    }
+
+    fn assert_rounded(sides: usize, picked: &[usize], gap: f64, r: f64) {
+        let what = format!("{sides} sides, {picked:?} picked, gap {gap}, r {r}");
+        let b = plate(sides, gap);
+        let before = b.volume(1e-9).unwrap();
+        let edges: Vec<usize> = picked
+            .iter()
+            .map(|&i| edge_at(&b, middle(sides, i)))
+            .collect();
+        let made = blend(
+            &b,
+            Blend::Round,
+            &edges,
+            &vec![r; edges.len()],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        assert!(made.made.len() >= picked.len(), "{what}: {:?}", made.made);
+        let (got, want) = (
+            before - b.volume(1e-9).unwrap(),
+            taken(sides, picked, gap, r),
+        );
+        assert!(
+            (got - want).abs() < 2e-4 * want,
+            "{what}: took {got}, the ball leaves {want}"
+        );
+    }
+
+    /// The strip is wide enough: the rounds stay on the flat top and meet in the kernel's own
+    /// corners. Holds the integral of [`taken`] to a build that does not use the sides.
+    #[test]
+    fn a_rim_whose_rounds_stay_on_the_flat_takes_what_the_ball_leaves() {
+        fixes();
+        assert_rounded(4, &[0, 1, 2, 3], 1.0, 0.8);
+        assert_rounded(6, &[0, 1, 2, 3, 4, 5], 1.0, 0.8);
+    }
+
+    /// The strip is narrower than the round, which was refused: "no corner where its rounds meet
+    /// could be built at this size", or as a contact line leaving its face.
+    #[test]
+    fn a_rim_whose_round_rolls_over_the_strip_onto_the_round_builds() {
+        fixes();
+        for (gap, r) in [(0.2, 0.22), (0.2, 0.8), (0.05, 0.8), (0.2, 2.0)] {
+            assert_rounded(4, &[0, 1, 2, 3], gap, r);
+            assert_rounded(6, &[0, 1, 2, 3, 4, 5], gap, r);
+        }
+    }
+
+    /// Part of the rim: a side not picked stays sharp, and the round beside it ends on its wall.
+    #[test]
+    fn two_neighbouring_edges_of_the_rim_build() {
+        fixes();
+        assert_rounded(4, &[0, 1], 0.2, 0.8);
+        assert_rounded(6, &[5, 0], 0.2, 0.8);
+    }
+
+    /// The rim of `b`'s square recess is refused at 0.8, and `b` is as it was.
+    fn assert_left_alone(b: &Body) {
+        let before = b.volume(1e-9).unwrap();
+        let edges: Vec<usize> = (0..4).map(|i| edge_at(b, middle(4, i))).collect();
+        blend(b, Blend::Round, &edges, &[0.8; 4], &[], Corners::Filled).unwrap_err();
+        assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
+    }
+
+    /// A square recess 0.2 from the plate's outer side, a sharp edge. The rounds beside that side
+    /// end where the plate does, not on another round, and the one along it would pass its edge:
+    /// these are not sides that make up the part, so the refusal stands and the part is left alone.
+    #[test]
+    fn a_rim_beside_the_plates_sharp_edge_is_left_alone() {
+        fixes();
+        let floor = make_box([-20.0, -16.0, -10.0], [20.2, 32.0, 10.0]).unwrap();
+        let recess = make_box([-12.0, -6.0, -5.0], [12.0, 12.0, 10.0]).unwrap();
+        let b = boolean(floor, recess, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        assert_left_alone(&b);
+    }
+
+    /// The recess turned a little against the round, so the strip narrows along its side. That
+    /// side's round is built under the concave round and not onto it (main refuses it in the
+    /// recess), 3.6 % too much taken over the whole rim at a turn of 0.02. It is no answer:
+    /// either the rim takes what the ball leaves, or it is refused.
+    #[test]
+    fn a_rim_turned_against_the_round_is_never_cut_into_the_round() {
+        fixes();
+        for turn in [0.005, 0.02, 0.05] {
+            let (s, c) = (det::sin(turn), det::cos(turn));
+            let at = |[x, y]: [f64; 2]| [x * c - y * s - INNER, x * s + y * c, 0.0];
+            let corners = [[6.0, 6.0], [-6.0, 6.0], [-6.0, -6.0], [6.0, -6.0]].map(at);
+            let nearest = corners.iter().fold(f64::NEG_INFINITY, |a, p| a.max(p[0]));
+            let b = plate_with(0.2 + nearest, &corners.map(|[x, y, _]| [x, y]));
+            let before = b.volume(1e-9).unwrap();
+            let edges: Vec<usize> = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]]
+                .map(|p| edge_at(&b, at(p)))
+                .to_vec();
+            let made = blend(&b, Blend::Round, &edges, &[0.8; 4], &[], Corners::Filled);
+            if made.is_ok() {
+                // on a wide strip the four rounds take 6.7889, and each side at most its part
+                // less than that: the turned side takes less than on a wide strip, as it runs
+                // onto the round for more than half its length
+                let took = before - b.volume(1e-9).unwrap();
+                assert!(took < 6.7, "turn {turn}: took {took}");
+            }
+        }
+    }
+
+    /// A post stands in the recess and rises through the rounds' height beside the rim. It is no
+    /// part of the sides, so the rounds are refused as before and the part is left alone.
+    #[test]
+    fn a_rim_with_a_post_in_its_recess_is_left_alone() {
+        fixes();
+        let b = plate(4, 0.2);
+        let post = make_box([-7.0, -1.0, -6.0], [2.0, 2.0, 8.0]).unwrap();
+        let b = boolean(b, post, BooleanOp::Union).unwrap().unwrap();
+        assert_left_alone(&b);
+    }
+}
+
 /// A concave round between a plane and a boss, past a face that runs on tangentially into the
 /// boss (#15767, the round of SolidCraft #15641's test9 between its arm and its R18 boss). The
 /// section, in the xy plane and swept 5 along z: a rectangle x -72..0, y -65..-40, joined below

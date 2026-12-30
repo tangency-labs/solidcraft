@@ -11923,6 +11923,79 @@ fn gusset_that_does_not_fit_says_the_largest_sizes_that_do() {
 }
 
 #[test]
+/// #36486: the sizes the window opens with are made no larger than fits, one by one, and build.
+fn gusset_largest_sizes_fit_the_picked_faces_and_change_nothing() {
+    let args = |s: &Session| {
+        json!({"supports":[gusset_pick(s,"Side",[10.,20.,2.],[1.,0.,0.]),gusset_pick(s,"Foot",[20.,10.,2.],[0.,1.,0.])],
+            "leg1":"75 mm","leg2":"75 mm","thickness":"6 mm","body_name":"Gusset"})
+    };
+    // The side stands 30 mm above the foot, which is 20 mm long: 10 mm bars, then 4 mm ones.
+    for (deep, thickness) in [(10.0, 6.0), (4.0, 4.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":10,"width":40,"height":deep,"body_name":"Side"}));
+        run(&mut s, "solid.box", json!({"corner":[10,0,0],"length":20,"width":10,"height":deep,"body_name":"Foot"}));
+        let mut p = args(&s);
+        let before = s.doc.to_json();
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), Some([30.0, 20.0, thickness]));
+        assert_eq!(s.doc.to_json(), before);
+        p["leg1"] = json!(30);
+        p["leg2"] = json!(20);
+        p["thickness"] = json!(thickness);
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), Some([30.0, 20.0, thickness]));
+        run(&mut s, "frame.gusset", p.clone());
+        assert!(rel(gusset_volume(&s), 30.0 * 20.0 / 2.0 * thickness) < 1e-7);
+        // Past the end of the faces no size fits.
+        p["offset"] = json!(50);
+        assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), None);
+    }
+    // Where they fit, the wanted sizes stay.
+    let s = gusset_joint();
+    assert_eq!(crate::gusset_largest_sizes(&s, &gusset_args(&s)).unwrap(), Some([80.0, 100.0, 6.0]));
+}
+
+#[test]
+/// The suggested sizes read a bare number and a formula in the design's units, as the feature does.
+fn gusset_largest_sizes_read_an_inch_design_as_the_feature_does() {
+    let mut s = gusset_joint();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    run(&mut s, "parameters.add", json!({"name":"w","expression":"0.05 in"}));
+    // The faces are 40 mm wide and the plate stands 2.54 mm off their middle.
+    for offset in ["0.1 in", "0.1", "w + 0.05"] {
+        let mut p = gusset_args(&s);
+        for (key, value) in [("leg1", "75 mm"), ("leg2", "75 mm"), ("thickness", "100 mm"), ("offset", offset)] {
+            p[key] = json!(value);
+        }
+        let [_, _, thickness] = crate::gusset_largest_sizes(&s, &p).unwrap().unwrap();
+        assert_eq!(thickness, 34.92, "{offset}");
+        p["thickness"] = json!(format!("{thickness} mm"));
+        run(&mut s, "frame.gusset", p.clone());
+        run(&mut s, "edit.undo", json!({}));
+        p["thickness"] = json!("35 mm");
+        assert!(s.execute("frame.gusset", &p).is_err(), "{offset}");
+    }
+}
+
+#[test]
+/// A part moved and not captured yet: the suggested sizes fit it where it is shown and picked.
+fn gusset_largest_sizes_fit_a_moved_part_where_it_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":300,"body_name":"Post"}));
+    let part = run(&mut s, "component.create", json!({"name":"Arm","grounded":false}));
+    run(&mut s, "solid.box", json!({"corner":[20,-20,0],"length":300,"width":40,"height":40,"body_name":"Rail"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    // 10 mm sideways: 30 mm of the two widths still face each other.
+    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[0,10,0],"capture":false}));
+    assert!(!s.pending_moves.is_empty());
+    let mut p = json!({"supports":[gusset_pick(&s,"Post",[20.,0.,100.],[1.,0.,0.]),gusset_pick(&s,"Rail",[100.,0.,40.],[0.,0.,1.])],
+        "leg1":80,"leg2":100,"thickness":100,"body_name":"Gusset"});
+    assert_eq!(crate::gusset_largest_sizes(&s, &p).unwrap(), Some([80.0, 100.0, 30.0]));
+    assert!(!s.pending_moves.is_empty(), "the move is still not captured");
+    p["thickness"] = json!(30);
+    run(&mut s, "frame.gusset", p);
+    assert!(rel(gusset_volume(&s), 80.0 * 100.0 / 2.0 * 30.0) < 1e-7);
+}
+
+#[test]
 /// Contact must cover the whole strip: a cut between valid endpoints still breaks support.
 fn gusset_contact_detects_a_hole_between_its_endpoints() {
     let mut s = gusset_joint();

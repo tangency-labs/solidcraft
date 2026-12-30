@@ -398,6 +398,140 @@ const RUNOUT: &str = "#246=CIRCULAR_RUNOUT_TOLERANCE('F4','',#243,#241,(#245));"
 const ZONE_FORM: &str = "#239=TOLERANCE_ZONE_FORM('cylindrical or circular');";
 const END: &str = "ENDSEC;\nEND-ISO-10303-21;";
 
+const MAGNITUDE: &str = "#224=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#5);";
+
+/// #42346: a tolerance of 0.02 in is 0.02 x 25.4 = 0.508 mm however the file defines the inch: over
+/// any SI length, with its records together or alone, and with a factor of one record or two. A
+/// centimetre written alone came in as 0.0508 mm, and a metre as 0.000508 mm.
+#[test]
+fn an_inch_reads_at_its_size_whatever_it_is_defined_over() {
+    let mut want = edited(&[]);
+    let mut check = |value: &str, unit: &str| {
+        let records =
+            format!("#224=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({value}),#303);\n#302=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n{unit}");
+        let read = edited(&[(MAGNITUDE, &records)]);
+        let got = read.pmi.tolerances[0].value_mm;
+        assert!((got - 0.508).abs() < 1e-12, "{got}: {unit}");
+        want.pmi.tolerances[0].value_mm = got;
+        assert_eq!(read, want, "{unit}");
+    };
+    for (prefix, factor) in
+        [(".MILLI.", "25.4"), (".CENTI.", "2.54"), (".DECI.", "0.254"), ("$", "0.0254"), (".KILO.", "2.54E-5"), (".MICRO.", "25400.")]
+    {
+        for base in [format!("SI_UNIT(*,{prefix},.METRE.)"), format!("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT({prefix},.METRE.))")] {
+            for measure in [
+                format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({factor}),#300)"),
+                format!("(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE({factor}),#300))"),
+            ] {
+                for inch in ["(CONVERSION_BASED_UNIT('INCH',#301)LENGTH_UNIT()NAMED_UNIT(#302))", "CONVERSION_BASED_UNIT(#302,'INCH',#301)"] {
+                    check("0.02", &format!("#300={base};\n#301={measure};\n#303={inch};"));
+                }
+            }
+        }
+    }
+    // The SI units themselves written alone, and 0.001 of 20 in given as a unit of its own.
+    check("0.508", "#303=SI_UNIT(*,.MILLI.,.METRE.);");
+    check("0.0508", "#303=SI_UNIT(*,.CENTI.,.METRE.);");
+    check("0.000508", "#303=SI_UNIT(*,$,.METRE.);");
+    check(
+        "0.001",
+        "#299=SI_UNIT(*,.CENTI.,.METRE.);
+#300=CONVERSION_BASED_UNIT(#302,'INCH',#298);
+#298=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#299);
+#301=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(20.),#300);
+#303=(CONVERSION_BASED_UNIT('TWENTY INCH',#301)LENGTH_UNIT()NAMED_UNIT(#302));",
+    );
+}
+
+/// #42346: a tolerance whose unit is no length, or has no size this reader can tell, is listed with
+/// its measure and unit, never read as so many mm; the others still read.
+#[test]
+fn a_tolerance_in_a_unit_that_is_no_known_length_is_listed_with_its_unit() {
+    let all = edited(&[]);
+    let known = "unit #303 is not one this reader knows";
+    for (unit, why) in [
+        ("SI_UNIT(*,$,.RADIAN.)", "#224 is a length, and its unit #303 is an angle's"),
+        ("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))", "#224 is a length, and its unit #303 is an angle's"),
+        ("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))", known),
+        ("(CONVERSION_BASED_UNIT('INCH',#304)LENGTH_UNIT()NAMED_UNIT(*))", known),
+        ("(CONVERSION_BASED_UNIT('INCH',#305)LENGTH_UNIT()NAMED_UNIT(*))", known),
+        ("(CONVERSION_BASED_UNIT('INCH',#306)LENGTH_UNIT()NAMED_UNIT(*))", known),
+        ("SI_UNIT(*,.WIBBLE.,.METRE.)", known),
+        ("SI_UNIT(*,$,.GRAM.)", known),
+        ("SI_UNIT(.METRE.)", known),
+        ("(CONTEXT_DEPENDENT_UNIT('INCH')LENGTH_UNIT()NAMED_UNIT(*))", known),
+    ] {
+        let records = format!(
+            "#224=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#303);\n#303={unit};\n#304=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(25.4),#6);\n#305=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.),#5);\n#306=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#303);"
+        );
+        let read = edited(&[(MAGNITUDE, &records)]);
+        assert_eq!(read.pmi.tolerances, all.pmi.tolerances[1..], "{unit}");
+        let [line] = read.not_read.as_slice() else { panic!("{unit}: {:?}", read.not_read) };
+        assert!(line.contains("`F1`") && line.contains("#224") && line.contains(why), "{unit}: {line}");
+    }
+}
+
+/// #42346: a dimension on a vertex finds it where the bodies have it. Once in a file whose own unit
+/// is an inch over a centimetre written alone, whose points come in at 2.54 mm per unit while its
+/// tolerances read as the inches they are; and once where only the product's context is in inches
+/// and the bodies' own is in mm.
+#[test]
+fn a_vertex_is_found_at_the_size_the_bodies_came_in() {
+    let (bodies, pmi) = every_kind();
+    let text = export(&bodies, &pmi).text;
+    let changed = |changes: &[(&str, &str)]| {
+        changes.iter().fold(text.clone(), |text, (line, by)| {
+            assert_eq!(text.matches(line).count(), 1, "the export has `{line}` once");
+            text.replace(line, by)
+        })
+    };
+    // The block's length along x, and what is read.
+    let read = |text: &str| {
+        let bodies = crate::step_import(text).unwrap().bodies;
+        let xs: Vec<f64> = bodies.iter().find(|b| b.face_origin.len() == 6).unwrap().body.record().vertices.iter().map(|v| v.point[0]).collect();
+        (xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min), step_read_pmi(text, &bodies).unwrap())
+    };
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got}, not {want}");
+    let unit = "#5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));";
+    let (length, mm) = read(&changed(&[(unit, unit)]));
+    near(length, 40.0);
+    assert!(mm.not_read.is_empty(), "{:?}", mm.not_read);
+
+    let over_cm = "#5=(CONVERSION_BASED_UNIT('INCH',#999001)LENGTH_UNIT()NAMED_UNIT(*));
+#999000=SI_UNIT(*,.CENTI.,.METRE.);
+#999001=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#999000);";
+    let (length, inch) = read(&changed(&[(unit, over_cm)]));
+    near(length, 40.0 * 2.54);
+    assert!(inch.not_read.is_empty(), "{:?}", inch.not_read);
+    assert_eq!(inch.pmi.dimensions.len(), mm.pmi.dimensions.len());
+    for (inch, mm) in inch.pmi.tolerances.iter().zip(&mm.pmi.tolerances) {
+        near(inch.value_mm, mm.value_mm * 25.4);
+    }
+
+    let context = text.lines().find(|l| l.starts_with("#9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)")).unwrap();
+    let in_inches = format!(
+        "{}\n{}\n#999002=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);\n#999003=(CONVERSION_BASED_UNIT('INCH',#999002)LENGTH_UNIT()NAMED_UNIT(*));",
+        context.replace("_CONTEXT((#5,", "_CONTEXT((#999003,"),
+        context.replace("#9=", "#999009=")
+    );
+    assert!(in_inches.contains("((#999003,"));
+    // The bodies' representation written as one record, and as one of several.
+    for complex in [false, true] {
+        let of_bodies = |l: &str| match l.split_once("=ADVANCED_BREP_SHAPE_REPRESENTATION(") {
+            Some((id, values)) if complex => {
+                let values = values.replace(",#9);", ",#999009)");
+                format!("{id}=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION({}SHAPE_REPRESENTATION());", values.replace(");", ")"))
+            }
+            Some(_) => l.replace(",#9);", ",#999009);"),
+            None if l == context => in_inches.clone(),
+            None => l.to_owned(),
+        };
+        let (length, two) = read(&text.lines().map(of_bodies).collect::<Vec<_>>().join("\n"));
+        near(length, 40.0);
+        assert_eq!(two, mm, "{complex}");
+    }
+}
+
 /// #38934: a tolerance read without its condition is another requirement (a flatness for each
 /// 6 × 6 mm is not one for the whole face), so it is listed by its name with the condition.
 #[test]
