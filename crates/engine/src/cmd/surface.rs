@@ -211,6 +211,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             points,
             shown_pick: false,
         };
+        super::surface_mirror::keep_positions(s, &kind)?;
         add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {

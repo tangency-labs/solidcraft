@@ -4,7 +4,7 @@
 use schemars::SchemaGenerator;
 use serde_json::{Value, json};
 
-use super::types::PlaneParam;
+use super::types::PlaneOrFace;
 
 /// The continuity word of an edge in a mirror plane, in any case.
 pub fn is_mirror(continuity: Option<&Value>) -> bool {
@@ -19,14 +19,14 @@ pub fn mirror(o: &Value, key: &str, name: &str) -> Result<bool, String> {
         if !on {
             return Err(format!("{name}: `plane` goes with `{key}` mirror"));
         }
-        serde_json::from_value::<PlaneParam>(plane.clone()).map_err(|e| format!("{name}.plane: {e}"))?;
+        serde_json::from_value::<PlaneOrFace>(plane.clone()).map_err(|e| format!("{name}.plane: {e}"))?;
     }
     Ok(on)
 }
 
 /// The schema of `plane` beside a `mirror` continuity.
 pub fn plane_schema(generator: &mut SchemaGenerator) -> Value {
-    let plane = generator.subschema_for::<PlaneParam>();
+    let plane = generator.subschema_for::<PlaneOrFace>();
     json!({
         "description": "With `mirror`: the mirror plane. Left out, it is found from the curve, which must then not be straight.",
         "anyOf": [plane, {"type": "null"}]

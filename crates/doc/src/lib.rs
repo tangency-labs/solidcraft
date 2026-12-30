@@ -372,6 +372,7 @@ pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::pattern_row_shown;
+pub use eval::plane_in_component;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resent_edge_path_names;

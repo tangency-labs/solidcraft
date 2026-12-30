@@ -159,6 +159,12 @@ pub(super) fn eval(
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
+                // In the feature's component whatever frame the loop is found in below: a picked face
+                // is read from the model as it is kept.
+                let mut planes = Vec::new();
+                for side in continuity.edges.iter().filter_map(|e| e.mirror.as_ref()) {
+                    planes.push(mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("an edge's mirror plane: {e}")))?);
+                }
                 let (patch, report) = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
@@ -170,14 +176,8 @@ pub(super) fn eval(
                     let (held, own_held) = (Held::of(f, 0, edges.len()), Held::of(f, edges.len(), own.len()));
                     let (edges, own) = (followed(&on, held, edges, &mut doubts)?, followed(&on, own_held, &own, &mut doubts)?);
                     doubts.say(warning);
-                    let mut mirrors = Vec::new();
-                    for (e, at) in continuity.edges.iter().zip(&own) {
-                        if let Some(side) = &e.mirror {
-                            let plane =
-                                mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("an edge's mirror plane: {e}")))?;
-                            mirrors.push((*at, plane));
-                        }
-                    }
+                    let mirrored = continuity.edges.iter().zip(&own).filter(|(e, _)| e.mirror.is_some()).map(|(_, at)| *at);
+                    let mirrors = mirrored.zip(planes).collect();
                     let spec = kernel::PatchSpec {
                         continuity: continuity.all,
                         edges: continuity.edges.iter().zip(own).filter(|(e, _)| e.mirror.is_none()).map(|(e, at)| (at, e.g)).collect(),
@@ -2599,9 +2599,28 @@ fn mirror_plane(
     f: &Feature,
     side: &crate::MirrorSide,
 ) -> Result<Option<cad_values::Plane>> {
-    let Some(plane) = &side.plane else { return Ok(None) };
-    let named = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
-    doc.resolve_plane_in(vals, &named, 0, f.component, Some(st)).map(Some)
+    side.plane.as_ref().map(|plane| plane_in_component(doc, vals, st, f.component, plane)).transpose()
+}
+
+/// Where `plane` is in the frame of `component`, whose feature names it: a construction plane of
+/// another component where that one puts it, and a picked face where its body has it in `st`, the
+/// model as it is kept.
+///
+/// # Errors
+/// A plane that is gone, or a face that cannot be found on its body.
+pub fn plane_in_component(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    plane: &PlaneRef,
+) -> Result<cad_values::Plane> {
+    if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
+        let framed = crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, component)?;
+        return doc.resolve_attached_plane(vals, plane, component, st, &framed);
+    }
+    let named = crate::eval::construction_planes_in_frame(doc, st, component, plane)?;
+    doc.resolve_plane_in(vals, &named, 0, component, Some(st))
 }
 
 /// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back

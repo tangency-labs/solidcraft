@@ -425,23 +425,27 @@ pub(crate) fn middle(s: &Session, picks: &[&Sel]) -> Option<Vec3> {
     for x in picks {
         match x {
             Sel::Edge { body, index, .. } => pieces.push(st.body(body)?.mesh().edges.get(*index)?.clone()),
-            Sel::SketchCurve { id, .. } => {
-                let ss = st.sketch(crate::dialogs::picks_sketch_in(s, std::slice::from_ref(*x), None)?)?;
-                match ss.sketch.curve_index(id) {
-                    Some(ci) => {
-                        let steps = 8;
-                        let segs = ss.sketch.segs(ci);
-                        let pts = segs.iter().flat_map(|g| (0..=steps).map(move |k| g.point_at(f64::from(k) / f64::from(steps))));
-                        pieces.push(pts.map(|p| ss.plane.to_world(p)).collect());
-                    }
-                    None => pieces.push(ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi))?.pts.clone()),
-                }
-            }
+            Sel::SketchCurve { .. } => pieces.push(sketch_curve(s, x)?),
             _ => {}
         }
     }
     let line = joined(pieces);
     (!line.is_empty()).then(|| crate::selection::polyline_mid(&line))
+}
+
+/// Points of the sketch curve picked by `x`, from its start to its end, each on the curve itself,
+/// where the design shows it.
+pub(crate) fn sketch_curve(s: &Session, x: &Sel) -> Option<Vec<Vec3>> {
+    let Sel::SketchCurve { id, .. } = x else { return None };
+    let st = crate::open_meshing::session_world(s);
+    let ss = st.sketch(crate::dialogs::picks_sketch_in(s, std::slice::from_ref(x), None)?)?;
+    let Some(ci) = ss.sketch.curve_index(id) else {
+        return Some(ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi))?.pts.clone());
+    };
+    let steps = 8;
+    let segs = ss.sketch.segs(ci);
+    let pts = segs.iter().flat_map(|g| (0..=steps).map(move |k| g.point_at(f64::from(k) / f64::from(steps))));
+    Some(pts.map(|p| ss.plane.to_world(p)).collect())
 }
 
 /// Polylines that meet end to end as one, each turned as it runs on; one that meets none of the

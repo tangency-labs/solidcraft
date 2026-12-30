@@ -261,18 +261,18 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
 /// `plane`, or with none to the plane the edge lies in, to the side of it the loop's other edges
 /// are on.
 fn leaves_mirror(record: &b::Brep, chain: &[(usize, bool)], k: usize, plane: Option<Plane>) -> Result<Vec3> {
-    /// Points of an edge that say whether it lies in the plane.
+    /// Points of an edge its plane is found from.
     const SPANS: u32 = 256;
-    let (mut own, mut others) = (Vec::new(), Vec::new());
-    for (i, side) in loop_sides(record, chain)?.iter_mut().enumerate() {
-        let points = (0..=SPANS).map(|j| side.point(f64::from(j) / f64::from(SPANS)).map(|p| [p.x, p.y, p.z]));
-        let points = points.collect::<Option<Vec<_>>>().ok_or_else(|| KernelError::Invalid("an edge of the loop has no point there".into()))?;
-        if i == k { own = points } else { others.extend(points) }
+    let mut own = None;
+    let mut others = Vec::new();
+    for (i, (side, edge)) in loop_sides(record, chain)?.iter_mut().zip(chain).enumerate() {
+        let points = (0..=SPANS).map(|j| side.point(f64::from(j) / f64::from(SPANS))).collect::<Option<Vec<_>>>();
+        let points = points.ok_or_else(|| KernelError::Invalid("an edge of the loop has no point there".into()))?;
+        let edge = crate::boundary_network::mirror_edge(record, std::slice::from_ref(edge), points)?;
+        if i == k { own = Some(edge) } else { others.push(edge) }
     }
-    let plane = plane.map(crate::boundary_network::curve_plane);
-    let [x, y, z] = solidcore_ops::network::mirror_direction(&own, &others, plane, crate::boundary_network::FIT_TOLERANCE)
-        .map_err(|why| crate::boundary_network::describe_mirror("the patch's mirrored edge", why))?;
-    Ok(Vec3::new(x, y, z))
+    let own = own.ok_or_else(|| KernelError::Failed("patch: the mirrored edge".into()))?;
+    crate::boundary_network::mirror_direction("the patch's mirrored edge", &own, &others, plane)
 }
 
 /// Refuses a loop whose edges at a corner of a mirrored edge can't have what they ask both: the

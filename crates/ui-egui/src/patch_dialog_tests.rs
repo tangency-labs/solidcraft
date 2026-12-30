@@ -274,3 +274,88 @@ fn a_patch_edge_in_a_mirror_plane_is_chosen_in_its_row_and_comes_back() {
     ok(&mut h);
     assert_eq!(h.app.session.doc.features.last().unwrap().kind, made.kind);
 }
+
+/// `Plate` of #40202's edits: a flat sheet 30 wide with a square hole of 10, whose edge at y = 0
+/// lies in XZ as the face at y = 0 of the box over it does. Both are in a component of their own,
+/// which `moved` takes by (50, 0, 7). With the picks of the hole's edges where they are shown.
+fn plate_in_a_part(moved: bool) -> (Harness, Vec<Value>) {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "side", "expression": "0 mm"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "activate": true, "grounded": false})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [20, 20]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "Plate"})).unwrap();
+    let area = h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!((area - 800.0).abs() < 1e-6, "30² - 10²: {area}");
+    h.app.run("solid.box", json!({"corner": [0, -5, 20], "length": 10, "width": 5, "height": 10, "body_name": "Stop"})).unwrap();
+    let [x, z] = if moved { [50.0, 7.0] } else { [0.0, 0.0] };
+    if moved {
+        h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 7], "space": "world"})).unwrap();
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    }
+    (h, [[5.0, 0.0], [10.0, 5.0], [5.0, 10.0], [0.0, 5.0]].map(|[a, b]| json!([a + x, b, z])).to_vec())
+}
+
+/// Edit Feature and OK with nothing changed leave a patch with a mirrored edge as it was, its
+/// component moved or not and active or not (#40202): an edge with a level of its own beside it,
+/// and the plane by name (the component's own), by coordinates, by a formula or as a face.
+#[test]
+fn an_unchanged_edit_keeps_a_patchs_mirror_plane_where_the_part_is_moved() {
+    for moved in [false, true] {
+        let shift = if moved { 50.0 } else { 0.0 };
+        for plane in [
+            json!("XZ"),
+            json!({"origin": [shift, 0, 0], "normal": [0, 1, 0]}),
+            json!({"origin": [0, "side", 0], "normal": [0, 1, 0]}),
+            json!({"face": [5.0 + shift, 0, if moved { 32.0 } else { 25.0 }]}),
+        ] {
+            let what = format!("{plane}, moved {moved}");
+            let (mut h, picks) = plate_in_a_part(moved);
+            let continuity = json!({"all": "g0", "edges": [{"edge": picks[2], "g": "g1"}, {"edge": picks[0], "g": "mirror", "plane": plane}]});
+            h.app.run("surface.patch", json!({"edges": picks, "body": "Plate", "continuity": continuity, "name": "Lid"})).unwrap();
+            let made = h.app.session.doc.find_feature("Lid").unwrap().kind.clone();
+            for active in [json!("Part"), json!(0)] {
+                h.app.run("component.activate", json!({"component": active})).unwrap();
+                edit(&mut h, "Lid");
+                assert!(h.app.dialog.is_some(), "{what}, {active} active: the window opens");
+                assert_eq!(self::sent(&h)["continuity"]["edges"].as_array().map(Vec::len), Some(2), "{what}, {active} active");
+                ok(&mut h);
+                let kept = h.app.session.doc.find_feature("Lid").unwrap().kind.clone();
+                // A formula taken into the moved part and back is written out longer.
+                if !(moved && plane["origin"][1] == "side") {
+                    assert_eq!(kept, made, "{what}, {active} active");
+                }
+                assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", h.app.session.model.results);
+            }
+        }
+    }
+}
+
+/// A face picked in the window is the mirror plane of an edge, and of several planes picked an edge
+/// takes the one it lies in all along (#40202), not one that goes through the point it was picked
+/// at: x = 5 cuts the edge at y = 0 in its middle.
+#[test]
+fn a_mirrored_edge_takes_the_picked_plane_it_lies_in() {
+    let (mut h, picks) = plate_in_a_part(false);
+    h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Across"})).unwrap();
+    h.app
+        .run(
+            "surface.patch",
+            json!({"edges": picks, "body": "Plate", "continuity": [{"edge": picks[0], "g": "mirror", "plane": "XZ"}], "name": "Lid"}),
+        )
+        .unwrap();
+    edit(&mut h, "Lid");
+    let across = h.app.session.doc.find_feature("Across").unwrap().id;
+    let wall = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(5.0, 0.0, 25.0)).unwrap();
+    let input = h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == "Mirror Plane").expect("the Mirror Plane input");
+    input.items = vec![Sel::Plane { name: "Across".into(), feature: Some(across) }, wall];
+    h.frames(2);
+    assert_eq!(self::sent(&h)["continuity"]["edges"][0]["plane"]["face"], json!([5.0, 0.0, 25.0]));
+    ok(&mut h);
+    let made = h.app.session.doc.find_feature("Lid").unwrap().kind.clone();
+    assert_eq!(made.mirror_planes().len(), 1);
+    assert!(matches!(made.mirror_planes()[0], solidcraft_engine::doc::PlaneRef::Face { anchor: Some(_), .. }), "{made:?}");
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
+}

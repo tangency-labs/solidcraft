@@ -6,7 +6,7 @@
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::{Mat, MirrorSide, PlaneRef};
+use solidcraft_engine::doc::{FaceAnchor, IDENTITY, Mat, MirrorSide, PlaneRef, apply_point, is_identity, map_plane_ref, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
 use solidcraft_engine::{Sel, Session};
@@ -27,8 +27,9 @@ pub(crate) const MIRROR_PLANE: &str = "Mirror Plane";
 pub enum SavedPlane {
     /// The one the edge lies in, found by the command.
     Found,
-    /// One given by coordinates, which no pick stands for, as the command takes it.
-    Fixed(Value),
+    /// One the command takes as it was saved: given by coordinates or formulas, which no pick
+    /// stands for, or an origin plane, whose name is the feature's component's own.
+    Kept(Value),
     Picked(Sel),
 }
 
@@ -136,22 +137,45 @@ pub(crate) fn row(host: &mut impl ToolBody, id: &str, value: &mut Continuity, si
     }
 }
 
-/// How far `at` is from the plane `sel` stands for.
-fn off(s: &Session, sel: &Sel, at: Vec3) -> f64 {
+/// How far the points `along` a curve are from the plane `sel` stands for: the farthest of them.
+fn off(s: &Session, sel: &Sel, along: &[Vec3]) -> f64 {
     let plane = match sel {
         Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(s, name, *feature).map(|p| (p.origin, p.normal())),
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(s, body, *index),
         _ => None,
     };
     let to = |v: Vec3| [v.x, v.y, v.z];
-    plane.map_or(f64::INFINITY, |(o, n)| cad_geom::affine::distance_along(to(o), to(n), to(at)).abs())
+    let Some((o, n)) = plane else { return f64::INFINITY };
+    along.iter().map(|at| cad_geom::affine::distance_along(to(o), to(n), to(*at)).abs()).fold(0.0, f64::max)
 }
 
-/// The plane pick `sel` as the command takes it.
-fn sent(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
+/// How far a curve may bend away between two of the points it is compared with planes at, mm.
+const ALONG_SAG: f64 = 1e-2;
+
+/// Points of the picked curves, on the curves themselves: an edge's from the body's exact curve,
+/// never the lines the view draws.
+fn along(s: &Session, picks: &[&Sel]) -> Vec<Vec3> {
+    let st = crate::open_meshing::session_world(s);
+    let mut points = Vec::new();
+    for x in picks {
+        match x {
+            Sel::Edge { body, index, .. } => {
+                let Some(b) = st.body(body).filter(|b| !b.body.is_mesh()) else { continue };
+                let exact = solidcraft_engine::kernel::query::Query::of(&b.body).edge_points(*index, ALONG_SAG);
+                points.extend(exact.into_iter().flatten().map(|(_, p)| p));
+            }
+            Sel::SketchCurve { .. } => points.extend(crate::boundary_curves::sketch_curve(s, x).into_iter().flatten()),
+            _ => {}
+        }
+    }
+    points
+}
+
+/// The plane pick `sel` as the command takes it, for a surface of component `own`.
+fn sent(app: &SolveApp, own: u64, sel: &Sel) -> Result<Value, String> {
     match sel {
         Sel::Plane { name, feature } => {
-            let shown = crate::dialogs::shown_origin_plane_for(app, name, app.session.active_component);
+            let shown = crate::dialogs::shown_origin_plane_for(app, name, own);
             Ok(shown.unwrap_or_else(|| json!(Sel::pick_key(name, *feature))))
         }
         face => crate::sketch_attachment_ui::face_plane(app, face).ok_or_else(|| "the mirror plane must be a plane or a planar face".into()),
@@ -159,8 +183,8 @@ fn sent(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
 }
 
 /// The mirror plane the command is given for the curve of `picks`: the picked one, of several the
-/// one its middle is nearest. `None`: the command finds it from the curve, or asks for it.
-fn plane(app: &SolveApp, inputs: &[SelInput], picks: &[&Sel], side: &Side) -> Result<Option<Value>, String> {
+/// one it lies nearest to all along. `None`: the command finds it from the curve, or asks for it.
+fn plane(app: &SolveApp, own: u64, inputs: &[SelInput], picks: &[&Sel], side: &Side) -> Result<Option<Value>, String> {
     let s = &app.session;
     let planes = picked(inputs);
     if let Some((saved, opened)) = &side.saved
@@ -168,47 +192,84 @@ fn plane(app: &SolveApp, inputs: &[SelInput], picks: &[&Sel], side: &Side) -> Re
     {
         return match saved {
             SavedPlane::Found => Ok(None),
-            SavedPlane::Fixed(plane) => Ok(Some(plane.clone())),
-            SavedPlane::Picked(sel) => sent(app, sel).map(Some),
+            SavedPlane::Kept(plane) => Ok(Some(plane.clone())),
+            SavedPlane::Picked(sel) => sent(app, own, sel).map(Some),
         };
     }
-    let middle = || match picks {
-        [Sel::Edge { point, .. }] => Some(*point),
-        _ => crate::boundary_curves::middle(s, picks),
-    };
     let nearest = match planes {
         [] | [_] => None,
-        _ => middle().and_then(|at| planes.iter().min_by(|a, b| off(s, a, at).total_cmp(&off(s, b, at)))),
+        _ => {
+            let along = along(s, picks);
+            let near = |sel: &Sel| off(s, sel, &along);
+            planes.iter().filter(|_| !along.is_empty()).min_by(|a, b| near(a).total_cmp(&near(b)))
+        }
     };
-    nearest.or(planes.first()).map(|sel| sent(app, sel)).transpose()
+    nearest.or(planes.first()).map(|sel| sent(app, own, sel)).transpose()
 }
 
 /// Put what the command is told of the mirrored curve of `picks` into `v`: the word under `key`,
-/// and its plane.
-pub(crate) fn send(app: &SolveApp, inputs: &[SelInput], picks: &[&Sel], side: &Side, key: &str, v: &mut Value) -> Result<(), String> {
+/// and its plane. `own`: the component the surface is made in.
+pub(crate) fn send(app: &SolveApp, own: u64, inputs: &[SelInput], picks: &[&Sel], side: &Side, key: &str, v: &mut Value) -> Result<(), String> {
     v[key] = json!("mirror");
-    if let Some(plane) = plane(app, inputs, picks, side)? {
+    if let Some(plane) = plane(app, own, inputs, picks, side)? {
         v["plane"] = plane;
     }
     Ok(())
 }
 
+/// The face a saved mirror plane follows, found on its body as it is now; at the saved point where
+/// that is still on it.
+fn followed_face(s: &Session, anchor: &FaceAnchor, saved: Vec3) -> Option<Sel> {
+    let (doc, st) = (s.placed_document(), s.model.state());
+    let body = doc.anchored_body(&st, &anchor.target)?;
+    let (faces, _) = doc.anchored_face_indices(&st, body, &anchor.target).ok()?;
+    let world = doc.world_body_name(&st, &body.name, anchor.component, &anchor.path);
+    let placed = doc.body_frames(&st).into_iter().find(|(name, ..)| *name == world).map_or(IDENTITY, |(.., m)| m);
+    let on_body = apply_point(&mat_inverse(&placed)?, saved);
+    let reach = solidcraft_engine::doc::appearance::pick_tolerance(body);
+    if let Some(index) = body.body.face_at(on_body, reach).filter(|index| faces.contains(index)) {
+        return Some(Sel::Face { body: world, index, point: saved });
+    }
+    let index = *faces.first()?;
+    let point = apply_point(&placed, body.body.point_inside_face(index).ok()?);
+    Some(Sel::Face { body: world, index, point })
+}
+
 /// A saved mirror side as the dialog shows it (Edit Feature), its picked plane added to `planes`
-/// ([`opened`] ends it). `frame` takes a plane given by coordinates to where it is shown. `None`:
-/// no pick stands for its plane, so the dialog can't edit it.
-pub(crate) fn restored(s: &Session, saved: &MirrorSide, frame: &Mat, planes: &mut Vec<Sel>) -> Option<Side> {
-    let plane = match &saved.plane {
-        None => SavedPlane::Found,
-        Some(PlaneRef::Custom { plane }) => SavedPlane::Fixed(crate::dialogs::fixed_plane_value(frame, plane)),
-        Some(PlaneRef::Datum { datum }) => SavedPlane::Picked(Sel::Plane { name: datum.key(), feature: None }),
-        Some(plane) => SavedPlane::Picked(crate::dialogs::plane_sel(s, plane).filter(|x| matches!(x, Sel::Plane { .. } | Sel::Face { .. }))?),
+/// ([`opened`] ends it). `component` is the feature's, and `frame` takes its plane to where it is
+/// shown. `None`: no pick stands for its plane, so the dialog can't edit it.
+pub(crate) fn restored(s: &Session, saved: &MirrorSide, (component, frame): (u64, &Mat), planes: &mut Vec<Sel>) -> Option<Side> {
+    let (plane, shown) = match &saved.plane {
+        None => (SavedPlane::Found, None),
+        Some(PlaneRef::Custom { plane }) => (SavedPlane::Kept(crate::dialogs::fixed_plane_value(frame, plane)), None),
+        // Its formulas go back as they are written, taken with the plane where the part is moved.
+        Some(formulas @ PlaneRef::Placed { .. }) => {
+            let mut placed = formulas.clone();
+            if !is_identity(frame) {
+                map_plane_ref(frame, &mut placed);
+            }
+            let PlaneRef::Placed { origin, x_dir, y_dir } = &placed else { return None };
+            let dir = |v: &Vec3| json!([v.x, v.y, v.z]);
+            // A coordinate saved as a number is mm, whatever unit the design shows.
+            let coordinate = |e: &str| e.trim().parse::<f64>().map_or_else(|_| json!(e), |mm| json!(mm));
+            let origin: Vec<Value> = origin.iter().map(|e| coordinate(e.as_str())).collect();
+            (SavedPlane::Kept(json!({"origin": origin, "x_dir": dir(x_dir), "y_dir": dir(y_dir)})), None)
+        }
+        Some(PlaneRef::Origin { name }) => (SavedPlane::Kept(json!(name)), Some(crate::dialogs::own_origin_plane(s, component, name))),
+        Some(PlaneRef::Datum { datum }) => picked_plane(Sel::Plane { name: datum.key(), feature: None }),
+        Some(PlaneRef::Face { anchor: Some(anchor), at, .. }) => picked_plane(followed_face(s, anchor, apply_point(frame, *at))?),
+        Some(plane) => picked_plane(crate::dialogs::plane_sel(s, plane).filter(|x| matches!(x, Sel::Plane { .. } | Sel::Face { .. }))?),
     };
-    if let SavedPlane::Picked(sel) = &plane
-        && !planes.contains(sel)
+    if let Some(sel) = shown
+        && !planes.contains(&sel)
     {
-        planes.push(sel.clone());
+        planes.push(sel);
     }
     Some(Side { saved: Some((plane, Vec::new())) })
+}
+
+fn picked_plane(sel: Sel) -> (SavedPlane, Option<Sel>) {
+    (SavedPlane::Picked(sel.clone()), Some(sel))
 }
 
 /// Tell the restored `side` the planes the edit opened with.

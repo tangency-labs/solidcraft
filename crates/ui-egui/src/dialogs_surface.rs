@@ -1747,6 +1747,17 @@ const KEPT_TOOL: &str = "_kept_tool";
 
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
+    commands_in(app, app.session.active_component, k, inputs, extra)
+}
+
+/// [`commands`] for a surface of component `made_in`: the active one, or that of the feature edited.
+pub(crate) fn commands_in(
+    app: &SolveApp,
+    made_in: u64,
+    k: &Surf,
+    inputs: &[SelInput],
+    extra: &Map<String, Value>,
+) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
@@ -1917,7 +1928,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                                 ),
                             };
                             let strength = if let Some(m) = mirrored {
-                                crate::mirror_edges::send(app, inputs, &sels, &m.side, "continuity", &mut v)?;
+                                crate::mirror_edges::send(app, made_in, inputs, &sels, &m.side, "continuity", &mut v)?;
                                 crate::boundary_curves::sent_strength(&m.strength)
                             } else {
                                 let (g, strength) = own;
@@ -1981,7 +1992,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 for x in picks {
                     if let (Sel::Edge { point, .. }, Some(m)) = (x, crate::mirror_edges::of(mirrors, 0, &[x])) {
                         let mut entry = json!({"edge": pt(*point)});
-                        crate::mirror_edges::send(app, inputs, &[x], &m.side, "g", &mut entry)?;
+                        crate::mirror_edges::send(app, made_in, inputs, &[x], &m.side, "g", &mut entry)?;
                         entries.push(entry);
                     }
                 }
@@ -2089,7 +2100,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             if let Some(side) = mirror {
                 let picks: Vec<&Sel> = items(inputs, 2).iter().collect();
-                crate::mirror_edges::send(app, inputs, &picks, side, "order", &mut p)?;
+                crate::mirror_edges::send(app, made_in, inputs, &picks, side, "order", &mut p)?;
             }
             ("surface.match", p)
         }
@@ -2532,8 +2543,15 @@ fn open_mirrors(k: &mut Surf, inputs: &mut Vec<SelInput>, planes: Vec<Sel>) {
 }
 
 /// The dialog for editing a surface feature.
-/// `frame` maps the feature's component frame to the world, for an axis stored as a line.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// `frame` maps the frame of the feature's component, `component`, to the world, for an axis stored
+/// as a line.
+pub fn for_feature(
+    app: &SolveApp,
+    kind: &FeatureKind,
+    component: u64,
+    frame: &Mat,
+    face_names: &[String],
+) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
@@ -2686,7 +2704,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     }
                     picks.extend(edges);
                     if let Some(saved) = &c.mirror {
-                        let side = crate::mirror_edges::restored(s, saved, frame, &mut mirror_planes)?;
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
                         let held: Vec<&Sel> = picks.iter().skip(first).collect();
                         crate::mirror_edges::set(&mut mirrors, input, &held, Some((strength.unwrap_or_default(), side)));
                     }
@@ -2830,16 +2848,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let mut mirrors = Vec::new();
             let mut lost = false;
             for e in &continuity.edges {
-                let picked = sels.iter().find_map(|x| match x {
-                    Sel::Edge { body, point, .. } if *point == e.edge.0 => Some((x, body)),
+                // Both are kept in the frame of the feature's component; the pick is where it is shown.
+                let picked = edges.iter().position(|p| p.0 == e.edge.0).and_then(|k| sels.get(k)).and_then(|x| match x {
+                    Sel::Edge { body, point, .. } => Some((x, body, *point)),
                     _ => None,
                 });
                 match (picked, &e.mirror) {
-                    (Some((x, _)), Some(saved)) => {
-                        let side = crate::mirror_edges::restored(s, saved, frame, &mut mirror_planes)?;
+                    (Some((x, ..)), Some(saved)) => {
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
                         crate::mirror_edges::set(&mut mirrors, 0, &[x], Some((String::new(), side)));
                     }
-                    (Some((_, body)), None) => own.push(PatchEdge { body: body.clone(), point: e.edge.0, g: e.g }),
+                    (Some((_, body, point)), None) => own.push(PatchEdge { body: body.clone(), point, g: e.g }),
                     (None, _) => lost = true,
                 }
             }
@@ -2913,7 +2932,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 fill.push(if target == body && mirror.is_some() { Vec::new() } else { vec![Sel::Body { name: target.to_string() }] });
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
                 if let (Surf::Match { mirror: side, .. }, Some(saved)) = (&mut k, mirror) {
-                    *side = Some(crate::mirror_edges::restored(s, saved, frame, &mut mirror_planes)?);
+                    // Its plane is kept with the edges on the body, where both are shown as one.
+                    let on = shown_frame(s, body.as_ref(), frame);
+                    let kept = if shown_frame(s, target.as_ref(), frame) == on { on } else { *frame };
+                    *side = Some(crate::mirror_edges::restored(s, saved, (component, &kept), &mut mirror_planes)?);
                 }
             }
             (k, fill)

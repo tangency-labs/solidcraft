@@ -1717,12 +1717,44 @@ fn a_patch_that_cannot_leave_its_mirror_plane_square_names_the_corner() {
     assert_eq!(s.world_state().unwrap().bodies.len(), bodies, "a refused patch left a body behind");
 }
 
+/// A planar face is a patch's mirror plane as a plane is, and the patch follows it (#40202): on the
+/// box's face at x = 0 the halves meet smoothly, and with that face at x = 0.25 the edge is said to
+/// lie off it, whether the box grew or the component it is in was moved.
+#[test]
+fn a_patch_takes_a_face_as_its_mirror_plane_and_follows_it() {
+    let arc = Some([20.0 * 22.5f64.to_radians().det_sin(), 20.0 * 22.5f64.to_radians().det_cos()]);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "5 mm"}));
+    run(&mut s, "component.create", json!({"name": "Rig", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, -30], "length": "reach", "width": 30, "height": 10, "body_name": "Stop"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let picks = mirrored_patch_loop(&mut s, [arc, arc], 20.0);
+    let continuity = json!([{"edge": picks[0], "g": "g1"}, {"edge": picks[3], "g": "mirror", "plane": {"face": [0, 15, -25]}}]);
+    run(&mut s, "surface.patch", json!({"edges": picks, "body": "Side", "continuity": continuity, "body_name": "Cap", "name": "Cap"}));
+    let saved = s.doc.to_json();
+    let (angle, jump) = mirrored_seam(&mut s, "Cap", picks[3]);
+    assert!(angle < 0.01 && jump < 0.01, "{angle}°, {jump} /mm");
+    for (cmd, change) in [
+        ("parameters.change", json!({"name": "reach", "expression": "5.25 mm"})),
+        ("occurrence.move", json!({"occurrence": "Rig:1", "translate": [0.25, 0, 0], "space": "world"})),
+    ] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!(s.world_state().unwrap().body("Cap").is_some(), "reopened");
+        run(&mut s, cmd, change);
+        let id = s.doc.find_feature("Cap").unwrap().id;
+        let error = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("0.250 mm off it"), "{cmd}: {error}");
+    }
+}
+
 /// In a component moved by (50, 0, 7) a plane given by coordinates is where the design shows it,
-/// x = 50, as the picks are; the plane's name is the component's own.
+/// x = 50, as the picks are, and so is a planar face picked for it; the plane's name is the
+/// component's own.
 #[test]
 fn a_mirror_plane_is_picked_where_a_moved_component_is_shown() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, -30], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
     side_of_a_mirrored_cap(&mut s);
     middle_sketch(&mut s, 0.0);
     let middle = line(&mut s, [0.0, 20.0], [30.0, 20.0]);
@@ -1732,13 +1764,14 @@ fn a_mirror_plane_is_picked_where_a_moved_component_is_shown() {
     let d = 10.0 * 2.0f64.sqrt();
     let side = json!({"body": "Side", "edges": [[50.0 + d, 15.0, 7.0 + d]], "continuity": "g1"});
     let mut made = Vec::new();
-    for (name, plane) in [("Shown", json!({"origin": [50, 0, 0], "normal": [1, 0, 0]})), ("Named", json!("YZ"))] {
+    for (name, plane) in
+        [("Shown", json!({"origin": [50, 0, 0], "normal": [1, 0, 0]})), ("Named", json!("YZ")), ("Picked", json!({"face": [50, 15, -18]}))]
+    {
         let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror", "plane": plane});
         run(&mut s, "surface.boundary", json!({"u": [side, mirrored], "body_name": name}));
-        made.push(run(&mut s, "model.faces", json!({"body": name}))["faces"][0]["area"].clone());
+        made.push(run(&mut s, "model.faces", json!({"body": name}))["faces"][0]["area"].as_f64().unwrap());
     }
-    assert!(made[0].as_f64().is_some_and(|a| a > 0.0), "{made:?}");
-    assert_eq!(made[0], made[1], "one cap either way");
+    assert!(made[0] > 0.0 && made.iter().all(|a| (a - made[0]).abs() < 1e-9 * made[0]), "one cap whichever way: {made:?}");
     let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
     let e = s.execute("surface.boundary", &json!({"u": [side, mirrored]})).unwrap_err().to_string();
     assert!(e.contains("up to 50.000 mm off it"), "{e}");

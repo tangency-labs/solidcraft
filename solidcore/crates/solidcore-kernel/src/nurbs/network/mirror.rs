@@ -21,9 +21,12 @@ use super::{
 };
 use crate::math::Vec3;
 
-/// The stations a curve is read at for its plane, its distance from one and the side of one it
-/// lies on.
+/// The stations a curve is read at for the plane it lies in. Whether it lies in one, and on which
+/// side of one, its own bounds say ([`NetCurve::heights`]): between two stations it may leave it.
 const STATIONS: u32 = 256;
+
+/// How far past a height a curve has its bound may be, as a share of the tolerance.
+const HEIGHT_SLACK: f64 = 1e-3;
 
 /// How closely a curve must fix the plane it lies in, as how far it strays from that plane over
 /// how far it strays from a straight line: the plane's normal is as uncertain as that (radians).
@@ -108,9 +111,39 @@ fn stations(c: &mut dyn NetCurve) -> Option<Vec<Vec3>> {
         .collect()
 }
 
-/// The plane the points lie in within `tol`, where they fix one ([`PLANE_FIXED`]): the one through
+/// A curve as its side of a plane is read: points along it and, where it has bounds, the curve.
+pub struct Read<'a> {
+    /// Points along it.
+    pub points: Vec<Vec3>,
+    /// The curve they are on; `None` where only the points are known.
+    pub curve: Option<&'a dyn NetCurve>,
+}
+
+impl Read<'_> {
+    /// The least and the greatest height over the plane through `origin` with unit normal `m`.
+    fn heights(&self, origin: Vec3, m: Vec3, tol: f64) -> [f64; 2] {
+        let bounds = self
+            .curve
+            .and_then(|c| c.heights(origin, m, tol * HEIGHT_SLACK));
+        bounds.unwrap_or_else(|| {
+            let of = self.points.iter().map(|p| (*p - origin).dot(m));
+            of.fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], d| {
+                [l.min(d), h.max(d)]
+            })
+        })
+    }
+
+    /// How far the curve strays from the plane, either way.
+    fn off(&self, origin: Vec3, m: Vec3, tol: f64) -> f64 {
+        let [low, high] = self.heights(origin, m, tol);
+        high.max(-low)
+    }
+}
+
+/// The plane the curve lies in within `tol`, where it fixes one ([`PLANE_FIXED`]): the one through
 /// the first point, the farthest from it and the farthest from the line of those two.
-fn plane_through(pts: &[Vec3], tol: f64) -> Result<MirrorPlane, MirrorRefusal> {
+fn plane_through(own: &Read, tol: f64) -> Result<MirrorPlane, MirrorRefusal> {
+    let pts = own.points.as_slice();
     let farthest = |of: &dyn Fn(Vec3) -> f64| {
         pts.iter()
             .copied()
@@ -126,9 +159,7 @@ fn plane_through(pts: &[Vec3], tol: f64) -> Result<MirrorPlane, MirrorRefusal> {
         return Err(MirrorRefusal::Straight);
     }
     let normal = unit(along.cross(beside - first)).ok_or(MirrorRefusal::Straight)?;
-    let off = pts
-        .iter()
-        .fold(0.0_f64, |d, p| d.max((*p - first).dot(normal).abs()));
+    let off = own.off(first, normal, tol);
     if gt(off, tol) {
         return Err(MirrorRefusal::NotPlanar { off });
     }
@@ -167,26 +198,39 @@ pub fn set_conditions<'a>(
             }
         }
     }
-    for &Mirrored {
-        curve,
-        plane,
-        strength,
-    } in mirrors
+    let mut outwards = Vec::new();
     {
-        let own = points.iter().find(|(id, _)| *id == curve);
-        let own = own.map_or(&[][..], |(_, pts)| pts);
-        let outward = toward(own, &beside(&points, curve), plane, tol)
-            .map_err(|problem| NetworkSurfaceRefusal::Mirror { curve, problem })?;
-        let list = if curve.family == Family::U {
+        let curves = us.iter().chain(&*vs).map(|c| c.curve.as_ref());
+        let read: Vec<(CurveId, Read)> = points
+            .into_iter()
+            .zip(curves)
+            .map(|((id, points), curve)| {
+                let curve = Some(curve as &dyn NetCurve);
+                (id, Read { points, curve })
+            })
+            .collect();
+        for m in mirrors {
+            let refused = |problem| NetworkSurfaceRefusal::Mirror {
+                curve: m.curve,
+                problem,
+            };
+            let own = read.iter().find(|(id, _)| *id == m.curve);
+            let (_, own) = own.ok_or_else(|| refused(MirrorRefusal::Point))?;
+            let beside = beside(&read, m.curve);
+            outwards.push(toward(own, &beside, m.plane, tol).map_err(refused)?);
+        }
+    }
+    for (m, outward) in mirrors.iter().zip(outwards) {
+        let list = if m.curve.family == Family::U {
             &mut *us
         } else {
             &mut *vs
         };
-        if let Some(c) = list.get_mut(curve.index) {
+        if let Some(c) = list.get_mut(m.curve.index) {
             c.condition = Some(Condition {
                 continuity: Continuity::G1,
                 face: Box::new(MirrorFace { outward }),
-                strength,
+                strength: m.strength,
             });
         }
     }
@@ -196,50 +240,49 @@ pub fn set_conditions<'a>(
 /// The curves that say which side of the plane of `curve` the surface is on: the others of its own
 /// direction, which the surface runs to, or with none of those off the plane, the ones across. A
 /// curve across may run on past the plane, as one does that is drawn over both halves.
-fn beside(points: &[(CurveId, Vec<Vec3>)], curve: CurveId) -> [Vec<Vec3>; 2] {
+fn beside<'r, 'a>(read: &'r [(CurveId, Read<'a>)], curve: CurveId) -> [Vec<&'r Read<'a>>; 2] {
     [true, false].map(|same| {
-        points
-            .iter()
+        read.iter()
             .filter(|(id, _)| *id != curve && (id.family == curve.family) == same)
-            .flat_map(|(_, pts)| pts.iter().copied())
+            .map(|(_, r)| r)
             .collect()
     })
 }
 
-/// The unit normal of the mirror plane `given` of an edge with the points `own`, to the side of it
-/// where the rest of the surface's boundary is. With no plane given it is the one the points lie
-/// in. The first of `beside` that has a point more than `tol` off the plane says the side.
+/// The unit normal of the mirror plane `given` of the edge `own`, to the side of it where the rest
+/// of the surface's boundary is. With no plane given it is the one the edge lies in. The first of
+/// `beside` that has a curve more than `tol` off the plane says the side.
 ///
 /// # Errors
 ///
 /// Why the edge has no such direction: a point that is not finite is [`MirrorRefusal::NoPlane`].
 pub fn toward(
-    own: &[Vec3],
-    beside: &[Vec<Vec3>],
+    own: &Read,
+    beside: &[Vec<&Read>],
     given: Option<MirrorPlane>,
     tol: f64,
 ) -> Result<Vec3, MirrorRefusal> {
-    if own.len() < 2 {
+    if own.points.len() < 2 {
         return Err(MirrorRefusal::Point);
     }
     let finite = |p: &Vec3| p.dot(*p).is_finite();
-    if !own.iter().chain(beside.iter().flatten()).all(finite) {
+    let mut read = std::iter::once(own).chain(beside.iter().flatten().copied());
+    if !read.all(|r| r.points.iter().all(finite)) {
         return Err(MirrorRefusal::NoPlane);
     }
     let plane = given.map_or_else(|| plane_through(own, tol), Ok)?;
     let Some(m) = unit(plane.normal).filter(|_| finite(&plane.origin)) else {
         return Err(MirrorRefusal::NoPlane);
     };
-    let height = |p: &Vec3| (*p - plane.origin).dot(m);
-    let off = own.iter().fold(0.0_f64, |d, p| d.max(height(p).abs()));
+    let off = own.off(plane.origin, m, tol);
     if gt(off, tol) {
         return Err(MirrorRefusal::OffPlane { off });
     }
-    for points in beside {
-        let (low, high) = points
+    for curves in beside {
+        let (low, high) = curves
             .iter()
-            .map(height)
-            .fold((0.0_f64, 0.0_f64), |(l, h), d| (l.min(d), h.max(d)));
+            .map(|c| c.heights(plane.origin, m, tol))
+            .fold((0.0_f64, 0.0_f64), |(l, h), [a, z]| (l.min(a), h.max(z)));
         match (gt(-low, tol), gt(high, tol)) {
             (true, true) => {
                 let reach = high.min(-low);

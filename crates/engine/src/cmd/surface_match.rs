@@ -39,7 +39,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let mirror = super::surface_mirror::mirror_side(s, p, "order", "the match", cmd)?;
+    let mut mirror = super::surface_mirror::mirror_side(s, p, "order", "the match", cmd)?;
     // An edge in a mirror plane needs no neighbour: it is by default the body's own.
     let target = match (str_(p, "target"), &mirror) {
         (Some(target), _) => target.to_string(),
@@ -73,21 +73,22 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         for point in faces.iter_mut().chain(&mut edges) {
             *point = solidcraft_doc::apply_point(&m, *point);
         }
+        if let Some(plane) = mirror.as_mut().and_then(|side| side.plane.as_mut()) {
+            super::surface_mirror::onto_body(s, plane, &m, cmd)?;
+        }
     }
-    add_feature(
-        s,
-        p,
-        FeatureKind::SurfaceMatch {
-            body: BodyName::from(body),
-            faces: faces.into_iter().map(FacePick).collect(),
-            target: BodyName::from(target),
-            edges: edges.into_iter().map(Position).collect(),
-            order,
-            mirror,
-            turned_side: true,
-            keep_other_faces: keep_other_faces(p, cmd)?,
-        },
-    )
+    let kind = FeatureKind::SurfaceMatch {
+        body: BodyName::from(body),
+        faces: faces.into_iter().map(FacePick).collect(),
+        target: BodyName::from(target),
+        edges: edges.into_iter().map(Position).collect(),
+        order,
+        mirror,
+        turned_side: true,
+        keep_other_faces: keep_other_faces(p, cmd)?,
+    };
+    super::surface_mirror::keep_positions(s, &kind)?;
+    add_feature(s, p, kind)
 }
 
 /// Whether the body's other faces stay, as they do unless `keep_other_faces` is false. An edit that
@@ -1171,15 +1172,20 @@ mod tests {
     #[cfg(feature = "solidcore")]
     /// `Cap` (#40202): the flat sheet, 30 long along y, from (10√2, y, 10√2) to (`x`, y, 20).
     fn flat_cap(x: f64) -> Session {
-        let d = 10.0 * 2.0f64.sqrt();
         let mut s = Session::default();
+        sketch_flat_cap(&mut s, x);
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn sketch_flat_cap(s: &mut Session, x: f64) {
+        let d = 10.0 * 2.0f64.sqrt();
         // sketch x is z, sketch y is x, so the sketch's normal is +y
         let plane = json!({"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]});
-        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Section"}));
-        let line = run(&mut s, "sketch.line", json!({"points": [[d, d], [20.0, x]]}))["created"]["curves"][0].clone();
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.extrude", json!({"sketch": "Section", "curves": [line], "distance": 30, "body_name": "Cap"}));
-        s
+        run(s, "sketch.create", json!({"plane": plane, "name": "Section"}));
+        let line = run(s, "sketch.line", json!({"points": [[d, d], [20.0, x]]}))["created"]["curves"][0].clone();
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "Section", "curves": [line], "distance": 30, "body_name": "Cap"}));
     }
 
     #[cfg(feature = "solidcore")]
@@ -1272,6 +1278,38 @@ mod tests {
             let e = s.execute("surface.match", &with(more.clone())).unwrap_err().to_string();
             assert!(e.contains(says), "{more}: {e}");
             assert_eq!(s.doc.to_json(), before, "{more}: a refused match changes nothing");
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #40202: with the design active, a match of a sheet in a moved component takes its mirror
+    /// plane where it is picked, as it takes the edge: given by coordinates, by formulas, by the
+    /// name of a construction plane of the design or as a face of one of its bodies. The rebuilt
+    /// face is the one the same sheet gets unmoved, and stays it when the part moves again.
+    #[test]
+    fn a_match_takes_its_mirror_plane_onto_a_moved_body() {
+        let area = |s: &mut Session| run(s, "model.faces", json!({"body": "Cap"}))["faces"][0]["area"].as_f64().unwrap();
+        let mut home = flat_cap(0.0);
+        run(&mut home, "surface.match", json!({"body": "Cap", "edges": [[0, 15, 20]], "order": "mirror", "plane": "YZ"}));
+        let want = area(&mut home);
+        for plane in [
+            json!({"origin": [50, 0, 0], "normal": [1, 0, 0]}),
+            json!({"origin": ["shift", 0, 0], "normal": [1, 0, 0]}),
+            json!("Middle"),
+            json!({"face": [50, 15, 105]}),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "shift", "expression": "50 mm"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "Middle"}));
+            run(&mut s, "solid.box", json!({"corner": [45, 0, 100], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
+            run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+            sketch_flat_cap(&mut s, 0.0);
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 7], "space": "world"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "surface.match", json!({"body": "Cap", "edges": [[50, 15, 27]], "order": "mirror", "plane": plane}));
+            assert!((area(&mut s) - want).abs() < 1e-9 * want, "{plane}");
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [3, 0, 0], "space": "world"}));
+            assert!((area(&mut s) - want).abs() < 1e-9 * want, "{plane}: moved again");
         }
     }
 }

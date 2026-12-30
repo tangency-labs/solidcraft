@@ -424,6 +424,14 @@ pub trait NetCurve {
     fn joints(&self) -> Vec<f64> {
         Vec::new()
     }
+
+    /// The least and the greatest height of the curve over the plane through `origin` with the
+    /// unit normal `normal`: bounds of the whole curve, not of points on it, each within `slack`
+    /// of a height it has. `None` for a curve that is known by its points alone.
+    fn heights(&self, origin: Vec3, normal: Vec3, slack: f64) -> Option<[f64; 2]> {
+        let _ = (origin, normal, slack);
+        None
+    }
 }
 
 /// A side of a network collapsed to one point: the apex of a three-sided patch, where the two

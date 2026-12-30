@@ -151,13 +151,39 @@ fn ops_error(e: solidcore_ops::Error, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
 }
 
 /// A plane as the kernel's curves take it: a point of it and its normal.
-pub(crate) fn curve_plane(p: Plane) -> CurvePlane {
+fn curve_plane(p: Plane) -> CurvePlane {
     let (o, n) = (p.origin, p.normal());
     CurvePlane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }
 }
 
+/// The chain of `edges` of `r`, each run forwards or back, as its side of a mirror plane is read,
+/// with `points` along it.
+pub(crate) fn mirror_edge(r: &Brep, edges: &[(usize, bool)], points: Vec<Vec3>) -> Result<ops_net::MirrorEdge> {
+    let piece = |&(e, forward): &(usize, bool)| {
+        let edge = r.edges.get(e).ok_or_else(|| KernelError::Failed("mirror plane: edge reference".into()))?;
+        let [a, z] = edge.interval;
+        Ok((edge.parameters().clone(), if forward { [a, z] } else { [z, a] }))
+    };
+    Ok(ops_net::MirrorEdge { pieces: edges.iter().map(piece).collect::<Result<_>>()?, ..mirror_points(points) })
+}
+
+/// A curve known by `points` along it, as its side of a mirror plane is read.
+pub(crate) fn mirror_points(points: Vec<Vec3>) -> ops_net::MirrorEdge {
+    ops_net::MirrorEdge { points: points.into_iter().map(|p| [p.x, p.y, p.z]).collect(), pieces: Vec::new() }
+}
+
+/// The unit direction in which a surface leaves the mirror plane of its edge `own` (called `label`
+/// in messages), square to it: `plane`, or with none the plane the edge lies in itself, to the side
+/// of it `others` are on.
+pub(crate) fn mirror_direction(label: &str, own: &ops_net::MirrorEdge, others: &[ops_net::MirrorEdge], plane: Option<Plane>) -> Result<Vec3> {
+    let [x, y, z] = ops_net::mirror_direction(own, others, plane.map(curve_plane), FIT_TOLERANCE)
+        .map_err(|e| ops_error(e, &[], &[]))?
+        .map_err(|why| describe_mirror(label, why))?;
+    Ok(Vec3::new(x, y, z))
+}
+
 /// Why the curve `l` has no mirror plane to leave square, in words.
-pub(crate) fn describe_mirror(l: &str, problem: MirrorRefusal) -> KernelError {
+fn describe_mirror(l: &str, problem: MirrorRefusal) -> KernelError {
     // a distance to the micrometre, a shorter one as it is
     let mm = |d: f64| if d < 1e-3 { format!("{d:.1e} mm") } else { format!("{d:.3} mm") };
     KernelError::Invalid(match problem {

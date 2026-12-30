@@ -165,7 +165,10 @@ pub fn match_surface_with_warning(
     // point opposite its start, so from one it leaves towards that side's nearest point; where no
     // one face of the target holds that direction, the kept side's middle decides, as it did for
     // every rim.
-    let square = mirror.map(|plane| mirror_side(&line, &original, far, plane)).transpose()?;
+    let square = match mirror {
+        Some(plane) => Some(mirror_side(&crate::boundary_network::mirror_edge(target_record, &chain, line.clone())?, &original, far, plane)?),
+        None => None,
+    };
     let found = if square.is_some() {
         // The plane is all a mirrored seam goes on from: no face of the target need hold it.
         (leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order)
@@ -280,16 +283,13 @@ pub fn match_surface_with_warning(
     Ok((sheet.with_history(history, &[body, target])?, warning))
 }
 
-/// The unit direction in which a match leaves the mirror plane its seam `line` (points on it) lies
-/// in, square to it: `plane`, or with none the plane the seam lies in itself, to the side of it the
-/// kept side `far` of `original` is on.
-fn mirror_side(line: &[Vec3], original: &Patch, far: Side, plane: Option<solidcore_record::Plane>) -> Result<Vec3> {
-    let points = |list: &[Vec3]| -> Vec<[f64; 3]> { list.iter().map(|p| [p.x, p.y, p.z]).collect() };
+/// The unit direction in which a match leaves the mirror plane its seam `own` lies in, square to it:
+/// `plane`, or with none the plane the seam lies in itself, to the side of it the kept side `far` of
+/// `original` is on.
+fn mirror_side(own: &solidcore_ops::network::MirrorEdge, original: &Patch, far: Side, plane: Option<solidcore_record::Plane>) -> Result<Vec3> {
     let kept = (0..STATIONS).map(|i| original.at(far, i as f64 / (STATIONS - 1) as f64)).collect::<Result<Vec<_>>>()?;
-    let plane = plane.map(crate::boundary_network::curve_plane);
-    let [x, y, z] = solidcore_ops::network::mirror_direction(&points(line), &points(&kept), plane, crate::boundary_network::FIT_TOLERANCE)
-        .map_err(|why| crate::boundary_network::describe_mirror("the picked edge chain", why))?;
-    Ok(Vec3::new(x, y, z))
+    let kept = crate::boundary_network::mirror_points(kept);
+    crate::boundary_network::mirror_direction("the picked edge chain", own, &[kept], plane)
 }
 
 /// Whether failure `e` is a stop rather than the match's answer: the kernel failed inside, or
