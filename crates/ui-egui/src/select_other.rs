@@ -1115,7 +1115,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         {
             d.prepare_add_pick(&app.session, &row.sel);
         }
-        crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
+        crate::viewport::dialog_pick_with_add(app, &row.hit, row.sel.clone(), add);
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
         crate::brush_3d::remember_pick(app, &row.hit);

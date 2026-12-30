@@ -910,6 +910,174 @@ fn measure_picks(h: &Harness) -> usize {
     h.app.dialog.as_ref().unwrap().inputs[0].items.len()
 }
 
+/// Two straight runs joined by a quarter circle of radius 10 mm.
+fn open_path() -> (Harness, Vec<Sel>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.preferences.quick_measure = false;
+    h.app.preferences.length_decimals = 2;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let mut path = Vec::new();
+    for (command, params) in [
+        ("sketch.line", json!({"points":[[-30,-10],[0,-10]]})),
+        ("sketch.arc.center_point", json!({"center":[0,0],"start":[0,-10],"sweep":90})),
+        ("sketch.line", json!({"points":[[10,0],[10,20]]})),
+    ] {
+        let made = h.app.run(command, params).unwrap();
+        path.push(Sel::SketchCurve { id: made["curves"][0].as_str().unwrap().into(), sketch: None });
+    }
+    h.app.cam.distance = 120.0;
+    h.settle();
+    (h, path)
+}
+
+#[test]
+fn measure_shift_click_extends_an_open_path_but_a_plain_third_click_starts_over() {
+    let (mut h, path) = open_path();
+    h.app.session.selection = path[..2].to_vec();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let pair = result(&h).clone();
+    assert_eq!(pair["items"].as_array().unwrap().len(), 2);
+    assert!(pair.get("total_length_mm").is_none());
+    // Away from the endpoints and the midpoint, so this takes the line itself.
+    h.step(&json!({"click":{"sketch":[10,5]},"shift":true})).unwrap();
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 3);
+    let text = painted_text(&mut h);
+    for want in ["Total length", "65.71 mm"] {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    assert!(crate::scenario::handle_at("measure:copy:total_length").is_some());
+    h.frames(3);
+    h.step(&json!({"click":{"sketch":[10,5]}})).unwrap();
+    h.frames(3);
+    assert_eq!(result(&h), &pair);
+    h.step(&json!({"click":{"sketch":[10,5]}})).unwrap();
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 1);
+    assert!((result(&h)["items"][0]["length_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+}
+
+#[test]
+fn measure_shift_pick_through_select_other_extends_the_path() {
+    let (mut h, path) = open_path();
+    // Select Other identifies the picked curve by both its sketch and its local ID.
+    let Sel::SketchCurve { id, .. } = &path[2] else { panic!("{path:?}") };
+    let third = Sel::ExternalSketchCurve { sketch: h.app.session.active_sketch.unwrap(), id: id.clone() };
+    h.app.session.selection = path[..2].to_vec();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    h.step(&json!({"hold":{"sketch":[10,5]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let i = rows.as_array().unwrap().iter().position(|row| row["sel"] == json!(third)).unwrap_or_else(|| panic!("{rows}"));
+    h.step(&json!({"click":{"handle":format!("select_other:{i}")},"shift":true})).unwrap();
+    h.frames(3);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert_eq!(items[..2], path[..2]);
+    assert_eq!(items[2..], [third]);
+    assert!((result(&h)["total_length_mm"].as_f64().unwrap() - (50.0 + 5.0 * std::f64::consts::PI)).abs() < 1e-6);
+}
+
+#[test]
+fn measure_shift_pick_at_the_limit_keeps_all_64_curves_and_their_total() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let points: Vec<_> = (0..=65).map(|x| [x, 0]).collect();
+    let made = h.app.run("sketch.line", json!({"points":points,"infer":false})).unwrap();
+    let mut path: Vec<_> =
+        made["curves"].as_array().unwrap().iter().map(|id| Sel::SketchCurve { id: id.as_str().unwrap().into(), sketch: None }).collect();
+    let extra = path.pop().unwrap();
+    assert_eq!(path.len(), 64);
+    h.app.session.selection = path.clone();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let before = result(&h).clone();
+    assert!((before["total_length_mm"].as_f64().unwrap() - 64.0).abs() < 1e-6);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick_with_add(&h.app.session, extra, true);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, path);
+    assert_eq!(result(&h), &before);
+    assert!(d.error.as_deref().is_some_and(|message| message.contains("64")));
+    // A pick already in the list can still be removed at the limit.
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick_with_add(&h.app.session, path[0].clone(), true);
+    assert!(d.error.is_none());
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 63);
+    assert!((result(&h)["total_length_mm"].as_f64().unwrap() - 63.0).abs() < 1e-6);
+}
+
+#[test]
+fn measure_connected_semicircles_give_length_and_separate_arcs_keep_spacing() {
+    for last in [40, 60] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.length_decimals = 2;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let mut arcs = Vec::new();
+        for x in [0, 20, last] {
+            let made = h.app.run("sketch.arc.center_point", json!({"center":[x,0],"start":[x-10,0],"sweep":180})).unwrap();
+            arcs.push(Sel::SketchCurve { id: made["curves"][0].as_str().unwrap().into(), sketch: None });
+        }
+        let spacing = h.app.session.measure_items(&arcs);
+        assert!(spacing["spacing"].is_object(), "{spacing}");
+        h.app.session.selection = arcs;
+        h.app.start("inspect.measure");
+        h.frames(3);
+        if last == 60 {
+            assert_eq!(result(&h), &spacing);
+            continue;
+        }
+        // Three semicircles of radius 10 mm, although their centres also form a row.
+        assert!((result(&h)["total_length_mm"].as_f64().unwrap() - 30.0 * std::f64::consts::PI).abs() < 1e-6);
+        let text = painted_text(&mut h);
+        assert!(text.iter().any(|s| s == "94.25 mm"), "{text:?}");
+        assert!(crate::scenario::handle_at("measure:copy:total_length").is_some());
+        h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
+        h.frames(3);
+        assert_eq!(result(&h), &spacing);
+    }
+}
+
+#[test]
+fn measure_totals_preselected_curves_and_recomputes_after_removing_a_spline() {
+    let (mut h, mut path) = open_path();
+    let made = h.app.run("sketch.spline.fit_point", json!({"points":[[10,20],[20,25],[30,20]]})).unwrap();
+    h.settle();
+    let spline = Sel::SketchCurve { id: made["curves"][0].as_str().unwrap().into(), sketch: None };
+    let length = h.app.session.measure_items(std::slice::from_ref(&spline))["items"][0]["length_mm"].as_f64().unwrap();
+    assert!(length > 20.0);
+    path.push(spline.clone());
+    h.app.session.selection = path;
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let three = 50.0 + 5.0 * std::f64::consts::PI;
+    assert!((result(&h)["total_length_mm"].as_f64().unwrap() - (three + length)).abs() < 1e-6);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, spline);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 3);
+    assert!((result(&h)["total_length_mm"].as_f64().unwrap() - three).abs() < 1e-6);
+    // Switching the question with the very same picks must not reuse the previous answer.
+    for option in ["measure:enclosed", "measure:spacing"] {
+        h.step(&json!({"click":{"handle":option}})).unwrap();
+        h.frames(3);
+        assert!(result(&h)["error"].is_string(), "{option}: {}", result(&h));
+        h.step(&json!({"click":{"handle":option}})).unwrap();
+        h.frames(3);
+        assert!((result(&h)["total_length_mm"].as_f64().unwrap() - three).abs() < 1e-6);
+    }
+}
+
 /// Measure's "Spacing of several holes" option (#10170): off, a third pick starts over as it
 /// always did; on, round picks add up and the panel lists the gaps in order along the row, the
 /// span and whether the spacing is even, with each gap labelled in the view.
@@ -1063,6 +1231,13 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     }
     let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
     assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
+    // With both options off, the same closed loop still reports area, not an open-path total.
+    let area = result(&h).clone();
+    h.step(&json!({"click":{"handle":"measure:enclosed"}})).unwrap();
+    h.frames(3);
+    assert_eq!(result(&h), &area);
+    h.step(&json!({"click":{"handle":"measure:enclosed"}})).unwrap();
+    h.frames(3);
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
