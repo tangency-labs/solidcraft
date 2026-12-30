@@ -7,10 +7,10 @@ use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};
@@ -183,21 +183,58 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
 
 /// The path picked as a chain of a body's edges: the body and a point on each edge (#2216).
 /// `None` when the path is the curves of a sketch, which is the other way a path is picked.
-pub fn edge_path(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
+/// A refused mix names the pick that doesn't fit (#39616).
+pub fn edge_path(s: &Session, picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
     let edges: Vec<&Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).collect();
     if edges.is_empty() {
         return Ok(None);
     }
     if edges.len() != picks.len() {
-        return Err("the path is either the curves of a sketch or the edges of a body".into());
+        return Err(mixed_path(s, picks, edges.len()));
     }
     let Some(Sel::Edge { body, .. }) = edges.first().copied() else { return Ok(None) };
     if edges.iter().any(|x| !matches!(x, Sel::Edge { body: b, .. } if b == body)) {
-        return Err("the path's edges must be of one body".into());
+        return Err(two_bodies(&edges));
     }
     let points =
         edges.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(crate::selection::point_value(*point)) } else { None }).collect();
     Ok(Some((body.clone(), points)))
+}
+
+/// Why a path of both body edges and other picks is refused. The odd pick is the one of the
+/// fewer kind; with as many of each, the one that is not an edge, such as a sketch line that a
+/// click took instead of the edge under it (#39616).
+fn mixed_path(s: &Session, picks: &[Sel], edges: usize) -> String {
+    const EITHER: &str = "the path is either the curves of a sketch or the edges of a body";
+    let odd_is_edge = edges < picks.len().saturating_sub(edges);
+    let Some(odd) = picks.iter().find(|x| matches!(x, Sel::Edge { .. }) == odd_is_edge) else { return EITHER.into() };
+    let (name, is) = match odd {
+        Sel::Edge { body, index, .. } => (format!("{body} · edge {index}"), "a body edge among sketch curves"),
+        Sel::SketchCurve { id, sketch } => (curve_name(s, sketch.or(s.active_sketch), id), "a sketch curve among body edges"),
+        Sel::ExternalSketchCurve { sketch, id } => (curve_name(s, Some(*sketch), id), "a sketch curve among body edges"),
+        _ => return EITHER.into(),
+    };
+    format!("{EITHER}: {name} is {is}, remove it from the path")
+}
+
+/// Why a path of edges of more than one body is refused. The odd edge is one of the body with
+/// the fewest picks, the last picked of those (#39616).
+fn two_bodies(edges: &[&Sel]) -> String {
+    const ONE: &str = "the path's edges must be of one body";
+    let of = |x: &Sel| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None };
+    let odd = edges.iter().rev().min_by_key(|x| edges.iter().filter(|y| of(y) == of(x)).count());
+    match odd {
+        Some(Sel::Edge { body, index, .. }) => format!("{ONE}: {body} · edge {index} is on another body, remove it from the path"),
+        _ => ONE.into(),
+    }
+}
+
+/// A sketch curve as a picked item's chip names it, with its sketch.
+fn curve_name(s: &Session, sketch: Option<u64>, id: &str) -> String {
+    match sketch.and_then(|sketch| s.doc.feature(sketch)) {
+        Some(sketch) => tr!("dialog.selection_external_curve", sketch = &sketch.name, id = id).to_string(),
+        None => id.to_string(),
+    }
 }
 
 /// The sketch a sweep's profile is in, when the profile is picked: the sketch of the
