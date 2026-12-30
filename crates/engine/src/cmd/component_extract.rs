@@ -1408,6 +1408,11 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 *from = to_root(*from);
                 *to = to_root(*to);
             }
+            // Only the components that come along: the new design's own root is not this one's.
+            FeatureKind::Rib { unmet_components, .. } => {
+                unmet_components.retain(goes);
+                unmet_components.iter_mut().for_each(|id| *id = to_root(*id));
+            }
             FeatureKind::Mirror { placements, .. } => {
                 for path in placements {
                     local_path(path, &sc.own);

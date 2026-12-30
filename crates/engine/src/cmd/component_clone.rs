@@ -1708,6 +1708,9 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        if let FeatureKind::Rib { unmet_components, .. } = &mut f.kind {
+            *unmet_components = unmet_by_copied_rib(s, origin, old, &components);
+        }
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -2756,6 +2759,24 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         }
     }
     Ok(())
+}
+
+/// The components whose bodies the copy of rib `old` leaves alone (`unmet_components`). A rib is
+/// built against every body there is, and its copy comes later in the timeline: it would also meet
+/// the originals of the bodies copied with it, and whatever was made after the original. The copy
+/// meets what the original met: the copied bodies, and those outside that came before the original.
+fn unmet_by_copied_rib(s: &Session, origin: &Source<'_>, old: &Feature, components: &BTreeMap<u64, u64>) -> Vec<u64> {
+    let mut unmet: BTreeSet<u64> = s.doc.body_owners(&s.model.state()).into_iter().collect();
+    if !origin.other_design {
+        let mut met = origin.doc.body_owners(&origin.model.state_before(old.id));
+        if let FeatureKind::Rib { unmet_components, .. } = &old.kind {
+            met.retain(|id| *id == old.component || !unmet_components.contains(id));
+        }
+        unmet.retain(|id| !met.contains(id));
+        unmet.extend(components.keys());
+    }
+    unmet.retain(|id| !components.values().any(|copy| copy == id));
+    unmet.into_iter().collect()
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New

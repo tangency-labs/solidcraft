@@ -218,7 +218,7 @@ pub(super) fn eval(
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
-            let shown = targets_as_shown(st, f, &["*".to_string()])?;
+            let shown = bodies_rib_meets(doc, st, f)?;
             let tools = rib_tools(doc, vals, &shown, f)?;
             if growth.is_some() {
                 let mut bounds = Aabb3::EMPTY;
@@ -606,11 +606,31 @@ fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Re
     .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))
 }
 
+/// The model as rib `f` meets it: every body where the rib's sketch shows it
+/// ([`targets_as_shown`]), but for those of the components it was saved to leave alone
+/// (`unmet_components`). A body of its own component is always met, wherever the rib was moved.
+pub(super) fn bodies_rib_meets<'a>(doc: &Document, st: &'a ModelState, f: &Feature) -> Result<std::borrow::Cow<'a, ModelState>> {
+    let all = ["*".to_string()];
+    let FeatureKind::Rib { unmet_components, .. } = &f.kind else { return targets_as_shown(st, f, &all) };
+    if unmet_components.is_empty() {
+        return targets_as_shown(st, f, &all);
+    }
+    let owners = doc.model_body_components(st);
+    let left_alone = |owner: &u64| *owner != f.component && unmet_components.contains(owner);
+    if !owners.iter().any(left_alone) {
+        return targets_as_shown(st, f, &all);
+    }
+    let mut met = st.clone();
+    let mut owners = owners.iter();
+    met.bodies.retain(|_| !owners.next().is_some_and(left_alone));
+    Ok(std::borrow::Cow::Owned(targets_as_shown(&met, f, &all)?.into_owned()))
+}
+
 /// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
 /// the feature ran. Its own separate result cannot support or trim that seed. Actual
 /// copies still meet every solid at their new placement.
 pub(super) fn rib_source_tools(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
-    let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
+    let mut shown = bodies_rib_meets(doc, st, src)?;
     if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
         shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }

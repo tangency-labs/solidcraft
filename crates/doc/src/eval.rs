@@ -38287,13 +38287,13 @@ fn replay_planned(
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
-            let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            let shown = more::bodies_rib_meets(doc, st, src)?;
             // The join can consume the edge defining the seed's direction. Resolve
             // that vector once before the join, but stop each copy on today's bodies.
             let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
                 let before = inputs.before(sources, src)?;
                 let _frames = ToolFrames::install(doc, src, before);
-                let original = targets_as_shown(before, src, &["*".to_string()])?;
+                let original = more::bodies_rib_meets(doc, before, src)?;
                 Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
             } else {
                 None
@@ -38305,7 +38305,7 @@ fn replay_planned(
             }
             // The sides its walls took are the rib's own, as it was built.
             let own = if more::rib_copies_keep_sides(src) {
-                more::rib_sides(doc, vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+                more::rib_sides(doc, vals, &*more::bodies_rib_meets(doc, inputs.before(sources, src)?, src)?, src)?
             } else {
                 Vec::new()
             };

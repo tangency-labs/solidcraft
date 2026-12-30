@@ -11367,6 +11367,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             whole_curves: true,
             symmetric: false,
             copies_keep_side: true,
+            unmet_components: Vec::new(),
         },
         Some("Rib"),
     )
@@ -11432,6 +11433,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 whole_curves: false,
                 symmetric: false,
                 copies_keep_side: true,
+                unmet_components: Vec::new(),
             },
             Some("RibLegacy"),
         )
@@ -11474,6 +11476,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 whole_curves: true,
                 symmetric: false,
                 copies_keep_side: true,
+                unmet_components: Vec::new(),
             },
             Some("Web"),
         )
@@ -11513,6 +11516,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 whole_curves: true,
                 symmetric: false,
                 copies_keep_side: true,
+                unmet_components: Vec::new(),
             },
             Some("ShallowRib"),
         )
