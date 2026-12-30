@@ -2452,23 +2452,15 @@ fn convert_to_sheet(
             }
         })
     };
-    let require_all = f.require_sheet_faces;
-    let read = crate::sheet_surface_convert::convert_surfaces_checked(
-        source,
-        &values,
-        &picks,
-        faces,
-        engrave,
-        direction == "outside",
-        &to_world,
-        require_all,
-    )
-    .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
+    let require = crate::sheet_surface_convert::Accounted { faces: f.require_sheet_faces, corners: f.require_sheet_corners };
+    let read =
+        crate::sheet_surface_convert::convert_surfaces_checked(source, &values, &picks, faces, engrave, direction == "outside", &to_world, require)
+            .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
     let (conversion, (sheet, solid)) = match read {
         // A body recognized that can't be made with the countersinks on its surface is made with
         // holes as wide as they open, and says so.
         Err(e) if keep_body.is_none() && !e.to_string().to_ascii_lowercase().contains("cancel") && has_cone(&source.body) => {
-            let conversion = crate::sheet_surface_convert::recognize_without_countersinks(source, &values, &picks, faces, &to_world, require_all)?;
+            let conversion = crate::sheet_surface_convert::recognize_without_countersinks(source, &values, &picks, faces, &to_world, require)?;
             let sheet = made(&conversion)?;
             (conversion, sheet)
         }

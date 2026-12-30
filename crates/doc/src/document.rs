@@ -7849,6 +7849,10 @@ pub struct Feature {
     /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_sheet_faces: bool,
+    /// New recognitions refuse a body with more material in a bend's inside corner than the bend
+    /// takes; older saved steps rebuild without it, with a warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sheet_corners: bool,
     /// Saved before a pick that names no body could take the body it lies on when it misses that
     /// body's box by a rounding error (`format/pending/box-pick-exact.rs`): only a body whose box
     /// is the very nearest to the pick is taken, as the build that saved it took it.
@@ -11645,6 +11649,7 @@ impl Document {
             sheet_by_order: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
+            require_sheet_corners: matches!(kind, FeatureKind::SheetRecognize { .. }),
             exact_box_pick: false,
             participants: Vec::new(),
             participant_features: Vec::new(),

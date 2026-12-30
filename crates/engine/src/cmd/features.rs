@@ -1994,11 +1994,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // compatibility behaviour, a warning instead of a refusal, until its definition changes.
     if let Some(saved) = s.redefining.and_then(|old| s.doc.feature(old))
         && matches!(saved.kind, FeatureKind::SheetRecognize { .. })
-        && !saved.require_sheet_faces
+        && let required = (saved.require_sheet_faces, saved.require_sheet_corners)
+        && required != (true, true)
         && s.doc.feature(id).is_some_and(|made| made.kind == saved.kind)
         && let Some(made) = s.doc_mut().feature_mut(id)
     {
-        made.require_sheet_faces = false;
+        (made.require_sheet_faces, made.require_sheet_corners) = required;
     }
     s.refresh();
     // Before anything goes by the new bodies' names.

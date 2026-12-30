@@ -3035,7 +3035,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         *sizing = None;
     }
     // A saved recognition keeps its compatibility behaviour until its definition changes.
-    nf.require_sheet_faces = f.require_sheet_faces || (matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind);
+    let recognized_anew = matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind;
+    nf.require_sheet_faces = f.require_sheet_faces || recognized_anew;
+    nf.require_sheet_corners = f.require_sheet_corners || recognized_anew;
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
     super::features::check_drawn_material(&nf.kind, cmd)?;
@@ -7533,7 +7535,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *swept_through = true;
         }
-        slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
+        let recognized_anew = matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind;
+        slot.require_sheet_faces = old.require_sheet_faces || recognized_anew;
+        slot.require_sheet_corners = old.require_sheet_corners || recognized_anew;
         // Its bodies are the user's choice from now on: one that is gone is an error.
         if slot.kind != kind {
             slot.added_by_open = None;
