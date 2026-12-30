@@ -5,44 +5,12 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base f913cc3fb0
-previous 345f0cd4ed
+base c4ac1cb087
+previous f913cc3fb0
 main 42939542c5
-crates/doc/src/eval_frame_trim.rs:CornerStop::straighten c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
-crates/doc/src/eval_frame_trim.rs:corner_stops c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
-crates/doc/src/eval_frame_trim.rs:shared_seat c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
-crates/doc/src/eval_frame_trim.rs:split_spans c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
-crates/doc/src/eval_more.rs:copied_ends c41 main's copied flange (#43456): each end where the copy of the flange has it; app-only
-crates/doc/src/eval_more.rs:flange_ends c41 main's copied flange (#43456): a flange's set-backs and extensions as lengths; app-only
-crates/engine/src/cmd/forms_prototype/revolve.rs:create c41 main's Form Revolve (#36222): the axis of the command; app-only
-crates/geom/src/fill_iso.rs:corner_orders c41 main's patch over a loop: how far the neighbours agree at a corner; scx-make's patch/iso.rs has its own, goes with the patches the port still builds itself
-crates/geom/src/ring.rs:foot_gluing c41 foot_gluing of fill_iso.rs, listed before, moved to ring.rs by main; scx-make's patch/iso.rs has it
-crates/kernel/src/cage_profile.rs:Section::new c41 main's cad-geom cage_profile.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:Axis::split c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:on_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:oriented c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:pointed c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:reach_from_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:reaches_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:revolved c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/cage_profile/revolve.rs:trimmed c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/matchsurf.rs:Patch::turned_over c41 main's Match reads the side a turned-over sheet's target looks to from the solidcore record; the port reads it from the face's normal; scx has none by name yet (PF11642)
-crates/kernel/src/midsurface_ops/outline.rs:cone_section c41 main's mid_outline (#43300): a tapered hole's exact section in a drafted wall; goes when scx-bodyq has it (PF11836)
-crates/kernel/src/numbered.rs:merged_into_chord c41 main's cad-geom numbered.rs (#35798): a drawn line merged into a chord; scx has none by name yet (PF11642)
-crates/kernel/src/passing.rs:covers_side c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
-crates/kernel/src/passing.rs:stands_off c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
-crates/kernel/src/passing.rs:within_width c41 main's cad-geom passing.rs (#42186): whether a frame member covers another's side; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_round.rs:halfway c41 main's cad-geom sheet_round.rs (#40300): a sheet's rounded corner; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_round.rs:runs_along c41 main's cad-geom sheet_round.rs (#40300): a sheet's rounded corner; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:SectionPiece::past_end c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:bend_line c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:panel_band c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:polygon c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:ring_piece c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:seen c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:stretched c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/sheet_section.rs:through_slab c41 main's cad-geom sheet_section.rs (#41371): the section of a folded sheet; scx has none by name yet (PF11642)
-crates/kernel/src/surface_trim.rs:points_beside c41 main's solidcore-ops beside.rs: points a step beside a curve on a surface; scx has none by name yet (PF11642)
-crates/math/src/rigid.rs:Rigid3::farthest_off c41 main's cad-geom rigid.rs (#43456); scx has none by name yet (PF11642)
-crates/math/src/rigid.rs:Rigid3::on_surface c41 main's cad-geom rigid.rs (#43456); scx has none by name yet (PF11642)
-crates/math/src/sketch.rs:sine_onto_segment c41 main's cad-geom sketch.rs (#43456); scx has none by name yet (PF11642)
+crates/doc/src/forms/profile/quilt.rs:nearest_parameter r56 bherbruck's fork PR #6: the parameter on a chart curve nearest to a point, within the edge's interval; scx's Curve2::closest does it for the other kinds but refuses NURBS, angle lines and angle waves; to be replaced in round 57 (APP-222)
+crates/solidcore-compat/src/build/geom.rs:frame r56 reader of old bodies, moved from scx: a record gives a frame's x and y, scx's Frame::from_axes takes x and z, so z is their cross; scx has no call from x and y
+crates/solidcore-compat/src/build/geom.rs:plane r56 reader of old bodies, moved from scx: a record gives a plane by its two directions, scx's Frame::new takes the normal, so it is their cross; scx has no call from two directions
+crates/solidcore-compat/src/record/validate/geometry.rs:interval r56 reader of old bodies, moved from scx: a parameter interval's two ends in order and in range by the old format's rule, no coordinates; scx no longer knows that format
+crates/solidcore-compat/src/record/validate/geometry.rs:sweep r56 reader of old bodies, moved from scx: a saved screw's axis and direction are of length 1 and square within the old format's 1e-9; scx's is_perpendicular_to goes by angle, and has none for the length
+crates/solidcore-compat/src/record/validate/topology.rs:pcurve_interval r56 reader of old bodies, moved from scx: a trim's interval matches its edge's within the old format's tolerance, no coordinates; scx no longer knows that format
