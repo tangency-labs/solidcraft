@@ -532,6 +532,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 joins_saved_as_one: _,
                 weld_touches: _,
                 copied_bodies: _,
+                removed_stand: _,
                 body_name_log: _,
                 param_name_log: _,
                 remade_log: _,

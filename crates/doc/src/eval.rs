@@ -14166,7 +14166,8 @@ impl Model {
                 adopt_solution(stored, &s.sketch);
             }
         }
-        // The fingerprints from the first stored sketch on.
+        // The fingerprints from the first stored sketch on, of the design as it is built.
+        let doc = &*doc.built_view();
         let driven_meta = doc.driven_params();
         let has_driven = !driven_meta.is_empty();
         let param_defs = if has_driven { doc.param_defs() } else { Vec::new() };
@@ -14295,6 +14296,7 @@ impl Model {
     /// [`Model::is_current`], leaving the component stamps out of the question when `stamps` is
     /// false.
     pub(crate) fn is_current_as(&self, doc: &Document, stamps: bool) -> bool {
+        let doc = &*doc.built_view();
         if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() || (stamps && !self.stamps_hold(doc)) {
             return false;
         }
@@ -14478,6 +14480,7 @@ impl Model {
     /// as the application's policy reads it: [`kernel::rigor::for_design`]), on the design's kernel
     /// ([`Document::runs_on`]).
     pub fn evaluate(&mut self, doc: &Document) {
+        let doc = &*doc.built_view();
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
@@ -15801,7 +15804,7 @@ impl Model {
                                 s.flush(&state);
                             }
                             let preview_doc = stepper.as_ref().map_or(doc, CaptureStepper::doc);
-                            crate::world_state(preview_doc, &state).ok().map(Arc::new)
+                            crate::world_state(&preview_doc.shown_view(), &state).ok().map(Arc::new)
                         });
                         None
                     }
@@ -16727,6 +16730,7 @@ impl Model {
     /// solve: the solved copies the states keep of it take the new name as the design's sketch
     /// did ([`crate::params::rename_param_in_sketch`]), and their cache keys follow.
     pub fn rename_param(&mut self, previous: &Document, doc: &Document, old: &str, new: &str) -> bool {
+        let (previous, doc) = (&*previous.built_view(), &*doc.built_view());
         if previous.has_driven_params() || doc.has_driven_params() {
             return false;
         }
@@ -16886,6 +16890,7 @@ impl Model {
     /// [`Model::refingerprint_from`] with the parameter values `known` to be `doc`'s, when the
     /// caller has them (and no driven dimension makes them differ from feature to feature).
     fn refingerprint_with(&mut self, doc: &Document, start: usize, known: Option<Arc<BTreeMap<String, Value>>>) {
+        let doc = &*doc.built_view();
         self.placement_inputs = None;
         self.fingerprinted = None;
         self.import_digests = ImportDigests::of(doc, &self.import_digests, self.heals());
@@ -39247,7 +39252,7 @@ fn replay_planned(
                     };
                     let (_m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &picked, body, instance_body)?;
                     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                    let (left, _) = deleted_faces(&mb, &moved, *heal, *grow, Vec::new())?;
+                    let (left, _) = deleted_faces(doc, &mb, &moved, *heal, *grow, Vec::new())?;
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(Traced::step(left, &[&mb.traced()]));
                     }
@@ -39379,7 +39384,7 @@ fn replay_planned(
         // gone now. An instance the pattern made no copy of a body for has nothing more to
         // remove: the body itself is gone already. Only the copies of each body itself go, never
         // a body a copy of it was cut from, joined to or sewn into ([`copies_of_itself`]).
-        if let FeatureKind::Remove { bodies, body_features } = &src.kind {
+        if let FeatureKind::Remove { bodies, body_features, .. } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -46184,7 +46189,7 @@ fn eval_feature_kind(
         FeatureKind::DeleteFace { faces, body, heal, grow } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (left, grown) = deleted_faces(&mb, &crate::plain(faces), *heal, *grow, earlier_bodies(history, st, &mb))?;
+            let (left, grown) = deleted_faces(doc, &mb, &crate::plain(faces), *heal, *grow, earlier_bodies(history, st, &mb))?;
             st.grown_pick.remove(&f.id);
             if let Some(grown) = grown {
                 st.grown_pick.insert(f.id, grown);
@@ -47246,7 +47251,14 @@ fn split_faces_by(
 /// and `grow` allows it) or, without `heal`, left open. With the faces it deleted beyond the pick,
 /// when it grew any. `before`: per face of `mb`, the feature that made it and the body before it
 /// ([`kernel::knowing_earlier_bodies`]), so a later feature in the way can be undone and done again.
-fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Vec<Option<(usize, Body)>>) -> Result<(Body, Option<GrownFaces>)> {
+fn deleted_faces(
+    doc: &Document,
+    mb: &ModelBody,
+    at: &[Vec3],
+    heal: bool,
+    grow: bool,
+    before: Vec<Option<(usize, Body)>>,
+) -> Result<(Body, Option<GrownFaces>)> {
     let mut picked: Vec<usize> = Vec::new();
     for p in at {
         let fi = crate::appearance::face_index_at(mb, *p).ok_or_else(|| DocError::Invalid(format!("Delete Face: no face of {} at {p}", mb.name)))?;
@@ -47257,14 +47269,19 @@ fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool, before: Ve
     let all = kernel::with_same_surface(&mb.body, &picked);
     let took: Vec<usize> = all.iter().copied().filter(|fi| !picked.contains(fi)).collect();
     let named = |e| name_faces_taken_along(e, &took);
+    // The face in the way is asked for the refusal as the kernel worded it.
+    let refused = |e| {
+        let face = kernel::blocking_face(&e);
+        crate::refused_faces::of_delete(doc, mb, named(e), face)
+    };
     Ok(match (heal, grow) {
         (true, true) => {
-            let grown = kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map_err(named)?;
+            let grown = kernel::knowing_earlier_bodies(before, || kernel::delete_faces_grown(&mb.body, &all)).map_err(refused)?;
             let beyond =
                 grown.growth.filter(|_| !grown.added.is_empty()).map(|growth| GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
             (grown.body, beyond)
         }
-        (true, false) => (kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map_err(named)?, None),
+        (true, false) => (kernel::knowing_earlier_bodies(before, || kernel::delete_faces(&mb.body, &all)).map_err(refused)?, None),
         (false, _) => (kernel::remove_faces(&mb.body, &all).map_err(named)?, None),
     })
 }

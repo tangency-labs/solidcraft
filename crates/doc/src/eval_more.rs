@@ -291,7 +291,13 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::Remove { bodies, body_features } => {
+        FeatureKind::Remove { bodies, body_features, .. } => {
+            // The placements it takes out are left out where the design is shown and counted
+            // (`Document::removed_occurrences`): what is built here stays as it is. One that lists
+            // nothing took out placements that are gone, or that were not copied with it.
+            if bodies.is_empty() && body_features.is_empty() {
+                return Ok(());
+            }
             let resolved_bodies = bodies_to_remove(doc, st, f, bodies, body_features, warning)?;
             if resolved_bodies.is_empty() {
                 if f.added_by_open.is_some() {

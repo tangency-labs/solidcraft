@@ -1994,7 +1994,7 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     let kept = pending.kept.expect("the check's results go with the confirmation");
     let built = kept.len();
     assert!(built > 0, "the check kept the features after the marker it built");
-    assert!(crate::delete::confirm(&mut h.app, true));
+    assert_eq!(crate::delete::confirm(&mut h.app, true), Ok(true));
     let curves = |h: &Harness| h.app.session.model.state().sketch(sk).map(|s| s.sketch.curves.len()).unwrap_or(0);
     assert_eq!(curves(&h), 3, "deleted");
     assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");

@@ -18428,7 +18428,11 @@ fn a_corner_of_a_kept_sheet_that_is_built_the_same_is_joined() {
     run(&mut s, "edit.undo", json!({}));
     let frozen = super::super::remove_history::freeze_as_saved(&s, s.model.state().body(&body).unwrap()).unwrap();
     let super::super::remove_history::FrozenPayload::Records(records) = frozen.payload else { panic!("kept as records") };
-    let remove = solidcraft_doc::FeatureKind::Remove { bodies: vec![solidcraft_doc::BodyName(body.clone())], body_features: Vec::new() };
+    let remove = solidcraft_doc::FeatureKind::Remove {
+        bodies: vec![solidcraft_doc::BodyName(body.clone())],
+        body_features: Vec::new(),
+        occurrences: Vec::new(),
+    };
     let saved = solidcraft_doc::FeatureKind::Import {
         file: body.clone(),
         step: "".into(),

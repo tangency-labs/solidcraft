@@ -537,7 +537,7 @@ thread_local! {
 
 /// The middle (area centroid) of face `index` of `body` as `st` has it: where an Offset Plane
 /// from that face has its origin. Kept for the frames that draw the same pick again.
-fn face_middle(st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, body: &str, index: usize) -> Option<Vec3> {
+pub(crate) fn face_middle(st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, body: &str, index: usize) -> Option<Vec3> {
     let known = FACE_MIDDLE.with(|c| {
         c.borrow()
             .as_ref()

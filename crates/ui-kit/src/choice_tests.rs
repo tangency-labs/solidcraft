@@ -294,6 +294,121 @@ fn segmented_click_changes_selection_and_keeps_all_choices_visible() {
     }
 }
 
+/// A click chooses an option of an icon row, and choosing the current one again is reported too.
+#[test]
+fn icon_options_choose_on_a_click_and_report_the_current_one_again() {
+    let ctx = context();
+    let (mut selected, mut picks) = (0, 0);
+    let mut draw = |ui: &mut Ui| {
+        picks += usize::from(row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"])));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let pos = registry::handle_at("dialog:Side:Two").unwrap();
+    for _ in 0..2 {
+        frame(&ctx, pointer(pos, true), &mut draw);
+        frame(&ctx, pointer(pos, false), &mut draw);
+    }
+    frame(&ctx, vec![], &mut draw);
+    let row = registry::rect_of("dialog:segments:Side").unwrap();
+    for option in ["One", "Two", "Three"] {
+        assert!(row.contains(registry::handle_at(&format!("dialog:Side:{option}")).unwrap()), "{option} is in view");
+    }
+    assert_eq!(registry::handle_at("dialog:Side"), Some(pos), "the row's handle stands on the chosen option");
+    assert_eq!((selected, picks), (1, 2));
+}
+
+/// An icon row is one stop for Tab, at the chosen option; the arrows choose the option beside it
+/// and stop at the ends, and Tab goes on to the next control.
+#[test]
+fn icon_options_are_one_tab_stop_and_the_arrows_choose() {
+    use egui::Key;
+    let ctx = context();
+    let mut selected = 1;
+    let mut after = None;
+    let mut press = |key: Option<Key>| {
+        let events = key
+            .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
+            .into_iter()
+            .collect();
+        // The frame of the key, and one more for the focus it moves.
+        for events in [events, vec![]] {
+            frame(&ctx, events, |ui| {
+                row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
+                after = Some(ui.button("After").id);
+            });
+        }
+        (selected, ctx.memory(|memory| memory.focused()), after)
+    };
+    press(None);
+    let (_, focused, button) = press(Some(Key::Tab));
+    assert!(focused.is_some() && focused != button, "Tab stops at the row");
+    for (key, want) in [(Key::ArrowRight, 2), (Key::ArrowRight, 2), (Key::ArrowLeft, 1), (Key::ArrowUp, 0), (Key::ArrowLeft, 0), (Key::ArrowDown, 1)]
+    {
+        let (chosen, focused, button) = press(Some(key));
+        assert_eq!(chosen, want, "{key:?}");
+        assert!(focused.is_some() && focused != button, "{key:?} keeps the focus in the row");
+    }
+    let (chosen, focused, button) = press(Some(Key::Tab));
+    assert_eq!((chosen, focused), (1, button), "the next Tab leaves the row");
+}
+
+/// Arrow keys in frames right after one another keep the focus in the icon row, at its end too.
+#[test]
+fn icon_options_keep_the_focus_through_quick_arrows() {
+    use egui::Key;
+    let ctx = context();
+    let mut selected = 0;
+    let mut after = None;
+    let mut press = |key: Option<Key>| {
+        let events = key
+            .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
+            .into_iter()
+            .collect();
+        frame(&ctx, events, |ui| {
+            row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
+            // As wide as the form, so it lies below every option.
+            after = Some(ui.add_sized([ui.available_width(), 24.0], egui::Button::new("After")).id);
+        });
+        (selected, ctx.memory(|memory| memory.focused()), after)
+    };
+    press(None);
+    press(Some(Key::Tab));
+    let (_, focused, button) = press(None);
+    assert!(focused.is_some() && focused != button, "Tab stops at the row");
+    for (key, want) in [(Key::ArrowRight, 1), (Key::ArrowDown, 2), (Key::ArrowDown, 2), (Key::ArrowRight, 2), (Key::ArrowUp, 1)] {
+        let (chosen, focused, _) = press(Some(key));
+        assert_eq!(chosen, want, "{key:?}");
+        assert!(focused.is_some() && focused != button, "{key:?} keeps the focus in the row");
+    }
+}
+
+/// Hovering an icon shows the name of its option.
+#[test]
+fn icon_options_name_themselves_on_hover() {
+    let ctx = context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut selected = 0;
+    let mut at = egui::Pos2::ZERO;
+    let mut texts = Vec::new();
+    for pass in 0..8 {
+        let events = if pass == 0 { vec![] } else { vec![egui::Event::PointerMoved(at)] };
+        let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two"], &["one", "two"]));
+        });
+        at = registry::handle_at("dialog:Side:Two").unwrap();
+        texts.clear();
+        for clipped in &output.shapes {
+            each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            });
+        }
+    }
+    assert!(texts.iter().any(|text| text == "Two"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "One"), "only the hovered option is named: {texts:?}");
+}
+
 #[test]
 fn optional_field_keeps_empty_default_and_options_use_two_columns() {
     let ctx = crate::test_support::context();
@@ -649,6 +764,28 @@ fn proportional_segments_that_do_not_fit_become_a_dropdown() {
             assert_eq!(solidcraft_ui_registry::rect_of("test:two").is_some(), side_by_side, "{width} points wide");
         });
     }
+}
+
+/// A tick has its room in its segment whether it shows or not, and leaves the option's words and
+/// handle alone.
+#[test]
+fn a_ticked_segment_makes_room_for_its_tick() {
+    let width_of = |ticked: Option<(usize, bool)>| {
+        let mut width = 0.0;
+        frame(&crate::test_support::context(), vec![], |ui| {
+            let config = Segments { ticked, intrinsic: true, targets: &["test:one", "test:two"], ..Default::default() };
+            let mut selected = 0;
+            assert!(!segmented(ui, &mut selected, &["Delete", "Remove"], config));
+            width = solidcraft_ui_registry::rect_of("test:two").expect("the second segment").width();
+        });
+        width
+    };
+    let t = solidcraft_theme::Tokens::get();
+    let plain = width_of(None);
+    assert!((width_of(Some((1, true))) - plain - t.space_4 - t.space_14).abs() < 0.1);
+    assert_eq!(width_of(Some((1, false))), width_of(Some((1, true))), "the room stays without the tick");
+    assert_eq!(width_of(Some((0, true))), plain, "the other segment keeps its width");
+    assert_eq!(width_of(Some((9, true))), plain, "no such segment");
 }
 
 /// #9083: a keyboard choice in that dropdown closes it and gives the focus back to its field.

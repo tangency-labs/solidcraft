@@ -2951,6 +2951,156 @@ fn a_part_deleted_with_a_component_its_assembly_outlives_loses_its_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The four parts of [`four_parts_file`] inserted, with the bodies of Plate, Pin, Peg and Cap in
+/// that order.
+fn four_parts_inserted(path: &str) -> (Session, [String; 4]) {
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let by_component = bodies_by_component(&mut s);
+    let body = |part: &str| by_component.iter().find(|(c, _)| c == part).unwrap().1[0].clone();
+    (s, ["Plate", "Pin", "Peg", "Cap"].map(body))
+}
+
+/// The errors of the design's features, by feature name.
+fn feature_errors(s: &Session) -> Vec<(String, String)> {
+    s.model.results.iter().filter_map(|r| r.error.clone().map(|e| (r.name.clone(), e))).collect()
+}
+
+/// Deleting one part of an imported assembly leaves a Move of several parts moving the others.
+/// The Import skips the deleted part's body from the start of the timeline, so the Move that
+/// listed it failed with "unknown body" and every other part went back to where it was before.
+#[test]
+fn deleting_a_component_keeps_a_move_of_its_body_with_others() {
+    let dir = temp_dir("delete-keeps-move");
+    let path = four_parts_file(&dir);
+    // A turn about a fixed point, and one about the centre of the bodies' box, which is another
+    // point without the Cap at the end of the row. The parts left stay where they are for both.
+    for follow in [false, true] {
+        let (mut s, bodies) = four_parts_inserted(&path);
+        run(
+            &mut s,
+            "solid.move",
+            json!({"bodies": bodies, "translate": [0, 0, 140], "axis": [0, 1, 0], "angle": "-90 deg", "origin": [10, 20, 30], "follow_bodies": follow}),
+        );
+        let moved = |s: &Session| match &s.doc.features.last().unwrap().kind {
+            solidcraft_doc::FeatureKind::Move { bodies, follows_bodies, .. } => (bodies.len(), follows_bodies.is_some()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(moved(&s), (4, follow));
+        let all = shown_boxes(&s);
+        let cap = {
+            let st = s.world_state().unwrap();
+            key(solidcraft_kernel::measure(&st.body(&bodies[3]).unwrap().body).unwrap().bbox)
+        };
+        let left: Vec<[i64; 6]> = all.iter().copied().filter(|b| *b != cap).collect();
+        assert_eq!(left.len(), 3);
+
+        let dry = run(&mut s, "selection.delete", json!({"components": ["Cap"], "dry_run": true}));
+        assert_eq!((&dry["would_fail"], &dry["deleted"]), (&json!([]), &json!([])), "{dry}");
+        assert_eq!(moved(&s), (4, follow), "a dry run changes nothing");
+        run(&mut s, "selection.delete", json!({"components": ["Cap"]}));
+        assert_eq!(feature_errors(&s), []);
+        assert_eq!(shown_boxes(&s), left, "follow: {follow}");
+        assert_eq!(moved(&s), (3, follow));
+
+        let design = dir.join(format!("moved-{follow}.solidcraft")).to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": design}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": design}));
+        run(&mut again, "timeline.compute_all", json!({}));
+        assert_eq!(feature_errors(&again), []);
+        assert_eq!(shown_boxes(&again), left, "reopened, follow: {follow}");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_boxes(&s), all, "undone, follow: {follow}");
+        assert_eq!(moved(&s), (4, follow));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deleting a component whose body was removed before takes the body off that Remove: one of
+/// several bodies leaves the Remove removing the others, and one of that body alone goes with the
+/// component, and is named as deleted, instead of failing for a body that is no more.
+#[test]
+fn deleting_a_component_whose_body_was_removed_leaves_no_failing_remove() {
+    let dir = temp_dir("delete-removed-part");
+    let path = four_parts_file(&dir);
+    let (mut s, [_, pin, peg, cap]) = four_parts_inserted(&path);
+    run(&mut s, "solid.remove", json!({"bodies": [pin, peg]}));
+    run(&mut s, "solid.remove", json!({"bodies": [cap]}));
+    let removes = |s: &Session| -> Vec<(String, usize)> {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Remove { bodies, .. } => Some((f.name.clone(), bodies.len())),
+                _ => None,
+            })
+            .collect()
+    };
+    let [(first, 2), (second, 1)] = &removes(&s)[..] else { panic!("{:?}", removes(&s)) };
+    let (first, second) = (first.clone(), second.clone());
+    let plate = shown_boxes(&s);
+    assert_eq!(plate.len(), 1);
+
+    run(&mut s, "component.delete", json!({"component": "Pin"}));
+    assert_eq!(feature_errors(&s), []);
+    assert_eq!(removes(&s), [(first.clone(), 1), (second.clone(), 1)]);
+    assert_eq!(shown_boxes(&s), plate, "the Peg and the Cap stay removed");
+
+    let r = run(&mut s, "selection.delete", json!({"components": ["Cap"]}));
+    assert_eq!((&r["deleted"], &r["would_fail"]), (&json!([second]), &json!([])), "{r}");
+    assert_eq!(feature_errors(&s), []);
+    assert_eq!(removes(&s), [(first, 1)]);
+    assert_eq!(shown_boxes(&s), plate);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A feature whose result is made of the deleted body still fails, and the delete names it: a Scale
+/// about the bodies' common centre. A Move that copies the bodies and a Scale about a fixed point do
+/// the same to each body, so they keep working on the others.
+#[test]
+fn deleting_a_component_names_the_features_that_need_its_body() {
+    let dir = temp_dir("delete-needed-part");
+    let path = four_parts_file(&dir);
+    for (command, extra, fails) in [
+        ("solid.move", json!({"translate": [0, 0, 50], "copy": true}), false),
+        ("solid.scale", json!({"factor": 2, "about": "center"}), true),
+        ("solid.scale", json!({"factor": 2, "origin": [0, 0, 0]}), false),
+    ] {
+        let (mut s, [plate, pin, ..]) = four_parts_inserted(&path);
+        let mut params = extra.clone();
+        params["bodies"] = json!([plate, pin]);
+        run(&mut s, command, params);
+        let name = s.doc.features.last().unwrap().name.clone();
+        let r = run(&mut s, "selection.delete", json!({"components": ["Pin"]}));
+        let expected = if fails { json!([name]) } else { json!([]) };
+        assert_eq!(r["would_fail"], expected, "{command} {extra}: {r}");
+        assert_eq!(feature_errors(&s).len(), usize::from(fails), "{command} {extra}: {:?}", feature_errors(&s));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for parts made here: a Move of the bodies of two components keeps moving the one left
+/// when the other component goes with the feature that made its body.
+#[test]
+fn deleting_a_component_made_here_keeps_a_move_of_its_body_with_others() {
+    let mut s = Session::default();
+    let mut bodies = Vec::new();
+    for (name, x) in [("A", 0), ("B", 40)] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("Box {name}")}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        bodies.push(format!("Box {name}"));
+    }
+    run(&mut s, "solid.move", json!({"bodies": bodies, "translate": [0, 0, 25]}));
+    assert_eq!(shown_boxes(&s), [[0, 0, 25_000, 10_000, 10_000, 35_000], [40_000, 0, 25_000, 50_000, 10_000, 35_000]]);
+    let r = run(&mut s, "component.delete", json!({"component": "B"}));
+    assert!(r.get("failing").is_none(), "{r}");
+    assert_eq!(feature_errors(&s), []);
+    assert_eq!(shown_boxes(&s), [[0, 0, 25_000, 10_000, 10_000, 35_000]]);
+}
+
 /// Inspection must inventory the STEP's six placements, not its three definitions (#21797).
 /// The expected boxes/volumes come from rig_file's dimensions and the second arm's Z quarter-turn.
 #[test]

@@ -173,6 +173,11 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 }
             });
         }
+        Accessory::Named { caption, items, failing, hovered } => {
+            let response = kit::named_rows(ui, id, solidcraft_ui_text::tr_label(caption), &items, failing);
+            *hovered = response.inner;
+            *control_rect = Some(response.response.rect);
+        }
         Accessory::List { items, selected, chosen, activated, visible_rows } => {
             super::catalog::list(ui, id, &items, selected, (chosen, activated), visible_rows)
         }

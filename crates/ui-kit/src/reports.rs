@@ -92,6 +92,69 @@ pub(super) fn list_frame_filled<R>(ui: &mut Ui, key: &str, fill: egui::Color32, 
     response.inner
 }
 
+/// How many of [`named_rows`]'s names show at once; the rest scroll.
+const NAMED_ROWS_SHOWN: usize = 8;
+
+/// `caption` with a list of things below it, each an icon and its name, to read only. `failing`
+/// draws the words in the error ink. A long list scrolls, and only the rows in view are drawn.
+/// Answers the row under the pointer. Handles: `dialog:named:<key>` and `dialog:named:<key>:<name>`.
+/// Tokens: `control_height, space_4/6/16, font_label, font_body, form_dim, error_report_ink`.
+pub fn named_rows(ui: &mut Ui, key: &str, caption: &str, items: &[(&str, String)], failing: bool) -> egui::InnerResponse<Option<usize>> {
+    let t = Tokens::get();
+    let ink = if failing { t.error_report_ink() } else { t.form_dim };
+    // A right-to-left caption puts the icons on the right, with every line starting there.
+    let rtl = solidcraft_ui_text::bidi::has_rtl(caption);
+    let line = |ui: &Ui, mut area: egui::Rect, text: &str, size: f32| {
+        let font = egui::FontId::proportional(size);
+        if rtl {
+            let width = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x;
+            area.min.x = area.min.x.max(area.max.x - width.ceil());
+        }
+        super::text::paint_text_elided(ui, area, text, font, ink, false)
+    };
+    let shown = ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width().max(0.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::hover());
+        line(ui, rect, caption, t.font_label);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), caption));
+        let mut hovered = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("named_rows", key))
+            .auto_shrink([false, true])
+            .max_height(t.control_height * NAMED_ROWS_SHOWN as f32)
+            .show_rows(ui, t.control_height, items.len(), |ui, rows| {
+                for index in rows {
+                    let (icon, name) = &items[index];
+                    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height), egui::Sense::hover());
+                    let side = t.space_16;
+                    let inset = t.space_6 + side / 2.0;
+                    let centre = egui::pos2(if rtl { rect.right() - inset } else { rect.left() + inset }, rect.center().y);
+                    crate::icons::paint_icon(ui.painter(), egui::Rect::from_center_size(centre, vec2(side, side)), icon, 1.0);
+                    let mut words = rect;
+                    let taken = inset + side / 2.0 + t.space_6;
+                    if rtl {
+                        words.max.x -= taken;
+                    } else {
+                        words.min.x += taken;
+                    }
+                    let elided = line(ui, words, name, t.font_body);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+                    solidcraft_ui_registry::publish_rect(&format!("dialog:named:{key}:{name}"), rect);
+                    if response.hovered() {
+                        hovered = Some(index);
+                    }
+                    if elided {
+                        response.backing_on_hover_text(name);
+                    }
+                }
+            });
+        hovered
+    });
+    solidcraft_ui_registry::publish_rect(&format!("dialog:named:{key}"), shown.response.rect);
+    shown
+}
+
 #[cfg(test)]
 #[path = "reports_tests.rs"]
 mod tests;

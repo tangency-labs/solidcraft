@@ -244,7 +244,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::EditParam { .. }
         | Kind::Rename { .. }
         | Kind::RenameGroup { .. }
-        | Kind::ConfirmDelete { .. }
+        | Kind::Delete(_)
         | Kind::Assembly { .. }
         | Kind::Sheet { .. }
         | Kind::Surface { .. }

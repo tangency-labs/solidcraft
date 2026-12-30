@@ -742,60 +742,17 @@ fn reveal_once(ui: &egui::Ui, reveal: &mut Option<usize>, holds: bool, rect: Rec
     crate::semantic_content::scroll_acknowledged_at(ui, rect, align)
 }
 
-/// Check what deleting `ids` takes with it or makes fail (off the window thread when that takes a
-/// while, #2678), then delete them or ask first.
+/// Delete the features `ids`, or open the Delete window on them when that takes more with it or
+/// makes something fail ([`crate::delete::request`]).
 pub(crate) fn delete_features(app: &mut SolveApp, ids: Vec<u64>) {
-    let checks = ids.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
-    app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: ids, groups: Vec::new() });
+    delete_folders(app, Vec::new(), ids);
 }
 
-/// Delete timeline folders with their features (`contents`, nested folders' included) after the
-/// same check as [`delete_features`] (#7219).
+/// Delete timeline folders with their features (`contents`, nested folders' included), as
+/// [`delete_features`] deletes features (#7219).
 pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<ObjectId>, contents: Vec<u64>) {
-    let checks = contents.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
-    app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: contents, groups });
-}
-
-/// [`delete_features`] once each feature's `timeline.dependents` report is in; `groups` are
-/// timeline folders deleted with them.
-pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<ObjectId>, reports: &[Value]) {
-    // Each report is about one feature alone, so it names the others being deleted too: those
-    // go anyway and are left out of the confirmation.
-    let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
-    let mut with = std::collections::BTreeSet::new();
-    let mut fail = std::collections::BTreeSet::new();
-    let mut canvases = std::collections::BTreeSet::new();
-    for deps in reports {
-        // (a canvas is no feature: one with a deleted feature's name is still listed)
-        canvases.extend(crate::delete::names(deps, "lost_canvases"));
-        for (key, output) in [("deleted_with_it", &mut with), ("would_fail", &mut fail)] {
-            output.extend(
-                deps.get(key)
-                    .and_then(|value| value.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.as_str())
-                    .filter(|name| !deleting.contains(name))
-                    .map(String::from),
-            );
-        }
-    }
-    if with.is_empty() && fail.is_empty() && canvases.is_empty() {
-        let _ = app.run_heavy("timeline.delete", delete_params(&ids, &groups));
-    } else {
-        app.dialog = Some(crate::dialogs::Dialog::confirm_delete_many(
-            ids,
-            groups,
-            with.into_iter().collect(),
-            fail.into_iter().collect(),
-            canvases.into_iter().collect(),
-        ));
-    }
-}
-
-/// `timeline.delete`'s parameters for these features and timeline folders.
-pub(crate) fn delete_params(features: &[u64], groups: &[ObjectId]) -> Value {
-    if groups.is_empty() { json!({ "features": features }) } else { json!({ "features": features, "groups": groups }) }
+    let items: Vec<Value> = contents.iter().map(|id| json!({ "type": "feature", "id": id })).collect();
+    crate::delete::request(app, json!({ "items": items, "groups": groups }));
 }
 
 /// The feature a selection item stands for in the Features list and the History: a picked
@@ -2559,12 +2516,9 @@ mod tests {
         // Clear History asks first, naming A's cut, which works on BoxB too, and offers to delete
         // only B's features; Delete there deletes those.
         crate::timeline::clear_history(&mut h.app);
-        let asked = h.app.dialog.take().map(|dialog| dialog.kind);
-        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail, .. }) = asked else {
-            panic!("Clear History asks before deleting a feature A's cut works on");
-        };
-        assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
-        h.app.run("timeline.delete", crate::timeline::delete_params(&features, &groups)).unwrap();
+        let asked = crate::dialogs_delete::pending(&h.app).expect("Clear History asks before deleting a feature A's cut works on");
+        assert_eq!((&asked["deleted"], &asked["would_fail"]), (&json!([]), &json!(["CutBoth"])));
+        assert_eq!(crate::delete::confirm(&mut h.app, true), Ok(true));
         let doc = &h.app.session.doc;
         assert!(doc.feature(box_b).is_none() && doc.feature(box_b2).is_none(), "B's features are gone");
         assert_eq!(doc.feature(cut_id).map(|f| f.component), Some(a), "A's cut is still in the design and still A's");

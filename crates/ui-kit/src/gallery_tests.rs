@@ -1357,6 +1357,15 @@ pub const ELEMENTS: &[Element] = &[
             text(ui, "Sample", Text::Cell);
         });
     }),
+    element!("named_rows", "dialog:named:gallery", None, |ui, _| {
+        named_rows(ui, "gallery", "Also deleted:", &[("extrude", "Extrude1".into()), ("body", "2 copies".into())], false);
+    }),
+    element!("named_rows_failing", "dialog:named:gallery", None, |ui, _| {
+        named_rows(ui, "gallery", "Will fail:", &[("fillet", "Fillet1".into())], true);
+    }),
+    element!("segmented_ticked", |ui, s| {
+        segmented(ui, &mut s.selected, &["Delete", "Remove"], Segments { ticked: Some((1, true)), proportional: true, ..Default::default() });
+    }),
     element!("segmented_primary", |ui, s| {
         segmented(ui, &mut s.selected, &["U8", "F"], Segments { primary: true, ..Default::default() });
     }),
@@ -2043,6 +2052,11 @@ pub const ELEMENTS: &[Element] = &[
     element!("segmented_states", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             segmented(ui, &mut s.selected, &["One", "Two"], Segments { states: &[true, true], ..Default::default() });
+        });
+    }),
+    element!("icon_options", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            icon_options(ui, &mut s.selected, &["One", "Two"], &["one", "two"]);
         });
     }),
     element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {

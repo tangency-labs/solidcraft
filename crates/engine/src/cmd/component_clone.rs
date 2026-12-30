@@ -1321,7 +1321,7 @@ fn build_to(
                     if live_in_scratch.contains(&body_name) {
                         let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new(), occurrences: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1351,7 +1351,7 @@ fn build_to(
                             let into_comp = components.get(&comp_id).copied().unwrap_or(root);
                             let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
                             let rem_id = scratch.doc_mut().add_feature_in(
-                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new() },
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new(), occurrences: Vec::new() },
                                 Some(&rem_name),
                                 into_comp,
                             )?;
@@ -1391,7 +1391,7 @@ fn build_to(
                     if live_in_scratch.contains(b_key) {
                         let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new(), occurrences: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1454,6 +1454,21 @@ fn build_to(
                 }
             }
         }
+    }
+    // A Remove outside the copied parts isn't copied: what it takes out of them stays out here too.
+    let along: BTreeSet<u64> = feats
+        .iter()
+        .filter(|f| !f.suppressed)
+        .filter_map(|f| if let FeatureKind::Remove { occurrences, .. } = &f.kind { Some(occurrences) } else { None })
+        .flatten()
+        .copied()
+        .collect();
+    let inside = |id: &u64| source.occurrences.iter().any(|o| o.id == *id && selected.contains(&o.parent));
+    let taken_out: Vec<u64> =
+        source.removed_occurrences().iter().filter(|id| !along.contains(id) && inside(id)).filter_map(|id| occurrences.get(id).copied()).collect();
+    if !taken_out.is_empty() {
+        let kind = FeatureKind::Remove { bodies: Vec::new(), body_features: Vec::new(), occurrences: taken_out };
+        new_ids.push(scratch.doc_mut().add_feature_in(kind, None, root)?);
     }
     // Constraint dimensions own independent generated parameters; public user parameters stay shared.
     let mut used_driven: BTreeSet<String> = scratch.doc.driven_params().into_iter().map(|d| d.name).collect();
@@ -1918,7 +1933,7 @@ fn build_to(
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
         let id = scratch.doc_mut().add_feature_in(
-            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new() },
+            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new(), occurrences: Vec::new() },
             Some(&name),
             root,
         )?;
@@ -2754,6 +2769,11 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
+    }
+    // A placement taken out of the copied design stays out of the copy; one that isn't copied has
+    // nothing to take out here.
+    if let FeatureKind::Remove { occurrences: taken_out, .. } = kind {
+        *taken_out = taken_out.iter().filter_map(|id| occurrences.get(id).copied()).collect();
     }
     Ok(())
 }

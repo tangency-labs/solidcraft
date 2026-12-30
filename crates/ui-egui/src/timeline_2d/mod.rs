@@ -511,6 +511,8 @@ mod tests {
         // Create base box
         h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
         let f0 = h.app.session.doc.features[0].id;
+        // A round on it, outside the group, which fails without the box.
+        h.app.run("solid.fillet", json!({"edges": [[20, 10, 10]], "radius": 2, "name": "Round"})).unwrap();
 
         // Group the box
         let res = h
@@ -525,14 +527,13 @@ mod tests {
             .unwrap();
         let gid = solidcraft_engine::doc::ids::ObjectId::from_json(&res["group"]).unwrap();
 
-        // Simulate folder deletion with confirmation dialog (ConfirmDelete with group id attached)
+        // Delete the folder with what is in it
         let contents = crate::timeline_left::folder_features(&h.app, &[gid]);
-        h.app.dialog =
-            Some(crate::dialogs::Dialog::confirm_delete_many(contents.clone(), vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
-        h.frames(2);
+        crate::timeline::delete_folders(&mut h.app, vec![gid], contents.clone());
+        h.frames_after_preview(4);
 
-        // A confirmation dialog must be open
-        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::ConfirmDelete { .. })));
+        // The Delete window is open and names the round
+        assert_eq!(crate::dialogs_delete::pending(&h.app).map(|p| p["would_fail"].clone()), Some(json!(["Round"])));
 
         // User cancels the deletion
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
@@ -544,9 +545,8 @@ mod tests {
         assert!(h.app.dialog.is_none());
 
         // Now test confirming deletion: both group and features are deleted atomically
-        h.app.dialog =
-            Some(crate::dialogs::Dialog::confirm_delete_many(contents, vec![gid], vec!["Box1".into()], vec!["Fillet1".into()], Vec::new()));
-        h.frames(2);
+        crate::timeline::delete_folders(&mut h.app, vec![gid], contents);
+        h.frames_after_preview(4);
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.frames(2);
 

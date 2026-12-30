@@ -2083,7 +2083,8 @@ fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
 
 /// Delete on a Browser row that is part of a selection of more than one acts on the selection,
 /// with the parameters the Del key sends (#29449): locked bodies left out, a whole-body
-/// selection as its scope, picked components as their placements.
+/// selection as its scope, picked components as their placements. A component's Remove does too,
+/// and is off when the selection holds something Remove can't take out.
 fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
     let several = app.session.all_bodies_selected() || app.session.selection.len() + app.tree.picked_components.len() > 1;
     if !several {
@@ -2092,6 +2093,15 @@ fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
     if let Some(item) = menu.iter_mut().find(|i| i.id == "ui.delete") {
         item.params = Some(crate::delete::selection_params(app));
         item.enabled = !crate::delete::nothing_to_delete(app);
+    }
+    // A component's Remove takes out what Delete deletes. A body's lists the picked bodies already.
+    let of_parts = |i: &&mut Item| i.id == "solid.remove" && i.params.as_ref().is_some_and(|p| p.get("occurrences").is_some());
+    if let Some(item) = menu.iter_mut().find(of_parts) {
+        let remove = crate::delete::remove_params(app, &crate::delete::selection_params(app));
+        item.enabled = remove.is_some();
+        if remove.is_some() {
+            item.params = remove;
+        }
     }
 }
 
@@ -2653,7 +2663,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         "occurrence.copy" => item.params = Some(json!({"occurrence": placement.occurrence, "translate": [10,10,0]})),
         "ui.paste" | "ui.pasteNew" => item.params = Some(json!({"component": placement.component, "path": path})),
         "component.create" => item.params = Some(json!({"parent": placement.component, "parent_path": path})),
-        "ui.delete" => item.params = Some(json!({"occurrences": [placement.occurrence]})),
+        "ui.delete" | "solid.remove" => item.params = Some(json!({"occurrences": [placement.occurrence]})),
         "ui.hide" | "ui.show" => {
             item.id = "browser.visibility".into();
             item.params = Some(json!({"visible": show_selected, "paths": selected_paths}));
@@ -3027,6 +3037,8 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     );
     if id != 0 {
         v.push(act("ui.delete", "Delete", "delete").key("Del").with(json!({ "occurrences": [occ.map(|o| o.id)] })).on(occ.is_some()));
+        // Taken out from here on in the timeline: what is built on it stays (#29204).
+        v.push(cmd(app, "solid.remove", "Remove").with(json!({ "occurrences": [occ.map(|o| o.id)] })).on(occ.is_some()));
     }
     v.push(collision_menu(app, json!({ "component": id })));
     v.push(Item::sep());

@@ -130,7 +130,7 @@ fn schemas_and_the_key_check_agree() {
             "whole_curves",
         ],
     );
-    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "participants"]);
+    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "occurrences", "participants"]);
     assert_keys(
         input_schema_for::<EmbossParams>(),
         &[

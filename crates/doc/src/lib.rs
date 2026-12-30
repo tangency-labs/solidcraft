@@ -106,6 +106,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+mod listed_bodies;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
@@ -129,6 +130,7 @@ pub mod old_cap_names;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
+pub use listed_bodies::DroppedBodies;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
@@ -551,6 +553,8 @@ pub enum RefusedHead {
     /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
     /// and can't stay as drawn).
     Keep,
+    /// Delete faces (Delete Face: the one face listed keeps the gap from closing).
+    DeleteFace,
 }
 
 /// The faces refused for one reason ([`RefusedFaces`]).

@@ -1367,7 +1367,51 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
+    /// The placements the design's Remove features take out now: those a Remove lists that is
+    /// before the history marker and not suppressed. None in the evaluator's copy of the design
+    /// ([`Self::built_view`]).
+    pub fn removed_occurrences(&self) -> std::collections::BTreeSet<u64> {
+        if self.removed_stand {
+            return std::collections::BTreeSet::new();
+        }
+        let marker = self.marker.unwrap_or(self.features.len());
+        self.features
+            .iter()
+            .take(marker)
+            .filter(|feature| !feature.suppressed)
+            .filter_map(|feature| match &feature.kind {
+                crate::FeatureKind::Remove { occurrences, .. } => Some(occurrences),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The design as its features are built: the placements a Remove takes out still stand, so a
+    /// feature before it that mirrors a part at its placement, sketches on its face or names a
+    /// further placement's body is built as it was. The same design where no Remove takes one out.
+    pub fn built_view(&self) -> std::borrow::Cow<'_, Document> {
+        if self.removed_occurrences().is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut built = self.clone();
+        built.removed_stand = true;
+        std::borrow::Cow::Owned(built)
+    }
+
+    /// The design as it is shown, from the evaluator's copy of it ([`Self::built_view`]).
+    pub(crate) fn shown_view(&self) -> std::borrow::Cow<'_, Document> {
+        if !self.removed_stand {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut shown = self.clone();
+        shown.removed_stand = false;
+        std::borrow::Cow::Owned(shown)
+    }
+
     /// The occurrences that place nothing now: the copies of inactive component patterns, the
+    /// placements a Remove takes out ([`Self::removed_occurrences`]), the
     /// placements the active configuration suppresses ([`crate::config::Column::SuppressOccurrence`]),
     /// and what only those placements reach. They remain in the design so their identity and
     /// assembly references survive suppression and history rollback.
@@ -1388,9 +1432,11 @@ impl Document {
             .flatten()
             .copied()
             .collect();
-        if self.configs.suppressed_occurrences.is_empty() {
+        let removed = self.removed_occurrences();
+        if self.configs.suppressed_occurrences.is_empty() && removed.is_empty() {
             return inactive;
         }
+        inactive.extend(removed);
         // Only a placement the table still has a column for: a value left in a saved table
         // without its column must not hide a placement that nothing could bring back.
         for column in &self.configs.columns {

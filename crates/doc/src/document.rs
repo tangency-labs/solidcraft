@@ -4260,11 +4260,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remove_tools: bool,
     },
-    /// Remove bodies from the model (from here on in the timeline).
+    /// Remove bodies, and placements of components, from the design (from here on in the
+    /// timeline).
     Remove {
         bodies: Vec<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         body_features: Vec<FeatureId>,
+        /// Occurrence ids of the placements taken out ([`Document::removed_occurrences`]): they
+        /// show nothing and count nowhere while this feature runs, and the features of the
+        /// timeline are built as if they still stood ([`Document::built_view`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        occurrences: Vec<u64>,
     },
     /// Surface bodies: planar patches filling sketch regions (`profiles` of `sketch`), or a
     /// closed loop of a body's edges (`edges`: points on them, on `body`).
@@ -9039,6 +9045,10 @@ pub struct Document {
     /// evaluation, on opening too.
     #[serde(skip)]
     pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
+    /// Set only on the copy the evaluator reads ([`Document::built_view`]): the placements a
+    /// Remove takes out still stand in it. Never saved, and no part of the design.
+    #[serde(skip)]
+    pub removed_stand: bool,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -9929,6 +9939,7 @@ impl Document {
             container_generator: None,
             weld_touches: Default::default(),
             copied_bodies: Default::default(),
+            removed_stand: false,
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -10475,6 +10486,8 @@ impl Document {
             weld_touches: _,
             // read from the evaluation, never an edit
             copied_bodies: _,
+            // the evaluator's reading of a design, not an edit
+            removed_stand: _,
             body_name_log: _,
             param_name_log: _,
             remade_log: _,
@@ -11792,7 +11805,7 @@ impl Document {
     /// not ask for: a body of them that is gone when it builds is no error
     /// ([`Feature::added_by_open`]).
     pub fn add_remove_for_open(&mut self, bodies: Vec<BodyName>, name: &str) -> Result<u64> {
-        let id = self.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new() }, Some(name))?;
+        let id = self.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new(), occurrences: Vec::new() }, Some(name))?;
         if let Some(f) = self.feature_mut(id) {
             f.added_by_open = Some(Vec::new());
         }
@@ -13168,7 +13181,7 @@ impl<'a> BodyCreators<'a> {
                 continue;
             }
             match &g.kind {
-                FeatureKind::Remove { bodies, body_features } => {
+                FeatureKind::Remove { bodies, body_features, .. } => {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, false).unwrap_or_default();
                     live.retain(|n| !gone.contains(n));
                 }

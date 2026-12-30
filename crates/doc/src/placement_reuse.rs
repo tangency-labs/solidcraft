@@ -1341,6 +1341,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        removed_stand: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,

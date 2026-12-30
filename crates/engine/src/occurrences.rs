@@ -2003,6 +2003,8 @@ impl Session {
             kept.extend(link.source.bodies());
         }
         let mut removed = std::collections::BTreeSet::new();
+        // The placements a later Remove takes out, with everything inside them.
+        let mut taken_out = std::collections::BTreeSet::new();
         // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
         // not keep its tools.
         let takes_away = |name: &str, removed: &mut std::collections::BTreeSet<String>| {
@@ -2012,7 +2014,8 @@ impl Session {
         };
         for feature in self.doc.features.iter().skip(marker).filter(|f| !f.suppressed) {
             match &feature.kind {
-                FeatureKind::Remove { bodies, body_features } => {
+                FeatureKind::Remove { bodies, body_features, occurrences } => {
+                    taken_out.extend(occurrences.iter().copied());
                     bodies.iter().for_each(|b| takes_away(&b.0, &mut removed));
                     for fid in body_features {
                         if self.doc.feature(fid.0).is_some_and(|f| f.suppressed) {
@@ -2040,14 +2043,16 @@ impl Session {
                 }
             }
         }
-        if removed.is_empty() || self.doc.occurrences.is_empty() {
+        if (removed.is_empty() && taken_out.is_empty()) || self.doc.occurrences.is_empty() {
             return removed;
         }
         // A component's bodies are shown once per placement, each under its own name.
         self.doc
             .body_frames_with_source(&shown)
             .into_iter()
-            .filter(|(_, source, _, _, _)| removed.contains(source))
+            .filter(|(_, source, _, path, _)| {
+                removed.contains(source) || (!kept.contains(source.as_str()) && path.iter().any(|o| taken_out.contains(o)))
+            })
             .map(|(world, ..)| world)
             .collect()
     }

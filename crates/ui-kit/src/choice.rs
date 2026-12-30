@@ -24,6 +24,9 @@ pub struct Segments<'a> {
     pub disabled: &'a [Option<&'a str>],
     /// Optional stable scenario targets, independent of translated option labels.
     pub targets: &'a [&'a str],
+    /// The segment that can have a tick after its words, drawn as the checkbox's tick is, and
+    /// whether it has it now. The room for it is kept either way, so the segments stay in place.
+    pub ticked: Option<(usize, bool)>,
     /// Optional leading icons retain the same text-segment geometry and accessibility.
     pub icons: &'a [&'a str],
     pub workspace_accent: bool,
@@ -57,6 +60,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         enabled,
         disabled,
         targets,
+        ticked,
         icons,
         workspace_accent,
         dense,
@@ -76,7 +80,11 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
     // Callers pass English source labels or text they translated; either way a segment shows it
     // translated, as the dropdown it falls back to does. Handles keep the option as passed.
     let shown: Vec<&str> = options.iter().map(|option| solidcraft_ui_text::tr_label(option)).collect();
-    let natural = segment_widths(ui, &shown, icons, counts, page_switch, font_size);
+    let mut natural = segment_widths(ui, &shown, icons, counts, page_switch, font_size);
+    let tick = t.space_4 + t.space_14;
+    if let Some(width) = ticked.and_then(|(index, _)| natural.get_mut(index)) {
+        *width += tick;
+    }
     let total = natural.iter().sum::<f32>() + if page_switch { t.space_2 * 2.0 } else { 0.0 };
     let segment_width = dimension(ui.available_width()) / options.len().max(1) as f32;
     let widest = shown
@@ -90,7 +98,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
     } else if proportional {
         total * natural.iter().map(|width| 1.0 - t.space_16 / width.max(t.space_16)).fold(0.0, f32::max)
     } else {
-        (widest + 2.0 * t.space_8) * options.len() as f32
+        (widest + if ticked.is_some() { tick } else { 0.0 } + 2.0 * t.space_8) * options.len() as f32
     };
     if enabled.is_empty()
         && disabled.is_empty()
@@ -190,8 +198,9 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         let icon_width = if icons.get(index).is_some() { t.space_14 + t.space_6 } else { 0.0 };
         let count_width =
             if page_switch { counts.get(index).map_or(0.0, |count| super::page_switch::badge_width(ui, *count) + t.space_6) } else { 0.0 };
+        let tick_width = if ticked == Some((index, true)) { tick } else { 0.0 };
         let text_rect = egui::Rect::from_min_size(
-            egui::pos2(segment.center().x - (galley.size().x + icon_width + count_width) / 2.0 + icon_width, segment.top()),
+            egui::pos2(segment.center().x - (galley.size().x + icon_width + count_width + tick_width) / 2.0 + icon_width, segment.top()),
             vec2(galley.size().x, segment.height()),
         );
         if let Some(icon) = icons.get(index) {
@@ -223,6 +232,10 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
             Some(glyph) => glyph(ui.painter(), segment.shrink2(vec2(t.space_4, t.space_2)), index, ink),
             None => paint_text(ui, text_rect, text, font, ink, false),
         };
+        if ticked == Some((index, true)) {
+            let centre = egui::pos2(text_rect.right() + t.space_4 + t.space_14 / 2.0, segment.center().y);
+            super::checks::paint_check_glyph(ui.painter(), super::checks::box_at(ui, centre), false, ink);
+        }
         if page_switch && let Some(count) = counts.get(index) {
             super::page_switch::badge(
                 ui,
@@ -367,6 +380,112 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
     }
     solidcraft_ui_registry::publish_target_as(&format!("dialog:{}", label(ui)), &format!("dialog:segments:{}", label(ui)), rect);
     clicked
+}
+
+/// One choice of a form whose options are icons standing side by side: every option is in view
+/// and one click away. `icons` go with `options` in their order; hovering an icon names its
+/// option, which is also its accessible name. The row is one stop for Tab, at the chosen option,
+/// and the arrow keys choose the option beside it. True when an option was chosen, the one
+/// already chosen included. The handle `dialog:<row>` stands on the chosen option, and
+/// `dialog:<row>:<option>` on each. Tokens: `segmented tokens, space_2/4/12, form_primary; icon palette`.
+pub fn icon_options(ui: &mut Ui, selected: &mut usize, options: &[&str], icons: &[&str]) -> bool {
+    let t = Tokens::get();
+    let row = label(ui).to_string();
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
+    ui.painter().rect_filled(rect, t.control_radius, t.control_fill);
+    let last = options.len().saturating_sub(1);
+    let width = rect.width() / options.len().max(1) as f32;
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let current = (*selected).min(last);
+    let (mut picked, mut focused) = (false, false);
+    for (index, option) in options.iter().enumerate() {
+        let column = if rtl { last - index } else { index };
+        let segment = egui::Rect::from_min_size(rect.min + vec2(column as f32 * width, 0.0), vec2(width, rect.height()));
+        // Only the chosen option takes the focus, so Tab goes on to the next row.
+        let sense = if index == current { egui::Sense::click() } else { egui::Sense::CLICK };
+        let response = ui.interact(segment, ui.make_persistent_id(("icon_option", index)), sense);
+        let on = *selected == index;
+        let rounding = egui::CornerRadius {
+            nw: if column == 0 { t.control_radius } else { 0 },
+            sw: if column == 0 { t.control_radius } else { 0 },
+            ne: if column == last { t.control_radius } else { 0 },
+            se: if column == last { t.control_radius } else { 0 },
+        };
+        if on || response.hovered() {
+            ui.painter().rect_filled(segment, rounding, if on { t.selected_bg } else { t.hover });
+        }
+        if column > 0 {
+            ui.painter().vline(segment.left(), segment.y_range(), t.control_border_stroke(t.control_border));
+        }
+        if let Some(icon) = icons.get(index) {
+            let side = (segment.width().min(segment.height()) - t.space_4).max(t.space_12);
+            let dim = if ui.is_enabled() { 1.0 } else { 0.35 };
+            let at = egui::Rect::from_center_size(segment.center(), vec2(side, side));
+            crate::icons::paint_icon(ui.painter(), at, icon, dim * f32::from(t.icon.a()) / 255.0);
+        }
+        t.button_bevel_with_radius(ui, &response, on, rounding);
+        if response.has_focus() {
+            ui.painter().rect_stroke(segment.shrink(t.space_2), t.control_radius, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+        }
+        let name = solidcraft_ui_text::tr_label(option);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, name));
+        solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), segment);
+        if index == current {
+            solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), segment.center());
+            focused = response.has_focus();
+            if focused && let Some(next) = arrow_choice(ui, response.id, current, last, rtl) {
+                *selected = next;
+                picked = true;
+            }
+        }
+        let response = response.backing_on_hover_text(name);
+        if response.clicked() {
+            *selected = index;
+            picked = true;
+            // Enter on an option chooses it and leaves the form open.
+            if !response.clicked_by(egui::PointerButton::Primary) {
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+        }
+    }
+    // The focus goes with the choice. egui takes it back from an option drawn as not chosen, so it
+    // moves once the whole row is drawn.
+    if focused && *selected != current {
+        let chosen = ui.make_persistent_id(("icon_option", *selected));
+        ui.memory_mut(|memory| memory.request_focus(chosen));
+        ui.ctx().request_repaint();
+    }
+    if t.borders.bevel.is_none() {
+        ui.painter().rect_stroke(rect, t.control_radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+    }
+    solidcraft_ui_registry::publish_rect(&format!("dialog:segments:{row}"), rect);
+    picked
+}
+
+/// The option an arrow key moves to from `current` in a focused row of [`icon_options`], whose
+/// focused option is `id`; None without an arrow key or at the row's end. In a right-to-left row
+/// Left goes on and Right goes back.
+fn arrow_choice(ui: &Ui, id: egui::Id, current: usize, last: usize, rtl: bool) -> Option<usize> {
+    use egui::{Key, Modifiers};
+    // The arrows act on the row here, where egui would move the focus to another control.
+    let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(id, arrows));
+    let (onward, back) = if rtl { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+    let (forward, backward) = ui.input_mut(|input| {
+        let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
+        (pressed(onward) | pressed(Key::ArrowDown), pressed(back) | pressed(Key::ArrowUp))
+    });
+    if forward || backward {
+        // The lock holds from the next frame on. An option that got the focus in the last frame has
+        // none yet, so egui already means to move the focus for this key.
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    let next = match (forward, backward) {
+        (true, false) => current.saturating_add(1).min(last),
+        (false, true) => current.saturating_sub(1),
+        _ => current,
+    };
+    (next != current).then_some(next)
 }
 
 /// How many columns of a checkbox grid fit their labels: `wanted`, or fewer, down to one,

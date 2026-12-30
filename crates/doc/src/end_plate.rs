@@ -1994,7 +1994,7 @@ pub(crate) mod tests {
         assert_eq!([mark(first), mark(copies[0]), mark(copies[1])], ["EP-1", "EP-2", "EP-3"]);
         assert_eq!(next_mark(&doc), "EP-4");
         // A body called as a plate of a type would be keeps its name: the type gets another mark.
-        let other = doc.add_feature(FeatureKind::Remove { bodies: vec!["T".into()], body_features: vec![] }, None).unwrap();
+        let other = doc.add_feature(FeatureKind::Remove { bodies: vec!["T".into()], body_features: vec![], occurrences: vec![] }, None).unwrap();
         for (name, next) in [("EP-4.7", "EP-5"), ("EP-4.7 FP", "EP-5"), ("EP-4", "EP-4"), ("EP-4.7 (2)", "EP-4"), ("EP-5.1", "EP-4")] {
             doc.feature_mut(other).unwrap().body_names = vec![name.to_string()];
             assert_eq!(next_mark(&doc), next, "{name}");

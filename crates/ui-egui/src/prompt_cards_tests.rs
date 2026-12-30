@@ -20,7 +20,8 @@ fn card_is_drawn(h: &mut Harness) {
     assert!(scenario::handle_at("dialog:close").is_some() && scenario::handle_at("dialog:cancel").is_some());
 }
 
-/// A sketch with an extrude built on it: deleting the sketch takes another feature along.
+/// A sketch with an extrude built on it, and a box: deleting the sketch and the box together takes
+/// another feature along, and picks of two kinds are confirmed on the card.
 fn with_dependent_feature() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -28,8 +29,9 @@ fn with_dependent_feature() -> Harness {
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("solid.extrude", json!({"profile": {"sketch": "Base", "index": 0}, "distance": 5})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "Spare"})).unwrap();
     let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Base").unwrap().id;
-    h.app.run("select.set", json!({"items": [Sel::Feature { id: sketch }]})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Feature { id: sketch }, Sel::Body { name: "Spare".into() }]})).unwrap();
     crate::delete::delete_selection(&mut h.app);
     assert!(h.app.menu.confirm.is_some(), "deleting the sketch asks first");
     h
@@ -61,17 +63,6 @@ fn delete_confirmation_deletes_on_the_primary_action_and_keeps_everything_otherw
     h.step(&json!({"click": {"handle": "dialog:Delete"}})).unwrap();
     h.frames(2);
     assert!(h.app.menu.confirm.is_none() && h.app.session.doc.features.len() < features);
-}
-
-#[test]
-fn legacy_delete_dialog_is_a_confirm_whose_primary_action_is_delete() {
-    let mut h = with_dependent_feature();
-    h.app.menu.confirm = None;
-    h.app.dialog = Some(crate::dialogs::Dialog::confirm_delete(1, vec!["Extrude1".into()], vec!["Hole1".into()]));
-    card_is_drawn(&mut h);
-    assert!(scenario::handle_at("dialog:Delete").is_some() && scenario::rect_of("dialog:note:confirm_detail").is_some());
-    press(&mut h, "Cancel");
-    assert!(h.app.dialog.is_none());
 }
 
 #[test]
@@ -632,7 +623,31 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     press(&mut h, "Cancel");
 }
 
-/// Click `row` in the Browser, press Delete, then Enter: the confirmation's Delete answers
+/// Draw until the Delete window is open and its check is in.
+fn until_asked(h: &mut Harness) {
+    for _ in 0..40 {
+        if crate::dialogs_delete::pending(&h.app).is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(crate::dialogs_delete::pending(&h.app).is_some(), "the delete asks first");
+    h.frames_after_preview(4);
+}
+
+/// [`crate::test_support::component_box`] with a sketch on the component's box, which a delete of
+/// the component breaks. Returns the harness and the component's placement.
+fn component_with_a_sketch_on_it() -> (Harness, u64) {
+    let (mut h, _, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}, "name": "OnBlock"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    (h, occurrence)
+}
+
+/// Click `row` in the Browser, press Delete, then Enter: the Delete window's button answers
 /// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
 /// (#26051). Returns the harness once Enter is in, for the caller's checks.
 fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
@@ -642,24 +657,16 @@ fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
     h.step(&json!({"click": {"handle": row}})).unwrap();
     h.frames(3);
     h.step(&json!({"key": "Delete"})).unwrap();
-    for _ in 0..40 {
-        if h.app.menu.confirm.is_some() {
-            break;
-        }
-        h.frames(1);
-    }
-    assert!(h.app.menu.confirm.is_some(), "deleting {row} asks first");
-    card_is_drawn(&mut h);
+    until_asked(&mut h);
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(3);
-    assert!(h.app.menu.confirm.is_none(), "Enter answered the confirmation");
+    assert!(crate::dialogs_delete::pending(&h.app).is_none(), "Enter answered the window");
     h
 }
 
 #[test]
 fn enter_in_the_delete_confirmation_deletes_a_component_or_body_picked_in_the_browser() {
-    let (mut h, _, occurrence) = crate::test_support::component_box();
-    h.app.home.open = false;
+    let (h, occurrence) = component_with_a_sketch_on_it();
     let h = delete_row_with_keys(h, &format!("row:occurrence:{occurrence}"));
     assert!(!h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Enter deleted the component");
     assert_eq!(h.app.session.active_component, 0, "the deleted component was not activated");
@@ -675,29 +682,21 @@ fn enter_in_the_delete_confirmation_deletes_a_component_or_body_picked_in_the_br
     assert!(h.app.session.world_state().unwrap().bodies.is_empty(), "Enter deleted the body");
 }
 
-/// Once the confirmation is answered the Browser has its keys again: Esc keeps everything, and
+/// Once the window is answered the Browser has its keys again: Esc keeps everything, and
 /// the arrow keys then move the selection over the rows.
 #[test]
 fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
-    let (mut h, _, occurrence) = crate::test_support::component_box();
-    h.app.home.open = false;
+    let (mut h, occurrence) = component_with_a_sketch_on_it();
     // A second row for the arrow keys to move to.
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "base": [30, 0, 0]})).unwrap();
     h.frames(3);
     h.step(&json!({"click": {"handle": format!("row:occurrence:{occurrence}")}})).unwrap();
     h.frames(3);
     h.step(&json!({"key": "Delete"})).unwrap();
-    for _ in 0..40 {
-        if h.app.menu.confirm.is_some() {
-            break;
-        }
-        h.frames(1);
-    }
-    assert!(h.app.menu.confirm.is_some());
-    h.frames(3);
+    until_asked(&mut h);
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(3);
-    assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
+    assert!(crate::dialogs_delete::pending(&h.app).is_none(), "Esc closed the window");
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
     let before = h.app.session.selection.clone();
     // The clicked row may be the first or the last one the keys can reach, and the keys stop on

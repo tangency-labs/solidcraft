@@ -7353,28 +7353,26 @@ fn a_mirror_of_whole_components_bodies_offers_and_mirrors_the_components() {
     assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "no offer while editing");
 }
 
-/// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
-/// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
-/// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
+/// #22513: Delete offers bodies and faces side by side. Modify ▸ Delete with nothing selected opens
+/// the window on bodies, which it removes; Face turns its pick to faces, and Body turns it back.
 #[test]
 fn delete_switches_between_bodies_and_faces() {
+    use crate::dialogs_delete::What;
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
     h.app.start("timeline.delete");
     h.frames(3);
-    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "Bodies first");
-    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Faces"}})).unwrap();
+    let on =
+        |h: &Harness| h.app.dialog.as_ref().and_then(|d| if let Kind::Delete(form) = &d.kind { Some((form.what, d.inputs[0].accept)) } else { None });
+    let bodies = Some((What::Bodies, crate::selection::BODY_OR_FEATURE));
+    assert_eq!(on(&h), bodies, "bodies first");
+    h.step(&json!({"click": {"handle": "dialog:ui.select:delete.face"}})).unwrap();
     h.frames(3);
-    let d = h.app.dialog.as_ref().expect("still open");
-    assert!(matches!(d.kind, Kind::DeleteFaces { .. }), "Faces is Delete Face");
-    assert!(d.inputs.first().is_some_and(|i| i.accept & crate::selection::FACES != 0), "it picks faces");
-    let repeats = |h: &Harness| h.app.last_command.as_ref().map(|(id, _)| id.clone());
-    assert_eq!(repeats(&h).as_deref(), Some("face.delete"), "Repeat repeats Delete Face");
-    h.step(&json!({"click": {"handle": "dialog:ui.delete_mode:Bodies"}})).unwrap();
+    assert_eq!(on(&h), Some((What::Faces, crate::selection::FACES)), "it picks faces");
+    h.step(&json!({"click": {"handle": "dialog:ui.select:delete.body"}})).unwrap();
     h.frames(3);
-    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Remove)), "and back to Bodies");
-    assert_eq!(repeats(&h).as_deref(), Some("solid.remove"), "and Repeat repeats Remove");
+    assert_eq!(on(&h), bodies, "and back to bodies");
 }
 
 /// Editing a pattern of components keeps it a pattern of components: the window lists the

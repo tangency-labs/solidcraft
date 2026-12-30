@@ -390,7 +390,7 @@ mod tests {
         let pending = h.app.menu.confirm.as_ref().expect("the extrusion depends on this closed boundary");
         assert_eq!(pending.params["preserve_projection_link"], true, "Delete preserves the rest of the projection");
         assert_eq!(h.app.session.doc.to_json(), before, "the dry-run changes nothing");
-        assert!(crate::delete::confirm(&mut h.app, true));
+        assert_eq!(crate::delete::confirm(&mut h.app, true), Ok(true));
         assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
         let sk = h.app.session.doc.sketch(sketch).unwrap();
         assert!(sk.curve_index(&victim).is_none());

@@ -26,8 +26,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items including {type: joint_origin, name}]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; groups?: [timeline folder ids] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool; with_failing?: bool (default false; also delete the features, joints and mates that would fail, and those that fail without them, until none does) → deleted, deleted_features (their ids), deleted_bodies (names of the bodies that went), emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, deleted_joint_origins (if any, by name), would_fail, would_fail_features (their ids), would_fail_joints (if any: names of joints and mates that solved and now cannot, a lost face or origin), lost_canvases (if any: names of canvases that take their size and place from a sketch that went), skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames, datum features and weld annotations too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?, weld_annotations?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
+
+/// How often `with_failing` deletes what the round before left failing. Each round rebuilds what
+/// comes after it, and a feature takes those that depend on it with it, so real designs need a few.
+const MAX_FAILING_ROUNDS: usize = 32;
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
 fn sub(s: &mut Session, id: &str, p: Value) -> Result<Value> {
@@ -121,7 +125,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let model = || bad(cmd, "a drawing's objects are deleted apart from the model's: select one or the other");
     // An empty list asks for nothing, as the app's Delete sends with only drawing objects selected.
     let asks = |v: &Value| !v.is_null() && v.as_array().is_none_or(|list| !list.is_empty());
-    if ["components", "occurrences", "canvases", "point_clouds", "joints"].iter().any(|key| p.get(*key).is_some_and(asks)) {
+    if ["components", "occurrences", "canvases", "point_clouds", "joints", "groups"].iter().any(|key| p.get(*key).is_some_and(asks)) {
         return Err(model());
     }
     if s.sheet_sketching()
@@ -152,7 +156,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             deleted_joints: Vec::new(),
             deleted_joint_origins: Vec::new(),
             bodies: Vec::new(),
+            deleted_features: Vec::new(),
+            deleted_bodies: Vec::new(),
             would_fail: Vec::new(),
+            would_fail_features: Vec::new(),
             would_fail_joints: Vec::new(),
             lost_canvases: Vec::new(),
             skipped: Vec::new(),
@@ -314,7 +321,10 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         deleted_joints: Vec::new(),
         deleted_joint_origins: Vec::new(),
         bodies: Vec::new(),
+        deleted_features: Vec::new(),
+        deleted_bodies: Vec::new(),
         would_fail: Vec::new(),
+        would_fail_features: Vec::new(),
         would_fail_joints: Vec::new(),
         lost_canvases: Vec::new(),
         skipped: Vec::new(),
@@ -452,6 +462,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if items.iter().any(|x| matches!(x, Sel::Drawing { .. })) || s.sheet_sketching() {
         return delete_in_drawing(s, p, &items);
     }
+    let with_failing = bool_(p, "with_failing").unwrap_or(false);
+    let folders: Vec<u64> = match p.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= 10_000 && a.iter().all(Value::is_u64) => a.iter().filter_map(Value::as_u64).collect(),
+        Some(_) => return Err(bad(cmd, "`groups` must list at most 10000 timeline folder ids")),
+    };
     if let Some(value) = p.get("joints").filter(|v| !v.is_null()) {
         let Some(joints) = value.as_array() else {
             return Err(bad(cmd, "`joints` must be a list of ids or names"));
@@ -468,7 +484,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
                 || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
-        && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
+        && ["joints", "occurrences", "components", "canvases", "point_clouds", "groups"].iter().all(|key| keys(p, key).is_empty());
     // The canvases and point clouds asked for, found before anything goes: a canvas of a component
     // deleted here goes with it, and a name several share is refused, whatever else goes first.
     let mut images: Vec<(Value, Option<ids::ObjectId>)> = Vec::new();
@@ -721,8 +737,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
         done = true;
     }
-    if !features.is_empty() {
-        sub(s, "timeline.delete", json!({ "features": features }))?;
+    if !features.is_empty() || !folders.is_empty() {
+        let joints_before: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        sub(s, "timeline.delete", json!({ "features": features, "groups": folders }))?;
+        // A folder takes the joints in it.
+        let left: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        joints.extend(joints_before.difference(&left));
         // The sketch itself went, and with it the copies its pattern released.
         if s.active_sketch.is_none() {
             released.clear();
@@ -739,6 +759,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An occurrence goes alone while its component has others; the last one takes the component.
     let mut components: Vec<u64> = Vec::new();
+    let placed = s.doc.clone();
     for (id, component) in placements {
         // A copy of a pattern that went with an earlier placement, or with a deleted feature.
         if s.doc.occurrences.iter().all(|o| o.id != id) {
@@ -766,6 +787,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             components.push(component);
         }
+    }
+    // A Remove that took out only placements deleted here has nothing left to do.
+    if s.doc.occurrences.len() < placed.occurrences.len() {
+        s.doc_mut().delete_emptied_removes(&placed)?;
     }
     for k in keys(p, "components") {
         let id = s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{k}`")))?;
@@ -805,7 +830,58 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, skipped.first().cloned().unwrap_or_else(|| "nothing to delete".into())));
     }
     s.refresh();
-    let deleted: Vec<String> = features_before.iter().filter(|(id, _)| s.doc.feature(*id).is_none()).map(|(_, n)| n.clone()).collect();
+    // What the delete breaks. Features after a rolled-back marker count too (#3471), except during
+    // a sketch-only edit: Finish Sketch reports those failures (#24256).
+    let broken_now = |s: &Session| {
+        if sketch_only {
+            super::edit::broken_since(&before, &s.model, &|_| false)
+        } else {
+            super::edit::broken_in_history(&before_doc, &before, &s.doc, &s.model, false)
+        }
+    };
+    let mut broken = broken_now(s);
+    let mut broken_joints = super::newly_failing_joints(s, &joints_failing);
+    // `with_failing`: what fails goes too, then what fails without that, until nothing does. Each
+    // round deletes something, so it ends; [`MAX_FAILING_ROUNDS`] keeps a long chain from
+    // rebuilding a large design once for each link, and what is left is reported as failing.
+    if with_failing && !sketch_only {
+        for _ in 0..MAX_FAILING_ROUNDS {
+            let features: Vec<u64> = broken.iter().map(|b| b.id).filter(|id| s.doc.feature(*id).is_some()).collect();
+            let failing: Vec<u64> = broken_joints
+                .iter()
+                .map(|j| j.joint)
+                .filter(|id| super::component_link::linked_joint_refusal(s, *id, super::component_link::LinkedJointAsk::Delete).is_none())
+                .collect();
+            if features.is_empty() && failing.is_empty() {
+                break;
+            }
+            let joints_before: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+            if !features.is_empty() {
+                for chunk in features.chunks(crate::params::MAX_STRING_LIST) {
+                    let left: Vec<u64> = chunk.iter().copied().filter(|id| s.doc.feature(*id).is_some()).collect();
+                    if !left.is_empty() {
+                        sub(s, "timeline.delete", json!({ "features": left }))?;
+                    }
+                }
+            }
+            for id in failing {
+                if s.doc.assembly.joints.iter().any(|j| j.id == id) {
+                    sub(s, "joint.delete", json!({ "joint": id }))?;
+                }
+            }
+            let left: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+            joints.extend(joints_before.difference(&left));
+            broken = broken_now(s);
+            broken_joints = super::newly_failing_joints(s, &joints_failing);
+        }
+    }
+    let gone: Vec<(u64, String)> = features_before.into_iter().filter(|(id, _)| s.doc.feature(*id).is_none()).collect();
+    let (deleted_features, deleted): (Vec<u64>, Vec<String>) = gone.into_iter().unzip();
+    // The bodies that went, by the names they had: what a front end lists as a deleted feature's.
+    let deleted_bodies: Vec<String> = {
+        let (was, is) = (before.state(), s.model.state());
+        was.bodies.iter().filter(|b| is.body(&b.name).is_none()).map(|b| b.name.clone()).collect()
+    };
     // Every occurrence that went, alone or with its component, as `deleted` names the features.
     let left: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
     let deleted_occurrences: Vec<DeletedOccurrence> = occurrences_before
@@ -821,15 +897,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken: BTreeSet<String> = placed_before.into_iter().filter(|((source, path), _)| goes(source, path)).map(|(_, name)| name).collect();
     taken.extend(removed);
     s.forget_removed_bodies(taken);
-    // Features after a rolled-back marker count too (#3471), except during a
-    // sketch-only edit: Finish Sketch reports those failures (#24256).
-    let broken = if sketch_only {
-        super::edit::newly_broken(&before, &s.model, &|_| false)
-    } else {
-        super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model)
-    };
-    let would_fail: Vec<String> = broken.into_iter().map(|(name, _)| name).collect();
-    let would_fail_joints: Vec<String> = super::newly_failing_joints(s, &joints_failing).into_iter().map(|j| j.name).collect();
+    let (would_fail_features, would_fail): (Vec<u64>, Vec<String>) = broken.into_iter().map(|b| (b.id, b.name)).unzip();
+    let would_fail_joints: Vec<String> = broken_joints.into_iter().map(|j| j.name).collect();
     // Every named origin that went, as `deleted_joints` has the joints: an occurrence takes the
     // origins on it with it.
     let origins_left: BTreeSet<&str> = s.doc.assembly.origins.iter().map(|o| o.name.as_str()).collect();
@@ -843,7 +912,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         deleted_joints: joints,
         deleted_joint_origins,
         bodies,
+        deleted_features,
+        deleted_bodies,
         would_fail,
+        would_fail_features,
         would_fail_joints,
         lost_canvases: before_doc.canvases_losing_sketch(&s.doc),
         skipped,

@@ -1057,7 +1057,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     s.pin_body_names();
     let imported = imported_body_owners(s);
     let made = s.made_bodies();
-    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
+    let (placed_doc, placed_model, placed_state) = (s.doc.clone(), s.model.clone(), s.model.state());
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -1087,8 +1087,6 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         removed.deleted.extend(tree.deleted);
     }
     let d = s.doc_mut();
-    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
-    d.forget_input_marks(&gone_inputs);
     let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
     let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
         let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
@@ -1109,6 +1107,14 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
+    // Every name a body that goes had, one a later Remove took out of the model included.
+    let mut gone_names: BTreeSet<String> = body_owners
+        .iter()
+        .map(|(name, feature, _)| (feature, name))
+        .chain(feature_bodies.iter().flat_map(|(feature, names)| names.iter().map(move |name| (feature, name))))
+        .filter(|(feature, name)| removed.deleted.contains(feature) && !name.is_empty())
+        .map(|(_, name)| name.clone())
+        .collect();
     for (feature, made, skipped) in imported {
         // A body an outside Import keeps building only drops its material, appearances and
         // identification colour when it is one of the skipped (deleted) parts; a surviving
@@ -1117,6 +1123,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
+                    gone_names.insert(name.clone());
                     d.materials.remove(name);
                     d.appearances.bodies.remove(name);
                     d.identification.bodies.remove(name);
@@ -1145,6 +1152,13 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         }
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
+    // A Move, a cut or a Pattern of several bodies keeps working on the ones left.
+    let dropped = d.drop_listed_bodies(&gone_names, &placed_doc, &placed_model)?;
+    d.forget_bodies(&dropped.copies);
+    removed.deleted.extend(dropped.features);
+    removed.deleted.extend(d.delete_emptied_removes(&placed_doc)?);
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
+    d.forget_input_marks(&gone_inputs);
     remove_emptied_folders(d, &held);
     // What the design records for the deleted bodies goes too, their configuration columns
     // included: a new body may take their names.
@@ -1154,7 +1168,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         .partition(|(feature, _)| removed.deleted.contains(feature));
     let surviving: std::collections::BTreeSet<&str> = left.iter().map(|(_, name)| name).chain(d.body_components.keys()).map(String::as_str).collect();
     gone_bodies.retain(|(_, name)| !surviving.contains(name.as_str()));
-    let deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
+    let mut deleted: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
+    deleted.extend(dropped.copies);
     d.forget_bodies(&deleted);
     let gone = removed.components;
     // Features elsewhere built on the component's sketches go with it.

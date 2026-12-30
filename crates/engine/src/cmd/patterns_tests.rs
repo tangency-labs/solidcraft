@@ -178,7 +178,8 @@ fn a_mirror_of_bodies_leaves_out_a_body_whose_feature_is_suppressed() {
 /// body would take the name stored for one of the body left out, and a feature that picked that
 /// piece would land on another body. Each body here is mirrored across YZ away from itself, so it
 /// leaves a second lump. And a Mirror of separate copies that left a body out is built again when
-/// that body's suppressed feature is deleted, instead of being served as it was.
+/// that body's suppressed feature is deleted, instead of being served as it was: it goes on with the
+/// other body alone, with nothing to warn about.
 #[test]
 fn a_joined_mirror_refuses_a_suppressed_source_and_a_deleted_one_is_built_again() {
     fn names(s: &Session) -> Vec<String> {
@@ -214,8 +215,9 @@ fn a_joined_mirror_refuses_a_suppressed_source_and_a_deleted_one_is_built_again(
     assert!(s.model.result(id).unwrap().warning.is_some());
     run(&mut s, "timeline.delete", json!({"feature": "BoxA"}));
     let result = s.model.result(id).unwrap();
-    assert!(result.error.as_deref().is_some_and(|e| e.contains("unknown body `A`")), "{result:?}");
-    assert!(result.warning.is_none(), "{:?}", result.warning);
+    assert_eq!((&result.error, &result.warning), (&None, &None));
+    let left = names(&s);
+    assert!(left.len() == 2 && left.contains(&"B".to_string()), "{left:?}");
 }
 
 /// Face paint follows the copied face identity, including another mirror and a rebuild.
@@ -12970,9 +12972,10 @@ fn pattern_reports_error_when_input_body_is_renamed_or_deleted() {
         assert!(row["error"].as_str().is_some_and(|e| e.contains("unknown body")), "{name}: {row}");
     }
 
-    // Deleting one seed body of a two-body pattern also fails the pattern cleanly.
+    // Deleting one seed body of a two-body pattern leaves it patterning the other (#29204).
+    // Deleting that one too fails the pattern cleanly.
     let mut del = Session::default();
-    run(&mut del, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut del, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Pin", "name": "PinBox"}));
     run(&mut del, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Spacer", "name": "SpacerBox"}));
     let pat = run(
         &mut del,
@@ -12982,8 +12985,11 @@ fn pattern_reports_error_when_input_body_is_renamed_or_deleted() {
         .as_u64()
         .unwrap();
     run(&mut del, "timeline.delete", json!({"feature": "SpacerBox"}));
+    assert_eq!(del.model.result(pat).and_then(|r| r.error.as_deref()), None);
+    assert_eq!(del.model.state().bodies.len(), 2, "the Pin and its copy");
+    run(&mut del, "timeline.delete", json!({"feature": "PinBox"}));
     let err_del = del.model.result(pat).and_then(|r| r.error.as_deref()).unwrap_or("");
-    assert!(err_del.contains("unknown body `Spacer`"), "expected unknown-body error after delete, got: {err_del:?}");
+    assert!(err_del.contains("unknown body `Pin`"), "expected unknown-body error after delete, got: {err_del:?}");
 }
 
 /// An explicit placement on a body pattern must resolve strictly within that placement instead of

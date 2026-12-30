@@ -581,7 +581,7 @@ fn occurrence_delete_targets_second_copy_even_if_first_was_selected() {
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![second] });
     let delete = items.iter().find(|i| i.id == "ui.delete").unwrap();
     context_menu::run_item(&mut h.app, delete, egui::Pos2::ZERO);
-    crate::delete::confirm(&mut h.app, true);
+    crate::delete::confirm(&mut h.app, true).unwrap();
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == first));
     assert!(!h.app.session.doc.occurrences.iter().any(|o| o.id == second));
     assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
@@ -647,7 +647,7 @@ fn occurrence_nested_shared_child_has_distinct_rows_and_scope() {
     assert!(!h.app.session.occurrence_visible(&[other, child]));
     let delete = items.iter().find(|i| i.id == "ui.delete").unwrap();
     context_menu::run_item(&mut h.app, delete, egui::Pos2::ZERO);
-    assert!(h.app.menu.confirm.is_some(), "shared child deletion must communicate scope before removing both renderings");
+    assert!(crate::dialogs_delete::pending(&h.app).is_some(), "shared child deletion must communicate scope before removing both renderings");
 }
 
 #[test]

@@ -328,45 +328,30 @@ impl Drop for Deferred {
     }
 }
 
-/// What a delete does once its check is in.
+/// What a delete does once its check is in: it was asked for with these `selection.delete`
+/// parameters (the check is that command's dry run).
 #[derive(Clone, Debug)]
-pub(crate) enum AfterCheck {
-    /// The timeline's Delete of these features (a `timeline.dependents` report for each), and
-    /// of the timeline folders that go with them.
-    Timeline { features: Vec<u64>, groups: Vec<solidcraft_engine::doc::ids::ObjectId> },
-    /// Delete with these `selection.delete` parameters (the report of its dry run).
-    Selection(Value),
-}
+pub(crate) struct AfterCheck(pub(crate) Value);
 
 impl AfterCheck {
     /// Check again, for the design as it is now.
     fn restart(self, app: &mut SolveApp) {
-        match self {
-            AfterCheck::Timeline { features, groups } => {
-                let ids: Vec<u64> = features.into_iter().filter(|id| app.session.doc.feature(*id).is_some()).collect();
-                let groups: Vec<_> = groups.into_iter().filter(|id| app.session.doc.timeline_groups.iter().any(|g| g.id == *id)).collect();
-                if !groups.is_empty() {
-                    crate::timeline::delete_folders(app, groups, ids);
-                } else if !ids.is_empty() {
-                    crate::timeline::delete_features(app, ids);
-                }
-            }
-            AfterCheck::Selection(params) => crate::delete::request(app, params),
+        let AfterCheck(mut params) = self;
+        // Features and folders deleted meanwhile are not asked for again.
+        let doc = &app.session.doc;
+        if let Some(items) = params.get_mut("items").and_then(Value::as_array_mut) {
+            items.retain(|item| item["type"] != "feature" || item["id"].as_u64().is_some_and(|id| doc.feature(id).is_some()));
         }
+        if let Some(groups) = params.get_mut("groups").and_then(Value::as_array_mut) {
+            groups.retain(|group| doc.timeline_groups.iter().any(|g| serde_json::json!(g.id) == *group));
+        }
+        crate::delete::request(app, params);
     }
 
     /// Carry on with the check's replies, and what it `kept` (when it ran ahead) for the delete.
     fn finish(self, app: &mut SolveApp, replies: Vec<Result<Value, String>>, kept: Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>) {
-        match self {
-            AfterCheck::Timeline { features, groups } => {
-                let reports: Vec<Value> = replies.into_iter().map(Result::unwrap_or_default).collect();
-                crate::timeline::delete_checked_features(app, features, groups, &reports);
-            }
-            AfterCheck::Selection(params) => {
-                let report = replies.into_iter().next().unwrap_or_else(|| Err("the delete was not checked".into()));
-                crate::delete::checked(app, params, report, kept);
-            }
-        }
+        let report = replies.into_iter().next().unwrap_or_else(|| Err("the delete was not checked".into()));
+        crate::delete::checked(app, self.0, report, kept);
     }
 }
 

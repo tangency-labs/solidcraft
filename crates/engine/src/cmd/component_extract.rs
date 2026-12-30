@@ -1448,6 +1448,18 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     for o in &mut part.occurrences {
         o.parent = to_root(o.parent);
     }
+    // A placement inside it that a Remove of this design takes out is out of the new design too.
+    part.unlist_removed(|o| sc.inner.contains(&o));
+    part.delete_emptied_removes(source)?;
+    let along = part.removed_occurrences();
+    let taken_out: Vec<u64> = source.removed_occurrences().into_iter().filter(|o| sc.inner.contains(o) && !along.contains(o)).collect();
+    if !taken_out.is_empty() {
+        let kind = FeatureKind::Remove { bodies: Vec::new(), body_features: Vec::new(), occurrences: taken_out };
+        let id = part.add_feature(kind, None)?;
+        if let Some(f) = part.feature_mut(id) {
+            f.component = 0;
+        }
+    }
     part.parts.retain(|c, _| sc.children.contains(c));
     part.gears.retain(|c, _| sc.children.contains(c));
     part.links.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
@@ -1629,6 +1641,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
 /// Take the history of `sc` out of this design: its features, subcomponents, their placements
 /// and the joints among them. The component itself and its own placements stay.
 fn clear_history(s: &mut Session, sc: &Scope) {
+    let was = s.doc.clone();
     let d = s.doc_mut();
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.
@@ -1653,6 +1666,8 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     d.remove_configuration_components(children);
     d.remove_configuration_occurrences(inner);
     d.occurrences.retain(|o| !inner.contains(&o.id));
+    d.unlist_removed(|o| !inner.contains(&o));
+    let _ = d.delete_emptied_removes(&was);
     d.body_components.retain(|_, c| !sc.subtree.contains(c));
     d.body_offsets.retain(|b, _| !sc.bodies.contains(b));
     d.parts.retain(|c, _| !children.contains(c));

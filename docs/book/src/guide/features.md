@@ -1184,7 +1184,37 @@ saved as **Custom** coordinates, which you can also type or edit. **OK** applies
 preview; **Esc** discards it.
 
 Press **Delete** on anything selected (bodies, faces, sketches, features, planes, components,
-canvases). It runs as one undoable step and lists the features that would go with it or fail.
+canvases). It runs as one undoable step. When other features would go with it or fail, or when what
+you picked can't be deleted, the **Delete** window opens first.
+
+The window's first row says what to delete: **Face**, **Body**, **Component** or **Feature**. All
+four are always there. Choose another one and it picks what belongs to your pick: a face's body, the
+component it is in, or the feature that made it. The list below names what is **Also deleted** and
+what **Will fail**. Point at a name to light that feature in the view. Tick **Delete these too** to
+delete what would fail as well, with whatever fails after that. Images that take their size and
+place from a sketch that goes are listed under **Lose their sketch**. They stay in the design.
+
+For faces, **Tangent Chain** also takes the faces that continue the one you click smoothly, and
+**Apply** deletes them and keeps the window open for the next ones. For a face that can't be deleted
+because the faces around it don't close the gap, the window names what blocks it.
+
+When you delete a component or the feature that made a body, a feature that does the same to each of
+several bodies keeps working on the bodies that are left: a **Move**, **Align** or **Remove**, a
+**Scale** about a fixed point, a cut or a hole that does not split the bodies you picked, and a
+pattern, mirror or moved copy of bodies that does not join them. A **Move**, **Align**, **Scale** or
+**Remove** that listed only the deleted bodies goes with them. A feature that is made of the deleted
+body, such as a **Combine** or a sketch on its face, fails.
+
+For bodies and components, **Action** chooses between **Delete** and **Remove**. Delete takes the
+component and its features, or the feature that made the body, out of the timeline. Remove adds a
+step at the end of the timeline that takes the body or component out from there on. Its features
+stay, so nothing that is built on it fails. Suppress, delete or roll back the **Remove** step to get
+it back. Pressing **Delete** on a body removes it. **Remove** is also in the component's right-click
+menu, and in scripts it is `solid.remove` with `occurrences`. It takes out the placement you picked;
+other placements of the same component stay.
+
+**Modify ▸ Delete** with nothing selected opens the window empty, on bodies. To delete a pattern or
+mirror by one of its copies, pick the copy and choose **Feature**.
 
 **Press Pull** (Q) on a flat face of a solid moves the whole face, as Offset Face does: the faces
 beside it follow, so a flat cut along a round pin stays on the round. To stand straight walls on the

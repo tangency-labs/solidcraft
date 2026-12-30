@@ -13,7 +13,7 @@ use super::features::{
     add_face_feature, add_feature, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, optional_expr, plane_param,
     point_param, typed_length_unit,
 };
-use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
+use crate::params::{bad, bool_, expr, expr_problem, name_or_id_values, req_expr, str_, string_list, unique_reference, vec3};
 use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
 use crate::schema::features_more::{BoundaryFillParams, CoilParams, DomeParams, EmbossParams, RemoveParams, ReplaceFaceParams, RibParams};
@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&REMOVE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (removed from here on in the timeline)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (removed from here on in the timeline) and/or occurrences: [ids or names] (placements of components, taken out from here on: the component and its features stay, so nothing before fails; suppress or delete this feature to bring them back)", feature_common_doc!())),
 ];
 
 fn coil(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1497,14 +1497,81 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.remove";
     let bodies = string_list(cmd, p, "bodies")?;
     let body_features = super::features::feature_body_refs(s, p, "body_features", cmd)?;
-    if bodies.is_empty() && body_features.is_empty() {
+    let occurrences = placed_occurrences(s, p, cmd)?;
+    if bodies.is_empty() && body_features.is_empty() && occurrences.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
     let st = s.model.state();
     if let Some(b) = bodies.iter().find(|b| st.body(b).is_none()) {
         return Err(bad(cmd, format!("no body `{b}`")));
     }
-    add_feature(s, p, FeatureKind::Remove { bodies: bodies.into_iter().map(BodyName).collect(), body_features })
+    let active = (s.active_component, s.active_occurrence_path.clone());
+    // Work in a part that is taken out goes on in the design, as after its component is deleted.
+    let left = s.active_path().iter().any(|id| occurrences.contains(id));
+    let placed_in = (bodies.is_empty() && body_features.is_empty()).then(|| common_parent(s, &occurrences));
+    let kind = FeatureKind::Remove { bodies: bodies.into_iter().map(BodyName).collect(), body_features, occurrences };
+    // The step belongs to the assembly the placements are in, whichever part is being worked in:
+    // it goes where that assembly goes, and stays when another part is deleted.
+    if let Some(parent) = placed_in.or(left.then_some(0)) {
+        s.active_component = parent;
+        s.active_occurrence_path = None;
+    }
+    let made = add_feature(s, p, kind);
+    if made.is_ok() && left {
+        s.active_component = 0;
+        s.active_occurrence_path = None;
+    } else {
+        (s.active_component, s.active_occurrence_path) = active;
+    }
+    made
+}
+
+/// The component every one of `occurrences` is placed in, or the design when they are in several.
+fn common_parent(s: &Session, occurrences: &[u64]) -> u64 {
+    let listed: std::collections::HashSet<u64> = occurrences.iter().copied().collect();
+    let parents: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| listed.contains(&o.id)).map(|o| o.parent).collect();
+    match (parents.first(), parents.len()) {
+        (Some(parent), 1) => *parent,
+        _ => 0,
+    }
+}
+
+/// The placements `occurrences` lists, by id or name, each once. Refused: one the design does not
+/// have, a name several placements share, one that places nothing now (taken out already,
+/// suppressed, or inside such a one), and one a linked design places.
+fn placed_occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
+    let list = name_or_id_values(cmd, p, "occurrences")?;
+    if list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id = std::collections::HashSet::new();
+    let mut by_name: std::collections::HashMap<&str, Vec<u64>> = std::collections::HashMap::new();
+    for o in &s.doc.occurrences {
+        by_id.insert(o.id);
+        by_name.entry(o.name.as_str()).or_default().push(o.id);
+    }
+    let unplaced = s.doc.unplaced_occurrences();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for key in list {
+        // A number is an id; a text is a name first, and an id when no occurrence has that name.
+        let text = key.as_str().map_or_else(|| key.to_string(), str::to_string);
+        let named = by_name.get(text.as_str()).filter(|_| key.is_string()).into_iter().flatten().map(|id| (*id, *id));
+        let id = unique_reference(cmd, "occurrence", &text, named)?
+            .or_else(|| text.parse().ok().filter(|id| by_id.contains(id)))
+            .ok_or_else(|| bad(cmd, format!("no occurrence `{text}`")))?;
+        if unplaced.contains(&id) {
+            return Err(bad(cmd, format!("`{text}` is not in the design at this point of the timeline")));
+        }
+        // What is inside a linked design is that design's to change, as for a delete.
+        if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+            return Err(bad(cmd, why));
+        }
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

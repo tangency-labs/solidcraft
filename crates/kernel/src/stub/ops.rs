@@ -2936,6 +2936,12 @@ pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
     refused("delete faces grown")
 }
 
+/// The face that kept a Delete Face from healing: none, in the stub build.
+#[must_use]
+pub fn blocking_face(_refused: &crate::KernelError) -> Option<usize> {
+    None
+}
+
 /// The solid that the faces `faces` of `body` stand for.
 ///
 /// # Errors

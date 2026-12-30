@@ -12750,7 +12750,9 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
-    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["BBox".into()], body_features: Vec::new() }, Some("RemoveB")).unwrap();
+    let rem = doc
+        .add_feature(FeatureKind::Remove { bodies: vec!["BBox".into()], body_features: Vec::new(), occurrences: Vec::new() }, Some("RemoveB"))
+        .unwrap();
     doc.feature_mut(rem).unwrap().component = comp_b;
 
     let mut model = Model::new();
@@ -12825,7 +12827,9 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
-    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["Right".into()], body_features: Vec::new() }, Some("RemoveRight")).unwrap();
+    let rem = doc
+        .add_feature(FeatureKind::Remove { bodies: vec!["Right".into()], body_features: Vec::new(), occurrences: Vec::new() }, Some("RemoveRight"))
+        .unwrap();
     doc.feature_mut(rem).unwrap().component = slot;
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -12896,7 +12900,9 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
 
     // Remove an extra body in jointed component B without any intervening placement read to
     // exercise the `Modified` solve boundary before CapturePosition drives the revolute joint.
-    let rem = doc.add_feature(FeatureKind::Remove { bodies: vec!["BExtra".into()], body_features: Vec::new() }, Some("RemoveBExtra")).unwrap();
+    let rem = doc
+        .add_feature(FeatureKind::Remove { bodies: vec!["BExtra".into()], body_features: Vec::new(), occurrences: Vec::new() }, Some("RemoveBExtra"))
+        .unwrap();
     doc.feature_mut(rem).unwrap().component = comp_b;
 
     let angle = std::f64::consts::FRAC_PI_2;
@@ -18676,7 +18682,7 @@ fn a_closed_cavity_warning_ends_with_its_body_also_when_only_the_final_state_was
     let sealed = warning(&model);
     assert!(sealed.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{sealed:?}");
     let name = model.state().bodies.iter().find(|b| b.feature == block).unwrap().name.clone();
-    doc.add_feature(FeatureKind::Remove { bodies: vec![name.into()], body_features: Vec::new() }, Some("Remove")).unwrap();
+    doc.add_feature(FeatureKind::Remove { bodies: vec![name.into()], body_features: Vec::new(), occurrences: Vec::new() }, Some("Remove")).unwrap();
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     assert_eq!((model.state().bodies.len(), warning(&model)), (1, None), "in the session");

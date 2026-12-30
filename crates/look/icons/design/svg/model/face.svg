@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Face</title>
+  <path d="M31 9Q44 10 61 29Q46 34 33 55Q18 52 3 34Q18 26 31 9Z" fill="#b9ddf8"/>
+  <path d="M17.5 23.75Q33 28 46.5 38" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M45 14.5Q32 28 18 48.25" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31 9Q44 10 61 29Q46 34 33 55Q18 52 3 34Q18 26 31 9Z" fill="none" stroke="#236ead" stroke-width="3.19" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

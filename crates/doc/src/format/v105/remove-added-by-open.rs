@@ -15,7 +15,7 @@ mod tests {
     #[test]
     fn added_by_open_is_saved_only_on_the_remove_an_open_added() {
         let mut d = crate::Document::new("A");
-        let own = FeatureKind::Remove { bodies: vec![BodyName("A".into())], body_features: Vec::new() };
+        let own = FeatureKind::Remove { bodies: vec![BodyName("A".into())], body_features: Vec::new(), occurrences: Vec::new() };
         d.add_feature(own, Some("Own")).unwrap();
         d.add_remove_for_open(vec![BodyName("B".into())], "Remove B").unwrap();
         let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();

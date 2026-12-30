@@ -324,6 +324,8 @@ pub struct Panel<'a> {
     pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<(egui::Id, f32)>,
+    /// The confirming button takes something away, so it is drawn in the danger colour.
+    pub danger: bool,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -829,7 +831,14 @@ impl<'a> Panel<'a> {
             pinned_top: false,
             joined: None,
             grow_key: None,
+            danger: false,
         }
+    }
+
+    /// Draw the confirming button in the danger colour: it takes something away.
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
     }
 
     /// The edges the card meets the window or a docked surface at (a dialog in the left column):
@@ -1347,6 +1356,7 @@ impl<'a> Panel<'a> {
                     corners: Some(corners),
                     secondary_left: pinned,
                     nothing_to_apply: pinned && (!valid || state.applying),
+                    danger: self.danger,
                     ..Default::default()
                 },
                 |ui| {

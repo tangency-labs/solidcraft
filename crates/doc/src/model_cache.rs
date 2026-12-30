@@ -2501,6 +2501,8 @@ impl Model {
     }
 
     fn adopt_on_its_kernel(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
+        // The fingerprints are those of the design as it is built (`Model::evaluate`).
+        let doc = &*doc.built_view();
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {

@@ -25,11 +25,13 @@ fn schemas_and_the_key_check_agree() {
             "components",
             "contents",
             "dry_run",
+            "groups",
             "items",
             "joints",
             "occurrences",
             "point_clouds",
             "preserve_projection_link",
+            "with_failing",
         ],
     );
 }
@@ -154,6 +156,9 @@ fn the_schema_takes_every_selection_item() {
     takes(json!({"items": "all"}), false);
     takes(json!({"joints": [true]}), false);
     takes(json!({"dry_run": "yes"}), false);
+    takes(json!({"groups": [1, 2], "with_failing": true}), true);
+    takes(json!({"groups": [-1]}), false);
+    takes(json!({"with_failing": "yes"}), false);
     takes(json!({"contents": "delete"}), true);
     takes(json!({"contents": "keep"}), false);
     takes(json!({"items": [{"type": "drawing", "drawing": 7, "object": 9}]}), false);
@@ -214,11 +219,19 @@ fn png() -> String {
 }
 
 /// Every form of the command, in warn without warnings: the reply matches the output schema and
-/// has the keys it had before (and no `param_warnings`), plus `deleted_occurrences` when
-/// occurrences go.
+/// has its fixed keys (and no `param_warnings`), plus `deleted_occurrences` when occurrences go.
+/// `deleted_features` is there exactly when `deleted` names one, an id for each, and
+/// `deleted_bodies` only with a body in it.
 #[test]
 fn replies_match_the_output_schema() {
-    let keys = |r: &Value| r.as_object().map(|o| o.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let count = |r: &Value, key: &str| r.get(key).map(|list| list.as_array().map_or(0, Vec::len));
+    let keys = |r: &Value| {
+        assert_eq!(count(r, "deleted_features"), count(r, "deleted").filter(|n| *n > 0), "{r}");
+        assert_ne!(count(r, "deleted_bodies"), Some(0), "{r}");
+        let mut keys = r.as_object().map(|o| o.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+        keys.retain(|key| !["deleted_features", "deleted_bodies"].contains(&key.as_str()));
+        keys
+    };
     let expected: std::collections::BTreeSet<String> =
         ["bodies", "deleted", "deleted_joints", "skipped", "would_fail"].into_iter().map(String::from).collect();
     let check = |r: &Value| {

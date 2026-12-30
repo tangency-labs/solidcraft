@@ -250,3 +250,41 @@ fn crash_cards_are_separate_bounded_and_keep_actions_independent() {
         }
     }
 }
+
+/// Named rows show each name below the caption and answer the one under the pointer; a list too
+/// long for the panel scrolls at its longest height and draws only the rows in view.
+#[test]
+fn named_rows_answer_the_row_under_the_pointer_and_scroll_when_long() {
+    let t = Tokens::get();
+    let names = |count: usize| (0..count).map(|i| ("extrude", format!("Extrude{i}"))).collect::<Vec<_>>();
+    let height = |count: usize| {
+        let ctx = crate::test_support::context();
+        let items = names(count);
+        for _ in 0..3 {
+            registry::clear_handles();
+            harness::frame(&ctx, vec![], |ui| {
+                ui.set_width(240.0);
+                named_rows(ui, "list", "Also deleted:", &items, false);
+            });
+        }
+        registry::rect_of("dialog:named:list").unwrap().height()
+    };
+    assert_eq!(height(2), t.control_height * 3.0, "the caption and a row each");
+    let longest = t.control_height * (NAMED_ROWS_SHOWN + 1) as f32;
+    assert_eq!((height(NAMED_ROWS_SHOWN + 1), height(10_000)), (longest, longest));
+    assert!(registry::rect_of("dialog:named:list:Extrude0").is_some());
+    assert!(registry::rect_of("dialog:named:list:Extrude9999").is_none(), "rows out of view are not drawn");
+
+    let ctx = crate::test_support::context();
+    let items = names(3);
+    let mut hovered = None;
+    let mut events = vec![];
+    for _ in 0..4 {
+        harness::frame(&ctx, events, |ui| {
+            ui.set_width(240.0);
+            hovered = named_rows(ui, "list", "Will fail:", &items, true).inner;
+        });
+        events = vec![egui::Event::PointerMoved(registry::rect_of("dialog:named:list:Extrude1").unwrap().center())];
+    }
+    assert_eq!(hovered, Some(1));
+}

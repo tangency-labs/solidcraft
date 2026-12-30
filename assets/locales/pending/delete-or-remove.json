@@ -1,0 +1,336 @@
+{
+  "en": {
+    "delete.action": "Action",
+    "delete.also_deleted": "Also deleted:",
+    "delete.blocked_by": "Blocked by:",
+    "delete.body": "Body",
+    "delete.component": "Component",
+    "delete.copies": "{count} copies",
+    "delete.face": "Face",
+    "delete.feature": "Feature",
+    "delete.gap_open": "The gap can't be closed.",
+    "delete.lose_sketch": "Lose their sketch:",
+    "delete.mode_remove": "Remove",
+    "delete.nothing_fails": "Nothing fails with Remove",
+    "delete.only_deleted": "Only bodies and components can be removed",
+    "delete.will_fail": "Will fail:",
+    "delete.with_failing": "Delete these too"
+  },
+  "ar": {
+    "delete.action": "الإجراء",
+    "delete.also_deleted": "سيُحذف أيضًا:",
+    "delete.blocked_by": "يمنعه:",
+    "delete.body": "الجسم",
+    "delete.component": "مكوّن",
+    "delete.copies": "{count} نسخ",
+    "delete.face": "الوجه",
+    "delete.feature": "الميزة",
+    "delete.gap_open": "لا يمكن سد الفجوة.",
+    "delete.lose_sketch": "تفقد رسمها:",
+    "delete.mode_remove": "إزالة",
+    "delete.nothing_fails": "لا يفشل شيء مع الإزالة",
+    "delete.only_deleted": "لا يمكن إزالة سوى الأجسام والمكونات",
+    "delete.will_fail": "سيفشل:",
+    "delete.with_failing": "احذف هذه أيضًا"
+  },
+  "he": {
+    "delete.action": "פעולה",
+    "delete.also_deleted": "יימחקו גם:",
+    "delete.blocked_by": "נחסם על ידי:",
+    "delete.body": "גוף",
+    "delete.component": "רכיב",
+    "delete.copies": "{count} עותקים",
+    "delete.face": "פאה",
+    "delete.feature": "פיצ'ר",
+    "delete.gap_open": "לא ניתן לסגור את הפער.",
+    "delete.lose_sketch": "מאבדות את הסקיצה שלהן:",
+    "delete.mode_remove": "הסרה",
+    "delete.nothing_fails": "בהסרה שום דבר לא נכשל",
+    "delete.only_deleted": "ניתן להסיר רק גופים ורכיבים",
+    "delete.will_fail": "ייכשלו:",
+    "delete.with_failing": "מחק גם את אלה"
+  },
+  "ja": {
+    "delete.action": "操作",
+    "delete.also_deleted": "一緒に削除:",
+    "delete.blocked_by": "妨げているもの:",
+    "delete.body": "ボディ",
+    "delete.component": "コンポーネント",
+    "delete.copies": "コピー {count} 個",
+    "delete.face": "面",
+    "delete.feature": "フィーチャー",
+    "delete.gap_open": "隙間を閉じられません。",
+    "delete.lose_sketch": "スケッチを失うもの:",
+    "delete.mode_remove": "除去",
+    "delete.nothing_fails": "「除去」なら何も失敗しません",
+    "delete.only_deleted": "除去できるのはボディとコンポーネントだけです",
+    "delete.will_fail": "失敗するもの:",
+    "delete.with_failing": "これらも削除"
+  },
+  "vi": {
+    "delete.action": "Thao tác",
+    "delete.also_deleted": "Cũng bị xóa:",
+    "delete.blocked_by": "Bị chặn bởi:",
+    "delete.body": "Thân khối",
+    "delete.component": "Thành phần",
+    "delete.copies": "{count} bản sao",
+    "delete.face": "Bề mặt",
+    "delete.feature": "Tính năng",
+    "delete.gap_open": "Không thể đóng khe hở.",
+    "delete.lose_sketch": "Mất bản phác thảo:",
+    "delete.mode_remove": "Loại bỏ",
+    "delete.nothing_fails": "Với Loại bỏ, không có gì bị lỗi",
+    "delete.only_deleted": "Chỉ có thể loại bỏ thân khối và thành phần",
+    "delete.will_fail": "Sẽ bị lỗi:",
+    "delete.with_failing": "Xóa cả những mục này"
+  },
+  "zh": {
+    "delete.action": "操作",
+    "delete.also_deleted": "同时删除：",
+    "delete.blocked_by": "受阻于：",
+    "delete.body": "实体",
+    "delete.component": "组件",
+    "delete.copies": "{count} 个副本",
+    "delete.face": "面",
+    "delete.feature": "特征",
+    "delete.gap_open": "无法闭合缺口。",
+    "delete.lose_sketch": "失去草图：",
+    "delete.mode_remove": "移除",
+    "delete.nothing_fails": "使用“移除”不会有任何失败",
+    "delete.only_deleted": "只能移除实体和组件",
+    "delete.will_fail": "将失败：",
+    "delete.with_failing": "也删除这些"
+  },
+  "de": {
+    "delete.action": "Aktion",
+    "delete.also_deleted": "Auch gelöscht:",
+    "delete.blocked_by": "Blockiert durch:",
+    "delete.body": "Körper",
+    "delete.component": "Komponente",
+    "delete.copies": "{count} Kopien",
+    "delete.face": "Fläche",
+    "delete.feature": "Merkmal",
+    "delete.gap_open": "Die Lücke lässt sich nicht schließen.",
+    "delete.lose_sketch": "Verlieren ihre Skizze:",
+    "delete.mode_remove": "Entfernen",
+    "delete.nothing_fails": "Mit Entfernen schlägt nichts fehl",
+    "delete.only_deleted": "Nur Körper und Komponenten lassen sich entfernen",
+    "delete.will_fail": "Schlägt fehl:",
+    "delete.with_failing": "Diese auch löschen"
+  },
+  "ko": {
+    "delete.action": "작업",
+    "delete.also_deleted": "함께 삭제됨:",
+    "delete.blocked_by": "막는 항목:",
+    "delete.body": "바디",
+    "delete.component": "구성 요소",
+    "delete.copies": "복사본 {count}개",
+    "delete.face": "면",
+    "delete.feature": "피처",
+    "delete.gap_open": "틈을 닫을 수 없습니다.",
+    "delete.lose_sketch": "스케치를 잃음:",
+    "delete.mode_remove": "제거",
+    "delete.nothing_fails": "제거를 사용하면 실패하는 것이 없습니다",
+    "delete.only_deleted": "바디와 구성 요소만 제거할 수 있습니다",
+    "delete.will_fail": "실패할 항목:",
+    "delete.with_failing": "이것들도 삭제"
+  },
+  "bg": {
+    "delete.body": "Тяло",
+    "delete.component": "Компонент",
+    "delete.face": "Повърхност",
+    "delete.feature": "Функция"
+  },
+  "bs": {
+    "delete.body": "Tijelo",
+    "delete.component": "Komponenta",
+    "delete.face": "Lice",
+    "delete.feature": "Operacija"
+  },
+  "ca": {
+    "delete.body": "Cos",
+    "delete.component": "Component",
+    "delete.face": "Cara",
+    "delete.feature": "Operació"
+  },
+  "cs": {
+    "delete.body": "Těleso",
+    "delete.component": "Komponenta",
+    "delete.face": "Plocha",
+    "delete.feature": "Prvek"
+  },
+  "da": {
+    "delete.body": "Emne",
+    "delete.component": "Komponent",
+    "delete.face": "Flade",
+    "delete.feature": "Feature"
+  },
+  "el": {
+    "delete.body": "Σώμα",
+    "delete.component": "Εξάρτημα",
+    "delete.face": "Έδρα",
+    "delete.feature": "Χαρακτηριστικό"
+  },
+  "es": {
+    "delete.body": "Cuerpo",
+    "delete.component": "Componente",
+    "delete.face": "Cara",
+    "delete.feature": "Operación"
+  },
+  "eu": {
+    "delete.body": "Gorputza",
+    "delete.component": "Osagaia",
+    "delete.face": "Aurpegia",
+    "delete.feature": "Eragiketa"
+  },
+  "fa": {
+    "delete.body": "بدنه",
+    "delete.component": "مؤلفه",
+    "delete.face": "وجه",
+    "delete.feature": "عملیات"
+  },
+  "fi": {
+    "delete.body": "Kappale",
+    "delete.component": "Komponentti",
+    "delete.face": "Pinta",
+    "delete.feature": "Piirre"
+  },
+  "fr": {
+    "delete.body": "Corps",
+    "delete.component": "Composant",
+    "delete.face": "Face",
+    "delete.feature": "Fonction"
+  },
+  "gl": {
+    "delete.body": "Corpo",
+    "delete.component": "Compoñente",
+    "delete.face": "Cara",
+    "delete.feature": "Operación"
+  },
+  "hr": {
+    "delete.body": "Tijelo",
+    "delete.component": "Komponenta",
+    "delete.face": "Lice",
+    "delete.feature": "Značajka"
+  },
+  "hu": {
+    "delete.body": "Test",
+    "delete.component": "Komponens",
+    "delete.face": "Lap",
+    "delete.feature": "Elem"
+  },
+  "id": {
+    "delete.body": "Bodi",
+    "delete.component": "Komponen",
+    "delete.face": "Muka",
+    "delete.feature": "Fitur"
+  },
+  "it": {
+    "delete.body": "Corpo",
+    "delete.component": "Componente",
+    "delete.face": "Faccia",
+    "delete.feature": "Lavorazione"
+  },
+  "ka": {
+    "delete.body": "სხეული",
+    "delete.component": "კომპონენტი",
+    "delete.face": "წახნაგი",
+    "delete.feature": "ოპერაცია"
+  },
+  "lo": {
+    "delete.body": "ຮູບຊົງ",
+    "delete.component": "ສ່ວນປະກອບ",
+    "delete.face": "ໜ້າພຽງ",
+    "delete.feature": "ຄຸນລັກສະນະ"
+  },
+  "lv": {
+    "delete.body": "Ķermenis",
+    "delete.component": "Komponente",
+    "delete.face": "Skaldne",
+    "delete.feature": "Operācija"
+  },
+  "ms": {
+    "delete.body": "Jasad",
+    "delete.component": "Komponen",
+    "delete.face": "Muka",
+    "delete.feature": "Ciri"
+  },
+  "nb": {
+    "delete.body": "Kropp",
+    "delete.component": "Komponent",
+    "delete.face": "Flate",
+    "delete.feature": "Funksjon"
+  },
+  "nl": {
+    "delete.body": "Lichaam",
+    "delete.component": "Component",
+    "delete.face": "Vlak",
+    "delete.feature": "Kenmerk"
+  },
+  "pl": {
+    "delete.body": "Bryła",
+    "delete.component": "Komponent",
+    "delete.face": "Ściana",
+    "delete.feature": "Operacja"
+  },
+  "pt-BR": {
+    "delete.body": "Corpo",
+    "delete.component": "Componente",
+    "delete.face": "Face",
+    "delete.feature": "Recurso"
+  },
+  "pt-PT": {
+    "delete.body": "Corpo",
+    "delete.component": "Componente",
+    "delete.face": "Face",
+    "delete.feature": "Operação"
+  },
+  "ro": {
+    "delete.body": "Corp",
+    "delete.component": "Componentă",
+    "delete.face": "Față",
+    "delete.feature": "Operație"
+  },
+  "ru": {
+    "delete.body": "Тело",
+    "delete.component": "Компонент",
+    "delete.face": "Грань",
+    "delete.feature": "Операция"
+  },
+  "sk": {
+    "delete.body": "Teleso",
+    "delete.component": "Komponent",
+    "delete.face": "Stena",
+    "delete.feature": "Modelovací prvok"
+  },
+  "sr": {
+    "delete.body": "Тело",
+    "delete.component": "Компонента",
+    "delete.face": "Лице",
+    "delete.feature": "Операција"
+  },
+  "sv": {
+    "delete.body": "Kropp",
+    "delete.component": "Komponent",
+    "delete.face": "Yta",
+    "delete.feature": "Funktion"
+  },
+  "tr": {
+    "delete.body": "Gövde",
+    "delete.component": "Bileşen",
+    "delete.face": "Yüz",
+    "delete.feature": "Özellik"
+  },
+  "uk": {
+    "delete.body": "Тіло",
+    "delete.component": "Компонент",
+    "delete.face": "Грань",
+    "delete.feature": "Операція"
+  },
+  "zh-TW": {
+    "delete.body": "實體",
+    "delete.component": "組件",
+    "delete.face": "面",
+    "delete.feature": "特徵"
+  }
+}

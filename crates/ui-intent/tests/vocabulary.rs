@@ -551,6 +551,18 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
     for (targets, valid) in [(&[][..], true), (&["one", "two"][..], true), (&["one"][..], false), (&["one", "one"][..], false)] {
         assert_eq!(validate(&[Field::segments("direction", "Direction", &mut selected, &names, targets)]).is_ok(), valid);
     }
+    for (icons, valid) in [(&[][..], true), (&["forward", "back"][..], true), (&["forward"][..], false), (&["a", "b", "c"][..], false)] {
+        assert_eq!(validate(&[Field::choice("direction", "Direction", &mut selected, &names).with_icons(icons)]).is_ok(), valid);
+    }
+    // A reason for each option, or none at all; a field without options takes no reasons.
+    for (reasons, valid) in [(&[][..], true), (&[None, Some("no")][..], true), (&[Some("no")][..], false), (&[None, None, None][..], false)] {
+        assert_eq!(validate(&[Field::segments("direction", "Direction", &mut selected, &names, &[]).with_refused(reasons)]).is_ok(), valid);
+    }
+    let mut on = false;
+    assert!(validate(&[Field::toggle("on", "On", &mut on).with_refused(&[Some("no")])]).is_ok());
+    for (tick, shown, valid) in [(1, true, true), (1, false, true), (2, true, false), (2, false, false)] {
+        assert_eq!(validate(&[Field::segments("direction", "Direction", &mut selected, &names, &[]).with_tick(tick, shown)]).is_ok(), valid);
+    }
     let field = Field::control(
         "direction",
         Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"], off: None },

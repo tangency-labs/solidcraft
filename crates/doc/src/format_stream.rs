@@ -4269,9 +4269,10 @@ pub(crate) fn serialize_features<S: serde::Serializer>(features: &[crate::Featur
 /// others, they are the user's choice.
 fn settle_added_by_open(f: &mut crate::Feature) {
     if let Some(marked) = f.added_by_open.take()
-        && let crate::FeatureKind::Remove { bodies, body_features } = &f.kind
+        && let crate::FeatureKind::Remove { bodies, body_features, occurrences } = &f.kind
         && *bodies == marked
         && body_features.is_empty()
+        && occurrences.is_empty()
     {
         f.added_by_open = Some(Vec::new());
     }

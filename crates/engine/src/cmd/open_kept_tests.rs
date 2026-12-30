@@ -1430,7 +1430,9 @@ fn a_remove_the_open_added_does_nothing_once_its_body_is_used_up() {
         let remove = if by_open {
             s.doc_mut().add_remove_for_open(bodies, "Remove B").unwrap()
         } else {
-            s.doc_mut().add_feature(solidcraft_doc::FeatureKind::Remove { bodies, body_features: Vec::new() }, Some("Remove B")).unwrap()
+            s.doc_mut()
+                .add_feature(solidcraft_doc::FeatureKind::Remove { bodies, body_features: Vec::new(), occurrences: Vec::new() }, Some("Remove B"))
+                .unwrap()
         };
         s.refresh();
         assert!(s.model.result(remove).unwrap().error.is_none());

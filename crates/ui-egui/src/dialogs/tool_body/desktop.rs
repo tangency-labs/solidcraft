@@ -65,6 +65,10 @@ impl ToolBody for DesktopToolBody<'_> {
         }
     }
 
+    fn reserve_labels(&mut self, labels: &[&str]) {
+        crate::ui_kit::reserve_labels(self.ui, labels);
+    }
+
     fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
         let rect = crate::tool_form::render_region(self.ui, fields);
         reveal_new_note(self.ui, rect);

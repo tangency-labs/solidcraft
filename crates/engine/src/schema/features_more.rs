@@ -259,11 +259,43 @@ fn remove_bodies_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The bodies, by name: one, or a list of 1 to 10 000.", MAX_STRING_LIST)
 }
 
-fn bodies_required(schema: &mut Schema) {
-    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
+/// Remove's `occurrences`: one id or name, or a list of 1 to 10 000.
+fn remove_occurrences<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    const MESSAGE: &str = "`occurrences` must list occurrences by id or name";
+    let list = match Value::deserialize(d)? {
+        Value::Null => return Ok(None),
+        Value::Array(list) => list,
+        one => vec![one],
+    };
+    if list.is_empty() || list.len() > MAX_STRING_LIST {
+        return Err(D::Error::custom(whole("`occurrences` must list 1 to 10 000 occurrences")));
+    }
+    let key = |v: Value| match v {
+        Value::String(name) => Some(name),
+        v => v.as_u64().map(|id| id.to_string()),
+    };
+    list.into_iter().map(|v| key(v).ok_or_else(|| D::Error::custom(whole(MESSAGE)))).collect::<Result<Vec<_>, _>>().map(Some)
 }
 
-/// Remove bodies from the design, from this point in the timeline on. One undo step.
+fn remove_occurrences_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Placements of components (occurrences), by id or name: 1 to 10 000. Each is taken out of the design with \
+            everything inside it from this point in the timeline on; the component, its features and its joints stay, so \
+            nothing before fails, and suppressing or deleting this feature brings it back. The component's other placements stay.",
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": ["string", "integer"]}, "minItems": 1, "maxItems": MAX_STRING_LIST},
+            {"type": "null"}
+        ]
+    })
+}
+
+fn bodies_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}, {"required": ["occurrences"]}]));
+}
+
+/// Remove bodies, or placements of components, from the design, from this point in the timeline
+/// on. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct RemoveParams {
@@ -274,6 +306,9 @@ pub struct RemoveParams {
     /// Upstream features whose live created bodies are removed.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
+    #[serde(default, deserialize_with = "remove_occurrences")]
+    #[schemars(schema_with = "remove_occurrences_schema")]
+    pub occurrences: Option<Vec<String>>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

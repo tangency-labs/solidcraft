@@ -144,7 +144,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Section { .. } => Some("inspect.section"),
         Kind::Rename { .. } => Some("timeline.rename"),
         Kind::RenameGroup { .. } => Some("timeline.rename_group"),
-        Kind::ConfirmDelete { .. } => Some("timeline.delete"),
+        Kind::Delete(_) => Some("timeline.delete"),
         Kind::Extrude { .. } => Some("solid.extrude"),
         Kind::Fillet { chamfer, .. } => Some(if *chamfer { "solid.chamfer" } else { "solid.fillet" }),
         Kind::Hole { .. } => Some("solid.hole"),
@@ -840,35 +840,6 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
-/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
-/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
-/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
-/// of either feature keeps its command.
-fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    let faces = match d.kind {
-        Kind::Remove => false,
-        Kind::DeleteFaces { .. } => true,
-        _ => return,
-    };
-    if d.editing.is_some() {
-        return;
-    }
-    let mut selected = usize::from(faces);
-    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
-    if selected == usize::from(faces) {
-        return;
-    }
-    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
-    let Some(other) = Dialog::for_command(app, command) else { return };
-    if let Some(spec) = solidcraft_engine::find_command(command) {
-        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
-    }
-    d.kind = other.kind;
-    d.inputs = other.inputs;
-    d.active = 0;
-    d.error = None;
-}
-
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -1080,12 +1051,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
-    delete_mode_row(app, d, host);
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
         enter |= crate::hole_refs::input_rows(d, host, &app.session, app.preferences.length_decimals);
+    } else if matches!(d.kind, Kind::Delete(_)) {
+        crate::dialogs_delete::rows(app, d, host);
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
@@ -2381,9 +2353,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
-        if matches!(d.kind, Kind::DeleteFaces { .. })
-            && let Some(grown) = &app.preview.grown
-        {
+        for grown in app.preview.grown.iter().filter(|_| matches!(d.kind, Kind::DeleteFaces { .. })) {
             let notice = crate::i18n::tr_diagnostic(&grown.notice());
             render(host, [Field::warning("delete_face_grown", &notice)]);
         }

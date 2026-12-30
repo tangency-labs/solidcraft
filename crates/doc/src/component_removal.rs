@@ -23,6 +23,32 @@ pub struct RemovedTree {
 }
 
 impl Document {
+    /// Delete the Remove features whose placements all went since the design was `was`, and that
+    /// list nothing else: they have nothing left to take out. Returns the ids of those.
+    pub fn delete_emptied_removes(&mut self, was: &Document) -> Result<Vec<u64>> {
+        let took_out = |id: u64| matches!(was.feature(id).map(|f| &f.kind), Some(FeatureKind::Remove { occurrences, .. }) if !occurrences.is_empty());
+        let emptied: Vec<u64> = self
+            .features
+            .iter()
+            .filter(|f| {
+                matches!(&f.kind, FeatureKind::Remove { bodies, body_features, occurrences }
+                    if bodies.is_empty() && body_features.is_empty() && occurrences.is_empty())
+            })
+            .map(|f| f.id)
+            .filter(|id| took_out(*id))
+            .collect();
+        if emptied.is_empty() { Ok(emptied) } else { self.delete_features(&emptied) }
+    }
+
+    /// Keep only the placements `keep` accepts on the lists of the design's Remove features.
+    pub fn unlist_removed(&mut self, keep: impl Fn(u64) -> bool) {
+        for f in &mut self.features {
+            if let FeatureKind::Remove { occurrences, .. } = &mut f.kind {
+                occurrences.retain(|o| keep(*o));
+            }
+        }
+    }
+
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
     /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
@@ -485,6 +511,7 @@ impl Document {
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
         self.remove_configuration_occurrences(occurrences);
+        self.unlist_removed(|o| !occurrences.contains(&o));
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();

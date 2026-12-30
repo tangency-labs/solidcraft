@@ -2060,8 +2060,8 @@ mod tests {
         folder_menu(&mut harness, "Stock", "Delete Folders and Features…");
         assert!(harness.app.dialog.is_some(), "Round needs Base: the delete asks first");
         assert!(harness.app.session.doc.find_feature("Base").is_some());
-        let [x, y] = harness.widget("Delete").expect("the confirmation's Delete button");
-        harness.step(&json!({"click": [x, y]})).unwrap();
+        harness.frames_after_preview(4);
+        harness.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         harness.frames(4);
         assert!(harness.app.session.doc.find_feature("Base").is_none());
         assert!(harness.app.session.doc.timeline_groups.is_empty(), "the confirmed delete takes the folder too");

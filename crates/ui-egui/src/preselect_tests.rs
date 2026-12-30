@@ -7954,9 +7954,18 @@ fn delete_face_asks_for_faces_and_takes_the_preselected_one() {
     h.app.start("face.delete");
     h.frames(1);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 1, "the selected face fills the input");
+    h.frames_after_preview(3);
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     assert!(volume(&h) > filleted + 1.0, "the rounded edge is square again");
+}
+
+/// Whether the open Delete window heals the gap its faces leave.
+fn delete_heals(app: &SolveApp) -> Option<bool> {
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Delete(form)) => Some(form.heal),
+        _ => None,
+    }
 }
 
 /// #18645, #4510: Delete Face with Heal unchecked leaves an open surface body rather than failing to heal.
@@ -7972,12 +7981,13 @@ fn delete_face_without_healing_leaves_an_open_surface_body() {
     h.frames(1);
 
     match h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        Some(crate::dialogs::Kind::DeleteFaces { heal }) => {
-            assert!(*heal, "Delete Face defaults to heal: true");
-            *heal = false;
+        Some(crate::dialogs::Kind::Delete(form)) => {
+            assert!(form.heal, "Delete Face defaults to heal: true");
+            form.heal = false;
         }
-        other => panic!("expected Kind::DeleteFaces, got {other:?}"),
+        other => panic!("expected Kind::Delete, got {other:?}"),
     }
+    h.frames_after_preview(3);
 
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
@@ -7999,10 +8009,7 @@ fn delete_face_without_healing_leaves_an_open_surface_body() {
     h.app.session.selection.clear();
     h.app.start("face.delete");
     h.frames(1);
-    assert!(
-        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: false })),
-        "heal toggle is remembered across uses"
-    );
+    assert_eq!(delete_heals(&h.app), Some(false), "heal toggle is remembered across uses");
     crate::dialogs::cancel(&mut h.app);
 }
 
@@ -8018,10 +8025,7 @@ fn delete_face_defaults_to_heal_true() {
         h.app.ui.tab = tab.into();
         h.app.start("face.delete");
         h.frames(1);
-        assert!(
-            matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true })),
-            "Delete Face in {tab} tab defaults to heal: true"
-        );
+        assert_eq!(delete_heals(&h.app), Some(true), "Delete Face in {tab} tab defaults to heal: true");
         crate::dialogs::cancel(&mut h.app);
     }
 
@@ -8030,10 +8034,7 @@ fn delete_face_defaults_to_heal_true() {
     h.app.command_tab_before_start = Some("SURFACE".into());
     h.app.start("face.delete");
     h.frames(1);
-    assert!(
-        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true })),
-        "Delete Face started from search/context menu in Surface tab defaults to heal: true"
-    );
+    assert_eq!(delete_heals(&h.app), Some(true), "Delete Face started from search/context menu in Surface tab defaults to heal: true");
     crate::dialogs::cancel(&mut h.app);
 }
 
@@ -8055,10 +8056,10 @@ fn delete_face_dialog_marks_and_names_the_floor_a_blind_holes_wall_takes() {
     h.app.session.selection = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(33.0, 20.0, 7.5)).expect("the hole's wall")];
     h.app.start("face.delete");
     h.frames_after_preview(4);
-    let grown = h.app.preview.grown.clone().expect("the preview takes the floor with the wall");
+    let [grown] = &h.app.preview.grown[..] else { panic!("the preview takes the floor with the wall") };
     assert_eq!((grown.body.as_str(), grown.faces.as_slice()), ("Plate", [floor].as_slice()));
     let line = "Delete Face: also removed 1 face (the face closed in by the pick)";
-    assert!(h.widget(line).is_some(), "the dialog says so before OK");
+    assert!(crate::scenario::rect_of("dialog:named:also_deleted:Face").is_some(), "the window lists it before OK");
 
     // The second highlight: the floor's triangles drawn through the model in the dropped-material
     // colour, and nothing else drawn that way.
@@ -8109,7 +8110,8 @@ fn delete_face_takes_tangent_walls_in_one_click_and_stays_open_for_the_next() {
     assert_eq!(picks(&h), vec![first], "unticked, the face picked by hand is left");
     h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
 
-    h.frames_after_preview(2);
+    // Apply waits for the check that says what else the delete takes.
+    h.frames_after_preview(4);
     h.step(&json!({"widget": "Apply"})).unwrap();
     h.frames_after_preview(2);
     assert!(picks(&h).is_empty(), "open for the next pocket: {:?}", h.app.dialog.as_ref().unwrap().error);
@@ -8117,7 +8119,7 @@ fn delete_face_takes_tangent_walls_in_one_click_and_stays_open_for_the_next() {
 
     let second = wall(&h, 50.0);
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, second);
-    h.frames_after_preview(2);
+    h.frames_after_preview(4);
     assert_eq!(picks(&h).len(), 8, "the switch stayed on");
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));

@@ -68,6 +68,15 @@ pub enum Element<'a> {
         selected: &'a mut usize,
         options: &'a [&'a str],
         targets: Option<&'a [&'a str]>,
+        /// The icon that stands for each option, in the order of `options`: the options are then
+        /// a row of icons, each named on hover. Empty shows their text.
+        icons: &'a [&'a str],
+        /// Why each option can't be chosen, in the order of `options`: such an option stays in
+        /// view, greyed, and says why on hover. Empty when every option can be chosen.
+        refused: &'a [Option<&'a str>],
+        /// The option that can have a tick after its words, and whether it has it now: the better
+        /// one, though another is chosen. Only a row of segments shows it, and keeps its room.
+        ticked: Option<(usize, bool)>,
         /// An explicit pick also fires when the selected option is chosen again.
         picked: Option<&'a mut bool>,
     },
@@ -135,6 +144,31 @@ impl<'a> Field<'a> {
         self.reveals = picks;
         self
     }
+    /// Show a choice's options as a row of icons, given in the order of the options, each named on
+    /// hover. Other controls have no options and ignore it.
+    pub fn with_icons(mut self, option_icons: &'a [&'a str]) -> Self {
+        if let Element::Choice { icons, .. } = &mut self.element {
+            *icons = option_icons;
+        }
+        self
+    }
+    /// Grey the options of a row of segments that can't be chosen now, each with its reason (in
+    /// the order of the options). Other controls ignore it.
+    pub fn with_refused(mut self, reasons: &'a [Option<&'a str>]) -> Self {
+        if let Element::Choice { refused, .. } = &mut self.element {
+            *refused = reasons;
+        }
+        self
+    }
+    /// Draw a tick after the words of option `index` of a row of segments while `shown`, to point
+    /// it out as the better one now. Its room is kept, so the row doesn't move as the tick comes
+    /// and goes. Other controls ignore it.
+    pub fn with_tick(mut self, index: usize, shown: bool) -> Self {
+        if let Element::Choice { ticked, .. } = &mut self.element {
+            *ticked = Some((index, shown));
+        }
+        self
+    }
     pub fn with_help(mut self, help: &'a str) -> Self {
         self.help = Some(help);
         self
@@ -162,13 +196,13 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Toggle(label, value))
     }
     pub fn choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, icons: &[], refused: &[], ticked: None, picked: None })
     }
     pub fn segments(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], targets: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), icons: &[], refused: &[], ticked: None, picked: None })
     }
     pub fn segments_picked(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), icons: &[], refused: &[], ticked: None, picked: Some(picked) })
     }
     pub fn step(
         id: &'a str,
@@ -181,7 +215,7 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Step { label, value, hint, step, advance })
     }
     pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, icons: &[], refused: &[], ticked: None, picked: Some(picked) })
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
         Self::new(id, Element::Text { label, value, placeholder, changed: None })
@@ -515,6 +549,15 @@ pub enum Accessory<'a> {
         inspected: &'a mut bool,
         actions: Vec<(String, String)>,
         chosen: &'a mut Option<usize>,
+    },
+    /// A caption with things named below it, each an icon and a name, to read only: what a
+    /// command would also change. `failing` draws them in the error ink; `hovered` answers which
+    /// one the pointer is over, for the view to show it.
+    Named {
+        caption: &'a str,
+        items: Vec<(&'a str, String)>,
+        failing: bool,
+        hovered: &'a mut Option<usize>,
     },
     List {
         items: Vec<CatalogItem>,
@@ -990,6 +1033,21 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
             }
             if !siblings.insert(field.id) {
                 return Err(format!("duplicate field ID {:?} under {:?}", field.id, path));
+            }
+            if let Element::Choice { options, icons, .. } = &field.element
+                && !icons.is_empty()
+            {
+                same_length(field.id, options.len(), icons.len(), "icons")?;
+            }
+            if let Element::Choice { options, refused, .. } = &field.element
+                && !refused.is_empty()
+            {
+                same_length(field.id, options.len(), refused.len(), "reasons")?;
+            }
+            if let Element::Choice { options, ticked: Some((index, _)), .. } = &field.element
+                && *index >= options.len()
+            {
+                return Err(format!("field {:?} ticks an option it does not have", field.id));
             }
             match &field.element {
                 Element::Choice { options, targets: Some(targets), .. } if !targets.is_empty() => {

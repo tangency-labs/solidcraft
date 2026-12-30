@@ -197,9 +197,9 @@ pub struct Built {
     pub applied: Option<(f64, f64)>,
     /// The radius spline of each edge a fillet tapered (`fit: taper`), with a point on the edge.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
-    /// The faces a previewed Delete Face deletes beyond its pick: `scene` marks them on the body
+    /// The faces each previewed Delete Face deletes beyond its pick: `scene` marks them on the body
     /// as it was, and the dialog says so.
-    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
+    pub grown: Vec<solidcraft_engine::doc::GrownFaces>,
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
@@ -495,8 +495,8 @@ pub struct PreviewState {
     pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
-    /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
-    pub grown: Option<solidcraft_engine::doc::GrownFaces>,
+    /// The faces each previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
+    pub grown: Vec<solidcraft_engine::doc::GrownFaces>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
@@ -622,6 +622,12 @@ impl PreviewState {
     /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
     pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
         self.casts.as_deref().filter(|_| self.active && !self.rolled_back)
+    }
+
+    /// Which inputs [`PreviewState::answer`] answers for: a new number for new inputs, for a
+    /// dialog that reads the answer once.
+    pub(crate) fn answered(&self) -> Option<u64> {
+        self.polled.filter(|k| self.shown_key == Some(*k))
     }
 
     pub fn effective_replaced(&self) -> &[String] {
@@ -776,7 +782,7 @@ impl PreviewState {
         self.placed = None;
         self.report = None;
         self.tapered.clear();
-        self.grown = None;
+        self.grown.clear();
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.mirror_ok_set = None;
@@ -977,7 +983,7 @@ impl PreviewState {
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
-                self.grown = None;
+                self.grown.clear();
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.mirror_ok_set = None;
@@ -1041,7 +1047,7 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
-            self.grown = None;
+            self.grown.clear();
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
             self.placed = None;
@@ -1854,7 +1860,50 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
+/// A refusal to delete faces, with the face in the way kept for the dialog: the model as it is,
+/// placed, and the error. `None` for any other error.
+pub(crate) fn delete_refused(s: &Session, error: &solidcraft_engine::EngineError, colors: Colors) -> Option<Built> {
+    let refused = error.refused_faces().filter(|r| r.head == solidcraft_engine::doc::RefusedHead::DeleteFace)?;
+    let world = s.world_state().ok()?;
+    let mut built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&world, &world, colors))).ok()?;
+    built.refused = Some(refused.clone());
+    built.error = Some(error.to_string());
+    Some(built)
+}
+
+/// The Delete window's delete, drawn where the view shows it, with its reply for the window's
+/// lists. It is computed as OK computes it (bodies checked, a refused feature tried certified),
+/// not as a quick preview: what it says will fail must be what fails.
+fn compute_delete(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let preview = match s.scratch().compute_commands(cmds, None).and_then(|prepared| prepared.preview_visible_world()) {
+        Ok(preview) => preview,
+        Err(error) => {
+            return delete_refused(s, &error, colors).map_or_else(|| WorkerResult::settled(Err(error.to_string())), |b| WorkerResult::settled(Ok(b)));
+        }
+    };
+    WorkerResult::settled(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut built = build(&preview.before, &preview.after, colors);
+            // With the last body gone there is still what it was to show.
+            built.bounds = state_bounds(if preview.after.bodies.is_empty() { &preview.before } else { &preview.after });
+            built.report = report(cmds, &preview.replies);
+            // Faces picked on several bodies, or with the history rolled back, go as Delete Faces.
+            let made = preview
+                .doc
+                .features
+                .iter()
+                .filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::DeleteFace { .. }) && s.doc.feature(f.id).is_none());
+            note_grown(&mut built, &preview, made.map(|f| f.id), &s.placed_document(), colors);
+            built
+        }))
+        .map_err(|_| "the preview failed".to_string()),
+    )
+}
+
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    if matches!(cmds, [(command, _)] if command == "selection.delete") {
+        return compute_delete(s, cmds, colors);
+    }
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -2027,11 +2076,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             tapers.iter().map(|(at, taper)| (frame.as_ref().map_or(*at, |m| solidcraft_engine::doc::apply_point(m, *at)), taper.clone())).collect()
         })
         .unwrap_or_default();
-    if let Some((id, grown)) = features().find_map(|id| Some((id, result(id)?.grown_faces(id)?))) {
-        let before = p.model.state_before(id);
-        mark_grown(&mut b.scene, &before, grown, colors, world_frame(&shown, &before, &grown.body));
-        b.grown = Some(grown.clone());
-    }
+    note_grown(&mut b, &p, features(), &shown, colors);
     b.centrelines = crate::dialogs_frame::centrelines(&p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
@@ -2111,7 +2156,8 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
+const REPORTS: &[&str] =
+    &["selection.delete", "solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
@@ -2317,7 +2363,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
-        grown: None,
+        grown: Vec::new(),
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
@@ -2962,7 +3008,7 @@ fn build_scene(
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
-        grown: None,
+        grown: Vec::new(),
         stopped: None,
         mirror_meets: None,
         points,
@@ -2982,6 +3028,23 @@ fn build_scene(
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+    }
+}
+
+/// Mark in `built` what each Delete Face of `features` deletes beyond its pick in the preview `p`, and
+/// keep it for the dialog to say. `shown` is the design as the view places it.
+fn note_grown(
+    built: &mut Built,
+    p: &solidcraft_engine::Preview,
+    features: impl Iterator<Item = u64>,
+    shown: &solidcraft_engine::doc::Document,
+    colors: Colors,
+) {
+    for id in features {
+        let Some(grown) = p.model.result(id).and_then(|r| r.state.grown_faces(id)) else { continue };
+        let before = p.model.state_before(id);
+        mark_grown(&mut built.scene, &before, grown, colors, world_frame(shown, &before, &grown.body));
+        built.grown.push(grown.clone());
     }
 }
 
@@ -3742,7 +3805,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
-            grown: None,
+            grown: Vec::new(),
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),

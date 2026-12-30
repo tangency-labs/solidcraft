@@ -9182,7 +9182,7 @@ fn masked_link_warning(s: &Session, comp: u64, feature: u64) -> Option<String> {
     let mut removes: Vec<&str> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate().skip(at + 1) {
-        let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
+        let FeatureKind::Remove { bodies, body_features, .. } = &f.kind else { continue };
         if !s.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
             continue;
         }

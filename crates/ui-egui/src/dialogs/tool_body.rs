@@ -31,6 +31,10 @@ pub trait ToolBody {
         }
     }
 
+    /// Keep room in the label column for `labels`, one of which a row shows at a time, so the
+    /// controls stay in place when it changes. Called before the form's first row.
+    fn reserve_labels(&mut self, _labels: &[&str]) {}
+
     /// Present a note that appears after the user acted, under the row it is about (#34433). A host
     /// whose form scrolls brings it into view on the frame it appears, as a refusal does (#8454,
     /// #10428): under the fold in a short window it would be cut off by the footer.

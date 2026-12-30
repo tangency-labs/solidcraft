@@ -50,6 +50,34 @@ fn fail(m: impl Into<String>) -> KernelError {
     KernelError::Invalid(format!("Delete Face: {}", m.into()))
 }
 
+/// The most refusals [`BLOCKED`] keeps: a grown pick tries a few larger ones, each with its own.
+const MAX_BLOCKED: usize = 64;
+
+std::thread_local! {
+    /// The refusals this thread's last Delete Face worded round one face, and that face.
+    static BLOCKED: std::cell::RefCell<Vec<(KernelError, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`fail`], for a selection that face `face` of the body keeps from healing: [`blocking_face`]
+/// tells it from the refusal.
+fn blocked(face: usize, m: impl Into<String>) -> KernelError {
+    let e = fail(m);
+    BLOCKED.with_borrow_mut(|told| {
+        if told.len() < MAX_BLOCKED {
+            told.push((e.clone(), face));
+        }
+    });
+    e
+}
+
+/// The face (in the body's face order) that kept the selection from healing, where `refused`, the
+/// refusal of this thread's last [`delete_faces`] or [`delete_faces_grown`], is over one. `None`
+/// for a refusal over the gap as a whole.
+#[must_use]
+pub fn blocking_face(refused: &KernelError) -> Option<usize> {
+    BLOCKED.with_borrow(|told| told.iter().find(|(e, _)| e == refused).map(|(_, face)| *face))
+}
+
 /// How the neighbours of a selection extend to close it ([`heal_from_extensions`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Closing {
@@ -235,10 +263,13 @@ fn loses_its_boundary(body: &Body, rec: &Brep, del: &BTreeSet<usize>, fi: usize)
         [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "those faces", "them", "they are"),
         [] => (String::new(), "that face", "it", "it is"),
     };
-    fail(format!(
-        "{named} would be left with no edges, because every face around {it} is deleted and {it_is} not. \
+    blocked(
+        fi,
+        format!(
+            "{named} would be left with no edges, because every face around {it} is deleted and {it_is} not. \
          Add {them} to the selection, keep a face next to {it}, or delete the whole body instead"
-    ))
+        ),
+    )
 }
 
 /// The lowest curved neighbour `f` of a chosen face `by` that `takes` does not take, as `(f, by)`.
@@ -298,6 +329,8 @@ fn curved_refusal(body: &Body, rec: &Brep, del: &BTreeSet<usize>, by: usize, f: 
     WORDED.with(|n| n.set(n.get() + 1));
     let next = (round_chain(rec, del)).then(|| next_in_chain(body, rec, del)).flatten();
     let (f, by) = next.unwrap_or((f, by));
+    // The face a chain's walk stopped at is no round in its way (below).
+    let in_the_way = next.is_some() || !round_chain(rec, del);
     let reason = if matches!(surf_of(rec, by), Some(Surf::Plane { .. })) {
         "healing this selection requires planar neighbours to close the gap. If a feature created the selected face, edit that feature in the timeline".to_owned()
     } else if next.is_some() {
@@ -315,16 +348,20 @@ fn curved_refusal(body: &Body, rec: &Brep, del: &BTreeSet<usize>, by: usize, f: 
             "to remove a tangent chain of rounds, select all the round faces. Include face {f} if it should go too, or take off the feature that made it in the timeline"
         )
     };
-    fail(format!("face {by} ({}), borders face {f}, {}: {reason}", surface_kind(rec, by), surface_kind(rec, f)))
+    let said = format!("face {by} ({}), borders face {f}, {}: {reason}", surface_kind(rec, by), surface_kind(rec, f));
+    if in_the_way { blocked(f, said) } else { fail(said) }
 }
 
 /// The refusal for a round that ends in face `f`, the corner patch of a later round, which
 /// Delete Face could not rebuild for the round's sharp edge ([`later_round`]).
 fn corner_patch_refusal(rec: &Brep, by: usize, f: usize) -> KernelError {
-    fail(format!(
-        "face {by} ({}) ends in face {f}, the corner of a round made after it, and Delete Face could not rebuild that corner for a sharp edge. Take off the later round in the timeline first, or the feature that made face {by}",
-        surface_kind(rec, by)
-    ))
+    blocked(
+        f,
+        format!(
+            "face {by} ({}) ends in face {f}, the corner of a round made after it, and Delete Face could not rebuild that corner for a sharp edge. Take off the later round in the timeline first, or the feature that made face {by}",
+            surface_kind(rec, by)
+        ),
+    )
 }
 
 /// Where the planes `n · x = d` of `a`, `b` and `c` meet, when they meet in one point.
@@ -780,6 +817,7 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 /// faces were split along on purpose stay on the result, so the pieces of another split face
 /// stay apart through a further Delete Face (a pattern's next copy), as a shell's do.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    BLOCKED.with_borrow_mut(Vec::clear);
     let refused = match delete_faces_plain(body, faces) {
         Err(e) if !matches!(e, KernelError::Internal(_)) && !stopped() => e,
         done => return done,
@@ -930,6 +968,7 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// The pick is taken off part after part ([`heal_apart`]) only where no rule heals either, so a
 /// pick that grew before the parts were tried still grows to the same faces.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
+    BLOCKED.with_borrow_mut(Vec::clear);
     let refused = match delete_faces_plain(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
         Err(e) if ends_in_the_gap(&e) => return Err(e),
@@ -1208,10 +1247,14 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
     let points =
         stranded.iter().map(|&f| crate::surface_untrim::face_point(body, f).map(crate::text::point_text)).collect::<Result<Vec<_>>>().ok()?;
     let (which, them) = if points.len() == 1 { ("the face at", "it") } else { ("the faces at", "them") };
-    Some(fail(format!(
-        "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
-        points.join(", ")
-    )))
+    let first = stranded.first().copied()?;
+    Some(blocked(
+        first,
+        format!(
+            "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
+            points.join(", ")
+        ),
+    ))
 }
 
 /// The rest of the boss or pocket the picks are on, where what is left of it cannot stand: its
@@ -1464,11 +1507,15 @@ fn clear_of_the_rest(body: &Body, healed: Body) -> Result<Body> {
     let Some(new) = new else { return Ok(healed) };
     let rec = crate::native::brep_record(body)?;
     let name = |f: usize| was(f).first().map_or_else(|| "a new face".to_owned(), |f| format!("face {f} ({})", surface_kind(&rec, *f)));
-    Err(fail(format!(
+    let said = format!(
         "{} {ENDS_IN_THE_GAP}, past {}, which would close the gap. Select it too, with the faces it leads to",
         name(new.other),
         name(new.face)
-    )))
+    );
+    Err(match was(new.other).first() {
+        Some(&face) => blocked(face, said),
+        None => fail(said),
+    })
 }
 
 /// The join of a body's faces across some of its record edges, as
@@ -3675,7 +3722,7 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcraft_geom::{MeshGeom, Vec3Geom as _};
 
-    use super::delete_faces;
+    use super::{blocking_face, delete_faces, fail};
     use crate::{BoolOp, HalfSpace, boolean, box_solid, chamfer, convex_polyhedron, cylinder, fillet};
 
     fn volume(b: &crate::Body) -> f64 {
@@ -4087,12 +4134,17 @@ mod tests {
         let cap = picked_faces(&body, &[Vec3::new(0.0, 0.0, 20.0)])[0];
         let wall = picked_faces(&body, &[Vec3::new(6.0, 8.0, 10.0)])[0];
 
-        let Err(crate::KernelError::Invalid(why)) = delete_faces(&body, &[cap]) else {
-            panic!("expected Delete Face to refuse healing a planar cylinder cap");
-        };
+        let refused = delete_faces(&body, &[cap]).expect_err("Delete Face refuses to heal a planar cylinder cap");
+        // The wall is the face in the way, for this refusal only, and only until the next one.
+        assert_eq!(blocking_face(&refused), Some(wall));
+        assert_eq!(blocking_face(&fail("something else")), None);
+        let crate::KernelError::Invalid(why) = &refused else { panic!("{refused:?}") };
         assert!(why.contains(&format!("face {cap} (a plane), borders face {wall}, a cylinder")), "{why}");
         assert!(why.contains("healing this selection requires planar neighbours"), "{why}");
         assert!(!why.contains("tangent chain"), "{why}");
+        let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        delete_faces(&block, &[0]).expect_err("a block's side has nothing to close against");
+        assert_eq!(blocking_face(&refused), None, "a later Delete Face forgets the one before");
     }
 
     #[test]

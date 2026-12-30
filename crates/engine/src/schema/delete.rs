@@ -66,6 +66,14 @@ pub struct SelectionDeleteParams {
     /// Joints to delete, by id or name (at most 10000).
     #[serde(default)]
     pub joints: Option<JointList>,
+    /// Timeline folders to delete with everything in them, by id (at most 10000).
+    #[serde(default)]
+    pub groups: Option<Vec<u64>>,
+    /// Also delete the features, joints and mates that would fail without what is deleted, and
+    /// those that fail without them in turn, until none does, in the same undo step. What is still
+    /// failing after 32 rounds stays, in `would_fail`. Default: false, they stay and fail.
+    #[serde(default)]
+    pub with_failing: Option<bool>,
     /// Only report what would be deleted and what would fail, and change nothing. Default:
     /// false.
     #[serde(default)]
@@ -229,6 +237,13 @@ pub struct SelectionDeleteResult {
     /// The names of the timeline features that went (or would go), the selected ones and those
     /// that depended on them.
     pub deleted: Vec<String>,
+    /// The ids of the features in `deleted`, in the same order. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_features: Vec<u64>,
+    /// The names of the bodies that went (or would go) from the design as it is at the timeline's
+    /// marker. Left out when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_bodies: Vec<String>,
     /// The ids of sketches removed as they became empty when their ink strokes were deleted.
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -253,6 +268,9 @@ pub struct SelectionDeleteResult {
     /// The names of the features that would fail (or now fail) to rebuild without what went,
     /// also those after a rolled-back marker.
     pub would_fail: Vec<String>,
+    /// The ids of the features in `would_fail`, in the same order. Left out when none would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_fail_features: Vec<u64>,
     /// The names of the joints and mates that solved before and cannot now (the face, edge or
     /// origin they hold would go or went). They stay in the design. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

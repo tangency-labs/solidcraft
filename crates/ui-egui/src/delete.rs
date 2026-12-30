@@ -1,6 +1,8 @@
 //! Delete (the Delete and Backspace keys, and every menu's Delete item): whatever is selected in
-//! the viewport or the browser goes in one undoable step through `selection.delete`. When it
-//! takes other features with it or makes some fail, a confirmation lists them first.
+//! the viewport, the browser or the timeline goes in one undoable step through `selection.delete`.
+//! When it takes other features with it, makes some fail or can't be done, the Delete window
+//! ([`crate::dialogs_delete`]) opens on it. A confirmation asks where that window can't: with
+//! another dialog or tool open, in a sketch or a drawing, and for picks of several kinds.
 
 use std::sync::Arc;
 
@@ -23,6 +25,46 @@ pub struct Pending {
     pub report: Value,
     /// What the dry run computed ahead, for the delete to find (#9917).
     pub kept: Option<Arc<KeptResults>>,
+}
+
+/// The `solid.remove` parameters that take out what `params` (as `selection.delete` takes them)
+/// deletes, for a delete of placed components, alone or with bodies. `None` for anything else, and
+/// for a placement that isn't in the design now.
+pub(crate) fn remove_params(app: &SolveApp, params: &Value) -> Option<Value> {
+    let doc = &app.session.doc;
+    let list = |key: &str| params.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let scoped = params.get("all_bodies").and_then(Value::as_bool).unwrap_or(false);
+    if scoped || !list("canvases").is_empty() || !list("joints").is_empty() || !list("point_clouds").is_empty() {
+        return None;
+    }
+    let mut occurrences = Vec::new();
+    let mut bodies = Vec::new();
+    for item in list("items") {
+        match item["type"].as_str() {
+            Some("occurrence") => occurrences.push(item["path"].as_array()?.last()?.as_u64()?),
+            Some("body") => bodies.push(item["name"].as_str()?),
+            _ => return None,
+        }
+    }
+    for occurrence in list("occurrences") {
+        occurrences.push(occurrence.as_u64()?);
+    }
+    for component in list("components") {
+        let component = component.as_u64()?;
+        occurrences.extend(doc.active_occurrences().filter(|o| o.component == component).map(|o| o.id));
+    }
+    occurrences.sort_unstable();
+    occurrences.dedup();
+    let unplaced = doc.unplaced_occurrences();
+    let placed = |id: &u64| !unplaced.contains(id) && doc.occurrences.iter().any(|o| o.id == *id);
+    if occurrences.is_empty() || !occurrences.iter().all(placed) {
+        return None;
+    }
+    let mut remove = json!({ "occurrences": occurrences });
+    if !bodies.is_empty() {
+        remove["bodies"] = json!(bodies);
+    }
+    Some(remove)
 }
 
 /// What Delete acts on now: the selection (bodies locked on no placement), plus the components picked in
@@ -78,7 +120,7 @@ pub fn selection_params(app: &SolveApp) -> Value {
 fn is_empty(p: &Value) -> bool {
     let scoped = p.get("all_bodies").and_then(Value::as_bool).unwrap_or(false);
     !scoped
-        && ["items", "occurrences", "components", "canvases", "joints"]
+        && ["items", "occurrences", "components", "canvases", "joints", "groups"]
             .iter()
             .all(|k| p.get(*k).and_then(Value::as_array).is_none_or(|a| a.is_empty()))
 }
@@ -193,7 +235,7 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     }
     let mut dry = params.clone();
     dry["dry_run"] = json!(true);
-    app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck::Selection(params));
+    app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck(params));
 }
 
 /// The names a delete's report lists under `key`.
@@ -206,22 +248,32 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let report = match report {
         Ok(r) => r,
         Err(e) => {
-            app.set_status(e.replace("selection.delete: ", ""), true);
+            // The window opens on what was picked, to say why and offer what can go instead.
+            if !crate::dialogs_delete::open(app, &params, None) {
+                app.set_status(e.replace("selection.delete: ", ""), true);
+            }
             return;
         }
     };
+    let further = crate::dialogs_delete::reaches_further(app, &params, &report).unwrap_or_else(|| takes_more(app, &params, &report));
+    if !further {
+        run(app, &params, kept);
+    } else if !crate::dialogs_delete::open(app, &params, Some(&report)) {
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
+    }
+}
+
+/// Whether a delete the window has no icon for (picks of several kinds, a joint, a drawing's view)
+/// does more than was asked for, by the `report` of its trial run.
+fn takes_more(app: &SolveApp, params: &Value, report: &Value) -> bool {
     let items = params.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let asked = items.iter().filter(|i| i["type"] == "feature" || i["type"] == "plane").count();
     // An ink delete can remove the sketch it emptied as part of the requested delete.
     let emptied = report["emptied_ink_sketches"].as_array().map_or(0, Vec::len);
     let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
-    let shared = shared_occurrences(app, &params);
-    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() {
-        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
-    } else {
-        run(app, &params, kept);
-    }
+    let images = !names(report, "lost_canvases").is_empty();
+    extra || fails || images || shared_occurrences(app, params)
 }
 
 /// Delete for real. With the history rolled back it builds the history after the marker to see
@@ -257,13 +309,17 @@ pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
     app.session.model.result(id)?.state.grown_faces(id).map(solidcraft_engine::doc::GrownFaces::notice)
 }
 
-/// Answer the confirmation (also `ui.confirm`): delete, or keep everything.
-pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
-    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return false };
+/// Answer the Delete window or the confirmation (also `ui.confirm`): delete (or remove, where the
+/// window is set to), or keep everything. Whether either was open.
+pub fn confirm(app: &mut SolveApp, accept: bool) -> Result<bool, String> {
+    if let Some(answered) = crate::dialogs::answer_delete(app, accept) {
+        return answered.map(|()| true);
+    }
+    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return Ok(false) };
     if accept {
         run(app, &p.params, p.kept);
     }
-    true
+    Ok(true)
 }
 
 /// The confirmation card.
@@ -297,7 +353,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let also = if of_drawing { tr!("delete.views_too") } else { solidcraft_ui_text::tr_label("These features will be deleted:") };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_delete_confirm"), "delete", solidcraft_ui_text::tr_label("Delete"))
         .tone(ui_kit::Tone::Danger)
-        .actions("Delete", "Cancel", None)
+        .actions(tr!("ui.delete"), "Cancel", None)
         .show(ctx, true, |ui| {
             if shared {
                 ui_kit::text(

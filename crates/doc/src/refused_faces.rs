@@ -56,6 +56,25 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
     DocError::RefusedFaces { message, faces: Box::new(faces), code }
 }
 
+/// `e`, the kernel's refusal to delete faces of `mb`, as the face in its way (`face`, one of
+/// `mb`'s) where it is over one, and as it is otherwise. The words and the failure code stay the
+/// error's own.
+pub(crate) fn of_delete(doc: &Document, mb: &ModelBody, e: KernelError, face: Option<usize>) -> DocError {
+    let Some(face) = face.filter(|&f| f < mb.body.face_count()) else { return DocError::Kernel(e) };
+    let code = kernel::failure::code_for(&e);
+    let name = crate::naming::face_names(mb).get(face).cloned().unwrap_or_else(|| format!("face {face}"));
+    let (feature, kind) = (made_by(doc, &name), kind_of(None, &name));
+    let group = RefusedGroup {
+        why: RefusedWhy::Other,
+        faces: vec![RefusedFace { face, name, feature, kind }],
+        move_before: Vec::new(),
+        draw_square: Vec::new(),
+        cannot_follow: None,
+    };
+    let faces = RefusedFaces { body: mb.name.clone(), head: RefusedHead::DeleteFace, groups: vec![group] };
+    DocError::RefusedFaces { message: e.to_string(), faces: Box::new(faces), code }
+}
+
 /// The kernel's facts about a body's faces (`facts`, its answer), or none where it couldn't give
 /// them: the face is then listed and lit by its name alone. A cancelled job's answer
 /// (`cancelled`) is no answer, nor is work the kernel stopped before it answered (`Stopped`:

@@ -901,6 +901,30 @@ fn cleanup_capture_position_bases(doc: &mut solidcraft_doc::Document, removed_jo
     reset_joints
 }
 
+/// Take the bodies the deleted features `gone` made off the lists of the features left in `doc`
+/// ([`Document::drop_listed_bodies`]), and delete the Removes that listed only placements that went
+/// with them ([`Document::delete_emptied_removes`]). `made` is every body with the feature that made it
+/// ([`Session::made_bodies`]), `was` and `model` the design before the delete.
+fn drop_bodies_of_deleted(
+    doc: &mut Document,
+    gone: &[u64],
+    made: &[(u64, String)],
+    was: &Document,
+    model: &solidcraft_doc::Model,
+) -> Result<solidcraft_doc::DroppedBodies> {
+    let stored = was.features.iter().flat_map(|f| f.body_names.iter().map(move |name| (f.id, name)));
+    let names: std::collections::BTreeSet<String> = made
+        .iter()
+        .map(|(id, name)| (*id, name))
+        .chain(stored)
+        .filter(|(id, name)| gone.contains(id) && !name.is_empty())
+        .map(|(_, name)| name.clone())
+        .collect();
+    let mut dropped = doc.drop_listed_bodies(&names, was, model)?;
+    dropped.features.extend(doc.delete_emptied_removes(was)?);
+    Ok(dropped)
+}
+
 /// `timeline.delete`: deletes features, and timeline folders with the features, joints and
 /// folders in them, and reports the features that worked before and fail after it.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -933,7 +957,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
     let made = s.made_bodies();
-    let (placed_doc, placed_state) = (s.doc.clone(), s.model.state());
+    let (placed_doc, placed_model, placed_state) = (s.doc.clone(), s.model.clone(), s.model.state());
     let feature_bodies = super::browser::held_body_names(s);
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
     let mut removed_capture_joints = std::collections::BTreeSet::new();
@@ -954,12 +978,16 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             gone.extend(s.doc_mut().delete_feature(id)?);
         }
     }
+    // A Move, a cut or a Pattern of several bodies keeps working on the ones left.
+    let dropped = drop_bodies_of_deleted(s.doc_mut(), &gone, &made, &placed_doc, &placed_model)?;
+    gone.extend(dropped.features);
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
     let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
     s.doc_mut().forget_input_marks(&gone_inputs);
     let (gone_bodies, left): (Vec<_>, Vec<_>) =
         feature_bodies.into_iter().flat_map(|(id, names)| names.into_iter().map(move |name| (id, name))).partition(|(id, _)| gone_ids.contains(id));
-    let deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
+    let mut deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
+    deleted_bodies.extend(dropped.copies);
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             left.into_iter().map(|(_, name)| name).chain(s.doc.body_components.keys().cloned()).collect();
@@ -4866,21 +4894,29 @@ fn boundary_walks(face_loops: &BTreeMap<usize, Vec<TopoLoop>>, uses: &BTreeMap<u
     walks
 }
 
-/// Features that worked in `before` and fail in `after`: (name, error). When `include_left_out`
+/// A feature that worked before a change and fails after it.
+pub(super) struct Broken {
+    pub id: u64,
+    pub name: String,
+    pub error: String,
+}
+
+/// Each broken feature as (name, error).
+fn named(broken: Vec<Broken>) -> Vec<(String, String)> {
+    broken.into_iter().map(|b| (b.name, b.error)).collect()
+}
+
+/// Features that worked in `before` and fail in `after`. When `include_left_out`
 /// is true, body patterns that newly leave out a source body they copied before are reported too
 /// (so a timeline reorder cannot silently drop pattern copies with a warning and zero errors).
-pub(super) fn newly_broken(
-    before: &solidcraft_doc::Model,
-    after: &solidcraft_doc::Model,
-    include_left_out: &dyn Fn(u64) -> bool,
-) -> Vec<(String, String)> {
+pub(super) fn broken_since(before: &solidcraft_doc::Model, after: &solidcraft_doc::Model, include_left_out: &dyn Fn(u64) -> bool) -> Vec<Broken> {
     after
         .results
         .iter()
         .filter_map(|r| {
             let prev = before.result(r.id).filter(|b| b.error.is_none() && !b.skipped)?;
             if let Some(e) = r.error.clone() {
-                return Some((r.name.clone(), e));
+                return Some(Broken { id: r.id, name: r.name.clone(), error: e });
             }
             if !include_left_out(r.id) || r.skipped {
                 return None;
@@ -4889,14 +4925,14 @@ pub(super) fn newly_broken(
             let after_left = r.state.pattern_left_out(r.id);
             if after_left.iter().any(|s| !prev_left.contains(s)) {
                 let reason = r.warning.clone().unwrap_or_else(|| "a patterned body could not be copied".into());
-                return Some((r.name.clone(), reason));
+                return Some(Broken { id: r.id, name: r.name.clone(), error: reason });
             }
             None
         })
         .collect()
 }
 
-/// [`newly_broken`] over the whole history, from `before` (the model of `before_doc`) to `after`
+/// [`broken_since`] over the whole history, from `before` (the model of `before_doc`) to `after`
 /// (the model of `after_doc`). With the history rolled back, the features after the marker are
 /// evaluated too, on copies of the models (which share their cache): a delete made in the
 /// rolled-back history that breaks them says so before it is made, rather than leaving error marks
@@ -4911,6 +4947,7 @@ pub(super) fn newly_broken_in_history(
     newly_broken_in_history_with_left_out(before_doc, before, after_doc, after, false)
 }
 
+/// [`broken_in_history`], as (name, error).
 fn newly_broken_in_history_with_left_out(
     before_doc: &solidcraft_doc::Document,
     before: &solidcraft_doc::Model,
@@ -4918,6 +4955,18 @@ fn newly_broken_in_history_with_left_out(
     after: &solidcraft_doc::Model,
     include_left_out: bool,
 ) -> Vec<(String, String)> {
+    named(broken_in_history(before_doc, before, after_doc, after, include_left_out))
+}
+
+/// The features [`newly_broken_in_history`] names, with their ids; with `include_left_out` also
+/// the patterns that leave out a body they copied before ([`broken_since`]).
+pub(super) fn broken_in_history(
+    before_doc: &solidcraft_doc::Document,
+    before: &solidcraft_doc::Model,
+    after_doc: &solidcraft_doc::Document,
+    after: &solidcraft_doc::Model,
+    include_left_out: bool,
+) -> Vec<Broken> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
     // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
     // pattern dropped.
@@ -4933,7 +4982,7 @@ fn newly_broken_in_history_with_left_out(
             })
     };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
-        return newly_broken(before, after, &include_left_out);
+        return broken_since(before, after, &include_left_out);
     }
     // Only a feature that fails after the change can be newly broken: when none does, the
     // history before it needn't be built again (#9917: each build ran every boolean after the
@@ -4942,7 +4991,7 @@ fn newly_broken_in_history_with_left_out(
     if after.results.iter().all(|r| r.error.is_none() && (!include_left_out(r.id) || r.state.pattern_left_out(r.id).is_empty())) {
         return Vec::new();
     }
-    newly_broken(&whole_history(before_doc, before), &after, &include_left_out)
+    broken_since(&whole_history(before_doc, before), &after, &include_left_out)
 }
 
 /// `doc` built to the end of its history, the marker left out, on a copy of `model`.
@@ -8133,7 +8182,9 @@ fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.dependents";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let mut next = (*s.doc).clone();
-    let gone = next.delete_feature(id)?;
+    let mut gone = next.delete_feature(id)?;
+    let made = s.made_bodies();
+    gone.extend(drop_bodies_of_deleted(&mut next, &gone, &made, &s.doc, &s.model)?.features);
     // On a copy of the session's model, which shares its evaluation cache (#2678): the features
     // before this one are reused rather than recomputed, and the delete that usually follows
     // finds the ones after it already computed.

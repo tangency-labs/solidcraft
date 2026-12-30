@@ -751,16 +751,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 group: solidcraft_engine::doc::ids::ObjectId,
                 name: String,
             },
-            /// Delete a feature that others depend on.
-            ConfirmDelete {
-                features: Vec<u64>,
-                /// Timeline folders deleted with the features.
-                groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
-                with: Vec<String>,
-                fail: Vec<String>,
-                /// Canvases that lose the sketch they take their size and place from (#24348).
-                canvases: Vec<String>,
-            },
+            /// Delete or remove faces, bodies, components or features (the Delete window).
+            Delete(Box<crate::dialogs_delete::Form>),
             /// Pick what the agent chat's next message is about (#2286): elements, features and bodies.
             /// OK hands the picks to the chat (`agent_chat::pick_done`); nothing is run.
             ChatContext,
@@ -2749,21 +2741,6 @@ impl Dialog {
         Dialog::new(Kind::RenameGroup { group, name: name.to_string() }, vec![])
     }
 
-    #[cfg(test)]
-    pub fn confirm_delete(feature: u64, with: Vec<String>, fail: Vec<String>) -> Dialog {
-        Dialog::confirm_delete_many(vec![feature], Vec::new(), with, fail, Vec::new())
-    }
-
-    pub fn confirm_delete_many(
-        features: Vec<u64>,
-        groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
-        with: Vec<String>,
-        fail: Vec<String>,
-        canvases: Vec<String>,
-    ) -> Dialog {
-        Dialog::new(Kind::ConfirmDelete { features, groups, with, fail, canvases }, vec![])
-    }
-
     pub fn edit_param(s: &Session, name: &str) -> Dialog {
         Dialog::new(Kind::EditParam { name: name.into(), expr: s.doc.param(name).map(|p| p.expr.clone()).unwrap_or_default() }, vec![])
     }
@@ -2947,6 +2924,7 @@ impl Dialog {
                 | Kind::Emboss { .. }
                 | Kind::ReplaceFace
                 | Kind::DeleteFaces { .. }
+                | Kind::Delete(_)
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
                 | Kind::Remove
@@ -3293,7 +3271,8 @@ impl Dialog {
         self.active == 0
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
-                || self.pattern_uses_components())
+                || self.pattern_uses_components()
+                || (matches!(self.kind, Kind::Delete(_)) && self.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES)))
     }
 
     /// Everything the inputs hold (for highlighting).
@@ -5961,7 +5940,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::EditParam { .. } => "EDIT DIMENSION",
         Kind::Rename { .. } => "RENAME",
         Kind::RenameGroup { .. } => "RENAME GROUP",
-        Kind::ConfirmDelete { .. } => "DELETE FEATURE",
+        Kind::Delete(_) => "Delete",
         Kind::Assembly(k) => k.title(),
         Kind::Sheet(k) => k.title(),
         Kind::Surface(k) => k.title(),
@@ -6023,6 +6002,7 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Move { .. } => !crate::dialogs_move::pasted(d),
         // One hole or round of an imported part after another (#36916).
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) | Kind::DeleteFaces { .. } => true,
+        Kind::Delete(form) => form.what == crate::dialogs_delete::What::Faces,
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
         // A text just placed: Apply keeps it, and the next click places another (#36875).
@@ -7831,6 +7811,10 @@ fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Accessory, Content, Field, render, render_region};
+    // The Delete window names what is in the way of its faces among its own rows.
+    if crate::dialogs_delete::says_refusal(app, d) {
+        return;
+    }
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
@@ -8300,7 +8284,8 @@ pub(crate) fn refused_group_text(
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
 /// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2").
 fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
-    let refused = app.preview.refused.as_ref()?;
+    // A Delete Face's refusal says what to do in its own words.
+    let refused = app.preview.refused.as_ref().filter(|r| r.head != solidcraft_engine::doc::RefusedHead::DeleteFace)?;
     let shown = app.preview.error.as_deref()?;
     if !(error == shown || error.ends_with(shown)) {
         return None;
@@ -9212,7 +9197,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
 pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     match kind {
         Kind::Measure { .. } => ("", "ui.close"),
-        Kind::ConfirmDelete { .. } => ("Delete", "Cancel"),
+        Kind::Delete(form) => (if form.removes() { "delete.mode_remove" } else { "Delete" }, "Cancel"),
         Kind::SaveMesh(k) => (crate::dialogs_save_mesh::button(k), "Cancel"),
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
         Kind::SdfExport(_) => ("Export SDF Model…", "Cancel"),
@@ -9309,11 +9294,10 @@ pub(crate) fn bar_drop(
     }
 }
 
-/// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
-/// a deletion asks in a modal card of its own, which the corner must not answer.
+/// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     // A plugin's picks are confirmed by Run in its own window.
-    !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
+    !matches!(d.kind, Kind::PluginPick { .. })
 }
 
 /// Endplate Connector and Frame Member start at the top of the view and take its full height:
@@ -9509,6 +9493,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
+        // Deleting waits for the check that says what else goes, for the picks as they are now.
+        Kind::Delete(_) => apply_commands(app, &d).is_ok() && crate::dialogs_delete::ready(app),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A browser worker can refuse a display transfer limit while OK can still build the
@@ -9572,7 +9558,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let fixed_width = manager && !chart_rule;
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
-    let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
+    let deletes = matches!(&d.kind, Kind::Delete(form) if !form.removes());
+    let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame).danger(deletes);
     let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
@@ -9625,154 +9612,131 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
-    if let Kind::ConfirmDelete { with, fail, canvases, .. } = &d.kind {
-        let detail = with.join(" · ");
-        let (closed, action) = crate::ui_kit::Confirm::new(window_id, "delete", &heading)
-            .tone(crate::ui_kit::Tone::Danger)
-            .actions("Delete", "Cancel", None)
-            .detail(&detail)
-            .show(ctx, true, |ui| {
-                painted = ui.is_visible() && !ui.is_sizing_pass();
-                if !with.is_empty() {
-                    crate::ui_kit::text(ui, tr("Also deletes"), crate::ui_kit::Text::Report("also_deletes", false));
-                }
-                let failing = (!fail.is_empty()).then(|| ("will_fail", format!("{}: {}", tr!("Will fail"), fail.join(", "))));
-                let lost =
-                    (!canvases.is_empty()).then(|| ("lost_canvases", tr!("delete.canvases_lose_sketch", names = &canvases.join(", ")).to_string()));
-                for (id, line) in failing.into_iter().chain(lost) {
-                    crate::ui_kit::text(ui, &line, crate::ui_kit::Text::Report(id, true));
-                }
+    let response = window.open(&mut keep).show(ctx, |ui| {
+        painted = ui.is_visible() && !ui.is_sizing_pass();
+        let mut collapsed = d.collapsed;
+        // A study/configuration owns Enter for its cells, including when folded.
+        let cell_enter = matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
+        if cell_enter && collapsed {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        let mut symbol_clicked = false;
+        let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+            d.sync_fillet_chain(&app.session);
+            d.sync_input_chains(&app.session);
+            let error = d.error.as_deref().or(app.preview.error.as_deref());
+            // Section Analysis saves numeric planes and slice widths. No expression
+            // survives for the command to turn into a parameter.
+            let unknown = match d.kind {
+                Kind::Section { .. } => None,
+                _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+            };
+            let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
+            enter |= accepted;
+            value_fields = fields;
+            d.sync_fillet_chain(&app.session);
+            d.sync_input_chains(&app.session);
+            // An Enter in this frame applies the mode just chosen with its direction.
+            crate::dialogs_cell_grid::sync_direction(app, d);
+            crate::dialogs_gusset::suggest(app, d);
+            if cell_enter {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+            let text = app.applying.as_ref().map(|job| {
+                let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
+                tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
             });
-        ok = action == crate::ui_kit::Action::Ok;
-        cancel = closed || action == crate::ui_kit::Action::Cancel;
-        app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window").filter(|_| painted);
-    } else {
-        let response = window.open(&mut keep).show(ctx, |ui| {
-            painted = ui.is_visible() && !ui.is_sizing_pass();
-            let mut collapsed = d.collapsed;
-            // A study/configuration owns Enter for its cells, including when folded.
-            let cell_enter = matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
-            if cell_enter && collapsed {
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            }
-            let mut symbol_clicked = false;
-            let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                let error = d.error.as_deref().or(app.preview.error.as_deref());
-                // Section Analysis saves numeric planes and slice widths. No expression
-                // survives for the command to turn into a parameter.
-                let unknown = match d.kind {
-                    Kind::Section { .. } => None,
-                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
-                };
-                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
-                enter |= accepted;
-                value_fields = fields;
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                // An Enter in this frame applies the mode just chosen with its direction.
-                crate::dialogs_cell_grid::sync_direction(app, d);
-                crate::dialogs_gusset::suggest(app, d);
-                if cell_enter {
-                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                }
-                let text = app.applying.as_ref().map(|job| {
-                    let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
-                    tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
-                });
-                crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
-            };
-            let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
-            let (closed, action) = if weld {
-                let dialog = std::cell::RefCell::new(&mut d);
-                host.with_diagram(
-                    ui,
-                    |ui| body(ui, &mut dialog.borrow_mut()),
-                    (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
-                        if let Kind::Weld(state) = &dialog.borrow().kind {
-                            symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
-                        }
-                    }),
-                )
-            } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
-            };
-            if let Some(before) = before {
-                let (phase, previewing) = crate::tool_form::adapter::edit_state(ctx, "tool");
-                d.drag_undo.intent(before, phase, previewing);
-            }
-            // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
-            // the symbol editor through the panel
-            if symbol_clicked {
-                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::SymbolPlaceReset);
-            }
-            if weld {
-                crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
-            }
-            if let Some(size) = &sized
-                && !collapsed
-            {
-                resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
-            }
-            d.reset_scroll = false;
-            d.collapsed = collapsed;
-            cancel |= closed;
-            if app.issue_report.draft.is_none() {
-                match action {
-                    crate::ui_kit::Action::Ok => {
-                        ok = true;
-                        apply_again = false;
+            crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
+        };
+        let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
+        let (closed, action) = if weld {
+            let dialog = std::cell::RefCell::new(&mut d);
+            host.with_diagram(
+                ui,
+                |ui| body(ui, &mut dialog.borrow_mut()),
+                (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
+                    if let Kind::Weld(state) = &dialog.borrow().kind {
+                        symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
                     }
-                    crate::ui_kit::Action::Cancel => {
-                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-                        let ours = !app.esc_handled && escape_routed_here;
-                        // A size arrow being pulled goes back to where it was pressed first; its
-                        // value box has the keyboard meanwhile (#41195).
-                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
-                            app.esc_handled = true;
-                        } else if ours || !by_key {
-                            cancel = true;
-                        }
-                    }
-                    crate::ui_kit::Action::Apply => {
-                        ok = true;
-                        apply_again = true;
-                        // The click leaves the Apply button holding the keyboard, and Enter only
-                        // runs OK with nothing focused: hand it back so the next Enter or Done
-                        // after Apply ends the run (#6940).
-                        if let Some(id) = ctx.memory(|m| m.focused()) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
-                        }
-                    }
-                    crate::ui_kit::Action::None => {}
-                }
-            }
-        });
-        if let Some(size) = &sized {
-            size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
+                }),
+            )
+        } else {
+            host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+        };
+        if let Some(before) = before {
+            let (phase, previewing) = crate::tool_form::adapter::edit_state(ctx, "tool");
+            d.drag_undo.intent(before, phase, previewing);
         }
-        app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
-        settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-        // A card along the bottom, or a raised one, stayed where it was, so where a drag let go of
-        // it docks nothing.
-        if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
-            let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-            bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
+        // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
+        // the symbol editor through the panel
+        if symbol_clicked {
+            crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::SymbolPlaceReset);
         }
-        // OK and Cancel in the view's corner do what the dialog's own do (#6709).
+        if weld {
+            crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
+        }
+        if let Some(size) = &sized
+            && !collapsed
+        {
+            resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
+        }
+        d.reset_scroll = false;
+        d.collapsed = collapsed;
+        cancel |= closed;
         if app.issue_report.draft.is_none() {
-            match corner {
-                Some(crate::ui_kit::Action::Ok) if ok_enabled => {
+            match action {
+                crate::ui_kit::Action::Ok => {
                     ok = true;
                     apply_again = false;
                 }
-                Some(crate::ui_kit::Action::Cancel) => cancel = true,
-                _ => {}
+                crate::ui_kit::Action::Cancel => {
+                    let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let ours = !app.esc_handled && escape_routed_here;
+                    // A size arrow being pulled goes back to where it was pressed first; its
+                    // value box has the keyboard meanwhile (#41195).
+                    if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                        app.esc_handled = true;
+                    } else if ours || !by_key {
+                        cancel = true;
+                    }
+                }
+                crate::ui_kit::Action::Apply => {
+                    ok = true;
+                    apply_again = true;
+                    // The click leaves the Apply button holding the keyboard, and Enter only
+                    // runs OK with nothing focused: hand it back so the next Enter or Done
+                    // after Apply ends the run (#6940).
+                    if let Some(id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                }
+                crate::ui_kit::Action::None => {}
             }
         }
-        app.viewport.corner_ok = ok_enabled;
+    });
+    if let Some(size) = &sized {
+        size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
     }
+    app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+    settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
+    // A card along the bottom, or a raised one, stayed where it was, so where a drag let go of
+    // it docks nothing.
+    if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+        let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
+        bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
+    }
+    // OK and Cancel in the view's corner do what the dialog's own do (#6709).
+    if app.issue_report.draft.is_none() {
+        match corner {
+            Some(crate::ui_kit::Action::Ok) if ok_enabled => {
+                ok = true;
+                apply_again = false;
+            }
+            Some(crate::ui_kit::Action::Cancel) => cancel = true,
+            _ => {}
+        }
+    }
+    app.viewport.corner_ok = ok_enabled;
     // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
     // differs by more than a point, the next frame places it again.
     if placed_low
@@ -9873,7 +9837,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && ctx
             .memory(|m| m.had_focus_last_frame(egui::Id::unique("sc_canvas_value")) || m.had_focus_last_frame(egui::Id::unique("sc_canvas_value2")));
     // Enter waits with the greyed OK for the place (#39530).
-    let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
+    // So it does with a delete that isn't checked yet: what else goes hasn't been said.
+    let unchecked = matches!(d.kind, Kind::Delete(_)) && !valid;
+    let enter_applies = enter_applies(&d) && !unchecked && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
@@ -10144,6 +10110,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     if applied && matches!(d.kind, Kind::Weld(_)) {
         crate::dialogs_weld::applied(app, &mut d, apply_again);
     }
+    if applied && let Kind::Delete(form) = &mut d.kind {
+        crate::dialogs_delete::applied(app, form);
+    }
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
@@ -10350,12 +10319,25 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
         crate::dialogs_constrain::remember(app, f, &dialog.inputs);
         return;
     }
+    // The Delete window keeps Heal, which it shares with an edited Delete Face.
+    if let Kind::Delete(form) = kind {
+        if form.what == crate::dialogs_delete::What::Faces {
+            keep_applied(app, Kind::DeleteFaces { heal: form.heal }, Default::default());
+        }
+        return;
+    }
     if !rememberable(kind) {
         return;
     }
     let extra =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
     keep_applied(app, kind.clone(), extra);
+}
+
+/// Whether the last Delete Face applied healed its gap; none when nothing is remembered.
+pub(crate) fn last_heal(app: &SolveApp) -> Option<bool> {
+    let last = app.remembered_commands.iter().filter(|_| app.preferences.remember_dialog_values);
+    last.filter_map(|entry| if let Kind::DeleteFaces { heal } = entry.kind { Some(heal) } else { None }).next()
 }
 
 /// Keep `kind` as the last applied dialog of its command, in place of the one kept before.
@@ -10533,8 +10515,8 @@ fn mode_inputs_key(kind: &Kind) -> Option<usize> {
     }
 }
 
-/// Whether Enter (and a right-click in the viewport) runs OK: not where there is no OK, a
-/// deletion's confirmation, a table that takes Enter for its cells (configurations, a study's
+/// Whether Enter (and a right-click in the viewport) runs OK: not where there is no OK, a table
+/// that takes Enter for its cells (configurations, a study's
 /// keys), or a material being edited.
 /// An Extrude that is being made (not edited) becomes a new body: the operation is New and no
 /// longer chosen for the user, and the bodies it would have joined or cut are let go.
@@ -10547,7 +10529,7 @@ fn make_new_body(d: &mut Dialog) {
 
 fn enter_applies(d: &Dialog) -> bool {
     (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some())
-        && !matches!(d.kind, Kind::Measure { .. } | Kind::ConfirmDelete { .. })
+        && !matches!(d.kind, Kind::Measure { .. })
         && !matches!(&d.kind, Kind::Motion(k) if k.wide())
         && !matches!(&d.kind, Kind::Material { editor, .. } if editor.editing())
 }
@@ -11616,7 +11598,7 @@ pub(crate) fn sels(d: &Dialog, i: usize) -> &[Sel] {
 /// it finds its faces there alone; without it, it looks through every body for each point and
 /// takes the one whose box is nearest, which in an assembly can be an enclosing part with no face
 /// there ("no face at …") and meshes every part of a large design (#4555, as Shell names it).
-fn single_body(picks: &[Sel]) -> Option<String> {
+pub(crate) fn single_body(picks: &[Sel]) -> Option<String> {
     let mut bodies = picks.iter().filter_map(|x| match x {
         Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body),
         _ => None,
@@ -11807,6 +11789,33 @@ fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     let r = run_dialog(app, d);
     app.session.unprime();
     r
+}
+
+/// Answer the open Delete window now (`ui.confirm`): delete, or leave everything. `None` when it
+/// isn't open; its refusal keeps it open.
+pub(crate) fn answer_delete(app: &mut SolveApp, accept: bool) -> Option<Result<(), String>> {
+    if app.applying.is_some() {
+        return None;
+    }
+    let mut d = app.dialog.take_if(|d| matches!(d.kind, Kind::Delete(_)))?;
+    if !accept {
+        app.dialog = Some(d);
+        cancel(app);
+        return Some(Ok(()));
+    }
+    let run = run_primed(app, &d);
+    match &run {
+        Ok(()) => {
+            if let Kind::Delete(form) = &mut d.kind {
+                crate::dialogs_delete::applied(app, form);
+            }
+        }
+        Err(why) => {
+            d.refuse(app, why.clone());
+            app.dialog = Some(d);
+        }
+    }
+    Some(run)
 }
 
 pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
@@ -14006,7 +14015,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Align { .. } => crate::dialogs_align::command(app, d)?,
         Kind::ScanAlign(form) => crate::dialogs_scan_align::command(app, d, form)?,
         Kind::Remove => {
-            need(0, "bodies")?;
+            if !d.extra.contains_key("occurrences") {
+                need(0, "bodies")?;
+            }
             let mut p = json!({});
             put_bodies_and_features(&mut p, sels(d, 0), "bodies", "body_features", None);
             ("solid.remove", p)
@@ -14762,7 +14773,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::EditParam { name, expr } => ("parameters.change", json!({"name": name, "expression": expr})),
         Kind::Rename { feature, name } => ("timeline.rename", json!({"feature": feature, "name": name})),
         Kind::RenameGroup { group, name } => ("timeline.rename_group", json!({"group": group, "name": name})),
-        Kind::ConfirmDelete { features, groups, .. } => ("timeline.delete", crate::timeline::delete_params(features, groups)),
+        Kind::Delete(form) => crate::dialogs_delete::command(app, form, sels(d, 0))?,
         Kind::SketchIntersect { projection_link, construction, .. } => {
             need(0, "geometry or bodies")?;
             let refs = sels(d, 0)
@@ -18914,10 +18925,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Remove { bodies, body_features } => {
+        FeatureKind::Remove { bodies, body_features, occurrences } => {
             let mut d = start("solid.remove")?;
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_and_feature_sels(bodies, body_features);
+            }
+            // Its components aren't picked in the window: they stay as they are.
+            if !occurrences.is_empty() {
+                d.extra.insert("occurrences".into(), json!(occurrences));
             }
             d
         }

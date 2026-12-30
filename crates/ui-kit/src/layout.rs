@@ -53,6 +53,16 @@ pub fn fitted_form<R>(ui: &mut Ui, labels: &[&str], add: impl FnOnce(&mut Ui) ->
     settings_form(ui, (widest + t.space_4).max(t.form_label_width), add)
 }
 
+/// Make the form's label column wide enough for every one of `labels` before its rows are drawn,
+/// so a row that changes its label among them doesn't move the controls beside it.
+/// Tokens: `form_label_width, font_label, space_4`.
+pub fn reserve_labels(ui: &Ui, labels: &[&str]) {
+    let widest = labels.iter().max_by(|a, b| label_width(ui, a).total_cmp(&label_width(ui, b)));
+    if let Some(label) = widest {
+        label_column(ui, label, dimension(ui.available_width()));
+    }
+}
+
 /// Mark a form without global state: children inherit this tag through their UI stack.
 /// Inherited form styling and label-column identity. Tokens: `space_4/8, form_gap_y, control_height, font_label, accent, selected_bg, dialog_rule, control_fill/border/radius, text`.
 #[inline]

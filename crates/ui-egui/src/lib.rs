@@ -72,6 +72,8 @@ pub mod crash_ui;
 pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
+#[cfg(test)]
+mod delete_or_remove_tests;
 pub mod design_properties;
 pub mod design_report;
 pub mod design_tab_prefs;
@@ -88,6 +90,7 @@ pub mod dialogs_cell_grid;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
+mod dialogs_delete;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
@@ -4069,8 +4072,8 @@ impl SolveApp {
             return;
         }
         // Modify ▸ Delete deletes what is selected, as the Delete key does (#9079). With nothing
-        // selected it opens Delete in its Bodies mode, beside Faces (#22513), or with no body to
-        // pick says what to pick instead of running with no features.
+        // selected it opens the Delete window on bodies (#22513), or with no body to pick says
+        // what to pick instead of running with no features.
         if id == "timeline.delete" {
             if delete::nothing_to_delete(self) && self.tree.picked_timeline_groups.is_empty() {
                 if self.session.active_sketch.is_none()
@@ -4948,7 +4951,8 @@ impl SolveApp {
             parts_gallery::open(self);
             return;
         }
-        let dialog = dialogs::Dialog::for_command(self, id);
+        // Delete is one window for all it deletes, whichever command it was started by.
+        let dialog = dialogs_delete::start(self, id).or_else(|| dialogs::Dialog::for_command(self, id));
         // The gallery's choice is spent opening the dialog; the next one starts there again.
         self.parts_pick = None;
         if let Some(mut d) = dialog {

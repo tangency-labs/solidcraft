@@ -119,9 +119,21 @@ impl Binding<'_> {
     }
 
     fn choice<'a>(&mut self, label: &str, v: &mut usize, labels: impl Iterator<Item = &'a str>) -> NodeKind {
+        self.choice_except(label, v, labels, &[])
+    }
+
+    /// [`Self::choice`] with the reason each option can't be chosen now, in the order of `labels`
+    /// (empty when all can): such an option is listed as unavailable, and a write of it is invalid.
+    fn choice_except<'a>(&mut self, label: &str, v: &mut usize, labels: impl Iterator<Item = &'a str>, refused: &[Option<&str>]) -> NodeKind {
+        let why = |i: usize| refused.get(i).copied().flatten();
         let options: Vec<_> = labels
             .enumerate()
-            .map(|(i, s)| ChoiceOption { id: i.to_string(), label: text(s), icon: None, availability: Availability::Enabled })
+            .map(|(i, s)| ChoiceOption {
+                id: i.to_string(),
+                label: text(s),
+                icon: None,
+                availability: why(i).map_or(Availability::Enabled, |why| Availability::Disabled(text(why))),
+            })
             .collect();
         let current = options.get(*v).map(|o| o.id.clone()).into_iter().collect();
         let count = options.len();
@@ -129,7 +141,7 @@ impl Binding<'_> {
             let Data::Choice(ids) = next else { return false };
             let [id] = ids.as_slice() else { return false };
             let Ok(i) = id.parse::<usize>() else { return false };
-            if i >= count || i.to_string() != *id {
+            if i >= count || i.to_string() != *id || why(i).is_some() {
                 return false;
             }
             *v = i;
@@ -220,8 +232,8 @@ impl Panel {
                 **value = index == 1;
                 kind
             }
-            E::Choice { label, selected, options, picked, .. } => {
-                let kind = b.choice(label, selected, options.iter().copied());
+            E::Choice { label, selected, options, refused, picked, .. } => {
+                let kind = b.choice_except(label, selected, options.iter().copied(), refused);
                 if before != self.phase
                     && let Some(flag) = picked.take()
                 {
@@ -317,6 +329,10 @@ impl Panel {
                 | A::Catalog { label, current: s, .. },
             )
             | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: Text::User((*s).to_owned()) },
+            E::Accessory(A::Named { caption, items, .. }) => {
+                let names: Vec<&str> = items.iter().map(|(_, name)| name.as_str()).collect();
+                NodeKind::Readout { label: text(caption), value: Text::User(names.join(", ")) }
+            }
             E::Accessory(A::GeometryPick(p, ..)) => deferred(p.label),
             E::Accessory(
                 A::ImageChoice { label, .. }

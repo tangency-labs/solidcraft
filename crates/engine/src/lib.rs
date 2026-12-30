@@ -10678,6 +10678,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,
+        removed_stand: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,

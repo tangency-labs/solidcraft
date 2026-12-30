@@ -1395,28 +1395,30 @@ fn delete_key_handles_every_kind_and_asks_about_dependents() {
     let sk = app.session.doc.features.iter().find(|f| f.name == "Base").unwrap().id;
     app.run("select.set", json!({"items": [Sel::Feature { id: sk }]})).unwrap();
     crate::delete::delete_selection(&mut app);
-    let pending = app.menu.confirm.clone().expect("asks first");
-    assert!(pending.report["deleted"].as_array().unwrap().len() > 1);
-    assert!(crate::delete::confirm(&mut app, false));
+    let pending = crate::dialogs_delete::pending(&app).expect("asks first");
+    assert!(!pending["deleted"].as_array().unwrap().is_empty());
+    assert_eq!(crate::delete::confirm(&mut app, false), Ok(true));
     assert_eq!(app.session.doc.features.len(), n, "cancel keeps everything");
     crate::delete::delete_selection(&mut app);
-    crate::delete::confirm(&mut app, true);
+    assert_eq!(crate::delete::confirm(&mut app, true), Ok(true));
     assert!(app.session.doc.features.len() < n);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.doc.features.len(), n);
-    // A face its neighbours can't close (a side of the plate): refused, nothing changes.
+    // A face its neighbours can't close (a side of the plate): the window opens on it, nothing changes.
     let body = &app.session.model.state().bodies[0];
     let face = body.body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.x < -0.99)).unwrap();
     let b0 = body.name.clone();
     app.run("select.set", json!({"items": [{"type": "face", "body": b0, "index": face.index, "point": face.centroid}]})).unwrap();
     crate::delete::delete_selection(&mut app);
-    assert!(app.status.as_ref().is_some_and(|s| s.0.contains("Delete Face")), "{:?}", app.status);
+    let on_faces =
+        |d: &crate::dialogs::Dialog| matches!(&d.kind, crate::dialogs::Kind::Delete(form) if form.what == crate::dialogs_delete::What::Faces);
+    assert!(app.dialog.as_ref().is_some_and(on_faces), "{:?}", app.status);
     assert_eq!(app.session.doc.features.len(), n);
 }
 
 /// #9079: Modify ▸ Delete with nothing selected says what to pick, not the command's parameter
 /// error, and changes nothing; with something selected it deletes it, as the Delete key does.
-/// With a body to pick it opens Delete in its Bodies mode instead, Faces beside it (#22513).
+/// With a body to pick it opens the Delete window on bodies instead, faces beside them (#22513).
 #[test]
 fn modify_delete_with_nothing_selected_asks_for_a_pick() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1433,7 +1435,9 @@ fn modify_delete_with_nothing_selected_asks_for_a_pick() {
     app.run("select.clear", json!({})).unwrap();
     let n = app.session.doc.features.len();
     app.start("timeline.delete");
-    assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Remove)), "Delete opens in its Bodies mode");
+    let on_bodies =
+        |d: &crate::dialogs::Dialog| matches!(&d.kind, crate::dialogs::Kind::Delete(form) if form.what == crate::dialogs_delete::What::Bodies);
+    assert!(app.dialog.as_ref().is_some_and(on_bodies), "Delete opens on bodies");
     assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
     app.dialog = None;
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Plane1"}]})).unwrap();
@@ -1655,13 +1659,13 @@ fn browser_feature_menu_confirms_dependent_changes_before_deleting() {
     let saved = app.session.doc.to_json();
     let undo = app.session.undo.len();
     act(&mut app, &Target::Feature { id: target }, "Delete");
-    assert!(app.menu.confirm.is_some(), "later features depend on the plate's extrusion");
+    assert!(crate::dialogs_delete::pending(&app).is_some(), "later features depend on the plate's extrusion");
     assert_eq!(app.session.doc.to_json(), saved);
     assert_eq!(app.session.undo.len(), undo);
-    assert!(crate::delete::confirm(&mut app, false));
+    assert_eq!(crate::delete::confirm(&mut app, false), Ok(true));
     assert_eq!(app.session.doc.to_json(), saved);
     act(&mut app, &Target::Feature { id: target }, "Delete");
-    assert!(crate::delete::confirm(&mut app, true));
+    assert_eq!(crate::delete::confirm(&mut app, true), Ok(true));
     assert!(app.session.doc.feature(target).is_none());
     assert_eq!(app.session.undo.len(), undo + 1);
     app.run("edit.undo", json!({})).unwrap();
@@ -1685,10 +1689,10 @@ fn mixed_delete_confirms_before_removing_unselected_sketch_geometry() {
     let pending = app.menu.confirm.as_ref().expect("asks before deleting the rest of the sketch");
     assert_eq!(pending.report["deleted"], json!(["Marked sketch"]));
     assert_eq!(app.session.doc.to_json(), saved);
-    assert!(crate::delete::confirm(&mut app, false));
+    assert_eq!(crate::delete::confirm(&mut app, false), Ok(true));
     assert_eq!(app.session.doc.to_json(), saved);
     crate::delete::request(&mut app, params);
-    assert!(crate::delete::confirm(&mut app, true));
+    assert_eq!(crate::delete::confirm(&mut app, true), Ok(true));
     assert!(app.session.doc.feature(sketch).is_none());
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.doc.to_json(), saved);
@@ -1715,15 +1719,15 @@ fn menu_delete_items_use_the_same_path() {
     let created = app.run("component.from_bodies", json!({"bodies": [b]})).unwrap();
     let c = app.session.doc.components[0].id;
     let transfer = created["components"][0]["feature"].as_u64().unwrap();
-    let transfer_name = app.session.doc.feature(transfer).unwrap().name.clone();
     let saved = app.session.doc.to_json();
+    // The step that moved the body into the component is the component's own: nothing else goes and
+    // nothing fails, so the delete runs at once, and one undo brings both back.
     act(&mut app, &Target::Component { id: c }, "Delete");
-    let confirmation = app.menu.confirm.as_ref().expect("recorded transfer history needs confirmation");
-    assert!(confirmation.report["deleted"].as_array().unwrap().iter().any(|name| name.as_str() == Some(transfer_name.as_str())));
-    assert!(crate::delete::confirm(&mut app, false));
-    assert_eq!(app.session.doc.to_json(), saved, "cancel keeps component and transfer history");
+    assert!(crate::dialogs_delete::pending(&app).is_none() && app.menu.confirm.is_none());
+    assert!(app.session.doc.components.is_empty());
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), saved, "undo brings back the component and its transfer");
     act(&mut app, &Target::Component { id: c }, "Delete");
-    assert!(crate::delete::confirm(&mut app, true));
     assert!(app.session.doc.components.is_empty());
     assert!(app.session.doc.feature(transfer).is_none());
     let restored = app.session.world_state().unwrap();
@@ -1741,7 +1745,7 @@ fn menu_delete_items_use_the_same_path() {
     // A sketch from the browser: asks, since its features go too.
     let id = app.session.doc.features.iter().find(|f| f.name == "Base").unwrap().id;
     act(&mut app, &Target::Sketch { id }, "Delete");
-    assert!(app.menu.confirm.is_some());
+    assert!(crate::dialogs_delete::pending(&app).is_some());
 }
 
 #[test]
@@ -3408,9 +3412,7 @@ fn delete_from_menu(h: &mut crate::scenario::Harness, row: &Target) {
     assert!(item.enabled, "Delete on {row:?}");
     context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
     for _ in 0..40 {
-        if h.app.menu.confirm.is_some() {
-            crate::delete::confirm(&mut h.app, true);
-        }
+        crate::delete::confirm(&mut h.app, true).unwrap();
         h.frames(1);
     }
 }

@@ -2401,8 +2401,8 @@ mod tests {
         assert!(h.app.session.doc.canvases[0].anchor.is_none());
     }
 
-    /// Deleting a sketch an image follows asks first and names the image, from the Features list and
-    /// from the selection (#24348). A sketch no image follows goes at once.
+    /// Deleting a sketch an image follows opens the Delete window, which names the image, from the
+    /// Features list and from the selection (#24348). A sketch no image follows goes at once.
     #[test]
     fn deleting_a_sketch_a_canvas_follows_asks_first() {
         let mut h = crate::scenario::Harness::new();
@@ -2415,20 +2415,21 @@ mod tests {
         let kept = |h: &crate::scenario::Harness| h.app.session.doc.feature(sketch).is_some();
 
         crate::timeline::delete_features(&mut h.app, vec![sketch]);
-        h.frames(3);
-        let Some(crate::dialogs::Kind::ConfirmDelete { with, fail, canvases, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else {
-            panic!("the Features list asks before it deletes the sketch");
+        h.frames_after_preview(4);
+        let listed = |h: &crate::scenario::Harness| {
+            crate::dialogs_delete::pending(&h.app).map(|p| (p["deleted"].clone(), p["would_fail"].clone(), p["lost_canvases"].clone()))
         };
-        assert_eq!((with.len(), fail.len(), canvases.as_slice()), (0, 0, &[name.clone()][..]));
-        assert!(crate::scenario::rect_of("dialog:report:lost_canvases").is_some(), "the card names the image");
+        assert_eq!(listed(&h), Some((json!([]), json!([]), json!([name]))), "the Features list asks before it deletes the sketch");
+        assert!(crate::scenario::rect_of(&format!("dialog:named:lost_canvases:{name}")).is_some(), "the window names the image");
+        assert!(crate::scenario::rect_of("dialog:delete:with_failing").is_none(), "nothing fails, so there is nothing to delete too");
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.frames(2);
         assert!(kept(&h) && h.app.dialog.is_none(), "Cancel keeps the sketch");
 
         crate::delete::request(&mut h.app, json!({ "items": [{ "type": "feature", "id": sketch }] }));
-        h.frames(3);
-        assert_eq!(h.app.menu.confirm.as_ref().map(|p| p.report["lost_canvases"].clone()), Some(json!([name])));
-        assert!(crate::delete::confirm(&mut h.app, true));
+        h.frames_after_preview(4);
+        assert_eq!(listed(&h).map(|l| l.2), Some(json!([name])));
+        assert_eq!(crate::delete::confirm(&mut h.app, true), Ok(true));
         assert!(!kept(&h), "Delete takes the sketch");
         assert_eq!(h.app.session.doc.canvases.len(), 1, "the image stays");
 

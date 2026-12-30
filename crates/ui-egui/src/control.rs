@@ -1966,12 +1966,17 @@ fn ui_triad(app: &SolveApp) -> Outcome {
     ok(json!(crate::sketch3d::handle_points(app, &proj).into_iter().map(|(n, p)| json!({"handle": n, "x": p.x, "y": p.y})).collect::<Vec<_>>()))
 }
 
-/// `ui.confirm {accept?}`: the Delete confirmation.
+/// `ui.confirm {accept?}`: the Delete window or confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
     let Some(a) = q.accept else {
-        return ok(json!({"pending": app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone())}));
+        let card = app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone());
+        return ok(json!({"pending": card.or_else(|| crate::dialogs_delete::pending(app))}));
     };
-    if crate::delete::confirm(app, a) { ok(json!({"accepted": a})) } else { err("nothing is waiting for a confirmation") }
+    match crate::delete::confirm(app, a) {
+        Ok(true) => ok(json!({"accepted": a})),
+        Ok(false) => err("nothing is waiting for a confirmation"),
+        Err(why) => err(why),
+    }
 }
 
 /// `ui.shortcut {command, key?, slot?, replace?}`: a command's keys, or bind one.

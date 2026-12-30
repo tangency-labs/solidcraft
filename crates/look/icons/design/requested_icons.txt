@@ -177,6 +177,7 @@ extend	false
 extrude	false
 extrude_cut	false
 eye	false
+face	false
 fastener	false
 favorite_look	false
 feature_group	false

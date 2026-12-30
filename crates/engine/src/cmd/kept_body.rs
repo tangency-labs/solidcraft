@@ -361,7 +361,7 @@ impl Session {
         let mut lists: Vec<(u64, Vec<BodyName>)> = Vec::new();
         for k in kept_as_saved(&self.doc) {
             let (Some(remove), Some(seen)) = (k.remove, self.kept_watch.hidden.get(&k.base)) else { continue };
-            let Some(FeatureKind::Remove { bodies: listed, body_features }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
+            let Some(FeatureKind::Remove { bodies: listed, body_features, .. }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
             if !body_features.is_empty() || self.model.result(remove).is_none_or(|r| r.skipped || r.stale) {
                 continue;
             }

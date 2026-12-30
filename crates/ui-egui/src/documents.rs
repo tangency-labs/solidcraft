@@ -10326,7 +10326,10 @@ mod tests {
         switch(&mut h.app, 0);
         let first = h.app.session.doc.features.len();
         let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Base").unwrap().id;
-        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Feature { id: sketch }]})).unwrap();
+        // A sketch and a body together: picks of two kinds are confirmed on the card.
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        let picks = json!({"items": [solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Body { name: body }]});
+        h.app.run("select.set", picks).unwrap();
         crate::delete::delete_selection(&mut h.app);
         h.frames(2);
         assert!(h.app.menu.confirm.is_some(), "asks first");

@@ -4552,7 +4552,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     }
     let mut preview = match s.preview_visible_world(cmds) {
         Ok(preview) => preview,
-        Err(error) => return Some(Err(error.to_string())),
+        Err(error) => return Some(crate::preview::delete_refused(s, &error, colors).ok_or_else(|| error.to_string())),
     };
     let stopped = cmds
         .iter()
