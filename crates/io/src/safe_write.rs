@@ -2561,6 +2561,56 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// A design left empty, zeroed or cut short (a power cut, a network drive that lost it) never
+    /// replaces a whole backup, however the drive lets a save go through: that may be the only
+    /// good version left. The save after it refreshes the backup again.
+    #[test]
+    fn a_damaged_design_never_replaces_its_whole_backup() {
+        let whole = |text: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("document.json", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        let good = whole("the last good version");
+        let cut = good[..good.len() / 2].to_vec();
+        for (links_refused, delete_refused) in [(false, false), (true, false), (false, true)] {
+            for (what, damaged) in [("empty", Vec::new()), ("zeroed", vec![0; good.len()]), ("cut", cut.clone())] {
+                let what = format!("{what}, links refused {links_refused}, deleting refused {delete_refused}");
+                let d = fresh_dir("damaged-design");
+                let p = d.join("plate.sc");
+                fs::write(&p, &damaged).unwrap();
+                fs::write(backup_path(&p), &good).unwrap();
+                LINKS_REFUSED.with(|r| r.set(links_refused));
+                DELETE_REFUSED.with(|r| r.set(delete_refused));
+                let saved = whole("saved over it");
+                write_atomic(&p, &saved, true).unwrap();
+                let first = (fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap());
+                write_atomic(&p, b"{\"saved\": \"again\"}", true).unwrap();
+                let second = fs::read(backup_path(&p)).unwrap();
+                LINKS_REFUSED.with(|r| r.set(false));
+                DELETE_REFUSED.with(|r| r.set(false));
+                assert!(first.0 == saved, "{what}: the design is saved");
+                assert!(first.1 == good, "{what}: the backup stays");
+                assert!(second == saved, "{what}: the next save refreshes the backup");
+                assert!(stale_temps(&p).is_empty(), "{what}");
+                fs::remove_dir_all(d).unwrap();
+            }
+        }
+    }
+
+    /// A damaged backup is worth no more than the damaged design, and is replaced as before.
+    #[test]
+    fn a_damaged_backup_is_replaced() {
+        let d = fresh_dir("damaged-backup");
+        let p = d.join("plate.sc");
+        fs::write(&p, b"PK\x03\x04 cut short").unwrap();
+        fs::write(backup_path(&p), b"").unwrap();
+        write_atomic(&p, b"new", true).unwrap();
+        assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"new".to_vec(), b"PK\x03\x04 cut short".to_vec()));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// While a file is written in place it starts with the mark of a torn one, so a crash at any
     /// point of the write leaves a file the next save knows as torn.
     #[test]
