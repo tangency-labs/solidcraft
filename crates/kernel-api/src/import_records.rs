@@ -26,6 +26,25 @@ pub const MAX_BODIES: usize = 100_000;
 /// used twice at every level would otherwise grow exponentially).
 pub const MAX_VISITS: usize = 100_000;
 
+/// How STEP text is read. A new import reads it as [`StepReadMode::default`]; an import saved by an
+/// older version keeps the reading it was made with, so the steps after it rebuild unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepReadMode {
+    /// Closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed surface bodies, rather than
+    /// solids as before #35269.
+    pub closed_surface_models: bool,
+    /// Geometry reads a unit's conversion factor written as a complex instance from the record that
+    /// holds its value, rather than from its first record as before #33773, when an inch written so
+    /// came in as 1 mm.
+    pub complex_unit_factors: bool,
+}
+
+impl Default for StepReadMode {
+    fn default() -> Self {
+        Self { closed_surface_models: true, complex_unit_factors: true }
+    }
+}
+
 /// Hash, serialised byte length and SHA-256 digest of [`ImportRecords`], computed once by the
 /// kernel ([`ImportRecords::digest_with`]).
 #[derive(Clone, Debug)]

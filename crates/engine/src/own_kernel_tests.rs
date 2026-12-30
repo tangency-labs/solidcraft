@@ -1,0 +1,95 @@
+//! A design that runs on a kernel of its own (`Document::runs_on`), here the probe, which makes boxes
+//! and little else: no body of solidcore's enters it without a word.
+
+use serde_json::{Value, json};
+use solidcraft_doc::kernel_stamp::RunsOn;
+use solidcraft_kernel::held_kernel::WorkKernel;
+
+use crate::Session;
+
+/// An empty design on the probe.
+fn on_the_probe() -> Session {
+    let mut s = Session::default();
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(probe);
+    s
+}
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// The design's exact bodies that the probe does not hold.
+fn not_the_probes(s: &Session) -> Vec<String> {
+    let state = s.model.state();
+    let held = |b: &solidcraft_kernel::Body| b.held_body().is_some_and(|h| h.backend().0 == solidcraft_kernel_probe::NAME);
+    state.bodies.iter().filter(|b| !b.body.is_mesh() && !held(&b.body)).map(|b| b.name.clone()).collect()
+}
+
+/// `id` is refused on the design's own kernel, in words that hold `why`, and leaves no body of
+/// another kernel behind.
+fn refused(s: &mut Session, id: &str, params: Value, why: &str) {
+    let error = s.execute(id, &params).err().map(|e| e.to_string()).unwrap_or_default();
+    assert_eq!(not_the_probes(s), Vec::<String>::new(), "{id}: {error}");
+    assert!(error.contains("probe") && error.contains(why), "{id}: {error}");
+}
+
+fn a_block() -> Value {
+    json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})
+}
+
+/// The probe does not mirror: the image is refused, not made from the record by solidcore.
+#[test]
+fn a_mirror_image_stays_with_the_designs_kernel() {
+    let mut s = on_the_probe();
+    run(&mut s, "solid.box", a_block());
+    refused(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ"}), "transform");
+}
+
+/// A STEP file is read by solidcore, whichever kernel is asked: its body does not enter.
+#[test]
+fn a_step_files_body_does_not_enter_as_solidcores() {
+    let path = std::env::temp_dir().join(format!("solidcraft-own-kernel-{}.step", std::process::id()));
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    let state = from.model.state();
+    std::fs::write(&path, solidcraft_kernel::step_export(&[&state.bodies[0].body], "box").unwrap()).unwrap();
+    refused(&mut on_the_probe(), "file.insert_step", json!({"path": path.to_string_lossy()}), "solidcore's");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Triangles are no kernel's, so a mesh comes in; the exact body Convert Mesh makes of it is
+/// solidcore's, and does not.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_does_not_enter_as_solidcores() {
+    let path = std::env::temp_dir().join(format!("solidcraft-own-kernel-{}.stl", std::process::id()));
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = on_the_probe();
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let mesh = s.model.state().bodies[0].name.clone();
+    refused(&mut s, "mesh.convert", json!({"body": mesh}), "solidcore's");
+}
+
+/// The sheet of a picked cut face is made on the design's own kernel, also when the window asks for
+/// it past a command, as here: solidcore's sheet does not stand in for it. The block is 10 x 20 x
+/// 30, cut at half its height.
+#[test]
+fn a_cut_faces_sheet_is_made_on_the_designs_kernel() {
+    let sheet = |runs_on: RunsOn| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", a_block());
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 15}));
+        let bounds = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let middle = (bounds.min + bounds.max) * 0.5;
+        std::sync::Arc::make_mut(&mut s.doc).runs_on = runs_on;
+        let face = s.cut_face_work(&crate::Sel::CutFace { body: "Block".into(), plane: 1, point: middle }).unwrap().run();
+        face.map(|face| face.sheet_ready().unwrap().body.face_count())
+    };
+    assert_eq!(sheet(RunsOn::default()), Ok(1));
+    let refused = sheet(on_the_probe().doc.runs_on.clone()).unwrap_err();
+    assert!(refused.contains("probe"), "{refused}");
+}

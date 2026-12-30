@@ -249,6 +249,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies.push(ImportedBody {
             source_item: source as u64,
             face_origin: part.face_origin.clone(),
+            face_numbers: None,
             name: r.name.clone(),
             common_face_name: None,
             body,
@@ -287,6 +288,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies,
         warnings,
         report,
+        step_tasks: Vec::new(),
         representations: Vec::new(),
         schema: String::new(),
         system: records.system.clone(),
@@ -449,6 +451,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
             face_origin,
+            face_numbers: None,
             name: entry.name.clone(),
             common_face_name: None,
             body,
@@ -484,6 +487,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         bodies: imported_bodies,
         warnings: imp_warnings,
         report,
+        step_tasks: Vec::new(),
         representations: Vec::new(),
         schema: String::new(),
         system: String::new(),
@@ -730,7 +734,15 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
         None => body,
     };
     let sheet = sheet || body.is_surface();
-    Ok(Part { body, closed: !sheet, file_faces: r.face_origin.len(), face_origin: r.face_origin.clone(), refused: None, split_edges: 0 })
+    Ok(Part {
+        body,
+        closed: !sheet,
+        file_faces: r.face_origin.len(),
+        face_origin: r.face_origin.clone(),
+        face_numbers: None,
+        refused: None,
+        split_edges: 0,
+    })
 }
 
 /// The lines `body`'s faces were split along on purpose (Split Face), as a record keeps them
@@ -791,7 +803,7 @@ fn mesh_part(mesh: &RecordMesh) -> std::result::Result<Part, String> {
     }
     let body = crate::mesh_body(&positions, &mesh.triangles).map_err(|e| e.to_string())?;
     let closed = body.is_closed_mesh();
-    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 })
+    Ok(Part { body, closed, file_faces: 0, face_origin: Vec::new(), face_numbers: None, refused: None, split_edges: 0 })
 }
 
 /// The part of body `k`, a copy of body `j`: `j`'s, which must be an earlier original that
