@@ -1263,6 +1263,57 @@ fn a_root_rib_stops_at_a_moved_part_that_does_not_take_part() {
     assert!((body_volume(&s, "Cap block") - BLOCK).abs() < 1e-6, "{}", body_volume(&s, "Cap block"));
 }
 
+/// #44880: a separate rib or web made with the root active, of a sketch in a part that was turned
+/// and moved, stands where the sketch is shown, follows the part when it moves on, and so do a
+/// pattern's copies. So does a joined rib with no body to join.
+#[test]
+fn a_root_rib_of_a_moved_part_s_sketch_stands_where_the_sketch_is() {
+    let boxes = |s: &Session| {
+        let world = s.world_state().unwrap();
+        let mut boxes: Vec<_> = world.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min, b.max)).collect();
+        boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        boxes
+    };
+    let same = |got: &[(Vec3, Vec3)], by_hand: &[(Vec3, Vec3)]| {
+        got.len() == by_hand.len() && got.iter().zip(by_hand).all(|(g, h)| (g.0 - h.0).len() < 1e-6 && (g.1 - h.1).len() < 1e-6)
+    };
+    // Drawn, a rib is x 10.5 to 13.5, y 7 to 37, z 0 to 8, and a web x 4 to 12, y 7 to 37, z -1.5
+    // to 1.5. A quarter turn about Z takes (x, y) to (-y, x); then 30, -5, 21 along.
+    let rib = (Vec3::new(-7.0, 5.5, 21.0), Vec3::new(23.0, 8.5, 29.0));
+    let web = (Vec3::new(-7.0, -1.0, 19.5), Vec3::new(23.0, 7.0, 22.5));
+    for (command, extra, first) in [
+        ("solid.rib", json!({"direction": "normal", "operation": "new"}), rib),
+        ("solid.rib", json!({"direction": "normal", "operation": "join"}), rib),
+        ("solid.web", json!({"operation": "new"}), web),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+        run(&mut s, "sketch.line", json!({"points": [[12, 7], [12, 37]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Holder:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [30, -5, 21]}));
+        let mut wall = json!({"sketch": "Wall", "curves": ["l1"], "thickness": 3, "depth": 8, "name": "R"});
+        for (key, value) in extra.as_object().unwrap() {
+            wall[key.as_str()] = value.clone();
+        }
+        run(&mut s, command, wall);
+        assert!(same(&boxes(&s), &[first]), "{command} {extra}: {:?}", boxes(&s));
+        if extra["operation"] == "join" {
+            continue;
+        }
+        let along = |(a, b): (Vec3, Vec3), v: Vec3| (a + v, b + v);
+        let aside = Vec3::new(50.0, 0.0, 0.0);
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["R"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
+        assert!(same(&boxes(&s), &[first, along(first, aside)]), "{command}: {:?}", boxes(&s));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Holder:1", "translate": [0, 0, 4]}));
+        let up = along(first, Vec3::new(0.0, 0.0, 4.0));
+        assert!(same(&boxes(&s), &[up, along(up, aside)]), "{command}, moved on: {:?}", boxes(&s));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(same(&boxes(&reopened), &[up, along(up, aside)]), "{command}, opened again: {:?}", boxes(&reopened));
+    }
+}
+
 /// #6000: in a turned component, a named plane ("XY") is the component's own; an explicit
 /// `{origin, x_dir, y_dir}` is world unless `frame: "component"` says otherwise. The reply says
 /// which, with a note when the two differ.
