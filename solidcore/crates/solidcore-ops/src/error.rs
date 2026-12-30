@@ -278,6 +278,13 @@ pub enum Error {
         /// A corner of the boss.
         at: Option<[f64; 3]>,
     },
+    /// A round of an inside corner's edge whose end runs down onto two flats, one at each wall's
+    /// foot, that an opening in a wall or a flat there keeps from ending on both: it would be
+    /// short. Made before the opening, it is whole, and the refusal says so.
+    OpeningAtRoundEnd {
+        /// The middle of the edge.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -1022,6 +1029,7 @@ impl Error {
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
             Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
+            Error::OpeningAtRoundEnd { .. } => "OpeningAtRoundEnd",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -1156,6 +1164,7 @@ impl Error {
             | Error::Unsupported(..)
             | Error::SectionOpen { .. }
             | Error::CornerUnsupported { .. }
+            | Error::OpeningAtRoundEnd { .. }
             | Error::Dome(DomeRefusal::ReverseNotSupported)
             | Error::TurnRefused { room: false, .. }
             | Error::CornerRefused { .. }
@@ -2577,6 +2586,9 @@ impl std::fmt::Display for Error {
                 }
                 write!(f, "; use a smaller distance, or add the boss after the chamfer")
             }
+            Error::OpeningAtRoundEnd { at } => {
+                write!(f, "not supported yet: {}", OpeningAtEnd(*at))
+            }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
                 if let Some([x, y, z]) = at {
@@ -2881,6 +2893,39 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Where an opening keeps the round of the edge whose middle is the point from its end on two
+/// flats, and the way round it: what [`Error::OpeningAtRoundEnd`] says, and a round's failure
+/// says after the kernel's statement of it where its trim ran on into such an opening.
+pub(crate) struct OpeningAtEnd(pub(crate) Option<[f64; 3]>);
+
+impl std::fmt::Display for OpeningAtEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "an opening in a wall lies where the fillet runs down onto the faces at its end"
+        )?;
+        if let Some(at) = self.0 {
+            let [x, y, z] = at.map(Thousandth);
+            write!(f, ", at the edge at ({x}, {y}, {z})")?;
+        }
+        write!(f, "; make the fillet first, then cut the opening")
+    }
+}
+
+/// A coordinate in an error's words: three decimals, and no sign where that reads as zero, so
+/// `-1e-17` reads `0.000`, not `-0.000`.
+struct Thousandth(f64);
+
+impl std::fmt::Display for Thousandth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = format!("{:.3}", self.0);
+        match s.strip_prefix('-') {
+            Some(zero) if zero.bytes().all(|b| b == b'0' || b == b'.') => f.write_str(zero),
+            _ => f.write_str(&s),
+        }
+    }
+}
 
 /// A length in an error's words: six decimals (a tenth of the kernel's tolerance), trailing
 /// zeros dropped, so `12.5 - 4e-5` reads `12.49996`, not `12.499960000000001`.
@@ -4287,6 +4332,7 @@ mod remedy_tests {
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
             (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
+            (Error::OpeningAtRoundEnd { at: Some(p) }, UNSUPPORTED),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (

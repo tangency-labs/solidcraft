@@ -1180,9 +1180,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   to end at a corner in one pick (a funnel's sloping edge and its outlet's, #43921) are rounded in
   turns, and each turn does the same; a turn whose piece cannot be joined on is refused. Constant
   rounds of an edge between two planes only. A round is refused where a hole in a wall or a flat
-  comes into the piece and what is missing of it lies against solid wall beside the hole; an
-  opening that breaks out over a face's own outline, or takes all that is missing, keeps the End as
-  it is, and so do flats whose line does not run up into the part (an end under an overhang,
+  comes into the piece and what is missing of it lies against solid wall beside the hole, naming
+  the edge and saying to make the round before the hole. A round whose trim runs on into a hole in
+  a wall or a flat where it runs down onto them (its section over the heights the two flats lie at
+  under it, `openings_at_ends`) fails as it did, and its failure says the same after the kernel's
+  statement. An opening that breaks out over a face's own outline, or takes all that is missing,
+  keeps the End as it is, and so do flats whose line does not run up into the part (an end under
+  an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
   `solidcore-ops/tests/blend.rs`).
 

@@ -5321,16 +5321,16 @@ fn blend_impl_tried(
     // (not upstream, #41764) constant rounds of an inside corner's edge that ends on two flats,
     // one at each wall's foot: what each round lacks between the flat it is made to end on and
     // the other, planned and joined on the same way ([`fill_to_mitre`])
-    let to_mitres = if kind == Blend::Round
+    let ends_on_flats = kind == Blend::Round
         && corners == Corners::Filled
         && setbacks.is_empty()
-        && !any_swept(options.turn, edge_turns)
-    {
+        && !any_swept(options.turn, edge_turns);
+    let to_mitres = if ends_on_flats {
         fill_to_mitre::plan(body, order, edges, sizes, &[])?
     } else {
         None
     };
-    let given = body;
+    let (given, given_order) = (body, order);
     let (body, order) = match (&past_flats, &to_mitres) {
         (Some(planned), _) => (&planned.body, planned.order.as_ref()),
         (None, Some(planned)) => (&planned.body, planned.order.as_ref()),
@@ -5618,6 +5618,18 @@ fn blend_impl_tried(
             return Ok(blended);
         }
     }
+    // (not upstream, tangency-labs/solidcraft#44963) such a round whose trim ran on into an opening
+    // where it runs down onto the two flats: its failure says so, with the edge and the way round
+    let made = match made {
+        Err(failed) if ends_on_flats => Err(fill_to_mitre::leaked_at_opening(
+            given,
+            given_order,
+            edges,
+            sizes,
+            failed,
+        )?),
+        made => made,
+    };
     // (not upstream, tangency-labs/solidcraft#38459) rounds of one chord length that the kernel
     // fails to build, where they are a rolling ball's: the ball's
     let made = match made {

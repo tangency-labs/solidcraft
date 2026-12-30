@@ -5174,6 +5174,100 @@ fn an_inside_corner_s_round_ends_on_both_chamfers_beside_a_duct_past_its_contact
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
 
+/// The L with the foot of the wall `x = 0` alone chamfered, 0.8 up and along, and where `high`
+/// says, a duct of 0.4 x 0.4 through that wall at `y` from 1.5 to 1.9, `high` in `z`.
+fn ell_with_one_foot_chamfer(high: Option<[f64; 2]>) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let block = make_box([-10.0, -10.0, 0.0], [40.0, 40.0, 12.0]).unwrap();
+    let inside = make_box([0.0, 0.0, -1.0], [31.0, 31.0, 14.0]).unwrap();
+    let b = boolean(block, inside, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = [edge_at(&b, [0.0, 15.0, 0.0])];
+    blend(&b, Blend::Chamfer, &e, &[0.8], &[], Corners::Filled).unwrap();
+    let Some([low, top]) = high else {
+        return b;
+    };
+    let duct = make_box([-11.0, 1.5, low], [12.0, 0.4, top - low]).unwrap();
+    boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// SolidCraft #44963: the duct of the tests before through the wall `x = 0`, where only that
+/// wall's foot is chamfered. The round's trim runs on into the duct, and the round fails as it
+/// did, the part as it was; the failure says where and what to do now, as the refusal beside two
+/// chamfers does, and both name the edge by its middle, from the chamfers' top (0.8 here, 1
+/// there) up to 12. A duct higher up the wall than the chamfer's plane rises to under the round
+/// (to 3.8) leaves the failure as it was.
+///
+/// The way round builds. Made first, the round ends on that plane, `z = 0.8 + x`, so it adds
+/// `11.2 A` less the integral of `x` over its section `A = 9 (1 - pi / 4)`, which is
+/// `22.5 - 27 pi / 4`. The duct cut after it takes 10 x 0.16 of the wall and, of the round, 0.4
+/// times the integral of the round's width `3 - sqrt(9 - u^2)` over `u = 3 - y` from 1.1 to 1.5,
+/// which is `1.2 - [u sqrt(9 - u^2) / 2 + 9 asin(u / 3) / 2]` between those.
+#[test]
+fn an_inside_corner_s_round_over_a_duct_beside_one_foot_chamfer_says_to_cut_the_duct_after_it() {
+    use solidcore::error::ErrorKind;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let says = "an opening in a wall lies where the fillet runs down onto the faces at its end";
+    let way_round = "make the fillet first, then cut the opening";
+    let round = |b: &Body| {
+        let e = [edge_at(b, [0.0, 0.0, 6.5])];
+        blend(b, Blend::Round, &e, &[3.0], &[], Corners::Filled)
+    };
+    let trim_leaks = |e: &Error| {
+        matches!(
+            e,
+            Error::BlendFailed {
+                class: ErrorKind::TrimLeaks,
+                ..
+            }
+        )
+    };
+    let b = ell_with_one_foot_chamfer(Some([1.3, 1.7]));
+    let before = b.to_record().unwrap().0;
+    let failed = round(&b).unwrap_err();
+    assert!(trim_leaks(&failed), "{failed:?}");
+    let edge = "at the edge at (0.000, 0.000, 6.400)";
+    let said = format!(": {says}, {edge}; {way_round}");
+    assert!(failed.to_string().ends_with(&said), "{failed}");
+    assert_eq!(b.to_record().unwrap().0, before);
+    let b = ell_with_a_duct([1.5, 1.9], [1.3, 1.7], false);
+    let refused = round(&b).unwrap_err().to_string();
+    let edge = "at the edge at (0.000, 0.000, 6.500)";
+    assert_eq!(
+        refused,
+        format!("not supported yet: {says}, {edge}; {way_round}")
+    );
+    let b = ell_with_one_foot_chamfer(Some([5.8, 6.2]));
+    let failed = round(&b).unwrap_err();
+    assert!(
+        trim_leaks(&failed) && !failed.to_string().contains(says),
+        "{failed}"
+    );
+    // the way round
+    let b = ell_with_one_foot_chamfer(None);
+    let before = b.volume(1e-12).unwrap();
+    round(&b).unwrap();
+    let pi = std::f64::consts::PI;
+    let added = 11.2 * 9.0 * (1.0 - pi / 4.0) - (22.5 - 27.0 * pi / 4.0);
+    let after = b.volume(1e-12).unwrap();
+    assert!(
+        (after - before - added).abs() < 1e-6,
+        "{} vs {added}",
+        after - before
+    );
+    let duct = make_box([-11.0, 1.5, 1.3], [12.0, 0.4, 0.4]).unwrap();
+    let b = boolean(b, duct, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let f = |u: f64| u * det::sqrt(9.0 - u * u) / 2.0 + 9.0 * det::asin(u / 3.0) / 2.0;
+    let taken = 10.0 * 0.16 + 0.4 * (1.2 - (f(1.5) - f(1.1)));
+    let cut = after - b.volume(1e-12).unwrap();
+    assert!((cut - taken).abs() < 1e-6, "{cut} vs {taken}");
+}
+
 /// Requesting `ChamferCorner::Facet` on a 6x6x6 cube's 12 edges at `d = 3.0` (the limit that
 /// consumes all 6 original faces) must never silently return the 12-face mitred rhombic
 /// dodecahedron via `taken_whole::at_limit_apart` — at `d = 3.0`, the eight facet planes
