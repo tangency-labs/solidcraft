@@ -1831,9 +1831,9 @@ fn a_fired_ray_meets_the_exact_face_edge_or_nothing() {
     );
 }
 
-/// #44192: a ray that starts on a flat face and runs along it meets the edge where the face ends. The
-/// edge does not tell which side the ray comes from, so the point classification refuses such a
-/// ray, but what it meets is known. On the top of a 10 mm box, from its middle: the edge x = 10
+/// #44192: a ray that starts on a flat face and runs along it meets the edge where the face ends,
+/// not the face at its start, and the edge, which does not tell which side the ray comes from, is
+/// the answer all the same. On the top of a 10 mm box, from its middle: the edge x = 10
 /// at 5, and along (0.6, 0.8) the edge y = 10 at 5 / 0.8 = 6.25, before x = 10 at 5 / 0.6. On the
 /// top of a cylinder of radius 5: its rim at 5 from the middle, and from (1, 2) along +y at
 /// sqrt(25 - 1) - 2.
@@ -1847,7 +1847,9 @@ fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
         (&bx, [5.0, 5.0, 10.0], [1.0, 0.0, 0.0], 5.0),
         (&bx, [5.0, 4.0, 10.0], [-1.0, 0.0, 0.0], 5.0),
         (&bx, [5.0, 5.0, 10.0], [0.6, 0.8, 0.0], 6.25),
-        (&rod, [0.0, 0.0, 10.0], [1.0, 0.0, 0.0], 5.0),
+        // from the edge where the face begins, across it
+        (&bx, [0.0, 5.0, 10.0], [1.0, 0.0, 0.0], 10.0),
+        (&rod, [0.0, 0.0, 10.0], [-1.0, 0.0, 0.0], 5.0),
         (&rod, [1.0, 2.0, 10.0], [0.0, 1.0, 0.0], root(24.0) - 2.0),
     ] {
         let hit = body
@@ -1858,6 +1860,66 @@ fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
             matches!(hit.entity, RayEntity::Edge(_)) && near(hit.distance, distance, 1e-9),
             "{origin:?} {direction:?}: {hit:?}, not an edge at {distance}"
         );
+    }
+    // the rim begins and ends at the vertex (5, 0, 10), which is named rather than the rim
+    let hit = rod
+        .fire_ray(&rod.own_order(), [0.0, 0.0, 10.0], [1.0, 0.0, 0.0])
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hit.entity, RayEntity::Vertex(_)) && near(hit.distance, 5.0, 1e-6),
+        "{hit:?}"
+    );
+}
+
+/// #44192: only a ray that runs along the face it starts on is answered with what comes next. From the
+/// middle of a box's top, a ray into the box and one away from it are refused as before, also at a
+/// shallow slope of 1 in 1000. A ray that leaves a cylinder's wall along its tangent meets nothing.
+#[test]
+fn a_ray_that_leaves_the_face_it_starts_on_is_refused() {
+    all_fixes();
+    let bx = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for direction in [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, -1e-3],
+        [1.0, 0.0, 1e-3],
+    ] {
+        let hit = bx.fire_ray(&bx.own_order(), [5.0, 5.0, 10.0], direction);
+        assert!(hit.is_err(), "{direction:?}: {hit:?}");
+    }
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let hit = rod.fire_ray(&rod.own_order(), [5.0, 0.0, 5.0], [0.0, 1.0, 0.0]);
+    assert!(matches!(hit, Ok(None)), "{hit:?}");
+}
+
+/// #44192: the case it was found in. A box joined to a cylinder of radius 12 whose top is level with
+/// the box's bottom: along that bottom, from its far edge y = 20 and from just past it, the ray
+/// meets the cylinder's rim, at y = sqrt(144 - x^2).
+#[test]
+fn a_ray_along_a_flat_face_meets_the_round_it_ends_at() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::RayEntity;
+    all_fixes();
+    let body = boolean(
+        make_box([-10.0, 10.0, 0.0], [20.0, 10.0, 5.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -5.0], 12.0, 5.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    for x in [-4.0, 0.0, 1.3, 4.0] {
+        for y in [20.0, 20.0 - 1e-3, 15.0] {
+            let hit = body
+                .fire_ray(&body.own_order(), [x, y, 0.0], [0.0, -1.0, 0.0])
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(hit.entity, RayEntity::Edge(_))
+                    && near(hit.distance, y - root(144.0 - x * x), 1e-6),
+                "x {x}, y {y}: {hit:?}"
+            );
+        }
     }
 }
 

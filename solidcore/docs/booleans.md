@@ -319,7 +319,8 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   leaves the point unclassified (`QueryFailure::RegionNotFound`). The grazed edge, the edge reached
   along a face and the split vote are refused only where the region is read (the classification,
   region nesting): the body's ray fire (`ray_fire_kept`), which answers what the ray meets, returns
-  the edge or vertex hit with no region.
+  the edge or vertex hit with no region. A ray that runs along a
+  face it starts on is answered there with the first face it crosses after its start.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S

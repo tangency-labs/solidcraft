@@ -95,7 +95,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::solution_array::Solution;
+use crate::geom::solution_array::{Solution, SolutionType};
 use crate::geom::tol::{zone_tol3d, ZONE_TOL_3D};
 use crate::geom::tree::NodeGeomType;
 use crate::heal::gap::{EdgeEdgeGap, VertexEdgeGap};
@@ -2412,7 +2412,9 @@ pub fn ray_fire(
 /// one region, an edge the ray grazes or reaches along one of the edge's faces) is returned
 /// with no region (`region` `None`) instead of the refusal [`leaves_region_unknown`] names. Its
 /// caller, the body's ray fire, reads the hit alone; the point classification and region
-/// nesting, which read the region, fire their next ray on the refusal.
+/// nesting, which read the region, fire their next ray on the refusal. A ray that runs along a
+/// face it starts on is answered with what it meets after its start, not refused for that face
+/// ([`TopologyFailure::HitAtRayStart`]); one that leaves the start's faces at an angle is refused.
 ///
 /// # Errors
 ///
@@ -2577,8 +2579,33 @@ fn ray_fire_unknown_region<'e>(
 
     let mut intersection = PointClassification::new(ray_zone_tol_3d);
 
+    // Not upstream (#44192): a ray that runs along the face it starts on meets that face at its
+    // start, which is refused below. A caller that reads the hit alone asks what the ray meets
+    // next. The solve keeps the nearest hits, and none is nearer than the start, so what comes
+    // after is asked for on its own.
+    let start_tol = EFF_ZERO * (1.0 + start.max_dimension());
+    let candidates: Vec<Solution<CacheObject>> = if unknown_region == UnknownRegion::KeepHit
+        && runs_along_start(
+            k,
+            &mut b,
+            &solutions,
+            start,
+            ray,
+            start_tol,
+            ray_zone_tol_3d,
+        )? {
+        let past = ray_zone_tol_3d.max(b.tolerance());
+        next_face_hit(k, &mut b, start, ray, past)?
+            .into_iter()
+            .collect()
+    } else {
+        (0..solutions.len())
+            .filter_map(|ii| solutions.get(ii).copied())
+            .collect()
+    };
+
     // when no intersections are found - set region = infiniteRegion
-    let Some(first) = solutions.get(0) else {
+    let Some(first) = candidates.first() else {
         // But sometimes callers will set the infinite region to Null... [B111]
         let region = match b.infinite_region() {
             Some(r) => Some(r),
@@ -2595,8 +2622,7 @@ fn ray_fire_unknown_region<'e>(
     let mut best = *first;
     let scaled_zero = EFF_ZERO_SQRT * 100.0 * (1.0 + radius);
     let mut min_distance = best.start.solution_value;
-    for ii in 1..solutions.len() {
-        let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;
+    for &this in candidates.iter().skip(1) {
         let distance = this.start.solution_value;
         if distance < min_distance - scaled_zero {
             best = this;
@@ -2622,13 +2648,12 @@ fn ray_fire_unknown_region<'e>(
     }
 
     // check solution tolerance for an error
-    let tol = EFF_ZERO * (1.0 + start.max_dimension());
-    if best.start.solution_value < tol {
+    if best.start.solution_value < start_tol {
         return Err(SolidError::topology(
             OP,
             TopologyFailure::HitAtRayStart {
                 distance: best.start.solution_value,
-                tolerance: tol,
+                tolerance: start_tol,
             },
         ));
     }
@@ -2791,6 +2816,91 @@ fn ray_fire_unknown_region<'e>(
         region,
         intersection,
     })
+}
+
+/// Whether a ray from `start` along the unit `ray` runs along a face it starts on: one of the
+/// faces at the `solutions` within `start_tol` of the start has `ray` square to its normal there.
+/// So the ray leaves the start in that face's tangent plane, neither into the material behind it
+/// nor away from it. `on_face` is how far `start` may lie from a face it is on. Not upstream.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the normal.
+fn runs_along_start(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    solutions: &crate::geom::solution_array::SolutionArray<CacheObject>,
+    start: Point3,
+    ray: Vec3,
+    start_tol: f64,
+    on_face: f64,
+) -> Result<bool> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    for solution in (0..solutions.len()).filter_map(|ii| solutions.get(ii)) {
+        if solution.start.solution_value >= start_tol {
+            continue;
+        }
+        let object = cache_entity(solution.objects[0].ok_or(null_deref("null solution object"))?)?;
+        faces.extend(match object {
+            EntityRef::Face(f) => vec![f],
+            EntityRef::Edge(e) => edge::faces(b, e, None)?,
+            EntityRef::Vertex(v) => vertex::faces(b, v)?,
+            _ => Vec::new(),
+        });
+    }
+    faces.sort_unstable();
+    faces.dedup();
+    let within = on_face.max(b.tolerance());
+    for f in faces {
+        let normal = native_failure(crate::query::api_queries::face_normal_line_at_point(
+            k,
+            b.edit()?,
+            f,
+            start,
+            within,
+        ))?
+        .flatten();
+        if normal.is_some_and(|n| n.dot(ray).abs() <= EFF_ZERO_SQRT) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The first face the ray from `start` along the unit `ray` goes into or out of farther than `past`
+/// from its start, as the ray solve gives a hit; `None` when there is none. A stretch along a face
+/// is no hit ([`qbrep::face_hits`]). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`qbrep::face_hits`]; [`SolidError::InvalidInput`] for a hit face without a surface.
+fn next_face_hit(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    start: Point3,
+    ray: Vec3,
+    past: f64,
+) -> Result<Option<Solution<CacheObject>>> {
+    let ray = qbrep::Ray::new(start, ray)?;
+    let hits = qbrep::face_hits_lent(k, b, ray, &mut qbrep::KeptRays::default())?;
+    let Some(hit) = hits.into_iter().find(|hit| hit.distance > past) else {
+        return Ok(None);
+    };
+    let surface = face2::surface(b, hit.face)?.ok_or(null_deref("face without a surface"))?;
+    let nearest = crate::query::api_queries::surface_closest_point(k, surface, hit.point)?;
+    let uv = *nearest
+        .uvs
+        .first()
+        .ok_or(null_deref("no surface point at the hit"))?;
+    let mut found = Solution::new();
+    found.solution_type = SolutionType::SingleValue;
+    found.num_objects = 1;
+    found.objects[0] = Some(CacheObject::Face(hit.face));
+    found.num_variables = 2;
+    found.start.solution_value = hit.distance;
+    *found.start.param_mut(0)? = uv.x;
+    *found.start.param_mut(1)? = uv.y;
+    Ok(Some(found))
 }
 
 /// The region a ray's start lies in, read at its hit `hit` by stepping back from the end of
