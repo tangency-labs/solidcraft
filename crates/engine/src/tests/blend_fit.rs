@@ -5095,3 +5095,31 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
+
+/// #43151. `chamfer-round-a-sliced-shafts-end-0.78.0.sc` was saved by SolidCraft 0.78.0
+/// (`solidcraft-cli run --save`): a shaft of radius 15, its end cut 60 up the axis by a plane that leans by
+/// 70 degrees, less all of it past 13.8 from the axis on one side, the slanted end chamfered 2.6. The
+/// largest that fits is 15 / tan(80 deg) = 2.645. The release took 135.9059 off. Before the chamfer the part is
+/// 60 (pi/2 15² + 13.8 sqrt(15² - 13.8²) + 15² asin(13.8 / 15)) = 41842.462979; the chamfer takes 424.291175,
+/// integrated round the edge over the lines between the contacts of the ball that touches both faces from
+/// inside. Opened now, the part is shown as saved, the rebuild says it came out differently and keeps it,
+/// and Undo shows the whole chamfer.
+#[test]
+fn a_chamfer_round_a_sliced_shaft_s_end_saved_by_0_78_0_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-round-a-sliced-shafts-end-0.78.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 41_706.557_077).abs() < 1e-3, "shown as 0.78.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved chamfer must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.78.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 41_418.171_804).abs() < 5e-3, "{rebuilt}");
+    let state = opened.model.state();
+    let body = &state.body("Shaft").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
