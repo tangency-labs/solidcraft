@@ -614,7 +614,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let width_range = crate::brush_3d::width_range(app);
         let done = crate::ui_kit::scope(ui, |ui| {
             let top = ui.cursor().top();
-            crate::brush_3d::width_slider(ui, &mut app.ink_diameter, width_range);
+            crate::brush_3d::width_slider(ui, &app.session.doc, &mut app.ink_diameter, width_range);
             crate::brush_3d::palette(app, ui);
             let done = crate::ui_kit::button(ui, tr!("sketch.brush_3d.done"), crate::ui_kit::Button::Primary);
             crate::panel_runtime::register_content_focus(ui.ctx(), &done);
