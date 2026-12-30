@@ -68,7 +68,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::kernel::Kernel;
-use crate::math::{det, max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{max2, max4, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::offset::construction::bernstein::Binomials;
 use crate::query::brep::BrepFaceServices;
@@ -644,6 +644,8 @@ fn profile_exceeds_section_budget(
     faces: &[FaceId],
     tolerance: f64,
 ) -> Result<bool> {
+    use crate::math::det;
+
     // At 20° and 65°, the review measured up to 2.0 s for a 242-face wheel,
     // 7.9 s for a 406-face plate and 25.4 s for an 802-face wheel. The 12-turn
     // spring took 4.5 s, the 40-turn spring 10.2 s, and the 30-turn thread 10.8 s.
