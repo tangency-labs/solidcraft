@@ -1,5 +1,6 @@
 //! How a closing dimension spreads, from its variables' processes.
 
+use cad_geom::correlation::WeightedSpread;
 use cad_geom::process_spread::ProcessKind;
 use cad_geom::spread_sum::{Part, spread_sum};
 
@@ -82,7 +83,6 @@ impl ClosingSpread {
         let mut varying = Vec::new();
         let group = shared.group.as_ref().filter(|g| closing.influences.iter().any(|i| g.members.contains(&i.variable)));
         let mut weighted = Vec::new();
-        let mut group_rounding = 0.0;
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         for influence in &closing.influences {
@@ -101,14 +101,9 @@ impl ClosingSpread {
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
             let mut sigma = shared.own(influence.variable, spread.sigma);
             if let Some(group) = group {
-                let weight = influence.sensitivity;
-                let product = weight * spread.sigma;
-                weighted.push((influence.variable, product));
+                let input = WeightedSpread::new(influence.sensitivity, influence.sensitivity_rounding, spread.sigma, spread.sigma_rounding);
+                weighted.push((influence.variable, input));
                 if group.paired.contains(&influence.variable) {
-                    // The coefficient and a spread inferred from limits carry their own errors.
-                    // Storing the spread and multiplying each cost another half epsilon.
-                    group_rounding +=
-                        influence.sensitivity_rounding * spread.sigma + weight.abs() * spread.sigma_rounding + f64::EPSILON * product.abs();
                     // Keep the mean here. The whole spread enters once through the group below.
                     sigma = 0.0;
                 }
@@ -126,7 +121,7 @@ impl ClosingSpread {
         }
         let mut variance_terms = Vec::new();
         if let Some(group) = group {
-            let (sigma, terms) = group.project(&weighted, group_rounding)?;
+            let (sigma, terms) = group.project(&weighted)?;
             parts.push(part(0.0, sigma, None));
             variance_terms = terms;
         }

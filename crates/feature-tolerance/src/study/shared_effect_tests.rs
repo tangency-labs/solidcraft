@@ -310,3 +310,43 @@ fn an_independent_table_member_survives_correlation_rounding() {
     assert_eq!(spread.sigma, 1e-18);
     assert_eq!(spread.variance_terms.len(), 4);
 }
+
+/// A and B cancel exactly. Sharing part or all of their source cannot change the
+/// spread of C that remains. C may be the first pivot or the last variable.
+#[test]
+fn a_correlated_remainder_keeps_its_whole_spread() {
+    let mut study = seats(0.02, -1.0, vec![]);
+    study.variables[2] = seat("C", 1e-18);
+    study.variables[0].draw_number = Some(2);
+    study.variables[1].draw_number = Some(3);
+    let Equation::Linear(eq) = &mut study.closing_dimensions[0].equation;
+    eq.terms.push(Term { variable: 2, coefficient: 1.0 });
+    for rho in [0.5, -0.5, 1.0] {
+        study.correlation = Some(super::super::CorrelationTable {
+            variables: vec![0, 1, 2],
+            matrix: vec![vec![1.0, 1.0, rho], vec![1.0, 1.0, rho], vec![rho, rho, 1.0]],
+        });
+        for draw in [1, 4] {
+            study.variables[2].draw_number = Some(draw);
+            let spread = result(&study).spread.unwrap();
+            assert!((spread.sigma / 1e-18 - 1.0).abs() < 1e-14, "rho {rho}, draw {draw}: {}", spread.sigma);
+            assert_eq!(spread.variance_terms.len(), 6);
+        }
+    }
+}
+
+#[test]
+fn a_difference_reports_both_cross_terms_once_with_their_sign() {
+    let mut study = seats(0.01, -1.0, vec![]);
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 1], matrix: vec![vec![1.0, 0.5], vec![0.5, 1.0]] });
+    let spread = result(&study).spread.unwrap();
+    close(spread.sigma, 0.0003_f64.sqrt());
+    let terms = spread.variance_terms;
+    assert_eq!(terms.len(), 3);
+    assert_eq!((terms[0].variable, terms[0].other), (0, None));
+    assert_eq!((terms[1].variable, terms[1].other), (1, None));
+    close(terms[0].contribution, 0.0004);
+    close(terms[1].contribution, 0.0001);
+    assert!(matches!((terms[2].variable, terms[2].other), (0, Some(1)) | (1, Some(0))));
+    close(terms[2].contribution, -0.0002);
+}

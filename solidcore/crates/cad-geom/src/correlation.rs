@@ -62,6 +62,38 @@ impl std::fmt::Display for CorrelationRefused {
 
 impl std::error::Error for CorrelationRefused {}
 
+/// A standard deviation times its signed weight, with the rounding of both inputs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WeightedSpread {
+    signed: f64,
+    rounding: f64,
+}
+
+impl WeightedSpread {
+    /// The two errors are absolute. Storing the spread and multiplying cost half an
+    /// epsilon each, in addition to the errors of the coefficient and an inferred spread.
+    #[must_use]
+    pub fn new(weight: f64, weight_error: f64, sigma: f64, sigma_error: f64) -> Self {
+        let signed = weight * sigma;
+        let rounding =
+            weight_error * sigma + weight.abs() * sigma_error + f64::EPSILON * signed.abs();
+        Self { signed, rounding }
+    }
+
+    /// The diagonal term of the variance, for reporting only.
+    #[must_use]
+    pub fn variance(self) -> f64 {
+        self.signed * self.signed
+    }
+
+    /// Both cross terms of a pair, with the sign of each weight. Do not recover
+    /// the total from these terms: they can cancel to the last digit.
+    #[must_use]
+    pub fn pair(self, other: Self, rho: f64) -> f64 {
+        2.0 * rho * self.signed * other.signed
+    }
+}
+
 /// The factor `L` of a correlation matrix `R = L L^T`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Correlation {
@@ -116,6 +148,69 @@ impl Correlation {
         } else {
             Err(CorrelationRefused::Numbers)
         }
+    }
+
+    /// As [`Self::sum_sigma`], treating a cancellation within the input errors as zero.
+    /// Each row of the factor has unit length, so the sum of those errors bounds
+    /// the error in the whole vector. It cannot tell whether a smaller input vanished.
+    pub fn rounded_sum_sigma(&self, inputs: &[WeightedSpread]) -> Result<f64, CorrelationRefused> {
+        if inputs.len() != self.size
+            || inputs
+                .iter()
+                .any(|s| !s.rounding.is_finite() || s.rounding < 0.0)
+        {
+            return Err(CorrelationRefused::Numbers);
+        }
+        let mut spreads: Vec<_> = inputs.iter().map(|s| s.signed).collect();
+        let sigma = self.sum_sigma(&spreads)?;
+        if self.sources() == self.size
+            || sigma == 0.0
+            || sigma > inputs.iter().map(|s| s.rounding).sum()
+        {
+            return Ok(sigma);
+        }
+
+        // Only a singular table with a residual inside the error bound reaches here.
+        // In A - B + C, A and B may already cancel on their own. Test the largest
+        // weights together first, keeping equal magnitudes together in any draw order.
+        let mut active: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.signed != 0.0)
+            .collect();
+        if active.len() < 2 {
+            return Ok(sigma);
+        }
+        active.sort_unstable_by(|(_, a), (_, b)| b.signed.abs().total_cmp(&a.signed.abs()));
+        let mut remaining = active.as_slice();
+        let mut part = vec![0.0; self.size];
+        let mut error = 0.0;
+        let mut count = 0;
+        while let Some((&(index, input), rest)) = remaining.split_first() {
+            let Some((_, next)) = rest.first() else { break };
+            remaining = rest;
+            *part.get_mut(index).ok_or(CorrelationRefused::Numbers)? = input.signed;
+            *spreads.get_mut(index).ok_or(CorrelationRefused::Numbers)? = 0.0;
+            error += input.rounding;
+            count += 1;
+            if count < 2
+                || next.signed.abs() == input.signed.abs()
+                || self.sum_sigma(&part)? > error
+            {
+                continue;
+            }
+
+            // The cancelled weights spend only their own rounding. Project the whole
+            // remainder, including its component along the shared source.
+            let left = self.sum_sigma(&spreads)?;
+            if left == 0.0 || rest.len() == 1 || left > rest.iter().map(|(_, s)| s.rounding).sum() {
+                return Ok(left);
+            }
+            part.fill(0.0);
+            error = 0.0;
+            count = 0;
+        }
+        Ok(0.0)
     }
 
     /// The standard deviation of a weighted sum of the values. `spreads` has each value's weight
@@ -299,6 +394,43 @@ mod tests {
         );
     }
 
+    /// A and B cancel. The difference of C and D is smaller than the rounding of
+    /// A and B but much larger than its own. Put C first so its factor row is exact.
+    #[test]
+    fn cancelled_weights_cannot_hide_a_smaller_difference() {
+        let pairs = [
+            (0, 1, 1.0),
+            (0, 2, 0.5),
+            (0, 3, 0.5),
+            (1, 2, 0.5),
+            (1, 3, 0.5),
+            (2, 3, 1.0),
+        ];
+        let group = Correlation::new(4, &pairs).unwrap();
+        let weights = [1e-10, -(1e-10 - 1e-18), 0.02, -0.02];
+        let inputs = weights.map(|s: f64| WeightedSpread::new(s.signum(), 0.0, s.abs(), 0.0));
+        let sigma = group.rounded_sum_sigma(&inputs).unwrap();
+        let expected = weights[0] + weights[1];
+        assert!(expected > 0.0);
+        assert_eq!(sigma, expected);
+    }
+
+    /// The first three cancel on paper. Keep a smaller term on the same source,
+    /// even if there is another cancelling pair between the two scales.
+    #[test]
+    fn rounding_is_local_to_the_weights_that_cancel() {
+        let pairs: Vec<_> = (0..6)
+            .flat_map(|i| (0..i).map(move |j| (i, j, 1.0)))
+            .collect();
+        let same = Correlation::new(6, &pairs).unwrap();
+        let weights = [0.1, 0.2, -0.3, 1e-18, -1e-18, 1e-40];
+        let mut inputs = weights.map(|s: f64| WeightedSpread::new(s.signum(), 0.0, s.abs(), 0.0));
+        for _ in 0..inputs.len() {
+            assert_eq!(same.rounded_sum_sigma(&inputs), Ok(1e-40));
+            inputs.rotate_left(1);
+        }
+    }
+
     /// Each pair of -0.9 is possible, but the sum of three such values would have the variance
     /// `3 + 6 * -0.9 = -2.4`. At -0.5 it is exactly 0, the most three values can oppose each other.
     #[test]
@@ -450,6 +582,10 @@ mod tests {
             assert_eq!(Correlation::new(2, &[(0, 1, r)]), Err(No::OutOfRange(0, 1)));
         }
         let c = Correlation::new(2, &[]).unwrap();
+        let one = WeightedSpread::new(1.0, 0.0, 1.0, 0.0);
+        let invalid = WeightedSpread::new(1.0, f64::NAN, 1.0, 0.0);
+        assert_eq!(c.rounded_sum_sigma(&[one]), Err(No::Numbers));
+        assert_eq!(c.rounded_sum_sigma(&[one, invalid]), Err(No::Numbers));
         assert_eq!(c.sum_sigma(&[1.0]), Err(No::Numbers));
         assert_eq!(c.sum_sigma(&[1.0, f64::NAN]), Err(No::Numbers));
         assert_eq!(c.sum_sigma(&[f64::MAX, f64::MAX]), Err(No::Numbers));

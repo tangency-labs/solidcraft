@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::correlation::{Correlation, CorrelationRefused};
+use cad_geom::correlation::{Correlation, CorrelationRefused, WeightedSpread};
 use cad_geom::process_spread::ProcessKind;
 
 use super::simulation::draw_number;
@@ -103,21 +103,17 @@ impl Group {
 
     /// The factor gives the total even when positive and negative terms cancel.
     /// The signed breakdown is for reporting only. Variables outside the group are independent.
-    pub fn project(&self, inputs: &[(usize, f64)], rounding: f64) -> Result<(f64, Vec<VarianceTerm>), ClosingRefusal> {
+    pub fn project(&self, inputs: &[(usize, WeightedSpread)]) -> Result<(f64, Vec<VarianceTerm>), ClosingRefusal> {
         let weighted: BTreeMap<_, _> = inputs.iter().copied().filter(|(index, _)| self.paired.contains(index)).collect();
-        let spreads: Vec<_> = self.members.iter().map(|index| weighted.get(index).copied().unwrap_or(0.0)).collect();
-        let sigma = self.factor.sum_sigma(&spreads).map_err(|_| ClosingRefusal::Overflow)?;
-        // Each factor row has unit length, so the sum of the members' absolute errors bounds
-        // the error in the projected vector. Only a singular table can cancel nonzero weights.
-        let cancels = self.factor.sources() < self.members.len() && sigma <= rounding && spreads.iter().filter(|&&s| s != 0.0).count() > 1;
-        let sigma = if cancels { 0.0 } else { sigma };
-        let mut terms: Vec<_> = inputs.iter().map(|&(variable, s)| VarianceTerm { variable, other: None, contribution: s * s }).collect();
+        let spreads: Vec<_> = self.members.iter().map(|index| weighted.get(index).copied().unwrap_or_default()).collect();
+        let sigma = self.factor.rounded_sum_sigma(&spreads).map_err(|_| ClosingRefusal::Overflow)?;
+        let mut terms: Vec<_> = inputs.iter().map(|&(variable, s)| VarianceTerm { variable, other: None, contribution: s.variance() }).collect();
         for &(i, j, r) in &self.pairs {
             let (Some(&a), Some(&b)) = (self.members.get(i), self.members.get(j)) else {
                 return Err(ClosingRefusal::Overflow);
             };
             if let (Some(x), Some(y)) = (weighted.get(&a), weighted.get(&b)) {
-                terms.push(VarianceTerm { variable: a, other: Some(b), contribution: 2.0 * r * x * y });
+                terms.push(VarianceTerm { variable: a, other: Some(b), contribution: x.pair(*y, r) });
             }
         }
         if terms.iter().any(|term| !term.contribution.is_finite()) {
