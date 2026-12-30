@@ -632,7 +632,8 @@ pub fn radial_profile(
 }
 
 /// A ruled surface with trim at the two ends and along its rulings can reuse
-/// one section if their lateral drift is within the modeling tolerance.
+/// one section. For a cylinder with small lateral drift, adjacent axial caps
+/// must establish that its rims are end cuts.
 fn parallel_profile_span(
     b: &Brep,
     face: FaceId,
@@ -651,8 +652,8 @@ fn parallel_profile_span(
         let lateral = crate::geom::interval_vector::norm([v.x, v.y, 0.0].map(Into::into));
         span * lateral / Ivl::from(v.z.abs())
     };
-    let ruling_drift = match surface.kind() {
-        SurfaceKind::Plane(plane) if plane.position().z_axis().z == 0.0 => Ivl::from(0.0),
+    let (exact_rulings, ruling_drift) = match surface.kind() {
+        SurfaceKind::Plane(plane) if plane.position().z_axis().z == 0.0 => (true, Ivl::from(0.0)),
         SurfaceKind::Cone(cone) if cone.semi_angle_deg == 0.0 => {
             let axis = cone.rev.position.z_axis();
             if along_z(axis)
@@ -663,20 +664,21 @@ fn parallel_profile_span(
                 // the same radius, including when a helical trim changes the arc.
                 return Ok((true, Some(cone.base_radius().abs())));
             }
-            drift(axis)
+            (along_z(axis), drift(axis))
         }
-        SurfaceKind::SurfOfExtrusion(surface) if along_z(surface.extrusion_vec) => Ivl::from(0.0),
+        SurfaceKind::SurfOfExtrusion(surface) if along_z(surface.extrusion_vec) => {
+            (true, Ivl::from(0.0))
+        }
         _ => return Ok((false, None)),
     };
     if ruling_drift.hi > tolerance {
         return Ok((false, None));
     }
-    let at_end = |heights: Ivl| {
-        [lo, hi].into_iter().any(|end| {
-            let offset = heights - Ivl::from(end);
-            offset.lo >= -tolerance && offset.hi <= tolerance
-        })
+    let at_level = |heights: Ivl, level: f64| {
+        let offset = heights - Ivl::from(level);
+        offset.lo >= -tolerance && offset.hi <= tolerance
     };
+    let at_end = |heights: Ivl| [lo, hi].into_iter().any(|end| at_level(heights, end));
     let ids = face4::edges(b, face, None, false, None)?;
     for id in &ids {
         let Some(curve) = edge::curve(b, *id)? else {
@@ -690,14 +692,39 @@ fn parallel_profile_span(
             }
             CurveKind::Ellipse(ellipse) => {
                 let frame = &ellipse.position;
-                // Bound the height of the whole conic, including the trim arc.
-                let excursion = crate::geom::interval_vector::norm([
-                    Ivl::from(ellipse.x_radius()).mul_f64(frame.x_axis().z),
-                    Ivl::from(ellipse.y_radius()).mul_f64(frame.y_axis().z),
-                    Ivl::from(0.0),
-                ])
-                .hi;
-                at_end(Ivl::from(frame.origin().z) + Ivl::checked(-excursion, excursion))
+                if exact_rulings && frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 {
+                    at_end(Ivl::from(frame.origin().z))
+                } else {
+                    // Bound the whole conic. A tilted cap can touch the band's
+                    // extreme in just one point, however small its tilt.
+                    let excursion = crate::geom::interval_vector::norm([
+                        Ivl::from(ellipse.x_radius()).mul_f64(frame.x_axis().z),
+                        Ivl::from(ellipse.y_radius()).mul_f64(frame.y_axis().z),
+                        Ivl::from(0.0),
+                    ])
+                    .hi;
+                    let heights = Ivl::from(frame.origin().z) + Ivl::checked(-excursion, excursion);
+                    let mut capped = false;
+                    for adjacent in edge::faces(b, *id, None)? {
+                        let Some(surface) = face2::surface(b, adjacent)? else {
+                            continue;
+                        };
+                        if let SurfaceKind::Plane(plane) = surface.kind() {
+                            let at = plane.position().origin().z;
+                            let normal = plane.position().z_axis();
+                            let lateral = crate::geom::interval_vector::norm(
+                                [normal.x, normal.y, 0.0].map(Into::into),
+                            );
+                            // Allow one floating-point step at unit length in
+                            // the cap normal, independent of the model scale.
+                            let rounding = Ivl::from(normal.z.abs()).mul_f64(f64::EPSILON);
+                            capped |= lateral.hi <= rounding.lo
+                                && at_end(Ivl::from(at))
+                                && at_level(heights, at);
+                        }
+                    }
+                    capped
+                }
             }
             _ => false,
         };
@@ -1598,11 +1625,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cylindrical_band_within_axial_tolerance_uses_one_section() {
+    fn a_cylindrical_band_with_tilted_caps_keeps_its_end_sections() {
         use crate::geom::axis2_placement::Axis2Placement;
 
         let tolerance = 2e-5;
-        for (angle, parallel) in [(1e-7, true), (1e-3, false)] {
+        for (angle, parallel) in [(1e-16, true), (1e-7, false)] {
             let (s, c) = det::sin_cos(angle);
             let frame = Axis2Placement::new(Point3::X, Vec3::new(c, 0.0, -s), Vec3::Y);
             let mut k = Kernel::default();
@@ -1621,8 +1648,8 @@ mod tests {
                 .unwrap();
             let bounds =
                 crate::query::api_queries::face_bounding_box(&k, &body, wall, true).unwrap();
-            // The wall and seam drift by height*sin(angle) and each rim spans
-            // 2*radius*sin(angle) in Z. Only the first band fits the tolerance.
+            // Both bands fit the drift tolerance. The first cap is axial to
+            // rounding. The second meets its end station at just one point.
             assert_eq!(
                 parallel_profile_span(&body, wall, [bounds.min().z, bounds.max().z], tolerance)
                     .unwrap(),
