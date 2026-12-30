@@ -6902,7 +6902,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
     }
     assert!(properties["path"]["description"].as_str().unwrap().contains(".kicad_pcb"), "{properties}");
     let text = open["description"].as_str().unwrap();
-    assert!(text.contains("KiCad") && text.contains("`execute` with `doc.open`") && text.contains("--allow-path"), "{text}");
+    assert!(text.contains("KiCad") && text.contains("`execute` with `doc.open`") && text.contains("limited to some folders"), "{text}");
     // A board opens with the options, as `execute` with `doc.open` opens it.
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-kicad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
