@@ -124,6 +124,9 @@ enum Note {
     Nearest { built: EndStyle, read: bool },
     /// The end's own rule is to run on, and it has no choice.
     NoChoice,
+    /// The end's own rule is to run on, and a wall ends the edge there, past which scx runs on no more: it did
+    /// into a part that gets wider in a step until 0.5.0, and will again (scx PF12622). The rule is kept.
+    AtWall,
     /// The end's own rule is to run on, and scx can't build this blend over the opening there.
     NotFollowed,
     /// An end's rule is to run on, and what is past it could not be read.
@@ -210,6 +213,7 @@ fn style_at(end: &BlendEnd, rule: Option<(EndStyle, bool)>, all: EndStyle) -> (E
         // The feature is built without it, and says so. (scx refuses a request that names it.)
         (Some((EndStyle::RunOn, _)), EndChoice::None(NoChoice::NotFollowed)) => (EndStyle::Square, Some(Note::NotFollowed)),
         (Some((EndStyle::RunOn, _)), EndChoice::None(NoChoice::BehindUnread)) => (EndStyle::Square, Some(Note::Unread)),
+        (Some((EndStyle::RunOn, _)), EndChoice::None(NoChoice::EndsOnWall)) => (EndStyle::Square, Some(Note::AtWall)),
         (Some((EndStyle::RunOn, _)), EndChoice::None(_)) => (EndStyle::Square, Some(Note::NoChoice)),
         // Saved, so it could be read once; one just picked is scx's to refuse, by name.
         (Some((EndStyle::RunOn, true)), EndChoice::Unread(_)) => (EndStyle::Square, Some(Note::Unread)),
@@ -371,6 +375,10 @@ impl Asked<'_> {
                         "the {what}: {whose} at {at} is set to {}, but there is nothing there to run on into, so it ends on the faces across it",
                         style_words(EndStyle::RunOn)
                     ),
+                    Note::AtWall => format!(
+                        "the {what}: {whose} at {at} is set to {}, but this version can't run on into the wall or the wider part that begins there, so it ends there; the setting is kept",
+                        style_words(EndStyle::RunOn)
+                    ),
                     Note::NotFollowed => format!(
                         "the {what}: {whose} at {at} is set to {}, but this blend can't follow the opening behind the wall there, so it stops there",
                         style_words(EndStyle::RunOn)
@@ -406,6 +414,9 @@ impl Asked<'_> {
                     now.style = rule.style;
                 }
                 now.picked = true;
+            } else if let (Some(Note::AtWall), Some(rule)) = (note, rule) {
+                // A build that ran on there recorded it: kept for the version that does so again.
+                now.style = rule.style;
             } else if planned.is_some_and(|e| !e.chooses) {
                 // Nothing was chosen between there: when the part goes on past it again (a feature
                 // turned off and on), the end goes by the feature's own choice.
@@ -533,7 +544,7 @@ mod tests {
     use super::*;
 
     /// A wall 3 thick with an opening 30 wide in its front millimetre and 35 behind it, and the edge at the
-    /// front of the opening's ceiling. A round whose radius goes from 1 to 2 can't follow the opening, so an end set
+    /// front of the opening's ceiling. A round whose radius goes from 2 there to 1 can't follow the opening, so an end set
     /// to Run On is passed to scx as stopped, not left to the rule from before the choice, is said, and stays
     /// set. A new blend stops there with nothing said or saved (behaviour decisions 216 and 263).
     #[test]
@@ -552,7 +563,7 @@ mod tests {
         assert!(matches!(end.choice, EndChoice::Offered) && stops_at_wall(&end), "{end:?}");
         let other = ends.iter().find(|e| e.point.y < 0.0).unwrap();
         assert!(!chooses(&other.choice) && !stops_at_wall(other), "{other:?}");
-        let radii = [1.0, 2.0].map(scx_num::units::Length::from_mm);
+        let radii = [2.0, 1.0].map(scx_num::units::Length::from_mm);
         let law =
             scx_blend::EdgeLaw::new(scx_surface::blend::Measure::Radius, scx_surface::blend::LawRound::RollingBall, &radii, end.vertex).unwrap();
         for ask in &mut asks {

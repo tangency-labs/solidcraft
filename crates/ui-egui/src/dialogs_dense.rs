@@ -770,7 +770,10 @@ fn blend_end_rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
     if !changed && d.blend_ends.0 == picks {
         for j in unmatched {
             let Some(p) = own.get(j).and_then(at) else { continue };
-            let text = tr!("ui.blend_end_unused", place = &place(p)).to_string();
+            let word = own.get(j).and_then(|v| v.get("end")?.as_str()).and_then(BlendEnd::from_word);
+            let end =
+                word.and_then(|w| blend_end_shown(w, &[])).and_then(|i| BLEND_END_CHOICES.get(i)).map_or(BLEND_END_NEITHER, |(label, _)| *label);
+            let text = tr!("ui.blend_end_unused", place = &place(p), end = solidcraft_ui_text::tr_label(end)).to_string();
             let (line, target) = (format!("blend_end_unused_{j}"), format!("dialog:blend_end_remove_{j}"));
             let mut remove = false;
             render(
@@ -5466,6 +5469,33 @@ mod tests {
         h.app.edit_feature(saved);
         h.frames(4);
         assert_eq!(sent(&h), (Some(json!("square")), Some(one)));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+
+        // At a step to a wider part there is no choice now (scx PF12622): the window still shows what is saved.
+        h.app.run("solid.box", json!({"corner": [50, 0, 0], "length": 20, "width": 10, "height": 20, "body_name": "Step"})).unwrap();
+        h.app
+            .run("solid.box", json!({"corner": [45, 10, 0], "length": 30, "width": 10, "height": 20, "operation": "join", "targets": ["Step"]}))
+            .unwrap();
+        let one = json!([{"vertex": [50.0, 10.0, 20.0], "end": "run_on"}]);
+        for (ends, styles) in [(Some(json!("run_on")), None), (Some(json!("square")), Some(one))] {
+            let mut p = json!({"edges": [[50, 5, 20]], "distance": "2", "tangent_chain": false, "ends": ends});
+            if let Some(styles) = &styles {
+                p["end_styles"] = styles.clone();
+            }
+            h.app.run("solid.chamfer", p).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            h.app.edit_feature(id);
+            h.frames(4);
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let shown = tree.nodes.iter().any(|(_, n)| [n.label(), n.value()].into_iter().flatten().any(|t| t.contains("own setting (Run On)")));
+            assert_eq!(shown, styles.is_some(), "the end's own setting");
+            assert!(row(&mut h), "the row for all ends");
+            h.step(&json!({"key":"Escape"})).unwrap();
+            assert_eq!(sent(&h), (ends, styles));
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+            h.frames(2);
+            h.app.run("timeline.delete", json!({"features": [id]})).unwrap();
+        }
     }
 
     /// Decision 216: the row says Stop or Run On, whichever is built, and Automatic only where neither says it:
@@ -5517,6 +5547,14 @@ mod tests {
                     *radius = size.into();
                 }
                 h.frames(8);
+                // the preview is made on a thread of its own
+                for _ in 0..500 {
+                    if h.app.preview.blend_ends.is_some() || h.app.preview.error.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    h.frames(1);
+                }
                 let ends = h.app.preview.blend_ends.clone().unwrap_or_default();
                 assert_eq!(ends.len(), usize::from(widens), "{size}: {:?}", h.app.preview.error);
                 if let [end] = &ends[..] {

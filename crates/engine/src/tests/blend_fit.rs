@@ -5432,6 +5432,47 @@ fn a_blend_runs_on_into_a_part_that_gets_wider() {
     }
 }
 
+/// `blend-run-on-at-a-step-0.77.0-scx-0.4.0.sc`, saved by a build on scx 0.4.0 (`solidcraft-cli run --save`): the
+/// part above twice, Whole and One (100 further along x), the edge of its narrow part chamfered 2, set to Run On for
+/// all ends and for the end at the step alone. Each ran on into the wider part: 10 x 2 x 2 / 2 along the edge and
+/// 10 x 7 x 7 / 2 past the step. scx 0.5.0 stops at the step (PF12622). The bodies stay as saved and the design says
+/// so; a rebuild says which end can't run on and keeps the setting, through an edit too (behaviour decision 216).
+#[test]
+fn a_run_on_at_a_step_saved_by_an_earlier_build_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-run-on-at-a-step-0.77.0-scx-0.4.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let of = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (ran, stopped) = (10_000.0 - 20.0 - 245.0, 10_000.0 - 20.0);
+    let run_on = |s: &Session, name: &str| {
+        let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        let (all, at) = solidcraft_doc::blend_ends_of(&f.kind).unwrap();
+        let step = at.iter().find(|e| (e.vertex.0.y - 10.0).abs() < 1e-6);
+        assert_eq!(step.map(|e| e.end.word()), Some("run_on"), "{name}: {at:?}");
+        assert_eq!((all.word() == "run_on", step.unwrap().picked), if name == "Whole Edge" { (true, false) } else { (false, true) }, "{name}");
+    };
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    for (body, name) in [("Whole", "Whole Edge"), ("One", "One End")] {
+        assert!((of(&mut s, body) - ran).abs() < 1e-6, "{body} is kept as saved");
+        run_on(&s, name);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    for distance in [2.0, 3.0] {
+        for (body, name, x) in [("Whole", "Whole Edge", "0.000"), ("One", "One End", "100.000")] {
+            if distance == 3.0 {
+                run(&mut s, "timeline.edit", json!({"feature": name, "set": {"distance": "3"}}));
+            }
+            let got = of(&mut s, body);
+            assert!((got - (stopped + 20.0 - 5.0 * distance * distance)).abs() < 1e-6, "{body} {distance}: {got}");
+            let said = said_by(&s, name);
+            let end = format!("the end at ({x}, 10.000, 20.000) is set to Run On, but this version can't run on");
+            assert!(said.contains(&end) && said.contains("the setting is kept"), "{name} {distance}: {said}");
+            run_on(&s, name);
+        }
+    }
+}
+
 /// A wall 3 thick (x 0 to 3) with an opening 30 high whose front, 1 thick, is open from y -15 to 15 and which
 /// goes on behind it to y 20: the front edge of its ceiling, (0, y, 30), ends at a wall at both ends, and behind
 /// the one at y 15 the opening widens by 5.
@@ -5531,8 +5572,8 @@ fn a_blend_over_an_opening_that_widens_stops_or_runs_on() {
 }
 
 /// A design saved before the choice builds bit for bit as it did where an opening widens, at a size that fits on
-/// the front and at one that doesn't, and an edge added to its blend goes by the blend's own word, not by a new
-/// one's (behaviour decision 216).
+/// the front and at one that doesn't, and its blend picked onto another edge goes by the blend's own word, not by a
+/// new one's (behaviour decision 216).
 #[test]
 fn a_blend_saved_before_the_choice_keeps_its_rule_over_an_opening_that_widens() {
     for d in [2.5, 3.1] {
@@ -5548,12 +5589,15 @@ fn a_blend_saved_before_the_choice_keeps_its_rule_over_an_opening_that_widens() 
         assert_eq!(volume(&mut old).to_bits(), before.to_bits(), "{d}");
         assert!(old.doc.to_json().contains("\"ends\": \"as_before\""), "{d}");
 
-        // the sill's front edge ends beside the same two walls
+        // the sill's front edge ends beside the same two walls: added where the blend fits, and in the ceiling
+        // edge's place where it doesn't (both at once don't build there by that rule)
+        let picks = if d > 3.0 { json!([[0, 0, 0]]) } else { json!([[0, 0, 30], [0, 0, 0]]) };
+        let edges = picks.as_array().unwrap().len() as f64;
         let whole = volume(&mut wall_whose_opening_widens());
-        let params = json!({"edges": [[0, 0, 30], [0, 0, 0]], "distance": d});
+        let params = json!({"edges": picks, "distance": d});
         run(&mut old, "timeline.redefine", json!({"feature": "Chamfer1", "command": "solid.chamfer", "params": params}));
         let got = whole - volume(&mut old);
-        let want = 2.0 * off_the_opening(false, d, d > 3.0);
+        let want = edges * off_the_opening(false, d, d > 3.0);
         assert!((got - want).abs() < 1e-5, "{d}: {got}, not {want}");
         assert!(old.doc.to_json().contains("\"ends\": \"as_before\""), "{d}");
     }

@@ -283,7 +283,7 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
         // An end that has no choice beside one that has is not named (decision 206).
         WarningKind::RunOnChangedNothing => {
             let place = edge_place(on, w.entity, sites);
-            format!("the {what}: Run On changed nothing at {place}: the part goes on past no end of the picked edges, so the shape is the same without it")
+            format!("the {what}: Run On changed nothing at {place}: there is no end of the picked edges that it can run on past, so the shape is the same without it")
         }
         // The rib of a sheet lower than the wall on the floor it stands on (scx PF7243): the solid is right.
         WarningKind::PartInsideWall { reach } => format!(
