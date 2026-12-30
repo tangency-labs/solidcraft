@@ -132,5 +132,21 @@
     "ui.drawing_panel.auto_min_radius": "최소 반지름",
     "ui.drawing_panel.auto_patterns": "구멍 패턴 (행 및 격자)",
     "ui.drawing_panel.auto_rounds": "둥근 모서리"
+  },
+  "hi": {
+    "cmd.drawing.auto_center_mark.defaults": "स्वचालित केंद्र चिह्न के डिफ़ॉल्ट सेट करें",
+    "cmd.drawing.auto_center_mark.hide": "स्वचालित केंद्र चिह्न छिपाएँ",
+    "ui.drawing_panel.auto_axes": "बगल से दिखने वाली केंद्र रेखाएँ",
+    "ui.drawing_panel.auto_bolt_circles": "बोल्ट वृत्त",
+    "ui.drawing_panel.auto_follow": "पैरेंट दृश्य या ड्राइंग का अनुसरण करें",
+    "ui.drawing_panel.auto_follows": "अपने पैरेंट दृश्य या ड्राइंग का अनुसरण करता है",
+    "ui.drawing_panel.auto_holes": "छेद",
+    "ui.drawing_panel.auto_limits_unread": "त्रिज्याएँ 0 से 1000000 mm तक होती हैं, सबसे बड़ी त्रिज्या 0 से अधिक होती है और सबसे छोटी से कम नहीं; चाप कोण 0 से 360 तक होता है।",
+    "ui.drawing_panel.auto_marks": "स्वचालित केंद्र चिह्न",
+    "ui.drawing_panel.auto_max_radius": "सबसे बड़ी त्रिज्या (खाली: कोई नहीं)",
+    "ui.drawing_panel.auto_min_arc": "न्यूनतम चाप कोण",
+    "ui.drawing_panel.auto_min_radius": "सबसे छोटी त्रिज्या",
+    "ui.drawing_panel.auto_patterns": "छेद पैटर्न (पंक्तियाँ और ग्रिड)",
+    "ui.drawing_panel.auto_rounds": "गोल किनारे"
   }
 }

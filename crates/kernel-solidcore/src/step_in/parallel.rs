@@ -732,7 +732,15 @@ pub(super) fn smlib_part_mode(
 /// normal, so a sheet whose file uses some faces the other way is given to SMLib with those faces
 /// turned over (exactly, on the record) and they are turned back on SMLib's body: the body faces
 /// as the file does, and each of its faces is known to be the record's face it was.
+///
+/// Flat faces written as B-splines are made planes first ([`super::flat::with_planes`]); a solid
+/// SMLib does not take with them is made as the file has it.
 pub(super) fn solid_part(solid: &solidcore_step::topology::Solid) -> std::result::Result<Part, Failure> {
+    if let Some(flat) = super::flat::with_planes(&solid.brep)
+        && let Ok(part) = record_part_with(&flat, &solid.face_origin, solid.sheet, solid.enclosing_shell_first, &solid.shell_as_listed)
+    {
+        return Ok(part);
+    }
     record_part_with(&solid.brep, &solid.face_origin, solid.sheet, solid.enclosing_shell_first, &solid.shell_as_listed)
 }
 
