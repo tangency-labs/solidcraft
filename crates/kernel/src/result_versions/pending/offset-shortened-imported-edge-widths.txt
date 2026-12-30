@@ -1,1 +1,0 @@
-offset: where it joins or cuts bodies on the way, surviving imported edges keep only the tolerance their remaining geometry needs (#42544)

@@ -27,10 +27,13 @@ use crate::cmd::{RefForm, ref_form};
 use crate::params;
 
 /// What a reference to model geometry may look like, for the descriptions.
-const REF_FORMS: &str = "a reference: `{\"edge\": [x, y, z], \"body\"?}` (the edge through that point), `{\"face\": [x, y, z], \"body\"?}` (the edges of the face), `{\"vertex\": [x, y, z], \"body\"?}`, `{\"body\": name}` (its silhouette or outline), `{\"sketch\": id or name, \"curve\": id}` or `{\"sketch\": id or name, \"point\": id}` (a curve or point of another sketch), `\"origin\"` or `{\"origin\": …}`, `{\"axis\": \"X\"|\"Y\"|\"Z\"|a construction axis's name|a component's origin axis, \"o:<ids>/origin/X\"}`, `{\"plane\": \"XY\"|\"XZ\"|\"YZ\"|a plane's name}`; text alone is `origin`, X, Y, Z (any case) or a body's name";
+const REF_FORMS: &str = "a reference: `{\"edge\": [x, y, z], \"body\"?}` (the edge through that point), `{\"face\": [x, y, z], \"body\"?}` (the edges of the face), `{\"vertex\": [x, y, z], \"body\"?}`, `{\"body\": name}` (its silhouette or outline), `{\"feature\": id or name}` (every live body of an upstream feature, tracked across rebuilds), `{\"sketch\": id or name, \"curve\": id}` or `{\"sketch\": id or name, \"point\": id}` (a curve or point of another sketch), `\"origin\"` or `{\"origin\": …}`, `{\"axis\": \"X\"|\"Y\"|\"Z\"|a construction axis's name|a component's origin axis, \"o:<ids>/origin/X\"}`, `{\"plane\": \"XY\"|\"XZ\"|\"YZ\"|a plane's name}`; text alone is `origin`, X, Y, Z (any case) or a body's name";
 
 /// The most references one `refs` takes into account: the handler reads no more.
 pub(crate) const MAX_REFS: usize = 1000;
+
+/// The most `faces` one `sketch.project_to_surface` takes.
+pub(crate) const MAX_TARGET_FACES: usize = 100;
 
 /// Whether text is what `cmd/sketch_project.rs` reads as the origin or an origin axis, which is
 /// settled without the design; any other text may be a body's name.
@@ -92,6 +95,7 @@ impl JsonSchema for ProjectRef {
                     "required": ["sketch", "point"]
                 },
                 {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
+                {"type": "object", "properties": {"feature": {"type": ["number", "string"]}}, "required": ["feature"]},
                 {"type": "object", "properties": {"axis": {"type": "string"}}, "required": ["axis"]},
                 {"type": "object", "properties": {"plane": {"type": "string"}}, "required": ["plane"]},
                 {"type": "object", "required": ["origin"]}
@@ -413,8 +417,45 @@ impl JsonSchema for SurfaceCurves {
     }
 }
 
-/// Project curves of other sketches along the active sketch's normal onto a face of the model,
-/// as linked 3D curves. One undo step.
+/// The `faces` of `sketch.project_to_surface`: 1 to 100 of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetFaces(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for TargetFaces {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(list)
+                if (1..=MAX_TARGET_FACES).contains(&list.len()) && list.iter().all(|v| matches!(ref_form(v), Ok(RefForm::Face { .. }))) =>
+            {
+                Ok(TargetFaces(list))
+            }
+            _ => Err(D::Error::custom(whole("`faces` must list 1…100 faces, each {face: [x,y,z], body?}"))),
+        }
+    }
+}
+
+impl JsonSchema for TargetFaces {
+    fn schema_name() -> Cow<'static, str> {
+        "TargetFaces".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "From 1 to 100 faces, each {\"face\": [x, y, z] in mm on it, \"body\": its body's name, optional}. Give one point on each face.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_TARGET_FACES,
+            "items": {
+                "type": "object",
+                "properties": {"face": point, "body": {"type": "string"}},
+                "required": ["face"]
+            }
+        })
+    }
+}
+
+/// Project curves of other sketches along the active sketch's normal onto one or more faces of
+/// the model, as linked 3D curves. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
 pub struct ProjectToSurfaceParams {
@@ -425,10 +466,15 @@ pub struct ProjectToSurfaceParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceCurves")]
     pub curves: Option<SurfaceCurves>,
-    /// A point [x, y, z] in mm on the target face.
+    /// A point [x, y, z] in mm on the target face. Needed unless `faces` is given.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TargetFacePoint")]
     pub face: Option<TargetFacePoint>,
+    /// Further faces to project onto in the same step, or all of them: each curve gets its piece on
+    /// each face it runs over, so a curve can cross from one face to the next. At most 1000 curves
+    /// times faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<TargetFaces>,
     /// The face's body. Default: any body the point is on. Text only; anything else is read as
     /// left out.
     #[serde(default)]
@@ -475,7 +521,7 @@ impl JsonSchema for SurfaceDirectionParam {
 
 fn surface_required(schema: &mut Schema) {
     require(schema, "curves");
-    require(schema, "face");
+    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
 }
 
 /// One side of `sketch.intersection_curve`: a body, a face, or a curve of another sketch.
@@ -822,9 +868,9 @@ pub struct SketchLinkResult {
 /// What `sketch.project_to_surface` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectToSurfaceResult {
-    /// One link for each curve that lands on the face, in order.
+    /// One link for each curve and each face it lands on: curve by curve, in the order of the faces.
     pub links: Vec<LinkMade>,
-    /// The curves that miss the face (beside it, seen along the direction), left out, each with
+    /// The curves that miss every face (beside it, seen along the direction), left out, each with
     /// the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedCurve>,

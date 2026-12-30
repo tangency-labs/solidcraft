@@ -2792,6 +2792,7 @@ fn next_certified_cut(
                 interval: b.edge(e)?.interval,
                 // A cut keeps the edge's faces, so whether it bounds a plane does not change.
                 bounds_plane: orig_ends.bounds_plane,
+                section: orig_ends.section,
                 faces_tangent: [
                     if kept_s {
                         copy_tangent(&orig_ends.faces_tangent[0])
@@ -4165,6 +4166,8 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                             continue;
                                         };
                                         if ta < tb {
+                                            // One trim can have hundreds of spans (#43295).
+                                            k.check_cancelled(OP)?;
                                             // (nor below the largest gap so far: the
                                             // bound is the largest of the pieces')
                                             let d = bounds::curves_within(
@@ -4179,6 +4182,8 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
                                     }
                                     Ok(max_diff)
                                 })();
+                                // A stop is not a failed comparison: hand it on.
+                                k.check_cancelled(OP)?;
                                 if let Ok(uv_diff) = uv_diff_res {
                                     if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(
                                         k,
