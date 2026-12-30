@@ -200,11 +200,18 @@ pub enum Asm {
     Interference {
         result: Option<Value>,
         overlaps: Vec<Mesh>,
-        of: Vec<Sel>,
+        /// What the result is for, and what its groups came to.
+        of: (Asked, Made),
         /// Pairs closer than this (mm, as typed) are listed too.
         clearance: String,
+        /// What the picked parts are checked against, and which pairs are left out.
+        scope: Scope,
+        /// The picks of Chosen parts, kept while another choice hides them.
+        chosen: Vec<Sel>,
         /// Compute's check under way (its reply lands here).
-        check: Option<Check>,
+        check: Option<Check<(Asked, Made)>>,
+        /// Cancel stopped the last check: there is no list, which clears nothing.
+        stopped: bool,
         /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
         pick: usize,
         reason: String,
@@ -235,13 +242,79 @@ pub enum Asm {
 }
 
 /// Interference's check off the window thread: where it leaves its reply (the check's and the
-/// shared volumes' meshes), the design and the picks it checked, and when it started.
+/// shared volumes' meshes), the design and what it checked (Socket Reach's: its picks), and when it
+/// started.
 #[derive(Clone, Debug)]
-pub struct Check {
+pub struct Check<Of = Vec<Sel>> {
     reply: std::sync::Arc<std::sync::Mutex<Option<(Value, Vec<Mesh>)>>>,
     design: std::sync::Weak<solidcraft_engine::doc::Document>,
-    of: Vec<Sel>,
+    of: Of,
+    /// Stops Interference's check once nothing waits for it: cancelled, or the window closed.
+    stop: std::sync::Arc<StopOnDrop>,
     started: f64,
+}
+
+/// Stops the work under it when it is dropped.
+#[derive(Debug, Default)]
+struct StopOnDrop(solidcraft_engine::kernel::Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// What Interference checks the picked parts against (#39277), in the order the window lists it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Against {
+    /// Every other body of the design.
+    #[default]
+    EverythingElse,
+    /// The parts of a second pick.
+    ChosenParts,
+    /// The picked parts among themselves.
+    EachOther,
+}
+
+/// Interference's Check against choices, and the texts the window lists them under.
+const AGAINST: [Against; 3] = [Against::EverythingElse, Against::ChosenParts, Against::EachOther];
+const AGAINST_TEXTS: [&str; 3] = ["dialog.interference_else", CHOSEN_PARTS, "dialog.interference_each"];
+
+/// The pick box Check against shows for Chosen parts.
+pub(crate) const CHOSEN_PARTS: &str = "dialog.interference_chosen";
+
+/// Interference's Check against, Skip pairs in and thread settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub against: Against,
+    /// An index into [`SKIP_WITHIN`].
+    pub skip: usize,
+    pub leave_threads: bool,
+}
+
+/// Interference's Skip pairs in, as `skip_within` takes it, and the texts of its choices.
+const SKIP_WITHIN: [Option<&str>; 3] = [None, Some("component"), Some("occurrence")];
+const SKIP_TEXTS: [&str; 3] = ["dialog.interference_skip_none", "dialog.interference_skip_component", "dialog.interference_skip_occurrence"];
+
+/// What a check was asked: the picks of its two groups and its settings. A result for something
+/// else than the window shows clears nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Asked {
+    parts: Vec<Sel>,
+    /// What Chosen parts holds; empty with another choice.
+    chosen: Vec<Sel>,
+    clearance: String,
+    scope: Scope,
+}
+
+/// What a check's two groups came to, for what the window says about its reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    /// How many picked parts there are (0: none picked, every body is checked).
+    parts: usize,
+    /// The pairs of solid bodies the groups make, before Skip pairs in leaves any out. `None` where a
+    /// component envelope is in one: it makes no pair with the bodies inside it.
+    pairs: Option<usize>,
 }
 
 /// The snap under the cursor, remembered for the selection it was found for.
@@ -661,9 +734,12 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Asm::Interference {
                 result: None,
                 overlaps: Vec::new(),
-                of: Vec::new(),
+                of: Default::default(),
                 clearance: "0".into(),
+                scope: Scope::default(),
+                chosen: Vec::new(),
                 check: None,
+                stopped: false,
                 pick: 0,
                 reason: String::new(),
                 design: std::sync::Weak::new(),
@@ -2593,8 +2669,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
-            let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+        Asm::Interference { result, overlaps, of, clearance, scope, chosen, check, stopped, pick, reason, design } => {
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
                     Ok(None) => {
@@ -2617,31 +2692,55 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
                 (*result, *overlaps) = (None, Vec::new());
             }
+            against_row(host, scope, inputs, active, chosen);
+            let asked = Asked {
+                parts: sel_items(inputs, 0).to_vec(),
+                chosen: inputs.iter().find(|i| i.label == CHOSEN_PARTS).map(|i| i.items.clone()).unwrap_or_default(),
+                clearance: String::new(),
+                scope: *scope,
+            };
+            // Chosen parts with none chosen is no question yet.
+            let ready = asked.parts.is_empty() || scope.against != Against::ChosenParts || !asked.chosen.is_empty();
+            if !ready {
+                host.show([Field::hint("interference_choose", tr!("dialog.interference_choose"))]);
+            } else if let Some(text) = in_both(app, &asked) {
+                host.show([Field::hint("interference_in_both", &text)]);
+            }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
+            host.show([
+                Field::choice("interference_skip", "dialog.interference_skip", &mut scope.skip, &SKIP_TEXTS)
+                    .with_help(tr!("dialog.interference_skip_tip")),
+                Field::toggle("interference_threads", tr!("dialog.interference_threads"), &mut scope.leave_threads)
+                    .with_help(tr!("dialog.interference_threads_tip")),
+            ]);
+            let asked = Asked { clearance: clearance.clone(), scope: *scope, ..asked };
             let mut action = false;
             let label = if let Some(started) = check.as_ref().map(|c| c.started) {
                 let seconds = ((crate::now_ms() - started) / 1000.0).floor().max(0.0);
                 host.show([Field::hint("interference_running", &tr!("dialog.computing", seconds = &format!("{seconds:.0}")))]);
                 tr!("ui.cancel")
-            } else if result.is_some() && *of != picked {
+            } else if result.is_some() && of.0 != asked {
                 tr!("dialog.compute_again")
             } else {
                 tr!("dialog.compute")
             };
-            host.show([Field::action("interference_check", label, true, &mut action)]);
+            host.show([Field::action("interference_check", label, ready || check.is_some(), &mut action)]);
             if action {
                 if check.is_some() {
-                    *check = None;
+                    (*check, *stopped) = (None, true);
                 } else {
-                    (*result, *overlaps) = (None, Vec::new());
-                    *check = Some(interference(app, &picked, clearance));
+                    (*result, *overlaps, *stopped) = (None, Vec::new(), false);
+                    *check = Some(interference(app, &asked));
                 }
                 host.request_frame_after(std::time::Duration::ZERO);
+            }
+            if *stopped {
+                host.show([Field::hint("interference_stopped", tr!("dialog.interference_stopped"))]);
             }
             if check.is_none()
                 && let Some(r) = result.as_ref()
             {
-                interference_rows(app, host, r);
+                interference_rows(app, host, r, of, of.0 == asked);
                 if let Some(text) = interference_csv(r) {
                     let mut copy = false;
                     host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
@@ -2652,8 +2751,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
                 // Mark a listed pair intended, or unmark one (#32248); the check runs again.
                 if intended_controls(app, host, r, pick, reason) {
+                    // Of the groups the list is for: what is picked since is for Compute again.
                     (*result, *overlaps) = (None, Vec::new());
-                    *check = Some(interference(app, &picked, clearance));
+                    *check = Some(interference(app, &of.0));
                     host.request_frame_after(std::time::Duration::ZERO);
                 }
             }
@@ -2721,7 +2821,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
 fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
     let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let check = Check {
+        reply: Default::default(),
+        design: std::sync::Arc::downgrade(&app.session.doc),
+        of: picked,
+        stop: Default::default(),
+        started: crate::now_ms(),
+    };
     let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
         Sel::Edge { point, .. } => Some(*point),
         _ => None,
@@ -2989,33 +3095,144 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
     }
 }
 
+/// Interference's Check against, shown once a part is picked: with none every body is checked
+/// against every other. Chosen parts brings its pick box, right under the choice, and takes it away
+/// again; its picks wait in `chosen` meanwhile.
+fn against_row(host: &mut impl ToolBody, scope: &mut Scope, inputs: &mut Vec<SelInput>, active: &mut usize, chosen: &mut Vec<Sel>) {
+    let at = inputs.iter().position(|i| i.label == CHOSEN_PARTS);
+    let picked = !sel_items(inputs, 0).is_empty();
+    let mut choice = AGAINST.iter().position(|a| *a == scope.against).unwrap_or(0);
+    if picked {
+        host.show([Field::choice("interference_against", "dialog.interference_against", &mut choice, &AGAINST_TEXTS)
+            .with_help(tr!("dialog.interference_against_tip"))
+            .reveals(if at.is_some() { &[CHOSEN_PARTS] } else { &[] })]);
+    } else if at.is_some() {
+        host.hide_picks(&[CHOSEN_PARTS]);
+    }
+    let now = AGAINST.get(choice).copied().unwrap_or_default();
+    let changed = scope.against != now;
+    scope.against = now;
+    match (at, picked && scope.against == Against::ChosenParts) {
+        (None, true) => {
+            let mut input =
+                SelInput::new(CHOSEN_PARTS, crate::selection::BODY_OR_FEATURE, true).tip("dialog.interference_chosen_tip").follows_control();
+            input.items = std::mem::take(chosen);
+            inputs.push(input);
+            // Just chosen, it takes the next picks.
+            if changed {
+                *active = inputs.len() - 1;
+            }
+        }
+        (Some(at), false) => {
+            *chosen = inputs.remove(at).items;
+            *active = (*active).min(inputs.len().saturating_sub(1));
+        }
+        _ => {}
+    }
+}
+
+/// What the window says of parts picked into both of Interference's groups: none is checked
+/// against itself.
+fn in_both(app: &SolveApp, asked: &Asked) -> Option<String> {
+    if asked.chosen.is_empty() {
+        return None;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let named = |picks: &[Sel]| crate::dialogs::resolve_sel_body_names(&app.session.doc, &world, picks);
+    let parts: std::collections::HashSet<String> = named(&asked.parts).into_iter().collect();
+    let both: Vec<String> = named(&asked.chosen).into_iter().filter(|name| parts.contains(name)).collect();
+    match both.as_slice() {
+        [] => None,
+        [one] => Some(tr!("dialog.interference_in_both_one", part = one)),
+        more => Some(tr!("dialog.interference_in_both", count = &more.len().to_string())),
+    }
+}
+
+/// The parameters of `inspect.clearance` for what is asked, and what its groups come to; or why
+/// there is nothing to ask.
+fn interference_params(app: &SolveApp, asked: &Asked) -> Result<(Value, Made), &'static str> {
+    use solidcraft_engine::doc::{FeatureKind, ModelBody};
+    let (doc, world) = (&app.session.doc, crate::open_meshing::session_world(&app.session));
+    let named = |picks: &[Sel]| {
+        let names = crate::dialogs::resolve_sel_body_names(doc, &world, picks);
+        if names.is_empty() { Err(tr!("ui.components_from_bodies_required")) } else { Ok(names) }
+    };
+    let (scale, _) = crate::prefs::unit_scale(&doc.units);
+    let clearance = crate::prefs::parse_length_mm(&asked.clearance, scale).filter(|v| *v >= 0.0).ok_or(tr!("dialog.clearance_invalid"));
+    let bodies = if asked.parts.is_empty() { None } else { Some(named(&asked.parts)?) };
+    // The command leaves component envelopes out unless they are named, so the rest names none.
+    let envelope = |b: &ModelBody| doc.feature(b.feature).is_some_and(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. }));
+    let against = match (&bodies, asked.scope.against) {
+        (None, _) | (_, Against::EachOther) => None,
+        (Some(_), Against::ChosenParts) => Some(named(&asked.chosen)?),
+        (Some(own), Against::EverythingElse) => {
+            let own: std::collections::HashSet<&str> = own.iter().map(String::as_str).collect();
+            Some(world.bodies.iter().filter(|b| !own.contains(b.name.as_str()) && !envelope(b)).map(|b| b.name.clone()).collect())
+        }
+    };
+    let mut p = json!({ "clearance": clearance?, "nearest": 1 });
+    if let Some(names) = &bodies {
+        p["bodies"] = json!(names);
+    }
+    if let Some(names) = &against {
+        p["against"] = json!(names);
+    }
+    if let Some(within) = SKIP_WITHIN.get(asked.scope.skip).copied().flatten() {
+        p["skip_within"] = json!(within);
+    }
+    if asked.scope.leave_threads {
+        p["ignore_thread_engagement"] = json!(true);
+    }
+    let made = Made { parts: bodies.as_ref().map_or(0, Vec::len), pairs: pairs_made(&world, bodies.as_deref(), against.as_deref(), envelope) };
+    Ok((p, made))
+}
+
+/// The pairs of solid bodies `bodies` (`None`: every body) make among themselves, or with `against`:
+/// each once, whichever group its two are in.
+fn pairs_made(
+    world: &solidcraft_engine::doc::ModelState,
+    bodies: Option<&[String]>,
+    against: Option<&[String]>,
+    envelope: impl Fn(&solidcraft_engine::doc::ModelBody) -> bool,
+) -> Option<usize> {
+    let solids = |names: &[String]| -> Option<std::collections::HashSet<String>> {
+        let found = || names.iter().filter_map(|n| world.body(n)).filter(|b| !b.body.is_mesh());
+        (!found().any(&envelope)).then(|| found().map(|b| b.name.clone()).collect())
+    };
+    let Some(bodies) = bodies else {
+        let n = world.bodies.iter().filter(|b| !b.body.is_mesh() && !envelope(b)).count();
+        return Some(n * n.saturating_sub(1) / 2);
+    };
+    let bodies = solids(bodies)?;
+    let Some(against) = against else { return Some(bodies.len() * bodies.len().saturating_sub(1) / 2) };
+    let against = solids(against)?;
+    // The bodies in both groups: none makes a pair with itself, and two of them make one, not two.
+    let both = bodies.intersection(&against).count();
+    Some((bodies.len() * against.len()).saturating_sub(both * (both + 1) / 2))
+}
+
 /// Start Compute's check (overlaps, pairs closer than the clearance, each body's nearest
 /// neighbour) and find the overlapping volumes (world placement) to show in red. Off the window
 /// thread, on a kernel thread, when the app runs commands there: a slow pair froze the window
-/// until the app was closed (#11483). Else at once.
-fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
-    let check =
-        Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
-    let names: Vec<String> = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked);
-    if !picked.is_empty() && names.is_empty() {
-        if let Ok(mut slot) = check.reply.lock() {
-            *slot = Some((json!({ "error": tr!("ui.components_from_bodies_required") }), Vec::new()));
-        }
-        return check;
-    }
-    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
-    let reply = match crate::prefs::parse_length_mm(clearance, scale) {
-        Some(v) if v >= 0.0 => {
-            let mut p = json!({ "clearance": v, "nearest": 1 });
-            if !names.is_empty() {
-                p["bodies"] = json!(names);
-            }
+/// until the app was closed (#11483). Else at once. Dropped, the check stops.
+fn interference(app: &SolveApp, asked: &Asked) -> Check<(Asked, Made)> {
+    let mut check = Check {
+        reply: Default::default(),
+        design: std::sync::Arc::downgrade(&app.session.doc),
+        of: (asked.clone(), Made::default()),
+        stop: Default::default(),
+        started: crate::now_ms(),
+    };
+    let reply = match interference_params(app, asked) {
+        Ok((p, made)) => {
+            check.of.1 = made;
             #[cfg(not(target_arch = "wasm32"))]
             if app.apply_off_thread.is_some() {
-                let (ahead, world, out, params) =
-                    (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let (stop, world, out, params) =
+                    (check.stop.0.clone(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let ahead = app.session.scratch_until(stop.clone()).ahead();
                 let spawned = solidcraft_engine::kernel::kernel_thread("interference").spawn(move || {
-                    let r = check_now(ahead, &world, params);
+                    let r = stop.within(|| check_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -3026,7 +3243,7 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
             }
             check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
         }
-        _ => (json!({ "error": tr!("dialog.clearance_invalid") }), Vec::new()),
+        Err(why) => (json!({ "error": why }), Vec::new()),
     };
     if let Ok(mut slot) = check.reply.lock() {
         *slot = Some(reply);
@@ -3210,7 +3427,9 @@ fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pi
     }
 }
 
-fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+/// The reply `r` of the check `of`. `current`: it is for what the window shows now, so an empty list
+/// may say that there is no interference.
+fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, (of, made): &(Asked, Made), current: bool) {
     use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
@@ -3221,17 +3440,49 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     // `inspect.clearance` says so when it had no pair to check: its empty lists then clear no body
     // (#39277). Its own words name the command's parameters, so the window has others. The bodies it
     // can't check are listed below all the same.
+    let count = |key: &str| r[key].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    // The pairs the check covered: those it measured and those whose boxes are too far apart.
+    let covered = count("pairs_checked").saturating_add(count("pairs_pruned"));
+    let truncated = r["truncated"].as_bool().unwrap_or(false);
+    // Past the most pairs of one check it is not known which were skipped and which not reached.
+    let skipped = if of.scope.skip == 0 || truncated { 0 } else { made.pairs.map_or(0, |all| all.saturating_sub(covered)) };
     if r["note"].is_string() {
-        host.show([Field::warning("nothing_checked", tr!("dialog.interference_nothing_checked"))]);
+        let text = if skipped > 0 {
+            tr!("dialog.interference_all_skipped")
+        } else if made.parts == 1 && of.scope.against == Against::EachOther {
+            tr!("dialog.interference_second_part")
+        } else {
+            tr!("dialog.interference_nothing_checked")
+        };
+        host.show([Field::warning("nothing_checked", text)]);
     } else {
-        host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
-        if hits.is_empty() && unchecked.is_empty() {
+        if made.parts == 0 {
+            host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &count("bodies").to_string()))]);
+        } else {
+            host.show([Field::value("pairs_checked", tr!("dialog.interference_pairs_checked"), &covered.to_string())]);
+        }
+        if truncated {
+            let most = solidcraft_engine::schema::clearance::MAX_PAIRS.to_string();
+            host.show([Field::warning("interference_truncated", &tr!("dialog.interference_truncated", count = &most))]);
+        }
+        if current && !truncated && hits.is_empty() && unchecked.is_empty() {
             host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
         }
+        if made.parts > 1 && of.scope.against == Against::EverythingElse {
+            host.show([Field::hint("interference_not_each_other", tr!("dialog.interference_not_each_other"))]);
+        }
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
-    {
-        return;
+    // What was left out, so a short list is not read as more than it is.
+    if skipped > 0 {
+        host.show([Field::value("interference_skipped", tr!("dialog.interference_skipped"), &skipped.to_string())]);
+    }
+    let threads = if of.scope.leave_threads { list("thread_engagements").len() } else { 0 };
+    if threads > 0 {
+        let text = match threads {
+            1 => tr!("dialog.interference_threads_left_out_one").to_owned(),
+            n => tr!("dialog.interference_threads_left_out", count = &n.to_string()),
+        };
+        host.show([Field::hint("interference_threads_out", &text)]);
     }
     let mut groups = Vec::new();
     for (key, heading, metric, field, power, severity) in [
@@ -3299,6 +3550,10 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
             severity: ResultSeverity::Normal,
             rows,
         });
+    }
+    // A body no pair was made with has a nearest list with nothing in it.
+    if groups.is_empty() {
+        return;
     }
     host.show([Field::control(
         "interference_results",

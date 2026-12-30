@@ -258,6 +258,22 @@ made. Contact sets stop motion where bodies would pass through each other,
 **Motion Study** keys joint values along a timeline, and **Interference** shows overlapping
 volumes in red, lists the pairs closer than its **Clearance** and each body's nearest neighbour.
 
+With nothing selected, Interference checks every body against every other. Select the parts you
+changed and **Check against** says what they are checked against:
+
+- **Everything else**, as the window opens: every other body of the design. The selected bodies are
+  not checked against each other, and the window says so.
+- **Chosen parts**: the bodies you select in a second field, such as a housing and its screws. Only
+  pairs with one body from each group are checked. A body in both groups is not checked against
+  itself.
+- **Each other**: only the selected bodies among themselves.
+
+**Skip pairs in** leaves out bodies that belong together: those in one placed component, or directly
+in one occurrence. **Leave out screws in their thread** leaves out a screw in a tapped hole of its own
+thread. The result says how many pairs were checked and how many were left out for each reason. Where
+nothing was checked, where **Cancel** stopped the check, or where not every pair was reached, it says
+that instead of "no interference".
+
 In the Joint and Joint Origin dialogs, picking a straight edge puts the origin at its midpoint
 with the motion axis along that edge. A revolute joint turns about the picked edge; a slider
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins

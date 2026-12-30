@@ -3027,7 +3027,7 @@
   "help.inspect.curvature_map": "Färbt Flächen danach, wie stark sie gekrümmt sind, rot bei kleinem Radius. Damit finden Sie enge Stellen und beurteilen, wie glatt eine Fläche ist.",
   "help.inspect.draft": "Färbt Flächen nach ihrem Formschrägenwinkel zur Entformungsrichtung und markiert die mit zu wenig. Damit prüfen Sie ein Teil vor dem Spritzgießen oder Gießen.",
   "help.inspect.environment_map": "Zeigt das Modell mit spiegelnder Oberfläche. Damit beurteilen Sie den Verlauf von Flächen an der Art, wie Spiegelungen darüber laufen.",
-  "help.inspect.interference": "Findet Körper, die sich überschneiden, und zeigt jede Überschneidung mit ihrem Volumen. Damit prüfen Sie eine Baugruppe auf kollidierende Teile.",
+  "help.inspect.interference": "Findet Körper, die sich überschneiden, und zeigt jede Überschneidung mit ihrem Volumen. Damit prüfen Sie eine Baugruppe auf kollidierende Teile. Wählen Sie vorher Körper aus, um sie gegen alles andere, gegen gewählte Teile oder untereinander zu prüfen.",
   "help.inspect.isocurve": "Zeichnet die isoparametrischen Kurven von Flächen, das Raster, auf dem die Fläche aufbaut. Damit sehen Sie, wie eine Fläche verläuft und wo sie sich staucht.",
   "help.inspect.measure": "Misst Längen, Abstände, Winkel, Flächen und Radien zwischen den gewählten Elementen oder Volumen und Masse von Körpern. Damit prüfen Sie Maße und Abstände.",
   "help.inspect.minimum_radius": "Findet den kleinsten Krümmungsradius von Kurven, Kanten oder Flächen und seine Lage. Damit prüfen Sie, ob ein Werkzeug oder eine Düse der Form folgen kann.",

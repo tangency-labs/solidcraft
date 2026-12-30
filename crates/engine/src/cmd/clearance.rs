@@ -53,7 +53,7 @@ pub(super) const TOLERANCE: f64 = 1e-6;
 /// Most bodies one call takes.
 const MAX_BODIES: usize = 20_000;
 /// Most pairs whose grown boxes meet that one call measures.
-const MAX_PAIRS: usize = 200_000;
+const MAX_PAIRS: usize = crate::schema::clearance::MAX_PAIRS;
 /// Most pairs `pairs` lists.
 const MAX_PAIR_LIST: usize = crate::schema::clearance::MAX_PAIR_LIST;
 /// Maximum concurrent workers during `inspect.clearance` mesh preparation and pair checks.

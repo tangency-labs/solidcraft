@@ -3075,7 +3075,7 @@
   "help.inspect.curvature_map": "Colors faces by how strongly they curve, red where the radius is small. Use it to find tight spots and to judge how smooth a surface is.",
   "help.inspect.draft": "Colors faces by their draft angle to a pull direction, marking those with too little. Use it to check a part before molding or casting.",
   "help.inspect.environment_map": "Shows the model with a reflective, mirror-like finish. Use it to judge the flow of surfaces by the way reflections run across them.",
-  "help.inspect.interference": "Finds bodies that overlap and shows each overlap with its volume. Use it to check an assembly for parts that collide.",
+  "help.inspect.interference": "Finds bodies that overlap and shows each overlap with its volume. Use it to check an assembly for parts that collide. Select bodies first to check them against everything else, against chosen parts or against each other.",
   "help.inspect.isocurve": "Draws the isoparametric curves of faces, the grid the surface is built on. Use it to see how a surface flows and where it bunches up.",
   "help.inspect.measure": "Measures lengths, distances, angles, areas and radii between what you pick, or the volume and mass of bodies. Use it to check sizes and clearances.",
   "help.inspect.minimum_radius": "Finds the smallest radius of curvature of curves, edges or faces, and where it is. Use it to check that a tool or nozzle can follow the shape.",

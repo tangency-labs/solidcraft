@@ -19,6 +19,8 @@ pub const MAX_NEAREST: usize = 1000;
 pub const MAX_CLEARANCE: f64 = 1e6;
 /// Most pairs `pairs` lists.
 pub const MAX_PAIR_LIST: usize = 100_000;
+/// Most pairs whose boxes meet that one call measures; with more it says `truncated`.
+pub const MAX_PAIRS: usize = 200_000;
 
 /// What `envelopes` says when it is neither true nor false, here and in `inspect.interference`.
 pub(crate) const ENVELOPES_MESSAGE: &str = "`envelopes` must be true (check each component envelope instead of the bodies inside it) or false";

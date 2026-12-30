@@ -5252,7 +5252,7 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
     };
     // Compute as its button starts it, then frames until its reply is read.
     let compute = |app: &mut SolveApp, change: bool| {
-        let c = interference(app, &[], "0");
+        let c = interference(app, &Asked { clearance: "0".into(), ..Default::default() });
         if let Some(Kind::Assembly(Asm::Interference { result, overlaps, check, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) {
             (*result, *overlaps, *check) = (None, Vec::new(), Some(c));
         }
@@ -7844,12 +7844,41 @@ mod motion_trace_preview {
     }
 }
 
-/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
-/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// Interference's form in `h`'s window.
+fn interference_form(h: &mut crate::scenario::Harness) -> &mut Asm {
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Assembly(k @ Asm::Interference { .. })) => k,
+        _ => panic!("the Interference window is open"),
+    }
+}
+
+/// Interference opened with `bodies` selected, checking them against `against`.
+fn open_interference(h: &mut crate::scenario::Harness, bodies: &[&str], against: Against) {
+    h.app.dialog = None;
+    h.app.session.selection = bodies.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+    h.app.start("inspect.interference");
+    if let Asm::Interference { scope, .. } = interference_form(h) {
+        scope.against = against;
+    }
+    h.settle();
+}
+
+/// The reply Compute got in `h`'s window.
+fn compute_interference(h: &mut crate::scenario::Harness) -> Value {
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    match interference_form(h) {
+        Asm::Interference { result: Some(r), check: None, .. } => r.clone(),
+        k => panic!("no result: {k:?}"),
+    }
+}
+
+/// #39277: Interference with one body selected and Each other, which makes no pair, says that nothing was
+/// checked and not "no interference", though the body overlaps another. With both selected it lists the
 /// overlap, which can be marked intended, and with two bodies apart it says there is none.
 #[test]
 fn interference_with_one_body_selected_says_nothing_was_checked() {
-    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    let nothing = "Nothing was checked. Select a second part, or check against everything else.";
     for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
         let mut h = crate::scenario::Harness::new();
         for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
@@ -7857,15 +7886,265 @@ fn interference_with_one_body_selected_says_nothing_was_checked() {
                 .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
                 .unwrap();
         }
-        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
-        h.app.start("inspect.interference");
-        h.settle();
-        h.step(&json!({"widget": "Compute"})).unwrap();
-        h.settle();
+        open_interference(&mut h, picked, Against::EachOther);
+        compute_interference(&mut h);
         for text in [nothing, "Mark intended", "no interference"] {
             assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
         }
     }
+}
+
+/// #39277's example: a 60 × 40 × 10 plate with a 10 mm hole at (20, 20), a 9.8 mm pin in it (0.1 mm of
+/// gap all round), a cube 0.3 mm past the plate's end, and a cube that shares its last 10 × 10 × 5 mm with
+/// the plate (500 mm³).
+fn plate_pin_stop_and_clash() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    let cube = |name: &str, corner: Value| json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": name});
+    for (command, params) in [
+        ("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})),
+        ("solid.hole", json!({"position": [20, 20, 10], "diameter": 10})),
+        ("solid.cylinder", json!({"base": [20, 20, 0], "axis": "Z", "radius": 4.9, "height": 10, "operation": "new", "body_name": "Pin"})),
+        ("solid.box", cube("Stop", json!([60.3, 0, 0]))),
+        ("solid.box", cube("Clash", json!([50, 30, 5]))),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h
+}
+
+/// #39277: the window checks the selected bodies against every other one (as it opens), against a second
+/// pick or among themselves, and all bodies with none selected, with the pairs and numbers the command
+/// gives for the same question.
+#[test]
+fn interference_checks_the_selected_bodies_against_the_rest_chosen_parts_or_each_other() {
+    let mut h = plate_pin_stop_and_clash();
+    let (clash, pin, stop) = (("Clash", 500.0), ("Pin", 0.1), ("Stop", 0.3));
+    let all = json!(["Pin", "Stop", "Clash"]);
+    // What is picked, what it is checked against, the command's parameters, the pairs covered, and what
+    // the plate overlaps and comes too close to.
+    let cases = [
+        (&[][..], Against::EverythingElse, &[][..], json!({}), 6, &[clash][..], &[pin, stop][..]),
+        (&["Plate"][..], Against::EverythingElse, &[][..], json!({"bodies": ["Plate"], "against": all}), 3, &[clash][..], &[pin, stop][..]),
+        (
+            &["Plate"][..],
+            Against::ChosenParts,
+            &["Pin", "Stop"][..],
+            json!({"bodies": ["Plate"], "against": ["Pin", "Stop"]}),
+            2,
+            &[][..],
+            &[pin, stop][..],
+        ),
+        // Plate and Pin in both groups: Plate with Pin once, not with itself, and each with Clash.
+        (
+            &["Plate", "Pin"][..],
+            Against::ChosenParts,
+            &["Plate", "Pin", "Clash"][..],
+            json!({"bodies": ["Plate", "Pin"], "against": ["Plate", "Pin", "Clash"]}),
+            3,
+            &[clash][..],
+            &[pin][..],
+        ),
+        (&["Plate", "Pin"][..], Against::EachOther, &[][..], json!({"bodies": ["Plate", "Pin"]}), 1, &[][..], &[pin][..]),
+    ];
+    for (picked, against, chosen, mut params, pairs, overlaps, near) in cases {
+        open_interference(&mut h, picked, against);
+        if let Asm::Interference { clearance, scope, .. } = interference_form(&mut h) {
+            *clearance = "0.5 mm".into();
+            assert!(scope.skip == 0 && !scope.leave_threads, "no pair is left out as it opens");
+        }
+        if let Some(input) = h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == CHOSEN_PARTS) {
+            input.items = chosen.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        }
+        h.settle();
+        let r = compute_interference(&mut h);
+        let found = |key: &str, number: &str| -> Vec<(String, f64)> {
+            let other = |hit: &Value| if hit["a"] == "Plate" { hit["b"].clone() } else { hit["a"].clone() };
+            r[key].as_array().unwrap().iter().map(|hit| (other(hit).as_str().unwrap().to_string(), hit[number].as_f64().unwrap())).collect()
+        };
+        for (got, want) in [(found("overlaps", "volume_mm3"), overlaps), (found("near", "distance_mm"), near)] {
+            assert_eq!(got.len(), want.len(), "{picked:?} {against:?}: {r}");
+            for ((name, value), (want_name, want)) in got.iter().zip(want) {
+                assert!(name == want_name && (value - want).abs() < 1e-6, "{picked:?} {against:?}: {name} {value}");
+            }
+        }
+        params["clearance"] = json!(0.5);
+        params["nearest"] = json!(1);
+        let command = h.app.run("inspect.clearance", params).unwrap();
+        for key in ["overlaps", "near", "nearest", "unchecked", "bodies", "pairs_checked", "pairs_pruned"] {
+            assert_eq!(r[key], command[key], "{picked:?} {against:?}: {key}");
+        }
+        let covered = r["pairs_checked"].as_u64().unwrap() + r["pairs_pruned"].as_u64().unwrap();
+        let Asm::Interference { of: (_, made), .. } = interference_form(&mut h) else { panic!() };
+        assert_eq!((covered, made.pairs), (pairs, Some(pairs as usize)), "{picked:?} {against:?}");
+        assert_eq!(h.widget("Pairs checked").is_some(), !picked.is_empty(), "{picked:?}: with none it says how many bodies, as before");
+        assert_eq!(h.widget("no interference").is_some(), overlaps.is_empty(), "{picked:?} {against:?}");
+    }
+    // Two bodies against the rest: Plate and Clash overlap, and the window says that it did not look.
+    let not_each_other = "The selected bodies were not checked against each other. Each other does that.";
+    open_interference(&mut h, &["Plate", "Clash"], Against::EverythingElse);
+    let r = compute_interference(&mut h);
+    assert_eq!(r["overlaps"], json!([]), "{r}");
+    assert!(h.widget(not_each_other).is_some());
+}
+
+/// #39277: Check against shows once a body is picked. Chosen parts brings a second pick box, which takes
+/// the next picks and keeps them while another choice hides it; Compute waits for it, and a body in both
+/// groups is named. A result for other picks or settings than the window shows says nothing is clear.
+#[test]
+fn interference_chosen_parts_are_picked_in_a_box_of_their_own() {
+    let mut h = plate_pin_stop_and_clash();
+    open_interference(&mut h, &[], Against::EverythingElse);
+    assert!(h.widget("Check against").is_none(), "with none selected every body is checked against every other");
+    open_interference(&mut h, &["Pin"], Against::EverythingElse);
+    assert!(h.widget("Check against").is_some() && h.widget("Everything else").is_some());
+    let choose = |h: &mut crate::scenario::Harness, choice: &str| {
+        h.step(&json!({"click": {"handle": "dialog:dialog.interference_against"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:dialog.interference_against:{choice}")}})).unwrap();
+        h.settle();
+    };
+    let labels = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
+    choose(&mut h, CHOSEN_PARTS);
+    assert_eq!(labels(&h), ["Bodies (all if none)", CHOSEN_PARTS]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1, "the next picks are the chosen parts");
+    let choose_first = "Select the parts to check against.";
+    assert!(h.widget(choose_first).is_some());
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let Asm::Interference { result, check, .. } = interference_form(&mut h) else { panic!() };
+    assert!(result.is_none() && check.is_none(), "Compute stays off until a part is chosen");
+
+    let stop = Sel::Body { name: "Stop".into() };
+    let pin = Sel::Body { name: "Pin".into() };
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![stop.clone(), pin.clone()];
+    h.settle();
+    assert!(h.widget(choose_first).is_none());
+    assert!(h.widget("Pin is in both groups. It is not checked against itself.").is_some());
+    let r = compute_interference(&mut h);
+    assert_eq!((r["pairs_checked"].as_u64(), r["pairs_pruned"].as_u64()), (Some(0), Some(1)), "Pin with Stop, 35 mm apart: {r}");
+    assert!(h.widget("no interference").is_some());
+
+    // The settings changed: what the list was for is no longer what the window shows.
+    choose(&mut h, "dialog.interference_else");
+    assert_eq!(labels(&h), ["Bodies (all if none)"]);
+    assert!(h.widget("Compute again").is_some() && h.widget("no interference").is_none());
+    choose(&mut h, CHOSEN_PARTS);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [stop, pin], "the chosen parts were kept");
+    assert!(h.widget("Compute again").is_none() && h.widget("no interference").is_some(), "the question of the list again");
+
+    // Without a picked body there is one group, and no box for a second.
+    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+    h.settle();
+    assert_eq!(labels(&h), ["Bodies (all if none)"]);
+    assert!(h.widget("Check against").is_none());
+}
+
+/// #39277: Cancel stops the check and says so, and never that there is no interference. So does closing
+/// the window; Compute then checks again.
+#[test]
+fn interference_says_that_a_cancelled_check_stopped() {
+    let mut h = plate_pin_stop_and_clash();
+    open_interference(&mut h, &["Pin"], Against::EverythingElse);
+    // A check that never ends.
+    let under_way = |h: &mut crate::scenario::Harness| {
+        let check = Check {
+            reply: Default::default(),
+            design: std::sync::Arc::downgrade(&h.app.session.doc),
+            of: Default::default(),
+            stop: Default::default(),
+            started: crate::now_ms(),
+        };
+        let stop = check.stop.0.clone();
+        if let Asm::Interference { check: slot, .. } = interference_form(h) {
+            *slot = Some(check);
+        }
+        h.frames(2);
+        assert!(!stop.is_stopped());
+        stop
+    };
+    let stop = under_way(&mut h);
+    // The form's own Cancel is above the window's.
+    let cancel = h.widgets("Cancel").into_iter().min_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
+    h.step(&json!({"click": cancel})).unwrap();
+    h.settle();
+    assert!(stop.is_stopped(), "the check stops");
+    assert!(h.widget("Stopped").is_some() && h.widget("no interference").is_none());
+    compute_interference(&mut h);
+    assert!(h.widget("Stopped").is_none() && h.widget("no interference").is_some());
+
+    let stop = under_way(&mut h);
+    crate::dialogs::cancel(&mut h.app);
+    assert!(stop.is_stopped(), "nothing waits for a check of a closed window");
+}
+
+/// #39277: a screw in its tapped hole leaves the list with Leave out screws in their thread, which is off
+/// as the window opens, and the window says that one was left out.
+#[test]
+fn interference_leaves_out_a_screw_in_its_thread_when_asked() {
+    let mut h = crate::scenario::Harness::new();
+    for (command, params) in [
+        ("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [-20, -15, -10], "operation": "new", "body_name": "Plate"})),
+        ("solid.hole", json!({"position": [0, 0, 0], "direction": [0, 0, -1], "thread": "M6"})),
+        ("parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    open_interference(&mut h, &["Plate"], Against::EverythingElse);
+    let left_out = "1 thread left out";
+    let r = compute_interference(&mut h);
+    assert_eq!(r["overlaps"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(h.widget("Mark intended").is_some() && h.widget(left_out).is_none());
+    h.step(&json!({"widget": "Leave out screws in their thread"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Compute again"})).unwrap();
+    h.settle();
+    let Asm::Interference { result: Some(r), .. } = interference_form(&mut h) else { panic!() };
+    assert_eq!((r["overlaps"].clone(), r["thread_engagements"].as_array().map(Vec::len)), (json!([]), Some(1)), "{r}");
+    assert!(h.widget(left_out).is_some() && h.widget("Mark intended").is_none());
+}
+
+/// #39277: Skip pairs in leaves out the pairs inside one component, and the window says how many. When
+/// that is every pair, nothing was checked. A check past the most pairs one call measures says so too.
+#[test]
+fn interference_says_how_many_pairs_it_skipped_or_could_not_reach() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Bought", "grounded": false})).unwrap();
+    for (name, x) in [("Case", 0), ("Lid", 5)] {
+        h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("solid.box", json!({"corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Table"})).unwrap();
+    let skip = |h: &mut crate::scenario::Harness, choice: usize| {
+        if let Asm::Interference { scope, .. } = interference_form(h) {
+            scope.skip = choice;
+        }
+        h.settle();
+    };
+    for (choice, overlaps, skipped) in [(0, 1, None), (1, 0, Some("1")), (2, 0, Some("1"))] {
+        open_interference(&mut h, &[], Against::EverythingElse);
+        skip(&mut h, choice);
+        let r = compute_interference(&mut h);
+        assert_eq!(r["overlaps"].as_array().map(Vec::len), Some(overlaps), "{choice}: {r}");
+        assert_eq!(h.widget("Pairs skipped").is_some(), skipped.is_some(), "{choice}");
+        assert_eq!(h.widget("no interference").is_some(), overlaps == 0, "{choice}");
+        if let Some(count) = skipped {
+            assert!(h.widget_near(count, "Pairs skipped").is_some(), "{choice}");
+        }
+    }
+    open_interference(&mut h, &["Case", "Lid"], Against::EachOther);
+    skip(&mut h, 1);
+    compute_interference(&mut h);
+    assert!(h.widget("Nothing was checked: Skip pairs in leaves out every pair.").is_some() && h.widget("no interference").is_none());
+
+    // An empty list of a check that did not reach every pair clears nothing.
+    open_interference(&mut h, &["Table"], Against::EverythingElse);
+    compute_interference(&mut h);
+    assert!(h.widget("no interference").is_some());
+    if let Asm::Interference { result: Some(r), .. } = interference_form(&mut h) {
+        r["truncated"] = json!(true);
+    }
+    h.settle();
+    let most = "Not every pair was measured: one check takes at most 200000. Check smaller groups.";
+    assert!(h.widget(most).is_some() && h.widget("no interference").is_none());
 }
 
 /// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The

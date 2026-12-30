@@ -3075,7 +3075,7 @@
   "help.inspect.curvature_map": "Colore les faces selon l’intensité de leur courbure, en rouge là où le rayon est petit. À utiliser pour trouver les zones serrées et juger la douceur d’une surface.",
   "help.inspect.draft": "Colore les faces selon leur angle de dépouille par rapport à une direction de démoulage, et signale celles qui en manquent. À utiliser pour vérifier une pièce avant moulage ou coulée.",
   "help.inspect.environment_map": "Affiche le modèle avec une finition réfléchissante, de type miroir. À utiliser pour juger la fluidité des surfaces d’après la façon dont les reflets les parcourent.",
-  "help.inspect.interference": "Trouve les corps qui se chevauchent et montre chaque chevauchement avec son volume. À utiliser pour vérifier qu’aucune pièce d’un assemblage n’entre en collision.",
+  "help.inspect.interference": "Trouve les corps qui se chevauchent et montre chaque chevauchement avec son volume. À utiliser pour vérifier qu’aucune pièce d’un assemblage n’entre en collision. Sélectionnez d’abord des corps pour les vérifier par rapport à tout le reste, à des pièces choisies ou entre eux.",
   "help.inspect.isocurve": "Trace les courbes isoparamétriques des faces, c’est-à-dire la grille sur laquelle la surface est construite. À utiliser pour voir comment une surface s’écoule et où elle se resserre.",
   "help.inspect.measure": "Mesure des longueurs, distances, angles, aires et rayons entre les éléments choisis, ou le volume et la masse de corps. À utiliser pour vérifier des dimensions et des jeux.",
   "help.inspect.minimum_radius": "Trouve le plus petit rayon de courbure de courbes, d’arêtes ou de faces, et son emplacement. À utiliser pour vérifier qu’un outil ou une buse peut suivre la forme.",
