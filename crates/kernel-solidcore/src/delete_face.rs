@@ -7840,4 +7840,42 @@ mod tests {
         }
     }
 
+    /// #44293: the riser of a 0.05 mm step between two flat tops, picked alone on an imported
+    /// part, levels the step at the higher top: the 60 × 40 block is 20.05 high. Picked from
+    /// either side, and with growing on, which adds no face to the pick.
+    #[test]
+    fn a_step_between_two_flat_tops_is_levelled_by_its_riser_alone() {
+        for high_side in [30.0, 0.0] {
+            let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+            let pad = box_solid(Vec3::new(high_side, 0.0, 0.0), Vec3::new(high_side + 30.0, 40.0, 20.05)).unwrap();
+            let stepped = step_roundtrip(&boolean(&block, &pad, BoolOp::Union).unwrap().unwrap());
+            let riser = picked_faces(&stepped, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+            let healed = delete_faces(&stepped, &riser).unwrap();
+            assert_eq!((healed.face_count(), healed.edge_count()), (6, 12));
+            assert!(crate::failing_check(&healed).unwrap().passed());
+            let measured = healed.volume_at(1e-8).unwrap();
+            assert!((measured - 48_120.0).abs() < 1e-6, "{measured}");
+
+            let grown = super::delete_faces_grown(&stepped, &riser).unwrap();
+            assert!(grown.added.is_empty(), "{:?}", grown.added);
+            assert_eq!(grown.body.face_count(), 6);
+        }
+    }
+
+    /// A rib raised across a block leaves two low tops on one plane: levelling the step on one
+    /// side of it takes that side's riser and leaves the other side's step as it was.
+    #[test]
+    fn levelling_one_step_of_a_rib_leaves_the_other() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(90.0, 40.0, 20.0)).unwrap();
+        let rib = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.05)).unwrap();
+        let ribbed = boolean(&block, &rib, BoolOp::Union).unwrap().unwrap();
+        let riser = picked_faces(&ribbed, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+        let healed = delete_faces(&ribbed, &riser).unwrap();
+        assert_eq!(healed.face_count(), 8);
+        assert!(crate::failing_check(&healed).unwrap().passed());
+        let measured = healed.volume_at(1e-8).unwrap();
+        assert!((measured - 72_120.0).abs() < 1e-6, "{measured}");
+    }
 }
