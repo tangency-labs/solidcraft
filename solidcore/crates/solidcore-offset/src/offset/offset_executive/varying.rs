@@ -136,15 +136,14 @@ pub fn offset_face_by_guide(
             distance: farthest,
         })
     };
-    let (proved, uv_box, base) = match prove_on(kernel, original, face, course, tol)? {
-        Some(found) => found,
+    let mut found = prove_on(kernel, original, face, course, tol)?;
+    if found.is_none() {
         // The kernel makes an edge's curve in the face's parameters when it is first asked for,
         // so a face a blend has just cut back has none yet to tell where on its surface it is.
-        None => {
-            face2::create_curves_from_face(kernel, original, face, OrientType::Same, false, true)?;
-            prove_on(kernel, original, face, course, tol)?.ok_or_else(refusal)?
-        }
-    };
+        face2::create_curves_from_face(kernel, original, face, OrientType::Same, false, true)?;
+        found = prove_on(kernel, original, face, course, tol)?;
+    }
+    let (proved, uv_box, base) = found.ok_or_else(refusal)?;
     match proved {
         Proved::Regular(guided) => {
             let net = certified_offset_guided(kernel, &base, &guided, tol)?;
