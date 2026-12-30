@@ -2854,6 +2854,10 @@ pub struct MirrorComponentsResult {
     /// when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub independent: Vec<IndependentPlacement>,
+    /// Each opposite-hand part that could not take the mirror image of its source's mass override.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2887,6 +2891,10 @@ pub struct PhysicalOverrideResult {
     /// The mass now saved in kg. Absent when cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+    /// Each opposite-hand part that follows it and could not take the mirror image of the values.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

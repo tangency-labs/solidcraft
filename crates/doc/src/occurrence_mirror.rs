@@ -65,8 +65,11 @@ impl Document {
     /// Component `component`'s mass override was `was` and has changed: the opposite-hand parts
     /// made of it, and theirs, that still had the mirror image of the old one take the new one's,
     /// as copies follow a new colour ([`Document::propagate_copy_appearances`]). One given values
-    /// of its own keeps them, and so does one that does not follow its source.
-    pub fn opposite_hands_follow_override(&mut self, component: u64, was: Option<PhysicalOverride>) {
+    /// of its own keeps them, and so does one that does not follow its source. Returns the parts
+    /// left without one because the mirrored centre is past what a design holds.
+    pub fn opposite_hands_follow_override(&mut self, component: u64, was: Option<PhysicalOverride>) -> Vec<u64> {
+        let given = self.components.iter().any(|c| c.id == component && c.physical_override.is_some());
+        let mut lost = Vec::new();
         let parts: HashMap<u64, u64> = self.occurrences.iter().map(|o| (o.id, o.component)).collect();
         // An instance made a part of its own (a Combine used up a body of it) is no mirror image.
         let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
@@ -93,9 +96,13 @@ impl Document {
                     && seen.insert(*part)
                 {
                     changed.push((*part, std::mem::replace(&mut c.physical_override, image(now))));
+                    if given && c.physical_override.is_none() {
+                        lost.push(*part);
+                    }
                 }
             }
         }
+        lost
     }
 }
 

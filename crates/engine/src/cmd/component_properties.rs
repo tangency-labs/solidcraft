@@ -578,8 +578,12 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
     let was = std::mem::replace(&mut c.physical_override, saved);
-    s.doc_mut().opposite_hands_follow_override(id, was);
-    Ok(json!({"component": id, "mass": saved.map(|o| o.mass)}))
+    let lost = s.doc_mut().opposite_hands_follow_override(id, was);
+    let mut reply = json!({"component": id, "mass": saved.map(|o| o.mass)});
+    if !lost.is_empty() {
+        reply["warnings"] = lost.into_iter().map(|part| super::mirror::no_mirrored_override(s, part)).collect();
+    }
+    Ok(reply)
 }
 
 fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<About>, cmd: &str) -> Result<PhysicalProperties> {

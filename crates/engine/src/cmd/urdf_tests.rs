@@ -1412,6 +1412,32 @@ fn an_opposite_hand_part_follows_a_later_override_until_it_has_its_own() {
     assert_eq!(shapes(&s), [Shape::Sphere, Shape::Sphere, Shape::Sphere, Shape::Cylinder]);
 }
 
+/// A centre of mass 1e9 mm out is the furthest a design holds, and its mirror image in x = 20 is 40
+/// mm further. The part is mirrored all the same, without the override, and the reply says so, as
+/// it does when the source is given such a centre later. A nearer one reaches the part again.
+#[test]
+fn an_override_too_far_out_to_mirror_is_named_in_the_reply() {
+    let mut s = leg();
+    let give = |s: &mut Session, x: f64| run(s, "component.physical_override", json!({"component": "Leg", "mass": 3, "com": [x, 6, 7]}));
+    let says =
+        "Leg (mirror) has no mass override: mirrored, its centre of mass would be more than 1000000000 mm from its origin, the most a design holds";
+    let of = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).unwrap().physical_override;
+    assert!(give(&mut s, -1e9).get("warnings").is_none());
+    let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+    let made = run(&mut s, "component.mirror", json!({"components": ["Leg:1"], "plane": plane, "as": "opposite_hand"}));
+    assert_eq!(made["warnings"], json!([says]), "{made}");
+    assert_eq!(of(&s, "Leg (mirror)"), None);
+    let nearer = give(&mut s, 5.0);
+    assert!(nearer.get("warnings").is_none(), "{nearer}");
+    assert_eq!(of(&s, "Leg (mirror)").unwrap().com, Some([35.0, 6.0, 7.0]));
+    assert_eq!(give(&mut s, -1e9)["warnings"], json!([says]));
+    assert_eq!(of(&s, "Leg (mirror)"), None);
+    assert_eq!(of(&s, "Leg").unwrap().com, Some([-1e9, 6.0, 7.0]));
+    // Taken off, there is nothing to say.
+    let cleared = run(&mut s, "component.physical_override", json!({"component": "Leg"}));
+    assert!(cleared.get("warnings").is_none(), "{cleared}");
+}
+
 /// A body mirrored inside its part collides as its source does, as one a pattern makes (#44912).
 #[test]
 fn a_mirrored_body_keeps_its_collision_shape_as_a_patterned_one_does() {
