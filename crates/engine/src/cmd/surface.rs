@@ -449,6 +449,9 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     if extent.taper2.is_some() {
         return Err(bad(cmd, "not supported yet: a second taper (`taper2`)"));
     }
+    if extent.profile_offset.is_some() {
+        return Err(bad(cmd, super::features::SURFACE_PROFILE_OFFSET));
+    }
     if extent.to_ref.is_some() {
         return Err(bad(cmd, "not supported yet: `to` as a plane or a construction point; give a point [x, y, z]"));
     }
@@ -12471,7 +12474,8 @@ mod tests {
     /// of a quarter wall of radius 50, 38 high, and its mirror image. Further than 11 mm in, the
     /// kept part's own corner is what lies nearest the notch's: a cut that leaves out the arc about
     /// (-26, 2) keeps 7.3 and 5.7 mm² too much. The areas are those of the unrolled wall: what lies
-    /// at least the distance from its outline. Such a wall may be refused, never built wrong.
+    /// at least the distance from its outline: the inset rectangle less the portion of the
+    /// radius-distance disc about the notch's tip above its lower edge.
     #[test]
     fn inset_never_leaves_out_the_arc_round_a_leaning_notch_in_a_wall() {
         for (distance, want) in [("13", 623.218), ("14", 499.676)] {
@@ -12491,10 +12495,9 @@ mod tests {
                 run(&mut s, "sketch.finish", json!({}));
                 let keep = json!([[50, 0, 19]]);
                 run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": keep}));
-                match s.execute("surface.inset", &json!({"body": "S", "distance": distance, "keep": keep, "name": "In"})) {
-                    Ok(_) => assert!((area(&s, "S") - want).abs() < 0.1, "{distance} {side}: {} vs {want}", area(&s, "S")),
-                    Err(e) => assert!(e.to_string().contains("does not come out that far"), "{distance} {side}: {e}"),
-                }
+                s.execute("surface.inset", &json!({"body": "S", "distance": distance, "keep": keep, "name": "In"}))
+                    .unwrap_or_else(|e| panic!("{distance} {side}: {e}"));
+                assert!((area(&s, "S") - want).abs() < 0.1, "{distance} {side}: {} vs {want}", area(&s, "S"));
             }
         }
     }
@@ -18913,6 +18916,228 @@ mod tests {
                 assert_eq!(state.body("Other").unwrap().body.record(), other.record());
             }
         }
+    }
+
+    /// A sheet of two walls cut along a slanted plane, the wall at `raised` extended back to its
+    /// full height, and the two stitched.
+    fn stitched_walls_of_two_heights(curves: [(&str, Value); 2], height: f64, plane: Value, keep: Value, raised: Value) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        // (a control point spline takes no name of its own)
+        let names = ["s1", "s2"];
+        for (command, params) in curves {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": names, "distance": height, "body_name": "P"}));
+        run(&mut s, "surface.trim", json!({"body": "P", "plane": plane, "keep": keep}));
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [raised], "up_to": "bounds"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["P"]}));
+        s
+    }
+
+    /// `f` with time to try every face of a refused sheet, however slow the machine.
+    fn with_time_for_every_face<R>(f: impl FnOnce() -> R) -> R {
+        solidcraft_doc::trying_faces_for(web_time::Duration::from_secs(3600), f)
+    }
+
+    /// Thicken of `P`, of two flat or cylindrical faces, is refused half each way in plain words. The
+    /// way out said gives one solid: followed, it has the volume `want`.
+    fn thickens_into_one_solid_once_unstitched(s: &mut Session, thickness: f64, want: f64) {
+        let thicken = json!({"bodies": ["P"], "thickness": thickness, "symmetric": true});
+        // (no face is tried for it, so it needs no time)
+        let e = solidcraft_doc::trying_faces_for(web_time::Duration::ZERO, || s.execute("surface.thicken", &thicken)).unwrap_err().to_string();
+        // (before it: which of its reasons the kernel meets first turns on the last digits)
+        let said = ". Unstitch the surface, thicken its faces one by one, half to each side (Symmetric), and join the walls with Combine.";
+        assert!(e.contains("Thicken can't ") && e.contains(said) && !e.contains("SMLib"), "{e}");
+        let made = thickened_one_by_one(s, "P", 2, thickness);
+        assert!((made - want).abs() < 1e-6 * want, "{made} vs {want}");
+    }
+
+    /// Thicken of `P` half each way is refused with what to do, in plain words; that done, the
+    /// pieces have the volumes `want` (in either order).
+    fn thickens_once_unstitched(s: &mut Session, thickness: f64, want: [f64; 2]) {
+        let thicken = |bodies: &[String]| json!({"bodies": bodies, "thickness": thickness, "symmetric": true});
+        let e = with_time_for_every_face(|| s.execute("surface.thicken", &thicken(&["P".into()]))).unwrap_err().to_string();
+        assert!(e.contains("Use Unstitch on the sheet, then thicken the pieces together in one Thicken") && !e.contains("SMLib"), "{e}");
+        run(s, "surface.unstitch", json!({"body": "P"}));
+        let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        let pieces = names(s);
+        run(s, "surface.thicken", thicken(&pieces));
+        let mut walls: Vec<f64> = names(s).iter().filter(|n| !pieces.contains(n)).map(|n| volume(s, n)).collect();
+        walls.sort_by(f64::total_cmp);
+        assert_eq!(walls.len(), 2);
+        for (got, want) in walls.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        }
+    }
+
+    /// A flat wall 18.816 long and a gently bent one (an arc through `through` to `end`) that meet at
+    /// 0.3 degrees, `flat` and `bent` high, stitched.
+    fn flat_and_bent_walls(flat: f64, bent: f64, through: [f64; 2], end: [f64; 2]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SA"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [18.816, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SA", "curves": ["a"], "distance": flat, "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SB"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [18.816, 0], "through": through, "end": end, "id": "b"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SB", "curves": ["b"], "distance": bent, "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "P"}));
+        s
+    }
+
+    /// Two splines' walls that meet in a corner, the first one full height, the second with a
+    /// slanted top.
+    fn spline_walls() -> Session {
+        stitched_walls_of_two_heights(
+            [
+                ("sketch.spline.control_point", json!({"points": [[0, 0], [10.0273, -21.4909], [30.8517, -40.676], [46.4596, -20.4505]]})),
+                (
+                    "sketch.spline.control_point",
+                    json!({"points": [[46.4596, -20.4505], [55.4228, -32.8356], [70.3819, -10.1274], [76.5264, -7.9501]]}),
+                ),
+            ],
+            80.358,
+            json!({"origin": [0, 0, 37.615], "normal": [-0.146, 0, 1]}),
+            json!([[18.63685395, -24.2307666, 20.16799034], [60.85282244, -20.91996048, 23.24975604]]),
+            json!([18.63685395, -24.2307666, 40.33598068]),
+        )
+    }
+
+    /// #42394: a flat wall and a bent one of another height, 0.5 thick. Half each way a wall's volume
+    /// is its area times the thickness: 18.816 × 14.684 and an arc 12 long × 11.732 give 208.539072,
+    /// with an arc 28 long 302.395072. Joined, they are less by what they share on
+    /// the inner side of the corner, 0.25² × tan(0.15°) × 11.732 = 0.001920.
+    #[test]
+    fn thicken_says_what_to_do_where_the_walls_no_longer_meet() {
+        let mut s = flat_and_bent_walls(14.684, 11.732, [24.812354334674, 0.188443026612], [30.790628528138, 0.690452736681]);
+        thickens_into_one_solid_once_unstitched(&mut s, 0.5, 208.537_152);
+        let mut s = flat_and_bent_walls(14.684, 11.732, [32.807493447573, 0.439700395427], [46.756799898989, 1.61105638559]);
+        thickens_into_one_solid_once_unstitched(&mut s, 0.5, 302.393_152);
+    }
+
+    /// #42394: the preview says what OK says, and a run cancelled on the way, while the faces are
+    /// tried or before, leaves nothing that OK would say instead.
+    #[test]
+    fn thicken_says_the_same_in_the_preview_and_after_a_cancelled_run() {
+        let follow = || {
+            let thicken = json!({"bodies": ["P"], "thickness": 0.567, "symmetric": true});
+            let advice = "Use Unstitch on the sheet, then thicken the pieces together in one Thicken";
+            let mut s = spline_walls();
+            let mut cancelled = 0;
+            for ms in [0, 10, 20, 40, 60, 80, 100, 150, 200, 300] {
+                let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+                let watcher = progress.clone();
+                let canceller = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    watcher.cancel();
+                });
+                let e = solidcraft_doc::progress::watch(progress, || s.execute("surface.thicken", &thicken)).unwrap_err();
+                canceller.join().unwrap();
+                match e {
+                    crate::EngineError::Cancelled(_) => cancelled += 1,
+                    e => assert!(e.to_string().contains(advice), "after {ms} ms: {e}"),
+                }
+            }
+            assert!(cancelled > 0);
+            // The first pass of the preview leaves the faces to the pass that new inputs stop.
+            let Err(first) = s.preview_world_evaluated(&[("surface.thicken".to_string(), thicken.clone())]) else {
+                panic!("the preview refuses the wall")
+            };
+            assert!(first.is_unretried() && !first.to_string().contains("Unstitch"), "{first}");
+            let mut certified = s.scratch();
+            certified.model.set_preview_certified(true);
+            let Err(shown) = certified.preview_world_evaluated(&[("surface.thicken".to_string(), thicken.clone())]) else {
+                panic!("the preview refuses the wall")
+            };
+            let said = s.execute("surface.thicken", &thicken).unwrap_err().to_string();
+            assert!(said.contains(advice), "{said}");
+            assert_eq!(shown.to_string(), said);
+        };
+        solidcraft_kernel::rigor::following_designs(|| with_time_for_every_face(follow));
+    }
+
+    /// #42394: a refusal whose tries ran out of time is the short one. It is kept while its inputs
+    /// are the same, so an edit after it doesn't run the step again, but it isn't saved.
+    #[test]
+    fn a_thicken_refused_without_time_for_its_tries_is_not_run_again() {
+        let advice = "Use Unstitch on the sheet, then thicken the pieces together in one Thicken";
+        let short = "Thicken can't make a closed wall of this sheet.";
+        let thick = |s: &mut Session, id: u64, by: &str| {
+            if let solidcraft_doc::FeatureKind::Thicken { thickness, symmetric, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
+                (*thickness, *symmetric) = (solidcraft_doc::Expr::from(by), true);
+            }
+        };
+        let says = |s: &Session, id: u64, words: &str, saved: bool| {
+            let result = s.model.result(id).unwrap();
+            assert!(result.error.as_ref().unwrap().contains(words), "{words}: {:?}", result.error);
+            assert_eq!(result.failure_saved(), saved, "{words}");
+        };
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = spline_walls();
+            let id = run(&mut s, "surface.thicken", json!({"bodies": ["P"], "thickness": -0.01}))["feature"].as_u64().unwrap();
+            thick(&mut s, id, "0.567");
+            solidcraft_doc::trying_faces_for(web_time::Duration::ZERO, || s.refresh());
+            says(&s, id, short, false);
+            with_time_for_every_face(|| {
+                // (run again now, it would find the time and say more)
+                s.refresh();
+                says(&s, id, short, false);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "After"}));
+                run(&mut s, "sketch.finish", json!({}));
+                says(&s, id, short, false);
+                // Another thickness is tried in full; the first one again is still known.
+                thick(&mut s, id, "0.568");
+                s.refresh();
+                says(&s, id, advice, true);
+                thick(&mut s, id, "0.567");
+                s.refresh();
+                says(&s, id, short, false);
+            });
+        });
+    }
+
+    /// #42394: two splines' walls, 0.567 thick, are to be thickened together. By Simpson's rule in 4000
+    /// steps the first is 62.710181 long; it is 80.358 high. The area of the second is the integral
+    /// of 37.615 + 0.146 x along it, 1718.016061.
+    ///
+    /// A quarter cone up to its tip doesn't thicken half each way, as one half folds there: stitched
+    /// to a cylinder or alone, so taking the two apart is no help and isn't said.
+    #[test]
+    fn thicken_says_what_to_do_where_the_walls_do_not_close() {
+        thickens_once_unstitched(&mut spline_walls(), 0.567, [974.115_106, 2_857.263_105]);
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [5.0, 5.0 * 3.0_f64.sqrt()], [5.0, 20.0]], "ids": ["slant", "side"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant", "side"], "axis": "y", "angle": "90 deg", "body_name": "Cone"}));
+        assert_eq!(s.world_state().unwrap().body("Cone").unwrap().body.face_count(), 2);
+        let cone = json!({"bodies": ["Cone"], "thickness": 1, "symmetric": true});
+        let e = with_time_for_every_face(|| s.execute("surface.thicken", &cone)).unwrap_err().to_string();
+        assert!(e.contains("can't make a closed wall of this sheet") && !e.contains("Unstitch"), "{e}");
+    }
+
+    /// #42394: a cone up to its tip and the cylinder on it, turned through 220 degrees. The cone's own
+    /// wall is refused only by the check of the finished feature, so taking the two apart is no help
+    /// and isn't said.
+    #[test]
+    fn thicken_gives_no_advice_whose_result_its_check_refuses() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [71.547, 236.918], [71.547, 420.645]], "ids": ["slant", "side"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant", "side"], "axis": "y", "angle": 220, "body_name": "P"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["P"], "allow_open": true}));
+        let thicken = |bodies: &[String]| json!({"bodies": bodies, "thickness": 5.962});
+        let e = with_time_for_every_face(|| s.execute("surface.thicken", &thicken(&["P".into()]))).unwrap_err().to_string();
+        assert!(e.contains("can't make a closed wall of this sheet") && !e.contains("Unstitch"), "{e}");
+        run(&mut s, "surface.unstitch", json!({"body": "P"}));
+        let pieces: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(pieces.len(), 2);
+        s.execute("surface.thicken", &thicken(&pieces)).unwrap_err();
     }
 
     /// Thicken of a part turn of a cone that reaches its tip, the tip on the sheet's rim

@@ -3595,7 +3595,45 @@ impl Body {
         // lose this answer when an unrelated face had no internal point.
         let form = self.exact_form("face internal point")?;
         let (body, order) = &*form;
-        guard("face internal point", || body.face_internal_point(order, face).map(v3).map_err(|e| ops_failure("face internal point", e)))
+        // (under the job's stop token: a direct ops call has none of its own)
+        guard("face internal point", || {
+            crate::watch::under_stop(|| body.face_internal_point(order, face)).map(v3).map_err(|e| ops_failure("face internal point", e))
+        })
+    }
+
+    /// For each of `faces`, a point inside it ([`Body::point_inside_face`]) with the face's outward
+    /// normal there ([`Body::face_normal_at`]); `None` for a face without one of the two. All are
+    /// read from one copy of the body, so a body with many faces is not copied for each.
+    ///
+    /// # Errors
+    /// A stop, or a body the kernel cannot copy.
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        let form = if matches!(self.record, RecordCell::Held(_)) { None } else { self.ops_body() };
+        let Some(form) = form else {
+            // A mesh, or a body another kernel holds: face by face.
+            let one = |face: usize| self.point_inside_face(face).and_then(|p| Ok(self.face_normal_at(face, p)?.map(|n| (p, n))));
+            return faces
+                .iter()
+                .map(|&face| match one(face) {
+                    Err(e @ KernelError::Stopped(_)) => Err(e),
+                    other => Ok(other.ok().flatten()),
+                })
+                .collect();
+        };
+        const WHAT: &str = "points inside the faces";
+        let (ops, order) = &*form;
+        // The queries fill in trims and tolerances, which must not reach the body others read.
+        // The copy numbers its faces anew, so they are asked for by its own order.
+        let read = || {
+            let (copy, order) = ops.copy_with_order(order)?;
+            let points = copy.internal_points_of_faces(&order, faces)?;
+            let at: Vec<(usize, [f64; 3])> = faces.iter().zip(&points).filter_map(|(&face, p)| Some((face, (*p)?))).collect();
+            let normals = copy.face_normals_at_points(&order, &at)?;
+            Ok((points, normals))
+        };
+        let (points, normals) = crate::watch::under_stop(read).map_err(|e| ops_failure(WHAT, e))?;
+        let mut normals = normals.into_iter();
+        Ok(points.into_iter().map(|p| p.and_then(|p| Some((Vec3::from(p), Vec3::from(normals.next()??.value))))).collect())
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
@@ -7428,25 +7466,50 @@ impl EdgeCurve {
         }
     }
 
+    /// The curve to read exactly and the interval the edge takes on it, its ends in ascending
+    /// order: the record's, or both read from the exact form the holding kernel gives, whose
+    /// parameter need not be the one of [`EdgeCurve::interval`]. `None` when it gives none.
+    fn exact_curve(&self) -> Option<(std::borrow::Cow<'_, solidcore_ops::eval_curve::ExactCurve>, [f64; 2])> {
+        let (curve, [a, b]) = match &self.0 {
+            EdgeCurveForm::Record { curve, interval, .. } => (std::borrow::Cow::Borrowed(curve), *interval),
+            EdgeCurveForm::Held(_) => {
+                let exact = self.exact()?;
+                let interval = exact.interval;
+                (std::borrow::Cow::Owned(solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(exact).parameters()).ok()?), interval)
+            }
+        };
+        Some((curve, [a.min(b), a.max(b)]))
+    }
+
     /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
     /// its two ends, and where it turns back along x, y, z or `way`
     /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
     pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
-        let interval = self.interval();
-        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
-        let read;
-        let curve = match &self.0 {
-            EdgeCurveForm::Record { curve, .. } => curve,
-            EdgeCurveForm::Held(_) => {
-                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
-                &read
-            }
-        };
+        let (curve, [a, b]) = self.exact_curve()?;
         let mut at = vec![a, b];
         for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
             at.extend(curve.turns_along([a, b], d)?);
         }
         at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
+    }
+
+    /// The point of a curved edge that lies farthest along `way`, where the curve turns back along
+    /// it: a round pipe's mitred end reaches farthest at such a point of its ellipse. `None` for a
+    /// straight edge, for a curve that is only cut off at its farthest point (it would run on past
+    /// it), for one square to `way` all along (every point is as far), and where its turns are not
+    /// known ([`solidcore_ops::eval_curve::ExactCurve::farthest_turn`]).
+    pub fn farthest_turn(&self, way: Vec3) -> Option<Vec3> {
+        let (curve, range) = self.exact_curve()?;
+        curve.farthest_turn(range, way)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both. A
+    /// flat curve's are told apart also where the edge no longer reaches them. `None`
+    /// when that is not known ([`solidcore_ops::eval_curve::ExactCurve::turn_side`]).
+    pub fn turn_side(&self, way: Vec3, picked: Vec3) -> Option<std::cmp::Ordering> {
+        let (curve, range) = self.exact_curve()?;
+        curve.turn_side(range, way, picked)
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
