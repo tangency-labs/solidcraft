@@ -397,10 +397,10 @@ fn refresh(app: &mut SolveApp, ctx: &egui::Context, force: bool) {
         if app.parts_library.listing.is_some() {
             return;
         }
-        if now < app.parts_library.filter_after {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            return;
-        }
+    }
+    if !force && now < app.parts_library.filter_after {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return;
     }
     let filter = filter.clone();
     app.parts_library.listed = Some((dir.clone(), filter.clone(), now));
@@ -438,8 +438,10 @@ fn take_listing(app: &mut SolveApp, (dir, filter, listing): Listing) {
     if current(app).as_deref() != Some(dir.as_path()) {
         return;
     }
-    // The next refresh will pick up any changes made while this folder was being read.
+    // A discarded request is not a cache hit if the user types and then deletes a letter
+    // before the next scan starts.
     if filter != app.preferences.library_filter {
+        app.parts_library.listed = None;
         return;
     }
     match listing {
@@ -2638,8 +2640,10 @@ mod tests {
         h.app.load_prefs(&saved);
         assert_eq!(h.app.preferences.library_filter, filter);
         list_now(&mut h.app, folder.clone());
+        h.app.parts_library.listed = Some((folder.clone(), LibraryFilter::default(), crate::now_ms()));
         take_listing(&mut h.app, (folder.clone(), LibraryFilter::default(), scan(&folder, &LibraryFilter::default())));
         assert_eq!(item_count(&h.app), "1 item", "a late unfiltered scan cannot replace the filtered cards");
+        assert!(h.app.parts_library.listed.is_none(), "switching back must request the discarded listing again");
     }
 
     /// A search that leaves nothing says so and clears with one click; the count follows it.
