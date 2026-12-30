@@ -433,6 +433,8 @@ pub(crate) fn object_name(app: &SolveApp, sheet: u64, id: u64) -> Option<(String
         (tr!(app, "ui.drawing_gdt.datum_title"), "drawing_datum")
     } else if drawing.weld_annotations.by_id(id).is_some() {
         (tr!(app, "cmd.drawing.weld"), "drawing_weld")
+    } else if drawing.edge_indications.by_id(id).is_some() {
+        (tr!(app, "cmd.drawing.edge_indication"), "drawing_edge_indication")
     } else if drawing.placed_symbols.by_id(id).is_some() {
         (tr!(app, "ui.drawing_select_other.symbol"), "")
     } else {

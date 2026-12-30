@@ -4183,7 +4183,12 @@ fn turn_in_band(kind: ObjectKind) -> Option<u8> {
         | ObjectKind::RevisionTag
         | ObjectKind::PartsList
         | ObjectKind::RevisionTable => Some(0),
-        ObjectKind::CentreMark | ObjectKind::FeatureFrame | ObjectKind::DatumFeature | ObjectKind::WeldAnnotation | ObjectKind::Fill => Some(1),
+        ObjectKind::CentreMark
+        | ObjectKind::FeatureFrame
+        | ObjectKind::DatumFeature
+        | ObjectKind::WeldAnnotation
+        | ObjectKind::EdgeIndication
+        | ObjectKind::Fill => Some(1),
         ObjectKind::CentreLine | ObjectKind::Sketch => Some(2),
         ObjectKind::ViewLabel | ObjectKind::PlacedSymbol => Some(3),
     }
