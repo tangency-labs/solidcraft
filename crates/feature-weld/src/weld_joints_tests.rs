@@ -117,6 +117,81 @@ fn a_lap_joint_has_two_inside_corners_and_two_flush_sides() {
 }
 
 #[test]
+fn an_opening_up_to_the_web_s_face_at_mid_joint_leaves_the_corner_whole() {
+    // A 120 x 10 web on a 120 x 90 plate, its front face at y 40. In front of it an opening through
+    // the plate that just reaches that face at x 60, the middle of the joint: a slot at x 50 to 62
+    // (flush with the web over 12), a 20 mm hole (touching the foot's edge at one point), a slot
+    // from the plate's end to x 70 (flush over 70, 50 of corner left). The corner's run stays the
+    // web's whole foot, 120. A plate ending at the web's face has no corner there.
+    let web = cuboid([0.0, 40.0, 10.0], [120.0, 50.0, 60.0]);
+    let hole = solidcraft_kernel::cylinder(Vec3::new(60.0, 30.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 12.0).unwrap();
+    let front = face(&web, [0.0, -1.0, 0.0]);
+    for (what, opening, corners, flush) in [
+        ("slot", cuboid([50.0, 20.0, -1.0], [62.0, 40.0, 11.0]), 1, vec![12.0]),
+        ("hole", hole, 1, vec![]),
+        ("slot from the end", cuboid([-1.0, 20.0, -1.0], [70.0, 40.0, 11.0]), 1, vec![70.0]),
+        ("no plate in front", cuboid([-1.0, -1.0, -1.0], [121.0, 40.0, 11.0]), 0, vec![120.0]),
+    ] {
+        let plate = boolean(&cuboid([0.0, 0.0, 0.0], [120.0, 90.0, 10.0]), &opening, BoolOp::Cut).unwrap().unwrap();
+        for w in [0, 1] {
+            let joints = find_joints(if w == 0 { [&web, &plate] } else { [&plate, &web] }, DEFAULT_REACH_MM).unwrap();
+            let of = |kind: JointKind| -> Vec<FoundJoint> {
+                joints.iter().filter(|j| j.kind == kind && j.faces.contains(&PartFace { part: w, face: front })).cloned().collect()
+            };
+            let found = of(JointKind::InsideCorner);
+            assert_eq!(found.len(), corners, "{what}, web part {w}: {joints:?}");
+            for j in &found {
+                assert_eq!(j.faces, [PartFace { part: 1 - w, face: face(&plate, [0.0, 0.0, 1.0]) }, PartFace { part: w, face: front }]);
+                close(length(j), 120.0);
+                j.gap.iter().for_each(|&g| close(g, 0.0));
+                let half = 0.5_f64.sqrt();
+                j.air.iter().zip([0.0, -half, half]).for_each(|(&got, want)| close(got, want));
+            }
+            let sides = lengths(&of(JointKind::Flush), JointKind::Flush);
+            assert_eq!(sides.len(), flush.len(), "{what}: {joints:?}");
+            sides.into_iter().zip(&flush).for_each(|(got, &want)| close(got, want));
+        }
+    }
+}
+
+#[test]
+fn thin_parts_that_touch_have_no_corner_sunk_into_the_far_face() {
+    // Two 5 mm plates touching end to end: the top edge of one lies 5 mm over the other's underside,
+    // within the reach. They are flush all round (40 on top and below, 5 at each side), no corner.
+    let (left, right) = (cuboid([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]), cuboid([50.0, 0.0, 0.0], [100.0, 40.0, 5.0]));
+    let joints = find_joints([&left, &right], DEFAULT_REACH_MM).unwrap();
+    assert!(joints.iter().all(|j| j.kind == JointKind::Flush), "{joints:?}");
+    assert_eq!(joints.len(), 4, "{joints:?}");
+    // A 2 mm strip on a 2 mm panel, 20 in from its sides: a corner on each of its four sides, at the
+    // panel's top, none 4 deep at its underside from the strip's top edges.
+    let (panel, strip) = (cuboid([0.0, 0.0, -2.0], [100.0, 60.0, 0.0]), cuboid([20.0, 20.0, 0.0], [80.0, 40.0, 2.0]));
+    for parts in [[&panel, &strip], [&strip, &panel]] {
+        let joints = find_joints(parts, DEFAULT_REACH_MM).unwrap();
+        assert_eq!(joints.len(), 4, "{joints:?}");
+        for j in &joints {
+            assert_eq!(j.kind, JointKind::InsideCorner);
+            j.gap.iter().for_each(|&g| close(g, 0.0));
+            j.path.iter().for_each(|p| close(p[2], 0.0));
+        }
+    }
+    // A 3 mm sheet against the side of a plate that goes on 2 mm below it, their tops flush: the one
+    // corner is the one under the sheet (z 2), given with no overlap whichever part comes first.
+    let (thick, thin) = (cuboid([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]), cuboid([50.0, 0.0, 2.0], [100.0, 40.0, 5.0]));
+    for (parts, sheet) in [([&thick, &thin], 1), ([&thin, &thick], 0)] {
+        let joints = find_joints(parts, DEFAULT_REACH_MM).unwrap();
+        let corners: Vec<_> = joints.iter().filter(|j| j.kind == JointKind::InsideCorner).collect();
+        assert_eq!(corners.len(), 1, "{joints:?}");
+        let j = corners[0];
+        close(length(j), 40.0);
+        j.gap.iter().for_each(|&g| close(g, 0.0));
+        j.path.iter().for_each(|p| close(p[2], 2.0));
+        assert_eq!(j.edge.0, sheet, "along the sheet's own edge");
+        let (side, under) = (face(&thick, [1.0, 0.0, 0.0]), face(&thin, [0.0, 0.0, -1.0]));
+        assert_eq!(j.faces, [PartFace { part: 1 - sheet, face: side }, PartFace { part: sheet, face: under }]);
+    }
+}
+
+#[test]
 fn a_butt_joint_is_flush_on_both_faces_across_its_gap() {
     let left = cuboid([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]);
     let right = cuboid([52.0, 0.0, 0.0], [100.0, 40.0, 5.0]);
