@@ -28,12 +28,13 @@
 //! its span's is given the span, and the pieces are joined again by these tangents.
 
 use super::{
-    b_spline_part, contains, det, distance, join_through_tangent_points, max2, BSplineCurve,
-    ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
-    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
-    Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
+    b_spline_part, contains, det, distance, drop_index, join_through_tangent_points, max2,
+    piece_ends, BSplineCurve, ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject,
+    OffsetBrep, OffsetExecutive, OffsetGeometryCreation, PieceEnd, Point3, Result, SolutionObject,
+    SolverOperation, Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+use crate::query::continuity::continuity_on;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::surface::exact_pieces::{certified_lift, common_trim_interval, trim_unsnapped};
 
@@ -110,6 +111,49 @@ impl OffsetGeometryCreation {
     }
 }
 
+/// Whether the two faces of an edge of `b` touch at one of its ends, their normals there within
+/// the offsets' angle of tangency of each other, though they turn from each other along it.
+///
+/// # Errors
+///
+/// Those of the topology's queries and the evaluations.
+pub fn faces_touch_at_edge_end(k: &Kernel, b: &crate::topology::Brep) -> Result<bool> {
+    let tangent = OffsetGeometryCreation::default_tangency_tol_radians();
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let faces = crate::topology::edge::faces(b, e, None)?;
+        let &[first, second] = faces.as_slice() else {
+            continue;
+        };
+        let (Some(first_use), Some(second_use)) = (b.face(first)?.faceuse, b.face(second)?.faceuse)
+        else {
+            continue;
+        };
+        let Some(curve) = crate::topology::edge::curve(b, e)? else {
+            continue;
+        };
+        if first == second {
+            continue;
+        }
+        let used = crate::topology::edge::interval(b, e)?;
+        let sides = [(b, first_use), (b, second_use)];
+        let turned = |share: f64| -> Result<Option<f64>> {
+            let at = continuity_on(k, curve, used.evaluate(share), sides, [None, None])?;
+            Ok(at.map(|at| at.normal_angle))
+        };
+        let touch = |angle: Option<f64>| angle.is_some_and(|angle| angle <= tangent);
+        if !touch(turned(0.0)?) && !touch(turned(1.0)?) {
+            continue;
+        }
+        // (the stations between the ends that tell a tangent edge from one that turns)
+        for share in [0.12, 0.34, 0.55, 0.78, 0.93] {
+            if turned(share)?.is_some_and(|angle| angle > tangent) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The value of a step of this module, `None` where it failed: the mate then goes on with the
 /// intersection as it was found. Cancellation and a defect (the kernel's fault,
 /// [`crate::error::SolidError::is_defect`]) are passed on.
@@ -168,9 +212,121 @@ pub(super) fn run_through_contacts(
         return Ok(None);
     }
     let [(s1, _), (s2, _)] = supports;
+    let mut joined = ssi.clone();
+    join_through_tangent_points(k, &mut joined, [s1, s2], tol, tangency_tol_radians)?;
+    if ends_at(k, &joined, contacts, tol)? <= ends_at(k, found, contacts, tol)? {
+        return Ok(Some(joined));
+    }
+    // (tangency-labs/solidcraft#41241) the trace can come to a point more than once along one
+    // branch; an end with two others that continue it is joined to neither
+    let mut once = found.clone();
+    drop_repeats(k, &mut once, contacts, tol, sine)?;
+    drop_repeats(k, &mut ssi, contacts, tol, sine)?;
     join_through_tangent_points(k, &mut ssi, [s1, s2], tol, tangency_tol_radians)?;
-    let left_over = ends_at(k, &ssi, contacts, tol)? > ends_at(k, found, contacts, tol)?;
+    let left_over = ends_at(k, &ssi, contacts, tol)? > ends_at(k, &once, contacts, tol)?;
     Ok((!left_over).then_some(ssi))
+}
+
+/// Drops from `ssi` each curve that ends at one of the `contacts` and repeats another
+/// ([`repeats`]). The one kept is the one with the smaller deviation, the first of two alike.
+///
+/// # Errors
+///
+/// Those of the evaluations and the drops.
+fn drop_repeats(
+    k: &Kernel,
+    ssi: &mut SurfaceIntersection,
+    contacts: &[Point3],
+    tol: f64,
+    sine: f64,
+) -> Result<()> {
+    let mut ends = Vec::new();
+    for piece in 0..ssi.curves_3d.len() {
+        ends.push(piece_ends(k, ssi, piece)?);
+    }
+    let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(0.0);
+    let mut dropped: Vec<usize> = Vec::new();
+    for (j, (a, a_ends)) in ssi.curves_3d.iter().zip(&ends).enumerate() {
+        for (i, (b, b_ends)) in ssi.curves_3d.iter().zip(&ends).enumerate().take(j) {
+            let (Some(a_ends), Some(b_ends)) = (a_ends, b_ends) else {
+                continue;
+            };
+            if dropped.contains(&i) || dropped.contains(&j) {
+                continue;
+            }
+            if repeats(k, [a, b], [a_ends, b_ends], contacts, tol, sine)? {
+                dropped.push(if deviation(j) < deviation(i) { i } else { j });
+            }
+        }
+    }
+    dropped.sort_unstable();
+    for &at in dropped.iter().rev() {
+        drop_index(&mut ssi.surface1_uv_curves, at);
+        drop_index(&mut ssi.surface2_uv_curves, at);
+        drop_index(&mut ssi.curves_3d, at);
+        drop_index(&mut ssi.curve_types, at);
+        drop_index(&mut ssi.deviations, at);
+    }
+    Ok(())
+}
+
+/// Whether the intersection curves `a` and `b` are one branch between the same two points, at
+/// least one of them a contact: their ends agree within `tol`, either way round, at a contact
+/// they leave in one direction (within `sine`), and each one's middle is on the other within
+/// twice `tol`, as two curves each within `tol` of one branch are. The two branches that cross at
+/// a contact leave it in four directions. Between the contact and their middles the curves are not
+/// compared: the surfaces part so slowly there that two curves, each within the tolerance of both,
+/// can lie farther than that from each other.
+///
+/// # Errors
+///
+/// Those of the evaluations and the drops.
+fn repeats(
+    k: &Kernel,
+    curves: [&Curve; 2],
+    [a, b]: [&[PieceEnd; 2]; 2],
+    contacts: &[Point3],
+    tol: f64,
+    sine: f64,
+) -> Result<bool> {
+    let same = |a: &PieceEnd, b: &PieceEnd| distance(a.point, b.point) <= tol;
+    let [b0, b1] = b;
+    let paired = [[b0, b1], [b1, b0]]
+        .into_iter()
+        .find(|b| a.iter().zip(b).all(|(a, b)| same(a, b)));
+    let Some(b) = paired else {
+        return Ok(false);
+    };
+    let mut met = false;
+    for (a, b) in a.iter().zip(b) {
+        if contacts.iter().any(|&q| distance(a.point, q) <= tol) {
+            if !runs_on(a.outward, -b.outward, sine) {
+                return Ok(false);
+            }
+            met = true;
+        }
+    }
+    if !met {
+        return Ok(false);
+    }
+    let [a, b] = curves;
+    for (one, other) in [(a, b), (b, a)] {
+        k.check_cancelled(OP_MATE)?;
+        let middle = one.evaluate_point(k, one.natural_interval().mid())?;
+        let on = other.drop_point(
+            k,
+            &other.natural_interval(),
+            middle,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !(on.success && on.distance <= 2.0 * tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How many ends of the curves of `ssi` are at one of the `contacts`, within `tol`.
@@ -557,6 +713,20 @@ mod tests {
                 let lift = certified_lift(&k, surface, uvs[i].as_ref().unwrap(), c, ivl, tol);
                 assert!(lift.is_ok(), "{lift:?}");
             }
+        }
+
+        // the other line turns there too, and one half of it was traced again
+        let repeated = intersection(&[
+            &[(-1.0, 0.0), (0.0, 0.0), (0.0, 1.0)],
+            &[(1.0, 0.0), (0.0, 0.0), (0.0, -1.0)],
+            &[(0.0, -1.0), (0.0, 0.0)],
+        ]);
+        let once = through(&repeated).unwrap();
+        let mut lines = ends(&once);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        lines.sort_by(|a, b| a[0].y.abs().total_cmp(&b[0].y.abs()));
+        for [a, b] in lines {
+            assert!((a + b).length() < tol, "{a:?} to {b:?}");
         }
 
         let straight = intersection(&[

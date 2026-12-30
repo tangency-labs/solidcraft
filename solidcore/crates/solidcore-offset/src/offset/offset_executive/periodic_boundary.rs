@@ -964,9 +964,10 @@ impl OffsetExecutive {
         let surface = required!(b.face(f)?.surface.as_ref())?;
         let margin = self.offset_extension_margin(f);
         let extension = self
-            .get_create_extended_surface(
+            .extended_offset_face(
                 k,
                 (notifications.result_key_of)(EntityRef::Face(f)).key.0,
+                f,
                 surface,
                 margin,
             )?
@@ -1131,9 +1132,10 @@ impl OffsetExecutive {
         let surface = required!(b.face(f)?.surface.as_ref())?;
         let margin = self.offset_extension_margin(f);
         let extension = self
-            .get_create_extended_surface(
+            .extended_offset_face(
                 k,
                 (notifications.result_key_of)(EntityRef::Face(f)).key.0,
+                f,
                 surface,
                 margin,
             )?
@@ -1232,9 +1234,10 @@ impl OffsetExecutive {
         let surface = required!(b.face(f)?.surface.as_ref())?;
         let margin = self.offset_extension_margin(f);
         let extension = self
-            .get_create_extended_surface(
+            .extended_offset_face(
                 k,
                 (notifications.result_key_of)(EntityRef::Face(f)).key.0,
+                f,
                 surface,
                 margin,
             )?

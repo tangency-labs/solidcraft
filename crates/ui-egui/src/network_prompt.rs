@@ -85,7 +85,7 @@ pub(crate) fn update_links_for(app: &mut SolveApp, components: Option<Vec<u64>>)
 /// Open Linked Design for a link `component.links` reported (`link`).
 pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
     let Some(file) = link["file"].as_str() else {
-        app.set_status("The linked design has no file path", true);
+        app.set_status(tr!(app, "link.no_path"), true);
         return;
     };
     if link["found"].is_null() {
@@ -101,7 +101,7 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
         return;
     }
     if link["found"] != true {
-        app.set_localized_status(format!("Linked design not found: {file}"), true);
+        app.set_localized_status(tr!(app, "link.not_found", file = file), true);
         return;
     }
     app.open_path_async(file);
