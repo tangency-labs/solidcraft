@@ -1555,7 +1555,9 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
     assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", ""));
 }
 
-/// The JSON's sides and the CSV's rows of the list of `s`, each side's type, sizes and length.
+/// The JSON's sides and the CSV's rows of the list of `s`, each side's type, sizes and length: the CSV's to 0.01 mm, as it
+/// is written there. The JSON's is a sum of stretches of the joint, returned to 1e-6 mm (three stretches of 40 can add up to
+/// 119.99999999999999).
 fn sides_listed(s: &mut Session) -> Vec<(String, Value, Option<f64>)> {
     let list: Value = serde_json::from_str(run(s, json!({}))["text"].as_str().unwrap()).unwrap();
     let sides: Vec<_> = list["welds"][0]["sides"]
@@ -1571,10 +1573,10 @@ fn sides_listed(s: &mut Session) -> Vec<(String, Value, Option<f64>)> {
     for (row, (weld_type, size, length)) in rows[1..].iter().zip(&sides) {
         assert_eq!(&row[column("side_weld_type")], weld_type);
         assert_eq!(row[column("size_a_mm")].parse::<f64>().ok(), size["a"].as_f64());
-        assert_eq!(row[column("deposited_length_mm")].parse::<f64>().ok(), *length);
+        assert_eq!(row[column("deposited_length_mm")].parse::<f64>().ok(), length.map(|mm| (mm * 100.).round() / 100.));
     }
     assert_eq!(rows.len(), sides.len() + 1);
-    sides
+    sides.into_iter().map(|(weld_type, size, length)| (weld_type, size, length.map(|mm| (mm * 1e6).round() / 1e6))).collect()
 }
 
 /// #39390: each side of a weld whose sides differ is listed with its own type and sizes.
@@ -1817,7 +1819,8 @@ fn the_symbol_and_the_list_give_every_type_the_same_numbers_w575() {
         let mut pairs = vec![
             ("id".to_owned(), text(&weld["id"])),
             ("side".to_owned(), text(&side["side"])),
-            ("weld_type".to_owned(), text(side.get("weld_type").unwrap_or(&weld["weld_type"]))),
+            ("weld_type".to_owned(), text(&weld["weld_type"])),
+            ("side_weld_type".to_owned(), text(&side["weld_type"])),
             ("symbol_standard".to_owned(), text(&weld["symbol_standard"])),
             ("spans_count".to_owned(), text(&side["spans"]["count"])),
             ("spans_length_mm".to_owned(), text(&side["spans"]["length_mm"])),
