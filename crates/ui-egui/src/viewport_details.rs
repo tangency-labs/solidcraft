@@ -415,9 +415,14 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             };
             let focus = if id == "focus" { check(value)? } else { focus };
             let edge_margin = if id == "edge_margin" { scalar(value)?.max(0.0) } else { edge_margin_mm };
-            let mut params = json!({ "min": format!("{min} mm") });
+            // A limit not edited here goes back as it was given, so one from a parameter still follows it.
+            let kept = app.session.thickness_limit_expressions();
+            let limit = |i: usize, key: &str, value: f64| {
+                kept.get(i).copied().flatten().filter(|_| id != key).map_or_else(|| format!("{value} mm"), str::to_string)
+            };
+            let mut params = json!({ "min": limit(0, "min", min) });
             if let Some(max) = max {
-                params["max"] = json!(format!("{max} mm"));
+                params["max"] = json!(limit(1, "max", max));
             }
             if method == solidcraft_engine::ThicknessMethod::Ball {
                 params["method"] = json!("ball");
@@ -425,8 +430,8 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             if focus {
                 params["focus"] = json!(true);
             }
-            if edge_margin > 0.0 {
-                params["edge_margin"] = json!(format!("{edge_margin} mm"));
+            if edge_margin > 0.0 || (id != "edge_margin" && kept[2].is_some()) {
+                params["edge_margin"] = json!(limit(2, "edge_margin", edge_margin));
             }
             Some(params)
         }

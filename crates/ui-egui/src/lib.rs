@@ -148,6 +148,7 @@ mod export_held_tests;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
+mod follow_sketch;
 #[cfg(test)]
 mod font_literals_tests;
 pub(crate) mod font_preview;
