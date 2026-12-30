@@ -537,6 +537,16 @@ pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
         .then_some(bounds)
 }
 
+/// Whether two planes (point, unit normal) keep the same half-space. Unlike
+/// [`same_cut`], the points may differ along the plane. Check both signed
+/// distances so the order does not matter. A faraway point on the plane
+/// must not increase the allowed distance between parallel planes.
+#[must_use]
+pub fn same_half_space(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let delta = a.0 - b.0;
+    (a.1 - b.1).len() <= 1e-9 && a.1.dot(delta).abs() <= 1e-9 && b.1.dot(delta).abs() <= 1e-9
+}
+
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
@@ -1584,6 +1594,20 @@ mod same_cut_tests {
             // At y = 1e8, snapping to the intercept would move the face by 0.01 mm.
             assert!(box_of_slabs(&[x, (y.0, y.1, 2e8), z]).is_none());
         }
+    }
+
+    #[test]
+    fn a_half_space_allows_a_different_point_on_the_plane_only() {
+        let a = (Vec3::new(0.0, 15.0, 0.0), Vec3::Y);
+        let b = (Vec3::new(1e8, 15.0, 2.0), Vec3::Y);
+        assert!(same_half_space(a, b) && same_half_space(b, a));
+        assert!(!same_half_space(a, (b.0, -b.1)));
+        assert!(!same_half_space(a, (Vec3::new(1e8, 15.001, 2.0), b.1)));
+        let n = Vec3::new(0.6, 0.8, 0.0);
+        assert!(same_half_space(
+            (Vec3::ZERO, n),
+            (Vec3::new(4.0, -3.0, 7.0), n)
+        ));
     }
 
     /// A cut is the same as itself read back with a rounding, and not the same moved by a

@@ -767,6 +767,38 @@ impl JointKind {
     pub fn is_angle(self, i: usize) -> bool {
         matches!(self.dofs().get(i), Some(&("angle" | "yaw" | "pitch" | "roll" | "turn" | "spin")))
     }
+    /// The value of type `now` that takes over value `i` of this type when a joint changes from
+    /// one to the other. A slider, a revolute and a cylindrical joint move along and about one
+    /// axis, so it is the value of the same name, wherever it stands. Between other types it is the
+    /// value at the same place, when both are angles or both distances. `None`: there is none.
+    pub fn value_in(self, now: JointKind, i: usize) -> Option<usize> {
+        let on_one_axis = |kind| matches!(kind, JointKind::Slider | JointKind::Revolute | JointKind::Cylindrical);
+        if on_one_axis(self) && on_one_axis(now) {
+            let name = self.dofs().get(i)?;
+            return now.dofs().iter().position(|value| value == name);
+        }
+        (i < self.dofs().len() && i < now.dofs().len() && self.is_angle(i) == now.is_angle(i)).then_some(i)
+    }
+    /// `values` of a joint of this type as a joint of type `now` has them ([`JointKind::value_in`]):
+    /// 0 for a value this type has not got, as on a new joint. A relation starts where its parts
+    /// are, so the values after the last one carried over are left out. `None` when none is.
+    pub fn values_in(self, now: JointKind, values: &[f64]) -> Option<Vec<f64>> {
+        let mut out = vec![0.0; now.dofs().len()];
+        let mut last = None;
+        for (i, value) in values.iter().enumerate() {
+            if let Some(at) = self.value_in(now, i)
+                && let Some(slot) = out.get_mut(at)
+            {
+                *slot = *value;
+                last = last.max(Some(at));
+            }
+        }
+        let last = last?;
+        if now.is_relation() {
+            out.truncate(last + 1);
+        }
+        Some(out)
+    }
     /// A relation that only ties some directions or points (parallel, on a plane…): made where
     /// the parts are, its values start as the nearest that meet it, so B moves no more than it
     /// must.
@@ -1240,8 +1272,9 @@ thread_local! {
     /// origin lookup reads of the design besides the model ([`lookup_digest`]).
     static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Whether an origin resolved on this thread looked for a face on every body of the model, as
-    /// it does for a name the side's own component lacks (`face::named_face`).
-    static LOOKED_EVERYWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// it does for a name the side's own component lacks (`face::named_face`), and the components of the
+    /// bodies it was found on then: where they stand decides the origin's place.
+    static LOOKED_EVERYWHERE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
     /// Whether an origin resolved on this thread was found on a body only because this solve keeps the
     /// side's part still ([`kept_still`]): another solve can keep another part, so it is not kept.
     static FOUND_FOR_THIS_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2129,6 +2162,18 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             }
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
+            // An edge or a face is picked in the part's own coordinates, where a body of another
+            // part can have one at the same place: it is looked for on the part's own bodies first.
+            let own = matches!(geo, crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. }).then(|| {
+                let mut own = ModelState::default();
+                own.bodies = component_bodies(doc, st, comp).into_iter().cloned().collect();
+                own
+            });
+            let on_own = |own: &&ModelState| {
+                let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp };
+                crate::construct::line(&ctx, geo).is_ok()
+            };
+            let st = own.as_ref().filter(on_own).unwrap_or(st);
             let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
             let (origin, dir) = crate::construct::line(&ctx, geo)?;
             let offset = match geo {
@@ -2251,20 +2296,23 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same. A face on none of
     // them (its body was made a part since) is looked for on every body: such a frame is kept for
-    // as long as all of them are the same (#41805).
+    // as long as all of them are the same (#41805) and the components they are in stand where they did (#41827).
     if o.snap.uses_body_only_cache() {
         let kept = origin_key(doc, o, bodies_for);
         // Whether a joint can move the part decides whether a face on them counts (`face::held_in_place`).
-        let everywhere = || {
+        let everywhere = |owners: &[u64]| {
             let (mut key, bodies) = origin_key(doc, o, &|_| &st.bodies)?;
             key.2.push(u64::from(face::held_in_place(doc, key.1)));
+            for owner in owners {
+                key.2.extend(face::seen_from(doc, key.1, *owner)?.iter().flatten().map(|v| v.to_bits()));
+            }
             Some((key, bodies))
         };
         match kept.as_ref().and_then(|(key, bodies)| st.origin_frames.get(key, bodies)) {
-            Some(Some(found)) => return Ok(found),
-            Some(None) => {
-                if let Some((key, bodies)) = everywhere()
-                    && let Some(Some(found)) = st.origin_frames.get(&key, &bodies)
+            Some(Ok(found)) => return Ok(found),
+            Some(Err(owners)) => {
+                if let Some((key, bodies)) = everywhere(&owners)
+                    && let Some(Ok(found)) = st.origin_frames.get(&key, &bodies)
                 {
                     return Ok(found);
                 }
@@ -2279,7 +2327,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
-        LOOKED_EVERYWHERE.set(false);
+        LOOKED_EVERYWHERE.set(None);
         FOUND_FOR_THIS_SOLVE.set(false);
         let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
@@ -2296,15 +2344,15 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
-            if LOOKED_EVERYWHERE.get() {
-                st.origin_frames.put(key, None, bodies);
+            if let Some(owners) = LOOKED_EVERYWHERE.take() {
                 if !FOUND_FOR_THIS_SOLVE.get()
-                    && let Some((key, bodies)) = everywhere()
+                    && let Some((key, bodies)) = everywhere(&owners)
                 {
-                    st.origin_frames.put(key, Some(made), bodies);
+                    st.origin_frames.put(key, Ok(made), bodies);
                 }
+                st.origin_frames.put(key, Err(owners), bodies);
             } else {
-                st.origin_frames.put(key, Some(made), bodies);
+                st.origin_frames.put(key, Ok(made), bodies);
             }
         }
         return Ok(made);
@@ -4931,7 +4979,11 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start()))
         }
-        None => placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, Start::default()), None),
+        None => {
+            let carried = carried::assembly(doc, st);
+            let asm = carried.as_ref().unwrap_or(&doc.assembly);
+            placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
+        }
     }
 }
 
@@ -5161,14 +5213,18 @@ pub struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     /// Lays out the placement solve of `doc` with its model `st`. `held_contents`: its rigid
-    /// groups' joints ([`Document::rigid_group_joints`]), which the layout borrows. `None` for a
+    /// groups' and its welds' joints ([`Document::held_joints`]), which the layout borrows. `None` for a
     /// design whose solve is more than its own joints laid out once: one with another assembly
     /// active, flexible occurrences of linked subassemblies, component-pattern copies or
     /// associative mirror images placed from their sources, two joints of one id, two occurrences
     /// that more than one joint joins (the solve may take them as one rigid joint,
-    /// [`rigid_pairs`]), or a stored value that is not finite. Such a design is solved as before.
+    /// [`rigid_pairs`]), a joint to a body in a part that joints move ([`carried`]), or a stored
+    /// value that is not finite. Such a design is solved as before.
     pub fn new(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint]) -> Option<Self> {
         if !matches!(doc.active_assembly(), std::borrow::Cow::Borrowed(_)) || placed::expand(doc, st).is_some() {
+            return None;
+        }
+        if carried::assembly(doc, st).is_some() {
             return None;
         }
         let asm = &doc.assembly;
@@ -5944,7 +6000,7 @@ pub use placed::{Inside, PlacedCopy, PlacedPose, SolvedSide, both_datums, frame_
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
-pub use edge::{edge_axis, edge_snap};
+pub use edge::{edge_axis, edge_snap, renumbered_corner};
 
 #[path = "joints_reach.rs"]
 mod reach;
@@ -5967,6 +6023,8 @@ pub use relations::relation_values;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
+#[path = "joints_carried.rs"]
+mod carried;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
@@ -6660,6 +6718,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A joint's values as another type has them: by name on one axis, else in place where the unit
+    /// stays; 0 for what the old type had not, but nothing past the last for a relation.
+    #[test]
+    fn a_joints_values_go_to_the_ones_of_the_same_meaning() {
+        use JointKind::*;
+        let cases: [(JointKind, &[f64], JointKind, Option<Vec<f64>>); 9] = [
+            (Slider, &[20.0], Cylindrical, Some(vec![0.0, 20.0])),
+            (Revolute, &[0.5], Cylindrical, Some(vec![0.5, 0.0])),
+            (Cylindrical, &[0.5, 20.0], Slider, Some(vec![20.0])),
+            (Cylindrical, &[0.5, 20.0], Revolute, Some(vec![0.5])),
+            (Slider, &[20.0], Revolute, None),
+            (Cylindrical, &[0.5, 20.0], Planar, Some(vec![0.0, 20.0, 0.0])),
+            (Planar, &[3.0, 4.0, 0.5], Parallel, Some(vec![3.0, 4.0])),
+            (Cylindrical, &[0.5, 20.0], Rigid, None),
+            (Rigid, &[], Slider, None),
+        ];
+        for (was, values, now, wanted) in cases {
+            assert_eq!(was.values_in(now, values), wanted, "{was:?} to {now:?}");
         }
     }
 

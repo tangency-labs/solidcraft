@@ -5,6 +5,7 @@ use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::BodyQueries as _;
+use solidcraft_kernel_api::body_values::{UseCurveInfo, UseCurveKind};
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;
@@ -85,6 +86,9 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// The record last asked for [`crate::placement::near_origin`], with its answer: the placed
+    /// copies of a part are all placed from the same record.
+    near: std::sync::Mutex<Option<(std::sync::Weak<Brep>, bool)>>,
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
     /// face is proved, as every body was before the setting. Kept here, on the application's
@@ -95,6 +99,20 @@ pub(crate) struct Placing {
 }
 
 impl Placing {
+    /// [`crate::placement::near_origin`] of `source`, walked once for each record asked.
+    fn near_origin(&self, source: &std::sync::Arc<Brep>) -> bool {
+        let this = std::sync::Arc::downgrade(source);
+        let mut kept = self.near.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((record, near)) = kept.as_ref()
+            && record.ptr_eq(&this)
+        {
+            return *near;
+        }
+        let near = crate::placement::near_origin(source);
+        *kept = Some((this, near));
+        near
+    }
+
     /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
     pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
         Placing { fast, ..Placing::default() }
@@ -1800,6 +1818,57 @@ impl Body {
         }
     }
 
+    /// A rigid placement leaves the UV curves unchanged. Never export a held body for one.
+    fn native_use_curve(&self, face: usize, loop_index: usize, use_index: usize) -> Option<(&brep::Curve2, [f64; 2])> {
+        let record = match &self.record {
+            RecordCell::Ready(record) => record,
+            RecordCell::Moved(moved) => moved.source(),
+            RecordCell::Held(_) => return None,
+        };
+        let Loop::Edges { edges } = record.faces.get(face)?.loops.get(loop_index)? else { return None };
+        let usage = edges.get(use_index)?;
+        let interval = record.edges.get(usage.edge as usize)?.interval;
+        if !interval[0].is_finite() || !interval[1].is_finite() || interval[0] >= interval[1] {
+            return None;
+        }
+        // A collapsed degree-one trim cannot locate an edge on its face.
+        if let brep::Curve2::Spline { points, .. } = &*usage.pcurve
+            && matches!(points.as_slice(), [a, b] if a == b)
+        {
+            return None;
+        }
+        Some((&usage.pcurve, interval))
+    }
+
+    /// The UV curve's stored kind, size and interval for one use in face topology order.
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        if let RecordCell::Held(cell) = &self.record {
+            let id = cell.numbering()?.face_id(face)?;
+            return guard("edge use curve", || Ok(cell.body.use_curve_info(id, loop_index, use_index))).ok()?;
+        }
+        let (curve, edge_interval) = self.native_use_curve(face, loop_index, use_index)?;
+        let kind = match curve {
+            brep::Curve2::Spline { knots, points } => UseCurveKind::Spline { knots: knots.len(), controls: points.len(), rational: false },
+            brep::Curve2::RationalSpline { knots, homogeneous } => {
+                UseCurveKind::Spline { knots: knots.len(), controls: homogeneous.len(), rational: true }
+            }
+        };
+        Some(UseCurveInfo { kind, edge_interval, interval: curve.interval() })
+    }
+
+    /// Evaluate just this use at the supplied edge parameter, even on a reversed loop.
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        if let RecordCell::Held(cell) = &self.record {
+            let id = cell.numbering()?.face_id(face)?;
+            return guard("edge use UV", || Ok(cell.body.use_curve_uv(id, loop_index, use_index, parameter))).ok()?;
+        }
+        let (curve, _) = self.native_use_curve(face, loop_index, use_index)?;
+        guard("edge use UV", || Ok(solidcore_ops::pcurve::eval(curve, parameter))).ok()?
+    }
+
     /// Face `face`'s loops (canonical index) with the pcurve of each edge use, in stored order
     /// ([`solidcraft_kernel_api::body_values::UsePcurve`]); a loop of one vertex has no uses.
     /// Read from the record (counted here for a body another kernel holds: no kernel gives
@@ -1824,6 +1893,30 @@ impl Body {
                 Loop::Vertex { .. } => Vec::new(),
             })
             .collect())
+    }
+
+    /// Inspect the same curve, optional parameter form and interval as [`Self::edge_exact`].
+    /// Borrow solidcore's coefficients so callers can bound their work before copying any.
+    /// For a held body, use only its kernel's exact answer.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        if self.held_body().is_some() {
+            let curve = self.held_item_answer("edge curve", edge, crate::topology::Numbering::edge_id, |b, id| b.edge_curve(id)).ok()??;
+            let exact = EdgeCurve(EdgeCurveForm::Held(curve)).exact()?;
+            return Some(read(&exact.curve, exact.form.as_ref(), exact.interval));
+        }
+        let e = self.record.edges.get(edge)?;
+        Some(read(&e.curve, e.nurbs.as_deref(), e.interval))
+    }
+
+    /// Inspect the surface and optional parameter form of [`Self::face_exact`], borrowing
+    /// solidcore's control net. For a held body, use only its kernel's exact answer.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        if self.held_body().is_some() {
+            let exact = self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)).ok()??;
+            return Some(read(&exact.surface, exact.form.as_ref()));
+        }
+        let f = self.record.faces.get(face)?;
+        Some(read(&f.surface, f.nurbs.as_deref()))
     }
 
     /// Edge `edge`'s curve exactly (canonical index), in the exchange form
@@ -3129,11 +3222,21 @@ impl Body {
     /// (#6478): every group of faces they added or changed lies near the picks of exactly one
     /// copy (`copies`, each copy's pick points on the edges it blends), judged from both bodies'
     /// face boxes within the larger tolerance ([`cad_geom::blend_groups::blends_kept_apart`]).
+    /// Where the loose boxes of [`Body::face_boxes`] do not show the copies apart and the blend's
+    /// size is given (`reach`), this body's faces that meet by them are judged again by their tight
+    /// boxes, each widened by `reach`: the faces must stay well clear of each other, not merely
+    /// miss. Without `reach` the loose boxes decide.
     /// `false` when either body gives no face boxes (a mesh, or one the kernel can't box).
-    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>]) -> bool {
+    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>], reach: Option<f64>) -> bool {
         let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
         let tol = self.tolerance().max(before.tolerance());
-        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
+        let form = self.ops_body();
+        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol, |f| {
+            let reach = reach?;
+            let (ops, order) = &**form.as_ref()?;
+            let [lo, hi] = ops.face_tight_box(order, f).ok()?;
+            Some(Aabb3 { min: v3(lo), max: v3(hi) }.inflated(reach))
+        })
     }
 
     /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.
@@ -3837,7 +3940,7 @@ impl Body {
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
         // would store the vertex before that check. `source` is the unmoved record.
-        if !crate::placement::within_coordinate_ceiling(&source, &motion) {
+        if !(motion.is_short() && self.placing.near_origin(&source)) && !crate::placement::within_coordinate_ceiling(&source, &motion) {
             return None;
         }
         Some(Body {
@@ -4472,12 +4575,24 @@ impl Body {
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
     pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
+        self.plan_is_solidcores()?;
         self.made_plan(t).map(MadePlan::into_data)
+    }
+
+    /// Refuses the display plan of a body another kernel holds, or of a placed copy that shows
+    /// one: it is drawn from its triangles ([`Body::mesh`]).
+    fn plan_is_solidcores(&self) -> Result<()> {
+        let shown = self.display_of.as_deref().and_then(|(shared, _)| shared.original.held_body());
+        match self.held_body().or(shown) {
+            Some(h) => Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend()))),
+            None => Ok(()),
+        }
     }
 
     /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.plan_is_solidcores()?;
         let made = self.made_plan(t)?;
         let mesh = self.mesh_of_made(&made)?;
         Ok((MadePlan::into_data(made), mesh))
@@ -4532,10 +4647,10 @@ impl Body {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
-        // A body another kernel holds is drawn from its own triangles ([`Body::mesh`]): the plan
-        // is solidcore's, made of the record.
-        if let Some(h) = self.held_body() {
-            return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
+        // A body another kernel holds comes here when that kernel gives no triangles: the plan
+        // is made of its record, and refused with why when there is none.
+        if self.held_body().is_some() {
+            self.require_brep("the mesh of a body whose kernel gives no triangles")?;
         }
         Ok(())
     }
@@ -7297,25 +7412,50 @@ impl EdgeCurve {
         }
     }
 
+    /// The curve to read exactly and the interval the edge takes on it, its ends in ascending
+    /// order: the record's, or both read from the exact form the holding kernel gives, whose
+    /// parameter need not be the one of [`EdgeCurve::interval`]. `None` when it gives none.
+    fn exact_curve(&self) -> Option<(std::borrow::Cow<'_, solidcore_ops::eval_curve::ExactCurve>, [f64; 2])> {
+        let (curve, [a, b]) = match &self.0 {
+            EdgeCurveForm::Record { curve, interval, .. } => (std::borrow::Cow::Borrowed(curve), *interval),
+            EdgeCurveForm::Held(_) => {
+                let exact = self.exact()?;
+                let interval = exact.interval;
+                (std::borrow::Cow::Owned(solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(exact).parameters()).ok()?), interval)
+            }
+        };
+        Some((curve, [a.min(b), a.max(b)]))
+    }
+
     /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
     /// its two ends, and where it turns back along x, y, z or `way`
     /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
     pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
-        let interval = self.interval();
-        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
-        let read;
-        let curve = match &self.0 {
-            EdgeCurveForm::Record { curve, .. } => curve,
-            EdgeCurveForm::Held(_) => {
-                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
-                &read
-            }
-        };
+        let (curve, [a, b]) = self.exact_curve()?;
         let mut at = vec![a, b];
         for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
             at.extend(curve.turns_along([a, b], d)?);
         }
         at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
+    }
+
+    /// The point of a curved edge that lies farthest along `way`, where the curve turns back along
+    /// it: a round pipe's mitred end reaches farthest at such a point of its ellipse. `None` for a
+    /// straight edge, for a curve that is only cut off at its farthest point (it would run on past
+    /// it), for one square to `way` all along (every point is as far), and where its turns are not
+    /// known ([`solidcore_ops::eval_curve::ExactCurve::farthest_turn`]).
+    pub fn farthest_turn(&self, way: Vec3) -> Option<Vec3> {
+        let (curve, range) = self.exact_curve()?;
+        curve.farthest_turn(range, way)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both. A
+    /// flat curve's are told apart also where the edge no longer reaches them. `None`
+    /// when that is not known ([`solidcore_ops::eval_curve::ExactCurve::turn_side`]).
+    pub fn turn_side(&self, way: Vec3, picked: Vec3) -> Option<std::cmp::Ordering> {
+        let (curve, range) = self.exact_curve()?;
+        curve.turn_side(range, way, picked)
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or

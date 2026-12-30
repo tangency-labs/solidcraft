@@ -1,0 +1,1 @@
+sketch: a section read as 0.68.0 read it has its outline closed where a fitted arc ends a hair beside a line or another arc, so a hole with it stays (#42694)
