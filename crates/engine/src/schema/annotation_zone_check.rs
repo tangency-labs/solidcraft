@@ -24,6 +24,10 @@ const MAX_UNCERTAINTY: f64 = 1000.0;
 pub struct ZoneCheckParams {
     /// The feature control frame.
     pub frame: u64,
+    /// Which filters were applied before supplying these points. The checker applies none.
+    #[serde(default)]
+    #[schemars(schema_with = "super::annotation::filters_schema")]
+    pub applied_filters: Vec<solidcraft_doc::annotations::FlatnessFilter>,
     /// One placement of the frame's component: the points were measured on that part. Default:
     /// where the frame's face stands.
     #[serde(default)]
@@ -87,7 +91,7 @@ pub struct ZoneCheckResult {
     pub verdict: ZoneVerdict,
     /// Why the verdict is `undecided`. A status of `annotation.zone` when there is no zone to check
     /// against, `unmeasurable` too for a point that can't be measured to the face; else
-    /// `too_few_points`, `off_the_face`, `not_along_the_face`, `missing_sector`, `uncertainty` (the
+    /// `filter_mismatch`, `too_few_points`, `off_the_face`, `not_along_the_face`, `missing_sector`, `uncertainty` (the
     /// points' uncertainty covers the limit) or `not_settled` (the tolerance is between the two
     /// bounds the search for the least width stopped at, or closer to the width than the points'
     /// coordinates have digits for).

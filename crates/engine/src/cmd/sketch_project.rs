@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), sketch_target_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "REFERENCE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
-        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}]: section curves (or points) with the sketch plane; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
+        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}, {plane}, {axis}]: section curves (or points) with the sketch plane (a plane gives the line where it crosses it; an axis is projected onto it, as sketch.project does); projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.include_3d", "Include 3D Geometry", crate::checked!("sketch.include_3d", include_cmd))
         .at("SKETCH", "REFERENCE")
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches, a sketch's curves or its 3D curves), face: [x,y,z] point on the target face, body?, direction?: sketch|curve|face_normal (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in, refused for a 3D curve; face_normal: each point to its nearest point on the face's surface, square to it, onto a solid's or a surface's face): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -106,6 +106,8 @@ pub(crate) enum RefForm<'a> {
     Sketch { key: String, curve: Option<&'a str>, point: Option<&'a str> },
     /// `{body: name}`.
     Body(&'a str),
+    /// `{feature: id or name}`: every live body of an upstream feature.
+    Feature(String),
     /// `{point: name}`: a construction point (#12075).
     Point(&'a str),
     /// `{axis: X|Y|Z|name}`.
@@ -146,6 +148,14 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
     }
     if let Some(b) = str_(v, "body") {
         return Ok(RefForm::Body(b));
+    }
+    if let Some(feat) = v.get("feature") {
+        let key = match feat {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err("`feature` must be an id or a name".into()),
+        };
+        return Ok(RefForm::Feature(key));
     }
     if let Some(a) = str_(v, "axis") {
         return Ok(RefForm::Axis(a));
@@ -242,6 +252,40 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
             Err(bad(cmd, "a sketch reference needs `curve` or `point`"))
         }
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
+        RefForm::Feature(key) => {
+            let f = if let Ok(id) = key.parse::<u64>() {
+                s.doc.feature(id)
+            } else {
+                let owner = target.and_then(|t| s.doc.feature(t)).map_or(s.active_component, |f| f.component);
+                let in_owner: Vec<_> = s.doc.features.iter().filter(|f| f.component == owner && f.name == key).collect();
+                match in_owner.as_slice() {
+                    [only] => Some(*only),
+                    _ if in_owner.len() > 1 => return Err(bad(cmd, format!("feature name `{key}` is ambiguous; pass its numeric id"))),
+                    _ => {
+                        let all: Vec<_> = s.doc.features.iter().filter(|f| f.name == key).collect();
+                        match all.as_slice() {
+                            [only] => Some(*only),
+                            [] => None,
+                            _ => return Err(bad(cmd, format!("feature name `{key}` is ambiguous across components; pass its numeric id"))),
+                        }
+                    }
+                }
+            }
+            .ok_or_else(|| bad(cmd, format!("no feature `{key}`")))?;
+            if !f.kind.can_supply_bodies() {
+                return Err(bad(cmd, format!("feature `{}` does not supply bodies", f.name)));
+            }
+            if Some(f.id) == target {
+                return Err(bad(cmd, "a sketch cannot project its own geometry"));
+            }
+            if let Some(target) = target
+                && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
+                && source_index > target_index
+            {
+                return Err(bad(cmd, format!("feature `{}` comes after this sketch in the timeline, so its bodies cannot be used here.", f.name)));
+            }
+            Ok(LinkSource::FeatureBodies { feature: f.id })
+        }
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
         RefForm::Plane(p) => plane_source(s, p, cmd),
@@ -706,6 +750,16 @@ pub(super) fn pick(
             }
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
         }
+        LinkSource::FeatureBodies { feature } => {
+            if explicit.is_some() {
+                return Err(bad(cmd, "a `path` cannot be given for a feature reference"));
+            }
+            let comp = doc.feature(*feature).map(|f| f.component).unwrap_or(0);
+            if comp != receiver && comp != 0 && !is_singly_placed(doc, comp) {
+                return Err(bad(cmd, "a feature of a component placed more than once cannot be projected dynamically; pick a placed body instead"));
+            }
+            Ok((src, None))
+        }
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             let comp = doc.feature(*sketch).map(|f| f.component).unwrap_or(0);
             let author = author_path(s, doc, id, sk)?;
@@ -766,7 +820,7 @@ fn sketch_plane_with(
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
-            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_plane_frame(vals, st, plane)?),
+            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_sketch_plane(vals, st, plane)?),
             _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
         },
     }
@@ -1929,7 +1983,8 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         None => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
-        Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("face_normal") => SurfaceDirection::FaceNormal,
+        Some(_) => return Err(bad(cmd, "`direction` must be sketch, curve or face_normal")),
     };
     let past_edge = match p.get("past_edge") {
         None | Some(Value::Null) => false,
@@ -1946,8 +2001,10 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
         // A curve that is not there is a bad request, not a miss: refused before anything is
-        // projected, so it can't be listed as missing the face beside curves that land.
-        if sketch_store::read(&s.doc, sketch)?.curve_index(&curve).is_none() {
+        // projected, so it can't be listed as missing the face beside curves that land. A curve
+        // of the sketch's plane or a 3D curve of the sketch (a wire) is there.
+        let from = sketch_store::read(&s.doc, sketch)?;
+        if from.curve_index(&curve).is_none() && from.wire_index(&curve).is_none() {
             return Err(bad(cmd, format!("unknown curve `{curve}` in sketch {sketch}")));
         }
         sources.push((sketch, curve));

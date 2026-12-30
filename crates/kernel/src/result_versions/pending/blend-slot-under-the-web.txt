@@ -1,0 +1,1 @@
+blend: a joint along which a shorter edge of the other face lies is one joint, where the bead was refused

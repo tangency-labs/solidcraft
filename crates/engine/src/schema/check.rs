@@ -10,6 +10,7 @@ use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use super::path_de::{PathError, deserialize_value};
 use super::record;
 use crate::cmd::Run;
 use crate::params::bad;
@@ -57,7 +58,10 @@ pub fn input_schema_for<T: JsonSchema>() -> Schema {
 
 /// The JSON Schema (2020-12) of what `T` serializes to: a command's result.
 pub fn output_schema_for<T: JsonSchema>() -> Schema {
-    let schema = SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>();
+    add_common_output_fields(SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<T>())
+}
+
+fn add_common_output_fields(schema: Schema) -> Schema {
     let mut value = schema.clone().to_value();
     // All object replies share optional command-dispatch metadata. Describe it here rather
     // than duplicating a transport field in every operation's domain result type.
@@ -173,29 +177,37 @@ impl<P> Default for TypedContract<P> {
 /// Allowed keys per contract type, worked out once from its schema.
 static KEYS: OnceLock<Mutex<HashMap<TypeId, Arc<BTreeSet<String>>>>> = OnceLock::new();
 
+fn allowed_keys_cached(id: TypeId, schema: fn() -> Schema) -> Arc<BTreeSet<String>> {
+    let keys = KEYS.get_or_init(Default::default);
+    let mut keys = keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    keys.entry(id).or_insert_with(|| Arc::new(schema_keys(schema().as_value()))).clone()
+}
+
+fn check_with(params: &Value, id: TypeId, schema: fn() -> Schema, validate: fn(&Value) -> std::result::Result<(), PathError>) -> Vec<Issue> {
+    let object = match params {
+        // `Session::execute` reads `null` as `{}`.
+        Value::Null => return Vec::new(),
+        Value::Object(o) => o,
+        _ => return vec![Issue { path: String::new(), message: "parameters must be an object".into(), suggestion: None }],
+    };
+    let mut issues = unknown_keys(object, &allowed_keys_cached(id, schema));
+    if let Err(e) = validate(params) {
+        issues.push(parse_issue(&e));
+    }
+    issues
+}
+
 impl<P: DeserializeOwned + JsonSchema + 'static> Contract for TypedContract<P> {
     fn input_schema(&self) -> Schema {
         input_schema_for::<P>()
     }
 
     fn allowed_keys(&self) -> Arc<BTreeSet<String>> {
-        let keys = KEYS.get_or_init(Default::default);
-        let mut keys = keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        keys.entry(TypeId::of::<P>()).or_insert_with(|| Arc::new(schema_keys(input_schema_for::<P>().as_value()))).clone()
+        allowed_keys_cached(TypeId::of::<P>(), input_schema_for::<P>)
     }
 
     fn check(&self, params: &Value) -> Vec<Issue> {
-        let object = match params {
-            // `Session::execute` reads `null` as `{}`.
-            Value::Null => return Vec::new(),
-            Value::Object(o) => o,
-            _ => return vec![Issue { path: String::new(), message: "parameters must be an object".into(), suggestion: None }],
-        };
-        let mut issues = unknown_keys(object, &self.allowed_keys());
-        if let Err(e) = serde_path_to_error::deserialize::<_, P>(params) {
-            issues.push(parse_issue(&e));
-        }
-        issues
+        check_with(params, TypeId::of::<P>(), input_schema_for::<P>, |v| deserialize_value::<P>(v).map(|_| ()))
     }
 }
 
@@ -232,14 +244,9 @@ const LOCATED: char = '\u{2}';
 
 /// `e`, an error deserializing a flattened `FeatureCommon`, as a deserializer's message that
 /// keeps its path, for [`parse_issue`].
-pub(crate) fn located(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
-    let located = serde_json::to_string(&(error_path(e), e.inner().to_string())).unwrap_or_default();
+pub(crate) fn located(e: &PathError) -> String {
+    let located = serde_json::to_string(&(e.path(), e.inner().to_string())).unwrap_or_default();
     format!("{LOCATED}{located}")
-}
-
-fn error_path(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
-    let path = e.path().to_string();
-    if path == "." { String::new() } else { path }
 }
 
 /// The top-level property names of a schema, following `allOf`/`anyOf`/`oneOf` and `$ref`s
@@ -353,15 +360,21 @@ fn typo_distance(a: &str, b: &str) -> usize {
     d[a.len()][b.len()]
 }
 
+#[cold]
+#[inline(never)]
+fn read_err(cmd: &str, e: PathError) -> crate::EngineError {
+    bad(cmd, parse_issue(&e).message)
+}
+
 /// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract
 /// check uses, so the handler and the check say the same thing about the same mistake.
 pub fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
-    serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, parse_issue(&e).message))
+    deserialize_value(p).map_err(|e| read_err(cmd, e))
 }
 
 /// A deserialization failure as an issue, in the engine's style.
-pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> Issue {
-    let path = error_path(e);
+pub(crate) fn parse_issue(e: &PathError) -> Issue {
+    let path = e.path().to_owned();
     let inner = e.inner().to_string();
     // An error from a flattened `FeatureCommon`: its field continues the path.
     let (path, inner) = match inner.strip_prefix(LOCATED).and_then(|r| serde_json::from_str::<(String, String)>(r).ok()) {

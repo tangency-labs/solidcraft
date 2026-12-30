@@ -4,7 +4,8 @@
 //! A pick keeps the name of its edge ([`Feature::edge_names`]). The free edges of one sheet face
 //! share a name and differ only by a number, counted along the axis their middles spread widest
 //! on, so a change of the sheet's proportions or of its outline can give an edge another's number.
-//! The number alone can't tell. So a pick also keeps where it was ([`Feature::edge_refs`]): the
+//! The number alone can't tell. An edge of a sheet built from a sketch is named by its place around
+//! the sheet's rim instead (#40131), which no change of proportions moves. Either way a pick also keeps where it was ([`Feature::edge_refs`]): the
 //! way its edge ran and its body's box. Name and place agreeing is an edge found again; where they
 //! disagree the edge the name gives is used, as it always was, and the feature says it may be
 //! another edge.
@@ -16,8 +17,8 @@ use solidcraft_geom::Aabb3;
 use super::surface::seam_point;
 use super::*;
 use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, off_corners, pick_reach};
-use crate::naming::{edge_name_index, edge_names_at};
-use crate::piece_names::strip_edge_number;
+use crate::naming::{edge_name_index, edge_names_at, legacy_rim_edge};
+use crate::piece_names::{strip_edge_number, strip_edge_place};
 use crate::{BodyName, Position};
 
 /// How many picks a warning names; the rest are counted.
@@ -93,6 +94,25 @@ impl Doubts {
         }
     }
 
+    /// Refuses an extension of `sheet` that has a pick whose edge its name no longer finds and that
+    /// lies beside every edge the sheet has now, by more than the reach the extension itself looks for
+    /// its edges in, a twentieth of the sheet's size: the outline changed and that side is gone.
+    ///
+    /// # Errors
+    /// Naming every such pick.
+    pub(super) fn refuse_gone(&self, sheet: &ModelBody) -> Result<()> {
+        // (a hair more, so that no pick the extension still takes is refused by a rounding)
+        let reach = (sheet.body.size() * 0.05 + 1e-6) * (1.0 + 1e-6);
+        let beside = |p: &&Vec3| kernel::comb_edge_near(&sheet.body, **p).ok().flatten().is_some_and(|(d, _)| d > reach);
+        let gone: Vec<String> = self.lost.iter().filter(beside).map(|p| seam_point(*p)).collect();
+        let said = match gone.len() {
+            0 => return Ok(()),
+            1 => "the edge picked at {} no longer exists, because the sheet's outline changed; pick the edge again in Surface Extend",
+            _ => "the edges picked at {} no longer exist, because the sheet's outline changed; pick the edges again in Surface Extend",
+        };
+        Err(DocError::Invalid(said.replace("{}", &listed(gone))))
+    }
+
     /// Adds what there is to say to the feature's `warning`.
     pub(super) fn say(self, warning: &mut Option<String>) {
         if !self.another.is_empty() {
@@ -144,19 +164,19 @@ impl<'a> PickBody<'a> {
         self.bounds().map_or(EdgeRef::NONE, |now| EdgeRef { dir, min: now.min, max: now.max })
     }
 
-    /// Whether the edge `hit`, found by its name, is by its place too the edge picked at `p`, which
+    /// Whether the edge `hit`, found by its name `name`, is by its place too the edge picked at `p`, which
     /// ran and lay as `held` says. An edge known by its faces' exact history alone needs no place,
     /// and a pick that keeps none (a design saved before) has nothing to be judged by. Nor has one
     /// outside the box it keeps: 0.75.0 names an edge picked again and leaves the old place.
-    fn is_the_picked(&self, hit: &EdgeHit, p: Vec3, held: Option<&EdgeRef>) -> bool {
+    fn is_the_picked(&self, name: &str, hit: &EdgeHit, p: Vec3, held: Option<&EdgeRef>) -> bool {
         if hit.verified {
             return true;
         }
         let Some(held) = held.filter(|r| r.is_kept() && in_ref_box(r, p)) else { return true };
         // The edges that share the name: only they can have taken the picked one's number.
         let all = edge_name_index(self.b);
-        let Some(name) = all.names.get(hit.edge) else { return true };
-        let shared = strip_edge_number(name);
+        let Some(numbered) = all.names.get(hit.edge) else { return true };
+        let shared = strip_edge_number(numbered);
         let counted = || all.names.iter().enumerate().filter(move |(_, n)| strip_edge_number(n) == shared).map(|(edge, _)| edge);
         // Of those, the ones that run as the picked one did. Where none does the face was turned,
         // and the way they run tells nothing.
@@ -183,11 +203,15 @@ impl<'a> PickBody<'a> {
         if edge_through(self.b, p).is_some_and(|there| there != hit.edge && counted().any(|edge| edge == there) && like(there)) {
             return false;
         }
+        let nearer = counted().any(|edge| edge != hit.edge && like(edge) && distance(edge).is_some_and(|d| d < off));
+        // Found by its place around the rim, no number has moved to it. But one side gone and another
+        // added keep the count of sides, and then an edge like it may lie nearer.
+        if all.rim_name(hit.edge).is_some_and(|rim| rim == name) {
+            return !nearer;
+        }
         // The number is the picked edge's while no edge like it lies nearer and it counts along the
         // same axis. Edges that all run one way are counted across it, whatever the body's box.
-        shared.len() != name.len()
-            && !counted().any(|edge| edge != hit.edge && like(edge) && distance(edge).is_some_and(|d| d < off))
-            && (widest(held.max - held.min) == widest(now.size()) || counted().all(like))
+        shared.len() != numbered.len() && !nearer && (widest(held.max - held.min) == widest(now.size()) || counted().all(like))
     }
 
     /// Whether the body is as it was when an edge was picked at `p`, and an edge there still runs
@@ -205,13 +229,13 @@ impl<'a> PickBody<'a> {
         held.is_some_and(|r| self.unchanged_at(p, r)) || self.has_piece_at(p, name, held)
     }
 
-    /// Whether the edge at `p` has the name `name` but for its number, and runs as the picked one did
+    /// Whether the edge at `p` has the name `name` but for its number or place around the rim, and runs as the picked one did
     /// (`held`, where that is kept): a piece of that edge, cut in two since, or that edge numbered
     /// otherwise.
     fn has_piece_at(&self, p: Vec3, name: &str, held: Option<&EdgeRef>) -> bool {
         edge_through(self.b, p).is_some_and(|edge| {
             let now = edge_name_index(self.b);
-            now.names.get(edge).is_some_and(|now| strip_edge_number(now) == strip_edge_number(name))
+            now.names.get(edge).is_some_and(|now| strip_edge_place(now) == strip_edge_place(name))
                 && held.is_none_or(|r| !r.is_kept() || runs_like(&self.b.body, edge, r))
         })
     }
@@ -265,7 +289,7 @@ pub(super) fn followed(bodies: &[&ModelBody], held: Held, picks: &[Position], do
         let found = on.iter().find_map(|b| locate_edge(b.b, name, p).ok().map(|hit| (b, hit)));
         out.push(match found {
             Some((b, hit)) => {
-                if !b.is_the_picked(&hit, p, place) {
+                if !b.is_the_picked(name, &hit, p, place) {
                     go_on()?;
                     doubts.may_be_another(p, &hit);
                 }
@@ -325,9 +349,27 @@ pub(super) fn kept_at(bodies: &[&ModelBody], picks: &[Position]) -> Vec<(EdgeRef
     let kept = |b: &PickBody, at: Vec3| {
         let name = edge_names_at(b.b, &[at]).pop().filter(|n| !n.is_empty())?;
         let hit = locate_edge(b.b, &name, at).ok().filter(|hit| hit.on_point)?;
-        Some((b.held(hit.edge), name))
+        let rim = edge_name_index(b.b).rim_name(hit.edge).cloned();
+        Some((b.held(hit.edge), rim.unwrap_or(name)))
     };
     picks.iter().map(|p| on.iter().find_map(|b| kept(b, p.0)).unwrap_or((EdgeRef::NONE, String::new()))).collect()
+}
+
+/// The rim names of the edges of `sheet` that the names of the extension `f` for which `old` holds
+/// find now, one slot a name. `None` for every other name, for an edge with no rim name, and for a
+/// pick that may not be on that edge any more ([`PickBody::is_the_picked`]).
+pub(super) fn lasting_names(sheet: &ModelBody, f: &Feature, old: impl Fn(&str) -> bool) -> Vec<Option<String>> {
+    let on = PickBody { b: sheet, bounds: OnceCell::new() };
+    let index = edge_name_index(sheet);
+    let picks = edge_picks(&f.kind);
+    let lasting = |i: usize, name: &String| {
+        let edge = Some(name).filter(|n| old(n)).and_then(|n| index.find_exact(n).or_else(|| legacy_rim_edge(sheet, n)))?;
+        let new = index.rim_name(edge)?;
+        let (_, p) = *picks.get(i)?;
+        let hit = locate_edge(sheet, name, p).ok().filter(|hit| hit.edge == edge)?;
+        on.is_the_picked(name, &hit, p, f.edge_places().get(i)).then(|| new.clone())
+    };
+    f.edge_names.iter().enumerate().map(|(i, name)| lasting(i, name)).collect()
 }
 
 /// The edges a patch, a boundary surface or an extension picks, each with the body it is given on, in the

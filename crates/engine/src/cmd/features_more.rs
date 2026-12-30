@@ -814,6 +814,8 @@ fn infer_emboss_selection(
     let world = s.world_state()?;
     let placed = s.placed_document();
     let mut chosen = None;
+    // The rounds the sketch touches on their edge, beside the flat face the profiles run off.
+    let mut beside_flat = Vec::new();
     let mut faces = 0usize;
     for selected in &world.bodies {
         let name = selected.definition_name();
@@ -843,16 +845,35 @@ fn infer_emboss_selection(
         if flat_face_holding_profiles(&raw.body, &plane, &regions).is_some() {
             continue;
         }
-        if let Some((_, at)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
-            .map_err(|e| bad(cmd, e.to_string()))?
+        if let Some((_, at, on_edge)) =
+            solidcraft_feature_plastic::emboss::infer_unpicked_cylinder_emboss(&raw.body, &plane, &regions, if deboss { -d } else { d })
+                .map_err(|e| bad(cmd, e.to_string()))?
         {
-            face.sketch_frame(&placed, s.active_component, sketch_owner, raw).map_err(|e| bad(cmd, e.to_string()))?;
-            check_emboss_positions(s, sketch, selected, &face)?;
+            let ready = face
+                .sketch_frame(&placed, s.active_component, sketch_owner, raw)
+                .map_err(|e| bad(cmd, e.to_string()))
+                .and_then(|_| check_emboss_positions(s, sketch, selected, &face));
+            // A round the sketch touches on its edge only is never the reason to refuse: where it
+            // cannot be the target, the profiles are raised flat (#21420).
+            if on_edge {
+                if ready.is_ok() {
+                    beside_flat.push((face, body_frame, at));
+                }
+                continue;
+            }
+            ready?;
             let author_inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid author frame"))?;
             face.at = FacePick(solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&author_inverse, &body_frame), at));
             if chosen.is_some() {
                 return Err(bad(cmd, "multiple tangent cylinders match the selected profiles; select a target face or body"));
             }
+            chosen = Some(face);
+        }
+    }
+    if chosen.is_none() && beside_flat.len() == 1 {
+        for (mut face, body_frame, at) in beside_flat {
+            let author_inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "invalid author frame"))?;
+            face.at = FacePick(solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&author_inverse, &body_frame), at));
             chosen = Some(face);
         }
     }
@@ -931,7 +952,7 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
-            let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let n = super::face::target_face_normal(s, tp, picked.lookup()).map_err(|why| bad(cmd, why))?;
             face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
         }
         None => plane_param(s, p.get("target"), cmd)?,
@@ -1015,7 +1036,7 @@ pub(crate) fn side_point(v: Option<&Value>, pk: &str, fk: &str) -> std::result::
 /// away from its weld.
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((with, note)) = super::features::with_welded(s, p, "aligned") else { return align_as_given(s, p) };
-    let bodies: Vec<String> = p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let bodies = super::features::moved_body_names(s, p).unwrap_or_default();
     let target = p.get("to_face").and_then(vec3).or_else(|| p.get("to").and_then(|v| vec3(v).or_else(|| v.get("at").and_then(vec3))));
     if let Some(at) = target {
         let world = s.world_state()?;

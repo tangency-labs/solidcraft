@@ -200,9 +200,9 @@ impl Given {
             }
             return Ok(reply);
         }
-        let doc = s.doc.clone();
+        let (doc, lacks_rim_anchors) = (s.doc.clone(), s.model.lacks_rim_anchors());
         if let Some(f) = s.doc_mut().feature_mut(id) {
-            self.picks.put_on(&doc, &self.before, f)?;
+            self.picks.put_on(&doc, &self.before, lacks_rim_anchors, f)?;
         }
         s.refresh();
         let result = s.model.result(id);
@@ -389,7 +389,8 @@ pub(super) fn follow(s: &mut Session, name: &str, cmd: &str) -> Result<Followed>
         let Some(mut f) = trial.doc.feature(user.feature).cloned() else { continue };
         let Some((what, _, _)) = f.kind.linkable_picks() else { continue };
         let was = (what, f.edge_names.clone(), f.face_names.clone(), f.kind.linkable_picks().and_then(|(.., body)| body.map(str::to_string)));
-        resolve(&trial, held, what, &state, place).map_err(refused)?.put_on(&trial.doc, &state, &mut f)?;
+        let picks = resolve(&trial, held, what, &state, place).map_err(refused)?;
+        picks.put_on(&trial.doc, &state, trial.model.lacks_rim_anchors(), &mut f)?;
         if was == (what, f.edge_names.clone(), f.face_names.clone(), f.kind.linkable_picks().and_then(|(.., body)| body.map(str::to_string))) {
             continue;
         }
@@ -417,8 +418,9 @@ pub(super) fn follow(s: &mut Session, name: &str, cmd: &str) -> Result<Followed>
 }
 
 impl LinkedPicks {
-    /// Give `f`, a feature of `doc` that builds on the model `state`, these picks and the link.
-    fn put_on(self, doc: &solidcraft_doc::Document, state: &ModelState, f: &mut Feature) -> Result<()> {
+    /// Give `f`, a feature of `doc` that builds on the model `state`, these picks and the link. For
+    /// `lacks_rim_anchors` see [`Feature::settle_extension_names`].
+    fn put_on(self, doc: &solidcraft_doc::Document, state: &ModelState, lacks_rim_anchors: bool, f: &mut Feature) -> Result<()> {
         let old = f.clone();
         let Some((what, was, _)) = old.kind.linkable_picks() else { return Ok(()) };
         let points = self.points_for(doc, f);
@@ -437,6 +439,7 @@ impl LinkedPicks {
                     }
                 }
                 (f.edge_refs, f.edge_names) = (refs, names);
+                f.settle_extension_names(Some(&old), lacks_rim_anchors);
             }
             (LinkablePicks::Edges, _) => (f.edge_refs, f.edge_names) = (self.refs, self.names),
             (LinkablePicks::Faces, _) => {
