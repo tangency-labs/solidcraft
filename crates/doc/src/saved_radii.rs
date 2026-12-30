@@ -127,14 +127,7 @@ impl NearFace {
         let ([m0, a0, b0], [m1, a1, b1]) = (self.centre, other.centre);
         let bounds = match (&self.outline, &other.outline) {
             (Some(a), Some(b)) => {
-                // Each of its edges may be off by as much as one length is: the rim of a round wall that a
-                // tunnel leaves, five edges, two of them fitted, came out 8.3e-6 mm longer than 0.69.0 had it.
-                #[allow(clippy::cast_precision_loss)]
-                let edges = a.beside.max(1) as f64;
-                a.beside == b.beside
-                    && (a.length - b.length).abs() <= edges * SAME + SAME_PART * a.length.max(b.length)
-                    && near(a.away, b.away)
-                    && near_pair(a.along, b.along, faces_swapped)
+                a.beside == b.beside && near(a.length, b.length) && near(a.away, b.away) && near_pair(a.along, b.along, faces_swapped)
             }
             _ => {
                 self.rim.0 == other.rim.0
@@ -865,7 +858,6 @@ mod tests {
             told
         };
         assert!(with(4, Some(outline(9.0))).same(&with(5, Some(outline(9.0)))), "a seam ends an edge");
-        assert!(with(4, Some(outline(9.0))).same(&with(4, Some(outline(9.000_012)))), "three edges, each off by less than 5e-6");
         assert!(!with(4, Some(outline(9.0))).same(&with(4, Some(outline(9.00002)))), "another boundary");
         assert!(with(4, None).same(&with(4, Some(outline(9.0)))) && !with(4, None).same(&with(5, Some(outline(9.0)))), "saved without");
     }
