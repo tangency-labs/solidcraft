@@ -42,9 +42,10 @@ thread_local! {
 /// says: solidcore, or a kernel the program has. Two designs open side by side can each run on
 /// their own.
 ///
-/// What the router asks that kernel for, it makes or refuses: solidcore never answers in its
-/// place ([`Fallback::Refuse`]). An operation the router does not ask any kernel for is still
-/// solidcore's.
+/// What the router asks that kernel for, it makes or refuses: solidcore does not answer in its
+/// place ([`Fallback::Refuse`]). Two things are still solidcore's: an operation the router does
+/// not ask any kernel for, and one it only offers a kernel, where solidcore's way is the designed
+/// one (a raised band the kernel does not take is built from solidcore's form of the body).
 #[derive(Clone, Debug, Default)]
 pub struct WorkKernel(Option<Arc<dyn HeldKernel>>);
 
@@ -80,10 +81,12 @@ impl WorkKernel {
     }
 
     /// `f` run on this kernel, on this thread and on the worker threads the kernel's helpers start
-    /// for it ([`ThreadKernels`]). The thread's earlier choice comes back after, even when `f`
+    /// for it ([`ThreadKernels`]). A kernel or a fallback the caller set on the thread ([`with`],
+    /// [`with_fallback`]) does not reach into it; inside a kernel's own work ([`bypassed`]) no
+    /// kernel is asked here either. The thread's earlier choice comes back after, even when `f`
     /// panics.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        ThreadKernels { work: Some(self.clone()), ..thread_kernels() }.within(f)
+        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, bypassed: thread_kernels().bypassed }.within(f)
     }
 }
 
@@ -683,6 +686,23 @@ mod tests {
         assert_eq!(first(), None, "the program started on solidcore, not on the work's kernel");
         offer(Vec::new());
         *START.write().unwrap() = None;
+    }
+
+    /// What a caller set on the thread does not reach into work on one kernel: not another kernel
+    /// ([`with`]), not solidcore answering in its place ([`with_fallback`]). Both are back after.
+    /// Inside a kernel's own work ([`bypassed`]) no kernel is asked there either.
+    #[test]
+    fn work_on_one_kernel_leaves_out_what_its_caller_set() {
+        let asked = || active_for("boolean").map(|k| k.backend().0);
+        let probe = WorkKernel::only(Arc::new(Named("probe")));
+        with(Arc::new(Named("alt")), || {
+            with_fallback(Fallback::Solidcore, || {
+                probe.run(|| assert_eq!((asked(), fallback()), (Some("probe"), Fallback::Refuse)));
+                WorkKernel::solidcore().run(|| assert_eq!((asked(), fallback()), (None, Fallback::Refuse)));
+                assert_eq!((asked(), fallback()), (Some("alt"), Fallback::Solidcore));
+            });
+        });
+        bypassed(|| probe.run(|| assert_eq!(asked(), None)));
     }
 
     /// A kernel for work is found by name among those offered; solidcore always is.
