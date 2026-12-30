@@ -3613,6 +3613,7 @@ impl SolveApp {
                     self.bom = None;
                     design_properties::close_object(self);
                     documents::close_design_windows(self);
+                    gerber_options::discard_replaced(self);
                     timeline::stop_playback(self);
                     self.menu.props = None;
                     sketch_attachment_ui::clear(self);

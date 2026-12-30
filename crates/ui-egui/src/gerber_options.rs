@@ -181,6 +181,16 @@ pub(crate) struct Review {
     picture: Option<ui_kit::PreviewTextures>,
 }
 
+/// Drop this tab's preview (stopping its worker) and any reviews still in line.
+/// A review for a parked design belongs to that design when the user returns.
+pub(crate) fn discard_replaced(app: &mut SolveApp) {
+    let tab = Some(app.docs.current_tab());
+    if app.gerber_options.as_ref().is_some_and(|review| review.request.tab == tab) {
+        app.gerber_options = None;
+    }
+    app.import_options_waiting.retain(|prompt| !matches!(prompt, crate::import_options::Prompt::Gerber(request) if request.tab == tab));
+}
+
 impl Review {
     pub(crate) fn new(request: file_load::Request) -> Self {
         Self { request, files: None, job: None, dirty: true, error: None, preview: None, picture: None }
@@ -298,6 +308,12 @@ impl Review {
     }
 
     pub(crate) fn show(mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        // Also cover closed tabs and replacements outside the command path, before
+        // consuming a worker reply that could insert an unambiguous set immediately.
+        if self.request.gerber_target_gone(app) {
+            ctx.request_repaint();
+            return;
+        }
         let automatic = match self.refresh(ctx) {
             Ok(ready) => ready,
             Err(error) => {

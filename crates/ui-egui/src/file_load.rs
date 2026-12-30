@@ -114,6 +114,9 @@ pub struct Request {
     /// or any file in the folder: `file.insert_gerber` with the file as its `set`), or a KiCad
     /// board, which that command inserts and links to its file.
     pub pcb: bool,
+    /// The design that asked to review a fabrication set. New can reuse its tab,
+    /// and an insert can wait or retry after the review has closed.
+    gerber_uid: Option<u64>,
     /// The level the caller's own `param_check` named and the warnings it found before the run:
     /// the reply says both (#9184).
     pub(crate) param_check: Option<(solidcraft_engine::schema::ParamCheck, Vec<String>)>,
@@ -180,6 +183,7 @@ impl Request {
             app_only: false,
             mesh: false,
             pcb: false,
+            gerber_uid: None,
             param_check: None,
             note: None,
             serial: crate::operations::serial(),
@@ -221,6 +225,9 @@ impl Request {
     /// It reads files the active design already names, and changes that design in place.
     fn reads_again(&self) -> bool {
         matches!(self.kind, Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration)
+    }
+    pub(crate) fn gerber_target_gone(&self, app: &SolveApp) -> bool {
+        self.gerber_uid.is_some_and(|uid| crate::documents::tab_for_uid(app, uid) != self.tab)
     }
     pub(crate) fn configuration_is_current(&self, app: &SolveApp) -> bool {
         self.configuration_document
@@ -978,6 +985,7 @@ pub(crate) fn insert_board(app: &mut SolveApp, path: &str, web: bool) {
     request.pcb = true;
     if !board {
         request.tab = Some(app.docs.active_tab());
+        request.gerber_uid = Some(app.session.uid);
         crate::import_options::enqueue(app, crate::import_options::Prompt::Gerber(Box::new(request)));
         return;
     }
@@ -1499,6 +1507,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         app_only: req.app_only,
         mesh: false,
         pcb: false,
+        gerber_uid: None,
         param_check,
         note: None,
         serial: crate::operations::serial(),
@@ -1873,13 +1882,12 @@ fn start(app: &mut SolveApp) {
     }
 }
 
-/// Answer the queued requests whose design's tab was closed: each has nowhere to land, and it
-/// would wait for a tab number that never matches again and hold the queue.
+/// Drop requests for closed tabs and Gerber inserts whose design was replaced in place.
 fn answer_orphaned(app: &mut SolveApp) {
     let mut at = 0;
     while at < app.file_load.queued.len() {
-        let orphan = !app.file_load.queued[at].opens_own_tab() && app.file_load.queued[at].tab.is_some_and(|tab| !app.docs.tab_open(tab));
-        if orphan {
+        let request = &app.file_load.queued[at];
+        if request.gerber_target_gone(app) || (!request.opens_own_tab() && request.tab.is_some_and(|tab| !app.docs.tab_open(tab))) {
             if let Some(request) = app.file_load.queued.remove(at) {
                 orphaned_request(app, request);
             }
@@ -2954,6 +2962,10 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     // at once, whatever was done meanwhile: it is the design as it was asked for.
     if r.cancelled() || job.is_err() || r.request.kind.exports() {
         return Land::Now;
+    }
+    // A worker for a replaced design must not retry the insertion on its successor.
+    if r.request.gerber_target_gone(app) {
+        return Land::Gone;
     }
     if agent_background_open(app, r) {
         return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
@@ -4250,6 +4262,73 @@ M30
         h.settle();
         assert!(h.app.gerber_options.is_none() && h.app.file_load.idle());
         assert_eq!(h.app.session.doc.components.len(), before);
+    }
+
+    #[test]
+    fn insert_pcb_new_in_the_same_tab_discards_only_that_designs_reviews() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("shape.gbr");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        let path = path.to_str().unwrap();
+        let first = h.app.docs.active_tab();
+        let owner = h.app.session.uid;
+        insert_board(&mut h.app, path, false);
+        h.settle();
+        pcb_choice(&mut h, "shape.gbr", "Board outline");
+        assert!(h.app.gerber_options.as_ref().unwrap().trial().is_some());
+        insert_board(&mut h.app, path, false);
+
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        let other = h.app.docs.active_tab();
+        assert_ne!(other, first);
+        h.settle();
+        assert!(h.app.gerber_options.as_ref().unwrap().trial().is_some(), "a parked design still owns its preview");
+        insert_board(&mut h.app, path, false);
+        assert_eq!(h.app.import_options_waiting.len(), 2);
+
+        assert!(crate::documents::select_tab(&mut h.app, first));
+        h.app.run("file.new", json!({})).unwrap();
+        assert_eq!(h.app.docs.current_tab(), first);
+        assert_ne!(h.app.session.uid, owner);
+        assert!(h.app.gerber_options.is_none(), "the previous preview cannot be accepted");
+        assert_eq!(h.app.import_options_waiting.len(), 1);
+        assert!(matches!(h.app.import_options_waiting.front(), Some(crate::import_options::Prompt::Gerber(r)) if r.tab == Some(other)));
+        assert!(crate::documents::select_tab(&mut h.app, other));
+        h.settle();
+        assert!(h.app.gerber_options.is_some() && h.app.file_load.idle());
+    }
+
+    #[test]
+    fn insert_pcb_automatic_detection_cannot_insert_after_an_engine_replacement() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("board.gko");
+        std::fs::write(&path, PCB_OUTLINE).unwrap();
+        insert_board(&mut h.app, path.to_str().unwrap(), false);
+        // Bypass the window's command cleanup before the first automatic read.
+        assert!(h.app.gerber_options.is_some());
+        h.app.session.execute("file.new", &json!({})).unwrap();
+        let before = h.app.session.doc.components.len();
+        h.settle();
+        assert!(h.app.gerber_options.is_none() && h.app.file_load.idle());
+        assert_eq!(h.app.session.doc.components.len(), before);
+    }
+
+    #[test]
+    fn insert_pcb_does_not_retry_a_reviewed_set_on_a_replacement_design() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let mut request = Request::new("board.gko", Kind::Insert);
+        request.pcb = true;
+        request.tab = Some(app.docs.active_tab());
+        request.gerber_uid = Some(app.session.uid);
+        completed_open(&mut app, request, Session::default());
+        let mut running = app.file_load.running.take().unwrap();
+        running.ready = Some(running.rx.try_recv().unwrap());
+        app.run("file.new", json!({})).unwrap();
+        assert!(matches!(landing(&app, &running), Land::Gone));
+        // The same replacement must also stop a retry already in the queue.
+        again(&mut app, running);
+        answer_orphaned(&mut app);
+        assert!(app.file_load.idle() && app.file_load.warm.is_none());
     }
 
     #[test]
