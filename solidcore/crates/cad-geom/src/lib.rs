@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
+pub mod about_line;
 pub mod affine;
 pub mod analytic;
 pub mod annotation;
@@ -38,14 +39,18 @@ pub mod cage_profile;
 pub mod cage_symmetry;
 pub mod carried;
 pub mod chain;
+pub mod channel_walls;
 pub mod chord_step;
 pub mod circle_points;
 pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;
+pub mod corner_section;
 pub mod correlation;
 pub mod cover;
+pub mod csg;
 pub mod curve_joins;
+pub mod curved;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;
@@ -64,6 +69,7 @@ pub mod extrude;
 pub mod facet_side;
 pub mod facing;
 pub mod failure_limit;
+pub mod fair_chain;
 pub mod flat_loop;
 pub mod forms;
 pub mod frame;
@@ -93,13 +99,16 @@ pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod moved_end;
+pub mod moved_profile;
 pub mod narrow_bump;
 pub mod near_points;
 pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
+pub mod outline_side;
 pub mod panel_drill;
+pub mod paper_snap;
 pub mod parted;
 pub mod passing;
 pub mod path;
@@ -108,6 +117,7 @@ pub mod placed_copy;
 pub mod placement3;
 pub mod placement_chain;
 pub mod planar;
+pub mod planar_shapes;
 pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
@@ -122,10 +132,18 @@ pub mod ribbon;
 pub mod rigid;
 pub mod rigid_match;
 pub mod ring;
+pub mod ring_section;
 pub mod rolling_circle;
+pub mod round_form;
+pub mod round_reach;
 pub mod round_step;
+pub mod rounded_line;
 pub mod run;
 pub mod runs_along;
+pub mod section_axes;
+pub mod section_line;
+pub mod section_path;
+pub mod section_points;
 pub mod shadow_strips;
 pub mod sheet_crossing;
 pub mod sheet_round;
@@ -135,11 +153,14 @@ pub mod sheet_walls;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
+pub mod size_walls;
 pub mod sketch;
+pub mod space_points;
 pub mod space_section;
 pub mod split_curve;
 pub mod spread;
 pub mod stepped_lines;
+pub mod stock_surf;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
@@ -147,16 +168,21 @@ pub mod tangent_draft;
 pub mod thickness_ramp;
 pub mod torus_view;
 pub mod touch;
+pub mod track;
+pub mod turned_wall;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wide_ring;
 
 #[cfg(test)]
 mod plate_layout_tests;
 #[cfg(test)]
 mod space_section_tests;
+#[cfg(test)]
+mod test_rng;
 #[cfg(test)]
 mod unit_vec3_tests;
 
@@ -168,7 +194,7 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
-pub use aabb2::Aabb2;
+pub use aabb2::{Aabb2, EdgeSnap, Snapped};
 pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 

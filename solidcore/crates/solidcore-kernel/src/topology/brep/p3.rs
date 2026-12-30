@@ -9520,12 +9520,12 @@ mod tests {
                     let whole = entities(&a).len() as u64;
                     // (step 2: an edit that writes nothing)
                     let asked = step(&mut ka, &mut a, 2, &mut keys_a, &mut added_a);
-                    r.geometry_writes.0 = None;
+                    r.geometry_writes.geometry = None;
                     step(&mut kr, &mut r, 2, &mut keys_r, &mut added_r).unwrap();
                     assert_eq!(asked, Some(whole));
                     assert_eq!(owners(&a), owners(&r));
                 }
-                r.geometry_writes.0 = None;
+                r.geometry_writes.geometry = None;
                 let asked = step(&mut ka, &mut a, seed, &mut keys_a, &mut added_a);
                 let walked = step(&mut kr, &mut r, seed, &mut keys_r, &mut added_r);
                 if let (Some(asked), Some(walked)) = (asked, walked) {
