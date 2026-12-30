@@ -368,10 +368,47 @@ fn a_round_saved_on_an_edge_between_two_solids_is_found_on_their_rim() {
             let mut name = [a.as_str(), b.as_str()];
             name.sort_unstable();
             let name = name.join("|");
-            s.doc.feature_mut(blend).unwrap().edge_names = vec![name.clone()];
+            s.doc_mut().feature_mut(blend).unwrap().edge_names = vec![name.clone()];
             run(&mut s, "timeline.compute_all", json!({}));
             assert_volume(&mut s, want, &name);
         }
+    }
+}
+
+/// Sewn as one, a piece of the rim could be the only edge between its faces and have no number. Now the
+/// same two faces meet in two pieces: the name means the one the round was picked on, on both halves.
+#[test]
+fn a_round_saved_without_a_number_is_found_on_its_piece_of_a_rim() {
+    let mut s = crate::session();
+    block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+    let pocket = json!({"corner": [15, 25, 7], "length": 10, "width": 5, "height": 6, "operation": "cut", "targets": ["P"]});
+    run(&mut s, "solid.box", pocket);
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [0.1, 0.0, 1.0]}}));
+    for name in ["P", "P (1)"] {
+        run(&mut s, "surface.unstitch", json!({"body": name}));
+    }
+    let sheets: Vec<String> = s.state.bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
+    let pieces: Vec<(Vec<f64>, String)> = (edges["edges"].as_array().unwrap().iter())
+        .map(|e| (e["mid"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>(), e["name"].as_str().unwrap().to_string()))
+        .filter(|(mid, name)| (mid[1] - 30.0).abs() < 1e-6 && name.contains('~') && (mid[2] - 10.0).abs() < 1.5)
+        .collect();
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for (mid, name) in &pieces {
+        round(&mut s, [mid[0], mid[1], mid[2]], 1.0);
+        let want = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        // the plane leans along the side, not across it: both halves have a square edge there, 15 long in x
+        let (long, square) = (15.0 * 1.01f64.sqrt(), 1.0 - std::f64::consts::FRAC_PI_4);
+        assert!((before - want - 2.0 * long * square).abs() < 1e-6 * before, "{name}: {before} to {want}");
+        let blend = s.doc.features.last().unwrap().id;
+        let unnumbered = name.split('~').next().unwrap().to_string();
+        s.doc_mut().feature_mut(blend).unwrap().edge_names = vec![unnumbered.clone()];
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_volume(&mut s, want, &unnumbered);
+        run(&mut s, "edit.undo", json!({}));
+        assert_volume(&mut s, before, "without the round");
     }
 }
 
