@@ -414,6 +414,28 @@ mod tests {
             assert!(matches!(&weld["why"].as_array().unwrap()[..], [why] if why.as_str().unwrap().contains("No limits chosen")), "{r}");
         }
     }
+    /// #40780: a groove weld in a design with AWS symbols has its plates' offset judged by ISO 5817 level
+    /// B, as before; with AWS D1.1 chosen by name it is judged by that, and the reply says so.
+    #[test]
+    fn a_groove_weld_s_offset_is_judged_by_the_limits_chosen_by_name() {
+        let mut s = Session::default();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        for (name, x, z) in [("Left", 0, 0), ("Right", 40, 1)] {
+            s.execute("solid.box", &json!({"length":40,"width":40,"height":8,"corner":[x,0,z],"operation":"new","body_name":name})).unwrap();
+        }
+        let end = s.model.state().body("Left").unwrap().body.face_hits_by_ray([60.0, 20.0, 4.0], [-1.0, 0.0, 0.0]).unwrap();
+        let end = end.into_iter().min_by(|a, b| a.distance.total_cmp(&b.distance)).unwrap();
+        let weld = json!({"weld_type":"butt","size":{"h":"1 mm"},"picks":{"groove":[{"face":end.point,"body":"Left","index":end.face}]}});
+        s.execute("weld.create", &weld).unwrap();
+        let before = told(&mut s);
+        assert!(before[0].1.iter().any(|n| n.contains("offset by 1.00 mm") && n.contains("past ISO 5817 level B, 0.80 mm")), "{before:?}");
+        let r = s.execute("weld.standard", &json!({"limits":"aws_d1_1"})).unwrap();
+        let changed = &r["changed"][0];
+        assert_eq!((&changed["limits"], &changed["out_of_tolerance"]), (&json!("AWS D1.1"), &json!(true)), "{r}");
+        assert!(changed["why"][0].as_str().unwrap().contains("past AWS D1.1:2025 7.21.3"), "{r}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(told(&mut s), before);
+    }
     /// #40780: the choice is the design's, so a weld made, edited or copied after it is judged by it
     /// too, and what the panel tries out as well.
     #[test]

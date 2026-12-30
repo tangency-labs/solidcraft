@@ -273,6 +273,17 @@ fn the_design_s_choice_picks_the_limits_whatever_the_symbols() {
         assert_eq!(serde_json::to_value(a).unwrap(), a.name());
     }
     assert_eq!((Acceptance::named("iso2553"), Acceptance::default()), (None, FromSymbols));
+    // a groove weld's plate offset is held to ISO 5817 level B under AWS symbols too, unless AWS D1.1
+    // is chosen
+    for (symbols, acceptance, by) in [
+        ("iso2553_2019_a", FromSymbols, Some("ISO 5817 B")),
+        ("aws_a2_4_2020", FromSymbols, Some("ISO 5817 B")),
+        ("aws_a2_4_2020", AwsD11, Some("AWS D1.1")),
+        ("jis_z_3021", FromSymbols, None),
+    ] {
+        let butt = WeldSettings { weld_type: "butt".into(), symbol_standard: symbols.into(), acceptance, ..WeldSettings::default() };
+        assert_eq!(butt.judged_by(), by, "{symbols} {acceptance:?}");
+    }
     // a type these limits don't judge names none, and none is asked for
     let spot = WeldSettings { weld_type: "spot".into(), acceptance: Iso5817, ..WeldSettings::default() };
     assert_eq!((spot.is_judged(), spot.judged_by()), (false, None));

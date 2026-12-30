@@ -1188,9 +1188,12 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         doc.accept_welds_by(limits);
         // the welds whose limits come from elsewhere than before are built and judged by both
         let converted = s.converted_welds();
-        let welds = s.doc.welds.iter().zip(&doc.welds).filter(|(old, new)| {
-            new.settings.is_judged() && !new.suppressed && !converted.contains(&new.id) && old.settings.family() != new.settings.family()
-        });
+        let welds = s
+            .doc
+            .welds
+            .iter()
+            .zip(&doc.welds)
+            .filter(|(old, new)| !new.suppressed && !converted.contains(&new.id) && old.settings.judged_by() != new.settings.judged_by());
         let judged: Vec<u64> = welds.map(|(_, new)| new.id).collect();
         let before = judgements(s, &judged, CMD)?;
         *s.doc_mut() = doc;
