@@ -1000,6 +1000,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             offset_faces: _,
             offset_radius: _,
             placement,
+            // Read only for a tool of another component.
+            target_places: _,
         } => {
             // A placed tool (#23542) is moved by constraints on references outside its own body.
             placement.is_empty()

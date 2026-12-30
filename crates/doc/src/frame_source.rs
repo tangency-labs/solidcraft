@@ -1,7 +1,7 @@
 //! What a feature with a captured frame ([`crate::Feature::profile_frame`]) reads from another
 //! component: the sketch of a constructor, or the bodies and planes of a Boundary Fill.
 
-use crate::{Document, Feature, FeatureKind, Mat, ModelState, PlaneRef};
+use crate::{DocError, Document, Feature, FeatureKind, Mat, ModelBody, ModelState, PickedPlacement, PlaneRef, Result};
 
 /// The geometry of another component that a captured frame is measured against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,4 +152,99 @@ impl FillFrames {
     pub fn plane(&self, doc: &Document, component: u64, plane: &PlaneRef) -> Mat {
         if plane_source(doc, plane).is_some_and(|s| s.component != component) { self.live } else { self.own }
     }
+}
+
+/// Where a Combine of `st` keeps its target's body (`target_places`, #15374), as its components
+/// stand in `doc`: in each component that holds the target's and that of a tool it uses up, and is
+/// neither. A placed tool (#23542) needs none: its rules say where it goes against the target.
+pub fn combine_target_places(doc: &Document, st: &ModelState, kind: &FeatureKind) -> Vec<PickedPlacement> {
+    let FeatureKind::Combine { target, keep_tools: false, placement, .. } = kind else { return Vec::new() };
+    let Some(body) = st.body(target).filter(|_| placement.is_empty()) else { return Vec::new() };
+    let own = doc.model_body_component(body);
+    let mut out: Vec<PickedPlacement> = Vec::new();
+    for tool in combine_tools(st, kind).iter().filter_map(|tool| st.body(tool)) {
+        // Where the tool stands inside the target's component, both go together anyway.
+        let component = doc.common_ancestor(own, doc.model_body_component(tool));
+        if component == own || out.iter().any(|p| p.component == component) {
+            continue;
+        }
+        if let Some(placement) = body_place_in(doc, component, body) {
+            out.push(PickedPlacement { component, placement });
+        }
+    }
+    out
+}
+
+/// The Combine `old` edited into `new`, whose `target_places` are as for a new one: with the same
+/// target it stays where it was against the tools it had, and in a design saved without places
+/// those are met where they stand now.
+pub fn keep_combine_target_places(st: &ModelState, old: &FeatureKind, new: &mut FeatureKind) {
+    let FeatureKind::Combine { target: old_target, keep_tools: false, placement: old_rules, target_places: had, .. } = old else { return };
+    let old_tools = combine_tools(st, old);
+    let only_old_tools = combine_tools(st, new).iter().all(|t| old_tools.contains(t));
+    let FeatureKind::Combine { target, keep_tools: false, placement, target_places, .. } = new else { return };
+    if target != old_target || !placement.is_empty() || !old_rules.is_empty() {
+        return;
+    }
+    if only_old_tools {
+        target_places.clone_from(had);
+        return;
+    }
+    target_places.retain(|p| !had.iter().any(|h| h.component == p.component));
+    target_places.extend(had.iter().cloned());
+}
+
+/// The tools a Combine of `st` names, then those of the features it names.
+fn combine_tools(st: &ModelState, kind: &FeatureKind) -> Vec<String> {
+    let FeatureKind::Combine { tools, tool_features, .. } = kind else { return Vec::new() };
+    let mut out: Vec<String> = tools.iter().map(|t| t.0.clone()).collect();
+    for name in tool_features.iter().flat_map(|id| st.feature_body_names(id.0)) {
+        if !out.iter().any(|o| o == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Where `body` stands in `component`; `None` where that is no placement.
+fn body_place_in(doc: &Document, component: u64, body: &ModelBody) -> Option<Mat> {
+    let place = crate::mat_mul(&crate::mat_inverse(&doc.component_transform(component))?, &crate::eval::body_world(doc, body));
+    crate::is_placement(&place).then_some(place)
+}
+
+/// The place a Combine keeps for its target's body to meet `tool` from, with the component it is
+/// in: the nearest that holds the tool too, or any where the tool's component has left them all
+/// since. `None` where it keeps none, the tool stands inside the target's component (they go
+/// together), or the target stands there still.
+fn kept_target<'p>(doc: &Document, places: &'p [PickedPlacement], target: &ModelBody, tool: &ModelBody) -> Option<&'p PickedPlacement> {
+    if places.is_empty() {
+        return None;
+    }
+    let above = doc.component_ancestors(doc.model_body_component(tool));
+    if above.contains(&doc.model_body_component(target)) {
+        return None;
+    }
+    let kept = above.iter().find_map(|c| places.iter().find(|p| p.component == *c)).or_else(|| places.first())?;
+    if !crate::is_placement(&kept.placement) {
+        return None;
+    }
+    let now = body_place_in(doc, kept.component, target)?;
+    let there_still = now.iter().flatten().zip(kept.placement.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+    (!there_still).then_some(kept)
+}
+
+/// The move of a Combine's `tool` from its own frame into the one of its `target`: from where the
+/// Combine keeps the target (`target_places`), else from where it stands. `None` when the two are
+/// in one frame.
+pub(crate) fn tool_into_target(doc: &Document, places: &[PickedPlacement], target: &ModelBody, tool: &ModelBody) -> Result<Option<Mat>> {
+    let refused = || DocError::Invalid(format!("`{}` is placed where it cannot be combined", target.name));
+    if let Some(kept) = kept_target(doc, places, target, tool) {
+        let tool_there = body_place_in(doc, kept.component, tool).ok_or_else(refused)?;
+        return Ok(Some(crate::mat_mul(&crate::mat_inverse(&kept.placement).ok_or_else(refused)?, &tool_there)));
+    }
+    let (target_world, world) = (crate::eval::body_world(doc, target), crate::eval::body_world(doc, tool));
+    if target_world == world {
+        return Ok(None);
+    }
+    Ok(Some(crate::mat_mul(&crate::mat_inverse(&target_world).ok_or_else(refused)?, &world)))
 }

@@ -2819,6 +2819,19 @@ pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, s
     }
 }
 
+/// Keeps where the target of a Combine stands against the tools of other components it uses up, so
+/// that a later move of the target's component takes the result along (#15374). `state` is the model
+/// before the Combine.
+pub fn pin_combine_target(s: &Session, kind: &mut FeatureKind, state: &solidcraft_doc::ModelState) {
+    if s.doc.occurrences.is_empty() || !matches!(kind, FeatureKind::Combine { .. }) {
+        return;
+    }
+    let places = solidcraft_doc::combine_target_places(&s.design_document(), state, kind);
+    if let FeatureKind::Combine { target_places, .. } = kind {
+        *target_places = places;
+    }
+}
+
 /// A move the user makes (not a joint's) changes where a component stands for good, so each
 /// To / From Object extrude that keeps placements ([`pin_picked_placements`]) with that component
 /// as its own or as a pinned one picks again against the placements shown now (#16732): a face in

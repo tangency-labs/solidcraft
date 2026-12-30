@@ -95,7 +95,7 @@ pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
 pub use frame_source::FrameSource;
-pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
+pub use frame_source::{combine_target_places, fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source, keep_combine_target_places};
 pub use inline_params::Defined;
 pub mod joint_plate;
 pub mod joints;

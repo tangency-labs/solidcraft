@@ -1304,9 +1304,16 @@ fn an_explicit_sketch_plane_is_read_in_the_frame_asked_for() {
 
 /// #3383: a root body joined into a body of a component turned a quarter turn about X stays where
 /// it is in the world: the join overlaps the plate by 10 x 5 x 5 and is one solid. When the
-/// component moves on, the join follows where both bodies are placed.
+/// component moves on, a boss that is kept stays there, and the join follows where both bodies are
+/// placed; one that is used up is part of the plate and goes along (#15374).
 #[test]
 fn a_combine_tool_stays_where_it_is_placed() {
+    for keep in [true, false] {
+        combined_boss_after_a_move(keep);
+    }
+}
+
+fn combined_boss_after_a_move(keep: bool) {
     let mut s = Session::default();
     // The design's first part is grounded when it is made (#2804); this one is moved.
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
@@ -1315,7 +1322,8 @@ fn a_combine_tool_stays_where_it_is_placed() {
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
     run(&mut s, "component.capture_position", json!({}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -25], "operation": "new", "body_name": "Boss"}));
-    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Boss"]}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Boss"], "keep_tools": keep}));
+    let volume = |s: &mut Session| body_volume(s, "Plate");
     let lumps = |s: &Session| s.model.state().body("Plate").map(|b| b.body.lumps().unwrap().len());
     assert_eq!(lumps(&s), Some(1), "the boss overlaps the plate where it is shown");
     assert!((volume(&mut s) - 16750.0).abs() < 1e-6, "{}", volume(&mut s));
@@ -1324,8 +1332,102 @@ fn a_combine_tool_stays_where_it_is_placed() {
     // Raised 10 mm, the plate (z -10..30) clears the boss (z -25..-15).
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10]}));
     run(&mut s, "component.capture_position", json!({}));
-    assert_eq!(lumps(&s), Some(2), "the boss stays where it is in the world");
-    assert!((volume(&mut s) - 17000.0).abs() < 1e-6, "{}", volume(&mut s));
+    if keep {
+        assert_eq!(lumps(&s), Some(2), "the boss stays where it is in the world");
+        assert!((volume(&mut s) - 17000.0).abs() < 1e-6, "{}", volume(&mut s));
+    } else {
+        assert_eq!(lumps(&s), Some(1), "the boss goes along with the plate it is part of");
+        assert!((volume(&mut s) - 16750.0).abs() < 1e-6, "{}", volume(&mut s));
+        let (lo, hi) = world_bbox(&s, "Plate");
+        assert!(near(lo, Vec3::new(-20.0, -10.0, -15.0)) && near(hi, Vec3::new(20.0, 5.0, 30.0)), "{lo:?} {hi:?}");
+    }
+}
+
+/// A 40 x 40 x 20 plate in Part, inside Frame at (0, 100, 0), and a 20 x 20 x 30 bit in Drill that
+/// overlaps it by 10 x 20 x 15, inside Frame too when `together`; combined by `operation`.
+fn plate_and_drill(operation: &str, together: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "Frame", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+    let parent = if together { "Frame" } else { "root" };
+    run(&mut s, "component.create", json!({"name": "Drill", "parent": parent, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [30, 10, 5], "length": 20, "width": 20, "height": 30, "body_name": "Bit"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Bit"], "operation": operation, "name": "Combined"}));
+    s
+}
+
+/// #15374: the result of a Combine with a tool of another component goes along with the target's
+/// component, whatever the operation, turned or not, alone or with the assembly that holds both; in
+/// the design saved and opened again; and through an edit that leaves the tools as they are.
+#[test]
+fn a_combine_across_components_goes_along_with_its_target() {
+    for together in [false, true] {
+        for (operation, want) in [("cut", 29000.0), ("intersect", 3000.0), ("join", 41000.0)] {
+            let mut s = plate_and_drill(operation, together);
+            let about = format!("{operation}, together: {together}");
+            let holds = |s: &Session, when: &str| {
+                let got = body_volume(s, "Plate");
+                assert!((got - want).abs() < 1e-6 * want, "{about}, {when}: {got} for {want}");
+            };
+            holds(&s, "as made");
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 7, 3]}));
+            holds(&s, "the part moved");
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "30 deg"}));
+            holds(&s, "the part turned");
+            run(&mut s, "component.capture_position", json!({}));
+            holds(&s, "captured");
+            run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [0, 0, 500]}));
+            holds(&s, "the assembly moved");
+            let params = json!({"target": "Plate", "tools": ["Bit"], "operation": operation});
+            run(&mut s, "timeline.redefine", json!({"feature": "Combined", "command": "solid.combine", "params": params}));
+            holds(&s, "edited");
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            holds(&opened, "opened again");
+        }
+    }
+}
+
+/// #15374: a move of the tool's own component still moves the tool, and so does the tool of a
+/// design saved before the Combine kept its target's place.
+#[test]
+fn a_combine_tool_that_is_moved_itself_is_followed() {
+    let mut s = plate_and_drill("cut", true);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Drill:1", "translate": [-10, 0, 0]}));
+    assert!((body_volume(&s, "Plate") - 26000.0).abs() < 1e-6, "{}", body_volume(&s, "Plate"));
+
+    let mut s = plate_and_drill("cut", true);
+    let id = s.doc.find_feature("Combined").unwrap().id;
+    if let solidcraft_doc::FeatureKind::Combine { target_places, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        assert_eq!(target_places.len(), 1);
+        target_places.clear();
+    }
+    s.refresh();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Combined", "command": "solid.combine", "params": {"target": "Plate", "tools": ["Bit"], "operation": "cut"}}),
+    );
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    assert!((body_volume(&s, "Plate") - 32000.0).abs() < 1e-6, "{}", body_volume(&s, "Plate"));
+}
+
+/// #15374: a copy of the part made with Paste New after a move has the cut too, and so has a copy
+/// of the assembly that holds both, whose own part can be moved on.
+#[test]
+fn a_pasted_part_keeps_its_cut_by_another_component() {
+    let volumes = |s: &Session| -> Vec<f64> {
+        s.model.state().bodies.iter().filter(|b| b.name.starts_with("Plate")).map(|b| body_volume(s, &b.name)).collect()
+    };
+    for (component, together) in [("Part", false), ("Part", true), ("Frame", true)] {
+        let mut s = plate_and_drill("cut", together);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        run(&mut s, "component.paste_new", json!({"component": component, "translate": [0, 200, 0]}));
+        let got = volumes(&s);
+        assert!(got.len() == 2 && got.iter().all(|v| (v - 29000.0).abs() < 1e-6), "{component}, {together}: {got:?}");
+    }
 }
 
 /// #22426: with a component turned a quarter turn about X active (as a STEP part stood up), a

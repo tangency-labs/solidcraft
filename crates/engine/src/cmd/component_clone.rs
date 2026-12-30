@@ -1422,7 +1422,7 @@ fn build_to(
         if let Some(info) = brought.get(&f.id) {
             external::prepare_brought_kind(&mut kind, info, None);
         }
-        transfer_into_copy(&mut kind, &components, &occurrences)?;
+        transfer_into_copy(&mut kind, &components, &occurrences, true)?;
         let src_comp = brought.get(&f.id).map_or(f.component, |b| b.target_comp);
         let into = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
@@ -1704,7 +1704,7 @@ fn build_to(
         }) {
             pending_anchor_rebinds.push((f.id, feat_index));
         }
-        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences, !origin.other_design)?;
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -2730,7 +2730,17 @@ fn seed_cloned_capture_bases(
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
+fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>, same_design: bool) -> Result<()> {
+    // A Combine keeps its target's place in the copy of the component it was kept in.
+    if let FeatureKind::Combine { target_places, .. } = kind {
+        target_places.retain_mut(|place| match components.get(&place.component) {
+            Some(copy) => {
+                place.component = *copy;
+                true
+            }
+            None => same_design,
+        });
+    }
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {

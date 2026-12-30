@@ -488,6 +488,26 @@ fn move_features_keeps_edit_face_geometry_in_the_bodys_frame() {
     }
 }
 
+/// #15374: the places a Combine keeps of its target lead out of that body's frame, so a target that
+/// goes into another component takes them along, and nothing else moves them.
+#[test]
+fn a_combines_target_places_follow_only_its_target() {
+    let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let original: FeatureKind = serde_json::from_value(serde_json::json!({"type": "combine", "target": "B", "tools": ["T"], "operation": "cut",
+        "target_places": [{"component": 0, "placement": shift(100.0)}]}))
+    .unwrap();
+    assert!(original.keeps_picks_on_bodies());
+    assert_eq!(original.bodies_picked_on(), ["B"]);
+    for (moving, want) in [("B", 90.0), ("T", 100.0)] {
+        for feature_moves in [false, true] {
+            let mut kind = original.clone();
+            kind.transform_geometry_with_bodies(&shift(if feature_moves { 5.0 } else { 0.0 }), &|body| (body == moving).then(|| shift(10.0)));
+            let FeatureKind::Combine { target_places, .. } = &kind else { panic!("not a Combine") };
+            assert_eq!(target_places[0].placement, shift(want), "{moving}");
+        }
+    }
+}
+
 /// Origin planes here evaluate as body-local XY too. At Z=5, a quarter turn about X
 /// followed by (5,6,7) puts the origin at (5,1,7), normal -Y. Split's trim planes
 /// and its tool picks deliberately use different frames and must not follow that turn.

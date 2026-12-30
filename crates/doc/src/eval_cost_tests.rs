@@ -3203,6 +3203,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let combine = doc.add_feature(kind, None).unwrap();
     model.evaluate(&doc);
@@ -6805,6 +6806,7 @@ fn plate_cut_by_made(make: impl FnOnce(&mut Document) -> Vec<FeatureKind>, limit
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let drill = doc.add_feature(combine, Some("Drill")).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -6999,6 +7001,7 @@ fn two_piece_tool_and_crossing(doc: &mut Document) -> Vec<FeatureKind> {
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let mut kinds: Vec<FeatureKind> = vec![join];
     kinds.extend(diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)));
@@ -7063,6 +7066,7 @@ fn a_cut_by_many_tools_saved_before_pieces_were_counted_rebuilds() {
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let id = doc.add_feature(combine, Some("Drill")).unwrap();
     let model = built(&doc);
@@ -8102,6 +8106,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
                 offset_faces: Vec::new(),
                 offset_radius: None,
                 placement: Vec::new(),
+                target_places: Vec::new(),
             },
             None,
         )
@@ -13833,6 +13838,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     offset_faces: Vec::new(),
                     offset_radius: None,
                     placement: Vec::new(),
+                    target_places: Vec::new(),
                 },
                 None,
             )
@@ -15179,6 +15185,7 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let combine = doc.add_feature(combine, None).unwrap();
     let kind = FeatureKind::Mirror {
@@ -18423,6 +18430,7 @@ fn a_closed_cavity_warning_stays_when_a_later_cut_replaces_the_cavity_and_makes_
         offset_faces: Vec::new(),
         offset_radius: None,
         placement: Vec::new(),
+        target_places: Vec::new(),
     };
     let combine = doc.add_feature(combine, Some("Both")).unwrap();
     model.evaluate(&doc);

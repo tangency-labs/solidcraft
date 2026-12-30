@@ -3378,6 +3378,7 @@ mod tests {
             offset_faces: Vec::new(),
             offset_radius: None,
             placement: Vec::new(),
+            target_places: Vec::new(),
         };
         document.add_feature(combine, None).unwrap();
         let mut sheet = form_feature(&wavy_sheet(), crate::Operation::Join);

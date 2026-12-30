@@ -13993,24 +13993,39 @@ impl Model {
         Some(combine_tool_placement(doc, &vals, &st, &body_world(doc, target_body), size, placement))
     }
 
-    /// Where Combine `id`'s placement moves its first tool's copy, as a transform of that tool
-    /// body's own coordinates (the frame its mesh is in): for a preview to show the copy where it
-    /// cuts. `None` without a placement, or when it can't be met.
-    pub fn combine_tool_move(&self, doc: &Document, id: u64) -> Option<Mat> {
-        let f = doc.features.iter().find(|f| f.id == id)?;
-        let FeatureKind::Combine { target, tools, tool_features, .. } = &f.kind else { return None };
-        let placed = self.combine_placement(doc, id)?.ok()?;
+    /// Where Combine `id` moves the copy of each tool it does not combine where the tool body
+    /// stands beside the target: to where its placement puts the one tool (#23542), or as far as
+    /// the target's component went since (#15374). Each a transform of the tool body's own
+    /// coordinates (the frame its mesh is in), by the tool's name: for a preview to show the copy
+    /// where it cuts. Empty when a placement can't be met.
+    pub fn combine_tool_moves(&self, doc: &Document, id: u64) -> Vec<(String, Mat)> {
+        let Some(f) = doc.features.iter().find(|f| f.id == id) else { return Vec::new() };
+        let FeatureKind::Combine { target, tools, tool_features, placement, target_places, .. } = &f.kind else { return Vec::new() };
+        if placement.is_empty() && target_places.is_empty() {
+            return Vec::new();
+        }
+        let placed = if placement.is_empty() {
+            crate::IDENTITY
+        } else {
+            match self.combine_placement(doc, id) {
+                Some(Ok(placed)) => placed.world,
+                _ => return Vec::new(),
+            }
+        };
         let st = self.state_before(id);
-        let target_world = body_world(doc, st.body(target)?);
-        let tool_body = tools
-            .first()
-            .and_then(|t| st.body(t))
-            .or_else(|| tool_features.iter().find_map(|fid| st.feature_body_names(fid.0).into_iter().find_map(|n| st.body(n))))?;
-        let tool_world = body_world(doc, tool_body);
-        // The tool's coordinates into the target's, where the placement moves it, and back.
-        let into_target = crate::mat_mul(&crate::mat_inverse(&target_world)?, &tool_world);
-        let back = crate::mat_inverse(&into_target)?;
-        Some(crate::mat_mul(&back, &crate::mat_mul(&placed.world, &into_target)))
+        let Some(target_body) = st.body(target) else { return Vec::new() };
+        let named = tools.iter().map(|t| t.0.as_str());
+        let mut names: Vec<&str> = named.chain(tool_features.iter().flat_map(|id| st.feature_body_names(id.0))).collect();
+        names.dedup();
+        // The tool's coordinates into the target's, where the placement moves it, and back from
+        // where the tool body stands.
+        let moved = |tool: &ModelBody| {
+            let live = crate::mat_mul(&crate::mat_inverse(&body_world(doc, target_body))?, &body_world(doc, tool));
+            let into = crate::frame_source::tool_into_target(doc, target_places, target_body, tool).ok()?.unwrap_or(crate::IDENTITY);
+            let there = crate::mat_mul(&crate::mat_inverse(&live)?, &crate::mat_mul(&placed, &into));
+            (!crate::is_identity(&there)).then(|| (tool.name.clone(), there))
+        };
+        names.into_iter().filter_map(|name| moved(st.body(name)?)).collect()
     }
 
     /// Show a sketch's new solution before the model is evaluated again (the frames of an
@@ -31117,7 +31132,7 @@ fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
 /// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
 fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     combine_copy_refusal(f)?;
-    let FeatureKind::Combine { target, tools, tool_features, offset, offset_edges, offset_faces, offset_radius, .. } = &f.kind else {
+    let FeatureKind::Combine { target, tools, tool_features, offset, offset_edges, offset_faces, offset_radius, target_places, .. } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
     };
     let offset = match offset {
@@ -31148,14 +31163,9 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
             return Err(DocError::Unknown(format!("body `{t}`, a tool of {}", f.name)));
         };
         let traced = b.traced();
-        let world = body_world(doc, b);
-        match target_world.filter(|w| *w != world) {
-            Some(w) => {
-                let into_target =
-                    crate::mat_inverse(&w).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
-                let rel = crate::mat_mul(&into_target, &world);
-                found.push((t.0.clone(), traced.moved(&rel)?));
-            }
+        let into_target = st.body(target).map(|to| crate::frame_source::tool_into_target(doc, target_places, to, b));
+        match into_target.transpose()?.flatten() {
+            Some(rel) => found.push((t.0.clone(), traced.moved(&rel)?)),
             None => found.push((t.0.clone(), traced)),
         }
     }
@@ -45291,6 +45301,7 @@ fn eval_feature_kind(
             offset_faces,
             offset_radius,
             placement,
+            target_places,
         } => {
             let resolved_tools = resolve_body_inputs(doc, st, f, tools, tool_features, warning)?;
             if resolved_tools.iter().any(|t| t == target) {
@@ -45341,12 +45352,9 @@ fn eval_feature_kind(
                 match st.body(t) {
                     Some(b) => {
                         let traced = b.traced();
-                        let world = body_world(doc, b);
-                        match target_world.filter(|w| *w != world) {
-                            Some(w) => {
-                                let into_target = crate::mat_inverse(&w)
-                                    .ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
-                                let rel = crate::mat_mul(&into_target, &world);
+                        let into_target = st.body(target).map(|to| crate::frame_source::tool_into_target(doc, target_places, to, b));
+                        match into_target.transpose()?.flatten() {
+                            Some(rel) => {
                                 moved.push((t.0.clone(), rel));
                                 tb.push((t.0.clone(), traced.moved(&rel)?));
                             }
@@ -47131,7 +47139,7 @@ fn rebuild_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }

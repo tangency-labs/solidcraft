@@ -891,7 +891,8 @@ impl FeatureKind {
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
                 | FeatureKind::Thicken { varying: Some(_), .. }
                 | FeatureKind::SurfaceMatch { .. }
-        ) || self.edits_in_body_frame()
+        ) || matches!(self, FeatureKind::Combine { target_places, .. } if !target_places.is_empty())
+            || self.edits_in_body_frame()
     }
 
     /// Whether the feature changes one body by numbers in that body's frame, not in the frame of the
@@ -928,6 +929,7 @@ impl FeatureKind {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
             FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
+            FeatureKind::Combine { target, .. } => vec![target.as_ref()],
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
@@ -973,8 +975,20 @@ impl FeatureKind {
     /// Edit Face and Transform Face keep all their geometry in their body's frame. Draft's
     /// pull and literal neutral plane, and Split's literal plane, are in the target body's frame;
     /// Split's tool picks are on the tool, while its trim planes remain in the feature's frame.
+    /// A Combine's kept places of its target are out of that body's frame.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
         if crate::pick_distances::move_places(self, moved) {
+            return;
+        }
+        if let FeatureKind::Combine { target, target_places, .. } = self {
+            if let Some(back) = moved(target).and_then(|d| crate::mat_inverse(&d)) {
+                for place in target_places {
+                    place.placement = crate::mat_mul(&place.placement, &back);
+                }
+            }
+            if !is_identity(m) {
+                self.transform_geometry(m);
+            }
             return;
         }
         if let FeatureKind::EditFace { body, .. } | FeatureKind::TransformFace { body, .. } = self {
@@ -1742,7 +1756,7 @@ impl Document {
     }
 
     /// Ancestor chain of `component` from itself up to root (bounded by [`MAX_PLACEMENT_DEPTH`]).
-    fn component_ancestors(&self, mut component: u64) -> Vec<u64> {
+    pub(crate) fn component_ancestors(&self, mut component: u64) -> Vec<u64> {
         let mut chain = vec![component];
         for _ in 0..MAX_PLACEMENT_DEPTH {
             let Some(occ) = self.occurrence_of(component) else { break };

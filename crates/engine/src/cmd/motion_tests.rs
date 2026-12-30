@@ -455,7 +455,7 @@ fn motion_target_volume(s: &Session) -> f64 {
     crate::kernel::measure(&s.model.state().body("Target").unwrap().body).unwrap().volume
 }
 
-fn motion_combine_cut(kind: &str, together: bool) -> Session {
+fn motion_combine_cut(kind: &str, together: bool, keep_tools: bool) -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name":"MovingTarget","grounded":false}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Target"}));
@@ -463,7 +463,7 @@ fn motion_combine_cut(kind: &str, together: bool) -> Session {
     run(&mut s, "component.create", json!({"name":"Tool"}));
     run(&mut s, "solid.box", json!({"length":4,"width":12,"height":6,"corner":[8,-1,5],"body_name":"Cutter","operation":"new"}));
     run(&mut s, "component.activate", json!({"component":"root"}));
-    run(&mut s, "solid.combine", json!({"target":"Target","tools":["Cutter"],"operation":"cut"}));
+    run(&mut s, "solid.combine", json!({"target":"Target","tools":["Cutter"],"operation":"cut","keep_tools":keep_tools}));
     let axis = if kind == "slider" { json!([1, 0, 0]) } else { json!([0, 0, 1]) };
     run(&mut s, "joint.as_built", json!({"type":kind,"name":"Motion","a":0,"b":"MovingTarget","at":{"occurrence":0,"point":[0,0,0],"z":axis}}));
     if together {
@@ -474,7 +474,7 @@ fn motion_combine_cut(kind: &str, together: bool) -> Session {
 
 #[test]
 fn joint_pose_combine_common_motion_keeps_the_target_frame() {
-    let mut s = motion_combine_cut("revolute", true);
+    let mut s = motion_combine_cut("revolute", true, false);
     assert_joint_only_moves(&mut s, "Motion");
     assert!((motion_target_volume(&s) - 900.).abs() < 1e-6);
     assert_motion_matches_full_rebuild(&s);
@@ -482,12 +482,15 @@ fn joint_pose_combine_common_motion_keeps_the_target_frame() {
 
 #[test]
 fn joint_pose_combine_relative_motion_rebuilds_the_cut() {
-    let mut s = motion_combine_cut("slider", false);
-    assert!((motion_target_volume(&s) - 900.).abs() < 1e-6);
-    run(&mut s, "joint.drive", json!({"joint":"Motion","value":5}));
-    let volume = motion_target_volume(&s);
-    assert!((volume - 800.).abs() < 1e-6, "Combine must follow relative motion: {volume}");
-    assert_motion_matches_full_rebuild(&s);
+    // A tool that is kept is met where it stands; the cut of one used up goes along (#15374).
+    for (keep_tools, want) in [(true, 800.), (false, 900.)] {
+        let mut s = motion_combine_cut("slider", false, keep_tools);
+        assert!((motion_target_volume(&s) - 900.).abs() < 1e-6);
+        run(&mut s, "joint.drive", json!({"joint":"Motion","value":5}));
+        let volume = motion_target_volume(&s);
+        assert!((volume - want).abs() < 1e-6, "keep_tools {keep_tools}: {volume} for {want}");
+        assert_motion_matches_full_rebuild(&s);
+    }
 }
 
 #[test]
