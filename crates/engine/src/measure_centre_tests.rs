@@ -655,6 +655,47 @@ fn an_elevated_circle_to_a_straight_edge_keeps_its_height_difference() {
     }
 }
 
+/// The top front edge ends at x = 10. From x = 14 the gap is the 3-4-5 triangle,
+/// while from x = 6 the perpendicular still falls inside the edge.
+#[test]
+fn a_cylinder_axis_measures_to_the_picked_edge_in_both_orders() {
+    for (x, foot, distance) in [(14.0, 10.0, 5.0), (6.0, 6.0, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [x, 3, 0], "radius": 1, "height": 10}));
+        let wall = hole(&s, 1.0);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 1, "height": 5, "operation": "new_body", "body_name": "Block"}));
+        let edge = json!({"type": "edge", "body": "Block", "point": [5, 0, 5]});
+        for (items, from, to, sign) in
+            [(vec![wall.clone(), edge.clone()], "center_from", "center_to", 1.0), (vec![edge, wall], "center_to", "center_from", -1.0)]
+        {
+            let r = measure(&mut s, items);
+            assert!(r["measure"] == "center" && close(&r["center_distance"], distance, 1e-9), "{r}");
+            assert!(close(&r["min"], distance - 1.0, 1e-6), "{r}");
+            for (key, expected) in [(from, [x, 3.0, 5.0]), (to, [foot, 0.0, 5.0]), ("center_delta", [sign * (foot - x), -3.0 * sign, 0.0])] {
+                for (i, value) in expected.into_iter().enumerate() {
+                    assert!(close(&r[key][i], value, 1e-9), "{r}");
+                }
+            }
+        }
+    }
+}
+
+/// The datum runs through (x, 0, 10x). It comes nearest the cylinder axis at
+/// z = 140, well past the segment beside the 10 mm tall face.
+#[test]
+fn a_cylinder_axis_and_a_datum_axis_both_run_on_forever() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [14, 3, 0], "radius": 1, "height": 10}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [1, 0, 10]}, "name": "Slope"}));
+    let wall = hole(&s, 1.0);
+    let axis = json!({"type": "axis", "name": "Slope"});
+    for items in [vec![wall.clone(), axis.clone()], vec![axis, wall]] {
+        let r = measure(&mut s, items);
+        assert!(close(&r["center_distance"], 3.0, 1e-9), "{r}");
+        assert!(close(&r["center_from"][2], 140.0, 1e-9) && close(&r["center_to"][2], 140.0, 1e-9), "{r}");
+    }
+}
+
 #[test]
 fn a_hole_to_the_plate_edge_and_side_measures_from_its_axis() {
     let mut s = Session::default();

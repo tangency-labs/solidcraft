@@ -2151,7 +2151,33 @@ struct KicadRead {
     imported: solidcraft_io::KicadImport,
     board_path: String,
     bytes: Vec<u8>,
-    refused: Vec<String>,
+    refused: RefusedModels,
+}
+
+/// The folders of component models that the caller's own folders refused.
+#[derive(Default)]
+struct RefusedModels {
+    folders: Vec<String>,
+    /// A plugin a person runs was refused, not an agent (#43666).
+    plugin: bool,
+}
+
+impl RefusedModels {
+    /// The one warning for all of them; nothing when none was refused. `again`: how to get the
+    /// models is said too, for whoever can open the board again.
+    fn warning(&self, again: bool) -> Option<String> {
+        if self.folders.is_empty() {
+            return None;
+        }
+        let folders = self.folders.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+        let (who, how) = if self.plugin {
+            ("plugin", "to choose another folder, install the plugin again in Preferences > Plugins, then open the board again")
+        } else {
+            ("agent", "allow a folder with `--allow-path <folder>` in the MCP server's arguments, then open the board again")
+        };
+        let text = format!("component models in {folders} are outside the folders this {who} may use, so those components have no model");
+        Some(if again { format!("{text}: {how}") } else { text })
+    }
 }
 
 fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
@@ -2171,20 +2197,21 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
     let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
-    let refused_folders = std::cell::RefCell::new(Vec::<String>::new());
+    let refused_folders = std::cell::RefCell::new(RefusedModels::default());
     let mut load = |model: &str| {
         let resolved = paths.resolve(model, &model_dir).map_err(|e| e.to_string())?;
         read_kicad_model(&resolved, &access).map_err(|e| {
             if e.kind() != std::io::ErrorKind::PermissionDenied {
                 return format!("{resolved}: {e}");
             }
-            if e.to_string().contains("outside the folders this agent may use")
+            if solidcraft_io::vfs::outside_scope(&e)
                 && let Some(folder) = std::path::Path::new(&resolved).parent()
-                && let Ok(mut folders) = refused_folders.try_borrow_mut()
+                && let Ok(mut refused) = refused_folders.try_borrow_mut()
             {
+                refused.plugin |= solidcraft_io::vfs::outside_plugin_scope(&e);
                 let folder = folder.display().to_string();
-                if !folders.contains(&folder) {
-                    folders.push(folder);
+                if !refused.folders.contains(&folder) {
+                    refused.folders.push(folder);
                 }
             }
             e.to_string()
@@ -2252,13 +2279,8 @@ fn add_kicad_with(
     }
     let bodies: Vec<String> = features.iter().flat_map(|feature| created_bodies(s, *feature)).collect();
     let mut warnings = json!(feature.warnings);
-    if !refused.is_empty()
-        && let Some(list) = warnings.as_array_mut()
-    {
-        let folders = refused.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-        list.push(json!(format!(
-            "component models in {folders} are outside the folders this agent may use, so those components have no model: allow a folder with `--allow-path <folder>` in the MCP server's arguments, then open the board again"
-        )));
+    if let (Some(warning), Some(list)) = (refused.warning(true), warnings.as_array_mut()) {
+        list.push(json!(warning));
     }
     let mut out = json!({"path": path, "board_path": board_path, "feature": id, "name": feature_name, "bodies": bodies, "created_bodies": bodies, "warnings": warnings});
     // The component the board was placed in, as the other imports report theirs.
@@ -2338,10 +2360,7 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
     match built {
         Ok(_) => {
             let mut warnings = warnings;
-            if !refused.is_empty() {
-                let folders = refused.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-                warnings.push(format!("component models in {folders} are outside the folders this agent may use, so those components have no model"));
-            }
+            warnings.extend(refused.warning(false));
             Ok(KicadReplaced { digest: solidcraft_doc::DesignLink::file_digest(&bytes), warnings })
         }
         Err(e) => {
@@ -8607,15 +8626,17 @@ mod tests {
             .unwrap();
         };
         let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], ..Default::default() };
-        let open = |model: &str| {
+        let open_as = |model: &str, plugin: bool| {
             write_board(model);
             let scope = PathScope::new([]).with_design_file(&board.to_string_lossy());
+            let scope = if plugin { scope.for_plugin() } else { scope };
             let mut s = Session::default();
             let reply = scoped(Some(scope), || {
                 add_kicad_with(&mut s, &board.to_string_lossy(), None, &solidcraft_io::KicadOptions::default(), false, &paths).unwrap()
             });
             reply["warnings"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_owned)).collect::<Vec<_>>()
         };
+        let open = |model: &str| open_as(model, false);
         // The library's model comes in, with no warning.
         let warnings = open("${KICAD9_3DMODEL_DIR}/part.wrl");
         assert!(warnings.iter().all(|w| !w.contains("part.wrl")), "{warnings:?}");
@@ -8632,6 +8653,10 @@ mod tests {
                 assert!(warnings.iter().any(|w| w.contains("--allow-path <folder>")), "the refusal names how to allow it: {warnings:?}");
             }
         }
+        // A plugin a person runs has no server arguments: the advice is the plugin's (#43666).
+        let warnings = open_as(&outside, true);
+        assert!(warnings.iter().any(|w| w.starts_with("component models in") && w.contains("Preferences > Plugins")), "{warnings:?}");
+        assert!(warnings.iter().all(|w| !w.contains("--allow-path") && !w.contains("this agent")), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10971,6 +10996,31 @@ Shape { geometry Box { size 2 2 2 } }",
         let b = std::fs::read(&path).unwrap();
         assert_eq!(u32::from_le_bytes([b[80], b[81], b[82], b[83]]), 12);
         assert!(s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "flat"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11654: `file.save_mesh` takes the chord tolerance `file.export` takes, also under strict
+    /// checking: a finer one writes more triangles. One out of range, or beside `quality`, is refused.
+    #[test]
+    fn save_mesh_takes_a_chord_under_strict_checking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-chord-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30})).unwrap();
+        let path = dir.join("pin.stl").to_string_lossy().to_string();
+        let mut facets = |p: Value| {
+            let mut params = json!({"path": path});
+            params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+            s.execute("file.save_mesh", &params).map(|_| {
+                let b = std::fs::read(&path).unwrap();
+                u32::from_le_bytes([b[80], b[81], b[82], b[83]])
+            })
+        };
+        let (coarse, fine) = (facets(json!({"chord": 0.5})).unwrap(), facets(json!({"chord": 0.02})).unwrap());
+        assert!(coarse < fine, "{coarse} at 0.5 mm, {fine} at 0.02 mm");
+        for bad in [json!({"chord": 0.0005}), json!({"chord": 1001}), json!({"chord": "fine"}), json!({"chord": 0.5, "quality": "fine"})] {
+            assert!(facets(bad.clone()).is_err(), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

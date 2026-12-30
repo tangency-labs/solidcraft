@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.save_mesh.curved_faces": "Curved faces",
+    "ui.save_mesh.curved_faces_tip": "Shaped keeps the triangles on curved faces from getting narrow. Compact uses only as many as the tolerance needs: a smaller file with long, thin triangles.",
+    "ui.save_mesh.quality_custom": "Custom",
+    "ui.save_mesh.tolerance": "Tolerance",
+    "ui.save_mesh.tolerance_range": "The tolerance must be from {min} to {max}",
+    "ui.save_mesh.tolerance_tip": "The farthest the mesh may lie from a curved face. A larger value saves fewer triangles and a smaller file."
+  },
+  "de": {
+    "ui.save_mesh.curved_faces": "Gekrümmte Flächen",
+    "ui.save_mesh.curved_faces_tip": "Geformt verhindert schmale Dreiecke auf gekrümmten Flächen. Kompakt verwendet nur so viele, wie die Toleranz erfordert: eine kleinere Datei mit langen, schmalen Dreiecken.",
+    "ui.save_mesh.quality_custom": "Benutzerdefiniert",
+    "ui.save_mesh.tolerance": "Toleranz",
+    "ui.save_mesh.tolerance_range": "Die Toleranz muss zwischen {min} und {max} liegen",
+    "ui.save_mesh.tolerance_tip": "So weit darf das Netz höchstens von einer gekrümmten Fläche abweichen. Ein größerer Wert ergibt weniger Dreiecke und eine kleinere Datei."
+  },
+  "fr": {
+    "ui.save_mesh.curved_faces": "Faces courbes",
+    "ui.save_mesh.curved_faces_tip": "« Shaped » évite les triangles étroits sur les faces courbes. « Compact » n'en utilise que le nombre exigé par la tolérance : un fichier plus petit avec des triangles longs et fins.",
+    "ui.save_mesh.quality_custom": "Personnalisée",
+    "ui.save_mesh.tolerance": "Tolérance",
+    "ui.save_mesh.tolerance_range": "La tolérance doit être comprise entre {min} et {max}",
+    "ui.save_mesh.tolerance_tip": "L'écart maximal entre le maillage et une face courbe. Une valeur plus grande donne moins de triangles et un fichier plus petit."
+  },
+  "ar": {
+    "ui.save_mesh.curved_faces": "الأوجه المنحنية",
+    "ui.save_mesh.curved_faces_tip": "يمنع «مُشكَّل» المثلثات الضيقة على الأوجه المنحنية. ويستخدم «مضغوط» العدد الذي يتطلبه التفاوت فقط: ملف أصغر بمثلثات طويلة ورفيعة.",
+    "ui.save_mesh.quality_custom": "مخصّصة",
+    "ui.save_mesh.tolerance": "التفاوت",
+    "ui.save_mesh.tolerance_range": "يجب أن يكون التفاوت من {min} إلى {max}",
+    "ui.save_mesh.tolerance_tip": "أقصى مسافة مسموح بها بين الشبكة والوجه المنحني. القيمة الأكبر تعطي مثلثات أقل وملفًا أصغر."
+  },
+  "he": {
+    "ui.save_mesh.curved_faces": "פאות עקומות",
+    "ui.save_mesh.curved_faces_tip": "מעוצב מונע משולשים צרים בפאות עקומות. דחוס משתמש רק במספר שהסטייה המותרת דורשת: קובץ קטן יותר עם משולשים ארוכים ודקים.",
+    "ui.save_mesh.quality_custom": "מותאמת אישית",
+    "ui.save_mesh.tolerance": "סטייה מותרת",
+    "ui.save_mesh.tolerance_range": "הסטייה המותרת חייבת להיות בין {min} ל-{max}",
+    "ui.save_mesh.tolerance_tip": "המרחק הגדול ביותר המותר בין הרשת לפאה עקומה. ערך גדול יותר נותן פחות משולשים וקובץ קטן יותר."
+  },
+  "ja": {
+    "ui.save_mesh.curved_faces": "曲面",
+    "ui.save_mesh.curved_faces_tip": "整形は曲面に細長い三角形ができるのを防ぎます。コンパクトは許容差に必要な数だけを使います。細長い三角形になりますが、ファイルは小さくなります。",
+    "ui.save_mesh.quality_custom": "カスタム",
+    "ui.save_mesh.tolerance": "許容差",
+    "ui.save_mesh.tolerance_range": "許容差は {min} から {max} の範囲で指定してください",
+    "ui.save_mesh.tolerance_tip": "メッシュが曲面から離れてよい最大距離です。大きくすると三角形が減り、ファイルが小さくなります。"
+  },
+  "ko": {
+    "ui.save_mesh.curved_faces": "곡면",
+    "ui.save_mesh.curved_faces_tip": "정형은 곡면에 좁은 삼각형이 생기지 않게 합니다. 간결은 허용 오차에 필요한 만큼만 사용합니다. 길고 가는 삼각형이 생기지만 파일은 작아집니다.",
+    "ui.save_mesh.quality_custom": "사용자 지정",
+    "ui.save_mesh.tolerance": "허용 오차",
+    "ui.save_mesh.tolerance_range": "허용 오차는 {min}에서 {max} 사이여야 합니다",
+    "ui.save_mesh.tolerance_tip": "메시가 곡면에서 떨어질 수 있는 최대 거리입니다. 값이 클수록 삼각형이 줄고 파일이 작아집니다."
+  },
+  "vi": {
+    "ui.save_mesh.curved_faces": "Mặt cong",
+    "ui.save_mesh.curved_faces_tip": "Định hình tránh các tam giác hẹp trên mặt cong. Gọn chỉ dùng số tam giác mà dung sai cần: tệp nhỏ hơn với các tam giác dài và mảnh.",
+    "ui.save_mesh.quality_custom": "Tùy chỉnh",
+    "ui.save_mesh.tolerance": "Dung sai",
+    "ui.save_mesh.tolerance_range": "Dung sai phải từ {min} đến {max}",
+    "ui.save_mesh.tolerance_tip": "Khoảng cách xa nhất mà lưới được phép lệch khỏi một mặt cong. Giá trị lớn hơn cho ít tam giác hơn và tệp nhỏ hơn."
+  },
+  "zh": {
+    "ui.save_mesh.curved_faces": "曲面",
+    "ui.save_mesh.curved_faces_tip": "规整可避免曲面上出现狭窄的三角形。紧凑只使用公差所需的数量：文件更小，但三角形细长。",
+    "ui.save_mesh.quality_custom": "自定义",
+    "ui.save_mesh.tolerance": "公差",
+    "ui.save_mesh.tolerance_range": "公差必须在 {min} 到 {max} 之间",
+    "ui.save_mesh.tolerance_tip": "网格与曲面之间允许的最大距离。数值越大，三角形越少，文件越小。"
+  }
+}
