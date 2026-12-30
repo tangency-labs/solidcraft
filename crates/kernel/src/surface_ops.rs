@@ -26,7 +26,7 @@ type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
 /// holds (or imports) every body and `check` takes the inputs, with what the operation also gives back (`T`),
 /// adopted by `adopt`. `None` when no kernel is asked, it does not hold a body (counted), or it
 /// does not take the operation: solidcore runs it then, checking the inputs itself.
-fn held_as<M, T>(
+pub(crate) fn held_as<M, T>(
     bodies: &[&Body],
     what: &str,
     check: impl FnOnce() -> Result<()>,
