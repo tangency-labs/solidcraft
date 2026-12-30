@@ -3915,6 +3915,40 @@ fn press_in_hardware_dialog_takes_sketch_points_and_edits_them() {
     assert_eq!((h.kind.name(), h.thread.as_str()), ("standoff", "M3"), "the hardware is kept by the edit");
 }
 
+/// #44846: hardware the design's root puts over an opening in a sheet of a part moved since stays
+/// there when it is edited.
+#[test]
+fn editing_press_in_hardware_over_an_opening_leaves_it_in_a_moved_sheet() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+    let panel = app.run("component.create", json!({"name": "Panel", "grounded": false})).unwrap()["occurrence"].clone();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sheet.flange", json!({"sketch": "Outline"})).unwrap();
+    let (sheet, top) = app.session.model.state().bodies.last().map(|b| (b.name.clone(), b.mesh_bounds().max.z)).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nut = json!({"kind": "nut", "thread": "M3", "position": [50, 30, top], "targets": [sheet], "name": "Nut"});
+    app.run("sheet.hardware", nut).unwrap();
+    let id = app.session.doc.find_feature("Nut").unwrap().id;
+    app.run("component.activate", json!({"component": "Panel"})).unwrap();
+    app.run("solid.hole", json!({"position": [50, 30, 0], "diameter": 2, "name": "Pilot"})).unwrap();
+    app.run("timeline.reorder", json!({"feature": "Pilot", "before": "Nut"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.run("occurrence.move", json!({"occurrence": panel, "translate": [7, 3, 0]})).unwrap();
+    let saved = |app: &SolveApp| {
+        let f = app.session.doc.feature(id).unwrap();
+        let FeatureKind::Hole { position, .. } = &f.kind else { panic!("a hardware hole") };
+        (position.0, f.participants.clone())
+    };
+    let before = saved(&app);
+    let d = edit_dialog(&app, id, None).expect("the Hardware window");
+    let commands = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, commands);
+    let after = saved(&app);
+    assert!(after.0.dist(before.0) < 1e-6, "OK keeps it at {:?}, not at {:?}", before.0, after.0);
+    assert_eq!(after.1, before.1, "the sheet it is in");
+}
+
 /// The form: a nut has no length row and a stud has one; its thread is one the table has for the
 /// kind (a thread the new kind lacks falls back to its first); the table's numbers show.
 #[test]

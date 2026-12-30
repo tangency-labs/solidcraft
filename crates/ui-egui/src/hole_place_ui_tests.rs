@@ -814,6 +814,42 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
     assert!(failed.is_empty(), "{} of 30 rows:\n{}", failed.len(), failed.join("\n"));
 }
 
+/// #44846: a hole the design's root makes through two parts, over an opening in the second one, with
+/// only the first one moved: Edit Hole shows and keeps its place in the part with the opening.
+#[test]
+fn editing_a_hole_through_two_parts_keeps_it_at_its_opening() {
+    let mut h = Harness::new();
+    let slab = |name: &str, height: f64, z: f64| json!({"length": 120, "width": 120, "height": height, "corner": [-60, -60, z], "operation": "new", "body_name": name});
+    let lower = h.app.run("component.create", json!({"name": "Under", "grounded": false})).unwrap()["occurrence"].clone();
+    h.app.run("solid.box", slab("Lower", 10.0, -12.0)).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Base", "grounded": false})).unwrap();
+    h.app.run("solid.box", slab("Block", 10.0, 0.0)).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let hole = json!({"position": [22, 13, 10], "diameter": 6, "depth": 15, "participants": ["Lower", "Block"], "name": "H"});
+    let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
+    h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": lower, "translate": [7, 3, 0]})).unwrap();
+    h.settle();
+    let (at, cut) = (Vec3::new(22.0, 13.0, 10.0), h.app.session.doc.feature(id).unwrap().participants.clone());
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let seeded = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert!(matches!(seeded.as_slice(), [Sel::Face { point, .. }] if point.dist(at) < 1e-6), "{seeded:?}");
+    let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the hole dialog") };
+    *diameter = "8".into();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, id, "the same feature");
+    assert!(position.dist(at) < 1e-6, "OK keeps the hole at {at:?}, not at {position:?}");
+    assert_eq!(h.app.session.doc.feature(id).unwrap().participants, cut, "the bodies it cuts");
+}
+
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
 /// hole, the first defines `ScrewDepth` and both holes use it, instead of the second hole being
 /// refused because the parameter already exists.
