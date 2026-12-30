@@ -56,8 +56,10 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// times the turn between the walls, along the edge). A fitted face lies within 0.00001 mm of its
 /// place, so one build is off by 0.000031 mm³ at most and two builds, off to opposite sides, differ by
 /// 0.000062. solidcore and scx differ by 0.000002. By hand the round takes 0.32 mm³ off; 0.05 mm all
-/// along would take 0.11. The body shown first is the saved one, not a build, so it has the saved
-/// volume within `1e-9 mm³`.
+/// along would take 0.11. The body shown first is the saved one, not a build, so its volume is
+/// off only by measuring: solidcore measures to a hundred-millionth of the volume, 0.00000030 mm³
+/// here, and scx to a tenth of that, so the two differ by 0.00000034 at most. Shown in its place,
+/// scx's own build, 0.0000020 away, would fail.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
@@ -80,7 +82,7 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let shown = volume(&mut opened);
-    assert!((shown - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first: {shown}");
+    assert!((shown - saved_volume).abs() < 4e-7, "shown as 0.69.0 saved it at first: {shown}, built again here {now}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
     assert!((volume(&mut opened) - now).abs() < 7e-5, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
