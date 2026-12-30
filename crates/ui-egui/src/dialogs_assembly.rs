@@ -2369,6 +2369,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if toggle_animation {
                     f.animate = !f.animate;
                 }
+                if let Some(id) = f.editing.filter(|id| zero::offered(app, *id)) {
+                    let mut clicked = false;
+                    host.show([zero::button("set_zero", "joint:set_zero", &mut clicked)]);
+                    if clicked {
+                        zero_asked = Some((id, 0, None));
+                    }
+                }
                 if f.editing.is_some() {
                     poll_limit_search(app, host, f, inputs);
                 }
@@ -2441,13 +2448,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         && (!kind.dofs().is_empty() || !j.kind.dofs().is_empty())
                     {
                         enter |= value_names::show(host, &app.session.doc, app.session.revision, j, kind, &mut f.value_names, Some(reveal));
-                    }
-                    if let Some(id) = f.editing.filter(|id| zero::offered(app, *id)) {
-                        let mut clicked = false;
-                        host.show([zero::button("set_zero", "joint:set_zero", &mut clicked)]);
-                        if clicked {
-                            zero_asked = Some((id, 0, None));
-                        }
                     }
                 }
             } else {
