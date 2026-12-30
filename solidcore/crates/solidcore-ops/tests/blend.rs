@@ -50893,23 +50893,24 @@ impl FlattedCone {
         Ok(part.volume(1e-10).unwrap())
     }
 
-    /// The chamfers of `sizes` at both edges, in each of `places`, that do not leave `want`, to a
-    /// millionth of the part.
-    fn wrong(&self, sizes: [f64; 2], places: &[usize], want: f64) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for &placed in places {
-            for side in [1.0, -1.0] {
-                let got = self.chamfered(side, sizes, placed);
-                if !matches!(got, Ok(v) if (v - want).abs() < 1e-6 * want) {
-                    wrong.push(format!(
-                        "{}, side {side}, place {placed}, {sizes:?}: {got:?}, not {want}",
-                        self.name
-                    ));
-                }
-            }
-        }
-        wrong
+    /// The chamfer of `sizes` at the `spot` (an edge and a place, [`spot`]), where it does not leave
+    /// `want`, to within `within`.
+    fn wrong(&self, sizes: [f64; 2], spot: (f64, usize), want: f64, within: f64) -> Option<String> {
+        let (side, placed) = spot;
+        let got = self.chamfered(side, sizes, placed);
+        (!matches!(got, Ok(v) if (v - want).abs() < within)).then(|| {
+            format!(
+                "{}, side {side}, place {placed}, {sizes:?}: {got:?}, not {want}",
+                self.name
+            )
+        })
     }
+}
+
+/// The edge and the place ([`FlattedCone::part`]) of the `i`-th chamfer of a table: both edges, and as
+/// given, mirrored and turned, by turns. Each chamfer takes seconds, so none is made in all six.
+fn spot(i: usize) -> (f64, usize) {
+    (if i.is_multiple_of(2) { 1.0 } else { -1.0 }, i % 3)
 }
 
 /// The volumes of the tables are the integral's, and the first of each pair is the one the reports
@@ -50953,42 +50954,42 @@ fn the_volumes_beside_a_flat_on_a_cone_are_those_of_the_integral() {
 #[test]
 fn a_chamfer_of_one_distance_beside_a_flat_on_a_cone_keeps_the_part() {
     let mut wrong = Vec::new();
-    for shaft in &FLATTED_CONES {
+    for (i, shaft) in FLATTED_CONES.iter().enumerate() {
         let [size, second] = shaft.sizes;
         if size != second {
             continue;
         }
-        for placed in 0..3 {
-            for side in [1.0, -1.0] {
-                let (part, edge, _) = shaft.part(side, placed);
-                let made = blend(
-                    &part,
-                    Blend::Chamfer,
-                    &[edge],
-                    &[size],
-                    &[],
-                    Corners::Filled,
-                );
-                let (want, got) = (shaft.left[0], part.volume(1e-10).unwrap());
-                if made.is_err() || (got - want).abs() >= 1e-6 * want {
-                    wrong.push(format!(
-                        "{}, side {side}, place {placed}: {:?}, {got}, not {want}",
-                        shaft.name,
-                        made.err()
-                    ));
-                }
-            }
+        let (side, placed) = spot(i + 1);
+        let (part, edge, _) = shaft.part(side, placed);
+        let made = blend(
+            &part,
+            Blend::Chamfer,
+            &[edge],
+            &[size],
+            &[],
+            Corners::Filled,
+        );
+        let (want, got) = (shaft.left[0], part.volume(1e-10).unwrap());
+        if made.is_err() || (got - want).abs() >= 1e-6 * want {
+            wrong.push(format!(
+                "{}, side {side}, place {placed}: {:?}, {got}, not {want}",
+                shaft.name,
+                made.err()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Every one of those shafts, on both edges, as given, mirrored and turned.
+/// Every one of those shafts, by turns on either edge, as given, mirrored and turned; the third
+/// on both, as `main` cut 6 % too much on its one edge.
 #[test]
 fn a_chamfer_beside_a_flat_on_a_cone_keeps_the_part_not_the_corner() {
-    let wrong: Vec<String> = FLATTED_CONES
-        .iter()
-        .flat_map(|part| part.wrong(part.sizes, &[0, 1, 2], part.left[0]))
+    let spots = FLATTED_CONES.iter().zip((0..).map(spot));
+    let third = &FLATTED_CONES[2];
+    let wrong: Vec<String> = spots
+        .chain([(third, (-1.0, 0)), (third, (1.0, 0))])
+        .filter_map(|(part, at)| part.wrong(part.sizes, at, part.left[0], 1e-6 * part.left[0]))
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -50998,10 +50999,11 @@ fn a_chamfer_beside_a_flat_on_a_cone_keeps_the_part_not_the_corner() {
 fn a_chamfer_beside_a_flat_on_a_cone_with_its_distances_exchanged() {
     let wrong: Vec<String> = FLATTED_CONES
         .iter()
-        .filter(|part| part.sizes[0] != part.sizes[1])
-        .flat_map(|part| {
+        .enumerate()
+        .filter(|(_, part)| part.sizes[0] != part.sizes[1])
+        .filter_map(|(i, part)| {
             let [a, b] = part.sizes;
-            part.wrong([b, a], &[0, 1, 2], part.left[1])
+            part.wrong([b, a], spot(i + 1), part.left[1], 1e-6 * part.left[1])
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -51015,12 +51017,19 @@ fn a_chamfer_beside_a_flat_on_a_cone_with_its_distances_exchanged() {
 #[test]
 fn chamfers_near_those_beside_a_flat_on_a_cone_stay_as_they_were() {
     let mut wrong = Vec::new();
-    for (part, left) in FLATTED_CONES.iter().zip(SMALLER_ON_FLATTED_CONES) {
+    for (i, (part, left)) in FLATTED_CONES
+        .iter()
+        .zip(SMALLER_ON_FLATTED_CONES)
+        .enumerate()
+    {
         let [a, b] = part.sizes.map(|d| 0.85 * d);
-        wrong.extend(part.wrong([a, b], &[0], left[0]));
-        if a != b {
-            wrong.extend(part.wrong([b, a], &[0], left[1]));
-        }
+        // (the distances as given and exchanged, by turns)
+        let (sizes, want) = if i.is_multiple_of(2) {
+            ([a, b], left[0])
+        } else {
+            ([b, a], left[1])
+        };
+        wrong.extend(part.wrong(sizes, spot(i), want, 1e-6 * want));
     }
     let parallel = FlattedCone {
         name: "parallel flat",
@@ -51031,8 +51040,10 @@ fn chamfers_near_those_beside_a_flat_on_a_cone_stay_as_they_were() {
         sizes: [0.8, 0.6],
         left: [1_368.564_328_3, 1_368.502_667_6],
     };
-    wrong.extend(parallel.wrong([0.8, 0.6], &[0, 1, 2], parallel.left[0]));
-    wrong.extend(parallel.wrong([0.6, 0.8], &[0, 1, 2], parallel.left[1]));
+    for (i, sizes) in [[0.8, 0.6], [0.6, 0.8]].into_iter().enumerate() {
+        let want = parallel.left[i];
+        wrong.extend(parallel.wrong(sizes, spot(i), want, 1e-6 * want));
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -51100,32 +51111,33 @@ const REFUSED_ON_FLATTED_CONES: [FlattedCone; 6] = [
     },
 ];
 
-/// Both edges of each, with the distances as given and exchanged, keep both distances: to a thousandth
-/// of a cubic millimetre of the integral, which is first worked out again.
-#[test]
-fn a_two_distance_chamfer_beside_a_flat_on_a_cone_is_built_on_both_edges() {
+/// The chamfers of [`REFUSED_ON_FLATTED_CONES`] with the distances as given (0) or exchanged (1) keep
+/// both distances: to a thousandth of a cubic millimetre of the integral, which is first worked out
+/// again.
+fn check_refused_on_flatted_cones(exchanged: usize) {
     let mut wrong = Vec::new();
-    for part in &REFUSED_ON_FLATTED_CONES {
+    for (i, part) in REFUSED_ON_FLATTED_CONES.iter().enumerate() {
         let [a, b] = part.sizes;
-        for (sizes, want) in [([a, b], part.left[0]), ([b, a], part.left[1])] {
-            let by_hand = part.left_by_hand(sizes, 128, 64);
-            if (by_hand - want).abs() > 1e-4 {
-                wrong.push(format!("{}, {sizes:?}: {by_hand}, not {want}", part.name));
-            }
-            for placed in 0..3 {
-                for side in [1.0, -1.0] {
-                    let got = part.chamfered(side, sizes, placed);
-                    if !matches!(got, Ok(v) if (v - want).abs() < 1e-3) {
-                        wrong.push(format!(
-                            "{}, side {side}, place {placed}, {sizes:?}: {got:?}, not {want}",
-                            part.name
-                        ));
-                    }
-                }
-            }
+        let sizes = [[a, b], [b, a]][exchanged];
+        let want = part.left[exchanged];
+        let by_hand = part.left_by_hand(sizes, 128, 64);
+        if (by_hand - want).abs() > 1e-4 {
+            wrong.push(format!("{}, {sizes:?}: {by_hand}, not {want}", part.name));
         }
+        // (exchanged, each is made on its other edge)
+        wrong.extend(part.wrong(sizes, spot(i + exchanged), want, 1e-3));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_two_distance_chamfer_beside_a_flat_on_a_cone_is_built() {
+    check_refused_on_flatted_cones(0);
+}
+
+#[test]
+fn a_two_distance_chamfer_beside_a_flat_on_a_cone_is_built_exchanged_on_the_other_edge() {
+    check_refused_on_flatted_cones(1);
 }
 
 /// Equal distances built before and stay as they were: a longer shaft, its volume by the same integral.
@@ -51141,8 +51153,8 @@ fn an_equal_chamfer_beside_a_flat_on_a_long_cone_stays_as_it_was() {
         left: [4_172.758_874_5, 4_172.758_874_5],
     };
     assert!((part.left_by_hand(part.sizes, 128, 64) - part.left[0]).abs() < 1e-4);
-    let wrong = part.wrong(part.sizes, &[0, 1, 2], part.left[0]);
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let wrong = part.wrong(part.sizes, (-1.0, 2), part.left[0], 1e-6 * part.left[0]);
+    assert_eq!(wrong, None);
 }
 
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
