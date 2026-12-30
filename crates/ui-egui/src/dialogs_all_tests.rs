@@ -1168,7 +1168,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     let checks: &[&str] = match command {
         "solid.shell" => &["Tangent Chain"],
         "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "sheet.jog" | "joint.create" => &["Flip"],
-        "inspect.section" => &["Hatch lines", "Show Planes"],
+        "inspect.section" => &["Hatch lines", "Show Planes", "Face the View"],
         "solid.move" => &["Create Copy"],
         "solid.combine" => &["Keep Tools", "New Component"],
         "sheet.convert" => &["Keep Original Body"],
@@ -4741,6 +4741,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                     missing: 0,
                     lit: None,
                     turn: None,
+                    flip: false,
                     rows: None,
                 }),
                 colour: None,

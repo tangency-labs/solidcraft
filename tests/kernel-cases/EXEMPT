@@ -12,6 +12,7 @@
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.audit            model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -31,6 +32,7 @@ annotation.plane.list             model annotations: no geometry, tested in crat
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone.save_check        model annotations: saves a measurement, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -82,6 +84,7 @@ browser.rename_group              the browser tree: order, groups and folding
 browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
+browser.toggle_bodies             visibility only: crates/engine/src/cmd/browser.rs tests
 browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs tests
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
@@ -257,6 +260,7 @@ drawing.sketch.create             sheet sketch lifecycle: its tests in crates/en
 drawing.sketch.edit               sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
 drawing.sketch.fill               a drawing fill: crates/engine/src/cmd/drawing_tests.rs and solidcore hatch tests
 drawing.sketch.inspect            sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
+drawing.sketch.line_weight        line weights on the sheet: its test in crates/engine/src/drawing_scene_tests.rs
 drawing.status                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.define             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.delete             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
