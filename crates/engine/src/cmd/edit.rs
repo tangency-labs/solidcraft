@@ -277,7 +277,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
-        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
+        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, design_units (the design's units: arithmetic without a unit, 1/4, is read in them), definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
@@ -680,6 +680,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
+    s.bodies_hidden_together = snap.bodies_hidden_together;
     s.history_traversals = s.history_traversals.wrapping_add(1);
     s.clear_selection();
     if let Some(kept) = &offered {
@@ -703,6 +704,16 @@ pub(super) fn entry_params_renamed<'a>(entry: &mut Arc<crate::SheetSketchEdit>, 
     Ok(n)
 }
 
+/// `drawing`, saved with `from`, with its references to bodies renamed or built by another feature
+/// (Break Link) on the way to `to` as `to` names them. `None` when none changes. Break Link noted a
+/// body by the name it had when it ran, so its log is followed before the renames and again after
+/// them: a body renamed before Break Link, or after it, keeps its references.
+fn bodies_as_in(from: &Document, drawing: &Drawing, to: &Document, explicit: &[(&str, &str)]) -> Option<Drawing> {
+    let early = from.drawing_as_remade_in(drawing, to);
+    let named = from.drawing_as_named_in_with(early.as_ref().unwrap_or(drawing), to, explicit).or(early);
+    from.drawing_as_remade_in(named.as_ref().unwrap_or(drawing), to).or(named)
+}
+
 /// `doc` with its drawing `id`, and the item numbers of the bill of materials views `numbers`, as
 /// `step` has them: those views are the ones the drawing's step renumbered.
 fn drawing_from(
@@ -715,11 +726,12 @@ fn drawing_from(
 ) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
-        // Bodies and parameters renamed since the step keep their references.
-        let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
-        // And bodies another feature builds since (Break Link) keep theirs.
-        let then = step.drawing_as_remade_in(&then, &doc).map_or(then, Arc::new);
+        // Bodies and parameters renamed since the step, and bodies another feature builds since
+        // (Break Link), keep their references.
+        let then = bodies_as_in(step, then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
+        // And its views' positions follow the joints that changed their type since.
+        let then = step.drawing_as_jointed_in(&then, &doc, doc.drawing(id).map(|now| &**now)).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -740,9 +752,9 @@ fn drawings_from(
 ) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        let bodies = now.drawing_as_named_in_with(n, &step, explicit);
-        let bodies = now.drawing_as_remade_in(bodies.as_ref().unwrap_or(n), &step).or(bodies);
+        let bodies = bodies_as_in(now, n, &step, explicit);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
+        let renamed = now.drawing_as_jointed_in(renamed.as_ref().unwrap_or(n), &step, Some(&**d)).or(renamed);
         match renamed {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
@@ -2722,6 +2734,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         type_name: f.kind.type_name().to_string(),
         suppressed: f.suppressed,
         rolled_back,
+        design_units: s.doc.units.clone(),
         definition: def,
         position_now,
         pick_names: has_pick_names.then_some(pick_names),
@@ -3206,6 +3219,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
     super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
+    super::features::refuse_edit_listing_twice(&f.kind, &nf.kind, cmd)?;
     let _saved = super::features::SavedValues::keep(&s.doc, f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
@@ -3681,6 +3695,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let note = resized.then(|| saved_radii_dropped_note(&f.name));
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
+    }
+    if !sets_path(set, "extent.to_guessed_end") {
+        keep_to_guessed_end(&f, &mut nf);
     }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
@@ -5889,6 +5906,15 @@ fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) 
     }
 }
 
+/// Keep an older design's To Object without a name for its end through edits that leave it To Object:
+/// the features after it hold the names that gave the body's faces.
+fn keep_to_guessed_end(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.to_guessed_end = was.to_guessed_end && extent.to.is_some();
+    }
+}
+
 /// Keep an older curved start through edits that keep the same From face.
 fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
@@ -7521,6 +7547,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
+    keep_to_guessed_end(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).

@@ -47,6 +47,23 @@ impl std::fmt::Debug for HeldCell {
     }
 }
 
+/// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
+/// stop reaches it: not the work's own, not the one over its direct calls of solidcore-ops
+/// ([`crate::watch::under_stop`]), and not its watch. A kernel that says it was stopped all the
+/// same is asked once more, since that says nothing of the body. The answer is final then, and not
+/// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
+/// kept with it, and would be of an empty record.
+fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
+    let run = || solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, &ask)));
+    match run() {
+        Err(crate::KernelError::Stopped(why)) => {
+            log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");
+            run()
+        }
+        given => given,
+    }
+}
+
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
         HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
@@ -65,17 +82,29 @@ impl HeldCell {
         self.walked().as_ref().ok()?.as_ref().map(|(_, n)| n)
     }
 
-    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop token and no watch: a
+    /// [`HeldCell::numbering`], for work that has no other way to number the body.
+    ///
+    /// # Errors
+    /// The kernel said it was stopped each time it was asked for the topology. That is the answer
+    /// for good, so it is no stop of the work that asks here.
+    pub(crate) fn numbering_or_why(&self) -> crate::Result<Option<&crate::topology::Numbering>> {
+        match self.walked() {
+            Ok(walked) => Ok(walked.as_ref().map(|(_, n)| n)),
+            Err(why) => Err(crate::KernelError::Invalid(format!("the kernel gives no topology of the body: it says it was stopped ({why})"))),
+        }
+    }
+
+    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop ([`unstopped`]): a
     /// body numbered by its record for the work that was stopped, and by its kernel for the next,
     /// could be numbered two ways, since nothing checks that the two list a body alike. The error is
-    /// a kernel that says it was stopped all the same; the body has no topology then, for good.
+    /// a kernel that says it was stopped each time; the body has no topology then, for good.
     fn walked(&self) -> &Walked {
         self.topology.get_or_init(|| {
-            let ask = || crate::watch::scoped(None, || self.body.topology());
-            let given = crate::guard("held body topology", || match solidcraft_smlib::stop::unstoppable(ask) {
+            let ask = || match self.body.topology() {
                 None => Ok(None),
                 Some(t) => crate::topology::canonical(&t.map_err(crate::crossing::failed)?).map(Some).map_err(crate::KernelError::from),
-            });
+            };
+            let given = crate::guard("held body topology", || unstopped("the topology of a held body", ask));
             given.or_else(|e| {
                 log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
                 match e {
@@ -103,13 +132,16 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let (record, not_kept) = match self.body.export() {
+                    // Under no stop token and no watch: the answer is kept for every later read,
+                    // so a stop must not be what the body answers with (#44178).
+                    let ask = || crate::watch::scoped(None, || self.body.export());
+                    let (record, not_kept) = match solidcraft_smlib::stop::unstoppable(ask) {
                         Ok(out) => (out.record, Vec::new()),
                         // Read once for all who ask, so not under the token of the one asking first.
-                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => solidcraft_smlib::stop::unstoppable(|| {
-                            crate::watch::scoped(None, || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))
-                        })?
-                        .ok_or_else(|| crate::KernelError::from(none))?,
+                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                            unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
+                                .ok_or_else(|| crate::KernelError::from(none))?
+                        }
                         Err(e) => return Err(e.into()),
                     };
                     Ok((crate::body::solid_record(record)?, not_kept))
@@ -447,6 +479,38 @@ pub fn record_reads() -> RecordReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Loopback`], of a kernel that stops its export when the work it is asked in is stopped.
+    #[derive(Debug)]
+    struct StoppingExport(Loopback);
+
+    impl HeldBody for StoppingExport {
+        fn backend(&self) -> BackendId {
+            self.0.backend()
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            if crate::watch::stopped() {
+                return Err(BackendError::Cancelled("export".into()));
+            }
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Stopped work may be the first to read a held body's record. The record is kept for every
+    /// later read, so the stop is not what it holds: the next work measures the block (#44178).
+    #[test]
+    fn a_record_first_read_by_stopped_work_is_not_a_stop_kept_for_good() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(StoppingExport(Loopback(solid.record().clone()))));
+        let stop = crate::Stop::new();
+        stop.stop();
+        let _ = stop.within(|| crate::measure_mass(&held));
+        let after = crate::measure_mass(&held).unwrap();
+        assert!((after.volume - 6000.0).abs() < 1e-6, "{}", after.volume);
+    }
     use crate::Body;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;

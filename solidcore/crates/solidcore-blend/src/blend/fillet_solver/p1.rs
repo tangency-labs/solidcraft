@@ -671,6 +671,12 @@ pub struct FilletSolver {
     pub edge_blend_factor: f64,
     /// `m_pSurfaces`.
     pub surfaces: [Option<OffsetSurfaceSlot>; 2],
+    /// Original face offset surfaces replaced by `FilletSession::end_round_on_outline`
+    /// (one per rail, `Some` only where an outline support replaced that rail's face), so
+    /// refusal-size bisection evaluates smaller trial radii on the original faces (or their
+    /// own outline supports at the trial radius) rather than on the requested radius's fixed
+    /// outline support.
+    pub(crate) outline_original_surfaces: [Option<OffsetSurfaceSlot>; 2],
     /// `m_dOrientations` (not initialised upstream; `1.0` here, see [`FilletSolver::new`]).
     pub orientations: [f64; 2],
     /// `m_pFGForSurfaces`.
@@ -738,6 +744,12 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: a chamfer kept as its own flat past a crease
+    /// (`FilletSession::offset_rails_to`). [`FilletSolver::chamfer`] is then its definition on
+    /// the faces it was rolled onto, whose setbacks count from where those faces would cross, not
+    /// from the edge, and the chamfer is the flat asked for: no width short of the asked is noted
+    /// of it (`FilletSession::note_rolled_chamfer_widths`).
+    pub chamfer_kept_flat: bool,
     /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
     /// sizes along the faces' curves on an exact section
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
@@ -963,6 +975,7 @@ impl FilletSolver {
             tangency_tolerance,
             edge_blend_factor: 1.0,
             surfaces: [None, None],
+            outline_original_surfaces: [None, None],
             orientations: [1.0, 1.0],
             fg_for_surfaces: None,
             lent_geometry: None,
@@ -994,6 +1007,7 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_kept_flat: false,
             chamfer_on_curves: false,
             chamfer_section_feet: None,
             chamfer_keeps_own_offset: false,

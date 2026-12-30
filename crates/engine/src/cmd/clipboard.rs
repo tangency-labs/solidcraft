@@ -618,6 +618,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
+    // The bodies of features deleted since they were copied have their materials and looks in the
+    // design as it was then.
+    let (now, then) = (s.doc.clone(), s.clipboard_doc.clone());
+    let mut looks: Vec<(std::sync::Arc<solidcraft_doc::Document>, Vec<(String, String)>)> = Vec::new();
     for f in feats {
         // A Form that follows its source: whether this paste copies everything it is rebuilt
         // from too (its source, and what a revolve's axis is on), the Form's placement, and its
@@ -840,6 +844,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        let from = if now.feature(f.id).is_some() { Some(&now) } else { then.as_ref() };
+        if let Some(from) = from {
+            let pairs = shown.iter().zip(&copied_names).filter(|(_, copy)| !copy.is_empty());
+            looks.push((from.clone(), pairs.map(|(original, copy)| (copy.clone(), original.clone())).collect()));
+        }
         // The copy finds its faces and edges by its original's names, pointed at the pasted
         // features and bodies, where it picks a body the pasted features made on their own: it then
         // follows its own face through later changes as the original follows its (#43004). Any other
@@ -1035,6 +1044,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
         }
+        // An import has no point or plane of its own for `translate` to move (#44028).
+        if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+            notices.push(format!(
+                "`translate` doesn't move an import: it was not applied to {new_name}, the copy of {}; move its bodies with Move",
+                f.name
+            ));
+        }
         if !split.is_empty() {
             splits.push((id, split));
         }
@@ -1093,6 +1109,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     name_pieces_by_target(s, &splits);
     if picks_by_point_where_lost(s, &made) {
         name_pieces_by_target(s, &splits);
+    }
+    for (from, pasted) in &looks {
+        super::features::pasted_bodies_keep_looks(s, from, pasted);
     }
     let errors: Vec<PasteError> = made
         .iter()
@@ -2010,6 +2029,27 @@ mod tests {
             let got = measures(&mut s, body)["volume_mm3"].as_f64().unwrap_or(f64::NAN);
             assert!((got - 1_597.853_981_634).abs() < 1e-6, "{body}: {got}, not 1597.853981634");
         }
+    }
+
+    /// An import has no point or plane for `translate` to move, and the reply says so (#44028). Without `translate`, or with a zero one, it says nothing.
+    #[test]
+    fn a_translated_paste_of_an_import_says_it_was_not_moved() {
+        let path = three_box_step("notice", false);
+        let mut s = Session::default();
+        let import = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))["feature"].clone();
+        run(&mut s, "timeline.copy", json!({"features": [import]}));
+        for p in [json!({}), json!({"translate": [0, 0, 0]})] {
+            let r = run(&mut s, "timeline.paste", p);
+            assert_eq!(r["notices"], json!([]), "{r}");
+        }
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        let notices = r["notices"].as_array().unwrap();
+        assert_eq!(notices.len(), 1, "{r}");
+        let notice = notices[0].as_str().unwrap();
+        let copy = r["pasted"][0]["name"].as_str().unwrap();
+        let original = r["pasted"][0]["from"].as_str().unwrap();
+        assert!(notice.starts_with("`translate` doesn't move an import"), "{notice}");
+        assert!(notice.contains(&format!("applied to {copy}, the copy of {original}")) && notice.ends_with("with Move"), "{notice}");
     }
 
     /// A control: three solids with labels of their own. The pasted features act on the pasted bodies.
