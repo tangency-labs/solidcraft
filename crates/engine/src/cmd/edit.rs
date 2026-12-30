@@ -2943,6 +2943,50 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+fn is_construction(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+}
+
+/// Whether the construction plane, axis or point `from` is built on the feature `on`, directly or
+/// through other construction geometry.
+fn is_built_on(doc: &solidcraft_doc::Document, from: u64, on: u64) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut next = vec![from];
+    while let Some(at) = next.pop() {
+        let Some(f) = doc.feature(at).filter(|f| is_construction(&f.kind)) else { continue };
+        for used in f.kind.referenced_features() {
+            if used == on {
+                return true;
+            }
+            if seen.insert(used) {
+                next.push(used);
+            }
+        }
+    }
+    false
+}
+
+fn built_on_itself(cmd: &str, name: &str, used: &str) -> EngineError {
+    bad(cmd, format!("{used} is built on {name}, so {name} can't be built on {used}: pick another plane, axis, point or face"))
+}
+
+/// Refuses an edit that would build construction geometry on itself: its new definition `kind`
+/// names the feature edited, or geometry built on it.
+fn refuse_construction_loop(doc: &solidcraft_doc::Document, old: &solidcraft_doc::Feature, kind: &FeatureKind, cmd: &str) -> Result<()> {
+    if !is_construction(&old.kind) {
+        return Ok(());
+    }
+    for used in kind.referenced_features() {
+        if used == old.id {
+            return Err(bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name)));
+        }
+        if is_built_on(doc, used, old.id) {
+            return Err(built_on_itself(cmd, &old.name, &doc.feature_label(used)));
+        }
+    }
+    Ok(())
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3828,6 +3872,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    refuse_construction_loop(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -7299,6 +7344,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
         }
+        // An axis built on the edited plane has nothing to stand on in the trial either.
+        if is_construction(&old.kind) {
+            let text = e.to_string();
+            if let Some(used) =
+                s.doc.features.iter().find(|f| is_built_on(&s.doc, f.id, id) && text.contains(&format!("`{}` has no geometry", f.name)))
+            {
+                return built_on_itself(cmd, &old.name, &used.name);
+            }
+        }
         e
     })?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
@@ -7624,6 +7678,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if new.kind.names_feature(old.id, &old.name) {
         return Err(bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name)));
     }
+    refuse_construction_loop(&s.doc, &old, &new.kind, cmd)?;
     if let (FeatureKind::SheetFlange { corners, .. }, Some(mut saved)) = (&mut new.kind, flange_corners) {
         if s.doc.units.trim() != "mm" {
             for corner in &mut saved {
