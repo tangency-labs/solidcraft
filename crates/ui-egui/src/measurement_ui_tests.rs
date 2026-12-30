@@ -644,6 +644,15 @@ fn the_offsets_switch_in_measure_is_the_preference_and_keeps_the_rows() {
     assert_eq!(point_at(&mut h, None), all);
     press(&mut h, "measure:axis_distances");
     assert!(!h.app.preferences.measure_axis_distances);
+    // Turned on in Measure while Preferences is open: a save then writes it, and Cancel keeps it.
+    h.call("ui.prefs", json!({"open": "Tools"}));
+    h.frames(3);
+    press(&mut h, "measure:axis_distances");
+    assert!(h.app.preferences.measure_axis_distances);
+    let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
+    assert_eq!(held["preferences"]["measure_axis_distances"], json!(true));
+    h.call("ui.prefs", json!({"button": "cancel"}));
+    assert!(h.app.preferences.measure_axis_distances);
 }
 
 /// STL outlines are real distances even though they are not B-rep operands.
