@@ -5336,6 +5336,12 @@ const MAX_INTERVAL_HALVINGS: usize = 40;
 /// The most parameter intervals of one edge [`edge_interval_maximum`] looks at.
 const MAX_INTERVALS: usize = 1 << 14;
 
+/// How many times its own size a moved net is extended at most to meet the face beside it. Past
+/// its sides the net's end spans are continued, and a thread's flank moved past its crest met the
+/// crest's cylinder 5,000 times its own length away: no extension is built that far, and the
+/// halving took minutes to bound it.
+const FARTHEST_MEETING: f64 = 1000.0;
+
 /// The edge's curve as NURBS data for [`curve_derivs_over`]: a B-spline, line or conic;
 /// `None` for any other kind or one whose data do not agree (or a weight not positive).
 fn edge_nurbs(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<NurbsCurve>> {
@@ -7297,9 +7303,17 @@ pub fn local_extension_reach_across(
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
                     let boundary_sides = std::cell::Cell::new(None);
+                    let farthest = FARTHEST_MEETING * n.size();
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         k.work_counters.add_reach_net_section();
-                        quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
+                        let found =
+                            quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)?;
+                        match found {
+                            PieceBound::Value { lower, .. } if net_moved && lower > farthest => {
+                                Err(uncertified())
+                            }
+                            found => Ok(found),
+                        }
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
                     // the same from either face: the second face takes the first's bound
