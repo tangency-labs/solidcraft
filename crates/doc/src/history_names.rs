@@ -225,6 +225,9 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
             let name = if taken { format!("F{fid}:face:{fi}") } else { name.to_string() };
             *slot = Some(Named { name, verified: false, ..Named::default() });
         }
+        if let Some(input) = o.before.body(&b.name) {
+            pass_on_round_names(&mut named, h, &crate::naming::names(input));
+        }
     }
     let named: Vec<Named> = named.into_iter().collect::<Option<_>>()?;
     let named = pushed_faces(named, o, h, &operands);
@@ -259,6 +262,30 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         None => names,
     };
     Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
+}
+
+/// The rounds among `named` that geometry named after one of the body before (whose names are
+/// `before`) keep that round's older names too (#44699): a sheet's later cut says nothing of where
+/// its rounds came from. Only where one face has that name now and one had it before.
+fn pass_on_round_names(named: &mut [Option<Named>], h: &History, before: &Names) {
+    if before.info.iter().all(|i| i.former.is_none() && i.edge_former.is_none()) {
+        return;
+    }
+    let mut now: BTreeMap<String, usize> = BTreeMap::new();
+    for n in named.iter().flatten() {
+        *now.entry(crate::naming::strip_piece(&n.name).to_string()).or_default() += 1;
+    }
+    let mut had: BTreeMap<&str, Vec<&FaceInfo>> = BTreeMap::new();
+    for (name, info) in before.faces.iter().zip(&before.info) {
+        had.entry(crate::naming::strip_piece(name)).or_default().push(info);
+    }
+    for (slot, face) in named.iter_mut().zip(&h.faces) {
+        let Some(n) = slot.as_mut().filter(|n| face.origins.is_empty() && !n.verified && crate::persistent_name::is_blend(&n.name)) else { continue };
+        if let (Some(1), Some([info])) = (now.get(&n.name), had.get(n.name.as_str()).map(Vec::as_slice)) {
+            n.former.clone_from(&info.former);
+            n.edge_former.clone_from(&info.edge_former);
+        }
+    }
 }
 
 /// The names of all faces with some of them (`renamed`, by face) named as builds before #44699 did.

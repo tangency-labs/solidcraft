@@ -1870,8 +1870,22 @@ fn the_rounds_of_one_fillet_keep_their_own_edges_when_the_part_gets_much_shorter
 /// round of the return's corner, still finds the edge it was saved on.
 #[test]
 fn a_reference_saved_with_the_other_rounds_name_still_finds_its_edge() {
+    the_other_rounds_name_finds_the_ears_round(false);
+}
+
+/// So does one saved after a later hole in the sheet, which leaves the round as it was.
+#[test]
+fn a_reference_saved_with_the_other_rounds_name_after_a_later_hole_still_finds_its_edge() {
+    the_other_rounds_name_finds_the_ears_round(true);
+}
+
+fn the_other_rounds_name_finds_the_ears_round(hole: bool) {
     let mut s = folded_sheet_with_two_rounded_corners(1500);
     change(&mut s, "L", "700 mm");
+    if hole {
+        run(&mut s, "solid.hole", json!({"name": "Vent", "position": [300, 0, -200], "diameter": 6}));
+        assert_eq!(error(&s, "Vent"), None);
+    }
     project_the_ears_round(&mut s, 700);
     // As 0.77.0 saves it.
     let then = "F3:bottom:F2:side:c|F8:blend(F5:end1:F4:far:F2:side:d|F5:far:F4:far:F2:side:d)\
