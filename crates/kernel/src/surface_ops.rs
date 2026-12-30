@@ -421,7 +421,7 @@ mod tests {
     fn holed_sheet() -> (Body, [Vec3; 4]) {
         let plate = crate::box_solid(Vec3::new(-20.0, -20.0, -5.0), Vec3::new(20.0, 20.0, 0.0)).unwrap();
         let cutter = crate::box_solid(Vec3::new(-5.0, -5.0, -10.0), Vec3::new(5.0, 5.0, 10.0)).unwrap();
-        let sheet = copy_faces(&crate::boolean(crate::BoolOp::Subtract, &plate, &cutter).unwrap(), &[Vec3::new(15.0, 0.0, 0.0)]).unwrap();
+        let sheet = copy_faces(&crate::boolean(&plate, &cutter, crate::BoolOp::Cut).unwrap().unwrap(), &[Vec3::new(15.0, 0.0, 0.0)]).unwrap();
         (sheet, [Vec3::new(0.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(-5.0, 0.0, 0.0)])
     }
 

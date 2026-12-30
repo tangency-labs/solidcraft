@@ -522,8 +522,8 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance,
-    stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch, unstitch_edges,
+    fill_closed_shells, morph_surface, patch_edges, patch_edges_across, patch_edges_on_face, patch_edges_report, remove_faces, reverse_faces, stitch,
+    stitch_at_requested_tolerance, stitch_order, stitch_ranked, stitch_sheets, stitch_sheets_at_requested_tolerance, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
