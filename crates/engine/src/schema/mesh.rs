@@ -164,6 +164,12 @@ pub struct MeshReduceParams {
     /// Percentage of triangles to retain, strictly between 0 and 100.
     #[serde(default)]
     pub percentage: Option<f64>,
+    /// The largest distance (a length expression, greater than 0) between the reduced mesh and the
+    /// original, read both ways from points of each. Where the count asked for would stray further,
+    /// more triangles are kept; refused when no mesh with fewer triangles stays that near.
+    /// Default: none, and the distance is not measured.
+    #[serde(default)]
+    pub max_deviation: Option<LengthExpr>,
     /// The reduced mesh takes the source body's place and name, the source left in the timeline only.
     /// Default: false, a separate copy beside the source.
     #[serde(default)]
@@ -184,4 +190,11 @@ pub struct MeshReduceResult {
     pub original_triangles: usize,
     pub target_triangles: usize,
     pub achieved_triangles: usize,
+    /// With `max_deviation`: the largest distance found between the two meshes, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<f64>,
+    /// How much the volume grew (below 0: shrank), in percent of the original's; only when both
+    /// meshes are closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_change_percent: Option<f64>,
 }

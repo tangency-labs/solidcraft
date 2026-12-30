@@ -45836,7 +45836,7 @@ fn eval_feature_kind(
             *target = result;
             Ok(())
         }
-        FeatureKind::MeshReduce { body, triangle_count, percentage, replace_source } => {
+        FeatureKind::MeshReduce { body, triangle_count, percentage, max_deviation, replace_source } => {
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
@@ -45855,7 +45855,7 @@ fn eval_feature_kind(
             if target >= original {
                 return Err(DocError::Invalid(format!("target {target} must be less than the original {original} triangles")));
             }
-            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target).map_err(|error| match error {
+            let explained = |error| match error {
                 // The kernel says only that there is a bad edge: say how many, and where to look (#36617).
                 kernel::KernelError::Invalid(why) if why.contains("inconsistently wound edge") => {
                     match solidcraft_feature_mesh_fit::bad_edges::bad_edges(positions, triangles) {
@@ -45864,14 +45864,42 @@ fn eval_feature_kind(
                     }
                 }
                 other => other.into(),
-            })?;
+            };
+            let reduce = |count| kernel::reduce_mesh_with_cleanup(&source.body, count);
+            let most = max_deviation.as_ref().map(|most| val(vals, most, Kind::Length)).transpose()?;
+            let mut kept_near = String::new();
+            let (result, achieved, removed_degenerate) = match most {
+                None => reduce(target).map_err(explained)?,
+                Some(most) if !(most.is_finite() && most > 0.0) => {
+                    return Err(DocError::Invalid("the largest distance must be greater than 0".into()));
+                }
+                Some(most) => {
+                    let near = crate::mesh_loss::reduce_within((positions, triangles), target, most, reduce).map_err(|refused| match refused {
+                        crate::mesh_loss::Refused::Kernel(error) => explained(error),
+                        crate::mesh_loss::Refused::NoneWithin => DocError::Invalid(format!(
+                            "no mesh with fewer triangles was found within {} mm of the original: allow a larger distance",
+                            show_mm(most)
+                        )),
+                    })?;
+                    if near.limited {
+                        kept_near = format!("to stay within {} mm of the original", show_mm(most));
+                    }
+                    (near.body, near.count, near.removed_degenerate)
+                }
+            };
             if achieved >= original {
                 return Err(DocError::Invalid("mesh reduction could not remove any triangles under its geometric and topology constraints".into()));
             }
             if achieved > target {
-                *warning = Some(format!(
-                    "reduction stopped at {achieved} triangles; requested {target}; geometric or topology constraints prevented further reduction"
-                ));
+                *warning = Some(match kept_near.as_str() {
+                    "" => format!(
+                        "reduction stopped at {achieved} triangles; requested {target}; geometric or topology constraints prevented further reduction"
+                    ),
+                    near => format!("reduction stopped at {achieved} triangles; requested {target}, {near}"),
+                });
+            }
+            if let Some(note) = crate::mesh_loss::volume_note(&source.body, &result) {
+                append_warning(warning, note);
             }
             if removed_degenerate > 0 {
                 let cleanup = format!("mesh reduction removed {removed_degenerate} zero-area triangle(s) from the copy");

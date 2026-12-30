@@ -5252,6 +5252,12 @@ pub enum FeatureKind {
         triangle_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
+        /// The largest distance the reduced mesh may stray from the source (`crate::mesh_loss`,
+        /// `format/pending/mesh-reduce-largest-distance.rs`): it keeps more triangles than asked
+        /// where it must. None in designs from before it, which reduce to the count alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Largest distance")]
+        max_deviation: Option<Expr>,
         /// The reduced mesh takes the source body's place and name, the source left in the timeline
         /// only; otherwise it is a copy beside the source (`format/pending/mesh-replace-source.rs`).
         /// Off in designs from before it.

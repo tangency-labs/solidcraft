@@ -16,7 +16,7 @@ use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult,
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
-    params::{bad, bool_, expr, str_},
+    params::{bad, bool_, expr, expr_problem, str_},
 };
 
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
-        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports actual triangle count and warns when the target cannot be reached."),
+        .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; max_deviation?: length expression, greater than 0 (the largest distance between the reduced mesh and the original, read both ways from points of each: where the count asked for would stray further, more triangles are kept, and refused when no mesh with fewer triangles stays that near; default none); replace_source?: bool (default false); name?: feature name. Creates a separate mesh in the source component, preserving the original; with replace_source it takes the source body's place and name instead (its placement and component stay) and the source stays in the timeline only. Reports the actual triangle count, deviation (mm, with max_deviation) and volume_change_percent (both meshes closed); warns when the target cannot be reached and when the volume changed by more than 1 %."),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -528,10 +528,21 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     if target >= original {
         return Err(bad(cmd, format!("target {target} must be less than the original {original} triangles")));
     }
+    let max_deviation = match p.get("max_deviation") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(expr(p, "max_deviation").ok_or_else(|| bad(cmd, format!("`max_deviation` {}", expr_problem(Some(given)))))?),
+    };
+    if let Some(most) = &max_deviation {
+        check_expr(s, most, Kind::Length, cmd, "max_deviation")?;
+    }
+    let limited = max_deviation.is_some();
+    // The source as it is now: with `replace_source` it leaves the model.
+    let before = source.body.clone();
+    let offset = s.doc.model_body_offset(source).copied();
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
     let replace_source = bool_(p, "replace_source").unwrap_or(false);
-    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.clone().into(), triangle_count, percentage, replace_source });
+    let result = add_feature(s, p, FeatureKind::MeshReduce { body: body.clone().into(), triangle_count, percentage, max_deviation, replace_source });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     let mut result = result?;
@@ -545,16 +556,28 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
             .and_then(Value::as_str)
             .ok_or_else(|| bad(cmd, "reduction did not create a body"))?
     };
-    let achieved = s
-        .model
-        .state()
-        .body(name)
-        .and_then(|b| b.body.triangle_mesh())
-        .map(|(_, t)| t.len())
-        .ok_or_else(|| bad(cmd, "reduction did not create a mesh"))?;
+    let model = s.model.state();
+    let made = &model.body(name).ok_or_else(|| bad(cmd, "reduction did not create a mesh"))?.body;
+    let made_mesh = made.triangle_mesh().ok_or_else(|| bad(cmd, "reduction did not create a mesh"))?;
+    let achieved = made_mesh.1.len();
+    let volume_change = solidcraft_doc::mesh_loss::volume_change(&before, made);
+    let deviation = before.triangle_mesh().filter(|_| limited).and_then(|(positions, triangles)| {
+        // A copy is made where the moved source stands, not in the source's own coordinates.
+        let moved: Vec<cad_values::Vec3> = match offset.filter(|_| !replace_source && !s.doc.body_offsets.contains_key(name)) {
+            Some(offset) => positions.iter().map(|p| solidcraft_doc::apply_point(&offset, *p)).collect(),
+            None => positions.to_vec(),
+        };
+        solidcraft_doc::mesh_loss::Source::new(&moved, triangles).strays(made_mesh)
+    });
     result["original_triangles"] = original.into();
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
+    if let Some(deviation) = deviation {
+        result["deviation"] = json!(deviation);
+    }
+    if let Some(share) = volume_change {
+        result["volume_change_percent"] = json!(share * 100.0);
+    }
     Ok(result)
 }
 

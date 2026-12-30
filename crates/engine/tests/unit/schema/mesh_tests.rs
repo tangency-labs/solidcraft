@@ -187,7 +187,7 @@ fn convert_mesh_replies_with_feature_result() {
 
 #[test]
 fn reduction_schema_and_reply() {
-    assert_keys(input_schema_for::<MeshReduceParams>(), &["body", "name", "participants", "percentage", "replace_source", "triangle_count"]);
+    assert_keys(input_schema_for::<MeshReduceParams>(), &["body", "max_deviation", "name", "participants", "percentage", "replace_source", "triangle_count"]);
     let mut s = crate::tests::mesh_convert::subdivided_box();
     s.param_check = ParamCheck::Warn;
     let reply = s.execute("mesh.reduce", &json!({"body":"Mesh", "triangle_count":1})).unwrap();

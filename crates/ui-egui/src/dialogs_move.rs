@@ -1887,7 +1887,7 @@ fn length(app: &SolveApp, v: f64) -> String {
     clean_length(&app.session.doc, v)
 }
 
-fn clean_length(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
+pub(crate) fn clean_length(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
     crate::length_input::model(doc, (v * 1e6).round() / 1e6 + 0.0)
 }
 

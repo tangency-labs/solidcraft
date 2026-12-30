@@ -16311,7 +16311,13 @@ fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
         );
         add_named(
             &mut doc,
-            FeatureKind::MeshReduce { body: "Copied".into(), triangle_count: None, percentage: Some(90.0), replace_source: keep_mesh },
+            FeatureKind::MeshReduce {
+                body: "Copied".into(),
+                triangle_count: None,
+                percentage: Some(90.0),
+                max_deviation: None,
+                replace_source: keep_mesh,
+            },
         );
         let mut model = Model::new();
         model.evaluate(&doc);

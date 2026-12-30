@@ -1637,6 +1637,14 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *mode = 1;
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    // The largest distance is sent only when one is given.
+    if let Kind::MeshReduce { max_deviation, .. } = &mut d.kind {
+        *max_deviation = "0.2 mm".into();
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"max_deviation":"0.2 mm"}));
+    if let Kind::MeshReduce { max_deviation, .. } = &mut d.kind {
+        *max_deviation = " ".into();
+    }
     // Replace source mesh is sent only when ticked.
     if let Kind::MeshReduce { replace_source, .. } = &mut d.kind {
         *replace_source = true;

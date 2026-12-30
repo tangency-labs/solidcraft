@@ -6927,7 +6927,13 @@ fn reduced_and_converted_cube(triangle_count: usize, tolerance: &str) -> (Docume
     doc.add_feature(FeatureKind::MeshImport { file: "cube.stl".into(), meshes: vec![mesh] }, None).unwrap();
     let reduce = doc
         .add_feature(
-            FeatureKind::MeshReduce { body: "Mesh".into(), triangle_count: Some(triangle_count), percentage: None, replace_source: false },
+            FeatureKind::MeshReduce {
+                body: "Mesh".into(),
+                triangle_count: Some(triangle_count),
+                percentage: None,
+                max_deviation: None,
+                replace_source: false,
+            },
             None,
         )
         .unwrap();

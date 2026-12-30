@@ -3092,13 +3092,19 @@ impl SolveApp {
                         v.get("achieved_triangles").and_then(Value::as_u64),
                     ) {
                         let key = if achieved > target { "ui.mesh_reduce_shortfall" } else { "ui.mesh_reduce_result" };
-                        self.set_status(
-                            solidcraft_ui_text::Locale::for_language(&self.preferences.language).format(
-                                key,
-                                &[("original", &original.to_string()), ("target", &target.to_string()), ("achieved", &achieved.to_string())],
-                            ),
-                            false,
-                        );
+                        let locale = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let mut said = vec![locale.format(
+                            key,
+                            &[("original", &original.to_string()), ("target", &target.to_string()), ("achieved", &achieved.to_string())],
+                        )];
+                        // What it cost in shape (#19309): the distance only where one was set.
+                        if let Some(mm) = v.get("deviation").and_then(Value::as_f64) {
+                            said.push(locale.format("ui.mesh_reduce.deviation", &[("distance", &dialogs_move::clean_length(&self.session.doc, mm))]));
+                        }
+                        if let Some(percent) = v.get("volume_change_percent").and_then(Value::as_f64) {
+                            said.push(locale.format("ui.mesh_reduce.volume_change", &[("percent", &format!("{percent:+.2}"))]));
+                        }
+                        self.set_status(said.join(" "), false);
                     }
                 }
                 // Sections left without a slab are drawn like the others: say so, and why.

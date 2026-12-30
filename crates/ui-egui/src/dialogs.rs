@@ -494,6 +494,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 mode: usize,
                 count: String,
                 percentage: String,
+                /// The largest distance from the source, blank for none.
+                max_deviation: String,
                 /// The reduced mesh takes the source body's place.
                 replace_source: bool,
             },
@@ -1960,7 +1962,7 @@ impl Dialog {
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
-                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
+                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), max_deviation: String::new(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.section_stack" => Dialog::new(
@@ -13389,7 +13391,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.convert", params)
         }
-        Kind::MeshReduce { mode, count, percentage, replace_source } => {
+        Kind::MeshReduce { mode, count, percentage, max_deviation, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
@@ -13408,6 +13410,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 json!({"body": body, "triangle_count": value})
             };
+            // Blank: no limit, the command's default.
+            if !max_deviation.trim().is_empty() {
+                params["max_deviation"] = json!(max_deviation);
+            }
             // `replace_source` only when ticked: off is the command's default, so the call is as before.
             if *replace_source {
                 params["replace_source"] = json!(true);
