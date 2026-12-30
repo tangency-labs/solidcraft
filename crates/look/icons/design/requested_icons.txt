@@ -3,6 +3,8 @@ activate	false
 agent_chat	false
 airfoil	false
 align	false
+amalgam_tag	false
+amalgamate	false
 ambient_occlusion	false
 appearance	false
 arc3	false

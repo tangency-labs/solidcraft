@@ -17,11 +17,13 @@ const PLACE_CONTRACT: TypedContract<AmalgamateParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("solid.amalgam_tag", "Amalgam Tag", crate::checked!("solid.amalgam_tag", amalgam_tag))
+        .icon("amalgam_tag")
         .contract(&TAG_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .enabled(not_in_sketch)
         .params("remove?: body | [body]; add?: body | [body]; new?: body | [body] (at least one body in all, each in one list only); seat?: the tool's origin, a frame as solid.align's from_frame takes one ({sketch, point|curve}, or a joint origin as joint.create takes one: {face | circle | edge | point: [x, y, z]}), on this design (default: the design's origin): makes this design a tool that other designs place with Amalgamate. Where it is placed, the seat goes onto the place (its z on the place's z), the remove bodies are cut from the bodies named for them, then the add bodies are joined into the bodies named for those, and the new bodies come in as a part of their own. Remove and add bodies must be closed solids; no mesh bodies. Changes no geometry. The tag's name is the feature's `name`; a design may hold several tags, each a tool of its own."),
     CommandSpec::new("solid.amalgamate", "Amalgamate", crate::checked!("solid.amalgamate", amalgamate))
+        .icon("amalgamate")
         .contract(&PLACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .enabled(not_in_sketch)
