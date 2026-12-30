@@ -20,19 +20,27 @@
 //!   `b = (n_1 + n_2) / ||n_1 + n_2||`.
 //! - The virtual sharp corner is `V_0 = O_r - (r / c_h) b`, the base apex is
 //!   `P = O_r + ((R - r) / c_h) b`, and the wall rail ends on `Cr` are `U_i = V_i + R n_F`.
-//! - The corner surface is the exact degree-(2, 2) rational Bézier patch with `3 x 3` control
-//!   net:
+//! - The corner surface is the one a ball of radius `r` rolls out while it touches both flanking
+//!   rounds (#42251): an exact rational Bézier patch of degree `(2, 8)`
+//!   (`TightCornerSpec::ball_patch_from_points`), from the arc `U_1 -> U_2` on `Cr` (`v = 0`) to
+//!   the pole `P` (`v = 1`). It bends no tighter than `r` anywhere, so a wall thinner than `r`
+//!   can be offset from it.
+//! - Before #42251 it was the degree-(2, 2) patch with this `3 x 3` control net, which bodies
+//!   saved then still hold, and which still stands in where the ball surface's own net would fail
+//!   the validity check (`TightCornerSpec::patch_from_points`). Its sides and the tangent
+//!   planes along them are the ball surface's, but between them it bends tighter than `r`
+//!   (1.77 mm where `r = 2.5` and `R = 6`):
 //!   - `v = 0` (arc on `Cr` at offset `R` along `n_F`): `[U_1, V_0 + R n_F, U_2]`, weights `[1, c_h, 1]`
 //!   - `v` middle row (on `F`): `[V_1, V_0, V_2]`, weights `[1/sqrt(2), c_h/sqrt(2), 1/sqrt(2)]`
 //!   - `v = 1` (degenerate pole on `F`): `[P, P, P]`, weights `[1, c_h, 1]`
 //!
-//! Properties proved by direct algebra (zero approximation error):
+//! Properties of both, proved by direct algebra (zero approximation error):
 //! 1. Along `v = 0`, the patch lies on the cylinder `Cr` at offset `R` and meets `Cr` with exact
 //!    G1 continuity (`dS/dv` is purely along `-n_F`).
 //! 2. Along `u = 0` and `u = 1`, the seam curves are the exact rational quadratic planar
 //!    quarter-ellipses `[U_i, V_i, P]` (weights `[1, 1/sqrt(2), 1]`), lying identically on the
-//!    flanking `R`-cylinders and meeting them with exact G1 continuity (`dS/du` is purely along
-//!    each cylinder's ruling).
+//!    flanking `R`-cylinders and meeting them with exact G1 continuity (the same tangent planes;
+//!    the old patch's `dS/du` is purely along each cylinder's ruling, the ball surface's is not).
 //! 3. At the pole `v = 1`, the limiting tangent plane is the base plane `F` (exact G1 to `F`),
 //!    with strictly regular non-folding normal throughout `(0, 1) x (0, 1)`.
 //! 4. At `R = r`, `P = O_r` and the patch coincides identically with the exact corner sphere of
@@ -41,8 +49,8 @@
 //! A chamfer of distance `R` along the same chain (#12127) is the round's chord: its section is
 //! the straight segment between the round's two feet, so its rails are the round's. Past `r`
 //! its rail on the base is the walls' offset by `R`, which comes to the sharp corner `P`, and
-//! its rail on `Cr` stays the arc at depth `R`. Its corner is the chord surface of the patch
-//! above, ruled from that arc straight to `P` (`TightCornerSpec::chord_patch_for_rails`): an
+//! its rail on `Cr` stays the arc at depth `R`. Its corner is the chord surface of these
+//! patches, ruled from that arc straight to `P` (`TightCornerSpec::chord_patch_for_rails`): an
 //! exact oblique cone, apex `P`, degree `(2, 1)`, rows `[U_1, V_0 + R n_F, U_2]` and `[P, P, P]`,
 //! both weighted `[1, c_h, 1]`. Its seams `U_i -> P` are straight and lie on the flanking chamfer
 //! planes, which are its tangent planes there (G1), with linear UV trims on both. At `R = r` it
@@ -349,7 +357,7 @@ fn edge_tangent_leaving(
 
 /// Strict dihedral convexity of a manifold edge bounding solid material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EdgeConvexity {
+pub(crate) enum EdgeConvexity {
     /// Material wedge spans more than a half turn (e.g. pocket floor).
     Concave,
     /// Material wedge spans less than a half turn (e.g. box top perimeter).
@@ -359,7 +367,7 @@ enum EdgeConvexity {
 /// Read-only convexity classification on `edge_id` at its midpoint: returns `Some(Concave)`
 /// or `Some(Convex)` for a manifold edge bounding solid material with a non-tangent dihedral
 /// angle, or `None` for a sheet/wire/tangent edge, without modifying `target`.
-fn edge_convexity_readonly(
+pub(crate) fn edge_convexity_readonly(
     k: &Kernel,
     target: &Brep,
     edge_id: EdgeId,
@@ -1224,7 +1232,8 @@ pub fn place_tight_corner_vertices(
 
 /// Stage 10 hook: builds the corner's [`FilletGeomParts`] directly from the four actual target
 /// support faces (`base`, `cylinder`, `walls`) and stores them into `bridge_solver`'s first
-/// fillet geometry. A round's corner is the exact `3 x 3` rational biquadratic, carrying
+/// fillet geometry. A round's corner is the ball's own surface
+/// ([`TightCornerSpec::ball_patch_from_points`]), carrying
 /// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`] (bound `0`); a
 /// cylindrical-wall fan is rational degree `(2, 10)`, with the same corner definition. A
 /// chamfer's (`bridge.chord`, #12127) is the exact rational degree-`(2, 1)` cone of
@@ -1465,6 +1474,7 @@ pub fn build_bridge_join_edge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
     use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     use crate::surface::surf_of_revolution::SurfOfRevolution;
     use core::f64::consts::PI;
@@ -1977,6 +1987,235 @@ mod tests {
         }
     }
 
+    /// The ball's surface in a corner, `u` along the arc and `v` from the arc to the apex.
+    fn ball_patch(spec: &TightCornerSpec) -> BSplineSurface {
+        let (sharp, apex) = (spec.sharp_corner().unwrap(), spec.base_apex().unwrap());
+        spec.ball_patch_from_points(false, sharp, apex)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The ball's surface and the patch bodies saved before #42251 hold: what is said of both. The
+    /// flag: whether its `u` lines meet the seams along the flanking rounds' rulings, which only
+    /// the old patch's do. A ball's section meets them at an angle, in the same tangent plane.
+    fn both_patches(spec: &TightCornerSpec) -> [(Surface, bool); 2] {
+        [
+            (Surface::from(ball_patch(spec)), false),
+            (Surface::from(spec.patch().unwrap()), true),
+        ]
+    }
+
+    /// #42251: the corner is the surface of a ball of radius `r` whose centre runs `R - r` from
+    /// both flanking rounds' axes, so every point `(u, v)` lies `r` from the centre at the seams'
+    /// own station `v`, along the surface's normal there; it bends no tighter than `r` (the old
+    /// patch bends to 1.77 where `r = 2.5` and `R = 6`), whatever the wedge's angle, and in the
+    /// plane, the size or the place it is built.
+    #[test]
+    fn the_corner_is_the_rolling_balls_surface() {
+        let k = Kernel::default();
+        let mut specs = Vec::new();
+        for &(deg, r, big_r) in &[
+            (90.0, 2.5, 6.0),
+            (90.0, 2.0, 5.0),
+            (90.0, 2.5, 2.6),
+            (90.0, 0.5, 9.0),
+            (10.0, 2.0, 6.0),
+            (60.0, 1.5, 5.0),
+            (120.0, 3.0, 7.0),
+            (165.0, 1.0, 4.0),
+            (174.0, 1.0, 4.0),
+        ] {
+            for scale in [1.0, 1000.0, 0.01] {
+                specs.push(make_spec_angle(deg * PI / 180.0, r * scale, big_r * scale));
+            }
+        }
+        // turned, away from the origin
+        let n_f = Vec3::new(2.0, -1.0, 2.0) * (1.0 / 3.0);
+        let (e0, e1) = (
+            Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5.0_f64.sqrt()),
+            n_f.cross(Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5.0_f64.sqrt())),
+        );
+        specs.push(
+            TightCornerSpec::new(Point3::new(310.0, -170.0, 95.0), n_f, [e0, e1], 2.5, 6.0)
+                .unwrap(),
+        );
+        for spec in specs {
+            let (r, big_r) = (spec.corner_radius, spec.round_radius);
+            let size = 1e-12 * (big_r + spec.axis_origin.max_dimension());
+            let apex = spec.base_apex().unwrap();
+            let patch = Surface::from(ball_patch(&spec));
+            for iv in 0..=16 {
+                let v = f64::from(iv) / 16.0;
+                // the seams' station: `cos`, `sin` over the weights `[1, 1 / sqrt 2, 1]`
+                let mid = 2.0_f64.sqrt() * v * (1.0 - v);
+                let w = (1.0 - v) * (1.0 - v) + mid + v * v;
+                let (c, s) = (((1.0 - v) * (1.0 - v) + mid) / w, (v * v + mid) / w);
+                let centre = spec.axis_origin
+                    + (apex - spec.axis_origin) * (1.0 - c)
+                    + spec.base_normal * (big_r - (big_r - r) * s);
+                for iu in 0..=16 {
+                    let u = f64::from(iu) / 16.0;
+                    let at = patch
+                        .evaluate(&k, Point2::new(u, v), 2, 2, EvaluateFlags::default())
+                        .unwrap();
+                    let out = at[0][0] - centre;
+                    assert!(
+                        (out.length() - r).abs() < size,
+                        "{spec:?} u {u} v {v}: {} from the centre",
+                        out.length()
+                    );
+                    if iv == 16 {
+                        continue;
+                    }
+                    let (su, sv) = (at[1][0], at[0][1]);
+                    let n = su.cross(sv).unitize().unwrap();
+                    assert!(n.cross(out).length() < 1e-9 * r, "{spec:?} u {u} v {v}");
+                    // the principal curvatures, the roots of `x^2 - 2 mean x + gauss`
+                    let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                    let (l, m, q) = (at[2][0].dot(n), at[1][1].dot(n), at[0][2].dot(n));
+                    let det = e * g - f * f;
+                    let mean = (e * q - 2.0 * f * m + g * l) / (2.0 * det);
+                    let gauss = (l * q - m * m) / det;
+                    let most = mean.abs() + (mean * mean - gauss).max(0.0).sqrt();
+                    assert!(
+                        most * r < 1.0 + 1e-6,
+                        "{spec:?} u {u} v {v}: bends to {}",
+                        1.0 / most
+                    );
+                }
+            }
+        }
+    }
+
+    /// #42251: a wall's offset of the corner is the surface of the ball with the radius less (or
+    /// more) the wall, in the face's own parameters, whichever way round the patch lies: every
+    /// point moves by the distance along the normal there. A wall as thick as the ball's radius,
+    /// the old patch and a net a little off the ball's surface are left to the face's own offset.
+    #[test]
+    fn the_corner_offsets_to_a_smaller_or_larger_balls_surface() {
+        use crate::blend::blend_corner::tight_spec::offset_ball_patch;
+        use crate::nurbs::b_spline_curve::p1::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        let k = Kernel::default();
+        let mut specs = vec![
+            make_spec_angle(0.5 * PI, 2.5, 6.0),
+            make_spec_angle(PI / 9.0, 2.0, 2.5),
+            make_spec_angle(5.0 * PI / 6.0, 1.0, 4.0),
+            make_spec_angle(168.0 * PI / 180.0, 1.0, 4.0),
+        ];
+        let e0 = Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5.0_f64.sqrt());
+        let n_f = Vec3::new(2.0, -1.0, 2.0) * (1.0 / 3.0);
+        specs.push(
+            TightCornerSpec::new(
+                Point3::new(3100.0, -1700.0, 950.0),
+                n_f,
+                [e0, n_f.cross(e0)],
+                2.5,
+                6.0,
+            )
+            .unwrap(),
+        );
+        for spec in specs {
+            let r = spec.corner_radius;
+            for turn in 0..8 {
+                let mut face = Surface::from(ball_patch(&spec));
+                if turn & 1 != 0 {
+                    face.swap_uv(&k).unwrap();
+                }
+                if turn & 2 != 0 {
+                    face.reverse(&k, SurfParamType::U).unwrap();
+                }
+                if turn & 4 != 0 {
+                    face.reverse(&k, SurfParamType::V).unwrap();
+                }
+                // which way the ball lies: the arc's middle, `v = 0`, whatever the turn
+                let on = |uv: Point2| {
+                    let p = face.evaluate_point(&k, uv).unwrap();
+                    let n = face
+                        .evaluate_normal(&k, uv, Side::Left, Side::Left)
+                        .unwrap();
+                    (p, n.unitize().unwrap())
+                };
+                let (p, n) = on(Point2::new(0.5, 0.5));
+                let centre_side = n.dot(spec.base_apex().unwrap() - p + spec.base_normal * r);
+                let towards = if centre_side > 0.0 { 1.0 } else { -1.0 };
+                for d in [-3.0 * r, -0.4 * r, 0.4 * r, 0.8 * r, 0.99 * r] {
+                    let made = face
+                        .create_offset_surface(&k, towards * d, 1e-6)
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        matches!(made.kind(), SurfaceKind::BSpline(_)),
+                        "turn {turn} d {d}: {:?}",
+                        made.kind()
+                    );
+                    for iu in 1..8 {
+                        for iv in 1..8 {
+                            let uv = Point2::new(f64::from(iu) / 8.0, f64::from(iv) / 8.0);
+                            let (p, n) = on(uv);
+                            let q = made.evaluate_point(&k, uv).unwrap();
+                            let off = q.distance(p + n * (towards * d));
+                            assert!(off < 1e-10, "{spec:?} turn {turn} d {d} {uv:?}: {off}");
+                        }
+                    }
+                }
+                let SurfaceKind::BSpline(net) = face.kind() else {
+                    panic!("a B-spline");
+                };
+                for d in [r, 1.5 * r] {
+                    assert!(offset_ball_patch(net, towards * d, 1e-6).unwrap().is_none());
+                }
+            }
+        }
+        let spec = make_spec_angle(0.5 * PI, 2.5, 6.0);
+        let old = spec.patch().unwrap();
+        assert!(offset_ball_patch(&old, 0.5, 1e-6).unwrap().is_none());
+        // off the ball by a micrometre: a corner of another base height
+        let (sharp, apex) = (spec.sharp_corner().unwrap(), spec.base_apex().unwrap());
+        let near = spec
+            .ball_patch_from_points(false, sharp, apex + spec.base_normal * 1e-3)
+            .unwrap()
+            .unwrap();
+        assert!(offset_ball_patch(&near, 0.5, 1e-6).unwrap().is_none());
+        // far away too, where only the rounding of the coordinates is allowed for: the corner a
+        // million away still is the ball's, and is not with one inner point 5e-5 off
+        let mut far = spec;
+        far.axis_origin = Point3::new(1e6, 0.0, 0.0);
+        let net = ball_patch(&far);
+        assert!(offset_ball_patch(&net, 0.5, 1e-6).unwrap().is_some());
+        let form = net.gw_nurb().unwrap();
+        let (mut points, mut weights) = (Vec::new(), Vec::new());
+        for (i, c) in form.rows().flatten().enumerate() {
+            let nudge = if i == 13 { 5e-5 } else { 0.0 };
+            points.push(Point3::new(c.x / c.w, c.y / c.w, c.z / c.w + nudge));
+            weights.push(c.w);
+        }
+        let knots = [0.0, 1.0];
+        let nudged = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 8,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[9, 9],
+            u_knots: &knots,
+            v_knots: &knots,
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(offset_ball_patch(&nudged, 0.5, 1e-6).unwrap().is_none());
+        // walls two degrees from parallel: no net holds the ball's weights, the old patch's it does
+        let narrow = make_spec_angle(178.0 * PI / 180.0, 1.0, 4.0);
+        let (sharp, apex) = (narrow.sharp_corner().unwrap(), narrow.base_apex().unwrap());
+        assert!(narrow
+            .ball_patch_from_points(false, sharp, apex)
+            .unwrap()
+            .is_none());
+        assert!(narrow.patch_from_points(false, sharp, apex).is_ok());
+    }
+
     #[test]
     fn right_angle_17346_points_and_exact_continuity() {
         let k = Kernel::default();
@@ -2009,65 +2248,67 @@ mod tests {
         assert!(u0.distance(Point3::new(28.0, 10.0, 15.0)) < 1e-13);
         assert!(u1.distance(Point3::new(30.0, 8.0, 15.0)) < 1e-13);
 
-        let patch = Surface::from(spec.patch().unwrap());
-
-        // 1. Top arc (v = 0) lies on cylinder Cr at z = 15 and meets Cr with exact G1.
-        for iu in 0..=20 {
-            let u = f64::from(iu) / 20.0;
-            let eval = patch
-                .evaluate(&k, Point2::new(u, 0.0), 1, 1, EvaluateFlags::default())
-                .unwrap();
-            let p = eval[0][0];
-            assert!((p.z - 15.0).abs() < 1e-13);
-            let radial = Vec3::new(p.x - 28.0, p.y - 8.0, 0.0);
-            assert!((radial.length() - 2.0).abs() < 1e-13);
-            let dv = eval[0][1].unitize().unwrap();
-            assert!((dv.dot(Vec3::new(0.0, 0.0, -1.0)) - 1.0).abs() < 1e-13);
-        }
-
-        // 2. Both side seams (u = 0, u = 1) lie on flanking R-cylinders and match seam_curve
-        //    identically with exact G1 (du strictly along cylinder ruling!).
-        let cyl_axes = [
-            (Point3::new(28.0, 5.0, 15.0), Vec3::new(-1.0, 0.0, 0.0)),
-            (Point3::new(25.0, 8.0, 15.0), Vec3::new(0.0, -1.0, 0.0)),
-        ];
-        for (side, (u_const, (c_orig, c_dir))) in [(0.0, cyl_axes[0]), (1.0, cyl_axes[1])]
-            .into_iter()
-            .enumerate()
-        {
-            let seam = Curve::from(spec.seam_curve(side, true).unwrap());
-            for iv in 0..=20 {
-                let v = f64::from(iv) / 20.0;
+        for (patch, along_ruling) in both_patches(&spec) {
+            // 1. Top arc (v = 0) lies on cylinder Cr at z = 15 and meets Cr with exact G1.
+            for iu in 0..=20 {
+                let u = f64::from(iu) / 20.0;
                 let eval = patch
-                    .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
+                    .evaluate(&k, Point2::new(u, 0.0), 1, 1, EvaluateFlags::default())
                     .unwrap();
                 let p = eval[0][0];
-                let q = seam.evaluate_point(&k, v).unwrap();
-                assert!(p.distance(q) < 1e-13, "side {side} v={v}: p={p:?} q={q:?}");
+                assert!((p.z - 15.0).abs() < 1e-13);
+                let radial = Vec3::new(p.x - 28.0, p.y - 8.0, 0.0);
+                assert!((radial.length() - 2.0).abs() < 1e-13);
+                let dv = eval[0][1].unitize().unwrap();
+                assert!((dv.dot(Vec3::new(0.0, 0.0, -1.0)) - 1.0).abs() < 1e-13);
+            }
 
-                // Distance to flanking R-cylinder axis is identically R = 5.
-                let off = p - c_orig;
-                let perp = off - c_dir * off.dot(c_dir);
-                assert!((perp.length() - 5.0).abs() < 1e-13);
+            // 2. Both side seams (u = 0, u = 1) lie on flanking R-cylinders and match seam_curve
+            //    identically with exact G1 (the normal is the cylinder's).
+            let cyl_axes = [
+                (Point3::new(28.0, 5.0, 15.0), Vec3::new(-1.0, 0.0, 0.0)),
+                (Point3::new(25.0, 8.0, 15.0), Vec3::new(0.0, -1.0, 0.0)),
+            ];
+            for (side, (u_const, (c_orig, c_dir))) in [(0.0, cyl_axes[0]), (1.0, cyl_axes[1])]
+                .into_iter()
+                .enumerate()
+            {
+                let seam = Curve::from(spec.seam_curve(side, true).unwrap());
+                for iv in 0..=20 {
+                    let v = f64::from(iv) / 20.0;
+                    let eval = patch
+                        .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
+                        .unwrap();
+                    let p = eval[0][0];
+                    let q = seam.evaluate_point(&k, v).unwrap();
+                    assert!(p.distance(q) < 1e-13, "side {side} v={v}: p={p:?} q={q:?}");
 
-                // Exact G1: for v < 1, du is parallel to cylinder ruling c_dir.
-                if iv < 20 {
-                    let du = eval[1][0].unitize().unwrap();
-                    assert!(du.cross(c_dir).length() < 1e-13);
+                    // Distance to flanking R-cylinder axis is identically R = 5.
+                    let off = p - c_orig;
+                    let perp = off - c_dir * off.dot(c_dir);
+                    assert!((perp.length() - 5.0).abs() < 1e-13);
+
+                    // Exact G1: for v < 1, the normal is the cylinder's there.
+                    if iv < 20 {
+                        let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                        assert!(normal.cross(perp).length() < 5.0 * 1e-13);
+                        let du = eval[1][0].unitize().unwrap();
+                        assert!(!along_ruling || du.cross(c_dir).length() < 1e-13);
+                    }
                 }
             }
-        }
 
-        // 3. Pole v = 1 collapses to floor apex P and dv is purely horizontal (G1 to floor F).
-        let p_apex = spec.base_apex().unwrap();
-        for iu in 0..=10 {
-            let u = f64::from(iu) / 10.0;
-            let eval = patch
-                .evaluate(&k, Point2::new(u, 1.0), 1, 1, EvaluateFlags::default())
-                .unwrap();
-            assert!(eval[0][0].distance(p_apex) < 1e-13);
-            let dv = eval[0][1].unitize().unwrap();
-            assert!(dv.z.abs() < 1e-13);
+            // 3. Pole v = 1 collapses to floor apex P and dv is purely horizontal (G1 to floor F).
+            let p_apex = spec.base_apex().unwrap();
+            for iu in 0..=10 {
+                let u = f64::from(iu) / 10.0;
+                let eval = patch
+                    .evaluate(&k, Point2::new(u, 1.0), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                assert!(eval[0][0].distance(p_apex) < 1e-13);
+                let dv = eval[0][1].unitize().unwrap();
+                assert!(dv.z.abs() < 1e-13);
+            }
         }
     }
 
@@ -2082,48 +2323,56 @@ mod tests {
             (165.0, 1.0, 4.0),
         ] {
             let spec = make_spec_angle(deg * PI / 180.0, r, big_r);
-            let patch = Surface::from(spec.patch().unwrap());
-            let [v0, v1] = spec.wall_contacts();
-            let [t0, t1] = spec.flanking_wall_tangents().unwrap();
-            let p_apex = spec.base_apex().unwrap();
+            for (patch, along_ruling) in both_patches(&spec) {
+                let [v0, v1] = spec.wall_contacts();
+                let [t0, t1] = spec.flanking_wall_tangents().unwrap();
+                let p_apex = spec.base_apex().unwrap();
 
-            // Check floor apex distance to both walls is R.
-            assert!(((p_apex - v0).dot(spec.wall_normals[0]) - big_r).abs() < 1e-12);
-            assert!(((p_apex - v1).dot(spec.wall_normals[1]) - big_r).abs() < 1e-12);
+                // Check floor apex distance to both walls is R.
+                assert!(((p_apex - v0).dot(spec.wall_normals[0]) - big_r).abs() < 1e-12);
+                assert!(((p_apex - v1).dot(spec.wall_normals[1]) - big_r).abs() < 1e-12);
 
-            // Check interior normals are non-zero and consistent (never fold).
-            let mut ref_sign = None;
-            for iu in 1..10 {
-                let u = f64::from(iu) / 10.0;
-                for iv in 1..10 {
-                    let v = f64::from(iv) / 10.0;
-                    let eval = patch
-                        .evaluate(&k, Point2::new(u, v), 1, 1, EvaluateFlags::default())
-                        .unwrap();
-                    let n = eval[1][0].cross(eval[0][1]);
-                    assert!(
-                        n.length() > 1e-8,
-                        "degenerate normal at deg={deg}, u={u}, v={v}"
-                    );
-                    let s = n.dot(spec.base_normal).signum();
-                    assert_ne!(s, 0.0);
-                    if let Some(rs) = ref_sign {
-                        assert_eq!(s, rs, "normal flipped at deg={deg}, u={u}, v={v}");
-                    } else {
-                        ref_sign = Some(s);
+                // Check interior normals are non-zero and consistent (never fold).
+                let mut ref_sign = None;
+                for iu in 1..10 {
+                    let u = f64::from(iu) / 10.0;
+                    for iv in 1..10 {
+                        let v = f64::from(iv) / 10.0;
+                        let eval = patch
+                            .evaluate(&k, Point2::new(u, v), 1, 1, EvaluateFlags::default())
+                            .unwrap();
+                        let n = eval[1][0].cross(eval[0][1]);
+                        assert!(
+                            n.length() > 1e-8,
+                            "degenerate normal at deg={deg}, u={u}, v={v}"
+                        );
+                        let s = n.dot(spec.base_normal).signum();
+                        assert_ne!(s, 0.0);
+                        if let Some(rs) = ref_sign {
+                            assert_eq!(s, rs, "normal flipped at deg={deg}, u={u}, v={v}");
+                        } else {
+                            ref_sign = Some(s);
+                        }
                     }
                 }
-            }
 
-            // Check exact G1 along both side seams.
-            for (u_const, t_wall) in [(0.0, t0), (1.0, t1)] {
-                for iv in 0..10 {
-                    let v = f64::from(iv) / 10.0;
-                    let eval = patch
-                        .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
-                        .unwrap();
-                    let du = eval[1][0].unitize().unwrap();
-                    assert!(du.cross(t_wall).length() < 1e-12);
+                // Check exact G1 along both side seams: the normal is the flanking round's, whose
+                // axis runs along the wall through a point `R` over the base and `R` from it.
+                let centre = p_apex + spec.base_normal * big_r;
+                for (u_const, t_wall) in [(0.0, t0), (1.0, t1)] {
+                    for iv in 0..10 {
+                        let v = f64::from(iv) / 10.0;
+                        let eval = patch
+                            .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
+                            .unwrap();
+                        let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                        let off = eval[0][0] - centre;
+                        let radial = off - t_wall * off.dot(t_wall);
+                        assert!((radial.length() - big_r).abs() < 1e-12);
+                        assert!(normal.cross(radial).length() < big_r * 1e-12);
+                        let du = eval[1][0].unitize().unwrap();
+                        assert!(!along_ruling || du.cross(t_wall).length() < 1e-12);
+                    }
                 }
             }
         }
@@ -2136,13 +2385,14 @@ mod tests {
         let centre = spec.axis_origin + spec.base_normal * 3.0;
         assert!(spec.base_apex().unwrap().distance(spec.axis_origin) < 1e-13);
 
-        let patch = Surface::from(spec.patch().unwrap());
-        for iu in 0..=10 {
-            let u = f64::from(iu) / 10.0;
-            for iv in 0..=10 {
-                let v = f64::from(iv) / 10.0;
-                let p = patch.evaluate_point(&k, Point2::new(u, v)).unwrap();
-                assert!((p.distance(centre) - 3.0).abs() < 1e-13);
+        for (patch, _) in both_patches(&spec) {
+            for iu in 0..=10 {
+                let u = f64::from(iu) / 10.0;
+                for iv in 0..=10 {
+                    let v = f64::from(iv) / 10.0;
+                    let p = patch.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                    assert!((p.distance(centre) - 3.0).abs() < 1e-13);
+                }
             }
         }
     }
@@ -2201,9 +2451,9 @@ mod tests {
     }
 
     #[test]
-    fn closed_form_volume_matches_numerical_integration_and_issue_17346() {
+    fn the_old_patchs_closed_form_volume_matches_numerical_integration() {
         let k = Kernel::default();
-        // Verify #17346 exact total volume: 14204.941040741446 mm^3.
+        // The volume #17346's part had with this patch (before #42251): 14204.941040741446 mm^3.
         let spec = make_spec_angle(0.5 * PI, 2.0, 5.0);
         let two_corners = 2.0 * spec.corner_volume_delta().unwrap();
         let straight = 20.0 * (1.0 - 0.25 * PI) * 25.0;
@@ -2354,6 +2604,28 @@ mod tests {
         assert_eq!(moved_pb.bound(), 0.0);
         assert_eq!(moved_pb.recertify(&k).unwrap(), 0.0);
 
+        // A body saved before #42251 holds the biquadratic patch: it is read as it was, and moves.
+        let CornerRecord::TightCorner(ref now) = rec else {
+            panic!("expected TightCorner record");
+        };
+        let mut before = now.clone();
+        let old = Surface::from(spec.patch_for_rails(true).unwrap());
+        before.net = {
+            let mut held = old;
+            held.set_corner_definition(corner_def.clone());
+            let CornerRecord::TightCorner(r) = corner_to_record(&k, &held).unwrap() else {
+                panic!("expected TightCorner record");
+            };
+            r.net
+        };
+        assert_ne!(before.net, now.net);
+        let before = CornerRecord::TightCorner(before);
+        let mut read = corner_rebuild(&k, &before).unwrap();
+        assert_eq!(corner_to_record(&k, &read).unwrap(), before);
+        read.transform(&k, &frame, Some(Vec3::new(2.5, 2.5, 2.5)))
+            .unwrap();
+        assert_eq!(read.procedural_blend().unwrap().recertify(&k).unwrap(), 0.0);
+
         // SwapUV keeps recertification passing.
         let mut swapped = surf.copy(&k).unwrap();
         swapped.swap_uv(&k).unwrap();
@@ -2436,25 +2708,26 @@ mod tests {
         assert!(u0.distance(Point3::new(38.0, 20.0, 15.0)) < 1e-13);
         assert!(u1.distance(Point3::new(40.0, 18.0, 15.0)) < 1e-13);
 
-        let patch = Surface::from(spec.patch().unwrap());
-        // v = 0 arc sits on cylinder at z = 15 with dv pointing along +z (-base_normal).
-        for iu in 0..=10 {
-            let u = f64::from(iu) / 10.0;
-            let eval = patch
-                .evaluate(&k, Point2::new(u, 0.0), 1, 1, EvaluateFlags::default())
-                .unwrap();
-            assert!((eval[0][0].z - 15.0).abs() < 1e-13);
-            let dv = eval[0][1].unitize().unwrap();
-            assert!((dv.dot(Vec3::new(0.0, 0.0, 1.0)) - 1.0).abs() < 1e-13);
-        }
-        // v = 1 pole collapses to (35, 15, 20) tangent to top plane z = 20.
-        for iu in 0..=10 {
-            let u = f64::from(iu) / 10.0;
-            let eval = patch
-                .evaluate(&k, Point2::new(u, 1.0), 1, 1, EvaluateFlags::default())
-                .unwrap();
-            assert!(eval[0][0].distance(Point3::new(35.0, 15.0, 20.0)) < 1e-13);
-            assert!(eval[0][1].unitize().unwrap().z.abs() < 1e-13);
+        for (patch, _) in both_patches(&spec) {
+            // v = 0 arc sits on cylinder at z = 15 with dv pointing along +z (-base_normal).
+            for iu in 0..=10 {
+                let u = f64::from(iu) / 10.0;
+                let eval = patch
+                    .evaluate(&k, Point2::new(u, 0.0), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                assert!((eval[0][0].z - 15.0).abs() < 1e-13);
+                let dv = eval[0][1].unitize().unwrap();
+                assert!((dv.dot(Vec3::new(0.0, 0.0, 1.0)) - 1.0).abs() < 1e-13);
+            }
+            // v = 1 pole collapses to (35, 15, 20) tangent to top plane z = 20.
+            for iu in 0..=10 {
+                let u = f64::from(iu) / 10.0;
+                let eval = patch
+                    .evaluate(&k, Point2::new(u, 1.0), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                assert!(eval[0][0].distance(Point3::new(35.0, 15.0, 20.0)) < 1e-13);
+                assert!(eval[0][1].unitize().unwrap().z.abs() < 1e-13);
+            }
         }
     }
 }

@@ -91,7 +91,7 @@ use crate::blend::fillet_overflow::{
     make_extension_face, plane_of, shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension,
     Rail,
 };
-use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -787,6 +787,50 @@ fn meets_across_at_rail(
     }
     let [a, b] = normals;
     Ok(a.cross(b).length() > tangency_tol)
+}
+
+/// Whether the round `s` of `sheet` (its boundary edges `edges`) rolls along the cylinder or cone
+/// that target face `f` lies on, with a rail that may run past the face's end: a boundary edge of
+/// `s` lies on that wall continued, within `tol`, and the two touch there, their normals at the
+/// edge's middle within `tangency_tol` (radians), at every such edge. For a round rolled by one ball
+/// ([`FilletSession::rolled_by_one_ball`], which the caller asks) each section is then an arc of
+/// that ball, which touches the wall at one point, on the rail, so the round has no crossing with
+/// the wall. `false` for a wall of another kind.
+fn rolls_along_wall_past_its_end(
+    k: &Kernel,
+    sheet: &Brep,
+    s: FaceId,
+    edges: &[EdgeId],
+    target: &Brep,
+    f: FaceId,
+    tangency_tol: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(wall @ ContinuedWall::Cone { .. }) = ContinuedWall::of(k, target, f)? else {
+        return Ok(false);
+    };
+    let surface =
+        face::p2::surface(sheet, s)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let domain = face::p2::uv_domain(sheet, s)?;
+    let mut touches = false;
+    for &e in edges {
+        if !edge::is_lamina(sheet, e)? || !edge_on_continued_wall(k, sheet, e, &wall, tol)? {
+            continue;
+        }
+        let curve = edge_curve(k, sheet, e)?;
+        let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        let Some(normal) = wall.outward_normal(p).filter(|_| dropped.success) else {
+            return Ok(false);
+        };
+        let round = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
+        if round.cross(normal).length() > tangency_tol {
+            return Ok(false);
+        }
+        touches = true;
+    }
+    Ok(touches)
 }
 
 /// Whether the crease piece `crease` never enters sheet face `s`: the face's classification of it
@@ -2243,6 +2287,42 @@ pub(super) fn curve_plane_crossing(
     Ok(best.map(|(_, p)| p))
 }
 
+/// Every point where `curve` meets the plane through `origin` square to the unit `normal` on its
+/// interval `ivl`; of a stretch in the plane, its two ends.
+///
+/// # Errors
+/// Those of the plane's domain, the intersection and the evaluations.
+pub(super) fn curve_plane_crossings(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &crate::geom::extent1d::Extent1d,
+    origin: Point3,
+    normal: Vec3,
+    tol: f64,
+) -> Result<Vec<Point3>> {
+    let plane = Surface::from(Plane::from_normal(origin, normal));
+    let domain = plane.natural_uv_domain_with_nurb(k)?;
+    let solutions = plane.global_curve_intersect(
+        k,
+        [
+            CapSectionOperand::Curve(*ivl),
+            CapSectionOperand::Plane(domain),
+        ],
+        &domain,
+        curve,
+        ivl,
+        tol,
+    )?;
+    let mut met = Vec::new();
+    for sol in solutions.as_slice() {
+        met.push(curve.evaluate_point(k, sol.start.param(0)?)?);
+        if sol.solution_type == SolutionType::RangeOfValues {
+            met.push(curve.evaluate_point(k, sol.end.param(0)?)?);
+        }
+    }
+    Ok(met)
+}
+
 /// Whether edge `e` of `sheet` lies along face `f` of `target`: on its surface within `on_tol`
 /// ([`edge_on_surface`]), and not only because it is short.
 ///
@@ -3671,6 +3751,23 @@ impl FilletSession<'_> {
         trimmed
     }
 
+    /// Whether the round of `solver` is rolled by one ball: circular sections of one radius on both
+    /// faces, the same all along. A round of changing or two radii, a curvature-continuous or conic
+    /// one and a chamfer are not.
+    fn rolled_by_one_ball(&self, solver: Option<&FilletObject>) -> Result<bool> {
+        let Some(&FilletObject::Solver(id)) = solver else {
+            return Ok(false);
+        };
+        let solver = self.objects.solver(id)?;
+        let circular = solver.base().fillet_surface_generator().is_some_and(|g| {
+            g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
+        Ok(circular
+            && solver
+                .constant_offsets()?
+                .is_some_and(|[a, b]| a.abs() == b.abs()))
+    }
+
     /// The two creases that touch at the seam of a closed strip end on different
     /// parameter sides. Cut it at an interior section first so the following
     /// face splits retain both arcs of the closed contact rail at the seam.
@@ -4061,6 +4158,30 @@ impl FilletSession<'_> {
                     && !is_obstacle
                     && (bx.are_disjoint(&sheet_box, on_tol)
                         || (held.contains(&f) && !held_across.contains(&f)))
+                {
+                    continue;
+                }
+                // Not the fork's (#42128): a round whose rail runs past the end of the round wall
+                // it rolls on still only touches that wall, so it has no crease there. The rail
+                // is not on the face's own surface, which ends with the wall, so the face is not
+                // among the `held` ones; the search for creases then follows the touch line again
+                // from each of its start points, hundreds of times, to drop it each time.
+                if !continues
+                    && !is_obstacle
+                    && round_of.contains_key(&s)
+                    && rolled_on.contains(&f)
+                    && !supports.contains(&f)
+                    && self.rolled_by_one_ball(round_of.get(&s).and_then(|&i| solvers.get(i)))?
+                    && rolls_along_wall_past_its_end(
+                        k,
+                        &sheet,
+                        s,
+                        &sheet_edges,
+                        self.objects.target,
+                        f,
+                        face_tangency,
+                        tol,
+                    )?
                 {
                     continue;
                 }
