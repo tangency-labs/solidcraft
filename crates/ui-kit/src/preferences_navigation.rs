@@ -11,8 +11,8 @@ pub fn settings_mouse_mapping(ui: &mut Ui, bindings: &[(Vec<String>, String)], m
     let legend = |ui: &mut Ui| {
         // Registry identities only: this legend omits the opt-in table headers.
         // The key caps don't wrap or elide: their column keeps room for the longest row.
-        let columns =
-            [super::Column::new("input", 1.5).flex().min_content_width(binding_widths(ui, bindings).0), super::Column::new("action", 1.0).flex()];
+        let [input, action] = [("input", 1.5), ("action", 1.0)].map(|(id, weight)| super::Column::new(id, weight).flex());
+        let columns = [input.min_content_width(binding_widths(ui, bindings).0), action];
         super::table_fitted(ui, "mouse_mapping", &columns, "", |ui, table| {
             for (index, (keys, action)) in bindings.iter().enumerate() {
                 let chord = keys.join(" + ");
