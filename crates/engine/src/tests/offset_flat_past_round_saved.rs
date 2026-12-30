@@ -22,6 +22,32 @@ fn a_flat_moved_past_a_round_by_0_71_0_is_kept_and_said() {
     assert!(matches!(errors.as_slice(), [one] if one.contains("add the round again")), "{errors:?}");
 }
 
+/// `flat-beside-round-offset-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a cylinder of radius 20
+/// and height 20 with its top edge rounded 3, cut in half through its axis, and the flat side moved out
+/// 2 mm by Offset Face. 0.69.0 refused the move, as the round's row of poles ends on the flat, and saved
+/// the half as it was.
+///
+/// By hand: a disc of radius `q` has `q² (pi - acos(x / q)) + x sqrt(q² - x²)` on the near side of a cut
+/// `x` past its centre. Up to 17 mm `q` is 20, and over that `17 + sqrt(9 - u²)` for `u` from 0 to 3.
+/// Added up over the height that is 12,449.082140 mm³ at `x` = 0 and 14,038.671905 mm³ at `x` = 2.
+///
+/// The design opens as saved, then shows the flat moved, the note naming the step that builds now; Undo
+/// shows the half as saved and Redo the moved one.
+#[test]
+fn a_flat_beside_a_round_refused_by_0_69_0_is_moved_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flat-beside-round-offset-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let (saved, moved) = (12_449.082_140, 14_038.671_905);
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    rebuilt_then_undone(&mut s, &said, "B");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "undone, as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), moved) < 1e-9, "moved: {}", volume(&mut s));
+}
+
 /// A ball of radius `r` about the origin cut flat at z = `flat`, with a leg of radius `leg` along y
 /// joined to its side, the leg's top at z = `top`, and its foot rounded `round`.
 fn ball_with_leg(r: f64, flat: f64, [leg, top, round]: [f64; 3]) -> Session {
