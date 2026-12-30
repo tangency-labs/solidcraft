@@ -798,22 +798,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     let opts = opts.checked()?;
     body.require_brep("fair")?;
     let mut record = crate::native::brep_record(body)?;
-    let count = record.faces.len();
-    if count == 0 {
-        return Err(KernelError::Invalid("the body has no faces".into()));
-    }
-    let mut picked: Vec<usize> = Vec::new();
-    for &i in faces {
-        if i >= count {
-            return Err(KernelError::Invalid(format!("no face {i}: the body has {count}")));
-        }
-        if !picked.contains(&i) {
-            picked.push(i);
-        }
-    }
-    if picked.is_empty() {
-        return Err(KernelError::Invalid("pick the faces to fair".into()));
-    }
+    let picked = crate::checks::fair_faces(record.faces.len(), faces)?;
     let mut reports: Vec<FairReport> = Vec::with_capacity(picked.len());
     let mut changed: Vec<usize> = Vec::with_capacity(picked.len());
     for &i in &picked {

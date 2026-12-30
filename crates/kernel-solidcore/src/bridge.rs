@@ -44,9 +44,7 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
 /// in `at`: what a caller that names an edge by its pick finds in the chain.
 pub fn chain_picked(body: &Body, at: &[Vec3]) -> Result<(Chain, Vec<usize>)> {
     body.require_brep("blend")?;
-    if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
-    }
+    crate::checks::edge_chain(at)?;
     let r = body.record();
     let mut picked: Vec<usize> = Vec::with_capacity(at.len());
     let mut pool: Vec<usize> = Vec::new();

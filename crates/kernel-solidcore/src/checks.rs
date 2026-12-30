@@ -198,6 +198,68 @@ pub fn remove_faces(faces: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// The faces `faces` of a body with `count` faces, to be faired, each once in the order given:
+/// refused unless some are picked and the body has them.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn fair_faces(count: usize, faces: &[usize]) -> Result<Vec<usize>> {
+    if count == 0 {
+        return Err(KernelError::Invalid("the body has no faces".into()));
+    }
+    let mut picked: Vec<usize> = Vec::new();
+    for &i in faces {
+        if i >= count {
+            return Err(KernelError::Invalid(format!("no face {i}: the body has {count}")));
+        }
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+    if picked.is_empty() {
+        return Err(KernelError::Invalid("pick the faces to fair".into()));
+    }
+    Ok(picked)
+}
+
+/// A face of a body, picked at `faces`, matched to the edges picked at `edges`: refused on a solid
+/// (`surface` false), and unless both picks are ones solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn match_surface(surface: bool, faces: &[Vec3], edges: &[Vec3]) -> Result<()> {
+    matched_body(surface)?;
+    matched_face(faces)?;
+    edge_chain(edges)
+}
+
+/// The body whose face is matched is a surface.
+pub(crate) fn matched_body(surface: bool) -> Result<()> {
+    if !surface {
+        return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
+    }
+    Ok(())
+}
+
+/// The most points one face to match is picked with.
+pub(crate) const MAX_MATCH_PICKS: usize = 64;
+
+/// The points a face to match is picked with.
+pub(crate) fn matched_face(picks: &[Vec3]) -> Result<()> {
+    if picks.is_empty() || picks.len() > MAX_MATCH_PICKS || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("pick 1 to {MAX_MATCH_PICKS} points on the face to match")));
+    }
+    Ok(())
+}
+
+/// The points a chain of edges is picked with.
+pub(crate) fn edge_chain(at: &[Vec3]) -> Result<()> {
+    if at.is_empty() || at.len() > 10_000 || at.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("pick 1 to 10000 points on the edges of a chain".into()));
+    }
+    Ok(())
+}
+
 /// `bodies` (how many) sewn together: refused when there are none.
 ///
 /// # Errors

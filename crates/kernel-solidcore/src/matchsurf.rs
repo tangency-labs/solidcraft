@@ -61,9 +61,6 @@ const GRID: usize = 7;
 /// the middle without touching either end's conditions.
 const CROWNS: [f64; 5] = [-0.5, 0.0, 0.5, 1.0, 2.0];
 
-/// Points a caller may pick one face with.
-const MAX_PICKS: usize = 64;
-
 /// Samples per edge of a chain, for lengths and distances.
 const PER_EDGE: usize = 32;
 
@@ -112,9 +109,7 @@ pub fn match_surface_with_warning(
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
-    if !body.is_surface() {
-        return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
-    }
+    crate::checks::matched_body(body.is_surface())?;
     let (record, target_record) = (body.record(), target.record());
     let reach = body.size() * 0.05 + 1e-6;
     let trimmed: Trimmed = &|p| body.faces_within(p, reach);
@@ -1075,9 +1070,7 @@ type Trimmed<'a> = &'a dyn Fn(Vec3) -> Result<Vec<(usize, f64)>>;
 /// note where those distances failed and another face's surface is as near a pick.
 fn face_near(body: &Body, picks: &[Vec3], reach: f64, trimmed: Option<Trimmed<'_>>) -> Result<(usize, Option<String>)> {
     let r = body.record();
-    if picks.is_empty() || picks.len() > MAX_PICKS || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid(format!("pick 1 to {MAX_PICKS} points on the face to match")));
-    }
+    crate::checks::matched_face(picks)?;
     let one = |hits: &[usize]| hits.first().copied().filter(|f| hits.iter().all(|h| h == f));
     let (mut surfaces, mut faces) = (Vec::with_capacity(picks.len()), Vec::with_capacity(picks.len()));
     let mut unsure = None;
