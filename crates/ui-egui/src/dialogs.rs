@@ -13268,13 +13268,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
             need(0, "objects")?;
-            let kept = d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
-            let d1 = match (sels(d, 1).first(), kept) {
-                (Some(x), _) => picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
-                (None, Some(k)) => k,
-                (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) first".into()),
-            };
-            let mut p = json!({"dir1": pt(d1)});
+            let kept = |key: &str| d.extra.get(key).and_then(vec3_of);
+            let (pick1, fixed1) = (sels(d, 1).first(), kept("dir1"));
+            if pick1.is_none() && fixed1.is_none() {
+                return Err("select a direction (an axis, a sketch line or a straight edge) first".into());
+            }
+            let d1 = input_direction(app, pick1, fixed1, &d.extra, 0).ok_or("the direction must be an axis, a sketch line or a straight edge")?;
+            let mut p = json!({});
+            put_direction(&mut p, "dir1", d1);
             // Each direction sends the values its distance type uses (#8523); the command keeps
             // a count or spacing it works out, so switching back shows what the copies had.
             let (distance1, distance2) = (pattern_distance(&d.extra, 0), pattern_distance(&d.extra, 1));
@@ -13282,13 +13283,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
             pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
-            let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
-            let d2 = match sels(d, 2).first() {
-                Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
-                None => kept2,
-            };
+            let (pick2, fixed2) = (sels(d, 2).first(), kept("dir2"));
+            let d2 = input_direction(app, pick2, fixed2, &d.extra, 1);
+            if pick2.is_some() && d2.is_none() {
+                return Err("the second direction must be an axis, a sketch line or a straight edge".into());
+            }
             if let Some(d2) = d2 {
-                p["dir2"] = pt(d2);
+                put_direction(&mut p, "dir2", d2);
                 if !pattern_reference_params(app, d, &mut p, 1, count2)? {
                     pattern_values(&s.doc, &mut p, "2", distance2, (count2, spacing2, extent2, list2));
                 }
@@ -13432,7 +13433,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["path_sketch"] = json!(path_sketch);
                 p["path"] = json!(path);
             }
-            crate::dialogs_sweep::params(app, opts, sels(d, 2).first(), &[sels(d, 3), sels(d, 4)], &mut p)?;
+            crate::dialogs_sweep::params(app, opts, sels(d, 2).first(), &d.extra, &[sels(d, 3), sels(d, 4)], &mut p)?;
             ("solid.sweep", p)
         }
         Kind::OffsetPlane { .. } => {
@@ -14667,8 +14668,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if k == crate::dialogs_move::FROM_MOVE {
                 continue;
             }
-            // Edit state of a Revolve's face To Object, sent as `to` above.
-            if k == REVOLVE_TO_FACE {
+            // Edit state of a Revolve's face To Object, sent as `to` above, and of directions that
+            // follow a line, sent with it.
+            if k == REVOLVE_TO_FACE || k == FOLLOWED_DIRECTIONS {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -15175,6 +15177,84 @@ fn straight_edge_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
     })
 }
 
+/// A pick for a direction as the reference the command keeps beside the direction, so the feature
+/// follows it (#39321): a straight or circular edge, a round face, a sketch line, and an axis built in
+/// the design. `None` for the design's own X, Y and Z, which never move, and for an edge of a mesh.
+fn direction_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
+    match sel {
+        Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Axis { feature: Some(_), .. } => construct_ref(app, sel).ok(),
+        Sel::Axis { name, feature: None } => solidcraft_engine::origins::datum(name).and_then(|_| construct_ref(app, sel).ok()),
+        _ => round_axis_ref(app, sel).or_else(|| straight_edge_ref(app, sel)),
+    }
+}
+
+/// Edit state, never a command parameter: the directions of the feature being edited that follow a
+/// line of the model, by place, each as `{dir, line}` in the world.
+pub(crate) const FOLLOWED_DIRECTIONS: &str = "_followed_directions";
+
+/// A saved direction that follows `line`, as its dialog holds it.
+pub(crate) struct FollowedDirection {
+    /// Where it points now, in the world.
+    pub dir: Vec3,
+    /// The line as a pick; `None` when it is gone.
+    pub pick: Option<Sel>,
+    /// What [`FOLLOWED_DIRECTIONS`] keeps of it.
+    saved: Value,
+}
+
+/// The direction `dir` that follows `line`, both in the coordinates `frame` puts into the world. One
+/// whose line is gone comes back as it was saved, without a pick.
+pub(crate) fn followed_direction(
+    s: &Session,
+    frame: &solidcraft_engine::doc::Mat,
+    dir: Vec3,
+    line: &solidcraft_engine::doc::construct::GeoRef,
+) -> FollowedDirection {
+    let (mut line, was) = (line.clone(), solidcraft_engine::doc::apply_vector(frame, dir));
+    line.map_points(&mut |at| *at = solidcraft_engine::doc::apply_point(frame, *at), &mut |_| {});
+    let state = crate::open_meshing::session_world(s);
+    let dir = solidcraft_engine::doc::construct::model_axis_in(Some(&s.doc), &state, &line, 0)
+        .map_or(was, |(_, along)| solidcraft_engine::doc::followed_direction::towards(along, was));
+    FollowedDirection { dir, pick: line_pick(s, &line), saved: json!({"dir": pt(dir), "line": line}) }
+}
+
+/// Keep `followed` in the dialog's `extra` as the direction at `place`.
+pub(crate) fn keep_followed_direction(extra: &mut Map<String, Value>, place: usize, followed: &FollowedDirection) {
+    let kept = extra.entry(FOLLOWED_DIRECTIONS).or_insert_with(|| json!([null, null]));
+    if let Some(slot) = kept.get_mut(place) {
+        *slot = followed.saved.clone();
+    }
+}
+
+/// The direction a dialog's input gives, in the world, with the line of the model it follows: the pick
+/// `sel`, else `fixed`, the one Edit Feature kept. An edge that is picked again keeps the way the
+/// feature runs along it. `None` when the pick gives no direction, or there is none.
+pub(crate) fn input_direction(
+    app: &SolveApp,
+    sel: Option<&Sel>,
+    fixed: Option<Vec3>,
+    extra: &Map<String, Value>,
+    place: usize,
+) -> Option<(Vec3, Option<Value>)> {
+    let saved = extra.get(FOLLOWED_DIRECTIONS).and_then(|kept| kept.get(place));
+    let Some(sel) = sel else {
+        return fixed.map(|dir| (dir, saved.and_then(|kept| kept.get("line")).cloned()));
+    };
+    let drawn = picked_axis(app, sel)?.1;
+    let line = direction_ref(app, sel);
+    let was = saved.and_then(|kept| kept.get("dir")).and_then(vec3_of).filter(|_| line.is_some());
+    let against = was.is_some_and(|was| cad_geom::vector::parallel_sense(was.into(), drawn.into(), 1e-4, f64::MIN_POSITIVE) == (true, Some(true)));
+    Some((if against { -drawn } else { drawn }, line))
+}
+
+/// Put a direction and the line it follows into the parameters, as `key` and `<key>_ref`.
+pub(crate) fn put_direction(p: &mut Value, key: &str, (dir, line): (Vec3, Option<Value>)) {
+    p[key] = pt(dir);
+    if let Some(line) = line {
+        p[format!("{key}_ref")] = line;
+    }
+}
+
 /// [`picked_axis`], pointing the way the command turns or runs when it keeps the pick as a
 /// reference: a straight edge has no direction of its own, so the model gives it one
 /// (`construct::canonical_dir`), in the frame of the active component.
@@ -15187,8 +15267,8 @@ pub(crate) fn followed_axis(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
 /// `drawn` or its opposite, whichever way the model points an axis it finds again in the active
 /// component.
 fn model_dir(s: &Session, drawn: Vec3) -> Vec3 {
-    let local = solidcraft_engine::doc::mat_inverse(&s.active_component_frame())
-        .map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
+    let local =
+        solidcraft_engine::doc::mat_inverse(&s.active_component_frame()).map_or(drawn, |into| solidcraft_engine::doc::apply_vector(&into, drawn));
     if solidcraft_engine::doc::construct::canonical_dir(local) == local { drawn } else { -drawn }
 }
 
@@ -16209,6 +16289,19 @@ pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct:
     match g.model_axis_pick(&crate::open_meshing::session_world(s))? {
         ModelAxisPick::Edge { body, index, point } => Some(Sel::Edge { body, index, point }),
         ModelAxisPick::Face { body, index, point } => Some(Sel::Face { body, index, point }),
+    }
+}
+
+/// The line of the model a pattern turns about or a direction follows, as a pick; `None` when it is
+/// gone.
+fn line_pick(s: &Session, line: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    match line {
+        GeoRef::SketchCurve { sketch, curve } => sketch_holds_curve(&crate::open_meshing::session_world(s), *sketch, curve)
+            .then(|| crate::selection::curve_pick(curve, *sketch, s.active_sketch)),
+        GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+        GeoRef::Axis { feature } => construction_pick(s, feature.0, gone_axis),
+        _ => model_axis_sel(s, line),
     }
 }
 
@@ -17821,9 +17914,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = match pattern {
                 PatternKind::Rectangular {
                     dir1,
+                    dir1_ref,
                     count1,
                     spacing1,
                     dir2,
+                    dir2_ref,
                     count2,
                     spacing2,
                     reference1,
@@ -17866,8 +17961,20 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         list2: if spacing_list2.is_empty() { default_spacing_list(s) } else { spacing_list_text(&s.doc, spacing_list2) },
                     };
                     // Directions along the origin axes show as those axes; others are kept as is.
-                    for (i, (key, dir)) in [("dir1", Some(*dir1)), ("dir2", *dir2)].into_iter().enumerate() {
+                    // One that follows a line of the model shows that line.
+                    for (i, (key, dir, line)) in [("dir1", Some(*dir1), dir1_ref), ("dir2", *dir2, dir2_ref)].into_iter().enumerate() {
                         let Some(dir) = dir else { continue };
+                        if let Some(line) = line {
+                            let followed = followed_direction(s, &solidcraft_engine::doc::IDENTITY, dir.0, line);
+                            keep_followed_direction(&mut d.extra, i, &followed);
+                            match (followed.pick, d.inputs.get_mut(i + 1)) {
+                                (Some(pick), Some(inp)) => inp.items = vec![pick],
+                                _ => {
+                                    d.extra.insert(key.into(), pt3(followed.dir));
+                                }
+                            }
+                            continue;
+                        }
                         match world_axis(dir.0) {
                             Some(name) => {
                                 if let Some(inp) = d.inputs.get_mut(i + 1) {
@@ -17903,14 +18010,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let at_zero = origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));
                     let origin: Vec<Value> =
                         origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
-                    use solidcraft_engine::doc::construct::GeoRef;
                     let pick = match (axis_ref, axis_feature) {
-                        (Some(GeoRef::SketchCurve { sketch, curve }), _) => {
-                            sketch_holds_curve(&crate::open_meshing::session_world(s), *sketch, curve)
-                                .then(|| crate::selection::curve_pick(curve, *sketch, s.active_sketch))
-                        }
-                        (Some(GeoRef::Datum { datum }), _) => Some(Sel::Axis { name: datum.key(), feature: None }),
-                        (Some(g), _) => model_axis_sel(s, g),
+                        (Some(line), _) => line_pick(s, line),
                         (None, Some(feature)) => construction_pick(s, feature.0, gone_axis),
                         (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
                     };
@@ -18070,6 +18171,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             targets: _,
             target_features: _,
             orientation,
+            orientation_ref,
             twist,
             scale,
             rails,
@@ -18077,7 +18179,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             ..
         } => {
             let mut d = start("solid.sweep")?;
-            let (opts, direction) = crate::dialogs_sweep::SweepOpts::of(orientation, twist, scale, *rail_fit, &feature_frame(s, f.component));
+            let frame = feature_frame(s, f.component);
+            let (mut opts, mut direction) = crate::dialogs_sweep::SweepOpts::of(orientation, twist, scale, *rail_fit, &frame);
+            opts.follow(s, &frame, orientation, orientation_ref, &mut direction, &mut d.extra);
             d.kind = Kind::Sweep { operation: op_index(operation), opts };
             if let Some(inp) = d.inputs.get_mut(2) {
                 inp.items = direction.into_iter().collect();

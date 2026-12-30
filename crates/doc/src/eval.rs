@@ -9773,7 +9773,9 @@ fn blend_candidates(st: &ModelState, edges: &[Vec3]) -> Option<Vec<usize>> {
 /// model edge or face, or a feature named for its axis.
 fn fixed_pattern(pattern: &crate::PatternKind) -> bool {
     match pattern {
-        crate::PatternKind::Rectangular { reference1, reference2, .. } => reference1.is_none() && reference2.is_none(),
+        crate::PatternKind::Rectangular { reference1, reference2, dir1_ref, dir2_ref, .. } => {
+            reference1.is_none() && reference2.is_none() && dir1_ref.is_none() && dir2_ref.is_none()
+        }
         crate::PatternKind::Circular { axis_ref, axis_feature, .. } => axis_ref.is_none() && axis_feature.is_none(),
         crate::PatternKind::Path { .. } => false,
     }
@@ -12184,6 +12186,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.placed_body(st, &anchor.target.body);
         reads.paths.push(anchor.path.clone());
         reads.paths.push(anchor.author_path.clone());
+    }
+    // A direction that follows an edge, a sketch line or an axis turns with the placement of what it
+    // is on, relative to the feature.
+    for line in f.kind.followed_directions() {
+        reads.geo_with_anchor(doc, f.component, st, line, &mut h, &mut has_captured_anchor);
     }
     if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { reference1, reference2, .. }, .. } = &f.kind {
         for end in reference1.iter().chain(reference2) {
@@ -16966,9 +16973,17 @@ pub(crate) fn point(vals: &BTreeMap<String, Value>, p: &crate::PointExpr) -> Res
 
 /// A Split Face's saved sweep direction as its unit vector, so its length never matters: none
 /// when it is omitted (the face's normal is used), refused when it has no direction (zero, or not
-/// finite) instead of falling back to the normal.
-fn split_face_direction(direction: &Option<crate::Dir>) -> Result<Option<Vec3>> {
+/// finite) instead of falling back to the normal. One picked on a line of the model runs as that does
+/// now ([`crate::followed_direction`]).
+fn split_face_direction(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    direction: &Option<crate::Dir>,
+    followed: &Option<crate::construct::GeoRef>,
+) -> Result<Option<Vec3>> {
     let Some(d) = direction else { return Ok(None) };
+    let d = crate::followed_direction::resolve(doc, st, component, *d, followed.as_ref())?;
     crate::unit_direction(d.0)
         .map(Some)
         .ok_or_else(|| DocError::Invalid("Split Face: the direction is zero: give it a direction [x, y, z] that isn't [0, 0, 0]".into()))
@@ -29038,6 +29053,7 @@ fn feature_tools_with_constructor(
             path_body,
             path_edges,
             orientation,
+            orientation_ref,
             twist,
             scale,
             rails,
@@ -29045,6 +29061,7 @@ fn feature_tools_with_constructor(
             whole_curves,
             ..
         } => {
+            let orientation = followed_orientation(doc, st, f.component, orientation, orientation_ref)?;
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
@@ -29058,7 +29075,7 @@ fn feature_tools_with_constructor(
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                    let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    let ctl = sweep_control(vals, &orientation, twist, scale, rails, *rail_fit)?;
                     regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
                 });
             }
@@ -29090,7 +29107,7 @@ fn feature_tools_with_constructor(
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
             along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-                let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                let ctl = sweep_control(vals, &orientation, twist, scale, rails, *rail_fit)?;
                 // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
                 if let Some(path) = &points {
                     return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
@@ -29260,6 +29277,23 @@ pub(crate) fn sweep_control(
     let ctl = kernel::SweepOptions { orientation, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
     ctl.check()?;
     Ok(ctl)
+}
+
+/// A sweep's `orientation`, its direction as the line it was picked on runs now
+/// ([`crate::followed_direction`]).
+pub(crate) fn followed_orientation(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    orientation: &crate::SweepOrientation,
+    followed: &Option<crate::construct::GeoRef>,
+) -> Result<crate::SweepOrientation> {
+    Ok(match orientation {
+        crate::SweepOrientation::Direction(d) => {
+            crate::SweepOrientation::Direction(crate::followed_direction::resolve(doc, st, component, *d, followed.as_ref())?)
+        }
+        other => *other,
+    })
 }
 
 /// How guide rails reshape a sweep's profile or a loft's sections, for the kernel.
@@ -33002,7 +33036,8 @@ fn source_pattern_transforms(
     p: &crate::PatternKind,
     sources: PatternSources<'_>,
 ) -> Result<Vec<Mat>> {
-    let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
+    let followed = followed_pattern(doc, st, component, p)?;
+    let resolved = pattern_total_extent(doc, vals, st, component, &sources, &followed)?;
     let p = &resolved;
     let PatternSources { features, bodies, placements, seed, path_names, copier, closed_path } = sources;
     let count = |e: &str| pattern_count(vals, e);
@@ -35216,6 +35251,27 @@ fn copy_plan<'a>(
     let kept = copier.and_then(|i| doc.features.get(i)).map_or(&[][..], |f| f.copy_places.as_slice());
     CopyNumbers::of(doc, vals, kept, features, pattern)?.renumber(&mut out);
     Ok(out)
+}
+
+/// `pattern` with the directions that follow a line of the model as that runs now
+/// ([`crate::followed_direction`]).
+fn followed_pattern<'a>(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    pattern: &'a crate::PatternKind,
+) -> Result<std::borrow::Cow<'a, crate::PatternKind>> {
+    let mut followed = std::borrow::Cow::Borrowed(pattern);
+    if let crate::PatternKind::Rectangular { dir1_ref, dir2_ref, .. } = pattern
+        && (dir1_ref.is_some() || dir2_ref.is_some())
+        && let crate::PatternKind::Rectangular { dir1, dir2, .. } = followed.to_mut()
+    {
+        *dir1 = crate::followed_direction::resolve(doc, st, component, *dir1, dir1_ref.as_deref())?;
+        if let Some(dir2) = dir2 {
+            *dir2 = crate::followed_direction::resolve(doc, st, component, *dir2, dir2_ref.as_deref())?;
+        }
+    }
+    Ok(followed)
 }
 
 /// Resolve occupied length into travel at rebuild time, so seed edits remain parametric.
@@ -46570,7 +46626,19 @@ fn split_faces_by(
     tool: Option<(&ModelBody, Vec3)>,
     place: Option<(&Mat, &Mat)>,
 ) -> Result<(Traced, Option<String>)> {
-    let FeatureKind::SplitFace { face_bodies, plane, sketch, loops, wires, direction, drawn_polylines, whole_curves, swept_through, .. } = &f.kind
+    let FeatureKind::SplitFace {
+        face_bodies,
+        plane,
+        sketch,
+        loops,
+        wires,
+        direction,
+        direction_ref,
+        drawn_polylines,
+        whole_curves,
+        swept_through,
+        ..
+    } = &f.kind
     else {
         return Err(DocError::Invalid(format!("{} is not a Split Face", f.name)));
     };
@@ -46606,7 +46674,7 @@ fn split_faces_by(
             let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
             let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
             let picked_wires = split_wires(&ss, wires)?;
-            let unit = split_face_direction(direction)?;
+            let unit = split_face_direction(doc, st, f.component, direction, direction_ref)?;
             let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
             // With no direction given, a closed curve on the faces cuts along itself
             // only; a given direction sweeps it through all of them.
@@ -46642,7 +46710,7 @@ fn split_faces_by(
                 return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
             }
             // The direction as its unit vector, as for 3D curves above.
-            let unit = split_face_direction(direction)?;
+            let unit = split_face_direction(doc, st, f.component, direction, direction_ref)?;
             // A split saved before splines cut as one edge cuts them span by span.
             let one_curve = if *whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &curves) } else { Vec::new() };
             kernel::SplitTool::Curves { plane: ss.plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)), one_curve }
@@ -46908,7 +46976,7 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
 /// it, other components' bodies where they are placed. In the root, every placement of a
 /// component (its pasted instances too) is there, where the design has it: the viewport shows
 /// the same, but for the copies a flexible occurrence of a linked subassembly has in a pose.
-fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+pub(crate) fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
@@ -52298,6 +52366,7 @@ mod blend_failing_edge_diagnostic_tests {
                     sketch: None,
                     loops: false,
                     wires: Vec::new(),
+                    direction_ref: None,
                     direction: None,
                     drawn_polylines: false,
                     whole_curves: false,

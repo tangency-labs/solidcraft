@@ -945,6 +945,9 @@ impl crate::Feature {
             }
             _ => {}
         }
+        for line in self.kind.followed_directions() {
+            checked_geo(line, 0)?;
+        }
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
@@ -991,6 +994,9 @@ impl crate::Feature {
             &mut self.kind
         {
             remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+        }
+        for line in self.kind.followed_directions_mut() {
+            remap_geo(line, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
         }
         match &mut self.kind {
             // An attached side keeps its chain's edges, and its pins, by name.

@@ -798,6 +798,8 @@ impl Builder {
                         dir1: Dir(dir),
                         count1: Expr::from(count.to_string().as_str()),
                         spacing1: mm(spacing),
+                        dir1_ref: None,
+                        dir2_ref: None,
                         dir2: None,
                         count2: None,
                         spacing2: None,

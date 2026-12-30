@@ -255,10 +255,8 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // as the second keeps `dir2`; a picked direction comes first.
         Kind::PatternRect { .. } => {
             let heading = pattern_heading(&d.extra, 0);
-            let dir1 = match d.inputs.get(1).and_then(|i| i.items.first()) {
-                Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
-                None => d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
-            };
+            let kept = d.extra.get("dir1").and_then(crate::dialogs::vec3_of);
+            let dir1 = crate::dialogs::input_direction(app, d.inputs.get(1).and_then(|i| i.items.first()), kept, &d.extra, 0).map(|(n, _)| n);
             (at, dir1.map(|n| n * heading))
         }
         // A sketch move's X Distance grows along the sketch's own x axis, so its drag arrow
@@ -286,9 +284,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
 fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
         Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
-        Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
-            Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
-            None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
+        Kind::PatternRect { .. } => {
+            let kept = d.extra.get("dir2").and_then(crate::dialogs::vec3_of);
+            crate::dialogs::input_direction(app, d.inputs.get(2).and_then(|i| i.items.first()), kept, &d.extra, 1).map(|(n, _)| n)
         }
         .map(|n| n * pattern_heading(&d.extra, 1)),
         Kind::SketchModify(_) => crate::sketch_modify_ui::arrow2(app, d),

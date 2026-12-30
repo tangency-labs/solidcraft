@@ -220,6 +220,8 @@ fn materials_carry_density_and_card_properties() {
                     dir1: solidcraft_doc::Dir(Vec3::X),
                     count1: "3".into(),
                     spacing1: "25".into(),
+                    dir1_ref: None,
+                    dir2_ref: None,
                     dir2: None,
                     count2: None,
                     spacing2: None,

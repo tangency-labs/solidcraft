@@ -6,11 +6,12 @@ use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
 use cad_values::Vec3;
-use serde_json::{Value, json};
-use solidcraft_engine::Sel;
+use serde_json::{Map, Value, json};
+use solidcraft_engine::doc::construct::GeoRef;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
+use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::selection::{AXES, CURVES, EDGES, SelInput};
@@ -76,6 +77,24 @@ impl SweepOpts {
             }
         }
         (o, pick)
+    }
+
+    /// Show a direction that follows a line of the model (`line`) as that line, `pick`, and keep it in
+    /// the dialog's `extra`. One whose line is gone stays as it is until another is picked.
+    pub fn follow(
+        &mut self,
+        s: &Session,
+        frame: &Mat,
+        orientation: &SweepOrientation,
+        line: &Option<GeoRef>,
+        pick: &mut Option<Sel>,
+        extra: &mut Map<String, Value>,
+    ) {
+        let (SweepOrientation::Direction(dir), Some(line)) = (orientation, line) else { return };
+        let followed = crate::dialogs::followed_direction(s, frame, dir.0, line);
+        crate::dialogs::keep_followed_direction(extra, 0, &followed);
+        self.direction = followed.pick.is_none().then_some(followed.dir);
+        *pick = followed.pick;
     }
 }
 
@@ -351,9 +370,16 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
 
 /// The options as command parameters, added to `p`: the orientation, and the twist and end
 /// scale when they change anything; with rails picked, the rails (each in the sketch its curves
-/// are in) and the fit instead. `picked` is the direction input's selection, `rails` the rail
-/// inputs'.
-pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Sel]], p: &mut Value) -> Result<(), String> {
+/// are in) and the fit instead. `picked` is the direction input's selection, `extra` what the
+/// dialog keeps of the feature it edits, `rails` the rail inputs'.
+pub fn params(
+    app: &SolveApp,
+    o: &SweepOpts,
+    picked: Option<&Sel>,
+    extra: &Map<String, Value>,
+    rails: &[&[Sel]],
+    p: &mut Value,
+) -> Result<(), String> {
     // Rails set the profile's turn and size: the other options don't apply.
     if rail_params(app, o.rail_fit, rails, p)? {
         return Ok(());
@@ -362,12 +388,12 @@ pub fn params(app: &SolveApp, o: &SweepOpts, picked: Option<&Sel>, rails: &[&[Se
         0 => {}
         1 => p["orientation"] = json!("parallel"),
         _ => {
-            let d = match (picked, o.direction) {
-                (Some(x), _) => crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1,
-                (None, Some(d)) => d,
-                (None, None) => return Err("select a direction (an axis, a sketch line or a straight edge) for the profile to follow".into()),
-            };
-            p["orientation"] = json!([d.x, d.y, d.z]);
+            if picked.is_none() && o.direction.is_none() {
+                return Err("select a direction (an axis, a sketch line or a straight edge) for the profile to follow".into());
+            }
+            let d = crate::dialogs::input_direction(app, picked, o.direction, extra, 0)
+                .ok_or("the direction must be an axis, a sketch line or a straight edge")?;
+            crate::dialogs::put_direction(p, "orientation", d);
         }
     }
     let twist = o.twist.trim();

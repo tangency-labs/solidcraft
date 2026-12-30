@@ -725,7 +725,7 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     if path_body.is_none() && (path.is_empty() || path.len() > 1000) {
         return Err(bad(cmd, "`path` must list 1…1000 curve ids"));
     }
-    let (orientation, twist, scale) = super::features::sweep_options(s, p, cmd)?;
+    let (orientation, orientation_ref, twist, scale) = super::features::sweep_options(s, p, cmd)?;
     let (rails, rail_fit) = super::features::sweep_rails(s, p, cmd, path_body.is_none().then_some(path_sketch))?;
     let edge_path_stays = path_body.is_some();
     add_feature(
@@ -740,6 +740,7 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             path_body,
             path_edges,
             orientation,
+            orientation_ref,
             twist,
             scale,
             rails,
@@ -1610,6 +1611,16 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         (RuledMode::Direction, None) => return Err(bad(cmd, "`direction` is required with mode direction")),
         _ => None,
     };
+    let (direction_ref, direction) = match direction {
+        Some(d) => match super::features::followed_direction(s, p, "direction_ref", cmd, d)? {
+            Some((line, dir)) => (Some(line), Some(dir)),
+            None => (None, Some(Dir(d))),
+        },
+        None if p.get("direction_ref").is_some_and(|v| !v.is_null()) => {
+            return Err(bad(cmd, "`direction_ref` needs mode angle or direction and `direction`, the way along it"));
+        }
+        None => (None, None),
+    };
     let corners = match str_(p, "corners").map(str::to_ascii_lowercase).as_deref() {
         None | Some("mitre") | Some("miter") => RuledCorners::Mitre,
         Some("round") => RuledCorners::Round,
@@ -1651,7 +1662,8 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         distance,
         mode,
         angle,
-        direction: direction.map(Dir),
+        direction,
+        direction_ref,
         flip: bool_(p, "flip").unwrap_or(false),
         corners,
         face: face.map(FacePick),

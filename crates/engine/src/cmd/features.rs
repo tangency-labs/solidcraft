@@ -6513,6 +6513,24 @@ fn axis_line(
     named_axis_line(s, p, cmd)
 }
 
+/// The line of the model that a direction given with it follows (`dir1_ref` beside `dir1`): an edge, a
+/// round face, a sketch line or an axis, with the direction it has now in the world. The given
+/// direction `sense`, in the world too, only says which way along the line. `None` without the
+/// parameter: the direction stays as given.
+pub(super) fn followed_direction(s: &Session, p: &Value, key: &str, cmd: &str, sense: Vec3) -> Result<Option<(GeoRef, Dir)>> {
+    let Some(value) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let state = s.world_state()?;
+    let line = super::construct::geo_in(s, Some(value), cmd, key, &state)?;
+    if matches!(line, GeoRef::World { .. }) {
+        return Err(bad(
+            cmd,
+            format!("`{key}` must be a straight edge, a sketch line or an axis built in the design: give X, Y or Z as the direction itself"),
+        ));
+    }
+    let (_, along) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &state, &line, 0).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+    Ok(Some((line, Dir(solidcraft_doc::followed_direction::towards(along, sense)))))
+}
+
 /// An axis line from `axis`: X, Y, Z, a construction axis by name, a component origin axis (its
 /// datum, followed) or {origin, dir}. A construction axis comes back where it is now, with its
 /// name; a component origin axis with the datum that finds it again on each evaluation.
@@ -7480,6 +7498,17 @@ fn rectangular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     let reference1 = pattern_end(s, p, cmd, "1")?;
     let reference2 = pattern_end(s, p, cmd, "2")?;
     let dir2 = p.get("dir2").and_then(direction3);
+    let (dir1_ref, dir1) = followed_direction(s, p, "dir1_ref", cmd, dir1)?.map_or((None, Dir(dir1)), |(line, dir)| (Some(Box::new(line)), dir));
+    if dir2.is_none() && p.get("dir2_ref").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`dir2_ref` needs `dir2`, the way along it"));
+    }
+    let (dir2_ref, dir2) = match dir2 {
+        Some(dir) => match followed_direction(s, p, "dir2_ref", cmd, dir)? {
+            Some((line, dir)) => (Some(Box::new(line)), Some(dir)),
+            None => (None, Some(Dir(dir))),
+        },
+        None => (None, None),
+    };
     if reference2.is_some() && dir2.is_none() {
         return Err(bad(cmd, "`reference2` requires `dir2` and `count2`"));
     }
@@ -7495,11 +7524,13 @@ fn rectangular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         return Err(bad(cmd, "skipping instances is available for features and bodies"));
     }
     let pattern = solidcraft_doc::PatternKind::Rectangular {
-        dir1: Dir(dir1),
+        dir1,
+        dir1_ref,
         // Direction 1 always has a count and a spacing: one worked out is kept as a number.
         count1: row1.count.unwrap_or_else(|| "1".into()),
         spacing1: row1.spacing.unwrap_or_else(|| "0".into()),
-        dir2: dir2.map(Dir),
+        dir2,
+        dir2_ref,
         count2: row2.count,
         spacing2: row2.spacing,
         reference1,
@@ -8956,6 +8987,23 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
+/// A split's sweep direction and the line of the model it follows (`direction_ref`), both in the
+/// active component's frame, where `frames` has already put `direction`.
+fn split_direction_line(s: &Session, p: &Value, cmd: &str, direction: Option<Dir>) -> Result<(Option<Dir>, Option<GeoRef>)> {
+    let Some(given) = direction else {
+        if p.get("direction_ref").is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, "`direction_ref` needs `direction`, the way along it"));
+        }
+        return Ok((None, None));
+    };
+    let frame = s.active_component_frame();
+    let shown = solidcraft_doc::apply_vector(&frame, given.0);
+    let Some((mut line, along)) = followed_direction(s, p, "direction_ref", cmd, shown)? else { return Ok((direction, None)) };
+    let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component placement has no inverse"))?;
+    line.map_points(&mut |at| *at = solidcraft_doc::apply_point(&inverse, *at), &mut |_| {});
+    Ok((Some(Dir(solidcraft_doc::apply_vector(&inverse, along.0))), Some(line)))
+}
+
 fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_face";
     if p.get("face_bodies").filter(|v| !v.is_null()).is_some_and(|v| v.as_array().is_none_or(Vec::is_empty)) {
@@ -9004,6 +9052,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             sketch: None,
             loops: false,
             wires: Vec::new(),
+            direction_ref: None,
             direction: None,
             drawn_polylines: false,
             whole_curves: false,
@@ -9035,6 +9084,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Dir(d))
             }
         };
+        let (direction, direction_ref) = split_direction_line(s, p, cmd, direction)?;
         FeatureKind::SplitFace {
             faces: faces.into_iter().map(FacePick).collect(),
             body,
@@ -9045,6 +9095,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             loops: bool_(p, "loops").unwrap_or(false),
             wires,
             direction,
+            direction_ref,
             drawn_polylines: false,
             whole_curves: true,
             swept_through: false,
@@ -9060,6 +9111,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             sketch: None,
             loops: false,
             wires: Vec::new(),
+            direction_ref: None,
             direction: None,
             drawn_polylines: false,
             whole_curves: false,
@@ -10668,7 +10720,9 @@ pub(super) fn draft_plane(
     match plane {
         PlaneRef::Face { plane, .. } if drafted.is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => Ok((
             PlaneRef::Custom { plane },
-            Some("the drafted body is in another component, so the plane stays where the picked face is now; activate that component to follow the face"),
+            Some(
+                "the drafted body is in another component, so the plane stays where the picked face is now; activate that component to follow the face",
+            ),
         )),
         plane => Ok((plane, note)),
     }
@@ -10811,7 +10865,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => (feature_sketch(s, p, cmd)?, None, None),
     };
     let (path_sketch, path, path_body, path_edges) = sweep_path(s, p, cmd)?;
-    let (orientation, twist, scale) = sweep_options(s, p, cmd)?;
+    let (orientation, orientation_ref, twist, scale) = sweep_options(s, p, cmd)?;
     let (rails, rail_fit) = sweep_rails(s, p, cmd, path_body.is_none().then_some(path_sketch))?;
     let operation = operation(p, cmd)?;
     let target_features = feature_body_refs(s, p, "target_features", cmd)?;
@@ -10841,6 +10895,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         path_body,
         path_edges,
         orientation,
+        orientation_ref,
         twist,
         scale,
         rails,
@@ -10922,12 +10977,22 @@ fn path_edge_points(p: &Value, cmd: &str) -> Result<Vec<Position>> {
     a.iter().map(|e| vec3(e).map(Position::from).ok_or_else(|| bad(cmd, "each `path_edges` entry must be a point [x,y,z]"))).collect()
 }
 
-/// A sweep's `orientation`, `twist` and `scale` (solid.sweep and surface.sweep), checked: an
-/// orientation the sweep knows, a twist within four turns, an end scale within 0.01…100.
-pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepOrientation, Option<Expr>, Option<Expr>)> {
+/// A sweep's `orientation`, `orientation_ref`, `twist` and `scale` (solid.sweep and surface.sweep),
+/// checked: an orientation the sweep knows, a line its direction follows, a twist within four turns, an end scale within 0.01…100.
+pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepOrientation, Option<GeoRef>, Option<Expr>, Option<Expr>)> {
     let orientation = match p.get("orientation") {
         None | Some(Value::Null) => SweepOrientation::Perpendicular,
         Some(v) => sweep_orientation(v).map_err(|e| bad(cmd, e))?,
+    };
+    let (orientation, orientation_ref) = match orientation {
+        SweepOrientation::Direction(dir) => match followed_direction(s, p, "orientation_ref", cmd, dir.0)? {
+            Some((line, dir)) => (SweepOrientation::Direction(dir), Some(line)),
+            None => (orientation, None),
+        },
+        _ if p.get("orientation_ref").is_some_and(|v| !v.is_null()) => {
+            return Err(bad(cmd, "`orientation_ref` needs a direction as the `orientation`, the way along it"));
+        }
+        _ => (orientation, None),
     };
     let twist = match p.get("twist") {
         None | Some(Value::Null) => None,
@@ -10952,7 +11017,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
             Some(k)
         }
     };
-    Ok((orientation, twist, scale))
+    Ok((orientation, orientation_ref, twist, scale))
 }
 
 /// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
@@ -10981,7 +11046,7 @@ pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'s
 pub(super) fn sweep_rails(s: &Session, p: &Value, cmd: &str, path_sketch: Option<u64>) -> Result<(Vec<SweepRail>, RailFit)> {
     let (rails, rail_fit) = guide_rails(s, p, cmd, "sweep", path_sketch)?;
     if !rails.is_empty() {
-        for key in ["orientation", "twist", "scale"] {
+        for key in ["orientation", "orientation_ref", "twist", "scale"] {
             if p.get(key).is_some_and(|v| !v.is_null()) {
                 return Err(bad(cmd, format!("guide rails set the profile's turn and size along the path: leave out `{key}`")));
             }

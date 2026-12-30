@@ -91,12 +91,16 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Split on a plane that only touches the body has nothing on the other side: say so.
     let one_side = split && p.get("plane").is_some_and(|pl| s.parting_draft_flat_back(pl, str_(p, "body"), None));
-    let mut out =
-        super::features::add_draft(s, p, FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude }, |kind| {
+    let mut out = super::features::add_draft(
+        s,
+        p,
+        FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude },
+        |kind| {
             if let FeatureKind::PartingDraft { normal: slot, .. } = kind {
                 *slot = Dir(normal);
             }
-        })?;
+        },
+    )?;
     let mut notes: Vec<String> = fixed_note.map(str::to_string).into_iter().collect();
     if one_side {
         notes.push("split made one body: the parting plane lies on a face of it, so there is nothing on the other side".into());

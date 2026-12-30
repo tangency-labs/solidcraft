@@ -2468,6 +2468,10 @@ pub enum FeatureKind {
         /// How the profile turns along the path (default: perpendicular to it).
         #[serde(default, skip_serializing_if = "SweepOrientation::is_perpendicular")]
         orientation: SweepOrientation,
+        /// With a direction as the `orientation`: the edge, sketch line or axis it was picked on,
+        /// found again on each evaluation ([`crate::followed_direction`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation_ref: Option<GeoRef>,
         /// Angle the profile turns about the path over its length.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Twist")]
@@ -2673,6 +2677,10 @@ pub enum FeatureKind {
         /// faces at it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// The edge, sketch line or axis `direction` was picked on, found again on each evaluation
+        /// ([`crate::followed_direction`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction_ref: Option<GeoRef>,
         /// With `sketch`, each curve on its own (no `loops`, no `wires`): its splines, ellipses
         /// and conics split along the polylines they are drawn with. Only designs saved before
         /// curves split as their exact shapes set it, so they rebuild as they were saved; new
@@ -4495,6 +4503,10 @@ pub enum FeatureKind {
         /// How the profile turns along the path (default: perpendicular to it).
         #[serde(default, skip_serializing_if = "SweepOrientation::is_perpendicular")]
         orientation: SweepOrientation,
+        /// With a direction as the `orientation`: the edge, sketch line or axis it was picked on,
+        /// found again on each evaluation ([`crate::followed_direction`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation_ref: Option<GeoRef>,
         /// Angle the profile turns about the path over its length.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Twist")]
@@ -4729,6 +4741,10 @@ pub enum FeatureKind {
         angle: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<Dir>,
+        /// The edge, sketch line or axis `direction` was picked on, found again on each evaluation
+        /// ([`crate::followed_direction`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction_ref: Option<GeoRef>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
         #[serde(default, skip_serializing_if = "RuledCorners::is_mitre")]
@@ -6631,12 +6647,19 @@ pub struct PatternMarker {
 pub enum PatternKind {
     Rectangular {
         dir1: Dir,
+        /// The edge, sketch line or axis `dir1` was picked on, found again on each evaluation
+        /// ([`crate::followed_direction`]); `dir1` is where it pointed when picked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir1_ref: Option<Box<GeoRef>>,
         #[walk(unitless = "Quantity")]
         count1: Expr,
         #[walk(length = "Spacing")]
         spacing1: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dir2: Option<Dir>,
+        /// The second direction's, as `dir1_ref`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir2_ref: Option<Box<GeoRef>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = "Quantity 2")]
         count2: Option<Expr>,

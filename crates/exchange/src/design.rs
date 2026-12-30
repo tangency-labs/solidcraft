@@ -210,6 +210,7 @@ impl Design {
                         sketch: None,
                         loops: false,
                         wires: Vec::new(),
+                        direction_ref: None,
                         direction: None,
                         drawn_polylines: false,
                         whole_curves: false,

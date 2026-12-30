@@ -7270,6 +7270,8 @@ mod tests {
                         dir1: crate::Dir(Vec3::X),
                         count1: "2".into(),
                         spacing1: "20".into(),
+                        dir1_ref: None,
+                        dir2_ref: None,
                         dir2: None,
                         count2: None,
                         spacing2: None,

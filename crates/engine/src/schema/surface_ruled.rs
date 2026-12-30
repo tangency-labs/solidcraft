@@ -17,7 +17,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::check::whole;
-use super::types::{AngleExpr, Direction3, FeatureCommon, LengthExpr, Point3, RuledCornersParam, RuledModeParam, feature_common};
+use super::types::{AngleExpr, Direction3, FeatureCommon, GeoRefParam, LengthExpr, Point3, RuledCornersParam, RuledModeParam, feature_common};
 use crate::params;
 
 /// Make a surface body: a strip that reaches `distance` out from a chain of a body's edges, along
@@ -42,6 +42,11 @@ pub struct SurfaceRuledParams {
     pub angle: Option<AngleExpr>,
     #[serde(default)]
     pub direction: Option<RuledDirection>,
+    /// The straight edge, sketch line or axis `direction` runs along, kept so the feature follows it
+    /// when the model changes. `direction` then only says which way along the line. Default:
+    /// `direction` stays as given.
+    #[serde(default)]
+    pub direction_ref: Option<GeoRefParam>,
     #[serde(default)]
     pub face: Option<RuledFace>,
     /// Make the strip on the other side. Default: false.

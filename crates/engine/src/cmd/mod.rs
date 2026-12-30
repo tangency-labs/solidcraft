@@ -224,7 +224,6 @@ pub use features::clearance_sizes;
 pub(crate) use features::copy_pairs_for;
 pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
-pub(crate) use features::{explicit_plane, picked_face_plane};
 pub use features::extrude_reach;
 pub(crate) use features::feature_sketch;
 pub use features::feature_to_object_target;
@@ -253,6 +252,7 @@ pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
+pub(crate) use features::{explicit_plane, picked_face_plane};
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SNAP_KINDS;

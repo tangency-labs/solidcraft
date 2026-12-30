@@ -967,6 +967,11 @@ pub struct SweepShape {
     /// How the profile turns as it follows the path. Default: perpendicular.
     #[serde(default)]
     pub orientation: Option<super::types::SweepOrientationParam>,
+    /// With a direction as the `orientation`: the straight edge, sketch line or axis it runs along,
+    /// kept so the sweep follows it when the model changes. The direction then only says which way
+    /// along the line. Default: the direction stays as given.
+    #[serde(default)]
+    pub orientation_ref: Option<GeoRefParam>,
     /// How far the profile turns about the path over its length, from none at the start: within
     /// four turns (1440 deg) either way. Default: none.
     #[serde(default)]
@@ -2091,6 +2096,10 @@ pub struct PatternRectangularParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "PatternDir")]
     pub dir1: Option<PatternDir>,
+    /// The straight edge, sketch line or axis `dir1` runs along, kept so the copies follow it when
+    /// the model changes. `dir1` then only says which way along the line. Default: `dir1` stays as given.
+    #[serde(default)]
+    pub dir1_ref: Option<GeoRefParam>,
     /// How many along the first direction, the original included: a whole number or an
     /// expression that gives one. Not needed with `spacing_extent`.
     #[serde(default, deserialize_with = "present")]
@@ -2105,6 +2114,9 @@ pub struct PatternRectangularParams {
     /// A second direction, for a grid. Default: none, a single row.
     #[serde(default)]
     pub dir2: Option<PatternDir>,
+    /// The straight edge, sketch line or axis `dir2` runs along, as `dir1_ref`.
+    #[serde(default)]
+    pub dir2_ref: Option<GeoRefParam>,
     /// How many along the second direction, the original included.
     #[serde(default)]
     pub count2: Option<NumberExpr>,

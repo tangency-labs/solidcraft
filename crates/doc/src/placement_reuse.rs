@@ -485,9 +485,11 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             spacing_list2: _,
             reference1,
             reference2,
+            dir1_ref,
+            dir2_ref,
             skip: _,
             skip_members: _,
-        } => reference1.is_none() && reference2.is_none(),
+        } => reference1.is_none() && reference2.is_none() && dir1_ref.is_none() && dir2_ref.is_none(),
         crate::PatternKind::Circular {
             origin: _,
             axis: _,
@@ -711,6 +713,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             path_body,
             path_edges: _,
             orientation: _,
+            orientation_ref,
             twist: _,
             scale: _,
             rails,
@@ -728,6 +731,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
             };
             no_attachments_but_path_names(f)
+                && orientation_ref.is_none()
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok

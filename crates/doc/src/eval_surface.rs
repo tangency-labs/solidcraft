@@ -1542,6 +1542,7 @@ pub(super) fn eval(
             path_body,
             path_edges,
             orientation,
+            orientation_ref,
             twist,
             scale,
             rails,
@@ -1552,6 +1553,7 @@ pub(super) fn eval(
             omit_construction,
             edge_path_stays,
         } => {
+            let orientation = super::followed_orientation(doc, st, f.component, orientation, orientation_ref)?;
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
@@ -1567,7 +1569,7 @@ pub(super) fn eval(
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let planes = [crate::eval::rail_plane(&ss.plane)];
                 let body = crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                    let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                    let ctl = crate::eval::sweep_control(vals, &orientation, twist, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                 })?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1596,7 +1598,7 @@ pub(super) fn eval(
                     let pts = kernel::point_path_points(&path);
                     let path_start = pts.first().copied().unwrap_or(start);
                     crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        let ctl = crate::eval::sweep_control(vals, &orientation, twist, scale, rails, *rail_fit)?;
                         Ok(if *spline_as_samples {
                             kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
                         } else if *whole_curves {
@@ -1611,7 +1613,7 @@ pub(super) fn eval(
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
                     crate::eval::along_rails(doc, st, rails, f.component, path_start, &planes, |rails| {
-                        let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
+                        let ctl = crate::eval::sweep_control(vals, &orientation, twist, scale, rails, *rail_fit)?;
                         sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                     })?
                 }
@@ -2064,6 +2066,7 @@ pub(super) fn eval(
             mode,
             angle,
             direction,
+            direction_ref,
             flip,
             corners,
             face,
@@ -2073,6 +2076,7 @@ pub(super) fn eval(
             picks_on_bodies,
         } => {
             let d = val(vals, distance, Kind::Length)?;
+            let direction = direction.map(|d| crate::followed_direction::resolve(doc, st, f.component, d, direction_ref.as_ref())).transpose()?;
             let mode = match mode {
                 RuledMode::Normal => kernel::RuledMode::Normal,
                 RuledMode::Tangent => kernel::RuledMode::Tangent,

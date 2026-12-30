@@ -318,6 +318,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     for f in &mut scratch.doc_mut().features {
+        for line in f.kind.followed_directions_mut() {
+            nested_too_deep |= !geo_paths(line, &mut rebase, 0);
+        }
         match &mut f.kind {
             FeatureKind::Emboss { face: Some(face), .. } => {
                 rebase(&mut face.path);

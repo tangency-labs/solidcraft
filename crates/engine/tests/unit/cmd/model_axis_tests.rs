@@ -996,3 +996,281 @@ fn a_parting_draft_follows_the_face_it_was_given_as_its_parting_plane() {
         assert!(rel(body_volume(&s, "Bar"), want) < 1e-6, "followed {followed}: {} against {want}", body_volume(&s, "Bar"));
     }
 }
+
+/// A 40 × 30 × 20 box with a corner at the origin, turned by `turn` (30°) about `axis`: its long
+/// bottom edge points along (cos, sin, 0) of the turn when turned about Z.
+fn turned_block(axis: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "30 deg"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "axis": axis, "angle": "turn"}));
+    s
+}
+
+fn turn_to_75(s: &mut Session) {
+    run(s, "parameters.change", json!({"name": "turn", "expression": "75 deg"}));
+}
+
+/// cos and sin of `degrees`.
+fn cos_sin(degrees: f64) -> (f64, f64) {
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
+    (cos, sin)
+}
+
+/// `p` with the reference `line` as `key`, or without one as designs saved before have it.
+fn with_line(mut p: Value, key: &str, line: &Value, followed: bool) -> Value {
+    if followed {
+        p[key] = line.clone();
+    }
+    p
+}
+
+/// The middle of the turned block's long bottom edge, along its direction at 30°.
+fn long_edge() -> Value {
+    let (cos, sin) = cos_sin(30.0);
+    json!({"edge": [20.0 * cos, 20.0 * sin, 0]})
+}
+
+#[test]
+fn a_rectangular_pattern_follows_the_edges_it_was_given_as_its_directions() {
+    let (cos, sin) = cos_sin(30.0);
+    for followed in [true, false] {
+        let mut s = turned_block(json!([0, 0, 1]));
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "body_name": "Cube"}));
+        // The way back along the first edge: the vector says which way, the edge along what.
+        let p = json!({"bodies": ["Cube"], "dir1": [-cos, -sin, 0], "count1": 2, "spacing1": 20, "dir2": [-sin, cos, 0], "count2": 2, "spacing2": 30, "name": "Grid"});
+        let p = with_line(p, "dir1_ref", &long_edge(), followed);
+        let p = with_line(p, "dir2_ref", &json!({"edge": [-15.0 * sin, 15.0 * cos, 0]}), followed);
+        run(&mut s, "solid.pattern.rectangular", p);
+        let copies = |s: &Session, degrees: f64| {
+            let (cos, sin) = cos_sin(degrees);
+            let at = |i: f64, j: f64| Vec3::new(100.5 - 20.0 * i * cos - 30.0 * j * sin, 0.5 - 20.0 * i * sin + 30.0 * j * cos, 0.5);
+            [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)].iter().map(|p| cube_at(s, *p)).sum::<usize>()
+        };
+        assert_eq!(copies(&s, 30.0), 4);
+        let mut again = reopened(&s);
+        for s in [&mut s, &mut again] {
+            turn_to_75(s);
+            assert_eq!(copies(s, if followed { 75.0 } else { 30.0 }), 4, "followed {followed}");
+        }
+    }
+}
+
+#[test]
+fn a_sweep_follows_the_edge_it_was_given_as_its_direction() {
+    let (cos, sin) = cos_sin(30.0);
+    for (command, followed) in [("solid.sweep", true), ("solid.sweep", false), ("surface.sweep", true), ("surface.sweep", false)] {
+        let mut s = turned_block(json!([0, 0, 1]));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Q"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [5, -5], [5, 5], [-5, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        // A quarter turn of radius 40 from the origin along Z to (40, 0, 40) along X. The XZ
+        // sketch's y runs down Z.
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [40, 0], "start": [0, 0], "end": [40, -40], "id": "bend"}));
+        let bend = run(&mut s, "sketch.finish", json!({}));
+        let path = s.doc.find_feature("P").unwrap().id;
+        let curve = s.world_state().unwrap().sketch(path).unwrap().sketch.curves.first().map(|c| c.id.clone()).unwrap_or_else(|| panic!("{bend}"));
+        let p = json!({"sketch": "Q", "path_sketch": "P", "path": [curve], "orientation": [cos, sin, 0], "name": "Bent", "body_name": "Bent"});
+        run(&mut s, command, with_line(p, "orientation_ref", &long_edge(), followed));
+        // The section keeps its angle to the direction as the path shows it. The direction, at a
+        // from X, is at a in the plane of the start; seen along X at the end it is Y, which is at 90°
+        // there. So the end has turned 90° − a, and a square of half side 5 turned by t reaches
+        // 5 (cos t + sin t) along Y.
+        let reach = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let mesh =
+                st.bodies.iter().rfind(|b| b.name.starts_with("Bent")).unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+            mesh.positions.iter().filter(|p| (p.x - 40.0).abs() < 1e-6).map(|p| p.y).fold(f64::MIN, f64::max)
+        };
+        let want = |a: f64| {
+            let (cos, sin) = cos_sin(90.0 - a);
+            5.0 * (cos + sin)
+        };
+        assert!((reach(&s) - want(30.0)).abs() < 1e-3, "{command}: {} against {}", reach(&s), want(30.0));
+        turn_to_75(&mut s);
+        let want = want(if followed { 75.0 } else { 30.0 });
+        assert!((reach(&s) - want).abs() < 1e-3, "{command}, followed {followed}: {} against {want}", reach(&s));
+    }
+}
+
+#[test]
+fn a_ruled_surface_follows_the_edge_it_was_given_as_its_direction() {
+    let (cos, sin) = cos_sin(30.0);
+    for followed in [true, false] {
+        let mut s = turned_block(json!([0, 0, 1]));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, -40, 0], "body_name": "Plate"}));
+        let p = json!({"body": "Plate", "edges": [[10, -30, 5]], "distance": 10, "mode": "direction", "direction": [cos, sin, 0], "name": "Strip"});
+        run(&mut s, "surface.ruled", with_line(p, "direction_ref", &long_edge(), followed));
+        // A 20 mm edge along X moved 10 mm along a direction at a from it: 20 · 10 · sin a.
+        let area = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().bodies.last().unwrap().body).unwrap().area;
+        assert!(rel(area(&s), 200.0 * sin) < 1e-9, "{}", area(&s));
+        turn_to_75(&mut s);
+        let want = 200.0 * cos_sin(if followed { 75.0 } else { 30.0 }).1;
+        assert!(rel(area(&s), want) < 1e-9, "followed {followed}: {} against {want}", area(&s));
+    }
+}
+
+#[test]
+fn a_split_face_follows_the_edge_it_was_given_as_its_direction() {
+    let (cos, sin) = cos_sin(30.0);
+    for followed in [true, false] {
+        // Turned about Y, the block's upright edge points along (sin, 0, cos).
+        let mut s = turned_block(json!([0, 1, 0]));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [0, 50, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": [[90, 40], [90, 90]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"faces": [[50, 65, 20]], "body": "Plate", "sketch": "Cut", "direction": [-sin, 0, -cos], "name": "Split"});
+        run(&mut s, "solid.split_face", with_line(p, "direction_ref", &json!({"edge": [10.0 * sin, 0, 10.0 * cos]}), followed));
+        let got = smaller_top(&mut s);
+        assert!(rel(got, split_piece(30.0)) < 1e-6, "{got} against {}", split_piece(30.0));
+        turn_to_75(&mut s);
+        let (got, want) = (smaller_top(&mut s), split_piece(if followed { 75.0 } else { 30.0 }));
+        assert!(rel(got, want) < 1e-6, "followed {followed}: {got} against {want}");
+    }
+}
+
+/// The area of the smaller piece of the split plate's top.
+fn smaller_top(s: &mut Session) -> f64 {
+    let faces = run(s, "model.faces", json!({"body": "Plate"}));
+    let top = |f: &&Value| f["point"][2].as_f64().or_else(|| f["at"][2].as_f64()).is_some_and(|z| (z - 20.0).abs() < 1e-6);
+    let areas = faces["faces"].as_array().unwrap().iter().filter(top).filter_map(|f| f["area"].as_f64());
+    areas.fold(f64::INFINITY, f64::min)
+}
+
+/// What [`smaller_top`] is for a direction leaning `degrees` from Z: the line x = 90, 10 mm above the
+/// 100 × 30 top, comes down on it at x = 90 − 10 tan, so the piece is 10 + 10 tan long.
+fn split_piece(degrees: f64) -> f64 {
+    30.0 * (10.0 + 10.0 * degrees.to_radians().det_tan())
+}
+
+/// The error feature `name` reports, empty for none.
+fn error_of(s: &Session, name: &str) -> String {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default()
+}
+
+/// When the block is gone, the feature that followed its edge or face says so, and builds nothing
+/// at the old place.
+#[test]
+fn a_feature_whose_edge_or_face_is_gone_reports_it() {
+    let mut s = growing_block();
+    ring_profile(&mut s);
+    run(&mut s, "solid.box", json!({"length": 110, "width": 20, "height": 20, "corner": [0, 50, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": end_edge(true), "operation": "new", "name": "Turn"}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cube"], "axis": end_edge(true), "count": 2, "name": "Round"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Cube"], "dir1": [0, 0, 1], "dir1_ref": {"edge": [40, 0, 10]}, "count1": 2, "spacing1": 5, "name": "Row"}),
+    );
+    run(
+        &mut s,
+        "solid.parting_draft",
+        json!({"plane": {"face": [40, 15, 10]}, "angle": "3 deg", "method": "shrink", "body": "Bar", "name": "Parting"}),
+    );
+    let bar = 110.0 * 400.0;
+    assert!(body_volume(&s, "Bar") < bar);
+    run(&mut s, "timeline.suppress", json!({"feature": "Base", "suppressed": true, "allow_errors": true}));
+    for (feature, says) in [
+        ("Turn", "no longer exists as it was picked"),
+        ("Round", "no longer exists as it was picked"),
+        ("Row", "no longer exists as it was picked"),
+        ("Parting", "`Block`"),
+    ] {
+        let error = error_of(&s, feature);
+        assert!(error.contains(says), "{feature}: `{error}`");
+    }
+    assert!(rel(body_volume(&s, "Bar"), bar) < 1e-9, "no draft at the old plane");
+    run(&mut s, "timeline.suppress", json!({"feature": "Base", "suppressed": false}));
+    for feature in ["Turn", "Round", "Row", "Parting"] {
+        assert_eq!(error_of(&s, feature), "", "{feature} is back with the block");
+    }
+}
+
+/// References a direction can't use are refused, and leave the design as it was.
+#[test]
+fn hostile_direction_references_are_refused_without_panicking() {
+    let mut s = turned_block(json!([0, 0, 1]));
+    let before = s.doc.to_json();
+    for line in [
+        json!("X"),
+        json!({"type": "world", "axis": "X"}),
+        json!({"edge": [1e308, 0, 0]}),
+        json!({"edge": "a"}),
+        json!({"sketch": 99, "curve": "l1"}),
+        json!([1, 2]),
+        json!(7),
+    ] {
+        let p = json!({"bodies": ["Block"], "dir1": [1, 0, 0], "dir1_ref": line, "count1": 2, "spacing1": 5});
+        assert!(s.execute("solid.pattern.rectangular", &p).is_err(), "{line}");
+        assert_eq!(s.doc.to_json(), before, "{line}");
+    }
+}
+
+/// Build a part with `build` in a component of its own, then turn the component 90° about Z: a place
+/// (x, y, z) in the part is shown at (−y, x, z), and commands take places as shown. The component
+/// stays the active one.
+fn in_a_turned_component(build: impl Fn(&mut Session)) -> Session {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    build(&mut s);
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+    assert_eq!(s.active_component, component);
+    s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    s
+}
+
+/// The picks of a part in a turned component are followed there: the draft's face, and the
+/// directions of a pattern and of a split.
+#[test]
+fn picks_in_a_turned_component_are_followed_where_the_part_is() {
+    let mut s = in_a_turned_component(|s| {
+        run(s, "parameters.add", json!({"name": "len", "expression": "40 mm"}));
+        run(s, "solid.box", json!({"length": "len", "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    });
+    run(&mut s, "solid.draft", json!({"faces": [[0, 20, 10]], "angle": "5 deg", "neutral": {"face": [-15, 40, 10]}, "name": "Lean"}));
+    assert!(rel(body_volume(&s, "Block"), drafted_block(40.0, 40.0)) < 1e-6, "{}", body_volume(&s, "Block"));
+    make_60_long(&mut s);
+    assert!(rel(body_volume(&s, "Block"), drafted_block(60.0, 60.0)) < 1e-6, "{}", body_volume(&s, "Block"));
+
+    let turned = |s: &mut Session, axis: Value| {
+        run(s, "parameters.add", json!({"name": "turn", "expression": "30 deg"}));
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(s, "solid.move", json!({"bodies": ["Block"], "axis": axis, "angle": "turn"}));
+    };
+    let (cos, sin) = cos_sin(30.0);
+    let mut s = in_a_turned_component(|s| {
+        turned(s, json!([0, 0, 1]));
+        run(s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "body_name": "Cube"}));
+    });
+    // The block's long edge at 30° in the part is shown at 120°.
+    let p = json!({"bodies": ["Cube"], "dir1": [-sin, cos, 0], "dir1_ref": {"edge": [-20.0 * sin, 20.0 * cos, 0]}, "count1": 2, "spacing1": 20, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", p);
+    let copies = |s: &Session, degrees: f64| {
+        let (cos, sin) = cos_sin(degrees);
+        cube_at(s, Vec3::new(-0.5, 100.5, 0.5)) + cube_at(s, Vec3::new(-0.5 + 20.0 * cos, 100.5 + 20.0 * sin, 0.5))
+    };
+    assert_eq!(copies(&s, 120.0), 2);
+    turn_to_75(&mut s);
+    assert_eq!(copies(&s, 165.0), 2);
+
+    let mut s = in_a_turned_component(|s| {
+        turned(s, json!([0, 1, 0]));
+        run(s, "solid.box", json!({"length": 100, "width": 30, "height": 20, "corner": [0, 50, 0], "body_name": "Plate"}));
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Cut"}));
+        run(s, "sketch.line", json!({"points": [[90, 40], [90, 90]]}));
+        run(s, "sketch.finish", json!({}));
+    });
+    let edge = json!({"edge": [0, 10.0 * sin, 10.0 * cos]});
+    let p = json!({"faces": [[-65, 50, 20]], "body": "Plate", "sketch": "Cut", "direction": [0, -sin, -cos], "direction_ref": edge, "name": "Split"});
+    run(&mut s, "solid.split_face", p);
+    for degrees in [30.0, 75.0] {
+        run(&mut s, "parameters.change", json!({"name": "turn", "expression": format!("{degrees} deg")}));
+        let (got, want) = (smaller_top(&mut s), split_piece(degrees));
+        assert!(rel(got, want) < 1e-6, "{degrees}: {got} against {want}");
+    }
+}

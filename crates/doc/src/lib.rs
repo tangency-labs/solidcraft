@@ -67,6 +67,7 @@ mod feature_geometry;
 mod feature_refs;
 pub use feature_refs::LeftOn;
 mod flush_join;
+pub mod followed_direction;
 pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
 pub use face_anchor::FaceAttachmentStatus;
