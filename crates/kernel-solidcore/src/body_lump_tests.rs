@@ -404,6 +404,40 @@ fn point_lies_on_face_answers_through_solidcore() {
     assert_eq!(body.point_lies_on_face(99, Vec3::ZERO, 1e-6).unwrap(), None);
 }
 
+/// A cube's six faces asked in one go: each answer is a point of its own face with the direction
+/// out of the cube there, in the order asked.
+#[test]
+fn points_inside_faces_come_with_their_normals() {
+    let body = cube(10.0);
+    let faces: Vec<usize> = (0..6).rev().collect();
+    let found = body.points_inside_faces(&faces).unwrap();
+    assert_eq!(found.len(), 6);
+    for (&face, found) in faces.iter().zip(&found) {
+        let (p, n) = found.expect("a point and a normal");
+        assert!((p.dot(n) - 10.0).abs() < 1e-9, "face {face}: {p:?} {n:?}");
+        assert!(p.dist(body.point_inside_face(face).unwrap()) < 1e-9, "face {face}");
+        assert!(n.dist(body.face_normal_at(face, p).unwrap().unwrap()) < 1e-12, "face {face}");
+    }
+    assert!(body.points_inside_faces(&[99]).is_err());
+}
+
+/// A body that lost and gained faces numbers them with gaps, and its copy does not: each face still
+/// gets its own point and normal, as when it is asked for alone. A stop reaches the work.
+#[test]
+fn points_inside_faces_are_each_faces_own_and_stop() {
+    let corner = box_solid(Vec3::new(2.0, 3.0, 4.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let body = boolean(&nested_island(), &corner, BoolOp::Cut).unwrap().unwrap();
+    let faces: Vec<usize> = (0..body.record().faces.len()).collect();
+    let found = body.points_inside_faces(&faces).unwrap();
+    for (&face, found) in faces.iter().zip(&found) {
+        let (p, n) = found.expect("a point and a normal");
+        assert!(p.dist(body.point_inside_face(face).unwrap()) < 1e-9, "face {face}: {p:?}");
+        assert!(n.dist(body.face_normal_at(face, p).unwrap().unwrap()) < 1e-12, "face {face}: {n:?}");
+    }
+    let (answer, stopped) = solidcraft_smlib::stop::within_polls(1, || body.points_inside_faces(&faces));
+    assert!(stopped && matches!(answer, Err(crate::KernelError::Stopped(_))), "{answer:?}");
+}
+
 #[test]
 fn face_normal_at_answers_through_solidcore() {
     // The query itself is tested in solidcore-ops (`measure.rs`); this is the wrapper. On the
@@ -627,4 +661,17 @@ fn a_stopped_job_stops_a_ray() {
     let alone = stop.within(|| body.face_hits_by_ray(o, d));
     assert!(matches!(alone, Err(KernelError::Stopped(_))), "{alone:?}");
     assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
+}
+
+/// A stop reaches the search for a point inside one face too, which calls solidcore-ops directly.
+#[test]
+fn a_stopped_job_stops_a_point_inside_a_face() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    // (asked once first, as for the ray above)
+    let inside = body.point_inside_face(0).unwrap();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let kept = stop.within(|| body.point_inside_face(0));
+    assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
+    assert_eq!(body.point_inside_face(0).unwrap(), inside);
 }

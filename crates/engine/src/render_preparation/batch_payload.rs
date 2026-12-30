@@ -80,7 +80,26 @@ fn cancelled(cancel: &CancelToken) -> Result<()> {
 }
 pub(crate) fn count(value: &Value, cancel: &CancelToken) -> Result<Counts> {
     let mut counts = Counts { nodes: 0, edges: 0, strings: 0 };
-    let mut stack: [Option<Frame<'_>>; JSON_DEPTH] = std::array::from_fn(|_| None);
+    count_into(&mut counts, value, JSON_DEPTH, cancel)?;
+    Ok(counts)
+}
+
+/// Charge the outer array and each request exactly as if they were counted
+/// together. Keep only the first command needed for the initial submission.
+pub(crate) fn count_rows(mut rows: impl ExactSizeIterator<Item = Result<Value>>, cancel: &CancelToken) -> Result<(Value, Counts)> {
+    cancelled(cancel)?;
+    let mut counts = Counts { nodes: 1, edges: rows.len(), strings: 0 };
+    let first = rows.next().ok_or_else(|| bad("missing first saved request"))??;
+    count_into(&mut counts, &first, JSON_DEPTH - 1, cancel)?;
+    for row in rows {
+        count_into(&mut counts, &row?, JSON_DEPTH - 1, cancel)?;
+    }
+    Ok((first, counts))
+}
+
+fn count_into(counts: &mut Counts, value: &Value, limit: usize, cancel: &CancelToken) -> Result<()> {
+    let mut storage: [Option<Frame<'_>>; JSON_DEPTH] = std::array::from_fn(|_| None);
+    let stack = storage.get_mut(..limit).ok_or_else(|| bad("batch arena nesting limit"))?;
     let mut depth = 0;
     let mut next = Some(value);
     loop {
@@ -120,7 +139,7 @@ pub(crate) fn count(value: &Value, cancel: &CancelToken) -> Result<Counts> {
             }
         }
         if next.is_none() {
-            return Ok(counts);
+            return Ok(());
         }
     }
 }
@@ -135,6 +154,32 @@ impl Payload {
     /// before this new bulk allocation. The old command Value is caller-owned
     /// metadata and is dismantled here on the preparation worker.
     pub(crate) fn new(value: Value, counts: Counts, cancel: &CancelToken) -> Result<Self> {
+        let mut payload = Self::allocate(counts, cancel)?;
+        payload.append(value, cancel)?;
+        payload.finish(counts)
+    }
+
+    /// The outer array's edges are contiguous. Each child's complete subtree
+    /// is moved into the funded arena before requesting another row.
+    pub(crate) fn from_rows(rows: impl ExactSizeIterator<Item = Result<Value>>, counts: Counts, cancel: &CancelToken) -> Result<Self> {
+        let len = rows.len();
+        if len == 0 || counts.nodes <= len || counts.edges < len {
+            return Err(bad("batch row count exceeds reservation"));
+        }
+        let mut payload = Self::allocate(counts, cancel)?;
+        payload.nodes.push(Node::Array { begin: 0, end: len });
+        payload.edges.resize_with(len, || Edge { key: None, child: 0 });
+        let mut rows = rows;
+        for index in 0..len {
+            let row = rows.next().ok_or_else(|| bad("missing saved batch row"))??;
+            let edge = payload.edges.get_mut(index).ok_or_else(|| bad("batch row index exceeds reservation"))?;
+            edge.child = payload.nodes.len();
+            payload.append(row, cancel)?;
+        }
+        payload.finish(counts)
+    }
+
+    fn allocate(counts: Counts, cancel: &CancelToken) -> Result<Self> {
         cancelled(cancel)?;
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
@@ -143,8 +188,16 @@ impl Payload {
         if nodes.capacity() != counts.nodes || edges.capacity() != counts.edges {
             return Err(bad("batch arena capacity exceeds its reservation"));
         }
+        Ok(Self { nodes, edges, strings: 0 })
+    }
+
+    fn append(&mut self, value: Value, cancel: &CancelToken) -> Result<()> {
+        let Self { nodes, edges, strings } = self;
+        let mut at = nodes.len();
+        if at == nodes.capacity() {
+            return Err(bad("batch arena root exceeds reservation"));
+        }
         nodes.push(Node::Pending(value));
-        let mut at = 0;
         while at < nodes.len() {
             cancelled(cancel)?;
             let slot = nodes.get_mut(at).ok_or_else(|| bad("batch arena pending node"))?;
@@ -156,7 +209,10 @@ impl Payload {
                 Value::Null => Node::Null,
                 Value::Bool(v) => Node::Bool(v),
                 Value::Number(v) => Node::Number(Numeric::capture(v)?),
-                Value::String(v) => Node::String(v),
+                Value::String(v) => {
+                    *strings = add(*strings, v.capacity())?;
+                    Node::String(v)
+                }
                 Value::Array(values) => {
                     for value in values {
                         cancelled(cancel)?;
@@ -177,6 +233,7 @@ impl Payload {
                         }
                         let child = nodes.len();
                         nodes.push(Node::Pending(value));
+                        *strings = add(*strings, key.capacity())?;
                         edges.push(Edge { key: Some(key), child });
                     }
                     Node::Object { begin, end: edges.len() }
@@ -185,10 +242,14 @@ impl Payload {
             *nodes.get_mut(at).ok_or_else(|| bad("batch arena resolved slot"))? = resolved;
             at += 1;
         }
-        if nodes.len() != counts.nodes || edges.len() != counts.edges {
+        Ok(())
+    }
+
+    fn finish(self, counts: Counts) -> Result<Self> {
+        if self.nodes.len() != counts.nodes || self.edges.len() != counts.edges || self.strings != counts.strings {
             return Err(bad("batch arena accounting disagrees with conversion"));
         }
-        Ok(Self { nodes, edges, strings: counts.strings })
+        Ok(self)
     }
     pub(crate) fn heap_bytes(&self) -> Result<u64> {
         add(
@@ -200,6 +261,16 @@ impl Payload {
                 .ok_or_else(|| bad("batch arena actual capacity overflow"))?,
         )
     }
+    /// Saved shots share one funded arena. Decode only the current row, leaving
+    /// later requests frozen even if the corresponding setups are edited.
+    pub(crate) fn shot(&self, index: usize, cancel: &CancelToken) -> Result<Value> {
+        let Some(Node::Array { begin, end }) = self.nodes.first() else {
+            return self.value(cancel);
+        };
+        let row = self.edges.get(*begin..*end).and_then(|rows| rows.get(index)).ok_or_else(|| bad("missing saved shot request"))?;
+        self.node_value(row.child, 1, cancel)
+    }
+
     /// Exactly one per-shot raw command Value is reconstructed on the worker.
     /// Like individual command metadata it remains caller-owned, is moved into
     /// Prepared.params, and retires on that worker. It is not decoded renderer
@@ -255,4 +326,48 @@ impl Payload {
     pub(crate) fn test_capacities(&self) -> (usize, usize, u64) {
         (self.nodes.capacity(), self.edges.capacity(), self.strings)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_arena_saved_rows_match_eager_capacity_and_roundtrip_at_limit() {
+    use serde_json::json;
+    let token = CancelToken::default();
+    let rows = || {
+        (0..solidcraft_doc::render_settings::MAX_RENDER_SETUPS)
+            .map(|i| Ok(json!({"settings":{"row":i,"lights":[null,{"id":u64::MAX,"yaw":-0.0}],"name":format!("Shot {i}")}})))
+    };
+    let expected = Value::Array(rows().collect::<Result<Vec<_>>>().unwrap());
+    let eager = count(&expected, &token).unwrap();
+    let (first, counts) = count_rows(rows(), &token).unwrap();
+    assert_eq!(counts.bytes().unwrap(), eager.bytes().unwrap());
+    assert_eq!(first, expected[0]);
+    let arena = Payload::from_rows(rows(), counts, &token).unwrap();
+    assert_eq!(arena.test_capacities(), (eager.nodes, eager.edges, eager.strings));
+    assert_eq!(arena.value(&token).unwrap(), expected);
+    for (i, row) in rows().enumerate() {
+        let restored = arena.shot(i, &token).unwrap();
+        assert_eq!(restored, row.unwrap());
+        assert_eq!(restored["settings"]["lights"][1]["yaw"].as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_arena_saved_rows_refuse_capacity_drift_and_mid_build_cancellation() {
+    let token = CancelToken::default();
+    let rows = || (0..3).map(|_| Ok(Value::String(String::with_capacity(16))));
+    let (_, counts) = count_rows(rows(), &token).unwrap();
+    // Same serialized text, different actual capacity. Do not settle the lease.
+    let changed = (0..3).map(|_| Ok(Value::String(String::with_capacity(32))));
+    assert!(Payload::from_rows(changed, counts, &token).is_err());
+    let mut produced = 0;
+    let cancelled_rows = rows().inspect(|_| {
+        produced += 1;
+        if produced == 2 {
+            token.cancel();
+        }
+    });
+    assert!(Payload::from_rows(cancelled_rows, counts, &token).is_err());
+    assert_eq!(produced, 2, "do not materialize the tail after cancellation");
 }
