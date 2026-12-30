@@ -22525,26 +22525,15 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
 
 /// A point on edge `edge` of a body for the kernel to find it by: `p`, unless it lies at an end
 /// of the edge (an upstream edit moved the edge along it), where the edges meeting there are as
-/// near: then the edge's middle.
+/// near: then the middle of the edge's own curve.
 fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
-    let m = mb.mesh();
-    let Some(e) = m.edges.get(edge) else { return p };
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| mb.body.vertex_point(v));
     let tight = (mb.body.size() * 2e-3).max(1e-3);
-    let (Some(a), Some(b)) = (e.first(), e.last()) else { return p };
-    if p.dist(*a) > tight && p.dist(*b) > tight {
+    let at_an_end = mb.body.topology().edge_vertices(edge).is_some_and(|ends| ends.into_iter().filter_map(vertex).any(|end| p.dist(end) <= tight));
+    if !at_an_end {
         return p;
     }
-    let total: f64 = e.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let mut acc = 0.0;
-    for w in e.windows(2) {
-        let l = w[0].dist(w[1]);
-        if acc + l >= total / 2.0 {
-            let t = if l > 0.0 { (total / 2.0 - acc) / l } else { 0.0 };
-            return w[0] + (w[1] - w[0]) * t;
-        }
-        acc += l;
-    }
-    p
+    kernel::edge_middle(&mb.body, edge).ok().flatten().unwrap_or(p)
 }
 
 /// The edges a tapered fillet tapered (a point on each, with its taper).
@@ -49010,6 +48999,37 @@ mod world_placement_cache_tests {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+
+    /// A pick at an end of an edge is taken to the middle of the edge's own curve (#42580). A box 40 by
+    /// 30 by 20 with the edge along x at y = 30, z = 20 rounded by r: the arc on its x = 40 face runs
+    /// round (30 - r, 20 - r), a quarter turn from the top to the back, so its middle is r / √2 along
+    /// both. A display mesh's middle is on a chord, inside the arc, wherever the arc has an odd number
+    /// of them. A pick clear of the ends stays where it is.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_pick_at_the_end_of_an_arc_goes_to_the_middle_of_the_arc() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        for r in 1..=12 {
+            let r = f64::from(r);
+            let round = kernel::fillet(&block, &[Vec3::new(20.0, 30.0, 20.0)], r).unwrap();
+            let mb = ModelBody::new("Block".into(), round, 1);
+            let ends = [Vec3::new(40.0, 30.0 - r, 20.0), Vec3::new(40.0, 30.0, 20.0 - r)];
+            let turn = |a: f64| Vec3::new(40.0, 30.0 - r + r * a.det_sin(), 20.0 - r + r * a.det_cos());
+            let on_arc = |e: &usize| {
+                let Some(v) = mb.body.topology().edge_vertices(*e) else { return false };
+                let at = v.map(|v| mb.body.vertex_point(v as usize).unwrap());
+                ends.iter().all(|end| at.iter().any(|p| p.dist(*end) < 1e-9))
+            };
+            let arcs: Vec<usize> = (0..mb.body.edge_count()).filter(on_arc).collect();
+            let &[arc] = arcs.as_slice() else { panic!("r {r}: {arcs:?}") };
+            let middle = turn(std::f64::consts::FRAC_PI_4);
+            for end in ends {
+                assert!(off_the_ends(&mb, arc, end).dist(middle) < 1e-9, "r {r}: {:?} is not {middle:?}", off_the_ends(&mb, arc, end));
+            }
+            let clear = turn(std::f64::consts::FRAC_PI_6);
+            assert_eq!(off_the_ends(&mb, arc, clear), clear, "r {r}");
+        }
+    }
 
     /// The top face of a box with one rounded top edge chains to the round and on to the side
     /// it rolls into; the other sides meet at sharp edges and stay out.
