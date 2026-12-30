@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn the_radius_bounds_enclose_the_exact_spread_after_rotation_and_translation() {
-        let change = 19.0 * 2.0_f64.powi(-28);
+        let change = 19.0 * crate::math::det::powi(2.0, -28);
         let spread = 5.0 * change;
         for (a, b, shift) in [(5.0, 0.0, 41.0), (3.0, 4.0, 0.0), (3.0, 4.0, 4096.0)] {
             let make = || arc(a, b, shift, change);
