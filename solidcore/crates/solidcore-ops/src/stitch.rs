@@ -275,6 +275,9 @@ pub fn stitch_whole(
     })
 }
 
+/// Whether solids are told apart, and the whole, are no refusal.
+impl crate::session::Answer for (bool, Option<Body>) {}
+
 /// How [`stitch_with`] sews.
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the sewing
