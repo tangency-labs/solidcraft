@@ -1793,7 +1793,7 @@ fn restore_shifted_body_names(s: &mut Session, saved: &SavedModel, saved_state: 
             continue;
         }
         let Some(f) = s.doc.feature(f_id) else { continue };
-        if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::FrameMember { .. }) {
+        if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::FrameMember { .. } | FeatureKind::Split { .. }) {
             continue;
         }
         let Some(r) = s.model.result(f_id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else {
