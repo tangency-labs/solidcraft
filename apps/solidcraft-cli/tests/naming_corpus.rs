@@ -462,9 +462,10 @@ struct Pick {
     shape: Option<Shape>,
 }
 
-/// A face's area, centre and the length of its border, or an edge's length, centre and 0, from the
-/// kernel's own measures: two kernels mesh one face differently.
-type Shape = [f64; 5];
+/// A face's area, centre, the length of its border and the largest tolerance of its border's edges,
+/// or an edge's length, centre, 0 and 0, from the kernel's own measures: two kernels mesh one face
+/// differently.
+type Shape = [f64; 6];
 
 /// What the app's own look-up finds for a pick.
 #[derive(Clone, Debug)]
@@ -492,26 +493,32 @@ enum Picks {
 fn face_shape(b: &ModelBody, face: usize) -> Option<Shape> {
     let (area, c) = b.body.face_centroid(face).ok().flatten()?;
     let topology = b.body.topology();
-    let mut border = 0.0;
+    let (mut border, mut tolerance) = (0.0, 0.0f64);
     for e in 0..b.body.edge_count() {
         let sides = topology.edge_uses(e).map_or(0, |uses| uses.filter(|u| u.face as usize == face).count());
         if sides == 1 {
             border += b.exact_edge_measure(e)?.1;
+            tolerance = tolerance.max(b.body.edge_tolerance(e).unwrap_or(0.0));
         }
     }
-    Some([area, c.x, c.y, c.z, border])
+    Some([area, c.x, c.y, c.z, border, tolerance])
 }
 
 fn edge_shape(b: &ModelBody, edge: usize) -> Option<Shape> {
-    b.exact_edge_measure(edge).map(|(c, length)| [length, c.x, c.y, c.z, 0.0])
+    b.exact_edge_measure(edge).map(|(c, length)| [length, c.x, c.y, c.z, 0.0, 0.0])
 }
 
 /// Whether two shapes are one: each measure apart by no more than 1e-6 of its own size (of 1 mm at
-/// least), so a large area does not widen what its centre may differ by.
+/// least), so a large area does not widen what its centre may differ by. A face may differ by what
+/// its body leaves open besides: an edge may lie off the face by its tolerance, so kernels that cut
+/// the same face there have areas apart by a strip that wide along the border, and centres apart by
+/// what the strip weighs at most a border's half away.
 fn same_shape(a: &Shape, b: &Shape) -> bool {
-    let near = |x: f64, y: f64, size: f64| (x - y).abs() <= 1e-6 * size.max(1.0);
+    let near = |x: f64, y: f64, size: f64, open: f64| (x - y).abs() <= 1e-6 * size.max(1.0) + open;
     let far = a[1..4].iter().chain(&b[1..4]).fold(0.0f64, |s, v| s.max(v.abs()));
-    near(a[0], b[0], a[0]) && near(a[4], b[4], a[4]) && (1..4).all(|i| near(a[i], b[i], far.max(a[4])))
+    let strip = a[4] * a[5].max(b[5]);
+    let centre = if strip > 0.0 { strip / a[0].max(f64::MIN_POSITIVE) * a[4] / 2.0 } else { 0.0 };
+    near(a[0], b[0], a[0], strip) && near(a[4], b[4], a[4], 0.0) && (1..4).all(|i| near(a[i], b[i], far.max(a[4]), centre))
 }
 
 /// A pick on every face and edge of the bodies of `st`, at a point on it.
@@ -849,6 +856,19 @@ fn a_pick_that_finds_something_else_on_another_build_is_told() {
     assert_eq!(on(20.0, 3.0, true)[top("F2:top")], Outcome::Another);
     let without = on(10.0, 3.0, false);
     assert_eq!((without[top("F3:top")], without[top("F2:top")]), (Outcome::Nothing, Outcome::Same));
+}
+
+/// A face of 10 × 10 whose edges may lie 0.0001 mm off it is the same with 0.003 mm² more, which is
+/// less than the strip of 0.004 along its border, and another with 0.005 more, with a border 0.001
+/// longer, or where its edges leave nothing open.
+#[test]
+fn a_face_may_differ_by_what_its_edges_leave_open_and_no_more() {
+    let face = |area: f64, border: f64, tolerance: f64| [area, 0.0, 0.0, 0.0, border, tolerance];
+    let picked = face(100.0, 40.0, 1e-4);
+    assert!(same_shape(&picked, &face(100.003, 40.0, 1e-4)));
+    assert!(!same_shape(&picked, &face(100.005, 40.0, 1e-4)));
+    assert!(!same_shape(&picked, &face(100.0, 40.001, 1e-4)));
+    assert!(!same_shape(&face(100.0, 40.0, 0.0), &face(100.003, 40.0, 0.0)));
 }
 
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
