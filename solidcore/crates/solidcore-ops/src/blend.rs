@@ -3904,16 +3904,27 @@ fn overflow_first_split(
             }
         }
     }
-    let mut split_corners: Vec<usize> = Vec::new();
+    let mut split_corners: Vec<(usize, bool)> = Vec::new();
     for indices in at_vertex.values() {
-        if indices.len() >= 3
-            && indices
-                .iter()
-                .any(|&i| goes_first.get(i).copied().unwrap_or(false))
-        {
+        let lead_count = indices
+            .iter()
+            .filter(|&&i| goes_first.get(i).copied().unwrap_or(false))
+            .count();
+        if indices.len() >= 3 && lead_count >= 1 {
+            // When two or more edges of the same corner went in pass 1, pass 1 already built a
+            // partial mitre across them; continuing with pass 2 onto that mitre omits the
+            // 3-edge corner patch, so a single-pass refusal must not fall back to pass 2. When
+            // only one edge went in pass 1 (e.g. a wide upright cliff round beside two small
+            // top rounds), pass 1 made a single smooth round, so falling back to pass 2 stays
+            // valid if the single pass refuses.
+            let mitred_lead = lead_count >= 2;
             for &i in indices {
-                if !goes_first.get(i).copied().unwrap_or(false) && !split_corners.contains(&i) {
-                    split_corners.push(i);
+                if !goes_first.get(i).copied().unwrap_or(false) {
+                    if let Some(entry) = split_corners.iter_mut().find(|(idx, _)| *idx == i) {
+                        entry.1 |= mitred_lead;
+                    } else {
+                        split_corners.push((i, mitred_lead));
+                    }
                 }
             }
         }
@@ -3986,45 +3997,62 @@ fn overflow_first_split(
             rest_dropped.push(i);
         }
     }
-    if split_corners.iter().any(|i| rest_survived.contains(i)) {
+    let split_survived: Vec<(usize, bool)> = split_corners
+        .iter()
+        .copied()
+        .filter(|(i, _)| rest_survived.contains(i))
+        .collect();
+    if !split_survived.is_empty() {
+        let must_not_fall_back = split_survived.iter().any(|&(_, mitred_lead)| mitred_lead);
         // A multi-edge corner was split across the two passes without the first pass consuming
-        // its remaining edges: run every picked edge in one pass instead of building a second
-        // pass onto the already-altered corner (which drops the corner patch or fails).
-        let Some((mut whole, log)) = whole.take() else {
+        // its remaining edges: try running every picked edge in one pass instead of building a
+        // second pass onto the already-altered corner (which drops the corner patch or fails).
+        // If that single pass is refused and pass 1 only rounded a single edge at each split
+        // corner, put the first pass's log and note back and continue with the two passes.
+        if let Some((mut whole, log)) = whole.take() {
+            let (order, copied) = (b.edge_list(), whole.edge_list());
+            if let Some(all_again) = edges
+                .iter()
+                .map(|e| {
+                    let at = order.iter().position(|x| x == e)?;
+                    copied.get(at).copied()
+                })
+                .collect::<Option<Vec<EdgeId>>>()
+            {
+                let first_log = std::mem::replace(&mut k.blend_face_log, log);
+                let note = crate::session::note();
+                let all_turns: Vec<(EdgeId, EdgeEndTurns)> = all_again
+                    .iter()
+                    .copied()
+                    .zip(edge_turns.iter().copied())
+                    .collect();
+                let one = together(
+                    &all_again,
+                    section(sizes),
+                    turn,
+                    &all_turns,
+                    &[],
+                    contract,
+                    trim,
+                );
+                match pass_or_refuse(k, &mut whole, one)? {
+                    Ok(_) => {
+                        untagged_under(&mut whole, PASS_PICKED_ID)?;
+                        dropped.fill(false);
+                        return Ok(Ok(whole));
+                    }
+                    Err(e) if must_not_fall_back => return Ok(Err(e)),
+                    Err(_) => {
+                        k.blend_face_log = first_log;
+                        crate::session::note_back(note);
+                    }
+                }
+            } else if must_not_fall_back {
+                return Ok(Err(Error::Exception));
+            }
+        } else if must_not_fall_back {
             return Ok(Err(Error::Exception));
-        };
-        k.blend_face_log = log;
-        let (order, copied) = (b.edge_list(), whole.edge_list());
-        let Some(all_again) = edges
-            .iter()
-            .map(|e| {
-                let at = order.iter().position(|x| x == e)?;
-                copied.get(at).copied()
-            })
-            .collect::<Option<Vec<EdgeId>>>()
-        else {
-            return Ok(Err(Error::Exception));
-        };
-        let all_turns: Vec<(EdgeId, EdgeEndTurns)> = all_again
-            .iter()
-            .copied()
-            .zip(edge_turns.iter().copied())
-            .collect();
-        let one = together(
-            &all_again,
-            section(sizes),
-            turn,
-            &all_turns,
-            &[],
-            contract,
-            trim,
-        );
-        if let Err(e) = pass_or_refuse(k, &mut whole, one)? {
-            return Ok(Err(e));
         }
-        untagged_under(&mut whole, PASS_PICKED_ID)?;
-        dropped.fill(false);
-        return Ok(Ok(whole));
     }
     for i in rest_dropped {
         let taken = if run_on.contains(&i) {

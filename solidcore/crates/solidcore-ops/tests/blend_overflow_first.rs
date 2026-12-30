@@ -1845,3 +1845,114 @@ fn an_unequal_radius_three_edge_corner_meeting_a_corner_hole_refuses_in_either_e
         );
     }
 }
+
+/// PR #44564 geometry review: a 3-edge corner where two small top rounds (`1.038 mm`) meet a
+/// single wide upright round (`20.9568 mm`, wider than the `17.7569 mm` face beside it) must
+/// fall back to the two-pass cliff-overflow build when the single pass over all three edges is
+/// refused, matching the two-pass rolling-ball-on-cylinder solid (`~8080.14 mm³`, 8 faces).
+#[test]
+fn a_wide_upright_round_beside_two_small_top_rounds_falls_back_to_two_passes() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (bx, by, bz) = (24.9647, 17.7569, 23.1367);
+    let corner_pts = [
+        [bx * 0.5, 0.0, bz],
+        [0.0, by * 0.5, bz],
+        [0.0, 0.0, bz * 0.5],
+    ];
+    let body = solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap();
+    let edges = notch_rim_edges(&body, &corner_pts);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &edges,
+        &[1.038, 1.038, 20.9568],
+        &[],
+        Corners::Filled,
+    )
+    .expect("wide upright + two small top rounds must build via two-pass fallback");
+    assert_eq!(made.dropped, vec![false; 3]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.counts().unwrap()[0], 8);
+
+    let v = body.volume(1e-8).unwrap();
+    // Rolling-ball upright cylinder R=20.9568 trimmed at y=17.7569 leaves 8081.8052 mm³; the two
+    // 1.038 mm top rounds trim another ~1.6628 mm³ off the surviving y=0 edge and upright transition.
+    assert!(
+        (v - 8_080.142_445).abs() <= 1e-3,
+        "expected ~8080.1424 mm³, got {v}"
+    );
+}
+
+/// PR #44564 geometry review: a box (`16.8315 x 24.8690 x 25.8412`) with two top blind holes
+/// where Hole 1 (`r = 2.5329` at `(2.2930, 3.0687)`) breaks through the `x = 0` side wall and
+/// splits the `x = 0` top edge into `[0, 1.9927]` and `[4.1447, 24.8690]`:
+/// - when all 9 edge pieces (4 top + 4 upright, including the short `[0, 1.9927]` segment) are
+///   picked at `R = 2.7393`, holes-first matches fillet-first exactly (`10204.457720 mm³`,
+///   23 faces, sound);
+/// - when only 8 edges are picked (omitting the short `[0, 1.9927]` segment at `(0, 0, bz)`),
+///   corner `(0, 0, bz)` has only two picked edges and builds the exact 2-edge-mitre solid
+///   (`22` faces, sound, exceeding fillet-first by the exact analytical integral
+///   `0.444533264 mm³` between the 2-edge mitre and 3-edge ball outside Hole 1).
+#[test]
+fn a_box_with_a_side_breaking_hole_matches_fillet_first_when_all_split_edge_pieces_are_picked() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (bx, by, bz) = (16.8315, 24.8690, 25.8412);
+    let holes = [
+        ([2.2930, 3.0687, 11.9366], 2.5329, 30.0),
+        ([1.9875, 7.1071, 16.2589], 1.4087, 30.0),
+    ];
+    let r = 2.7393;
+    let eight_pts = [
+        [bx * 0.5, 0.0, bz],
+        [bx, by * 0.5, bz],
+        [bx * 0.5, by, bz],
+        [0.0, by * 0.75, bz],
+        [0.0, 0.0, bz * 0.25],
+        [bx, 0.0, bz * 0.5],
+        [bx, by, bz * 0.5],
+        [0.0, by, bz * 0.5],
+    ];
+    let mut nine_pts = eight_pts.to_vec();
+    nine_pts.push([0.0, 1.0, bz]); // short x = 0 top segment [0, 1.9927] split off by Hole 1
+
+    // Fillet-first reference (rounds the entire x = 0 top edge before Hole 1 splits it).
+    let ff_box = solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap();
+    let ff_edges = notch_rim_edges(&ff_box, &eight_pts);
+    blend(&ff_box, Blend::Round, &ff_edges, &[r], &[], Corners::Filled).unwrap();
+    let ff = cut_blind_holes(ff_box, &holes);
+    assert!(ff.check(CheckLevel::All).unwrap().is_valid());
+    let vr = ff.volume(1e-8).unwrap();
+    let fr = ff.counts().unwrap()[0];
+
+    // All 9 pieces picked (including the short x = 0 top segment): exact match to fillet-first.
+    let hf9 = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap(),
+        &holes,
+    );
+    let e9 = notch_rim_edges(&hf9, &nine_pts);
+    let made9 = blend(&hf9, Blend::Round, &e9, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made9.dropped, vec![false; 9]);
+    assert!(hf9.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(hf9.counts().unwrap()[0], fr);
+    let v9 = hf9.volume(1e-8).unwrap();
+    assert!((v9 - vr).abs() <= 1e-8 * vr, "9-edge {v9} vs FF {vr}");
+
+    // Only 8 pieces picked (short x = 0 segment omitted): exact 2-edge mitre at (0, 0, bz).
+    let hf8 = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap(),
+        &holes,
+    );
+    let e8 = notch_rim_edges(&hf8, &eight_pts);
+    let made8 = blend(&hf8, Blend::Round, &e8, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made8.dropped, vec![false; 8]);
+    assert!(hf8.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(hf8.counts().unwrap()[0], fr - 1);
+    let v8 = hf8.volume(1e-8).unwrap();
+    let exact_mitre_minus_ball_outside_hole1 = 0.444_533_264_349;
+    assert!(
+        ((v8 - vr) - exact_mitre_minus_ball_outside_hole1).abs() <= 1e-5,
+        "8-edge delta {} vs exact analytical {}",
+        v8 - vr,
+        exact_mitre_minus_ball_outside_hole1
+    );
+}
