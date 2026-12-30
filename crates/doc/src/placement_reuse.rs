@@ -1342,6 +1342,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         // Read by an open alone, never an input.
         midsurface_facing_unsaid: _,
+        // Said beside a feature's result, never an input.
+        regions_to_check: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,

@@ -2016,6 +2016,27 @@ Each entry says:
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
 
+### 245. Delete Face never takes a chamfer, round or wall that keeps a closed rim (APP-172)
+- **SolidCraft's main:** where the picked faces alone can't go, Delete Face may take more faces along. One rule adds each face that borders the pick and meets at most one other face. It was made for the last side of a wall whose top, ends and other side are picked (#23699). For a chamfered hole main seldom gets there, as it carries the chamfer's cone on to its point.
+- **Before (the port, up to scx 0.4.0):** scx didn't carry that cone on to its point, so this rule took the chamfer, the countersink or the hole's rounded mouth along and filled the whole hole, unasked. The same with a pin: with only its top picked, the whole pin went.
+- **Now:** the edges decide that the face left over shares with faces that stay.
+
+| these edges | example | what happens |
+|---|---|---|
+| open rows with loose ends | the foot of a wall's last side | the face goes along, as before |
+| at least one closed loop, in one edge or several | chamfer, round, countersink, ball-shaped mouth, a pin's wall | the face stays; the step is refused and names it with its place |
+
+- **The refusal**, for example: "the conical face at (30.5, 15, 19.5) can't be carried on to close it. Select it too if it should go." It is only given where the step works with that face picked too.
+- **It is said now:** the reply of `face.delete` lists in `warnings` what went beyond the pick. The window showed it already.
+- **Example:** a plate 40 x 30 x 20, a hole of radius 10 with a 1 mm chamfer, the hole's wall picked: refused; before 24000 mm³, the plain plate. Right is 22606.180 mm³, a pit 11 mm deep, from the next scx on (0.5.0, PF11984); then the step builds without a change here. The rule stays for what scx still refuses.
+- **Existing designs:** a design saved with a hole filled that way keeps its saved shape, also through edits elsewhere, and says why the step no longer builds. With the chamfer picked too the step fills the hole again.
+- **How such a design is found:** a saved step holds while its number is this build's. That number was scx's results epoch alone, so a change of SolidCraft's own code on the same scx never rebuilt a saved step and nothing was said. SolidCraft's own number is added to it now (`OWN` in `result_versions.rs`), raised with each change of what our code makes or refuses. Designs saved before the raise are rebuilt once beside the window, as after an scx update. A design saved by a build with the same number opens without a rebuild.
+- **Plan (the port only, from round 55 on):** the digest of the modelling sources that the programs carry already (`SOLIDCRAFT_EVALUATION_SOURCE`) takes the place of the number raised by hand, so nobody has to remember it. A forgotten number would leave a wrong shape standing without a message. The cost: every saved step is rebuilt once after each release that touches a modelling crate. In the port that happens with nearly every release anyway, as scx changes.
+- **Open, for when scx goes into SolidCraft's main:** main raises a number by hand for each kind of step and keeps the saved results up to the first step whose number differs. With the digest every step would be rebuilt after each such release, which is new for main's users. Whether main keeps its numbers, with the scx version beside them, or takes the digest is bherbruck's decision. Nothing of this goes to main before that.
+- **Unchanged:** a blind hole's floor goes with its wall (every edge of it borders the pick). Pattern of picked faces still copies the chamfer with a hole's wall and says so; nothing is taken off the body there.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `a_row_of_edges_is_open_only_where_it_has_loose_ends`, `a_face_that_keeps_a_closed_rim_is_named_and_never_taken_along`, `the_grown_entry_takes_the_wall_side_left_standing`; engine `a_blind_holes_wall_alone_takes_its_floor_and_says_so`, `a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again`, `a_design_with_this_builds_numbers_opens_without_a_rebuild`.
+
 ### 246. Two solids that scx can't compare to the end are not taken as the same, and it is said
 - **SolidCraft's main:** Extract to File, Replace with Link, Find Identical Copies and Break Link take two solids as the same when they measure the same and their faces lie in the same places (#42417, #42460). It has no words for a comparison that can't decide.
 - **Before (the port):** equal measures were enough: volume, area, centre and box. So a beam with its two holes nearer the middle, or a plate and its mirror image, counted as a copy.
@@ -2081,11 +2102,11 @@ Each entry says:
 ### 251. The message that a body came out differently names the volumes only where they are quickly had (APP-185)
 
 - **Before:** opening a design measured the saved and the rebuilt body for this message to a relative 1e-9, with their areas, moments and merged edges, and always gave both volumes to 0.001 mm³. On the offset walls of a thickened loft that took about 30 s, most of the time the design needed to open.
-- **Now:** only the volume is measured, to a relative 1e-7 and with a fixed amount of work (2^17 units, under a second on such walls), and once for a body in one opening. Where a body needs more, the message says "volumes not compared: the body takes too long to measure", so that nobody reads the volume as unchanged; it still names the face or edge that differs and the numbers of faces, edges and vertices. Decimals the measure's own error does not carry are not printed, and two volumes too close to tell apart are given as one number twice.
+- **Now:** only the volume is measured, to a relative 1e-7 and with a fixed amount of work (2^17 units, under a second on such walls), and once for a body in one opening. Where a body needs more, the message says "volumes not compared: the body takes too long to measure", so that nobody reads the volume as unchanged; it still names the face or edge that differs and the numbers of faces, edges and vertices. Digits the measure's own error does not carry are not printed: from an error of half a cubic millimetre on, the volume is "about" its value in tens, hundreds and so on ("about 8000000 mm³"). Two volumes too close to tell apart are given as one number twice.
 - **Unchanged:** what counts as the same body, and the check of volume and area behind a body found the same, which stays at 1e-9.
 - **Existing designs:** none builds otherwise; only the words change.
 - **Decided:** this port, 2026-12-29.
-- **Tests:** kernel `a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain`; engine `a_body_too_long_to_measure_is_said_to_be_without_volumes`.
+- **Tests:** kernel `a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain`, `a_large_volume_is_said_to_be_about_what_it_is`; engine `a_body_too_long_to_measure_is_said_to_be_without_volumes`.
 
 ### 253. A saved Match on a target turned over by Reverse Normal may come out facing the other way, and says so
 - **SolidCraft's main** (#42459): a new Match takes the side of its target, turned over or not. One saved before 0.77.0 keeps the side of the target's surface, as if the target had not been turned.
@@ -2116,6 +2137,59 @@ Each entry says:
 - **Existing designs:** the same rule; the port has built them so since scx 0.3.0 at the latest. A design saved by SolidCraft that differs is reported as come out differently.
 - **Decided:** scx, 2026-12-30.
 - **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).
+
+### 256. An inside round longer than both legs of a corner is refused (APP-193, scx #2624)
+- **Before:** where scx refuses an inside round as too large, SolidCraft carries one of the two faces on, rounds again and cuts the round off where the face ends. With both faces shorter than the radius the ball touched neither, and the round came out higher at one end than at the other, with nothing said.
+- **Now:** such a round is refused with scx's own reason and the radius that fits. SolidCraft's main refuses it too.
+- **Example:** an L with 35 mm free on both legs, 5 thick and 20 long. Radius 36 gave 13052.574 mm³; now it says that a radius of 35 mm builds, which gives 12757.745.
+- **Unchanged:**
+  - A round longer than one leg only: the ball rolls over the short leg's end. With legs of 35 and 60, radius 36 gives 15552.663.
+  - Chamfers, and rounds given by their chord width, keep their section and are cut off at both ends alike: a chamfer of 36 gives 20440.000, the round with the chord of radius 36 gives 13062.294.
+- **The rule:** the round is refused where nothing of either face is left, however little the radius is too large: 35.001 on legs of 35 too. Each face is followed by the steps' own history, so another face level with it elsewhere on the part doesn't count.
+- **Except:** where the ball rolls on from the other face onto the next without a corner, for instance from a wall onto the round of its top edge, it rests there and the round is right.
+- **Also right:** a ball that touches the longer leg exactly at its own end (to 1e-6 mm) uses that leg up too, and is built: legs of 35 and √1295 = 35.986 with radius 36 give 13151.274 mm³. With the longer leg 0.001 mm shorter the round is refused.
+- **Not covered:** a leg wider than the edge. Some of it is left beside the round, so a round past its end can still be built there.
+- **Not asked:** a round scx builds itself (35 on legs of 35 uses both up exactly), and outside edges, where a round past both far edges can be right.
+- **Existing designs:** the same rule: rebuilt, such a round is refused with that message.
+- **Decided:** the port coordinator and scx, 2026-12-30.
+- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_round_that_uses_the_long_leg_up_exactly_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
+
+### 258. Sketch regions of one area are listed in SolidCraft's order again, and picks saved by number keep their region (APP-196)
+- **What it is about:** a feature may hold a sketch region by its number in the sketch's list. The list goes by the first curve, then largest first. Regions of one area, such as the four lobes of two crossed ellipses, are told apart there only by the last digits of their areas.
+- **SolidCraft's main:** leaves it at that. Its order changed twice, and it follows no pick saved before: 0.62.0 sums the areas about another point (#29898), and 0.64.0 has its own `sin`, `cos`, `atan2` and `hypot` where the C library of the system gave the last digits of a region with arcs until then.
+- **Before, on scx** (PF5292, test builds since 2026-12-17): regions of one area were listed in the order their outlines are found. Picks saved up to 0.61.0 were followed; those saved by 0.62.0 or later were not, and took another lobe without a word.
+- **Now:** the order is main's. To compare regions of one area, and for nothing else, their corners and areas are found a second time with main's four functions (the `libm` crate and main's own `atan2`; `det::rounding_as_main`). A design picks by the place this gives, and only the same last digits give the same place. What is built keeps scx's correctly rounded functions. The region a pick stands for is the one it was when the design was saved:
+  - saved up to 0.61.0 (format 88): renumbered from the order of that time (`tied-profile-order`);
+  - saved by 0.62.0 or 0.63.0 (formats 89 and 90): renumbered from the areas correctly rounded (`tied-profiles-largest-first`);
+  - saved by 0.64.0 or later, or by main: left as it is;
+  - saved by a test build on scx that lists `tied-profile-order`: renumbered once from that build's order (`tied-profiles-largest-first`).
+- **Bodies too:** an Extrude that takes every region names its bodies in the order of the list. The order of the test builds since 2026-12-17 therefore also swapped bodies: in `drawn-material-star-0.69.0.sc`, opened without its saved bodies, a move of Body2 took another point of the star, without a word (bherbruck on #42580). With main's order Body2 is main's again.
+- **Bodies in designs of those test builds:** a step that takes every region has no number to rewrite. Where its bodies come in another order now, their stored names are put in that order, so each body keeps its name (Extrude, Revolve, Sweep, Sheet Base, Patch). Where a body's own name can't be told, the step warns at its bodies: "Some bodies of Copies are the same size and may have swapped names since this design was saved. Check the steps after this one." That is so for a pattern or mirror that copies such a step into several bodies, and for a thin wall along the regions' outlines. Where both orders agree nothing is said. Saved bodies stay: a file that holds them opens with them, and the warnings of this decision come when the step is made again. The names stored in the new order are not overwritten by the saved bodies' order meanwhile.
+- **Bodies, not followed:** where a step takes every region, a release's design saved up to 0.63.0 names its bodies in today's order, as on main.
+- **Also:** steps that build an older design to look for its names build it with the picks already followed.
+- **Said to be checked:** a file saved up to 0.63.0 does not say which system's library decided. Correct rounding is the nearest to those libraries, so its region is taken. Where main's library puts another region at that number, the feature carries the warning "Extrude1 picks a region by its number, and several regions here have the same size. Check that it's the right one.", at a point in the region. It goes when another region is picked, or when the design is saved and opened again. Where both give one region nothing is said. So a pick saved up to 0.63.0 can take another of the equal regions. In a circle of radius 182 with six of 4.2 on its rim, saved by 0.60.2 on Linux, that is 5 of 12 numbers, each with the warning; the other 7 keep their region.
+- **Can't be told apart:** a design saved by 0.62.0 or later and then saved again by one of those test builds. It is read as the test build showed it, since that is what was last seen and saved.
+- **Not cured:** regions between circles saved up to 0.41: #16607 (0.42.0) changed how corners between two arcs are placed. Ellipse lobes saved before 0.45.0. Until 0.44.1 the piece of an outline next to a crossing was a straight chord; #18415 (2026-11-18) keeps the exact curve there, which gave the areas other last digits. Of the changes between the two releases it is the one that fits; it was not tested alone.
+- **Example:** half axes 40 and 20 about (0, 0), region 1: the lobe at +y in 0.61.0, at -x since 0.62.0.
+- **Decided:** the port coordinator, 2026-12-30, after bherbruck's report on #42580.
+- **Tests:** math `main_s_rounding_holds_inside_the_call_alone`; sketch `the_pieces_of_circles_on_a_rim_are_listed_as_solidcraft_lists_them`, `the_lobes_of_two_crossed_ellipses_are_listed_as_solidcraft_lists_them`; doc `a_large_design_has_its_picks_by_place_followed`; engine `the_second_body_of_two_regions_of_one_size_is_the_smaller_one`, `two_bodies_of_one_size_keep_the_names_a_test_build_gave_them`, `copies_of_bodies_of_one_size_are_said_to_be_checked_where_the_order_changed`, `saved_bodies_of_one_size_stay_where_they_were_until_their_step_is_made_again`, `a_region_that_the_maths_libraries_place_differently_is_said_to_be_checked`, `a_lobe_picked_by_its_place_is_the_one_it_was_when_saved`, `an_older_revolve_of_a_sector_picked_by_place_stays_on_its_side`.
+
+### 260. An Edit Face saved on solidcore raises the corner it was made at (APP-198)
+- **The case:** an edit of a flat face names the points of the face's net by their index. solidcore starts the net on the top of an extruded outline at another corner than scx.
+- **Before:** the edit moved the corner scx has at that index. On the prism (0, 0), (20, 0), (18, 9), (2, 12), 8 mm tall, with the corner at (20, 0) raised by 2, that gave 1598 mm³ for 1605. On a triangle the volume stays equal and only the corner is wrong. SolidCraft said that the body came out differently.
+- **Now:** as the file opens, the places of the net's four corners are read from the saved model (the edited face less the edit) and kept with the edit. Each displacement goes to the corner nearest the one it was made at, also after a dimension changes.
+- **Refused:** where the face has changed so much that two ways of matching the corners are about as near, the edit asks to be made again, rather than raise some corner.
+- **Limit:** corners are matched by place, not by name. A design changed after opening so that the face turns half or more of the way to its next corner can raise another corner, or be refused. As it opens the corner is exact.
+- **Not covered:** a file saved without its model, a signed one, and one an earlier build of this port has already saved again. There the index is taken, as before. Edits made on scx are unchanged.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** doc `a_triangles_corner_is_raised_wherever_its_net_starts`, `a_quadrilaterals_corner_is_raised_wherever_its_net_starts`, `the_corners_an_edit_was_made_at_are_read_from_the_edited_body`; engine `an_edit_face_saved_by_0_77_0_raises_the_corner_it_was_made_at`, `an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same`.
+
+### 261. A side merged from several sketch lines is looked for under the name it was saved with (APP-199)
+- **The case:** sketch lines that meet a hair off straight give one side. Since SolidCraft's main #35622 a new design names it by those lines; an older design keeps the name guessed before (`F2:side:l7#1`).
+- **Before (round 53):** as an older design opened, the port checked its numbered names on a model that already had the new names. It found none of the old ones there and left the picks to be made again: in `merged-side-round-both-0.69.0.sc` the round was lost (36963 mm³ for 36943.686). Rounds 51 and 52 kept it.
+- **Now:** that check reads the design with the names it was saved with.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** doc `a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved`; engine `a_round_on_a_side_0_69_0_named_after_the_line_between_its_two_lines_is_rebuilt`, `a_round_of_0_69_0_on_a_merged_side_is_made_again_when_the_side_is_named_after_another_line`.
 
 ### 262. A draft adds its angle to the lean the face has, as on solidcore (APP-183)
 - **What it is about:** a draft on a face that leans already. On a 20 mm cube one side is drafted 5° about its foot and then 3°.

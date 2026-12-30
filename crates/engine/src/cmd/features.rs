@@ -11917,12 +11917,21 @@ fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
     let picked = faces_body(s, p, &faces);
     let heal = bool_(p, "heal").unwrap_or(true);
     let grow = bool_(p, "grow").unwrap_or(true);
-    add_face_feature(
+    let mut reply = add_face_feature(
         &picked,
         s,
         p,
         FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, grow },
-    )
+    )?;
+    // What went beyond the pick is said in the reply only, not as a lasting warning on the feature.
+    let beyond = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.model.state().grown_faces(id).map(solidcraft_doc::GrownFaces::notice));
+    if let (Some(notice), Some(reply)) = (beyond, reply.as_object_mut()) {
+        match reply.entry("warnings").or_insert_with(|| json!([])) {
+            Value::Array(said) => said.push(json!(notice)),
+            other => *other = json!([notice]),
+        }
+    }
+    Ok(reply)
 }
 
 fn offset_face(s: &mut Session, p: &Value) -> Result<Value> {

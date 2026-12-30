@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# The functions SolidCraft's main rounds with, behind `det::rounding_as_main` (decision 258).
+libm = { workspace = true }
 # scx's correctly rounded transcendental functions, behind `det`.
 scx-num = { workspace = true }
 # scx's loose profile checks (PF5068): Seg2Geom::check calls them.

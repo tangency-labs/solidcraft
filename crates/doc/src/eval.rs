@@ -3980,11 +3980,11 @@ impl UpgradeEvaluation {
     pub(crate) fn upgrading_drawings<T>(
         drawings: Vec<crate::drawing::Drawing>,
         upgrade: impl FnOnce() -> crate::Result<T>,
-    ) -> crate::Result<(UpgradeEvaluation, T, Vec<crate::drawing::Drawing>, Vec<String>)> {
+    ) -> crate::Result<(UpgradeEvaluation, T, Vec<crate::drawing::Drawing>, crate::former_names::ToSay)> {
         UPGRADE_EVALUATION.with(|slot| slot.borrow_mut().take());
         let done = crate::former_names::with_drawings(drawings, upgrade);
         let made = UPGRADE_EVALUATION.with(|slot| slot.borrow_mut().take());
-        done.map(|(told, drawings, warnings)| (UpgradeEvaluation(Arc::new(std::sync::Mutex::new(made))), told, drawings, warnings))
+        done.map(|(told, drawings, to_say)| (UpgradeEvaluation(Arc::new(std::sync::Mutex::new(made))), told, drawings, to_say))
     }
 
     /// Hand `model`'s results on from a format step to the document being read
@@ -15825,6 +15825,9 @@ impl Model {
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
+                // Not in the cached result: how the design was opened says it, not what was built.
+                let (warning, location) =
+                    if error.is_none() { doc.with_regions_to_check(f, &before, &state, warning, location) } else { (warning, location) };
                 // Not in the cached result: its notes follow the sketches as they are now (`renote`
                 // below).
                 reuse &= error.is_some() == unkept_error;
@@ -46613,9 +46616,9 @@ fn eval_feature_kind(
                 });
                 let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
-                let b = match b.face_numbers.as_ref().filter(|_| was.is_none()) {
-                    Some(numbers) => crate::lineage::imported_tool(imported, f.id, carried, source, numbers),
-                    None => crate::lineage::linked_tool_from(imported, f.id, carried, source),
+                let b = match was {
+                    None => crate::lineage::imported_tool(imported, f.id, carried, source, &b.body, b.face_numbers.as_deref()),
+                    Some(_) => crate::lineage::linked_tool_from(imported, f.id, carried, source),
                 };
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()

@@ -171,7 +171,7 @@ The list also holds decisions that are not built yet, such as 216. This table do
 | 150 | Measuring | Classify Points has one zone for "on", and a point where the face has no normal is still answered. | C | 105, 107 | `61fea3365ac`, `15d1abb15d0`, `f9a6a2273af` | related: #32815 | no |
 | 151 | Measuring | A body's size is its exact span, not a box grown by its accuracy. | B | – | `50da763f70f`, `d79a5552649`, `0c3e7ebb1b0`, `7da6b19f10f` | not started | no |
 | 152 | Measuring | Thickness analysis samples inside flat faces, so a thin rim is seen. | B | – | `6398cb32852`, `2efe1597bfa` | not started | no |
-| 153 | Sketches | Profiles of equal area keep one order, so a saved pick keeps its lobe. | A | – | `ffb3bdd277c` | not started | yes |
+| 153 | Sketches | A pick of a profile by its number, saved up to 0.63.0, keeps its lobe where several have one area; the order itself, by which an Extrude's bodies are named too, is main's. | A | 258 | `ffb3bdd277c` | not started | yes |
 | 154 | Sketches | A linked circle or ellipse resized upstream counts as a sketch edit. | A | – | `1cb8a5365fd` | not started | no |
 | 155 | Sketches | Sketch Intersect cuts each face exactly; only a face the kernel refuses comes from the display mesh. | C | 117 | `0f55b71082d`, `06d0529a68e` | not started | no |
 | 156 | Sketches | Curves and splines in sketches are read and compared exactly, whatever form the kernel gives them. | B | – | `134d6112f40`, `70b5510b22b` | not started | no |
@@ -201,7 +201,7 @@ The list also holds decisions that are not built yet, such as 216. This table do
 | 180 | File format | `pole-edge-numbers`: names saved while poles were edges are rewritten, and a joint origin saves which face gives its height. | D | 57 | `284c919cac8`, `8e41ae7e673`, `9cb3bd092ac` | not started | yes |
 | 181 | File format | `ruled-surface-side`: a Ruled Surface saves the side it faces. | D | 231 | `a18e04a02e2` | not started | no |
 | 182 | File format | `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. | D | 94 | `a4a78772fa7` | not started | no |
-| 183 | File format | `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. | D | – | `ffb3bdd277c`, `4b4b66b186e` | not started | no |
+| 183 | File format | `tied-profile-order`: picks of profiles with equal areas saved up to 0.61.0 are rewritten to main's order. `tied-profiles-largest-first`: the same for picks saved by 0.62.0 and 0.63.0 and by the port's own test builds, whose bodies of one size also keep their names. | D | 258 | `ffb3bdd277c`, `4b4b66b186e` | not started | no |
 | 184 | File format | `torus-side-face-name`: a torus's face saves its role as its name. | D | 104 | `b3c7d9fee89` | not started | no |
 | 196 | File format | `draft-from-pull`: a Draft saved by the port's earlier builds keeps measuring its angle from the pull direction. | D | 262 | round 55 | not started | no |
 | 185 | Checks in `cargo xtask` | New checks: kernel thread stacks, failure locations, decisions taken from meshes, copies of maths functions, hand-made samplers. | A | – | `4914ad58031`, `14fcdbbd98f`, `02bce9c6f53`, `82c84a4fbf3` | not started | yes |
@@ -250,7 +250,7 @@ Two lines in the plan also need correcting:
 | 179 | D | **File format:** `midsurface-saved-pair-order`: a Midsurface's saved pair says which way its sheet faces. |
 | 181 | D | **File format:** `ruled-surface-side`: a Ruled Surface saves the side it faces. |
 | 182 | D | **File format:** `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. |
-| 183 | D | **File format:** `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. |
+| 183 | D | **File format:** `tied-profile-order`, `tied-profiles-largest-first`: picks of profiles with equal areas saved up to 0.63.0, or by the port's test builds, are rewritten to main's order. |
 | 184 | D | **File format:** `torus-side-face-name`: a torus's face saves its role as its name. |
 | 196 | D | **File format:** `draft-from-pull`: a Draft saved by the port's earlier builds keeps measuring its angle from the pull direction. |
 | 106 | C | **Picks:** A pick on one piece of a parted edge, at a loft's corner, on a stacked copy or on a round of one face goes by its saved point. |
@@ -415,6 +415,7 @@ These need no new decision, but the connecting code has to keep them.
 - `ruled-surface-side` (topic 181)
 - `split-face-attachment` (topic 182)
 - `tied-profile-order` (topic 183)
+- `tied-profiles-largest-first` (topic 183)
 - `torus-side-face-name` (topic 184)
 
 One existing step was changed as well: `v99/patch-3d-loop-arc-names.rs`. Eleven other old steps differ by a line or two.
@@ -448,3 +449,7 @@ The groups are those of section 1. The figures above don't count these rows.
 | Bodies | A piece that only the rebuild has is shown and named beside a body kept as saved. | C | 247 |
 | Names | A number inside a face's name gives way to the saved point, as an edge's own number does. | C | 254 |
 | Faces | A spline wall goes on past its end by its own curve when it is moved, not straight, and an end moved in cuts off a crest of the wall beside it. | C | 255 |
+| Drawings | The hole callout's look at four sides round the rim (topic 83) goes in favour of main's at the next merge, once #44454 is in main. | A | – |
+| Fillet, Chamfer | `off_the_ends`, a pick at the end of its edge, goes in favour of main's (from the exact edge) at the next merge, once #44456 is in main. | A | – |
+| Faces | Delete Face never takes a chamfer, round or wall along that keeps a closed rim; the refusal names the face. | C | 245 |
+| Saved designs | A saved step's number is scx's results epoch plus a number of our own, raised when our code makes a step otherwise; from round 55 on the digest of the modelling sources takes its place. Open for main, whose numbers per kind of step are raised by hand: with the digest every saved step is rebuilt after each release that touches a modelling crate. Not part of any pull request until bherbruck has decided. | C | 245 |

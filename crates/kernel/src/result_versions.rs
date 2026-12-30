@@ -4,8 +4,10 @@
 //! whose tag differs.
 //!
 //! Every family's number is scx's results epoch (`scx_epoch::EPOCH`, the digest scx keeps of its
-//! own kernel source), its first eight hex digits: any change to scx's source gives every family
-//! another number, so a saved result holds only from a build of the same scx. The adapter does
+//! own kernel source), its first eight hex digits, plus [`OWN`], the number of what this
+//! repository's own code round scx makes: any change to scx's source gives every family another
+//! number, and so does a change of our own that raises `OWN`. A saved result holds only from a
+//! build with both the same. The adapter does
 //! not mark which families each operation belongs to, so every feature counts as using every
 //! family ([`take_used`]): never a result kept from a build that may make another, at the cost of
 //! replaying a feature that used no kernel operation when scx changes.
@@ -62,10 +64,20 @@ impl Family {
     }
 }
 
-/// This build's number for `family`: the first eight hex digits of scx's results epoch.
+/// Raised with each change of our own code that makes, refuses or names a step's result otherwise on
+/// the same scx. scx's epoch does not see such a change: a design saved by the build before would
+/// keep the old result as this build's, and nothing would be said.
+///
+/// 1: Delete Face no longer takes a face along that keeps a closed rim (decision 245), and an inside
+/// round past both of its legs is refused (decision 256).
+/// 2: regions of one area are listed in another order, and the bodies made of them named by it
+/// (decision 258).
+const OWN: u32 = 2;
+
+/// This build's number for `family`: the first eight hex digits of scx's results epoch, plus [`OWN`].
 #[must_use]
 pub fn version(_family: Family) -> u32 {
-    scx_epoch::EPOCH.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0)
+    scx_epoch::EPOCH.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0).wrapping_add(OWN)
 }
 
 /// The families some work used, as [`take_used`] gives them.

@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use solidcraft_math::det::DetMath;
+use solidcraft_values::Vec2;
 
 fn kind(v: Value) -> crate::FeatureKind {
     serde_json::from_value(v).unwrap()
@@ -164,6 +165,38 @@ fn a_large_design_has_its_former_numbers_followed() {
         let opened = Document::from_json(&large).unwrap();
         assert_eq!((opened.features.len(), opened.features[2].edge_names[0].as_str()), (21, want));
     }
+}
+
+/// So has it its picks of profiles by place, saved by a test build on scx that listed the lobes of
+/// two crossed ellipses in the order of their loops (`tied-profiles-largest-first`, behaviour
+/// decision 258): there the lobe at -x was the second, here it is the first.
+#[test]
+fn a_large_design_has_its_picks_by_place_followed() {
+    let mut sk = solidcraft_sketch::Sketch::new();
+    for m in [Vec2::new(0.0, 40.0), Vec2::new(40.0, 0.0)] {
+        let c = sk.add_point(Vec2::ZERO, None).unwrap();
+        let m = sk.add_point(m, None).unwrap();
+        sk.add_curve(solidcraft_sketch::CurveKind::Ellipse { c, m, r: 20.0 }, None).unwrap();
+    }
+    let mut doc = Document::new("Lobe");
+    let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+    let extrude = json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "indices", "indices": [2]},
+        "extent": {"convention": "total_distance", "direction": "positive", "distance": "5"}, "operation": "new_body"});
+    doc.add_feature(kind(extrude), None).unwrap();
+    let mut file = saved(&doc, By::ThisBuild);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "tied-profiles-largest-first");
+    // A step that builds the design to look for its names builds that lobe already.
+    let version = crate::format::version_of(file["format"].as_str().unwrap()).unwrap();
+    let applied: Vec<String> = serde_json::from_value(file["format_pending"].clone()).unwrap();
+    let looked_at = crate::format::typed_for_upgrade(&file.to_string(), version, Some(applied.as_slice())).unwrap();
+    assert!(
+        matches!(&looked_at.features[1].kind, crate::FeatureKind::Extrude { profiles: crate::ProfileSel::Indices { indices }, .. } if indices == &[1])
+    );
+    let large = with_large_sketches(&file);
+    assert!(crate::json_budget::from_str_bounded(&large, crate::json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "too large to hold");
+    let opened = Document::from_json(&large).unwrap();
+    let crate::FeatureKind::Extrude { profiles, .. } = &opened.features[1].kind else { panic!("{:?}", opened.features[1].kind) };
+    assert_eq!(*profiles, crate::ProfileSel::Indices { indices: vec![1] });
 }
 
 /// So has it its chamfers marked by who saved it (`chamfer-one-plane`, behaviour decision 168): one saved on
@@ -1122,7 +1155,8 @@ fn a_design_that_cannot_be_read_leaves_its_numbers_waiting() {
     v["features"][0]["id"] = json!("not a number");
     let drawing = measured(&design(vec![ball(), side_cut()]), &["F1:side~3"]);
     let text = v.to_string();
-    let (now, drawings, warnings) = with_drawings(vec![drawing], || follow(&text, &[Numbering::Today, Numbering::ExactWithPoles])).unwrap();
+    let (now, drawings, said) = with_drawings(vec![drawing], || follow(&text, &[Numbering::Today, Numbering::ExactWithPoles])).unwrap();
+    let warnings = said.warnings;
     let v: Value = serde_json::from_str(&now.unwrap()).unwrap();
     assert_eq!(v["features"][2]["edge_names"], json!(["?????F1:side~3"]));
     let joint = &v["assembly"]["joints"][0];

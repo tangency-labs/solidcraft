@@ -11906,6 +11906,372 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(features[n - 1]["profiles"], json!({"type": "indices", "indices": [2]}));
     }
 
+    /// Which lobe is at each place after the lens, for two crossed ellipses (half axes 40 and 20)
+    /// about these centres.
+    type Lobes = [([f64; 2], [&'static str; 4]); 5];
+
+    /// Two ellipses about one centre make a lens, place 0, and four lobes of one area, which are at
+    /// other places depending on who saved the design. Each lobe picked by its place is the one it
+    /// was when saved (APP-196, behaviour decision 258). Which one that was was read off the body
+    /// each release extrudes; for the test builds on scx it is the order their loops are found in.
+    #[test]
+    fn a_lobe_picked_by_its_place_is_the_one_it_was_when_saved() {
+        const UNTIL_0_61: Lobes = [
+            ([0.0, 0.0], ["+y", "-x", "-y", "+x"]),
+            ([1.0, 0.0], ["+x", "+y", "-x", "-y"]),
+            ([100.0, 70.0], ["+x", "-y", "-x", "+y"]),
+            ([-35.0, 12.0], ["+x", "+y", "-y", "-x"]),
+            ([137.31, -52.77], ["+x", "-y", "+y", "-x"]),
+        ];
+        const SINCE_0_62: Lobes = [
+            ([0.0, 0.0], ["-x", "-y", "+x", "+y"]),
+            ([1.0, 0.0], ["-y", "+y", "-x", "+x"]),
+            ([100.0, 70.0], ["-x", "+x", "+y", "-y"]),
+            ([-35.0, 12.0], ["-y", "+y", "-x", "+x"]),
+            ([137.31, -52.77], ["+y", "-y", "+x", "-x"]),
+        ];
+        const TEST_BUILDS: Lobes = {
+            const BY_LOOP: [&str; 4] = ["+y", "-x", "-y", "+x"];
+            [([0.0, 0.0], BY_LOOP), ([1.0, 0.0], BY_LOOP), ([100.0, 70.0], BY_LOOP), ([-35.0, 12.0], BY_LOOP), ([137.31, -52.77], BY_LOOP)]
+        };
+        let now = solidcraft_doc::format::pending_names();
+        let without = |names: &[&str]| -> Value { now.iter().filter(|n| !names.contains(&n.as_str())).cloned().collect::<Vec<_>>().into() };
+        let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT);
+        let saved_by = [
+            ("0.60.2", "solidcraft/88".to_string(), json!(["model-cache-surface-kind-and-sketch-frames", "step-node-occurrence-names"]), UNTIL_0_61),
+            ("0.61.0", "solidcraft/88".into(), Value::Null, UNTIL_0_61),
+            ("0.62.0", "solidcraft/89".into(), Value::Null, SINCE_0_62),
+            ("0.64.0", "solidcraft/91".into(), Value::Null, SINCE_0_62),
+            ("0.76.0", "solidcraft/105".into(), Value::Null, SINCE_0_62),
+            ("0.77.0", "solidcraft/107".into(), Value::Null, SINCE_0_62),
+            ("a build of main after 0.77.0", format.clone(), without(&["tied-profile-order", "tied-profiles-largest-first"]), SINCE_0_62),
+            ("a test build on scx", format.clone(), without(&["tied-profiles-largest-first"]), TEST_BUILDS),
+            ("this build", format, without(&[]), SINCE_0_62),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lobe.sc");
+        for (by, format, pending, lobes) in saved_by {
+            for (o, sides) in lobes {
+                let mut s = Session::default();
+                s.execute("sketch.create", &json!({"plane": "XY", "name": "E"})).unwrap();
+                s.execute("sketch.ellipse", &json!({"center": o, "major": [o[0], o[1] + 40.0], "minor_radius": 20})).unwrap();
+                s.execute("sketch.ellipse", &json!({"center": o, "major": [o[0] + 40.0, o[1]], "minor_radius": 20})).unwrap();
+                s.execute("sketch.finish", &json!({})).unwrap();
+                s.execute("solid.extrude", &json!({"sketch": "E", "profiles": [0], "distance": 5})).unwrap();
+                let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                file["format"] = json!(format);
+                file.as_object_mut().unwrap().remove("format_pending");
+                if !pending.is_null() {
+                    file["format_pending"] = pending.clone();
+                }
+                for (place, side) in (1..).zip(sides) {
+                    file["features"].as_array_mut().unwrap().last_mut().unwrap()["profiles"] = json!({"type": "indices", "indices": [place]});
+                    std::fs::write(&path, file.to_string()).unwrap();
+                    let mut opened = Session::default();
+                    opened.execute("doc.open", &json!({"path": path})).unwrap();
+                    let lobe = opened.model.state().bodies[0].body.clone();
+                    let c = solidcraft_kernel::measure(&lobe).unwrap().centroid;
+                    let d = (c.x - o[0], c.y - o[1]);
+                    let is = if d.0.abs() > d.1.abs() {
+                        if d.0 > 0.0 { "+x" } else { "-x" }
+                    } else if d.1 > 0.0 {
+                        "+y"
+                    } else {
+                        "-y"
+                    };
+                    assert_eq!(is, side, "saved by {by}, about {o:?}, place {place}: the lobe's middle is {d:?} from the centre");
+                    // Saved again by this build, it stays that lobe.
+                    if place == 1 {
+                        std::fs::write(&path, opened.doc.to_json()).unwrap();
+                        let mut again = Session::default();
+                        again.execute("doc.open", &json!({"path": path})).unwrap();
+                        let c2 = solidcraft_kernel::measure(&again.model.state().bodies[0].body.clone()).unwrap().centroid;
+                        assert!((c2.x - c.x).abs() < 1e-6 && (c2.y - c.y).abs() < 1e-6, "saved by {by}, opened again: {c2:?}, not {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A design by a release of format `format` that extrudes the region at `place` of a sketch: a
+    /// circle of radius `big` about the origin and one of radius `small` about each of `centres`.
+    fn rim_design(big: f64, small: f64, centres: &[[f64; 2]], place: usize, format: u32) -> Value {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "R"})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": big})).unwrap();
+        for c in centres {
+            s.execute("sketch.circle.center", &json!({"center": c, "radius": small})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "R", "profiles": [place], "distance": 5})).unwrap();
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(format!("solidcraft/{format}"));
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["profiles"] = json!({"type": "indices", "indices": [place]});
+        file
+    }
+
+    /// Circles on the rim of a larger one, cut by it into pieces of one size. Until 0.63.0 the
+    /// system's maths library decided their order, and the design does not say which that was. A
+    /// piece picked by its place is the one 0.62.0 had there on Linux (the middles were read off
+    /// what it extrudes), and the feature says to check it where 0.64.0's own library gives another
+    /// piece, at the piece picked; where both give the same one, nothing is said (APP-196).
+    #[test]
+    fn a_region_that_the_maths_libraries_place_differently_is_said_to_be_checked() {
+        use solidcraft_math::det::DetMath as _;
+        let six = [[105.0, 147.0], [-105.0, 147.0], [105.0, -147.0], [-105.0, -147.0], [147.0, 105.0], [-147.0, 105.0]];
+        let other = [[46.0, 176.0], [-46.0, 176.0], [46.0, -176.0], [-46.0, -176.0], [176.0, 46.0], [-176.0, 46.0]];
+        let words = "Extrude1 picks a region by its number, and several regions here have the same size. Check that it's the right one.";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rim.sc");
+        let open = |file: String| {
+            std::fs::write(&path, file).unwrap();
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            s
+        };
+        let cases: [(f64, f64, &[[f64; 2]], u32, usize, [f64; 2], bool); 6] = [
+            (181.0, 8.6, &six, 89, 7, [105.0, -147.0], true),
+            (181.0, 8.6, &six, 90, 8, [-105.0, 147.0], true),
+            (181.0, 8.6, &six, 91, 7, [-105.0, 147.0], false),
+            (182.0, 4.2, &other, 89, 1, [176.0, 46.0], false),
+            (182.0, 4.2, &other, 90, 9, [46.0, -176.0], false),
+            (182.0, 4.2, &other, 91, 4, [46.0, 176.0], false),
+        ];
+        for (big, small, centres, format, place, on, told) in cases {
+            let case = format!("format {format}, radius {big}, place {place}");
+            let s = open(rim_design(big, small, centres, place, format).to_string());
+            let c = solidcraft_kernel::measure(&s.model.state().bodies[0].body.clone()).unwrap().centroid;
+            assert!((c.x - on[0]).det_hypot(c.y - on[1]) < small, "{case}: the piece is at ({}, {}), not at {on:?}", c.x, c.y);
+            let r = s.model.results.last().unwrap();
+            assert_eq!(r.warning.as_deref(), told.then_some(words), "{case}");
+            let at = r.location.as_ref().and_then(|l| l.point);
+            assert_eq!(at.is_some(), told, "{case}: {at:?}");
+            if let Some([x, y, z]) = at {
+                // Inside the piece: in the small circle, and on the piece's own side of the rim.
+                assert!((x - on[0]).det_hypot(y - on[1]) < small && z.abs() < 1e-9, "{case}: {at:?}");
+                assert_eq!(x.det_hypot(y) > big, c.x.det_hypot(c.y) > big, "{case}: {at:?}");
+                // Saved again, its place is today's, and nothing is left to check.
+                let again = open(s.doc.to_json());
+                let c2 = solidcraft_kernel::measure(&again.model.state().bodies[0].body.clone()).unwrap().centroid;
+                assert!((c2.x - c.x).det_hypot(c2.y - c.y) < 1e-6, "{case}, opened again");
+                assert_eq!(again.model.results.last().unwrap().warning, None, "{case}, opened again");
+            }
+        }
+    }
+
+    /// An outline that crosses itself in the origin gives two triangles that touch there, one of
+    /// them larger by 2^-22 in each direction, which is well within the tolerance that calls two
+    /// areas one size. One Extrude makes a body of each and names them in the order the regions are
+    /// listed in, largest first, so Body2 is the smaller triangle, whichever side it is on. A
+    /// design without saved bodies that moves Body2 up by 50 moves that one (APP-196).
+    #[test]
+    fn the_second_body_of_two_regions_of_one_size_is_the_smaller_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crossed.sc");
+        let more = LARGER;
+        // The half that is larger, and the lowest corner of the other one, 50 up.
+        for (left, right, corner) in [(1.0, more, [-8.0, -4.0, 50.0]), (more, 1.0, [0.0, -4.0, 50.0])] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+            let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+            s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2})).unwrap();
+            s.execute("solid.move", &json!({"bodies": ["Body2"], "translate": [0, 0, 50]})).unwrap();
+            for format in [88, 89, 90, 91, 98, 107] {
+                let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                file["format"] = json!(format!("solidcraft/{format}"));
+                file.as_object_mut().unwrap().remove("format_pending");
+                std::fs::write(&path, file.to_string()).unwrap();
+                let mut opened = Session::default();
+                opened.execute("doc.open", &json!({"path": path})).unwrap();
+                let state = opened.model.state();
+                assert_eq!(state.bodies.len(), 2, "format {format}, left {left}, right {right}");
+                let moved = solidcraft_kernel::measure(&state.body("Body2").unwrap().body.clone()).unwrap().bbox.min;
+                let off = (moved.x - corner[0]).abs().max((moved.y - corner[1]).abs()).max((moved.z - corner[2]).abs());
+                assert!(off < 1e-9, "format {format}, left {left}, right {right}: Body2 is at {moved:?}, not at {corner:?}");
+            }
+        }
+    }
+
+    /// The design of the test above as a test build on scx saved it: it called the two areas one
+    /// size and listed the regions in the order it found their loops, the left one first. Body2 was
+    /// the right triangle, whichever is larger, and stays it without a word. `more` adds steps.
+    fn crossed_by_a_test_build(left: f64, right: f64, more: &[(&str, Value)]) -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+        let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+        s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
+        for (command, params) in more {
+            s.execute(command, params).unwrap();
+        }
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let listed: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|n| *n != "tied-profiles-largest-first").collect();
+        file["format_pending"] = json!(listed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crossed.sc");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened
+    }
+
+    const LARGER: f64 = 1.0 + 1.0 / 4_194_304.0;
+
+    /// A body keeps the name it had in a design a test build saved, though the regions are listed
+    /// in another order now (APP-196).
+    #[test]
+    fn two_bodies_of_one_size_keep_the_names_a_test_build_gave_them() {
+        for (left, right) in [(1.0, LARGER), (LARGER, 1.0)] {
+            let up = ("solid.move", json!({"bodies": ["Body2"], "translate": [0, 0, 50]}));
+            let s = crossed_by_a_test_build(left, right, &[up]);
+            let state = s.model.state();
+            let moved = solidcraft_kernel::measure(&state.body("Body2").unwrap().body.clone()).unwrap().bbox.min;
+            let off = moved.x.abs().max((moved.y + 4.0 * right).abs()).max((moved.z - 50.0).abs());
+            assert!(off < 1e-9, "left {left}, right {right}: Body2 is at {moved:?}, not at (0, -4, 50)");
+            let named = |r: &solidcraft_doc::FeatureResult| r.warning.as_ref().is_some_and(|w| w.contains("swapped names"));
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && !named(r)), "left {left}, right {right}");
+        }
+    }
+
+    /// The copies a pattern makes of both bodies are named by the same order, and which copy had
+    /// which name is not worked out. Where the order is another now the pattern says to check them,
+    /// at its bodies; where it is the same nothing is said (APP-196).
+    #[test]
+    fn copies_of_bodies_of_one_size_are_said_to_be_checked_where_the_order_changed() {
+        let words = "Some bodies of Copies are the same size and may have swapped names since this design was saved. Check the steps after this one.";
+        for (left, right, told) in [(1.0, LARGER, true), (LARGER, 1.0, false)] {
+            let copies =
+                ("solid.pattern.rectangular", json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"}));
+            let s = crossed_by_a_test_build(left, right, &[copies]);
+            assert_eq!(s.model.state().bodies.len(), 4);
+            let [.., both, pattern] = s.model.results.as_slice() else { panic!("no results") };
+            // The Extrude says that its outline crosses itself, and nothing of names.
+            assert!(both.name == "Both" && both.warning.as_ref().is_some_and(|w| !w.contains("swapped names")), "left {left}, right {right}");
+            assert_eq!((pattern.name.as_str(), pattern.warning.as_deref()), ("Copies", told.then_some(words)), "left {left}, right {right}");
+            assert_eq!(pattern.location.is_some(), told, "left {left}, right {right}");
+        }
+    }
+
+    /// The same design with the bodies the test build saved: it opens with them, each where it was,
+    /// and they stay when the rebuild beside the window ends and names the copies otherwise. Nothing
+    /// is said of the names until the pattern is made again: then it says to check them. The two of
+    /// the Extrude come out as saved, since their stored names are in today's order already, which
+    /// opening with the saved bodies leaves so (APP-196).
+    #[test]
+    fn saved_bodies_of_one_size_stay_where_they_were_until_their_step_is_made_again() {
+        // The larger triangle is made first now, and a hair decides which that is.
+        let more = 1.0 + 1.0 / 1_099_511_627_776.0;
+        let crossed = |left: f64, right: f64| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+            let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+            s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
+            let copies = json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"});
+            s.execute("solid.pattern.rectangular", &copies).unwrap();
+            s
+        };
+        // The design has the right one larger. That build made the left one first all the same, as
+        // this one does where the left one is larger: those are the bodies it saved, beside the
+        // design's own sketch, from which the regions are listed when a step is made again.
+        let own = crossed(1.0, more);
+        let mut doc = (*own.doc).clone();
+        doc.format_pending.retain(|n| n != "tied-profiles-largest-first");
+        let then = crossed(more, 1.0);
+        let mut saved = then.model.saved(&then.doc).unwrap();
+        saved.records["sketches"] = own.model.saved(&own.doc).unwrap().records["sketches"].clone();
+        bump_result_numbers(&mut saved);
+        let dir = tempfile::tempdir().unwrap();
+        let path = with_stale_model(dir.path(), "crossed.sc", &doc, &saved);
+
+        // The left and the right triangle, and their copies 10 higher.
+        let corners = [("Body1", [-8.0, 0.0]), ("Body2", [0.0, 0.0]), ("Body3", [-8.0, 10.0]), ("Body4", [0.0, 10.0])];
+        let in_place = |s: &Session, when: &str| {
+            for (name, [x, z]) in corners {
+                let at = solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body.clone()).unwrap().bbox.min;
+                assert!((at.x - x).abs().max((at.z - z).abs()) < 1e-9, "{when}: {name} is at {at:?}, not at x {x}, z {z}");
+            }
+        };
+        let words = "Some bodies of Copies are the same size and may have swapped names";
+        let warned = |s: &Session| s.model.results.iter().any(|r| r.warning.as_ref().is_some_and(|w| w.contains(words)));
+        let open = || {
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            assert_eq!(opened.model.recomputed, 0, "it opens with the saved bodies");
+            in_place(&opened, "as it opens");
+            assert!(!warned(&opened));
+            opened
+        };
+        let mut opened = open();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Body3") && said.contains("Body4") && said.contains("came out differently"), "{said}");
+        assert!(!said.contains("Body1") && !said.contains("Body2"), "{said}");
+        in_place(&opened, "after the rebuild");
+
+        let mut edited = open();
+        edited.execute("timeline.edit", &json!({"feature": "Copies", "set": {"pattern.spacing1": "20"}})).unwrap();
+        assert!(warned(&edited), "the pattern was made again");
+
+        // The Extrude made again before the rebuild beside the window ends: its bodies are 3 high now
+        // and each is where it was, also when that rebuild is taken.
+        let mut raised = open();
+        raised.execute("timeline.edit", &json!({"feature": "Both", "set": {"extent": {"distance": "3"}}})).unwrap();
+        let of_the_extrude = |s: &Session, when: &str| {
+            for (name, x) in [("Body1", -8.0), ("Body2", 0.0)] {
+                let b = solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body.clone()).unwrap().bbox;
+                let off = (b.min.x - x).abs().max(b.min.z.abs()).max((b.max.z - 3.0).abs());
+                assert!(off < 1e-9, "{when}: {name} is {b:?}, not at x {x} and 3 high");
+            }
+        };
+        of_the_extrude(&raised, "raised");
+        assert!(warned(&raised), "the pattern was made again with it");
+        raised.settle_recheck(true);
+        of_the_extrude(&raised, "raised, after the rebuild");
+
+        // Without a window the rebuild comes first, and the saved bodies still stay.
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        in_place(&scripted, "opened by a script");
+    }
+
+    /// Three diameters cut a disc into six sectors, two and two of one area. A design from before
+    /// 0.62.0 (format 36) turns the second of them a whole turn about one of the diameters. That
+    /// sector lies between the first two diameters, on the side where 0.61.0 built it; the one
+    /// across the centre gives the same volume with its middle on the other side (APP-196).
+    /// The sector covers the polar angles `from` to `to` about the axis, so its solid measures
+    /// 2/3 pi r^3 (cos from - cos to), and its middle lies along the axis by its first moment,
+    /// pi/4 r^4 (cos^2 from - cos^2 to), over that.
+    #[test]
+    fn an_older_revolve_of_a_sector_picked_by_place_stays_on_its_side() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let body = s.model.state().bodies[0].body.clone();
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        // The far ends of the diameters `l1` and `l2`, and the start of `l3`, the axis.
+        let r = 12.5_f64;
+        let unit = |x: f64, y: f64| (x / r, y / r);
+        let (l1, l2, axis) = (
+            unit(12.499_375_046_871_092, 0.124_993_750_468_775_91),
+            unit(0.123_756_310_495_097_79, 12.499_387_360_011_395),
+            unit(9.304_772_414_970_133, -8.346_928_195_786_212),
+        );
+        let along = |d: (f64, f64)| d.0 * axis.0 + d.1 * axis.1;
+        let (from, to) = (along(l1), along(l2));
+        let pi = std::f64::consts::PI;
+        let volume = 2.0 / 3.0 * pi * r * r * r * (from - to);
+        let middle = pi / 4.0 * r * r * r * r * (from * from - to * to) / volume;
+        assert!((m.volume - volume).abs() < 1e-6 * volume, "volume {}, want {volume}", m.volume);
+        assert!(middle > 0.3, "the two sides are told apart: {middle}");
+        let got = along((m.centroid.x, m.centroid.y));
+        assert!((got - middle).abs() < 1e-6, "the middle is {got} along the axis, want {middle}");
+    }
+
     /// An older design holding a name with a number in it (`#2`, as a numbered reference's) is
     /// evaluated as it is read, to rewrite its numbered references to today's numbers (`format/pending/exact-piece-numbers.rs`). `doc.open` and
     /// the window's stepped open take that evaluation as the design's, so opening it builds each

@@ -94,6 +94,7 @@ crates/engine/src/cmd/drawing_dimension_tests.rs::a_round_edges_near_and_far_sid
 crates/engine/src/cmd/drawing_dimension_tests.rs::a_split_arcs_far_side_is_dimensioned_to_from_either_piece unknown the join leaves the arc whole, so the test splits it
 crates/engine/src/cmd/drawing_gdt_tests.rs::step_export_with_pmi_writes_a_datum_on_a_size_as_a_size_with_datum_feature PF5358 AP242's WR1 has the size apply to itself by reference, not `*`, and the letters are on its datum
 crates/engine/src/cmd/edit_face_tests.rs::an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed D210 scx's sheet loft has u along the drawn curves, solidcore's across the sections: the net's own order is read first
+crates/engine/src/cmd/edit_face_tests.rs::an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same D260 scx draws the net to another corner, so its points are found by their place and the raised corner is named
 crates/engine/src/cmd/edit_tests.rs::remove_history_keeps_step_fallback_when_body_fails_the_check D11 on solidcore the block failed the check, so its STEP was kept and no records written
 crates/engine/src/cmd/face_tests.rs::a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off PF2957+PF3404+PF3639 the piece is split off by a cut, not by a line touch whose join depends on scx's line-meet ruling
 crates/engine/src/cmd/face_tests.rs::a_face_extrude_follows_every_piece_of_the_face_it_was_made_on D94 the extrude followed only the picked piece (840 mm², 9350); every piece now (9335)
@@ -202,7 +203,7 @@ crates/engine/src/cmd/surface.rs::a_ruled_strip_wider_than_its_edge_bends_says_s
 crates/engine/src/cmd/surface.rs::a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn D217 the loft is through the square's own sides, so its corners are exact and nothing...
 crates/engine/src/cmd/surface.rs::a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same D194 the third sheet's own edge on the z axis is the joined one now: 9 free edges, not 10
 crates/engine/src/cmd/surface.rs::a_surface_chamfer_whose_finished_body_is_refused_keeps_the_nearest_side D232 the body with both legs bevelled is sound in scx, so both are, at the area worked out by hand
-crates/engine/src/cmd/surface.rs::a_surface_fillet_that_fits_at_no_side_is_refused_as_at_the_nearest_alone APP-175 scx names the limit worked out by hand, 2.960499, where main names 2.96, a size its search met
+crates/engine/src/cmd/surface.rs::a_surface_fillet_that_fits_at_no_side_is_refused_as_at_the_nearest_alone unknown (APP-175) scx names the limit worked out by hand, 2.960499, where main names 2.96, a size its search met
 crates/engine/src/cmd/surface.rs::a_trim_of_three_crossing_sheets_keeps_and_stitches_every_part PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_circular_seam_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
@@ -322,7 +323,6 @@ crates/engine/src/tests/join_touching_cylinders_saved.rs::a_join_that_lost_a_cyl
 crates/engine/src/tests/leaning_round_walls_saved.rs::a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls unknown main can't hold the body and refuses; built with the gap kept, volume by hand
 crates/engine/src/tests/lid_block_cavity_saved.rs::an_inside_out_cavity_saved_by_0_69_0_is_taken_away_when_opened unknown scx takes a shell inside another for a cavity however its faces were written, so the volume is right from the start
 crates/engine/src/tests/loft_between_sizes_saved.rs::a_loft_whose_walls_cross_however_they_are_made_is_refused unknown scx's words for the same refusal
-crates/engine/src/tests/lost_piece_beside_rounded_bore_saved.rs::an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported D97 the step builds both pieces; the saved one is kept and said, Undo shows both
 crates/engine/src/tests/nudge_slivers.rs::rounds_that_overlap_are_still_refused D39 the rounds were the slab's two long top edges at 2, over half its 3.5 mm thickness, which rule B now...
 crates/engine/src/tests/offset_blunt_rounds_saved.rs::a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo unknown the refusal names the wall at which the flat closes, 0.963
 crates/engine/src/tests/offset_crease_at_a_corner_saved.rs::a_wall_beside_a_fold_that_is_all_but_flat_is_refused_or_right PF10432 main took the file out with #41177; scx refuses this move or builds it right
@@ -397,6 +397,9 @@ crates/engine/tests/step_merge_regressions.rs::flawed_imports_package_without_hi
 crates/engine/tests/unit/boolean_regression_tests.rs::a_surface_of_open_and_closed_shells_is_trimmed_again D136 a closed surface is written as a surface, not as a solid; it is written as file.export writes it (the model's word says it is a surface) and read back to show it
 crates/engine/tests/unit/boolean_regression_tests.rs::a_tilted_ball_is_cut_out_of_a_block_with_a_corner_beside_its_centre unknown scx's ball has no seam, so its part in the block is one face
 crates/engine/tests/unit/boolean_regression_tests.rs::a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds unknown was the pin's 8854.30886576782 within 1e-6
+crates/engine/tests/unit/boolean_regression_tests.rs::a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds D258 the tool's sector is picked by a point: the older design's body is on its saved side again, so profile 2 is the sector across
+crates/engine/tests/unit/boolean_regression_tests.rs::a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds D258 the tool's sector is picked by a point: the older design's body is on its saved side again, so profile 2 is the sector across
+crates/engine/tests/unit/boolean_regression_tests.rs::a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds D258 the tool's sector is picked by a point: the older design's body is on its saved side again, so profile 2 is the sector across
 crates/engine/tests/unit/boolean_regression_tests.rs::cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim unknown 11 or 12 faces were solidcore's count; no wall is left between the slot and its chamfer, so 6; the volume is the drawn slot's own integral
 crates/engine/tests/unit/cmd/config_certificate_tests.rs::legacy_v9_annulus_outer_side_emboss_asks_for_its_face_again PF5388 the message says the name without the marks (`?`), which only the file keeps
 crates/engine/tests/unit/cmd/control_net_tests.rs::a_net_shown_on_a_curved_wall_near_a_cap_is_still_shown_when_read_again D58 decision 58. Main takes the point a quarter of the wall's display sag below the cap; here the distance...
@@ -527,6 +530,7 @@ crates/kernel/src/issue_851_tests.rs::a_ball_as_wide_as_the_round_it_rolls_on_is
 crates/kernel/src/loft_rails_tests.rs::sections_alike_within_a_millionth_share_their_knots_and_build PF4876 the outcome, not the count of knot lines (an internal of how the joint is held)
 crates/kernel/src/loft_rails_tests.rs::sections_of_an_arc_and_a_line_take_rails D6+PF8785 the rail is held to the tolerance ordered, 1e-4 of the sections' diagonal (0.006 mm); main asked 0.001
 crates/kernel/src/matchsurf_tests.rs::a_match_keeps_the_faces_holes_where_they_were unknown scx takes a cut chain's curves in any direction, so head to tail is checked as the loop runs them
+crates/kernel/src/measure.rs::a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain D251 "48019" for an error of 3 mm³ gave digits nobody knows; it is "about 48020"
 crates/kernel/src/mesh_memo_tests.rs::cylinder_face_reaches_the_peak_of_a_traced_rim unknown the edge's curve is read from scx, not from a record
 crates/kernel/src/mesh_memo_tests.rs::face_list_keeps_the_exterior_faces_of_a_partitioned_solid unknown scx counts a shell for each region's side (ruling 2026-12-23, row 14)
 crates/kernel/src/modify_history_tests.rs::a_ball_on_a_corner_shells_or_names_a_thinner_wall_that_builds unknown main expects the refusal, for a gap solidcore leaves open; a shell that builds is as good an answer.

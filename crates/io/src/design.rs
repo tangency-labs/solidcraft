@@ -1346,14 +1346,18 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     /// ([`solidcraft_doc::SavedRadii`]).
     pub fn read_document(mut self) -> Result<Document> {
         let mut doc = read_document(&mut self.reader)?;
-        self.keep_saved_radii(&mut doc);
+        self.keep_saved_shapes(&mut doc);
         Ok(doc)
     }
 
     /// Give `doc`'s reduced fillets the radii another build's model cache in this file has for
     /// them. A signed file's cache is not covered by its signature, so its fillets get none.
-    fn keep_saved_radii(&mut self, doc: &mut Document) {
-        if !doc.reduces_fillets() {
+    ///
+    /// Its edits of flat and round faces get the corners those had there
+    /// ([`solidcraft_doc::saved_net_corners`]), by the same rule.
+    fn keep_saved_shapes(&mut self, doc: &mut Document) {
+        let edits = doc.edits_without_corners();
+        if !doc.reduces_fillets() && !edits {
             return;
         }
         let signed = self.has_provenance();
@@ -1362,7 +1366,14 @@ impl<R: Read + Seek> DesignContainerReader<R> {
             let _ = self.manifest_before_document();
         }
         // Only the bodies a reduced round was made on are read.
-        let kept = self.other_rounds.take().filter(|_| !signed).map(|rounds| (rounds.by_another(), rounds.keep(&mut self.reader, doc)));
+        let others = self.other_rounds.take().filter(|_| !signed);
+        if let Some(others) = others.as_ref().filter(|_| edits) {
+            others.keep_corners(&mut self.reader, doc);
+        }
+        if !doc.reduces_fillets() {
+            return;
+        }
+        let kept = others.map(|rounds| (rounds.by_another(), rounds.keep(&mut self.reader, doc)));
         let (by_another, fillets, why) = match kept {
             Some((by_another, unknown)) => (by_another, unknown, "the file's model does not hold it"),
             // A design in this version's format was reduced by it, or nearly so.
@@ -1754,7 +1765,7 @@ pub fn read_recovery_container(bytes: &[u8]) -> Result<(Document, Option<Vec<u8>
     }
     let mut container = DesignContainerReader::new(Cursor::new(bytes))?;
     let mut doc = read_document(&mut container.reader)?;
-    container.keep_saved_radii(&mut doc);
+    container.keep_saved_shapes(&mut doc);
     let reader = &mut container.reader;
     let draft = reader.has_part(FORM_DRAFT_ENTRY).then(|| reader.limited_part(FORM_DRAFT_ENTRY, MAX_FORM_DRAFT_BYTES)).transpose()?;
     Ok((doc, draft))
