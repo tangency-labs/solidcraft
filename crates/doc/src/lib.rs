@@ -109,6 +109,7 @@ mod lineage;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
+pub mod measurements;
 mod merged_side_names;
 mod mesh_reconstruct;
 pub mod metadata;
@@ -427,6 +428,7 @@ pub use eval::{BlendPick, blend_picks};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
+pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};

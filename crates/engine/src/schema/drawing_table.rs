@@ -95,6 +95,15 @@ pub struct TableSet {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub row_height_mm: Option<Value>,
+    /// From a cell's text to the lines at its left and right: 0 to 100, 1 when the record gives none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub padding_horizontal_mm: Option<Value>,
+    /// From a cell's text to the lines above and below it: 0 to 100, 1 when the record gives none. A row
+    /// its height leaves less for grows.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub padding_vertical_mm: Option<Value>,
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub cap_mm: Option<Value>,
