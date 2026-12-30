@@ -39998,8 +39998,17 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
 /// line the polygon moved along) the two rails meet in one point on the crease. A leaning
 /// crease has them end at different points, joined by one more short edge, and at the most
 /// leaning ones, sin a = +-1, the corner is closed by a small triangle: one face and three
-/// edges more. The moved hexagon has two such triangles and four short edges (sin a = +-0.51),
-/// the moved square two triangles, the wide hexagon neither.
+/// edges more. The moved square has two such triangles, the wide hexagon neither.
+///
+/// The moved hexagon's chamfer is held at every station (#39098, #43029): its setback is d all
+/// round the foot and up each wall. All six of its creases lean (sin a = +-0.51 and +-1), and
+/// the two rails held at d end apart on each, so each corner is closed by a triangle: six. With
+/// one offset it was 0.61 wide where the walls lean least, and four corners closed with an edge.
+/// Its volume follows from the rulings alone. The arc's angle and the place on the side both
+/// run evenly from P to Q, so in the plane square to the foot at each P the wall's point at the
+/// distance d from P is known, and the triangle it makes with P and the point d in on the foot;
+/// summed round the foot by Pappus those triangles hold 29.32 for d = 1 and 112.51 for d = 2.
+/// The corners' own pieces are not in that sum: they are under 1 in 100 of it.
 #[test]
 fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     all_fixes();
@@ -40007,7 +40016,7 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
     // the last two: the corner triangles and the short edges
     let cases = [
-        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 2, 4),
+        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 6, 0),
         ("wide hexagon", &wide[..], 0.0, 15.0, 0, 0),
         ("square", &square[..], 5.0, 11.0, 2, 0),
     ];
@@ -40031,8 +40040,15 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
     assert_eq!(counted, expected);
 
     let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
-    let made = chamfered_copy(&loft, &foot, 2.0).unwrap();
-    assert_chamfered_foot(&loft, &made, 2.0, 11.6, "moved hexagon by 2");
+    for (d, held) in [(1.0, 29.32), (2.0, 112.51)] {
+        let made = chamfered_copy(&loft, &foot, d).unwrap();
+        assert_chamfered_foot(&loft, &made, d, 11.6, "moved hexagon");
+        let removed = volume(&loft) - volume(&made);
+        assert!(
+            (removed - held).abs() < held / 100.0,
+            "moved hexagon by {d}: {removed} removed, not {held}"
+        );
+    }
 }
 
 /// `made` is valid, and `loft` less a chamfer of `d` round its foot, `far` the farthest the
