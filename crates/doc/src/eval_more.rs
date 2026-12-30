@@ -216,7 +216,18 @@ pub(super) fn eval(
             round_rib_roots(vals, st, f, None)
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
-            let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
+            // On a body's face: that face as it is now, as a sketch or plane on it follows it.
+            let tp = match crate::face_anchor::plane_face_anchor(target) {
+                Some(anchor) => {
+                    let framed = if plane_outer_reads_geometry(target) {
+                        crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?
+                    } else {
+                        crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?
+                    };
+                    doc.resolve_attached_plane(vals, target, f.component, st, &framed)?
+                }
+                None => doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?,
+            };
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // Each face moved is a step of the body's lineage, as Offset Face's is: without it no face of
