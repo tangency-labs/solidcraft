@@ -507,7 +507,7 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
             .filter(|a| !a.is_empty() && a.len() <= set::MAX_PATH)
             .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
             .ok_or_else(|| bad(cmd, format!("`occurrence` must be a path of 1 to {} occurrence ids", set::MAX_PATH)))?;
-        let name = occurrence_name(s, &path).ok_or_else(|| bad(cmd, "`occurrence` names no placed component"))?;
+        let name = occurrence_name(&s.doc, &path).ok_or_else(|| bad(cmd, "`occurrence` names no placed component"))?;
         return Ok(Some(Anchor::Occurrence { path, name, at: at.map(point) }));
     }
     if let Some(b) = body_ref {
@@ -557,17 +557,17 @@ fn from_selection(s: &Session) -> Option<Anchor> {
         crate::Sel::Feature { id } => {
             s.doc.features.iter().find(|f| f.id == *id).map(|f| Anchor::Feature { feature: f.id, name: f.name.clone(), at: None })
         }
-        crate::Sel::Occurrence { path } => occurrence_name(s, path).map(|name| Anchor::Occurrence { path: path.clone(), name, at: None }),
+        crate::Sel::Occurrence { path } => occurrence_name(&s.doc, path).map(|name| Anchor::Occurrence { path: path.clone(), name, at: None }),
         _ => None,
     }
 }
 
 /// The name of the placed component at `path`, when each step sits in the component before it.
-fn occurrence_name(s: &Session, path: &[u64]) -> Option<String> {
+fn occurrence_name(doc: &Document, path: &[u64]) -> Option<String> {
     let mut parent = 0;
     let mut name = None;
     for id in path {
-        let o = s.doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
+        let o = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
         parent = o.component;
         name = Some(o.name.clone());
     }
@@ -658,8 +658,7 @@ pub(super) const MARKUP: Words = Words { renamed: true, on_it: " it was on", don
 /// Why a face, edge or body that is not in the model is hidden rather than gone: the features
 /// that make it are all still in the design, and the history marker, a suppression or another
 /// configuration leaves one of them out. `None`: it is gone.
-pub(super) fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str, words: &Words) -> Option<String> {
-    let doc = &s.doc;
+pub(super) fn hidden_why(doc: &Document, features: &[u64], config: Option<&str>, what: &str, words: &Words) -> Option<String> {
     let mut out = None;
     for id in features.iter().filter(|id| **id != 0) {
         let i = doc.feature_index(*id)?;
@@ -687,25 +686,25 @@ fn face_features(name: &str) -> Vec<u64> {
 
 /// Where `anchor` stands in the session's model now.
 pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
-    stand(s, st, anchor, &MARKUP).0
+    stand(&s.doc, st, anchor, &MARKUP).0
 }
 
 /// Where `anchor` stands in the model `st` now, in `words`, and for a face, edge or body that is
 /// there, its body and its index on it (the one nearest the point marked, of several with the name).
-pub(super) fn stand<'a>(s: &Session, st: &'a ModelState, anchor: &Anchor, words: &Words) -> (Found, Option<(&'a ModelBody, Option<usize>)>) {
-    stand_on(s, st, anchor, words, &|_, at| at)
+pub(super) fn stand<'a>(doc: &Document, st: &'a ModelState, anchor: &Anchor, words: &Words) -> (Found, Option<(&'a ModelBody, Option<usize>)>) {
+    stand_on(doc, st, anchor, words, &|_, at| at)
 }
 
 /// [`stand`], with where the point marked lies on each body now (`on`).
 pub(super) fn stand_on<'a>(
-    s: &Session,
+    doc: &Document,
     st: &'a ModelState,
     anchor: &Anchor,
     words: &Words,
     on: &dyn Fn(&ModelBody, Vec3) -> Vec3,
 ) -> (Found, Option<(&'a ModelBody, Option<usize>)>) {
     let hidden_or_gone = |features: &[u64], config: &Option<String>, what: &str, was: Option<[f64; 3]>| {
-        let found = match hidden_why(s, features, config.as_deref(), what, words) {
+        let found = match hidden_why(doc, features, config.as_deref(), what, words) {
             Some(why) => Found::Hidden { why, was },
             None => Found::Gone { why: format!("{what} {}", words.gone), was },
         };
@@ -713,10 +712,10 @@ pub(super) fn stand_on<'a>(
     };
     match anchor {
         Anchor::Face { body, maker, face, at, config } => {
-            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, &|b| on(b, vec(*at)), words.renamed) else {
+            let Some((b, faces)) = find_face(doc, st, body, *maker, face, &|b| on(b, vec(*at)), words.renamed) else {
                 let mut features = face_features(face);
                 features.push(*maker);
-                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
+                let what = match find_body(doc, st, body, *maker, words.renamed) {
                     Some(b) => format!("the face of `{}`{}", b.name, words.on_it),
                     None => format!("the body `{body}` this face was on"),
                 };
@@ -733,10 +732,10 @@ pub(super) fn stand_on<'a>(
             }
         }
         Anchor::Edge { body, maker, edge, at, config } => {
-            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, &|b| on(b, vec(*at)), words.renamed) else {
+            let Some((b, edges)) = find_edge(doc, st, body, *maker, edge, &|b| on(b, vec(*at)), words.renamed) else {
                 let mut features: Vec<u64> = edge_stem(edge).split('|').flat_map(face_features).collect();
                 features.push(*maker);
-                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
+                let what = match find_body(doc, st, body, *maker, words.renamed) {
                     Some(b) => format!("the edge of `{}`{}", b.name, words.on_it),
                     None => format!("the body `{body}` this edge was on"),
                 };
@@ -757,18 +756,18 @@ pub(super) fn stand_on<'a>(
                 None => unchecked(),
             }
         }
-        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker, words.renamed) {
+        Anchor::Body { body, maker, at, config } => match find_body(doc, st, body, *maker, words.renamed) {
             Some(b) => (Found::Anchored { at: *at }, Some((b, None))),
             None => hidden_or_gone(&[*maker], config, &format!("the body `{body}`"), *at),
         },
-        Anchor::Feature { feature, name, at } => match s.doc.features.iter().find(|f| f.id == *feature) {
+        Anchor::Feature { feature, name, at } => match doc.features.iter().find(|f| f.id == *feature) {
             Some(_) => (Found::Anchored { at: *at }, None),
             None => {
-                let name = s.doc.deleted_feature_names.get(feature).unwrap_or(name);
+                let name = doc.deleted_feature_names.get(feature).unwrap_or(name);
                 (Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at }, None)
             }
         },
-        Anchor::Occurrence { path, name, at } => match occurrence_name(s, path) {
+        Anchor::Occurrence { path, name, at } => match occurrence_name(doc, path) {
             Some(_) => (Found::Anchored { at: *at }, None),
             None => (Found::Gone { why: format!("the component `{name}` was removed from the assembly"), was: *at }, None),
         },
@@ -801,7 +800,7 @@ fn named_now(s: &Session, anchor: &Anchor) -> Anchor {
             }
         }
         Anchor::Occurrence { path, name, .. } => {
-            if let Some(current) = occurrence_name(s, path) {
+            if let Some(current) = occurrence_name(&s.doc, path) {
                 *name = current;
             }
         }

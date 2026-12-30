@@ -987,14 +987,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         (_, Some(f)) => f.to_ascii_lowercase(),
         _ => "all".to_string(),
     };
-    let live_driven = s.model.state().driven_params();
+    let live_driven = super::measurements::with_measured_values(s, s.model.state().driven_params());
     let mut rows: Vec<solidcraft_doc::ParamRow> = s
         .doc
         .param_rows_with(Some(&live_driven))
         .into_iter()
         .filter(|r| match filter.as_str() {
             "favorites" | "favourites" | "favorite" => r.favorite,
-            "user" | "sketch" | "driven" | "feature" => r.source == filter,
+            "user" | "sketch" | "driven" | "measured" | "feature" => r.source == filter,
             "model" => r.source != "user",
             _ => true,
         })
@@ -1253,7 +1253,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let listed = s.doc.param_rows();
         (
             Some(listed.iter().filter(|r| r.source == "user").count()),
-            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven")).count(),
+            listed.iter().filter(|r| matches!(r.source, "feature" | "sketch" | "driven" | "measured")).count(),
         )
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).

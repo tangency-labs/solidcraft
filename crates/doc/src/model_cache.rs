@@ -1231,6 +1231,7 @@ impl Model {
                 records["move_records"] = json!(1);
             }
             if !doc.has_driven_params()
+                && doc.measured_in_use().is_empty()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
             {
@@ -2833,6 +2834,7 @@ impl Model {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && !has_capture_position
             && !doc.has_driven_params()
+            && doc.measured_in_use().is_empty()
             && !has_unsettled_sheet_feature(doc)
             && skipped_matches_doc
             && final_state_kept(&results)

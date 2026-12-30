@@ -657,6 +657,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     {
         return Err(not_supported("bodies moved between components"));
     }
+    if !doc.measured_in_use().is_empty() {
+        return Err(not_supported("kept measurements used in expressions"));
+    }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
     let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
     for name in numbers.chain(doc.text_params.iter().map(|p| &p.name)) {
@@ -705,7 +708,7 @@ script_fields! {
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
-        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, measured_now, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,

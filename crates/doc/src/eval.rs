@@ -5774,6 +5774,9 @@ pub struct Model {
     /// from feature to feature: [`Model::refingerprint_shared`] fingerprints with them again
     /// instead of working every parameter out a second time for the same command.
     evaluated_values: Option<Arc<BTreeMap<String, Value>>>,
+    /// The kept measurements read as parameters with the model each was measured in (#14145): the
+    /// number stands while the model at its step is that one.
+    gauged: BTreeMap<crate::ids::ObjectId, (crate::measurements::KeptMeasurement, std::sync::Weak<ModelState>, f64)>,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
@@ -7883,6 +7886,22 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
     let mut available = BTreeMap::new();
     let mut unavailable = BTreeMap::new();
     for d in driven_meta {
+        // A kept measurement (#14145) is taken after its step, so that step can't read it either.
+        // Until the evaluation gets there its value is the last one's, which nothing reads.
+        if d.measured.is_some() {
+            match d.value {
+                _ if d.problem.is_none() && d.feature_index >= feature_index => {
+                    unavailable.insert(d.name.clone(), crate::params::measured_too_late(doc, &d.name, d.feature_index, feature_index));
+                }
+                Some(v) if d.problem.is_none() => {
+                    available.insert(d.name.clone(), v);
+                }
+                _ => {
+                    unavailable.insert(d.name.clone(), d.no_number());
+                }
+            }
+            continue;
+        }
         // Its own sketch's dimensions may use it (#11138): the solve starts from what it measured
         // last and settles ([`Document::settle_own_driven`]).
         let own_sketch =
@@ -7973,6 +7992,16 @@ impl DrivenStep {
             DrivenStep { tables, pass, vals, perr, ctx, shared_ctx }
         })
     }
+}
+
+/// The model after each step of `results`, by feature id, for a kept measurement measured after the
+/// last of them. A step that failed made nothing: what it leaves is not the model the number is of.
+fn steps_through(results: &[FeatureResult]) -> std::result::Result<Vec<(u64, Arc<ModelState>)>, String> {
+    if let Some(r) = results.last().filter(|r| r.error.is_some()) {
+        return Err(format!("`{}`, which it is measured after, failed", r.name));
+    }
+    let steps: Vec<_> = results.iter().filter(|r| !r.skipped).map(|r| (r.id, r.state.clone())).collect();
+    if steps.is_empty() { Err("there is no body before the step it is measured after".into()) } else { Ok(steps) }
 }
 
 /// Whether two driven tables are the same to the bit: `-0.0` is not `0.0` here, as the
@@ -14279,6 +14308,113 @@ impl Model {
         self.is_current_as(doc, true)
     }
 
+    /// Measure the kept measurements of `metas` whose step is the one at `last`, in the model
+    /// after it: `out` holds the results up to there.
+    fn measure_kept(&mut self, doc: &Document, out: &[FeatureResult], last: usize, metas: &mut [crate::DrivenParam]) {
+        let mut due: Vec<(&mut crate::DrivenParam, &crate::measurements::KeptMeasurement)> = metas
+            .iter_mut()
+            .filter(|d| d.feature_index == last && d.active)
+            .filter_map(|d| {
+                let id = d.measured?;
+                Some((d, doc.measurements.iter().find(|m| m.id == id)?))
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let results = out.get(..=last).unwrap_or(out);
+        let found = self.gauge(doc, results, &due.iter().map(|(_, m)| *m).collect::<Vec<_>>());
+        for ((d, m), n) in due.iter_mut().zip(found) {
+            (d.value, d.problem) = match n {
+                Ok(v) => (Document::measured_value(m, v), None),
+                Err(why) => (None, Some(why)),
+            };
+        }
+    }
+
+    /// Each of `kept` measured after the last of `results`. One measured there before keeps its
+    /// number while the model there is the same one.
+    fn gauge(
+        &mut self,
+        doc: &Document,
+        results: &[FeatureResult],
+        kept: &[&crate::measurements::KeptMeasurement],
+    ) -> Vec<crate::measurements::Gauged> {
+        let steps = match steps_through(results) {
+            Ok(steps) => steps,
+            Err(why) => return kept.iter().map(|_| Err(why.clone())).collect(),
+        };
+        let Some(state) = steps.last().map(|(_, state)| state.clone()) else { return Vec::new() };
+        let same = |m: &crate::measurements::KeptMeasurement| {
+            let (was, at, n) = self.gauged.get(&m.id)?;
+            (was.measures_as(m) && std::ptr::eq(at.as_ptr(), Arc::as_ptr(&state)) && at.strong_count() > 0).then_some(*n)
+        };
+        let known: Vec<Option<f64>> = kept.iter().map(|m| same(m)).collect();
+        let rest: Vec<_> = kept.iter().zip(&known).filter(|(_, n)| n.is_none()).map(|(m, _)| *m).collect();
+        let mut found = if rest.is_empty() { Vec::new() } else { crate::measurements::gauge(doc, &rest, &steps) }.into_iter();
+        for (m, n) in rest.iter().zip(found.as_slice()) {
+            match n {
+                Ok(n) => self.gauged.insert(m.id, ((*m).clone(), Arc::downgrade(&state), *n)),
+                Err(_) => self.gauged.remove(&m.id),
+            };
+        }
+        known.into_iter().map(|n| n.map(Ok).or_else(|| found.next()).unwrap_or_else(|| Err("it could not be measured".into()))).collect()
+    }
+
+    /// Let `doc` answer with what this evaluation of it measured.
+    fn note_measured(&mut self, doc: &Document, metas: &[crate::DrivenParam]) {
+        let found = metas.iter().filter_map(|d| {
+            let id = d.measured?;
+            let kept = doc.measurements.iter().find(|m| m.id == id)?;
+            let n = match (&d.problem, d.value) {
+                (None, Some(v)) => Ok(v.v),
+                (why, _) => Err(why.clone().unwrap_or_else(|| "it was not measured".into())),
+            };
+            Some((id, (kept.clone(), n)))
+        });
+        doc.measured_now.set(found.collect());
+        self.gauged.retain(|id, _| doc.measurements.iter().any(|m| m.id == *id));
+    }
+
+    /// Measure the kept measurements of `doc` that `wanted` names and no evaluation of it
+    /// measured, in the results this model has of it, so that a new expression can read them.
+    pub fn measure_wanted(&mut self, doc: &Document, wanted: &dyn Fn(&str) -> bool) {
+        let missing =
+            doc.measurements.iter().filter(|m| m.param.as_deref().is_some_and(wanted) && doc.measured_now.of(m).is_none()).collect::<Vec<_>>();
+        let found: Vec<_> = missing.into_iter().map(|m| (m.clone(), self.measure_at_step(doc, m))).collect();
+        if !found.is_empty() {
+            doc.measured_now.add(found);
+        }
+    }
+
+    /// Measure the kept measurements the design uses that are not measured for `doc`: one put into
+    /// an expression by a change that evaluated nothing.
+    pub fn measure_used(&mut self, doc: &Document) {
+        let used = doc.measured_in_use();
+        if used.iter().any(|m| doc.measured_now.of(m).is_none()) {
+            let names: std::collections::HashSet<&str> = used.iter().filter_map(|m| m.param.as_deref()).collect();
+            self.measure_wanted(doc, &|n| names.contains(n));
+        }
+    }
+
+    /// The model after each step of `doc` up to the one `kept` is measured after, by feature id.
+    pub fn steps_to(&self, doc: &Document, kept: &crate::measurements::KeptMeasurement) -> std::result::Result<Vec<(u64, Arc<ModelState>)>, String> {
+        let ours = self.results.len() == doc.features.len() && self.results.iter().zip(doc.features.iter()).all(|(r, f)| r.id == f.id);
+        let at = kept.after.and_then(|id| doc.feature_index(id)).filter(|at| ours && *at < doc.marker.unwrap_or(usize::MAX));
+        let results = at.and_then(|at| self.results.get(..=at)).ok_or("the model was not worked out up to the step it is measured after")?;
+        steps_through(results)
+    }
+
+    /// `kept` measured just after its step, in the results this model has of `doc`.
+    pub fn measure_at_step(&mut self, doc: &Document, kept: &crate::measurements::KeptMeasurement) -> crate::measurements::Gauged {
+        let results = std::mem::take(&mut self.results);
+        let ours = results.len() == doc.features.len() && results.iter().zip(doc.features.iter()).all(|(r, f)| r.id == f.id);
+        let at = kept.after.and_then(|id| doc.feature_index(id)).filter(|at| ours && *at < doc.marker.unwrap_or(usize::MAX));
+        let found = at.and_then(|at| self.gauge(doc, results.get(..=at).unwrap_or_default(), &[kept]).pop());
+        self.results = results;
+        found.unwrap_or_else(|| Err("the model was not worked out up to the step it is measured after".into()))
+    }
+
     /// [`Model::is_current`], leaving the component stamps out of the question when `stamps` is
     /// false.
     pub(crate) fn is_current_as(&self, doc: &Document, stamps: bool) -> bool {
@@ -14534,7 +14670,9 @@ impl Model {
         self.placement_inputs = None;
         self.fingerprinted = None;
         self.placement_local = false;
-        let driven_meta = doc.driven_params();
+        // The sketches' driven dimensions and the kept measurements the design uses: each of
+        // those is measured once the pass has got past its step ([`Model::measure_kept`]).
+        let mut driven_meta = doc.evaluated_driven_params();
         let has_driven = !driven_meta.is_empty();
         let param_defs = if has_driven { doc.param_defs() } else { Vec::new() };
         let (base_vals, base_perr) =
@@ -14749,6 +14887,9 @@ impl Model {
                 before_states.insert(f.id, state.clone());
                 if let Some(s) = stepper.as_mut() {
                     s.flush_for_feature(f, &state);
+                }
+                if let Some(last) = i.checked_sub(1) {
+                    self.measure_kept(doc, &out, last, &mut driven_meta);
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
                 let step_eval = if has_driven {
@@ -15898,6 +16039,10 @@ impl Model {
             // Main's evaluate loop ends the pass here; Pattern-of-components reconcile runs from Session::refresh.
             break;
         }
+        if let Some(last) = doc.features.len().checked_sub(1) {
+            self.measure_kept(doc, &out, last, &mut driven_meta);
+        }
+        self.note_measured(doc, &driven_meta);
         if has_driven {
             let (_, mut final_perr) = evaluation_values_for_state(doc, doc.features.len(), &state, &param_defs, &driven_meta);
             let (timeline_errs, _) = doc.driven_timeline_violations();

@@ -1341,6 +1341,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        measured_now: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1410,7 +1411,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_views,
         // What is selected again never feeds geometry (#18716).
         named_selections: _,
-        // Measured from the geometry, never an input to it.
+        // Measured from the geometry: an input to it only as a parameter, which is compared below.
         measurements: _,
         home_view,
         saved_sections,
@@ -1449,6 +1450,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         deleted_feature_names: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
+        && a.same_measured_inputs(b)
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name

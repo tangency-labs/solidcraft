@@ -9039,6 +9039,11 @@ pub struct Document {
     /// evaluation, on opening too.
     #[serde(skip)]
     pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
+    /// What the kept measurements the design uses in expressions measured when it was evaluated last
+    /// (#14145). Never saved, and ignored by equality: the measurements are worked out from the
+    /// model.
+    #[serde(skip)]
+    pub measured_now: crate::measurements::MeasuredNow,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -9925,6 +9930,7 @@ impl Document {
             container_generator: None,
             weld_touches: Default::default(),
             copied_bodies: Default::default(),
+            measured_now: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -10432,7 +10438,8 @@ impl Document {
                 FeatureKind::Sketch { sketch, .. } => sketch.driven_dimension_params().into_iter().map(String::as_str).collect::<Vec<_>>(),
                 _ => Vec::new(),
             });
-            stored.chain(feature_inputs).chain(driven).collect()
+            let measured = d.measurements.iter().filter_map(|m| m.param.as_deref());
+            stored.chain(feature_inputs).chain(driven).chain(measured).collect()
         }
         let (before, after) = (names(previous), names(self));
         let mut gone = before.difference(&after);
@@ -10470,6 +10477,8 @@ impl Document {
             weld_touches: _,
             // read from the evaluation, never an edit
             copied_bodies: _,
+            // worked out from the model
+            measured_now: _,
             body_name_log: _,
             param_name_log: _,
             remade_log: _,
@@ -11973,6 +11982,7 @@ impl Document {
         for f in self.features.iter().filter(|f| gone.contains(&f.id)) {
             self.deleted_feature_names.insert(f.id, f.name.clone());
         }
+        self.move_measured_steps(&gone.iter().copied().collect());
         self.features.retain(|f| !gone.contains(&f.id));
         for group in &mut self.timeline_groups {
             group.features.retain(|feature| !gone.contains(feature));
@@ -12132,7 +12142,7 @@ impl Document {
             return Err(DocError::Invalid("comment too long".into()));
         }
         if self.is_driven_param(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+            return Err(DocError::Invalid(format!("`{name}` is a read-only {} and cannot be edited", self.read_only_word(name))));
         }
         if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {
             return Err(DocError::Invalid(format!("`{name}` is a feature's parameter")));

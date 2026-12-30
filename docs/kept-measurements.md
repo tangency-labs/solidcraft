@@ -18,6 +18,19 @@ A click on a row lights the faces, edges and bodies it measures and offers its n
 
 A measurement of a whole body comes from the command: Measure picks no bodies, so it can't be picked again there.
 
+## As a parameter
+
+A kept measurement can be used by name in the expressions of later steps, like a parameter: keep the distance between two end faces as `End span`, and give a pattern the spacing `(End_span - 20 mm) / 4`. When the part gets longer, the distance is measured again and the holes move, with nothing picked again.
+
+- **Its name** in expressions is the measurement's name with `_` for what a name can't have: `End span` is `End_span`. A name that something else has already gets a number. Renaming the measurement in Measure, or the parameter in **Parameters**, renames both and every expression that uses it.
+- **Where it is measured**: just after one step of the History, the earliest one that gives the value it has when it is kept. Only steps after that one can use it. A step that would have to wait for itself is refused, and the message names the steps: "`End_span` is measured after `Bar`, so `Bar` cannot use it". What a later step does to the face or edge changes the number in Measure, not the parameter; Measure shows both then. Picked again, it stays at its step when what is picked is there, else it moves to the earliest step that has it.
+- **Read only**: Parameters lists it with its value, the step and what uses it. The value can't be typed.
+- **Without a value** (a face that is gone, a step that is suppressed, failed or behind the history marker) it has no number at all: the steps that use it fail and say why, and come back with it.
+- A measurement that is used can't be deleted. The message names what uses it.
+- Deleting the step it is measured after moves it to the step before.
+
+Not every kept measurement is a parameter; its row says why. Components are placed after every step, so a measurement between two placed components has no step of its own. A number read off the display mesh (`exact` is `false`) is only about right and drives nothing. A measurement kept by an older version gets a name in expressions when it is renamed or picked again.
+
 ## Commands
 
 | Command | Does |
@@ -56,7 +69,9 @@ The numbers are those of `inspect.measure`.
 | `area` | one face | `mm2` |
 | `volume` | one closed body | `mm3` |
 
-`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces: such a number is only about right. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
+`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces: such a number is only about right, and is no parameter. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
+
+Each row also has `parameter`: its `name` in expressions, the step it is measured `after` (its name, and its id as `feature`) and the `value` there, in the row's unit, or `why` it has none.
 
 ## Where it stands now
 
@@ -75,9 +90,9 @@ They are looked up in the body's own component, then measured in the placement t
 
 ## What is saved
 
-`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
+`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. One that is a parameter also has its name in expressions (`param`) and the id of the step it is measured after (`after`). At most 1,000 a design.
 
-Nothing is measured while the design is edited, only when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
+While the design is edited, only the measurements that an expression uses are measured, and only when the model at their step has changed. All others are measured when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
 
 ## Tests
 

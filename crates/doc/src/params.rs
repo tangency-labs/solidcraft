@@ -213,6 +213,40 @@ pub struct DrivenParam {
     pub value: Option<Value>,
     pub is_angle: bool,
     pub active: bool,
+    /// The kept measurement it is, instead of a sketch's dimension (#14145): the feature is then
+    /// the step it is measured after.
+    pub measured: Option<crate::ids::ObjectId>,
+    pub kind: Kind,
+    /// Why a kept measurement has no value.
+    pub problem: Option<String>,
+}
+
+impl DrivenParam {
+    /// The unit it is shown in for a design in `units`.
+    fn unit(&self, units: &str) -> String {
+        expr::unit_for_design(self.kind, units)
+    }
+
+    /// Why nothing reads it, a kept measurement without a value.
+    pub(crate) fn no_number(&self) -> String {
+        let why = self.problem.as_deref().unwrap_or("it was not measured yet");
+        format!("the measurement `{}` has no value: {why}", self.name)
+    }
+}
+
+/// Why the step `reader` (its place among the features) can't read the measurement `name`, taken
+/// after the step at `after`.
+pub(crate) fn measured_too_late(doc: &Document, name: &str, after: usize, reader: usize) -> String {
+    let step = |i: usize| doc.features.get(i).map_or("?", |f| f.name.as_str());
+    let (after_name, reader_name) = (step(after), step(reader));
+    if after == reader {
+        return format!(
+            "circular reference: `{name}` is measured after `{after_name}`, so `{after_name}` cannot use it: only the steps after `{after_name}` can"
+        );
+    }
+    format!(
+        "circular reference: `{name}` is measured after `{after_name}`, which comes after `{reader_name}`, so `{reader_name}` cannot use it: only the steps after `{after_name}` can"
+    )
 }
 
 /// One row of the parameters table.
@@ -228,9 +262,11 @@ pub struct ParamRow {
     pub display_value: Option<f64>,
     pub error: Option<String>,
     pub comment: String,
-    /// "user", "sketch" (a dimension), "driven" (a read-only driven dimension) or "feature".
+    /// "user", "sketch" (a dimension), "driven" (a read-only driven dimension), "measured" (a kept
+    /// measurement, read-only) or "feature".
     pub source: &'static str,
-    /// For feature inputs and driven dimensions: the owning feature or sketch name.
+    /// For feature inputs and driven dimensions: the owning feature or sketch name; for a kept
+    /// measurement the step it is measured after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,8 +304,18 @@ impl Document {
         v
     }
 
-    /// Whether any sketch in this document exposes a named driven dimension parameter (#14426).
+    /// Whether any sketch in this document exposes a named driven dimension parameter (#14426), or
+    /// the design uses a kept measurement (#14145).
     pub fn has_driven_params(&self) -> bool {
+        self.has_measured_values() || self.has_driven_dimensions()
+    }
+
+    /// Whether a kept measurement was measured to be read.
+    fn has_measured_values(&self) -> bool {
+        self.measurements.iter().any(|m| m.param.is_some()) && !self.measured_now.is_empty()
+    }
+
+    fn has_driven_dimensions(&self) -> bool {
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 sketch.constraints.iter().any(|c| c.driven && c.driven_param.is_some())
@@ -279,8 +325,70 @@ impl Document {
         })
     }
 
-    /// Every named driven sketch dimension in timeline order (#14426).
+    /// Every named driven sketch dimension in timeline order (#14426), then the kept measurements
+    /// measured so far ([`crate::measurements::MeasuredNow`]): those the design uses.
     pub fn driven_params(&self) -> Vec<DrivenParam> {
+        let mut out = self.driven_dimensions();
+        if self.has_measured_values() {
+            out.extend(self.measured_params().into_iter().filter(|d| d.active || d.problem.is_some()));
+        }
+        out
+    }
+
+    /// What an evaluation of the design reads: the named driven dimensions, and the kept
+    /// measurements some expression uses, which it measures as it gets to their steps.
+    pub(crate) fn evaluated_driven_params(&self) -> Vec<DrivenParam> {
+        let mut out = self.driven_dimensions();
+        out.extend(self.measured_in_use().into_iter().filter_map(|m| self.measured_place(m)));
+        out
+    }
+
+    /// Every kept measurement that is a parameter, in the order they were kept (#14145). One that
+    /// nothing asked for has neither a value nor a `problem`.
+    pub fn measured_params(&self) -> Vec<DrivenParam> {
+        self.measurements
+            .iter()
+            .filter_map(|m| {
+                let mut d = self.measured_place(m)?;
+                match self.measured_now.of(m) {
+                    Some(_) if d.problem.is_some() => {}
+                    Some(Ok(v)) => d.value = Self::measured_value(m, v),
+                    Some(Err(why)) => d.problem = Some(why),
+                    None => d = DrivenParam { active: false, problem: None, ..d },
+                }
+                Some(d)
+            })
+            .collect()
+    }
+
+    /// Where the kept measurement `m` is measured, with the reason if that alone gives it no value.
+    /// `None`: it is no parameter.
+    pub fn measured_place(&self, m: &crate::measurements::KeptMeasurement) -> Option<DrivenParam> {
+        let (name, kind) = (m.param.clone()?, m.kind()?);
+        let at = m.after.and_then(|id| self.feature_index(id));
+        let feature_name = at.and_then(|i| self.features.get(i)).map(|f| f.name.clone()).unwrap_or_default();
+        let active = at.is_some_and(|i| i < self.marker.unwrap_or(usize::MAX));
+        let problem = match at {
+            None => Some("the step it was measured after was deleted".to_string()),
+            Some(_) if !active => Some(format!("it is measured after `{feature_name}`, which is past the history marker")),
+            Some(_) => None,
+        };
+        Some(DrivenParam {
+            name,
+            feature_index: at.unwrap_or(0),
+            feature_id: m.after.unwrap_or(0),
+            feature_name,
+            constraint_id: String::new(),
+            value: None,
+            is_angle: kind == Kind::Angle,
+            active,
+            measured: Some(m.id),
+            kind,
+            problem,
+        })
+    }
+
+    fn driven_dimensions(&self) -> Vec<DrivenParam> {
         let marker = self.marker.unwrap_or(usize::MAX);
         let mut out = Vec::new();
         for (feature_index, f) in self.features.iter().enumerate() {
@@ -297,14 +405,27 @@ impl Document {
                     value,
                     is_angle,
                     active,
+                    measured: None,
+                    kind: if is_angle { Kind::Angle } else { Kind::Length },
+                    problem: None,
                 });
             }
         }
         out
     }
 
-    /// Whether `name` is a read-only driven sketch dimension parameter (#14426).
+    /// Whether `name` is a read-only parameter: a driven sketch dimension (#14426)
+    /// or a kept measurement (#14145).
     pub fn is_driven_param(&self, name: &str) -> bool {
+        self.measured_param(name).is_some() || self.is_driven_dimension(name)
+    }
+
+    /// What the read-only parameter `name` is.
+    pub(crate) fn read_only_word(&self, name: &str) -> &'static str {
+        if self.measured_param(name).is_some() { "measurement" } else { "driven dimension parameter" }
+    }
+
+    fn is_driven_dimension(&self, name: &str) -> bool {
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 sketch.constraints.iter().any(|c| c.driven && c.driven_param.as_deref() == Some(name))
@@ -314,9 +435,9 @@ impl Document {
         })
     }
 
-    /// Metadata for driven sketch dimension parameter `name`, if any (#14426).
+    /// Metadata for read-only parameter `name`, if any (#14426).
     pub fn driven_param(&self, name: &str) -> Option<DrivenParam> {
-        self.driven_params().into_iter().find(|d| d.name == name)
+        self.driven_dimensions().into_iter().chain(self.measured_params()).find(|d| d.name == name)
     }
 
     /// Set or clear the read-only parameter name of driven constraint `constraint_id` in sketch
@@ -378,6 +499,14 @@ impl Document {
     /// Timeline ordering violations for driven sketch dimensions: `(param_errors, first_error)`.
     pub(crate) fn driven_timeline_violations(&self) -> (BTreeMap<String, String>, Option<String>) {
         let mut driven_owner: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        let mut measured: BTreeSet<&str> = BTreeSet::new();
+        for m in &self.measurements {
+            // One without a step has no place to be read before.
+            if let (Some(name), Some(at)) = (m.param.as_deref(), m.after.and_then(|id| self.feature_index(id))) {
+                measured.insert(name);
+                driven_owner.entry(name).or_insert((at, name));
+            }
+        }
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 for (_, name, _, _) in sketch.driven_dimensions() {
@@ -403,7 +532,8 @@ impl Document {
             }
         }
         let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
-        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        // (a measurement is taken after its step, so it comes after what the step's sketch measures)
+        latest_first.sort_by_key(|&(name, idx, _)| std::cmp::Reverse((idx, measured.contains(name))));
         let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
         for (driven, idx, owner) in latest_first {
             let mut pending = vec![driven];
@@ -420,8 +550,12 @@ impl Document {
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
             start.iter().rev().find_map(|name| {
                 let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
-                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                let is_measured = measured.contains(driven);
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx && !is_measured) {
                     return None;
+                }
+                if is_measured {
+                    return Some(measured_too_late(self, driven, owner_idx, feat_idx));
                 }
                 Some(if owner_idx == feat_idx {
                     format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
@@ -499,11 +633,18 @@ impl Document {
     /// parameters. The same rule, walked from `name` alone. `index` is
     /// [`Self::param_def_index`].
     fn reads_driven_out_of_order(&self, name: &str, index: &std::collections::HashMap<&str, DefAt<'_>>) -> bool {
+        // Places by halves: a measurement is taken after its whole step, later than what the step's
+        // own sketch measures.
         let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
+        for m in &self.measurements {
+            if let (Some(name), Some(at)) = (m.param.as_deref(), m.after.and_then(|id| self.feature_index(id))) {
+                driven_owner.entry(name).or_insert(2 * at + 1);
+            }
+        }
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 for (_, driven, _, _) in sketch.driven_dimensions() {
-                    driven_owner.entry(driven).or_insert(i);
+                    driven_owner.entry(driven).or_insert(2 * i);
                 }
             }
         }
@@ -532,7 +673,7 @@ impl Document {
         for (feat_idx, f) in self.features.iter().enumerate() {
             if f.param_names.iter().any(|n| n == name) {
                 for (k, (_, e, _)) in f.kind.inputs().into_iter().enumerate() {
-                    if f.param_names.get(k).is_some_and(|n| n == name) && latest(expr::references(&e)).is_some_and(|owner| owner >= feat_idx) {
+                    if f.param_names.get(k).is_some_and(|n| n == name) && latest(expr::references(&e)).is_some_and(|owner| owner >= 2 * feat_idx) {
                         return true;
                     }
                 }
@@ -543,7 +684,7 @@ impl Document {
                 let wire = sketch.wire_constraints.iter().filter(|c| named(&c.param)).map(|_| false);
                 for own in planar.chain(wire) {
                     let owner = *own_latest.get_or_insert_with(|| latest(vec![name.to_string()]));
-                    if owner.is_some_and(|owner| owner > feat_idx || (!own && owner == feat_idx)) {
+                    if owner.is_some_and(|owner| owner > 2 * feat_idx || (!own && owner == 2 * feat_idx)) {
                         return true;
                     }
                 }
@@ -592,7 +733,7 @@ impl Document {
     pub fn free_param_name(&self, base: &str) -> String {
         // One candidate more than there are names, so one of them is free.
         let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
-        (1..=names + self.driven_params().len() + self.user_parameter_groups.groups.len() + 1)
+        (1..=names + self.driven_names().count() + self.user_parameter_groups.groups.len() + 1)
             .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
             .find(|name| !self.name_taken(name))
             .unwrap_or_else(|| base.to_string())
@@ -611,8 +752,10 @@ impl Document {
         (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
-    /// The names of the sketches' named driven dimensions (read-only parameters).
+    /// The names of the sketches' named driven dimensions and of the kept measurements (read-only
+    /// parameters).
     pub(crate) fn driven_names(&self) -> impl Iterator<Item = &str> {
+        let measured = self.measurements.iter().filter_map(|m| m.param.as_deref());
         self.features
             .iter()
             .filter_map(|f| match &f.kind {
@@ -621,6 +764,7 @@ impl Document {
             })
             .flatten()
             .map(String::as_str)
+            .chain(measured)
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -870,7 +1014,7 @@ impl Document {
 
     pub fn change_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
         if self.is_driven_param(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+            return Err(DocError::Invalid(format!("`{name}` is a read-only {} and cannot be edited", self.read_only_word(name))));
         }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
         let Some((i, k)) = hit else { return self.set_param(name, expr_s, unit, comment) };
@@ -916,7 +1060,7 @@ impl Document {
                 return Err(DocError::Expr("expression is empty or too long".into()));
             }
             if next.is_driven_param(name) {
-                return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+                return Err(DocError::Invalid(format!("`{name}` is a read-only {} and cannot be edited", next.read_only_word(name))));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
                 let built = self.builds_text(expression);
@@ -1086,19 +1230,24 @@ impl Document {
                 read_only: false,
             });
         }
-        for d in self.driven_params() {
-            let unit = if d.is_angle { "deg".to_string() } else { expr::length_unit_or_mm(&self.units).to_string() };
+        let measured = self.measured_params();
+        for d in self.driven_dimensions().into_iter().chain(measured) {
+            let unit = d.unit(&self.units);
+            let is_measured = d.measured.is_some();
+            // Nothing reads it yet, so it was not measured: no error of anything.
+            let error = errs.get(&d.name).cloned().or_else(|| d.problem.is_some().then(|| d.no_number()));
+            let v = vals.get(&d.name).or_else(|| live_driven.filter(|_| is_measured && error.is_none())?.get(&d.name)).copied();
             rows.push(ParamRow {
                 name: d.name.clone(),
-                expression: "(driven)".into(),
+                expression: if is_measured { "(measured)" } else { "(driven)" }.into(),
                 unit: unit.clone(),
-                value: unified(&d.name),
-                display_value: vals.get(&d.name).map(|v| expr::round_reported(expr::value_in_unit(*v, &unit))),
-                error: errs.get(&d.name).cloned(),
+                value: v.map(|v| expr::round_reported(expr::reported_value(v))),
+                display_value: v.map(|v| expr::round_reported(expr::value_in_unit(v, &unit))),
+                error,
                 comment: self.param_comments.get(&d.name).cloned().unwrap_or_default(),
-                source: "driven",
-                feature: Some(d.feature_name),
-                input: Some("Driven Dimension"),
+                source: if is_measured { "measured" } else { "driven" },
+                feature: Some(d.feature_name).filter(|n| !n.is_empty()),
+                input: Some(if is_measured { "Measurement" } else { "Driven Dimension" }),
                 favorite: self.favorites.contains(&d.name),
                 uses: Vec::new(),
                 used_by: used_by(&d.name),
@@ -1381,7 +1530,7 @@ impl Document {
             return Err(DocError::Expr("expression too long".into()));
         }
         if self.is_driven_param(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+            return Err(DocError::Invalid(format!("`{name}` is a read-only {} and cannot be edited", self.read_only_word(name))));
         }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
         if let Some((i, k)) = hit {
@@ -2297,6 +2446,7 @@ fn input_def(name: &str, e: &Expr, k: Kind, design_unit: Option<&str>) -> ParamD
 /// The parameters the design's sheet metal rules and its plastic rules read. Every sheet metal
 /// or plastic feature reads all the rules of its kind, so they are read once for a whole list of
 /// features ([`Document::feature_reads`]), not again for each feature.
+#[derive(Default)]
 struct RuleReads {
     sheet: BTreeSet<String>,
     plastic: BTreeSet<String>,
@@ -2447,6 +2597,14 @@ impl Document {
         let mut driven = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
         for d in self.driven_params() {
+            if d.measured.is_some() {
+                // Worked out as the design was evaluated, wherever its sketches are read from.
+                match d.value {
+                    Some(v) => driven.insert(d.name, v).map(|_| ()),
+                    None => unavailable.insert(d.name.clone(), d.no_number()).map(|_| ()),
+                };
+                continue;
+            }
             if !d.active {
                 unavailable.insert(
                     d.name.clone(),
@@ -2492,13 +2650,7 @@ impl Document {
         let unit = match self.param(name) {
             Some(p) => p.unit.clone(),
             None => match self.driven_param(name) {
-                Some(d) => {
-                    if d.is_angle {
-                        "deg".to_string()
-                    } else {
-                        expr::length_unit_or_mm(&self.units).to_string()
-                    }
-                }
+                Some(d) => d.unit(&self.units),
                 None => v.kind().map(|k| k.default_unit().to_string()).unwrap_or_default(),
             },
         };
@@ -2741,6 +2893,35 @@ impl Document {
         out
     }
 
+    /// Every name an expression of the design reads, wherever [`Self::param_users`] finds one.
+    pub(crate) fn names_read_anywhere(&self) -> HashSet<String> {
+        let mut used = self.referenced_names();
+        for f in &self.features {
+            used.extend(f.kind.size_references());
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                used.extend(Self::feature_reads(f, &RuleReads::default()));
+                used.extend(sketch.equations.iter().flat_map(|q| q.list()).flat_map(|(_, e)| expr::references(e)));
+            }
+        }
+        let rules = self.rule_reads();
+        used.extend(rules.sheet);
+        used.extend(rules.plastic);
+        used.extend(
+            self.saved_sections.iter().flat_map(|s| &s.planes).filter_map(|p| p.attachment.as_ref()).flat_map(|a| expr::references(&a.offset)),
+        );
+        used.extend(self.components.iter().filter_map(|c| c.metadata.bom_quantity()).flat_map(|e| expr::references(e)));
+        for m in std::iter::once(&self.metadata).chain(self.components.iter().map(|c| &c.metadata)) {
+            used.extend(m.text(crate::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(|e| crate::text_params::references(e)));
+        }
+        used.extend(self.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| expr::references(e)));
+        let planes = self.canvases.iter().map(|c| &c.plane).chain(self.assembly.mirrors.iter().map(|m| &m.plane));
+        for plane in planes {
+            plane.walk_exprs(&mut |(_, e, _, _)| used.extend(expr::references(e)));
+        }
+        used.extend(self.welds.iter().flat_map(|w| w.settings.expressions.values()).flat_map(|e| expr::references(e)));
+        used
+    }
+
     /// The feature still in the design whose unread input may use `name`, if any.
     fn unread_input_feature(&self, name: &str) -> Option<&str> {
         fn uses(field: &serde_json::Value, name: &str) -> bool {
@@ -2769,6 +2950,9 @@ impl Document {
             return self.remove_text_param(name);
         }
         if self.param(name).is_none() {
+            if self.measured_param(name).is_some() {
+                return Err(DocError::Invalid(format!("`{name}` is a kept measurement: delete it in the Measure window instead")));
+            }
             if self.is_driven_param(name) {
                 return Err(DocError::Invalid(format!("`{name}` is a driven dimension parameter: delete or edit the sketch dimension instead")));
             }
@@ -2927,6 +3111,7 @@ impl Document {
             .map(|p| p.name.as_str())
             .chain(next.text_params.iter().map(|p| p.name.as_str()))
             .chain(next.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+            .chain(next.measurements.iter().filter_map(|m| m.param.as_deref()))
             .chain([old])
             .filter_map(|name| Some((name.to_owned(), lookup(name)?.to_owned())))
             .collect();
@@ -3045,6 +3230,12 @@ impl Document {
                         n += 1;
                     }
                 }
+            }
+        }
+        for m in &mut next.measurements {
+            // One name: the measurement is called what its parameter is.
+            if let Some(to) = m.param.as_deref().and_then(lookup) {
+                (m.param, m.name) = (Some(to.to_owned()), to.to_owned());
             }
         }
         next.favorites = std::mem::take(&mut next.favorites).into_iter().map(|key| lookup(&key).map_or(key, str::to_owned)).collect();

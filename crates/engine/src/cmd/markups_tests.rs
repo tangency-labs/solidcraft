@@ -1572,3 +1572,344 @@ fn a_markup_on_a_component_inside_another_is_anchored() {
     run(&mut s, "markup.add", json!({"occurrence": path, "text": "Which part?"}));
     assert_eq!(listed(&mut s)[0]["found"]["state"], "anchored");
 }
+
+/// Where the round faces of `body` of this radius stand in X, from the left.
+fn holes_at(s: &mut Session, body: &str, radius: f64) -> Vec<f64> {
+    let faces = run(s, "model.faces", json!({"body": body}));
+    let round = faces["faces"].as_array().unwrap().iter().map(|f| &f["cylinder"]);
+    let round = round.filter(|c| c["radius"].as_f64().is_some_and(|r| (r - radius).abs() < 1e-9));
+    let mut at: Vec<f64> = round.map(|c| c["origin"][0].as_f64().unwrap()).collect();
+    at.sort_by(f64::total_cmp);
+    at
+}
+
+#[track_caller]
+fn assert_near(got: &[f64], want: &[f64]) {
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}, not {want:?}");
+}
+
+/// Two end faces 100 mm apart, their distance kept as `End span`, and five holes with 10 mm to
+/// each end, whose pitch reads it: (100 - 20) / 4 = 20 mm.
+fn row_of_holes() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 10, "body_name": "Bar", "name": "Bar"}));
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"name": "End span", "value": "distance", "items": [end(0.0), end(100.0)]}));
+    assert_eq!(row["parameter"], json!({"name": "End_span", "after": "Bar", "feature": s.doc.features[0].id, "value": 100.0}), "{row}");
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "name": "First hole"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["First hole"], "dir1": [1, 0, 0], "count1": 5, "spacing1": "(End_span - 2 * 10 mm) / 4", "name": "Row"}),
+    );
+    s
+}
+
+fn errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// The first example of #14145: the pitch follows the part, (120 - 20) / 4 = 25 mm, with nothing
+/// picked again, through a save too. No number is in the file.
+#[test]
+fn a_kept_measurement_is_a_parameter_that_follows_the_model() {
+    let mut s = row_of_holes();
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 30.0, 50.0, 70.0, 90.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": "120"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 35.0, 60.0, 85.0, 110.0]);
+
+    // The table of the parameters: read only, with what it is and what uses it.
+    let list = run(&mut s, "parameters.list", json!({"filter": "measured"}));
+    let row = &list["parameters"][0];
+    assert_eq!(
+        (&row["name"], &row["value"], &row["unit"], &row["read_only"]),
+        (&json!("End_span"), &json!(120.0), &json!("mm"), &json!(true)),
+        "{list}"
+    );
+    assert_eq!(row["feature"], "Bar", "{list}");
+    assert!(row["used_by"].as_array().is_some_and(|u| u.len() == 1), "{list}");
+    let e = refusal(&mut s, "parameters.set", json!({"name": "End_span", "expression": "5"}));
+    assert!(e.contains("read-only measurement"), "{e}");
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let doc = solidcraft_io::read_design(&bytes).unwrap();
+    let saved = serde_json::to_value(&doc.measurements).unwrap();
+    assert_eq!((&saved[0]["param"], &saved[0]["after"]), (&json!("End_span"), &json!(doc.features[0].id)), "{saved}");
+    assert!(!saved.to_string().contains("120"), "{saved}");
+    let mut opened = Session::new(doc);
+    assert_eq!(errors(&opened), Vec::<String>::new());
+    assert_near(&holes_at(&mut opened, "Bar", 3.0), &[10.0, 35.0, 60.0, 85.0, 110.0]);
+    run(&mut opened, "timeline.edit", json!({"feature": "Bar", "set": {"length": "100"}}));
+    assert_near(&holes_at(&mut opened, "Bar", 3.0), &[10.0, 30.0, 50.0, 70.0, 90.0]);
+
+    // Undone and done again, the holes stand where they stood.
+    run(&mut s, "edit.undo", json!({}));
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 30.0, 50.0, 70.0, 90.0]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 35.0, 60.0, 85.0, 110.0]);
+}
+
+/// The other uses of #14145: a third of a height for an extrusion, a parameter of its own, a
+/// diameter and an angle, in an inch design too.
+#[test]
+fn a_kept_measurement_is_used_in_any_expression_after_its_step() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 45, "body_name": "Block", "name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 12, "height": 45, "base": [20, 20, 0], "operation": "cut", "targets": ["Block"], "name": "Bore"}),
+    );
+    let face = |at: [f64; 3]| json!({"type": "face", "body": "Block", "at": at});
+    run(&mut s, "measurement.add", json!({"name": "Largest height", "value": "distance", "items": [face([1.0, 1.0, 0.0]), face([1.0, 1.0, 45.0])]}));
+    let rim = json!({"type": "edge", "body": "Block", "at": [26, 20, 45]});
+    let bore = run(&mut s, "measurement.add", json!({"name": "Bore", "value": "diameter", "items": [rim]}));
+    // (a parameter of the feature `Bore` has no such name: only names of parameters are in its way)
+    assert_eq!((&bore["parameter"]["name"], &bore["parameter"]["after"]), (&json!("Bore"), &json!("Bore")), "{bore}");
+    run(&mut s, "measurement.add", json!({"name": "Corner", "value": "angle", "items": [face([0.0, 1.0, 5.0]), face([1.0, 0.0, 5.0])]}));
+
+    run(&mut s, "parameters.set", json!({"name": "third", "expression": "Largest_height / 3"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [60, 0, 0], "length": "Bore * 2", "width": "sin(Corner / 3) * 20 mm", "height": "third", "operation": "new_body", "body_name": "Rest", "name": "Rest"}),
+    );
+    let size = |s: &Session| s.model.state().body("Rest").unwrap().body.exact_bounds().unwrap().size();
+    let near = |s: &Session, want: [f64; 3]| {
+        let d = size(s);
+        assert!((d - Vec3::from(want)).length() < 1e-6, "{d:?}, not {want:?}");
+    };
+    near(&s, [24.0, 10.0, 15.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "60"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Bore", "set": {"radius": "5"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    near(&s, [20.0, 10.0, 20.0]);
+    // The model is the same in inches, and so is what is measured: the table shows inches.
+    run(&mut s, "document.units", json!({"units": "in"}));
+    near(&s, [20.0, 10.0, 20.0]);
+    let list = run(&mut s, "parameters.list", json!({"filter": "measured"}));
+    let row = list["parameters"].as_array().unwrap().iter().find(|r| r["name"] == "Largest_height").unwrap();
+    assert_eq!((&row["unit"], &row["value"]), (&json!("in"), &json!(60.0)), "{row}");
+    assert!((row["display_value"].as_f64().unwrap() - 60.0 / 25.4).abs() < 1e-9, "{row}");
+}
+
+/// A step can't use what is measured after it: refused, naming the steps, and nothing changes.
+#[test]
+fn a_circle_through_a_kept_measurement_is_refused_and_names_its_steps() {
+    let mut s = row_of_holes();
+    let before = s.doc.clone();
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"width": "End_span / 5"}}));
+    assert!(e.contains("circular") && e.contains("`End_span` is measured after `Bar`, so `Bar` cannot use it"), "{e}");
+    assert_eq!(*before, *s.doc);
+    // Through a parameter that the earlier step reads.
+    run(&mut s, "parameters.set", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"width": "w"}}));
+    let e = refusal(&mut s, "parameters.set", json!({"name": "w", "expression": "End_span / 5"}));
+    assert!(e.contains("circular") && e.contains("`Bar`"), "{e}");
+
+    // What the pattern makes can't size the pattern: the distance between its outer holes is there
+    // only after it.
+    let hole = |x: f64| json!({"type": "face", "body": "Bar", "at": [x + 3.0, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"name": "Holes", "value": "center_distance", "items": [hole(10.0), hole(90.0)]}));
+    assert_eq!((&row["parameter"]["after"], &row["mm"]), (&json!("Row"), &json!(80.0)), "{row}");
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"spacing1": "Holes / 4"}}));
+    assert!(e.contains("`Holes` is measured after `Row`, so `Row` cannot use it"), "{e}");
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "First hole", "set": {"diameter": "Holes / 10"}}));
+    assert!(e.contains("`Holes` is measured after `Row`, which comes after `First hole`"), "{e}");
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 30.0, 50.0, 70.0, 90.0]);
+}
+
+/// A measurement whose face is gone stops what uses it with the reason, and never leaves the
+/// number it had. It comes back with the face.
+#[test]
+fn a_lost_measurement_stops_what_uses_it_and_says_why() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"}),
+    );
+    let wall = json!({"type": "face", "body": "Plate", "at": [25, 20, 5]});
+    run(&mut s, "measurement.add", json!({"name": "Bore", "value": "diameter", "items": [wall]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": "Bore - 0.2 mm", "height": 20, "base": [20, 20, 0], "operation": "new_body", "body_name": "Pin", "name": "Pin"}),
+    );
+    run(&mut s, "timeline.suppress", json!({"features": ["Hole"], "suppressed": true}));
+    let e = errors(&s).join("\n");
+    assert!(
+        e.starts_with("Pin: ") && e.contains("the measurement `Bore` has no value: the face of `Plate` is made by `Hole`, which is suppressed"),
+        "{e}"
+    );
+    let row = kept(&mut s)[0].clone();
+    assert!(row["parameter"].get("value").is_none() && row["parameter"]["why"].as_str().is_some_and(|w| w.contains("suppressed")), "{row}");
+    run(&mut s, "timeline.suppress", json!({"features": ["Hole"], "suppressed": false}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+
+    // Deleted: the step it was measured after is the one before it now, where the face never was.
+    run(&mut s, "timeline.delete", json!({"features": ["Hole"]}));
+    let e = errors(&s).join("\n");
+    assert!(e.starts_with("Pin: ") && e.contains("the face of `Plate` no longer exists"), "{e}");
+    // Picked again, what uses it is built again.
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 8, "height": 10, "base": [40, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "New hole"}),
+    );
+    let id = kept(&mut s)[0]["id"].as_u64().unwrap();
+    let new = json!({"type": "face", "body": "Plate", "at": [44, 20, 5]});
+    // The new hole comes after the pin, which would have to wait for it.
+    let e = refusal(&mut s, "measurement.edit", json!({"measurement": id, "items": [new]}));
+    assert!(e.contains("`Bore` is measured after `New hole`, which comes after `Pin`"), "{e}");
+    run(&mut s, "timeline.reorder", json!({"feature": "New hole", "position": 1}));
+    run(&mut s, "measurement.edit", json!({"measurement": id, "items": [new]}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    let pin = s.model.state().body("Pin").unwrap().body.exact_bounds().unwrap().size();
+    assert!((pin.x - 7.8).abs() < 1e-6, "{pin:?}");
+}
+
+/// Renamed on either side, the measurement, its parameter and every expression have one name, and
+/// one that is used can't be deleted.
+#[test]
+fn a_renamed_measurement_takes_its_expressions_along() {
+    let mut s = row_of_holes();
+    let id = kept(&mut s)[0]["id"].as_u64().unwrap();
+    let spacing =
+        |s: &Session| s.doc.features[2].kind.inputs().into_iter().find(|(l, _, _)| l.contains("pacing") || l.contains("istance")).unwrap().1;
+    let row = run(&mut s, "measurement.edit", json!({"measurement": id, "name": "Length over all"}));
+    assert_eq!((&row["name"], &row["parameter"]["name"]), (&json!("Length over all"), &json!("Length_over_all")), "{row}");
+    assert!(spacing(&s).contains("Length_over_all"), "{}", spacing(&s));
+    run(&mut s, "parameters.rename", json!({"name": "Length_over_all", "new_name": "span"}));
+    assert!(spacing(&s).contains("(span"), "{}", spacing(&s));
+    assert_eq!((s.doc.measurements[0].name.as_str(), s.doc.measurements[0].param.as_deref()), ("span", Some("span")));
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": "120"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 35.0, 60.0, 85.0, 110.0]);
+
+    let e = refusal(&mut s, "measurement.delete", json!({"measurement": id}));
+    assert!(e.contains("`span` is used by") && e.contains("Row"), "{e}");
+    let e = refusal(&mut s, "parameters.delete", json!({"name": "span"}));
+    assert!(e.contains("Measure window"), "{e}");
+    // A name something else has gets a number, and a unit's or a function's is no name.
+    run(&mut s, "parameters.set", json!({"name": "Gap", "expression": "3 mm"}));
+    let end = json!({"type": "edge", "body": "Bar", "at": [50, 0, 0]});
+    for (name, want) in [("Gap", "Gap_2"), ("mm", "mm_2"), ("2 x", "_2_x"), ("Länge", "Länge")] {
+        let row = run(&mut s, "measurement.add", json!({"name": name, "value": "length", "items": [end]}));
+        assert_eq!((&row["name"], &row["parameter"]["name"]), (&json!(name), &json!(want)), "{row}");
+    }
+    // Neither is a name a measurement has free for another parameter.
+    let e = refusal(&mut s, "parameters.set", json!({"name": "Gap_2", "expression": "1 mm"}));
+    assert!(e.contains("read-only measurement"), "{e}");
+}
+
+/// The value is the one at its step: what comes later changes the row and not the parameter. A step
+/// deleted leaves the measurement at the one before it, and one behind the marker gives none.
+#[test]
+fn a_kept_measurement_is_measured_at_its_step() {
+    let mut s = row_of_holes();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [100, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "join", "targets": ["Bar"], "name": "Longer"}),
+    );
+    // The end face it measured is inside the bar now, so the list has it lost; the holes stand.
+    let row = kept(&mut s)[0].clone();
+    assert_eq!((&row["state"], &row["parameter"]["value"]), (&json!("lost"), &json!(100.0)), "{row}");
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&holes_at(&mut s, "Bar", 3.0), &[10.0, 30.0, 50.0, 70.0, 90.0]);
+    // Measured whole once more: after the step that made it so.
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"value": "distance", "items": [end(0.0), end(130.0)]}));
+    assert_eq!(row["parameter"], json!({"name": "Distance_1", "after": "Longer", "feature": s.doc.features[3].id, "value": 130.0}), "{row}");
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 40, 0], "length": "Distance_1", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule", "name": "Rule"}),
+    );
+
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    let row = kept(&mut s)[1].clone();
+    assert!(row["parameter"]["why"].as_str().unwrap().contains("`Longer`, which is past the history marker"), "{row}");
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+
+    // The step that makes a face measured can fail: it gives no number then.
+    run(&mut s, "timeline.delete", json!({"features": ["Longer"]}));
+    let after = s.doc.measurements[1].after;
+    assert_eq!(after, Some(s.doc.features[2].id), "the step before the one deleted");
+    let e = errors(&s).join("\n");
+    assert!(e.starts_with("Rule: ") && e.contains("the measurement `Distance_1` has no value"), "{e}");
+}
+
+/// Between two placed components a distance is kept and listed, but components are placed after
+/// every step, so it is no parameter, and the row says so. Neither is a number read off the mesh.
+#[test]
+fn a_measurement_no_step_has_is_no_parameter() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0.0), ("B", 30.0)] {
+        run(&mut s, "component.new", json!({"name": name}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": name, "name": name}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let world: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let face = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5, 5]});
+    let row = run(&mut s, "measurement.add", json!({"value": "distance", "items": [face(&world[0], 10.0), face(&world[1], 30.0)]}));
+    assert_eq!(row["mm"], json!(20.0), "{row}");
+    assert!(row["parameter"].get("name").is_none(), "{row}");
+    assert!(row["parameter"]["why"].as_str().unwrap().contains("two placed components"), "{row}");
+    // Inside one of them it is one.
+    let row = run(&mut s, "measurement.add", json!({"value": "distance", "items": [face(&world[1], 30.0), face(&world[1], 40.0)]}));
+    assert_eq!((&row["parameter"]["value"], &row["parameter"]["name"]), (&json!(10.0), &json!("Distance_2")), "{row}");
+}
+
+/// What a file says of a kept parameter can be anything: a step that is none, two of one name, a
+/// name that is no name. The design opens, and nothing panics.
+#[test]
+fn a_broken_kept_parameter_opens_and_says_why_it_has_no_value() {
+    let s = row_of_holes();
+    let whole = serde_json::to_value(&*s.doc).unwrap();
+    for (param, after) in [
+        (json!("End_span"), json!(999)),
+        (json!("End_span"), json!(null)),
+        (json!(""), json!(0)),
+        (json!("a.b"), json!(u64::MAX)),
+        (json!("Row"), json!(1)),
+    ] {
+        let mut v = whole.clone();
+        (v["measurements"][0]["param"], v["measurements"][0]["after"]) = (param.clone(), after.clone());
+        let twin = v["measurements"][0].clone();
+        v["measurements"].as_array_mut().unwrap().push(twin);
+        let mut s = Session::new(serde_json::from_value(v).unwrap());
+        let e = errors(&s).join("\n");
+        assert_eq!(e.contains("Row: "), true, "{param} {after}: {e}");
+        kept(&mut s);
+        run(&mut s, "parameters.list", json!({}));
+        let _ = s.execute("timeline.edit", &json!({"feature": "Bar", "set": {"length": "End_span"}}));
+        let _ = s.execute("measurement.edit", &json!({"measurement": 1, "name": "x"}));
+    }
+}
+
+/// Fifty kept measurements that nothing uses cost an edit nothing, and one that is used is measured
+/// once for each change of what it measures.
+#[test]
+fn only_a_kept_measurement_that_is_used_is_measured_by_an_edit() {
+    use super::super::measurements::TIMES_MEASURED;
+    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
+    let mut s = row_of_holes();
+    let end = |x: f64| json!({"type": "face", "body": "Bar", "at": [x, 10, 5]});
+    for _ in 0..50 {
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": [end(0.0), end(100.0)]}));
+    }
+    measured();
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": "110"}}));
+    assert_eq!(measured(), 1, "the one in use");
+    run(&mut s, "timeline.edit", json!({"feature": "First hole", "set": {"diameter": "5"}}));
+    assert_eq!(measured(), 0, "a later step leaves it alone");
+}

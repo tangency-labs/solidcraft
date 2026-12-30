@@ -1,0 +1,14 @@
+{
+  "en": {
+    "measure.kept_no_parameter": "Not available in expressions: {why}",
+    "measure.kept_parameter": "{name} in expressions, measured after {step}",
+    "measure.kept_parameter_lost": "{name} has no value in expressions: {why}",
+    "measure.kept_parameter_then": "{name} in expressions: {value}, measured after {step}"
+  },
+  "de": {
+    "measure.kept_no_parameter": "In Ausdrücken nicht verfügbar: {why}",
+    "measure.kept_parameter": "{name} in Ausdrücken, gemessen nach {step}",
+    "measure.kept_parameter_lost": "{name} hat in Ausdrücken keinen Wert: {why}",
+    "measure.kept_parameter_then": "{name} in Ausdrücken: {value}, gemessen nach {step}"
+  }
+}
