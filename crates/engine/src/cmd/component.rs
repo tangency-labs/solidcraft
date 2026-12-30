@@ -85,6 +85,8 @@ pub(super) mod properties;
 pub(super) mod reparent;
 #[path = "component_reparent_items.rs"]
 mod reparent_items;
+#[path = "component_rolled_back.rs"]
+mod rolled_back;
 #[path = "component_sketches_to_parts.rs"]
 mod sketches_to_parts;
 #[path = "component_transfer.rs"]
@@ -132,8 +134,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              Body Transfer feature moves each body into its component and keeps it where it is in the world. With `history`, the \
              features that built the body, and the sketches and construction geometry only they use, move into its component \
              instead; a body whose history something else depends on moves as without it, and `notices` says why. All or none, in \
-             one undo step; refused while the timeline is rolled back → components: [{component, body, feature?, history?: [names]}] \
-             in the order of bodies, notices?",
+             one undo step; in a rolled back timeline at the marker, refused when a later feature would break → components: \
+             [{component, body, feature?, history?: [names]}] in the order of bodies, notices?",
         ),
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
@@ -303,7 +305,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "features: [ids or names] (sketches too); component?: where they go (default: the active one) → moved, component, bodies. \
              Ids, names and timeline order stay; the geometry stays where it is in the world; the bodies the features made move with \
-             them. Refused while the timeline is rolled back, for a component placed more than once, and for a move that would break \
+             them. In a rolled back timeline the later features are checked too. Refused for a component placed more than once, and for a move that would break \
              a feature or shift a body in the world, such as the copies a pattern left behind makes of a moved feature (nothing changes)",
         ),
     CommandSpec::new("browser.reparent", "Move to Component", crate::checked!("browser.reparent", reparent_items::reparent_items))

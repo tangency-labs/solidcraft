@@ -190,6 +190,36 @@ fn reframe_captured_moves(
 /// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
+    let shifted = |before: &Session, after: &Session| {
+        let id = occurrence(before, p, cmd).ok()?;
+        shifted_placement(before, after, &occurrence_path(before, p, id, cmd).ok()?)
+    };
+    rolled_back::on_whole_design(s, cmd, |whole| reparent_in_whole_design(whole, p), shifted)
+}
+
+/// The first placement `after` shows elsewhere in the world than `before`, `after` being `before`
+/// with the placement `moved` (its path) in another parent. A placement of a parent placed more than
+/// once that came or went with it has nothing to be compared with.
+fn shifted_placement(before: &Session, after: &Session, moved: &[u64]) -> Option<String> {
+    let id = *moved.last()?;
+    let frames: std::collections::BTreeMap<Vec<u64>, solidcraft_doc::Mat> =
+        after.design_document().placements_as_designed().into_iter().map(|(_, path, frame)| (path, frame)).collect();
+    // Where it was named, the moved placement is compared with the one that stands there now: of the
+    // new parent's placements, one shows it in the same place.
+    let ends: Vec<&Vec<u64>> = frames.keys().filter(|path| path.last() == Some(&id)).collect();
+    let shifted = before.design_document().placements_as_designed().into_iter().find(|(_, path, frame)| {
+        let same = |path: &[u64]| frames.get(path).is_none_or(|now| move_features::same_frame(frame, now));
+        match path.strip_prefix(moved) {
+            Some(rest) => !ends.iter().any(|end| same(&[end.as_slice(), rest].concat())),
+            None => !same(path),
+        }
+    })?;
+    let last = shifted.1.last()?;
+    before.doc.occurrences.iter().find(|o| o.id == *last).map(|o| o.name.clone())
+}
+
+fn reparent_in_whole_design(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
     let to = component(s, p, "parent", cmd)?;
     let o = s.doc.occurrences.iter().find(|o| o.id == id).cloned().ok_or_else(|| bad(cmd, "no occurrence"))?;
@@ -201,9 +231,6 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
         return Err(bad(cmd, why));
-    }
-    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
         return Err(bad(cmd, why));

@@ -1341,9 +1341,6 @@ fn move_features_refusals_change_nothing() {
     // A component placed twice.
     run(&mut s, "occurrence.copy", json!({"component": part}));
     refused(&mut s, json!({"features": ["S", "Extrude1"], "component": part}), "more than once");
-    // Rolled back.
-    run(&mut s, "timeline.roll_to", json!({"position": 1}));
-    refused(&mut s, json!({"features": ["S"], "component": part}), "rollback");
 }
 
 #[test]
@@ -1787,8 +1784,9 @@ fn reparent_items_refusals_change_nothing() {
     refused(&mut s, json!({"occurrences": ["x"], "component": part}), "occurrence ids");
     let many: Vec<u64> = (0..1001).collect();
     refused(&mut s, json!({"occurrences": many, "component": part}), "at most 1000");
-    run(&mut s, "timeline.roll_to", json!({"position": 1}));
-    refused(&mut s, json!({"features": ["S"], "component": part}), "rollback");
+    // Rolled back by an open sketch.
+    run(&mut s, "sketch.edit", json!({"sketch": "S", "restore_marker": null}));
+    refused(&mut s, json!({"features": ["S"], "component": part}), "open sketch");
 }
 
 /// Placements hidden inside a moved component are still hidden under their new path.
@@ -2481,6 +2479,251 @@ fn reparenting_ancestor_and_pattern_placements_and_mirror_face_plane_rebase_clea
     assert_eq!(world_corners(&s), corners);
 }
 
+/// `block_and_part` with a boss joined to the block and a cube after it, rolled back to just after
+/// the block's extrusion; and the corners of the finished design's bodies.
+fn rolled_back_block() -> (Session, u64, Vec<Vec<f64>>) {
+    let (mut s, part) = block_and_part();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 3, "width": 3, "height": 4, "corner": [6, 6, 5], "operation": "join", "targets": ["Block"], "name": "Boss"}),
+    );
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Cube", "name": "CubeBox"}));
+    let mut finished = world_corners(&s);
+    finished.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    assert_eq!(s.doc.marker, Some(2));
+    (s, part, finished)
+}
+
+/// Rolled to the end: every feature builds, the bodies are where they were and as large.
+fn finished_as_before(s: &mut Session, finished: &[Vec<f64>]) {
+    run(s, "timeline.roll_to_end", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let mut corners = world_corners(s);
+    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(corners, finished);
+    // The block of 10 × 10 × 5 with the boss of 3 × 3 × 4 on it.
+    let volume = solidcraft_kernel::measure(&s.world_state().unwrap().body("Block").unwrap().body).unwrap().volume;
+    assert!((volume - 536.0).abs() < 1e-6, "{volume}");
+}
+
+fn component_of(s: &Session, body: &str) -> u64 {
+    s.doc.model_body_component(s.model.state().body(body).unwrap())
+}
+
+/// #40902: a feature moves to another component while the timeline is rolled back, with the body it
+/// makes and no Body Transfer, and the marker stays.
+#[test]
+fn features_move_while_the_timeline_is_rolled_back() {
+    for command in ["component.move_features", "browser.reparent"] {
+        let (mut s, part, finished) = rolled_back_block();
+        let (before, steps, features) = (s.doc.to_json(), s.undo.len(), s.doc.features.len());
+        run(&mut s, command, json!({"features": ["S", "Extrude1"], "component": part}));
+        assert_eq!((s.doc.marker, s.doc.features.len(), s.undo.len()), (Some(2), features, steps + 1), "{command}");
+        assert_eq!(component_of(&s, "Block"), part, "{command}");
+        assert!(s.model.state().body("Cube").is_none(), "{command}: the later features stay rolled back");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{command}");
+        run(&mut s, "edit.redo", json!({}));
+        finished_as_before(&mut s, &finished);
+        assert_eq!(component_of(&s, "Block"), part, "{command}");
+    }
+}
+
+/// #40902: a body moves at the marker, before the features that come later, which go on working on it.
+#[test]
+fn a_body_moves_at_the_marker_of_a_rolled_back_timeline() {
+    for command in ["component.move_bodies", "browser.reparent", "component.from_bodies"] {
+        let (mut s, part, finished) = rolled_back_block();
+        let steps = s.undo.len();
+        let mut params = json!({"bodies": ["Block"]});
+        if command != "component.from_bodies" {
+            params["component"] = json!(part);
+        }
+        run(&mut s, command, params);
+        assert_eq!((s.doc.marker, s.undo.len()), (Some(3), steps + 1), "{command}");
+        assert!(matches!(s.doc.features[2].kind, FeatureKind::BodyTransfer { .. }), "{command}");
+        let home = component_of(&s, "Block");
+        assert_ne!(home, 0, "{command}");
+        finished_as_before(&mut s, &finished);
+        assert_eq!(component_of(&s, "Block"), home, "{command}");
+    }
+}
+
+/// #40902: a move at the marker that a later feature can't follow is refused, naming that feature.
+#[test]
+fn a_move_at_the_marker_that_breaks_a_later_feature_changes_nothing() {
+    let (mut s, part) = block_and_part();
+    let other = run(&mut s, "component.create", json!({"name": "Other", "activate": false}))["component"].as_u64().unwrap();
+    // Later in the timeline the block goes from the design itself to Other.
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": other}));
+    let later = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("component.move_bodies", &json!({"bodies": ["Block"], "component": part})).unwrap_err().to_string();
+    assert!(e.contains(&format!("moving would break {later}")) && e.contains("later in the timeline"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+}
+
+/// #40902: a placement goes into another component while the timeline is rolled back.
+#[test]
+fn a_placement_moves_while_the_timeline_is_rolled_back() {
+    let (mut s, part, finished) = rolled_back_block();
+    let group = run(&mut s, "component.create", json!({"name": "Group", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).unwrap().id;
+    run(&mut s, "browser.reparent", json!({"occurrences": [placed], "component": group}));
+    assert_eq!(s.doc.marker, Some(2));
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == placed).map(|o| o.parent), Some(group));
+    finished_as_before(&mut s, &finished);
+}
+
+/// #40902: a body goes at the marker into a component turned by 90 degrees; the later features that
+/// keep a face, a placement, a point or directions of it go on giving what they gave.
+#[test]
+fn later_features_follow_a_body_moved_at_the_marker() {
+    let boss = |s: &mut Session, face: Value| {
+        run(s, "sketch.create", json!({"plane": {"face": face}, "name": "Top"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [6, 4]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Top", "distance": 3, "operation": "join", "targets": ["Bar"]}));
+    };
+    type Later<'a> = &'a dyn Fn(&mut Session);
+    let cases: [(&str, Later); 6] = [
+        ("a sketch on its top", &|s| boss(s, json!([10, 5, 5]))),
+        ("a mirrored copy", &|s| {
+            run(s, "solid.mirror", json!({"bodies": ["Bar"], "plane": "YZ"}));
+        }),
+        ("copies in a row", &|s| {
+            run(s, "solid.pattern.rectangular", json!({"bodies": ["Bar"], "count1": 3, "spacing1": 30, "dir1": [0, 1, 0]}));
+        }),
+        ("a split", &|s| {
+            run(s, "solid.box", json!({"length": 4, "width": 30, "height": 30, "corner": [4, -10, -10], "body_name": "Knife"}));
+            run(s, "solid.split_body", json!({"body": "Bar", "tool": {"body": "Knife", "point": [4, 5, 2]}, "keep_name_at": [2, 2, 2]}));
+        }),
+        ("a stretch", &|s| {
+            run(s, "solid.scale", json!({"bodies": ["Bar"], "factors": [2, 1, 1], "origin": [5, 0, 0]}));
+        }),
+        ("a sketch on a stretched body", &|s| {
+            run(s, "solid.scale", json!({"bodies": ["Bar"], "factors": [2, 1, 1], "origin": [0, 0, 0]}));
+            boss(s, json!([10, 5, 5]));
+        }),
+    ];
+    let sizes = |s: &Session| {
+        let mut sizes: Vec<_> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| {
+                let (span, volume) = (b.body.exact_bounds().unwrap(), solidcraft_kernel::measure(&b.body).unwrap().volume);
+                let spans = [span.min.x, span.min.y, span.min.z, span.max.x, span.max.y, span.max.z, volume];
+                (b.name.clone(), spans.map(|v| (v * 1e6).round() / 1e6 + 0.0))
+            })
+            .collect();
+        sizes.sort_by(|a, b| a.0.cmp(&b.0));
+        sizes
+    };
+    for (what, later) in cases {
+        let mut s = Session::default();
+        let dest = run(&mut s, "component.create", json!({"name": "Dest", "activate": false}));
+        let turn = json!({"occurrence": dest["occurrence"], "translate": [40, 7, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+        let made = s.doc.features.len();
+        later(&mut s);
+        let finished = sizes(&s);
+        run(&mut s, "timeline.roll_to", json!({"position": made}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Bar"], "component": dest["component"]}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(sizes(&s), finished, "{what}");
+        assert_eq!(component_of(&s, "Bar"), dest["component"].as_u64().unwrap(), "{what}");
+    }
+}
+
+/// #40902: components a later Capture Position moves. Nothing may jump at the marker or in the
+/// finished design: such a move is refused, and one into a parent no step moves is made.
+#[test]
+fn a_move_at_the_marker_never_shifts_what_a_later_capture_position_moves() {
+    let frames = |s: &Session| {
+        let mut frames: Vec<(u64, [f64; 16])> = s
+            .doc
+            .placements_as_designed()
+            .into_iter()
+            .filter_map(|(_, path, frame)| {
+                let mut flat = [0.0; 16];
+                frame.iter().flatten().zip(&mut flat).for_each(|(v, at)| *at = (v * 1e6).round() / 1e6 + 0.0);
+                path.last().map(|id| (*id, flat))
+            })
+            .collect();
+        frames.sort_by_key(|(id, _)| *id);
+        frames
+    };
+    // Turned and Plain stand from the start, Turned at 90 degrees; a box in Part, one in the design;
+    // then one component is moved by a Capture Position.
+    let design = |later: &str| {
+        let mut s = Session::default();
+        let mut made = |name: &str| run(&mut s, "component.create", json!({"name": name, "activate": false}));
+        let (part, turned, plain) = (made("Part"), made("Turned"), made("Plain"));
+        let turn = json!({"occurrence": turned["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 3, "height": 2, "body_name": "Loose", "name": "LooseBox"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Held", "name": "HeldBox"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Held"], "component": part["component"]}));
+        let marker = s.doc.features.len();
+        let moved = match later {
+            "Part" => &part,
+            "Turned" => &turned,
+            _ => &plain,
+        };
+        run(&mut s, "occurrence.move", json!({"occurrence": moved["occurrence"], "translate": [10, 0, 0], "capture": false, "move_grounded": true}));
+        run(&mut s, "component.capture_position", json!({}));
+        assert!(matches!(s.doc.features.last().unwrap().kind, FeatureKind::CapturePosition { .. }));
+        let finished = frames(&s);
+        run(&mut s, "timeline.roll_to", json!({"position": marker}));
+        assert_ne!(frames(&s), finished, "{later} stands elsewhere at the marker");
+        (s, [part, turned, plain], finished)
+    };
+    // What a later step moves, the command, where to, and where it would shift (nowhere: it moves).
+    // A part's own Capture Position turns with it into the new parent (#42584), so it shifts nowhere.
+    for (later, command, to, shifts) in [
+        ("Part", "occurrence.reparent", 1, None),
+        ("Part", "browser.reparent", 1, None),
+        ("Part", "occurrence.reparent", 2, None),
+        ("Turned", "occurrence.reparent", 1, Some("history marker")),
+        ("Turned", "occurrence.reparent", 2, None),
+        ("Turned", "component.move_features", 1, Some("history marker")),
+        ("Turned", "browser.reparent features", 1, Some("history marker")),
+        ("Turned", "component.move_features", 2, None),
+        ("Plain", "component.move_features", 1, None),
+    ] {
+        let (mut s, made, finished) = design(later);
+        let (dest, at_marker, before, steps) = (&made[to]["component"], frames(&s), s.doc.to_json(), s.undo.len());
+        let (id, params) = match command {
+            "occurrence.reparent" => (command, json!({"occurrence": made[0]["occurrence"], "parent": dest})),
+            "browser.reparent" => (command, json!({"occurrences": [made[0]["occurrence"]], "component": dest})),
+            "component.move_features" => (command, json!({"features": ["LooseBox"], "component": dest})),
+            _ => ("browser.reparent", json!({"features": ["LooseBox"], "component": dest})),
+        };
+        let what = format!("{later} moves later, {command} to {to}");
+        match (s.execute(id, &params), shifts) {
+            (Err(e), Some(place)) => {
+                let e = e.to_string();
+                assert!(e.contains("moving would shift") && e.contains(place), "{what}: {e}");
+                assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps), "{what}");
+            }
+            (Ok(_), None) => {
+                assert_eq!(frames(&s), at_marker, "{what}");
+                assert_eq!(s.undo.len(), steps + 1, "{what}");
+                run(&mut s, "timeline.roll_to_end", json!({}));
+                assert_eq!(frames(&s), finished, "{what}");
+            }
+            (got, _) => panic!("{what}: {got:?}"),
+        }
+    }
+}
+
 /// The component each named feature is in.
 fn owners_of(s: &Session, names: &[&str]) -> Vec<u64> {
     names.iter().map(|name| s.doc.find_feature(name).unwrap().component).collect()
@@ -2596,4 +2839,23 @@ fn from_bodies_with_history_inside_a_turned_component() {
     run(&mut s, "timeline.edit", json!({"feature": "Slab", "set": {"height": "9"}}));
     assert!(s.model.result(s.doc.find_feature("Rise").unwrap().id).is_some_and(|r| r.error.is_none()));
     assert_ne!(placed(&s)["Pole"], at["Pole"]);
+}
+
+/// #40902 with #37135: at the marker of a rolled back timeline a body takes its history along too,
+/// and the features that come later go on working on it.
+#[test]
+fn from_bodies_takes_the_history_along_at_the_marker() {
+    let (mut s, _, finished) = rolled_back_block();
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Block"], "history": true}));
+    assert!(made["notices"].is_null() && made["components"][0]["feature"].is_null(), "{made}");
+    assert_eq!(made["components"][0]["history"], json!(["S", "Extrude1"]), "{made}");
+    assert_eq!((s.doc.marker, s.undo.len(), transfers(&s)), (Some(2), steps + 1, 0));
+    let home = made["components"][0]["component"].as_u64().unwrap();
+    assert_eq!((component_of(&s, "Block"), owners_of(&s, &["S", "Extrude1"])), (home, vec![home; 2]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    finished_as_before(&mut s, &finished);
+    assert_eq!(component_of(&s, "Block"), home);
 }

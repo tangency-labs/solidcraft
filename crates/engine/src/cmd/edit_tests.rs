@@ -1126,7 +1126,7 @@ fn deleting_or_suppressing_in_a_rolled_back_history_names_the_features_after_the
 /// #14884: deleting the last feature behind the rollback marker leaves the marker at the end of
 /// the history. Nothing is rolled back then, but the commands that move bodies, features and
 /// placements into a component still refused as if it were. While a feature is still behind the
-/// marker, they keep refusing.
+/// marker, they work too, and leave it there (#40902).
 #[test]
 fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component() {
     for command in ["component.from_bodies", "component.move_bodies", "component.move_features", "browser.reparent", "occurrence.reparent"] {
@@ -1148,11 +1148,10 @@ fn deleting_the_last_feature_behind_the_marker_lets_things_move_into_a_component
             "component.move_features" => json!({"features": ["BoxA"], "component": part["component"]}),
             _ => json!({"occurrence": part["occurrence"], "parent": other["component"]}),
         };
-        let refused = s.execute(command, &params).unwrap_err().to_string();
-        assert!(
-            refused.contains("finish timeline rollback") && refused.contains("timeline.roll_to_end"),
-            "{command}: BoxC is still behind the marker: {refused}"
-        );
+        run(&mut s, command, params.clone());
+        assert!(s.doc.marker.is_some_and(|m| m + 1 == s.doc.features.len()), "{command}: BoxC is still behind the marker");
+        assert_eq!(s.model.state().bodies.len(), 1, "{command}: and is not built");
+        run(&mut s, "edit.undo", json!({}));
         run(&mut s, "timeline.delete", json!({"feature": "BoxC"}));
         assert_eq!(s.doc.marker, Some(s.doc.features.len()), "{command}: the marker stays at the end of the history");
         let reply = run(&mut s, command, params);

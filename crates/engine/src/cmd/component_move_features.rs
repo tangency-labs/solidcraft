@@ -17,15 +17,20 @@ use super::*;
 use crate::params::name_or_id_values;
 
 pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
+    let shifted = |before: &Session, after: &Session| {
+        let errors = before.model.results.iter().map(|r| (r.id, r.error.is_some())).collect();
+        displaced_body(before, after, &errors).map(|name| format!("the body {name}"))
+    };
+    rolled_back::on_whole_design(s, "component.move_features", |whole| move_in_whole_design(whole, p), shifted)
+}
+
+fn move_in_whole_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.move_features";
     let dest = if p.get("component").is_some() { component(s, p, "component", cmd)? } else { s.active_component };
     // Named or numbered: an exact name wins over an id it looks like, as in the timeline (#9748).
     let keys = name_or_id_values(cmd, p, "features")?;
     if keys.is_empty() || keys.len() > 1000 {
         return Err(bad(cmd, "`features` must list 1…1000 features"));
-    }
-    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving features: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if !s.pending_moves.is_empty() {
         return Err(bad(cmd, "finish the component move in progress first"));
@@ -368,13 +373,13 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The frame `body`'s geometry is in, in the world: its component's, then its offset.
-fn body_frame(doc: &Document, body: &ModelBody) -> Mat {
+pub(super) fn body_frame(doc: &Document, body: &ModelBody) -> Mat {
     let frame = doc.component_transform(doc.model_body_component(body));
     doc.model_body_offset(body).map_or(frame, |offset| mat_mul(&frame, offset))
 }
 
 /// Whether two frames place geometry alike.
-fn same_frame(a: &Mat, b: &Mat) -> bool {
+pub(super) fn same_frame(a: &Mat, b: &Mat) -> bool {
     a == b || mat_inverse(a).is_some_and(|inverse| is_identity(&mat_mul(&inverse, b)))
 }
 
@@ -418,7 +423,7 @@ fn pin_split_mirrors(s: &Session, doc: &mut Document, moved_bodies: &BTreeSet<St
 /// The first body that `after` shows elsewhere in the world than `before`, in another shape, another
 /// number of times (its component is placed more or less often), or not at all. A body of a feature that already had an error (`errors`) is not compared, nor is one
 /// the kernel cannot measure.
-fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
+pub(super) fn displaced_body(before: &Session, after: &Session, errors: &BTreeMap<u64, bool>) -> Option<String> {
     let (old, new) = (before.model.state(), after.model.state());
     let compared: Vec<&ModelBody> = old.bodies.iter().filter(|b| !errors.get(&b.feature).copied().unwrap_or(false)).collect();
     // How many placements show each component, and the frame of the first of them.
