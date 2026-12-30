@@ -1,7 +1,7 @@
 {
   "en": {
     "ui.drawing_panel.jogged": "Jogged leader",
-    "ui.drawing_panel.jogged_hint": "For a large arc: the line starts near the arc, not at its centre"
+    "ui.drawing_panel.jogged_hint": "For a large arc: the line starts near the arc, not at its center"
   },
   "ar": {
     "ui.drawing_panel.jogged": "خط قائد متعرج",
