@@ -397,7 +397,7 @@ pub struct Body {
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
-    /// See [`Body::places_sewn_as_one`]; every new history leaves it out.
+    /// See [`Body::places_sewn_as_one`]; a move keeps it, every other new history leaves it out.
     pub(crate) sewn_as_one: Option<std::sync::Arc<Vec<Option<usize>>>>,
     /// A placed copy of a body that another body shows already (an instance of a part a STEP
     /// assembly lists many times): its display mesh is that body's, placed by the matrix, so the
@@ -4101,7 +4101,7 @@ impl Body {
             rounds_extended: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
-            sewn_as_one: None,
+            sewn_as_one: self.sewn_as_one.clone(),
             display_of,
             meshes: None,
             unchecked: None,
@@ -4152,7 +4152,7 @@ impl Body {
             regularization_protected: self.regularization_protected,
             rounds_extended: None,
             history: Some(self.kept_identity()),
-            sewn_as_one: None,
+            sewn_as_one: self.sewn_as_one.clone(),
             display_of,
             meshes: None,
             unchecked: None,

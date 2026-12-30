@@ -510,6 +510,18 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     (!centres.needed()).then_some(names)
 }
 
+/// Whether `o`'s feature is a Stitch of bodies.
+fn is_stitch(o: &NamingOrigin) -> bool {
+    matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. })
+}
+
+/// The place face `fi` of what a Stitch sewed had before (`places`, see
+/// [`solidcraft_kernel::Body::places_sewn_as_one`]), `Some(None)` where that isn't known; `None` where it is
+/// the one it has.
+pub(crate) fn stitched_then(o: &NamingOrigin, places: Option<&[Option<usize>]>, fi: usize) -> Option<Option<usize>> {
+    places.filter(|_| is_stitch(o)).map(|places| places.get(fi).copied().flatten())
+}
+
 /// `named` (the faces of the body `b` feature `o` made), those of a Stitch also answering to their
 /// place in the result. A Stitch named its faces from geometry before it kept its history (#20633),
 /// and by their place where geometry found no face of its bodies under them: a curved face whose two
@@ -519,7 +531,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
 /// place is the one from then ([`Lineage::sewn_as_one`]). Where that isn't known the face answers to
 /// no place, so that such a reference is lost rather than on another face.
 fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames]) -> Vec<Named> {
-    if !matches!(o.feature.kind, crate::FeatureKind::Stitch { form_seam: None, .. }) {
+    if !is_stitch(o) {
         return named;
     }
     let h = &lineage.history;
@@ -532,7 +544,7 @@ fn stitched_places(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, linea
         Some(now.origin == before.origin && now.x == before.x && now.y == before.y)
     };
     for (fi, n) in named.iter_mut().enumerate().filter(|(fi, _)| stayed(*fi) != Some(true)) {
-        let then = lineage.sewn_as_one.as_ref().map_or(Some(fi), |places| places.get(fi).copied().flatten());
+        let then = stitched_then(o, lineage.sewn_as_one.as_ref().map(|places| places.as_slice()), fi).unwrap_or(Some(fi));
         // Geometry found nothing under it either, and numbered it by its place now.
         if n.name == named_by(fi) {
             n.name = named_by(then.unwrap_or(count + fi));

@@ -4946,7 +4946,7 @@ impl Kernel {
     /// doubt into records of its own: the operation's say which tries may help it, and a doubt
     /// about how two faces of one operand meet is none of the operation's
     /// (tangency-labs/solidcraft#42712).
-    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 17]) {
+    pub(crate) fn asking_of_one_body(&self) -> (Self, f64, [bool; 18]) {
         let mut view = self.metadata_view(&self.context);
         let own = &self.caches;
         view.caches.contacts = ContactReadings::by(ContactReading::Exact);

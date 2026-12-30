@@ -1421,6 +1421,9 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
                 {
                     return format!("F{fid}:inner({})", strip_piece(&n));
                 }
+                if let Some(place) = crate::history_names::stitched_then(o, b.body.places_sewn_as_one(), fi) {
+                    return format!("F{fid}:face:{}", place.unwrap_or(nf + fi));
+                }
                 role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves)
             })
         })
