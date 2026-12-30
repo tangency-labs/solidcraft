@@ -332,8 +332,14 @@ pub(crate) fn slot_outline(
 
 /// A slot cut or boss on a solid, found from one of its half-cylinder ends: another half
 /// cylinder of the same radius on a parallel axis, bulging the other way, and two planes along
-/// the slot `r` either side of its centre line. `faces` gives each face's surface and points.
-pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(solidcraft_kernel::FaceSurface, Vec<Vec3>)]) -> Option<Slot> {
+/// the slot `r` either side of its centre line. `faces` gives each face's index and surface, and
+/// `border` points on the exact edges around a face, read only for a possible other end.
+pub(crate) fn slot_from_faces(
+    picked: &Shape,
+    picked_pts: &[Vec3],
+    faces: &[(usize, solidcraft_kernel::FaceSurface)],
+    border: impl Fn(usize) -> Vec<Vec3>,
+) -> Option<Slot> {
     use solidcraft_kernel::FaceSurface;
     let Shape::Round { center, axis, radius, angle, planar: false, .. } = *picked else { return None };
     if (angle - PI).abs() > 0.3 {
@@ -341,32 +347,33 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
     }
     let tol = 1e-6 * (1.0 + radius) * 100.0;
     let out_a = bulge(center, axis, picked_pts)?;
-    for (s, pts) in faces {
+    for (face, s) in faces {
         let FaceSurface::Cylinder { origin, axis: ax, radius: r } = *s else { continue };
         if (r - radius).abs() > tol || !parallel(ax, axis) {
             continue;
         }
-        let Some(Shape::Round { center: cb, angle: ab, .. }) = cylinder(origin, ax, r, pts) else { continue };
+        let pts = border(*face);
+        let Some(Shape::Round { center: cb, angle: ab, .. }) = cylinder(origin, ax, r, &pts) else { continue };
         let w = cb - center;
         let off = w - axis * w.dot(axis);
         let Some(along) = off.normalized() else { continue };
         if (ab - PI).abs() > 0.3 || off.len() <= tol {
             continue;
         }
-        let Some(out_b) = bulge(cb, axis, pts) else { continue };
+        let Some(out_b) = bulge(cb, axis, &pts) else { continue };
         // Each end bulges away from the other.
         if out_a.dot(along) > -0.5 || out_b.dot(along) < 0.5 {
             continue;
         }
         let across = axis.cross(along);
-        let sides = faces.iter().filter(|(fs, _)| match *fs {
+        let sides = faces.iter().filter(|(_, fs)| match *fs {
             FaceSurface::Plane { normal, point } => {
                 parallel(normal, across) && ((point - center).dot(across).abs() - radius).abs() <= tol.max(radius * 1e-4)
             }
             _ => false,
         });
         let (mut pos, mut neg) = (false, false);
-        for (fs, _) in sides {
+        for (_, fs) in sides {
             if let FaceSurface::Plane { point, .. } = fs {
                 if (*point - center).dot(across) > 0.0 { pos = true } else { neg = true }
             }
