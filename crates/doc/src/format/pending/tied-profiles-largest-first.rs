@@ -13,8 +13,13 @@
 //!   since, which today's order is made with, and saved format 91. A main build between the two
 //!   says 90 with changes pending and may have either; it is taken as before the change.
 //!
+//! A feature that takes every region holds no number, but names its bodies in the order of the list.
+//! In the designs of those test builds the names are put in today's order, so that each body keeps
+//! its own, or the feature says to check them ([`keep_body_names`]). A release's design is left as
+//! main reads it.
+//!
 //! Up to format 88 `tied-profile-order.rs` does it. Every other design was saved in today's order.
-use crate::profile_places::Former;
+use crate::profile_places::{Former, follow, keep_body_names};
 use solidcraft_sketch::{AreaSums, ListOrder};
 
 /// The change the builds with the loops' order list.
@@ -26,14 +31,17 @@ const LAST_REWRITTEN_BEFORE: u32 = 88;
 /// The last format saved with the areas of the system's C library.
 const LAST_WITH_THE_SYSTEMS_LIBRARY: u32 = 90;
 
-/// Every pick by place says it is one.
-pub const TEXT_WORDS: &[&str] = &["indices"];
+/// Every pick by place says it is one, and so does one of every region.
+pub const TEXT_WORDS: &[&str] = &["indices", "\"all\"", "drawn_material"];
 
 pub fn text_step(text: &str, applied: Option<&[String]>) -> crate::Result<Option<String>> {
     if applied.is_some_and(|names| names.iter().any(|n| n == LISTED_BY_LOOPS)) {
-        return crate::profile_places::follow(text, Former::Known(ListOrder::TiesByLoop), |version| version > LAST_REWRITTEN_BEFORE);
+        let is_one = |version| version > LAST_REWRITTEN_BEFORE;
+        let followed = follow(text, Former::Known(ListOrder::TiesByLoop), is_one)?;
+        let named = keep_body_names(followed.as_deref().unwrap_or(text), ListOrder::TiesByLoop, is_one)?;
+        return Ok(named.or(followed));
     }
-    crate::profile_places::follow(text, Former::OfSomeSystem(AreaSums::AboutFirstPoint), |version| {
+    follow(text, Former::OfSomeSystem(AreaSums::AboutFirstPoint), |version| {
         (LAST_REWRITTEN_BEFORE + 1..=LAST_WITH_THE_SYSTEMS_LIBRARY).contains(&version)
     })
 }

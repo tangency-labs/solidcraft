@@ -15827,7 +15827,7 @@ impl Model {
                 }
                 // Not in the cached result: how the design was opened says it, not what was built.
                 let (warning, location) =
-                    if error.is_none() { doc.with_regions_to_check(f, &before, warning, location) } else { (warning, location) };
+                    if error.is_none() { doc.with_regions_to_check(f, &before, &state, warning, location) } else { (warning, location) };
                 // Not in the cached result: its notes follow the sketches as they are now (`renote`
                 // below).
                 reuse &= error.is_some() == unkept_error;

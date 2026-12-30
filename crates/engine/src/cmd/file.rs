@@ -12095,6 +12095,65 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    /// The design of the test above as a test build on scx saved it: it called the two areas one
+    /// size and listed the regions in the order it found their loops, the left one first. Body2 was
+    /// the right triangle, whichever is larger, and stays it without a word. `more` adds steps.
+    fn crossed_by_a_test_build(left: f64, right: f64, more: &[(&str, Value)]) -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+        let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+        s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
+        for (command, params) in more {
+            s.execute(command, params).unwrap();
+        }
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let listed: Vec<String> = solidcraft_doc::format::pending_names().into_iter().filter(|n| *n != "tied-profiles-largest-first").collect();
+        file["format_pending"] = json!(listed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crossed.sc");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened
+    }
+
+    const LARGER: f64 = 1.0 + 1.0 / 4_194_304.0;
+
+    /// A body keeps the name it had in a design a test build saved, though the regions are listed
+    /// in another order now (APP-196).
+    #[test]
+    fn two_bodies_of_one_size_keep_the_names_a_test_build_gave_them() {
+        for (left, right) in [(1.0, LARGER), (LARGER, 1.0)] {
+            let up = ("solid.move", json!({"bodies": ["Body2"], "translate": [0, 0, 50]}));
+            let s = crossed_by_a_test_build(left, right, &[up]);
+            let state = s.model.state();
+            let moved = solidcraft_kernel::measure(&state.body("Body2").unwrap().body.clone()).unwrap().bbox.min;
+            let off = moved.x.abs().max((moved.y + 4.0 * right).abs()).max((moved.z - 50.0).abs());
+            assert!(off < 1e-9, "left {left}, right {right}: Body2 is at {moved:?}, not at (0, -4, 50)");
+            assert!(s.model.results.iter().all(|r| r.warning.is_none() && r.error.is_none()), "left {left}, right {right}");
+        }
+    }
+
+    /// The copies a pattern makes of both bodies are named by the same order, and which copy had
+    /// which name is not worked out. Where the order is another now the pattern says to check them,
+    /// at its bodies; where it is the same nothing is said (APP-196).
+    #[test]
+    fn copies_of_bodies_of_one_size_are_said_to_be_checked_where_the_order_changed() {
+        let words = "Some bodies of Copies are the same size and may have swapped names since this design was saved. Check the steps after this one.";
+        for (left, right, told) in [(1.0, LARGER, true), (LARGER, 1.0, false)] {
+            let copies =
+                ("solid.pattern.rectangular", json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"}));
+            let s = crossed_by_a_test_build(left, right, &[copies]);
+            assert_eq!(s.model.state().bodies.len(), 4);
+            let [.., both, pattern] = s.model.results.as_slice() else { panic!("no results") };
+            assert_eq!((both.name.as_str(), both.warning.as_deref()), ("Both", None), "left {left}, right {right}");
+            assert_eq!((pattern.name.as_str(), pattern.warning.as_deref()), ("Copies", told.then_some(words)), "left {left}, right {right}");
+            assert_eq!(pattern.location.is_some(), told, "left {left}, right {right}");
+        }
+    }
+
     /// Three diameters cut a disc into six sectors, two and two of one area. A design from before
     /// 0.62.0 (format 36) turns the second of them a whole turn about one of the diameters. That
     /// sector lies between the first two diameters, on the side where 0.61.0 built it; the one

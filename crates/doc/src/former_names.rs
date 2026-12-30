@@ -104,7 +104,13 @@ impl ToSay {
 /// for want of knowing better ([`Document::regions_to_check`]). Said again, it is the same note:
 /// a step may follow the picks of one design twice ([`crate::format::typed_for_upgrade`]).
 pub(crate) fn check_regions(feature: u64, sketch: u64, at: impl IntoIterator<Item = usize>) {
-    READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().extend(at.into_iter().map(|place| (sketch, place))));
+    READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().regions.extend(at.into_iter().map(|place| (sketch, place))));
+}
+
+/// Notes that bodies of `feature` of the design being read may have changed names
+/// ([`crate::Document::regions_to_check`]).
+pub(crate) fn check_bodies(feature: u64) {
+    READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().bodies = true);
 }
 
 /// Says that the design being read was saved with format number `version` and the pending changes `applied`.

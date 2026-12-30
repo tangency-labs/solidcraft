@@ -9207,8 +9207,9 @@ pub struct Document {
     /// Per feature, the regions it picks by their place in a sketch's list which an older version
     /// may have had at another place: several regions of the sketch are of one size, and the last
     /// digits of their areas, which decided, came from the system it ran on (behaviour decision
-    /// 258). Each by the sketch and its place now. The feature's warning says so while it picks
-    /// them ([`Document::with_regions_to_check`]). Never saved; ignored by equality.
+    /// 258). Each by the sketch and its place now. Also the features whose bodies of one size may
+    /// have changed names for that. The feature's warning says so, of regions while it picks them
+    /// ([`Document::with_regions_to_check`]). Never saved; ignored by equality.
     #[serde(skip)]
     pub regions_to_check: crate::RegionsToCheck,
     /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
