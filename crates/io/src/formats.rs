@@ -379,8 +379,13 @@ static DESIGN_KIND: WriteKind = from_design(
     &[],
     &write::FromDesign("sc (save the document instead)"),
 );
-static GLB_KIND: WriteKind =
-    from_design(&["glb"], "Glb", "GLB", &["hierarchy", "visible_only"], &write::FromDesign("glb (its looks come from the design; use file.export)"));
+static GLB_KIND: WriteKind = from_design(
+    &["glb"],
+    "Glb",
+    "GLB",
+    &["face_ids", "hierarchy", "visible_only"],
+    &write::FromDesign("glb (its looks come from the design; use file.export)"),
+);
 /// A robot description of the assembly with its mesh files ([`crate::urdf()`]).
 static URDF_KIND: WriteKind = from_design(&["urdf"], "Urdf", "URDF", &[], &write::FromDesign("urdf (an assembly package; use file.export)"));
 /// A Gazebo model folder of the design ([`crate::sdf_model`]).

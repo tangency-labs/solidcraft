@@ -585,6 +585,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             variable_unit: Default::default(),
             radians_trig: false,
             units: None,
+            coordinates: Default::default(),
         })
     });
     for bad in cases {
