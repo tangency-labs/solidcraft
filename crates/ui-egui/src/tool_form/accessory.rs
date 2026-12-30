@@ -173,7 +173,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 }
             });
         }
-        Accessory::List { items, selected, chosen, visible_rows } => super::catalog::list(ui, id, &items, selected, chosen, visible_rows),
+        Accessory::List { items, selected, chosen, activated, visible_rows } => {
+            super::catalog::list(ui, id, &items, selected, (chosen, activated), visible_rows)
+        }
         Accessory::SavedChoice { label, display, count, with_caption, active, selected, save } => {
             *control_rect = Some(kit::row(ui, label, |ui| {
                 let mut menu = |ui: &mut egui::Ui| {
