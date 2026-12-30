@@ -378,4 +378,33 @@ fn a_picked_face_says_which_way_the_part_runs() {
     assert_eq!(of(&[Vec3::new(0.0, 11.0, 5.0)], 0.0), [false]);
     assert!(of(&[Vec3::new(14.95, 12.0, 5.0)], 0.0).is_empty());
     assert_eq!(of(&[Vec3::new(14.95, 12.0, 5.0)], 0.035), [true]);
+    // In the plane of an end, and beside the part.
+    assert!(of(&[Vec3::new(100.0, 11.0, 10.0)], 0.0).is_empty());
+}
+
+#[test]
+fn a_profile_can_be_put_in_another_ones_order() {
+    let p = plate_profile(3.0, 6.0);
+    let mut other = plate_profile(3.1, 6.1);
+    other.loops[0].rotate_left(3);
+    other.loops.reverse();
+    let same = other.ordered_as(&p).unwrap();
+    for (at, s) in p.sides() {
+        let kind = |s: &Side| std::mem::discriminant(&s.curve);
+        assert_eq!(kind(s), kind(same.side(at).unwrap()));
+        assert!(
+            s.middle().dist(same.side(at).unwrap().middle()) < 0.2,
+            "{at:?}"
+        );
+    }
+    let on = p.clone().renumbered(&|f| Some(20 - f)).unwrap();
+    assert_eq!(p.face_in((1, 0), &on), None);
+    let back = on.renumbered(&|f| 20_usize.checked_sub(f)).unwrap();
+    assert_eq!(p.face_in((1, 0), &back), Some((1, 0)));
+    assert_eq!(p.clone().renumbered(&|f| (f > 2).then_some(f)), None);
+    assert_eq!(p.number((1, 0)), 5);
+    assert!(p.runs_up((0, 2)) && !p.runs_up((0, 0)));
+    let mut fewer = p.clone();
+    fewer.loops.pop();
+    assert_eq!(fewer.ordered_as(&p), None);
 }

@@ -486,7 +486,7 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     let (command, params) = executed(&req.params)?;
     spec_id(command)
         .filter(|id| ANSWERED_ON_A_COPY.contains(id))
-        .filter(|id| *id != "import.rebuild_timeline" || !crate::dialogs_rebuild_timeline::opens_a_tab(&params))
+        .filter(|id| *id != "import.rebuild_timeline" || crate::dialogs_rebuild_timeline::saves_a_file(&params))
         .map(|id| (id, params))
 }
 

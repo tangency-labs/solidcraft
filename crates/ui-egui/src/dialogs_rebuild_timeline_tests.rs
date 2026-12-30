@@ -204,3 +204,154 @@ fn a_host_can_refuse_rebuild_as_timeline() {
     run(&mut h.app, &waiting).unwrap();
     assert_eq!(h.app.docs.count(), tabs + 1);
 }
+
+/// #37754's plate: 40 x 24 x 10 mm, one corner rounded at R3, a 6 mm bore at (12, 12) as deep as
+/// `deep`. Where `mesh`, read back from an STL.
+fn plate(h: &mut Harness, deep: f64, mesh: bool) -> String {
+    h.app.home.open = false;
+    let path = h.dir.join("plate.stl");
+    let r = &mut h.app;
+    r.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 10, "operation": "new"})).unwrap();
+    r.run("solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 3})).unwrap();
+    r.run("solid.cylinder", json!({"base": [12, 12, 10], "axis": [0, 0, -1], "radius": 3, "height": deep, "operation": "cut"})).unwrap();
+    if mesh {
+        let stl = json!({"path": path.to_str().unwrap()});
+        r.run("file.export_stl", stl.clone()).unwrap();
+        r.run("file.new", json!({})).unwrap();
+        r.run("file.insert_mesh", stl).unwrap();
+    }
+    let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.frames(3);
+    name
+}
+
+fn edit_form(h: &mut Harness, edit: impl FnOnce(&mut RebuildForm)) {
+    let Some(Kind::RebuildTimeline(f)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no window") };
+    edit(f);
+    h.frames(1);
+    read_through(h);
+}
+
+/// Frames until the edit has been tried.
+fn tried_through(h: &mut Harness) -> TriedEdit {
+    for _ in 0..2_000 {
+        h.frames(1);
+        if let (None, Some(tried)) = (&form(h).trial, &form(h).tried) {
+            return tried.result.clone().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the edit was not tried");
+}
+
+fn row<'a>(h: &'a Harness, id: &str) -> &'a Row {
+    form(h).rows.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no {id}"))
+}
+
+/// R3 to R5 is tried before anything is made: with the whole height held the straight side gets
+/// shorter, 21 to 19 mm; with the straight side held the height grows, 24 to 26 mm.
+#[test]
+fn rebuild_as_timeline_shows_what_a_radius_moves() {
+    let mut h = Harness::new();
+    let body = plate(&mut h, 10.0, true);
+    opened(&mut h, &body);
+    let (features, undo) = (h.app.session.doc.features.len(), h.app.session.undo.len());
+    assert!(form(&h).ready(&h.app), "{:?}", form(&h).shown.as_ref().map(|s| s.answer.as_ref().map(|a| a.check.why.clone())));
+    assert!(row(&h, "height").drives && !row(&h, "height_straight").drives);
+    let after = |edit: &TriedEdit, id: &str| edit.dimensions.iter().find(|d| d.id == id).unwrap().after;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+
+    edit_form(&mut h, |f| {
+        f.trying = Some("corner_1".into());
+        f.try_text = "5 mm".into();
+    });
+    let held = tried_through(&mut h);
+    assert!(near(after(&held, "height"), 24.0) && near(after(&held, "height_straight"), 19.0), "{held:?}");
+    assert_eq!(held.moved.iter().map(|m| m.dimension.as_deref()).collect::<Vec<_>>(), [Some("corner_1")]);
+
+    // Which of the two drives, as the window's own control sets it.
+    h.step(&json!({"widget": "Straight side", "near": "Height held by"})).unwrap();
+    h.frames(1);
+    read_through(&mut h);
+    assert_eq!(form(&h).shown.as_ref().unwrap().params["drive"], json!(["height_straight"]));
+    assert!(!row(&h, "height").drives && row(&h, "height_straight").drives);
+    let grown = tried_through(&mut h);
+    assert!(near(after(&grown, "height"), 26.0) && near(after(&grown, "height_straight"), 21.0), "{grown:?}");
+    assert!(near(after(&grown, "hole_1_x"), 12.0) && near(after(&grown, "hole_1_y"), 12.0), "{grown:?}");
+    assert!(grown.moved.iter().any(|m| m.dimension.as_deref() == Some("height")), "{grown:?}");
+    // Nothing was made or changed, and the edit is not in what OK makes.
+    assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (features, undo));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    // By hand: 10·(40·24 − (1 − π/4)·3² − 9π).
+    assert!((volume(&mut h) - 9_297.942).abs() < 1e-3);
+}
+
+/// In this design: a new component beside the body, in one undo step; the window waits meanwhile.
+#[test]
+fn rebuild_as_timeline_puts_the_result_beside_the_body() {
+    let mut h = Harness::new();
+    let body = plate(&mut h, 10.0, true);
+    opened(&mut h, &body);
+    let before = h.app.session.doc.clone();
+    let (undo, tabs) = (h.app.session.undo.len(), h.app.docs.count());
+    edit_form(&mut h, |f| f.into = HERE);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    for _ in 0..2_000 {
+        h.frames(1);
+        if h.app.dialog.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.status, h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!((h.app.session.undo.len(), h.app.docs.count()), (undo + 1, tabs));
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 2, "beside the body");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc, before);
+}
+
+/// A bore that stops at 6 mm is no hole through the part: OK waits, and the window offers the
+/// section tool for the body, with the body picked in it.
+#[test]
+fn rebuild_as_timeline_offers_the_section_tools_for_a_blind_bore() {
+    for (mesh, button, inputs) in [(true, "mesh.section_stack", "Mesh body"), (false, "inspect.section", "")] {
+        let mut h = Harness::new();
+        let body = plate(&mut h, 6.0, mesh);
+        opened(&mut h, &body);
+        assert!(!form(&h).ready(&h.app), "{button}");
+        let proposal = form(&h).proposal().unwrap();
+        assert!(proposal.unresolved.iter().any(|u| u.why == UnresolvedWhy::Floor), "{button}: {:?}", proposal.unresolved);
+        let name = if mesh { tr!("cmd.mesh_section_stack") } else { tr!("ui.section_analysis") };
+        h.step(&json!({"widget": name})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{button} did not open: {:?}", h.app.status));
+        assert!(matches!(d.kind, Kind::MeshSectionStack { .. } | Kind::Section { .. }), "{button}: {:?}", d.kind);
+        if mesh {
+            let input = d.inputs.iter().find(|i| i.label == inputs).unwrap();
+            assert_eq!(input.items, [Sel::Body { name: body.clone() }]);
+        }
+    }
+}
+
+/// On the exact part the faces an edit would move are lit, in place of all that show its direction.
+#[test]
+fn rebuild_as_timeline_lights_what_an_edit_moves() {
+    let mut h = Harness::new();
+    let body = plate(&mut h, 10.0, false);
+    opened(&mut h, &body);
+    let lit = |h: &Harness| {
+        let face = |s: &Sel| if let Sel::Face { index, .. } = s { *index } else { usize::MAX };
+        h.app.highlighted().iter().map(face).collect::<BTreeSet<usize>>()
+    };
+    assert_eq!(lit(&h).len(), 8, "two ends, four walls, the rounded corner and the bore");
+    edit_form(&mut h, |f| {
+        f.trying = Some("hole_1".into());
+        f.try_text = "8 mm".into();
+    });
+    let edit = tried_through(&mut h);
+    let bore = form(&h).proposal().unwrap().dimensions.iter().find(|d| d.id == "hole_1").unwrap().faces.clone();
+    assert_eq!(edit.moved.iter().map(|m| &m.faces).collect::<Vec<_>>(), [&bore]);
+    assert_eq!(lit(&h), bore.into_iter().collect());
+}

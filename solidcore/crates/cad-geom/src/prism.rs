@@ -152,19 +152,28 @@ pub fn run_along(faces: &[Face], direction: Vec3, tol: &Tolerance) -> Option<Run
 #[must_use]
 pub fn holds_points(faces: &[Face], run: &Run, points: &[Vec3], tol: f64, sag: f64) -> bool {
     let d = run.axis.direction;
+    // On a face at an end: in its plane, and inside the box about its edges.
+    let on_end = |p: Vec3, f: &Face| {
+        let of = |c: fn(Vec3) -> f64| {
+            let within = |[a, b]: [f64; 2]| c(p) >= a - tol && c(p) <= b + tol;
+            reach(f.rim.iter().map(|q| c(*q))).is_some_and(within)
+        };
+        of(|q| q.x) && of(|q| q.y) && of(|q| q.z)
+    };
     points.iter().all(|p| {
-        let at_end = run.at.iter().any(|end| (p.dot(d) - end).abs() <= tol);
-        at_end
-            || run
-                .walls
-                .iter()
-                .any(|&w| match faces.get(w).map(|f| f.shape) {
-                    Some(Shape::Cylinder { origin, radius, .. }) => {
-                        let off = (*p - origin).cross(d).len() - radius;
-                        off <= tol && off >= -tol - sag * radius
-                    }
-                    _ => false,
-                })
+        run.at.iter().zip(&run.ends).any(|(end, on)| {
+            let mut on = on.iter().filter_map(|&f| faces.get(f));
+            (p.dot(d) - end).abs() <= tol && on.any(|f| on_end(*p, f))
+        }) || run
+            .walls
+            .iter()
+            .any(|&w| match faces.get(w).map(|f| f.shape) {
+                Some(Shape::Cylinder { origin, radius, .. }) => {
+                    let off = (*p - origin).cross(d).len() - radius;
+                    off <= tol && off >= -tol - sag * radius
+                }
+                _ => false,
+            })
     })
 }
 
@@ -841,6 +850,64 @@ impl Profile {
             of(reach(points().map(|p| p.x))),
             of(reach(points().map(|p| p.y))),
         ]
+    }
+
+    /// A side's number among all sides, from 0.
+    #[must_use]
+    pub fn number(&self, at: At) -> usize {
+        self.sides().take_while(|(a, _)| *a != at).count()
+    }
+
+    /// Whether a side goes further along y than along x.
+    #[must_use]
+    pub fn runs_up(&self, at: At) -> bool {
+        self.side(at)
+            .is_some_and(|s| (s.b.y - s.a.y).abs() > (s.b.x - s.a.x).abs())
+    }
+
+    /// The way the part runs from its first end.
+    #[must_use]
+    pub fn direction(&self) -> Vec3 {
+        self.frame.x.cross(self.frame.y)
+    }
+
+    /// This profile with its loops, and the sides of each, in the order `other` has them: by where
+    /// they lie. `None` if it has other loops.
+    #[must_use]
+    pub fn ordered_as(mut self, other: &Profile) -> Option<Profile> {
+        let mut left = std::mem::take(&mut self.loops);
+        if left.len() != other.loops.len() {
+            return None;
+        }
+        for want in &other.loops {
+            let off = |l: &[Side], turn: usize| -> f64 {
+                let of = l.iter().cycle().skip(turn).zip(want);
+                of.map(|(s, t)| s.middle().dist(t.middle())).sum()
+            };
+            let (_, i, turn) = left
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.len() == want.len())
+                .flat_map(|(i, l)| (0..l.len()).map(move |turn| (i, turn, l)))
+                .map(|(i, turn, l)| (off(l, turn), i, turn))
+                .min_by(|a, b| a.0.total_cmp(&b.0))?;
+            let mut sides = left.remove(i);
+            sides.rotate_left(turn);
+            self.loops.push(sides);
+        }
+        Some(self)
+    }
+
+    /// This profile with its faces numbered anew; `None` if one has no new number.
+    #[must_use]
+    pub fn renumbered(mut self, new: &dyn Fn(usize) -> Option<usize>) -> Option<Profile> {
+        for s in self.loops.iter_mut().flatten() {
+            s.faces = s.faces.iter().map(|f| new(*f)).collect::<Option<_>>()?;
+            s.faces.sort_unstable();
+        }
+        let [a, b] = self.ends.map(new);
+        self.ends = [a?, b?];
+        Some(self)
     }
 
     /// The place in `other`, the same part after a change, of the side on the same faces.

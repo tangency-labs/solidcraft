@@ -352,25 +352,6 @@ impl HalfSection {
             )
             .collect()
     }
-
-    /// Where to draw a dimension on the drawn section: a radius out from the axis across the middle
-    /// of its land, a length beside the section from the first end on.
-    #[must_use]
-    pub fn mark(&self, of: &Dimension) -> [Vec2; 2] {
-        let drawn = self.drawn();
-        let at = self.edges.iter().position(|e| *e == of.edge).unwrap_or(0);
-        let ends = [at, at + 1].map(|k| drawn.iter().cycle().nth(k).copied());
-        let [a, b] = ends.map(|p| p.unwrap_or(Vec2::new(0.0, 0.0)));
-        if of.size == Size::Diameter {
-            let y = 0.5 * (a.y + b.y);
-            return [Vec2::new(0.0, y), Vec2::new(a.x, y)];
-        }
-        let far = drawn.iter().map(|p| p.x).fold(0.0, f64::max);
-        // The whole length outside the others.
-        let gap = if of.size == Size::Length { 0.4 } else { 0.2 };
-        let x = far * (1.0 + gap);
-        [Vec2::new(x, 0.0), Vec2::new(x, a.y)]
-    }
 }
 
 /// Why no section could be made.

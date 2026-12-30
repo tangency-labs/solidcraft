@@ -1,0 +1,1 @@
+| assets/locales/pending/rebuild-straight-part.json | SolidCraft contributors | Original Rebuild as Timeline strings for straight parts and their translations; no commercial CAD text used | MIT OR Apache-2.0 |

@@ -1,5 +1,8 @@
 //! The stepped shaft of #37828, ⌀12 to 10 mm and ⌀8 to 18 mm with a ⌀4 bore through it: its volume
 //! is π(36−4)·10 + π(16−4)·8 = 416π mm³, and with the ⌀8 land at ⌀10 π(36−4)·10 + π(25−4)·8 = 488π.
+//!
+//! The plate of #37754, 40 × 24 × 10 mm with one upright edge rounded to R and a bore of ⌀d at
+//! (12, 12): its volume is 10·(40·h − (1 − π/4)·R² − π·d²/4) mm³, h being its height.
 
 use std::f64::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
@@ -280,6 +283,7 @@ fn values_keeps_and_axes_are_the_callers() {
     ] {
         has_the_shafts_dimensions(&run(&mut s, "inspect.propose_timeline", given), 1e-6);
     }
+    assert!(s.execute("inspect.propose_timeline", &json!({"drive": ["total_length"]})).is_err(), "all of a turned part's drive");
     let other = run(&mut s, "inspect.propose_timeline", json!({"axis": "X"}));
     assert!(other["ready"] == false && other["unresolved"].as_array().is_some_and(|u| !u.is_empty()), "{other}");
     let none = run(&mut s, "inspect.propose_timeline", json!({"faces": [[100, 0, 0]]}));
@@ -336,4 +340,328 @@ fn the_two_questions_only_read() {
         assert_eq!(effect(id), craft_plugin::Effect::Read, "{id}");
     }
     assert_eq!(effect("import.rebuild_timeline"), craft_plugin::Effect::Edit);
+}
+
+/// The plate, its bore as deep as `deep`.
+fn plate(s: &mut Session, deep: f64) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 10, "operation": "new"}));
+    run(s, "solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 3}));
+    run(s, "solid.cylinder", json!({"base": [12, 12, 10], "axis": [0, 0, -1], "radius": 3, "height": deep, "operation": "cut"}));
+}
+
+fn plate_volume(height: f64, r: f64, d: f64) -> f64 {
+    10.0 * (40.0 * height - (1.0 - PI / 4.0) * r * r - PI * d * d / 4.0)
+}
+
+/// The design saved as STL and read into a new one.
+fn as_mesh(s: &mut Session, dir: &Path) -> Session {
+    let path = dir.join("plate.stl");
+    run(s, "file.export_stl", json!({"path": path.to_str().unwrap()}));
+    from_stl(dir, std::fs::read(&path).unwrap())
+}
+
+/// The design's one body turned 30° about x and moved, as an assembly places it.
+fn at_an_angle(s: &mut Session) {
+    let cos = 0.75_f64.sqrt();
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    run(s, "component.from_bodies", json!({"bodies": [body]}));
+    let occurrence = s.doc.occurrences.last().unwrap().id;
+    let matrix = [[1.0, 0.0, 0.0, 5.0], [0.0, cos, -0.5, 7.0], [0.0, 0.5, cos, -3.0], [0.0, 0.0, 0.0, 1.0]];
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "matrix": matrix, "capture": true, "move_grounded": true}));
+}
+
+/// Each dimension's id, measured value and whether it drives.
+fn plate_dimensions(plan: &Value) -> Vec<(String, f64, bool)> {
+    let one = |d: &Value| (d["id"].as_str().unwrap().to_owned(), d["measured"].as_f64().unwrap(), d["drives"].as_bool().unwrap());
+    plan["dimensions"].as_array().unwrap().iter().map(one).collect()
+}
+
+const PLATE: [(&str, f64, bool); 9] = [
+    ("width", 40.0, true),
+    ("width_straight", 37.0, false),
+    ("height", 24.0, true),
+    ("height_straight", 21.0, false),
+    ("depth", 10.0, true),
+    ("corner_1", 3.0, true),
+    ("hole_1", 6.0, true),
+    ("hole_1_x", 12.0, true),
+    ("hole_1_y", 12.0, true),
+];
+
+fn has_the_plates_dimensions(plan: &Value, tol: f64) {
+    let found = plate_dimensions(plan);
+    assert_eq!(found.len(), PLATE.len(), "{plan}");
+    for ((id, measured, drives), (want_id, want, want_drives)) in found.iter().zip(PLATE) {
+        assert!(id == want_id && (measured - want).abs() <= tol && *drives == want_drives, "{id} {measured} {drives}, not {want_id} {want}");
+    }
+    for d in plan["dimensions"].as_array().unwrap().iter().filter(|d| d["drives"] == true) {
+        let want = PLATE.iter().find(|w| d["id"] == w.0).unwrap().1;
+        assert!((d["value"].as_f64().unwrap() - want).abs() < 1e-12, "the measured value beside the nominal one: {d}");
+    }
+}
+
+fn change(s: &mut Session, name: &str, to: &str) {
+    run(s, "parameters.change", json!({"changes": {name: to}}));
+}
+
+/// R3 to R5, then ⌀6 to ⌀8, with the envelope held; then saved, opened and edited again.
+fn the_envelope_holds(s: &mut Session, dir: &Path) {
+    let near = |s: &mut Session, want: f64| {
+        let v = volume(s);
+        assert!((v - want).abs() < 1e-3, "{v}, not {want}");
+    };
+    near(s, plate_volume(24.0, 3.0, 6.0));
+    change(s, "corner_1", "5 mm");
+    near(s, plate_volume(24.0, 5.0, 6.0));
+    change(s, "hole_1", "8 mm");
+    near(s, plate_volume(24.0, 5.0, 8.0));
+    let after = run(s, "inspect.propose_timeline", json!({"kinds": ["straight"]}));
+    let want = [40.0, 35.0, 24.0, 19.0, 10.0, 5.0, 8.0, 12.0, 12.0];
+    for ((id, measured, _), want) in plate_dimensions(&after).iter().zip(want) {
+        assert!((measured - want).abs() < 1e-6, "{id} is {measured}, not {want}");
+    }
+    let path = dir.join("edited.solidcraft");
+    run(s, "file.save_as", json!({"path": path.to_str().unwrap(), "overwrite": true}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": path.to_str().unwrap()}));
+    change(&mut again, "corner_1", "3 mm");
+    near(&mut again, plate_volume(24.0, 3.0, 8.0));
+}
+
+/// The example's numbers, against the formula above worked out by hand.
+#[test]
+fn the_plates_volumes_are_those_of_the_issue() {
+    for ((h, r, d), want) in [((24.0, 3.0, 6.0), 9297.942), ((24.0, 5.0, 6.0), 9263.606), ((24.0, 5.0, 8.0), 9043.695), ((26.0, 5.0, 6.0), 10063.606)]
+    {
+        assert!((plate_volume(h, r, d) - want).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn a_plate_from_a_mesh_is_rebuilt_as_a_sketch_and_an_extrude() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 10.0);
+    let mut s = as_mesh(&mut made, dir.path());
+    let before = s.revision;
+    let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+    assert!(plan["ready"] == true && plan["kind"] == "straight" && plan["source"] == "mesh", "{plan}");
+    has_the_plates_dimensions(&plan, 0.05);
+    let loops: Vec<usize> = plan["profile"].as_array().unwrap().iter().map(|l| l.as_array().unwrap().len()).collect();
+    assert_eq!(loops.len(), 2, "the outline and the bore: {plan}");
+    // Both ends, and every cut between them: 24 evenly over 10 mm.
+    let mesh = &plan["mesh"];
+    assert!(mesh["enough"] == true && mesh["lands"].as_array().unwrap().len() == 2, "{mesh}");
+    let cuts = mesh["cuts"].as_array().unwrap();
+    assert_eq!(cuts.len(), 24);
+    for (i, cut) in cuts.iter().enumerate() {
+        let at = 10.0 * (i as f64 + 0.5) / 24.0;
+        assert!((cut["at_mm"].as_f64().unwrap() - at).abs() < 1e-3, "{cut}");
+        assert!(cut["max_off_mm"].as_f64().unwrap() < 0.05 && (cut["covered"].as_f64().unwrap() - 1.0).abs() < 0.01, "{cut}");
+    }
+    let check = run(&mut s, "inspect.check_timeline", json!({}));
+    assert!(check["status"] == "matches" && check["differs"] == json!([]), "{check}");
+    // Where it is off most, how much, and over how many points that was looked for.
+    assert!(check["max_mm"].as_f64().unwrap() <= check["allowed_mm"].as_f64().unwrap() && check["max_at"].as_array().unwrap().len() == 3, "{check}");
+    assert!(check["sampled_points"].as_u64().unwrap() > 1000, "{check}");
+    assert_eq!(s.revision, before, "neither changes the design");
+    let (reply, mut opened) = rebuild(&mut s, dir.path(), json!({}));
+    assert_eq!(reply["parameters"], json!(["width", "height", "depth", "corner_1", "hole_1", "hole_1_x", "hole_1_y"]));
+    assert_eq!(s.revision, before);
+    assert_eq!(opened.doc.features.len(), 2);
+    let sketch = opened.doc.features[0].id;
+    let sketch = run(&mut opened, "sketch.inspect", json!({"sketch": sketch}));
+    assert_eq!(sketch["dof"], 0, "fully constrained: {sketch}");
+    the_envelope_holds(&mut opened, dir.path());
+}
+
+/// The same after the mesh or the exact body has been placed at an angle: its own x and y stay
+/// those of the sketch.
+#[test]
+fn a_plate_at_an_angle_keeps_its_own_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 10.0);
+    for (tol, mut s) in [(0.05, as_mesh(&mut made, dir.path())), (1e-6, as_step(&mut made, dir.path()))] {
+        at_an_angle(&mut s);
+        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        has_the_plates_dimensions(&plan, tol);
+        let (reply, mut opened) = rebuild(&mut s, dir.path(), json!({"overwrite": true}));
+        assert_eq!(reply["check"]["status"], "matches", "{reply}");
+        the_envelope_holds(&mut opened, dir.path());
+        // A blind bore there is still named.
+    }
+    let mut blind = Session::default();
+    plate(&mut blind, 7.0);
+    let mut s = as_mesh(&mut blind, dir.path());
+    at_an_angle(&mut s);
+    assert_eq!(run(&mut s, "inspect.propose_timeline", json!({}))["ready"], false);
+}
+
+/// What drives is chosen: with the straight side held at 21 mm, R3 to R5 makes the plate 26 mm
+/// high; with the height held at 24 mm it leaves 19 mm of the side.
+#[test]
+fn the_straight_side_or_the_whole_height_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 10.0);
+    let mut s = as_mesh(&mut made, dir.path());
+    let trials = json!([{"set": {"corner_1": 5}, "keep": ["height", "height_straight", "hole_1_x"]}]);
+    let after = |check: &Value, id: &str| {
+        let d = check["trials"][0]["dimensions"].as_array().unwrap().iter().find(|d| d["id"] == id).cloned().unwrap();
+        (d["before"].as_f64().unwrap(), d["after"].as_f64().unwrap())
+    };
+    let near = |(a, b): (f64, f64), (c, d): (f64, f64)| (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6;
+    let held = run(&mut s, "inspect.check_timeline", json!({"trials": trials}));
+    assert!(held["trials"][0]["why"].is_null(), "{held}");
+    assert!(near(after(&held, "height"), (24.0, 24.0)) && near(after(&held, "height_straight"), (21.0, 19.0)), "{held}");
+    assert_eq!(held["trials"][0]["broken"], json!(["height_straight"]));
+    // Only the round lies elsewhere: the walls beside it end elsewhere.
+    let moved = |check: &Value| -> Vec<String> {
+        check["trials"][0]["moved"].as_array().unwrap().iter().map(|m| m["dimension"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(moved(&held), ["corner_1"]);
+
+    let straight = json!({"drive": ["height_straight"], "trials": trials});
+    let grown = run(&mut s, "inspect.check_timeline", straight);
+    assert!(near(after(&grown, "height"), (24.0, 26.0)) && near(after(&grown, "height_straight"), (21.0, 21.0)), "{grown}");
+    assert!(near(after(&grown, "hole_1_x"), (12.0, 12.0)) && near(after(&grown, "hole_1_y"), (12.0, 12.0)), "{grown}");
+    assert_eq!(grown["trials"][0]["broken"], json!(["height"]));
+    assert_eq!(moved(&grown), ["corner_1", "height"]);
+    let instead =
+        |check: &Value, id: &str| check["proposal"]["dimensions"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap()["instead"].clone();
+    assert_eq!((instead(&held, "height"), instead(&grown, "height")), (json!("height_straight"), json!("height_straight")));
+
+    let (_, mut opened) = rebuild(&mut s, dir.path(), json!({"drive": ["height_straight"]}));
+    change(&mut opened, "corner_1", "5 mm");
+    let v = volume(&mut opened);
+    assert!((v - plate_volume(26.0, 5.0, 6.0)).abs() < 1e-3, "{v}");
+    // One that follows takes no value, and three of one chain cannot all drive.
+    for refused in [
+        json!({"values": {"height_straight": 20}}),
+        json!({"keep": ["width_straight"]}),
+        json!({"drive": ["nothing"]}),
+        json!({"drive": ["height", "corner_1", "height_straight"]}),
+        json!({"drive": ["height_straight"], "values": {"height": 25}}),
+    ] {
+        assert!(s.execute("inspect.propose_timeline", &refused).is_err(), "{refused}");
+    }
+    for refused in [json!([{"set": {"height_straight": 20}}]), json!([{"set": {"corner_1": -1}}]), json!([{"set": {}, "keep": ["none"]}])] {
+        assert!(s.execute("inspect.check_timeline", &json!({"trials": refused})).is_err(), "{refused}");
+    }
+    let too_round = run(&mut s, "inspect.check_timeline", json!({"trials": [{"set": {"corner_1": 30}}]}));
+    assert!(too_round["trials"][0]["why"].is_string(), "{too_round}");
+}
+
+/// A bore that ends 3 mm short is not made a through one: its floor and its wall are named, and
+/// nothing is made.
+#[test]
+fn a_blind_bore_never_goes_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 7.0);
+    for mut s in [as_mesh(&mut made, dir.path()), as_step(&mut made, dir.path())] {
+        let before = s.revision;
+        let plan = run(&mut s, "inspect.propose_timeline", json!({}));
+        assert!(plan["ready"] == false && plan["kind"] == "straight", "{plan}");
+        let mut whys: Vec<&str> = plan["unresolved"].as_array().unwrap().iter().map(|u| u["why"].as_str().unwrap()).collect();
+        whys.sort_unstable();
+        assert_eq!(whys, ["floor", "short"], "{plan}");
+        assert!(plan["why"].as_str().unwrap().contains("mesh.section_stack"), "{plan}");
+        assert_eq!(run(&mut s, "inspect.check_timeline", json!({}))["status"], "not_checked");
+        for p in [json!({"path": dir.path().join("never.solidcraft").to_str().unwrap()}), json!({"here": true})] {
+            assert!(s.execute("import.rebuild_timeline", &p).is_err());
+        }
+        assert!(s.revision == before && !dir.path().join("never.solidcraft").exists());
+    }
+}
+
+/// Beside the body in the same design: one Undo takes it all away, and nothing of it is left where
+/// the result does not match.
+#[test]
+fn rebuilt_beside_the_reference_and_undone_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 10.0);
+    let mut s = as_mesh(&mut made, dir.path());
+    at_an_angle(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": "4 mm"}));
+    let (bodies, features, params) = (s.world_state().unwrap().bodies.len(), s.doc.features.len(), s.doc.params.len());
+    assert!(s.execute("import.rebuild_timeline", &json!({"here": true, "values": {"corner_1": 5}})).is_err(), "it differs");
+    assert!(s.execute("import.rebuild_timeline", &json!({"here": true, "path": "x.solidcraft"})).is_err());
+    assert_eq!((s.doc.features.len(), s.doc.params.len(), s.doc.components.len()), (features, params, 1 + usize::from(s.doc.components.len() > 1)));
+    let active = s.active_component;
+    let reply = run(&mut s, "import.rebuild_timeline", json!({"here": true}));
+    assert_eq!(s.active_component, active);
+    assert!(reply["component"].is_u64() && reply["parameters"].as_array().unwrap().contains(&json!("depth_2")), "{reply}");
+    let state = s.world_state().unwrap();
+    assert_eq!((state.bodies.len(), s.doc.features.len()), (bodies + 1, features + 2));
+    // It lies on the reference, and is edited where it stands.
+    let name = reply["body"].as_str().unwrap().to_owned();
+    let of = |s: &mut Session| run(s, "inspect.measure", json!({"body": name}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((of(&mut s) - plate_volume(24.0, 3.0, 6.0)).abs() < 1e-3);
+    change(&mut s, "corner_1", "5 mm");
+    assert!((of(&mut s) - plate_volume(24.0, 5.0, 6.0)).abs() < 1e-3);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.world_state().unwrap().bodies.len(), s.doc.features.len(), s.doc.params.len()), (bodies, features, params));
+}
+
+/// Other profiles: a slot, a bracket with a notch and two holes, and a wedge no wall of which but
+/// one is square to another.
+#[test]
+fn other_straight_parts_are_rebuilt_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let extruded = |draw: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "xy"}));
+        draw(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 6, "operation": "new"}));
+        s
+    };
+    let slot = extruded(&|s| {
+        run(s, "sketch.line", json!({"points": [[5, 0], [25, 0]], "ids": ["a"]}));
+        run(s, "sketch.line", json!({"points": [[25, 10], [5, 10]], "ids": ["b"]}));
+        run(s, "sketch.arc.center_point", json!({"center": [25, 5], "start": "a.end", "end": "b.start"}));
+        run(s, "sketch.arc.center_point", json!({"center": [5, 5], "start": "b.end", "end": "a.start"}));
+    });
+    let bracket = extruded(&|s| {
+        let points = json!([[0, 0], [30, 0], [30, 12], [20, 12], [20, 8], [10, 8], [10, 12], [0, 12]]);
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+        run(s, "sketch.circle.center", json!({"center": [25, 5], "radius": 3}));
+    });
+    let wedge = extruded(&|s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [30, 0], [12, 20]], "closed": true}));
+    });
+    let round = 25.0 * PI;
+    for (name, mut made, want, drives) in
+        [("slot", slot, 6.0 * (200.0 + round), 3), ("bracket", bracket, 6.0 * (360.0 - 40.0 - 13.0 * PI), 12), ("wedge", wedge, 6.0 * 300.0, 4)]
+    {
+        let mut s = as_step(&mut made, dir.path());
+        let (reply, mut opened) = rebuild(&mut s, dir.path(), json!({"overwrite": true}));
+        assert_eq!(reply["check"]["proposal"]["kind"], "straight", "{name}: {reply}");
+        assert_eq!(reply["parameters"].as_array().unwrap().len(), drives, "{name}: {reply}");
+        let sketch = opened.doc.features[0].id;
+        assert_eq!(run(&mut opened, "sketch.inspect", json!({"sketch": sketch}))["dof"], 0, "{name}");
+        assert!((volume(&mut opened) - want).abs() < 1e-3, "{name}: {}, not {want}", volume(&mut opened));
+    }
+}
+
+/// An edit is tried on a turned part as well.
+#[test]
+fn a_shafts_edit_is_tried_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    shaft(&mut made);
+    let mut s = as_step(&mut made, dir.path());
+    let check = run(&mut s, "inspect.check_timeline", json!({"trials": [{"set": {"diameter_2": 10}, "keep": ["diameter_1"]}]}));
+    let tried = &check["trials"][0];
+    let after: Vec<f64> = tried["dimensions"].as_array().unwrap().iter().map(|d| d["after"].as_f64().unwrap()).collect();
+    assert!(after.iter().zip([12.0, 10.0, 4.0, 10.0, 18.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{tried}");
+    assert!(
+        tried["moved"].as_array().unwrap().len() == 1 && tried["moved"][0]["dimension"] == "diameter_2" && tried["broken"] == json!([]),
+        "{tried}"
+    );
 }

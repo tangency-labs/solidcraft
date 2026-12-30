@@ -1491,7 +1491,9 @@ fn computes_on_ok(d: &Dialog) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() {
+    let rebuilds_here = matches!(&d.kind, Kind::RebuildTimeline(f) if f.here().is_some());
+    let on_a_mesh = matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. });
+    if !(computes_on_ok(d) || on_a_mesh || rebuilds_here || d.editing.is_some()) {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;
@@ -9793,7 +9795,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     // A plane picked for a new sketch starts it right away.
-    let mut then_start = None;
+    let mut then_start = crate::dialogs_rebuild_timeline::goes_on(app, &mut d);
+    cancel |= then_start.is_some();
     if matches!(d.kind, Kind::Sketch)
         && d.extra.remove("fixed_plane").and_then(|v| v.as_bool()).unwrap_or(false)
         && let Some(sel) = d.inputs.first().and_then(|i| i.items.first())
@@ -11633,7 +11636,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::InsertDesign(f) = &d.kind {
         return crate::dialogs_insert_design::run(app, f);
     }
-    if let Kind::RebuildTimeline(f) = &d.kind {
+    if let Kind::RebuildTimeline(f) = &d.kind
+        && f.here().is_none()
+    {
         return crate::dialogs_rebuild_timeline::run(app, f);
     }
     if let Kind::ModelGdt(k) = &d.kind {
@@ -14509,8 +14514,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
-        // It changes nothing in this design: OK opens the new one (`dialogs_rebuild_timeline::run`).
-        Kind::Sketch | Kind::Measure { .. } | Kind::RebuildTimeline(_) => return Ok(Vec::new()),
+        Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
+        // For a new design it changes nothing in this one: OK opens it (`dialogs_rebuild_timeline::run`).
+        Kind::RebuildTimeline(f) => return Ok(f.here().into_iter().collect()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),

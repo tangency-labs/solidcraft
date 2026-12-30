@@ -2,7 +2,6 @@
 //! about z. Its volume is π(36−4)·10 + π(16−4)·8 = 416π.
 
 use super::*;
-use crate::vec_geom::Vec2Geom;
 
 const TOL: Tolerance = Tolerance {
     length: 1e-6,
@@ -512,11 +511,6 @@ fn only_the_land_with_another_radius_has_moved() {
     };
     assert!((before.lands[*k].radius - 4.0).abs() < 1e-9);
     assert_eq!(before.moved(&before, 1e-6), []);
-    for d in before.dimensions(1e-6) {
-        let [a, b] = before.mark(&d);
-        let whole = if d.size == Size::Diameter { 2.0 } else { 1.0 };
-        assert!(((b - a).len() * whole - d.measured).abs() < 1e-9, "{d:?}");
-    }
 }
 
 /// A coordinate that is no number refuses, wherever among the others it stands.

@@ -1090,7 +1090,8 @@ fn paint_arrow(painter: &egui::Painter, tip: Pos2, dir: Vec2, ink: Color32) {
     painter.add(Shape::convex_polygon(vec![tip, tip - dir * 7.0 + side, tip - dir * 7.0 - side], ink, Stroke::NONE));
 }
 
-fn paint_dim_pill(painter: &egui::Painter, center: Pos2, text: &str, font: FontId, ink: Color32, t: &Tokens) {
+/// A dimension's value on a pill.
+pub(crate) fn paint_dim_pill(painter: &egui::Painter, center: Pos2, text: &str, font: FontId, ink: Color32, t: &Tokens) {
     let galley = painter.layout_no_wrap(text.to_string(), font, ink);
     let size = galley.size() + vec2(8.0, 3.0);
     let pill = Rect::from_center_size(center, size);

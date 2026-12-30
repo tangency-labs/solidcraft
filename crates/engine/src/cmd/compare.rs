@@ -840,9 +840,20 @@ fn is_identical(c: &compare::Comparison, gaps: [Gaps; 2]) -> bool {
     c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0 && gaps == [Gaps::default(); 2]
 }
 
+/// How near two bodies' surfaces lie, by [`agree`].
+pub(super) struct Agreement {
+    /// Whether they lie within the tolerance of each other everywhere.
+    pub same: bool,
+    /// How far apart they are at most, in mm, and where.
+    pub max: f64,
+    pub at: Vec3,
+    /// How many points of the two were measured.
+    pub points: usize,
+}
+
 /// Whether two bodies' surfaces lie within `tolerance` mm of each other everywhere, and how far
 /// apart they are at most.
-pub(super) fn agree(cmd: &str, a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, tolerance: f64) -> Result<(bool, f64)> {
+pub(super) fn agree(cmd: &str, a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, tolerance: f64) -> Result<Agreement> {
     let own = CompareOptions::default();
     let surfaces = [Surface::of(a), Surface::of(b)];
     let max = surfaces.each_ref().map(|s| if s.mesh_body.is_some() { own.max_points } else { MAX_POINTS });
@@ -854,7 +865,8 @@ pub(super) fn agree(cmd: &str, a: &solidcraft_doc::ModelBody, b: &solidcraft_doc
     let Some((c, _, gaps)) = compare_surfaces(cmd, surfaces.each_ref(), max, &options, &each)? else {
         return Err(crate::EngineError::Cancelled(cmd.into()));
     };
-    Ok((is_identical(&c, gaps), c.a_to_b.max.max(c.b_to_a.max)))
+    let most = if c.b_to_a.max > c.a_to_b.max { &c.b_to_a } else { &c.a_to_b };
+    Ok(Agreement { same: is_identical(&c, gaps), max: most.max, at: most.at, points: c.a_to_b.points + c.b_to_a.points })
 }
 
 fn deviation(d: &compare::Deviation) -> Deviation {

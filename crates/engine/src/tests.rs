@@ -4868,6 +4868,7 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "import.rebuild_timeline"
                                         ))
                                     || (id == "diagnostics.profile" && k == "trace")
                                 {
