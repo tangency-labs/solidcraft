@@ -44,9 +44,9 @@ use look::{
     CARDINALS, CrossStyle, DIM, DIM_S, MARKER_ACTIVE, MARKER_HOT, RING_ACTIVE, RING_OPEN, RING_PX, RingStyle, angle_label, compass, crosshair,
     footprint, ring,
 };
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::dialogs::Dialog;
@@ -147,7 +147,7 @@ fn input_frame(app: &SolveApp, d: &Dialog, i: usize) -> Option<(Vec3, Vec3)> {
 fn input_move(app: &SolveApp, d: &mut Dialog, hits: &[Hit], i: usize) -> bool {
     let s = &app.session;
     let turned = input_frame(app, d, i).and_then(|(_, n)| d.extra.get("along").and_then(vec3_of).map(|a| angle_of(a, n)));
-    let Some(to) = face_pick(d, s, hits) else { return false };
+    let Some(to) = face_pick(app, d, hits) else { return false };
     if let Sel::Face { body, index, .. } = &to
         && let Some((_, nn)) = crate::dialogs::planar_face(s, body, *index)
     {
@@ -208,9 +208,15 @@ pub(crate) fn pick_held(app: &SolveApp, d: &mut Dialog, sel: &Sel) -> bool {
 
 /// The face place a click with `hits` would add to the dialog's first input: snapped to a sketch
 /// point as a click is when the input takes points; none when nothing there is a face.
-pub(crate) fn face_pick(d: &Dialog, s: &Session, hits: &[Hit]) -> Option<Sel> {
-    let snap = d.face_snap(s, hits);
-    hits.iter().find_map(|h| d.candidate_on(s, h, snap.as_ref()).filter(|c| matches!(c, Sel::Face { .. })))
+pub(crate) fn face_pick(app: &SolveApp, d: &Dialog, hits: &[Hit]) -> Option<Sel> {
+    face_pick_hit(app, d, hits).map(|(_, sel)| sel)
+}
+
+/// [`face_pick`] with the hit it takes, which names the sketch point it snapped to.
+pub(crate) fn face_pick_hit(app: &SolveApp, d: &Dialog, hits: &[Hit]) -> Option<(Hit, Sel)> {
+    let s = &app.session;
+    let snap = d.face_snap(s, hits, crate::hole_place::drops_off_face(app));
+    hits.iter().find_map(|h| d.candidate_on(s, h, snap.as_ref()).filter(|c| matches!(c, Sel::Face { .. })).map(|c| (h.clone(), c)))
 }
 
 /// A ring whose grip turns the feature about its face normal.

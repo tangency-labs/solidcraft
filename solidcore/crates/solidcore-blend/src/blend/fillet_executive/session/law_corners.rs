@@ -47,7 +47,11 @@
 //! it pass (`split_at_rail_creases`): a round it takes whole stays whole, as does one the split
 //! cannot take. Not the fork's
 //! (#22021): a dip's zone is made through its circles' points taken onto the corner ball's
-//! sphere, so that it lies on the sphere its definition names. Not the fork's
+//! sphere, so that it lies on the sphere its definition names. Where the stitch keeps
+//! the zone's arc, [`attach_dip_trim`] gives its neighbouring piece the corresponding
+//! section trim at the arc's own parameter. Not the fork's (#29648): where
+//! the law turns so little at a peak that no crossing is traced, the sides end on the first
+//! side's end section, if it lies on the second within the pieces' accuracy. Not the fork's
 //! (tangency-labs/solidcraft#29652): a round past its faces (a cliff overflow) whose law dips or
 //! peaks is split and built the same way on the intermediate body, before the trim at the creases
 //! ([`FilletSession::build_law_corners_in_sheet`]): the trim then cuts the exact round, and may
@@ -60,8 +64,8 @@ use crate::blend::fillet_corner::p1::nurbs_curve;
 use crate::blend::fillet_executive::p3::FaceStitchAccess;
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSurfaceStorage};
 use crate::blend::law_corners::{
-    curve_between, find_law_corner_pieces, note_built_before_the_trim, sphere_zone, LawCornerKind,
-    LawCornerPieces,
+    arc_between, curve_between, find_law_corner_pieces, note_built_before_the_trim,
+    note_left_to_wider_search, sphere_zone, traced_crossings_only, LawCornerKind, LawCornerPieces,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, LawCornerSearch};
@@ -77,6 +81,8 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::procedural_blend::corner::CornerDefinition;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::faces as brep_faces;
 use crate::topology::brep::p2::OldSurface;
@@ -106,6 +112,56 @@ fn defect(why: &'static str, status: i32) -> SolidError {
 /// ([`BlendFailure::LawCornerNotFound`], the fork's `NER`).
 fn not_found(corner: usize, what: LawCornerSearch) -> SolidError {
     SolidError::blend(OP, BlendFailure::LawCornerNotFound { corner, what })
+}
+
+/// Places looked at along a curve, its two ends among them.
+const PLACES: u32 = 17;
+
+/// The points of `curve` at [`PLACES`] even steps of its interval.
+fn places(k: &Kernel, curve: &Curve) -> Result<Vec<Point3>> {
+    let ivl = curve.natural_interval();
+    let step = ivl.length() / f64::from(PLACES - 1);
+    (0..PLACES)
+        .map(|i| curve.evaluate_point(k, ivl.min() + f64::from(i) * step))
+        .collect()
+}
+
+/// Whether `curve` lies on `surface` within `tol`, at every one of its [`places`].
+fn lies_on(k: &Kernel, curve: &Curve, surface: &Surface, tol: f64) -> Result<bool> {
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for p in places(k, curve)? {
+        let drop = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        // (a NaN gap is not within it)
+        if !(drop.success && drop.gap <= tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Which crossing search failed, none of `curves` (the sides' intersection) running between
+/// the rail points: nothing traced, closed curves only (no arc of one the corner's), or
+/// curves that miss a point. A curve that stays within `tol` of its start is a point where
+/// the sides touch, as where a round closes on itself, and no crossing.
+fn why_no_crossing<'a>(
+    k: &Kernel,
+    curves: impl IntoIterator<Item = &'a Curve>,
+    tol: f64,
+) -> Result<LawCornerSearch> {
+    let mut why = LawCornerSearch::CrossingNotTraced;
+    for curve in curves {
+        let points = places(k, curve)?;
+        let (Some(&start), Some(&end)) = (points.first(), points.last()) else {
+            continue;
+        };
+        if !start.closer_than(tol, end) {
+            return Ok(LawCornerSearch::Crossing);
+        }
+        if points.iter().any(|&p| !start.closer_than(tol, p)) {
+            why = LawCornerSearch::CrossingClosed;
+        }
+    }
+    Ok(why)
 }
 
 /// Why a face split from a law round has a surface: the split gives each face a piece of
@@ -608,9 +664,11 @@ impl FilletSession<'_> {
     /// the sides end on the corner ball's touch circles of their own, through the same two
     /// rail points. Where the law dips the ball's sphere fills the zone between the two
     /// circles, a face of its own whose edges are the circles; where it peaks the sides run
-    /// past each other and each ends on their crossing curve. The faces are unstitched,
-    /// given their pieces and their corner edges, the zones added, and the lot stitched and
-    /// oriented again. G1 at a dip, G0 at a peak: the shape the law's corner gives.
+    /// past each other and each ends on their crossing curve, or on the first side's end
+    /// section where that lies on the second side within the pieces' accuracy. The faces are
+    /// unstitched, given their pieces and their corner edges, the zones added, and the lot
+    /// stitched and oriented again. G1 at a dip, G0 at a peak: the shape the law's corner
+    /// gives.
     ///
     /// # Errors
     ///
@@ -648,7 +706,7 @@ impl FilletSession<'_> {
         let target = self.objects.round_body(on)?;
         let of = faces_of_pieces(k, target, faces.iter().copied(), kept)?;
 
-        // each corner's rail points: the ends of the edge its two faces share
+        // each corner's rail points: the ends of the edge its two faces share there
         let mut tol = kept.tol_3d;
         let mut rails = Vec::new();
         // (`of` holds a face per piece, one more than the corners: each corner lies between
@@ -657,15 +715,28 @@ impl FilletSession<'_> {
         for (i, (corner, (&before, &after))) in kept.corners.iter().zip(sides).enumerate() {
             let mut ends = (Point3::ZERO, Point3::ZERO);
             if corner.kind != LawCornerKind::Matching {
-                let mut shared = None;
+                // the two faces of a round closing on itself in two pieces share a second
+                // edge, where it closes: the corner's is the one on the corner's ball
+                let off = |p: Point3| ((p - corner.centre).length() - corner.radius).abs();
+                let mut nearest = None;
                 for e in face_edges(target, before)? {
-                    if edge::faces(target, e, None)?.contains(&after) {
-                        shared = Some(e);
-                        break;
+                    if !edge::faces(target, e, None)?.contains(&after) {
+                        continue;
+                    }
+                    let (start, end) = edge_ends(target, e)?;
+                    let away = off(start).max(off(end));
+                    if nearest.is_none_or(|(best, _, _)| away < best) {
+                        if nearest.is_some() && traced_crossings_only() {
+                            // the first one stays, and the wider search has another
+                            note_left_to_wider_search();
+                            break;
+                        }
+                        nearest = Some((away, e, (start, end)));
                     }
                 }
-                let shared = shared.ok_or_else(|| not_found(i, LawCornerSearch::SharedEdge))?;
-                ends = edge_ends(target, shared)?;
+                let (_, shared, rail_ends) =
+                    nearest.ok_or_else(|| not_found(i, LawCornerSearch::SharedEdge))?;
+                ends = rail_ends;
                 tol = tol.max(edge::tolerance(target, shared)?);
             }
             rails.push(ends);
@@ -708,7 +779,7 @@ impl FilletSession<'_> {
             .into_iter()
             .filter(|f| !stayed.contains(f))
             .collect();
-        let of = faces_of_pieces(k, target, after.into_iter(), kept)?;
+        let mut of = faces_of_pieces(k, target, after.into_iter(), kept)?;
         for (&f, kind) in of.iter().zip(kinds) {
             if let Some(kind) = kind {
                 self.mark_blend_face(k, key_of(EntityRef::Face(f)).key, kind)?;
@@ -739,20 +810,21 @@ impl FilletSession<'_> {
                 edge_between(target, after, start, end, tol)?.ok_or_else(corner_edge)?,
             ];
 
+            // each side's touch circle: its piece's end section at the corner
+            let section = |piece: &Surface, before: bool| -> Result<Curve> {
+                let domain = piece.natural_uv_domain_with_nurb(k)?;
+                let u = if before {
+                    domain.max().x
+                } else {
+                    domain.min().x
+                };
+                Ok(piece
+                    .create_iso_parametric_curve(k, SurfParamType::U, u, 0.0, None, false)?
+                    .curve)
+            };
+
             // the curve of each side's corner edge
             let curves: [Curve; 2] = if corner.kind == LawCornerKind::Dip {
-                // each side's touch circle: its piece's end section at the corner
-                let section = |piece: &Surface, before: bool| -> Result<Curve> {
-                    let domain = piece.natural_uv_domain_with_nurb(k)?;
-                    let u = if before {
-                        domain.max().x
-                    } else {
-                        domain.min().x
-                    };
-                    Ok(piece
-                        .create_iso_parametric_curve(k, SurfParamType::U, u, 0.0, None, false)?
-                        .curve)
-                };
                 [section(first, true)?, section(second, false)?]
             } else {
                 // where the sides cross: the one curve from rail point to rail point
@@ -772,7 +844,28 @@ impl FilletSession<'_> {
                     }
                     crossing = curve_between(k, curve, start, end, tol)?;
                 }
-                let crossing = crossing.ok_or_else(|| not_found(i, LawCornerSearch::Crossing))?;
+                let traced_only = traced_crossings_only();
+                if crossing.is_none() && traced_only {
+                    note_left_to_wider_search();
+                }
+                // closed crossings run both ways between the rail points
+                for curve in &found.curves_3d {
+                    if crossing.is_some() || traced_only {
+                        break;
+                    }
+                    crossing = arc_between(k, curve, start, end, corner, tol)?;
+                }
+                // a law that turns a little leaves the sides running past each other by less
+                // than a trace can tell apart: the first side's end section is then on both
+                if crossing.is_none() && !traced_only {
+                    let end_section = section(first, true)?;
+                    if lies_on(k, &end_section, second, kept.tol_3d)? {
+                        crossing = curve_between(k, &end_section, start, end, tol)?;
+                    }
+                }
+                let Some(crossing) = crossing else {
+                    return Err(not_found(i, why_no_crossing(k, &found.curves_3d, tol)?));
+                };
                 let copy = crossing.copy(k)?;
                 [crossing, copy]
             };
@@ -905,7 +998,7 @@ impl FilletSession<'_> {
             // corner ball's patch, as the session marks the faces it made before the merge
             let zone_key = key_of(EntityRef::Face(zone_face)).key;
             self.mark_blend_face(k, zone_key, BlendFaceKind::Corner(CornerKind::Ball))?;
-            zones.push(zone_face);
+            zones.push((zone_face, before, after));
             stitch.push(zone_face);
         }
 
@@ -974,13 +1067,106 @@ impl FilletSession<'_> {
                 .ok_or_else(|| not_found(i, LawCornerSearch::CornerEdge))?;
             edge::set_tolerance(target, crossing, tol, true, true)?;
         }
-        for &zone in &zones {
+        for (zone, before, after) in zones {
             for e in face_edges(target, zone)? {
                 edge::set_tolerance(target, e, tol, true, true)?;
+                // The same two sections used to make the zone above.
+                attach_dip_trim(k, target, e, before, true)?;
+                attach_dip_trim(k, target, e, after, false)?;
             }
+            of.push(zone);
         }
-        Ok(of.into_iter().chain(zones).collect())
+        Ok(of)
     }
+}
+
+/// The stitch can keep the sphere zone's arc and discard the piece's trim. The two
+/// rational quadratics trace the same touch circle at different speeds: multiplying
+/// weight i by r^i changes the parameter to r t / (1 - t + r t). Fitting that map on
+/// demand can cost most of the edge's tolerance, which attachment then doubles.
+///
+/// Use the piece's own end section where [`crate::eval::pcurve::boundary_iso`] proves
+/// the stored trim against the whole arc. Add the net's distance to the definition,
+/// rounded up. Where that proof cannot cover the trim without growing the edge,
+/// leave its construction to the ordinary drop.
+fn attach_dip_trim(k: &Kernel, b: &mut Brep, e: EdgeId, piece: FaceId, before: bool) -> Result<()> {
+    use crate::curve::from_parameters::{record_of, uv_trim};
+    use crate::eval::pcurve::boundary_iso;
+    use crate::geom::certified::sum_bounds;
+    use crate::surface::face_surface::spline_record;
+    use crate::topology::edgeuse::p1::{set_uv_trim_curve, uv_trim_curve, UvTrimCurveArg};
+
+    let Some(eu) = edge::edgeuse_of_face(b, e, Some(piece))? else {
+        return Ok(());
+    };
+    if uv_trim_curve(b, eu)?.0.is_some() {
+        return Ok(());
+    }
+    let face = b.face(piece)?;
+    let Some(SurfaceKind::ProceduralBlend(blend)) = face.surface.as_ref().map(Surface::kind) else {
+        return Ok(());
+    };
+    let edge = b.edge(e)?;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(());
+    };
+    if blend.is_uncertified() || !matches!(curve.kind(), CurveKind::BSpline(_)) {
+        return Ok(());
+    }
+    // The section is at u-max before the dip and u-min after it. Orienting
+    // the body can swap u and v. boundary_iso numbers the two v ends first.
+    let domain = blend.net().natural_uv_domain();
+    let (side, section) = if blend.definition().swapped {
+        let v = if before {
+            domain.v_max()
+        } else {
+            domain.v_min()
+        };
+        (
+            usize::from(before),
+            Extent2d::from_bounds(domain.u_min(), v, domain.u_max(), v),
+        )
+    } else {
+        let u = if before {
+            domain.u_max()
+        } else {
+            domain.u_min()
+        };
+        (
+            2 + usize::from(before),
+            Extent2d::from_bounds(u, domain.v_min(), u, domain.v_max()),
+        )
+    };
+    if !section.is_contained_by(&face.uv_domain, 0.0) {
+        return Ok(());
+    }
+    // boundary_iso accepts an affine map first if it fits its cap. Reserve the
+    // net's error there, so that a line too far from the definition cannot
+    // displace the rational map that would fit.
+    let budget = 0.5 * edge.tolerance;
+    let (cap, _) = sum_bounds(budget, -blend.bound());
+    if !cap.is_finite() || cap <= 0.0 {
+        return Ok(());
+    }
+    let net = spline_record(blend.net())?;
+    let arc = record_of(k, curve, &edge.interval)?;
+    let range = [edge.interval.min(), edge.interval.max()];
+    let Ok(Some(iso)) = boundary_iso(&net, &arc.curve, range, cap) else {
+        return Ok(());
+    };
+    let (_, distance) = sum_bounds(iso.gap, blend.bound());
+    if iso.side == side && distance <= budget {
+        let trim = uv_trim(&iso.pcurve, &edge.interval, [1.0; 2])?;
+        set_uv_trim_curve(
+            b,
+            eu,
+            UvTrimCurveArg::New(Box::new(trim)),
+            distance,
+            true,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 /// `sm_PieceOfFace` (the fork's 7babe17) for each of `faces`, as `BuildLawCorners` maps
