@@ -175,7 +175,13 @@ fn steiner(height: f64, top: f64, [area, slope, bend]: [f64; 3]) -> f64 {
 /// The issue's smaller outline: 5 wide, the side x = 5 running up to a tip at (5, 7.5), where
 /// an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, back down.
 fn horn() -> Vec<Curve> {
-    let points = [p(2.5, 5.0), p(0.0, 5.0), p(0.0, 0.0), p(5.0, 0.0), p(5.0, 7.5)];
+    let points = [
+        p(2.5, 5.0),
+        p(0.0, 5.0),
+        p(0.0, 0.0),
+        p(5.0, 0.0),
+        p(5.0, 7.5),
+    ];
     outline(&points, &[(4, on_circle(p(2.5, 7.5), 2.5, -45.0))])
 }
 

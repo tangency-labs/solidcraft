@@ -145,7 +145,7 @@ use crate::geom::tol::{are_same, is_zero};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, PI};
+use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{
     BSplineCurve, BoundingBoxRequest, BoundingBoxes, NurbCircleParam,
 };
@@ -1770,7 +1770,8 @@ fn extension_params(p1: Point3, v1: Vec3, p2: Point3, v2: Vec3) -> Result<(f64, 
 ///   its parameter is zero, e.g. a zero tangent).
 /// - [`OffsetCornerType::FilletCorner`]: the quadratic arc about `vertex_point` from
 ///   `p1` through the angle to `p2` (in the plane of `p1 - vertex_point` and `v1`
-///   when the two radius vectors are parallel).
+///   when the two radius vectors are parallel: at a tip, where the curves turn back by
+///   half a turn, on round it the way `v1` goes, #16003).
 /// - [`OffsetCornerType::LinearChamfer`]: the extension lines (the second from `p2`
 ///   outwards), and when both exist a chamfer line perpendicular to the direction
 ///   from `vertex_point` to the extensions' meeting point at `offset_distance` from
@@ -1820,13 +1821,22 @@ pub fn create_corner(
             let cross = sv1.cross(sv2);
 
             // Handle the 180 degree case by using crV1 as the direction on the side
-            // of the curve to keep.
-            let [sx, sy, sz] = if cross.length_squared() < EFF_ZERO {
+            // of the curve to keep. (SolidCraft change, #16003: also where the two are
+            // parallel within the angle a corner counts from, however long they are;
+            // upstream's bound alone takes the side of a large offset from rounding.)
+            let parallel = EFF_ZERO_SQRT * sv1.length() * sv2.length();
+            let [sx, sy, sz] = if cross.length_squared() < max2(EFF_ZERO, parallel * parallel) {
                 sv1.make_unit_ortho_vectors(Some(v1))?
             } else {
                 sv1.make_unit_ortho_vectors(Some(sv2))?
             };
-            let angle = sz.ccw_angle_between(sv1, sv2)?.abs();
+            let turn = sz.ccw_angle_between(sv1, sv2)?;
+            // (a hair over half a turn comes back as a hair under it the other way round)
+            let angle = if turn < -0.5 * PI {
+                turn + 2.0 * PI
+            } else {
+                turn.abs()
+            };
             let mut a2p = Axis2Placement::IDENTITY;
             // (status ignored upstream)
             let _ = a2p.set_canonical(vertex_point, sx, sy);
@@ -2252,6 +2262,7 @@ mod tests {
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::curve::line::Line;
     use crate::curve::path::PathPiece;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 
     fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
@@ -2524,6 +2535,44 @@ mod tests {
             crate::error::upstream_status(&err),
             Some(crate::error::SM_ERR)
         );
+    }
+
+    /// #16003: the round corner at a tip, whose two radius vectors run apart by half a turn, a hair
+    /// under it or a hair over it. It leaves `p1` along `v1`, passes over the tip and ends at `p2`
+    /// for every length. Upstream took its side from the cross product's rounding once the offset
+    /// was large, and ended a hair short of a corner over half a turn.
+    #[test]
+    fn a_round_corner_at_a_tip_passes_over_it() {
+        let k = &Kernel::default();
+        for length in [1e-3, 1.0, 1e3] {
+            for past in [-5e-7, 0.0, 5e-7] {
+                let (p1, ahead) = (length * Vec3::X, PI + past);
+                let p2 = length * Vec3::new(det::cos(ahead), det::sin(ahead), 0.0);
+                let corner = create_corner(
+                    k,
+                    Vec3::ZERO,
+                    p1,
+                    Vec3::Y,
+                    p2,
+                    -Vec3::Y,
+                    OffsetCornerType::FilletCorner,
+                    length,
+                    1e-6,
+                )
+                .unwrap();
+                let arc = corner.curve1.unwrap();
+                let ends = arc.ends(k).unwrap();
+                let mid = arc
+                    .evaluate_point(k, arc.natural_interval().evaluate(0.5))
+                    .unwrap();
+                assert!(ends.start.distance(p1) <= 1e-12 * length);
+                assert!(ends.end.distance(p2) <= 1e-12 * length, "{length} {past}");
+                assert!(
+                    mid.distance(length * Vec3::Y) <= 1e-6 * length,
+                    "{length} {past}: {mid:?}"
+                );
+            }
+        }
     }
 
     #[test]

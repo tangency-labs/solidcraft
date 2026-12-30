@@ -28,6 +28,8 @@
 //! refusal is a return value, not out-params. A profile that is one circle drafted
 //! inward past its centre is its cone to the apex, with no far cap (#22149; upstream
 //! offsets the circle past its centre and builds no closed solid).
+//! With round corners, a profile of lines and arcs whose draft closes a tip and opens no
+//! corner keeps its curvature too: it has nothing to round (#16003).
 //! A wall of the offset method whose generator rail is its generator refined onto the
 //! offset's knots has the generator itself as its edge on the profile plane (#26829;
 //! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
@@ -477,6 +479,15 @@ fn taper(
     // arcs (WR-521): their walls continue exactly as their tangent planes. Other curves
     // keep the offset method.
     let mut corner = corner;
+    // (not in the fork, #16003) round corners, and the draft closes a tip and opens no corner:
+    // there is nothing to round, and the walls at the tip meet along a curved seam, which the
+    // offset method's straight-sided walls cannot; the walls that keep their curvature do
+    if corner == OffsetCornerType::FilletCorner
+        && lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?
+        && composite.closes_a_tip(a.kernel(brep)?, *normal, direction, brep_tol)?
+    {
+        corner = OffsetCornerType::CurveExtension;
+    }
     let tangent_rule = corner == OffsetCornerType::LinearExtension;
     let has_corner = (corner == OffsetCornerType::CurveExtension || tangent_rule)
         && has_corner(a.kernel(brep)?, &composite, *normal);
