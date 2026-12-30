@@ -1546,11 +1546,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// is extended until the offsets meet, or trimmed where they cross, so they still share the
     /// edge. Neighbours meeting smoothly are sewn where the two offsets of their edge lie within
     /// `tolerance`. Faces that share no edge stay apart. The router gives every face the same
-    /// distance today, never zero; a kernel may refuse distances that differ.
+    /// distance today, never zero; a kernel that takes no others may answer `None` to them.
     ///
-    /// Faces that can't be joined so are moved apart, as [`HeldKernel::offset_surface`] moves them,
-    /// and each such group is named in a note, never left out in silence. A kernel that doesn't
-    /// join across sharp edges refuses them by name. Faces that close up make a solid. Held by this
+    /// Where this kernel joins across sharp edges, but not these faces (they would leave a gap, or
+    /// face different ways), it moves them apart as [`HeldKernel::offset_surface`] does and names
+    /// each such group in a note, never in silence. Where it doesn't join across sharp edges at all,
+    /// faces that meet at one are an error that says so. Faces that close up make a solid. Held by this
     /// kernel, with its history over `[body]` (each face the offset of the face it came from).
     /// `None`: the router runs solidcore's.
     #[allow(clippy::type_complexity)]
@@ -1589,7 +1590,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// target's shape across it up to `order`. The opposite side stays where it is, and the face's
     /// holes and the trims clear of the moved side are cut in it again. It faces as the target does
     /// at the seam: with `turned_side` as the target's face shows itself, else as that face's surface
-    /// runs, whichever way round it is used.
+    /// runs, whichever way round it is used. Where the match closes the sheet, its faces all face
+    /// outwards instead.
     ///
     /// With `keep_others` the other faces of `body` stay, joined to the rebuilt one wherever it still
     /// runs along their shared edges. Without, the result is the rebuilt face alone, and of several
@@ -1597,7 +1599,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// choices are saved in designs. An order the target doesn't hold at its edges is an error.
     ///
     /// The text is a warning for the user, where there is one to give: a trim that couldn't be kept,
-    /// or a face no longer joined to the rebuilt one or crossed by it. Both bodies are ones this kernel
+    /// a face no longer joined to the rebuilt one or crossed by it, a face that faces the other way
+    /// than the target or than before, or a pick that could mean another face. Both bodies are ones this kernel
     /// holds, and so is the result, with its history over `[body, target]`: the rebuilt face the
     /// body's, modified, the others kept. `None`: the router runs solidcore's.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

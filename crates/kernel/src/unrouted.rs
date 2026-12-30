@@ -710,7 +710,9 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 
 /// [`solidcraft_kernel_solidcore::offset_surface_with`], marking the OffsetFaces operation's
 /// family used, as [`offset_surface`] does. Asked first of the kernel holding the body, for the
-/// faces as one sheet or, moved apart, as [`offset_surface`] asks; else solidcore's.
+/// faces as one sheet or, moved apart, as [`offset_surface`] asks; else solidcore's. Moved apart,
+/// faces that share no edge and land on each other are put side by side by solidcore's; another
+/// kernel leaves them so too, or refuses them, as for [`crate::surfaces::offset_faces`].
 pub fn offset_surface_with(
     body: &Body,
     faces: &[usize],

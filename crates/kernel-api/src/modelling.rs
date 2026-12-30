@@ -398,7 +398,7 @@ pub struct OffsetsCross {
 /// that holds the body ([`crate::HeldKeptApart`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OffsetKeptApart<Id = usize> {
-    /// The picked faces moved apart, by index in the body's face order.
+    /// The picked faces moved apart.
     pub faces: Vec<Id>,
     /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
     /// `EndpointMismatch`, ...), those of a step of it that failed, or
