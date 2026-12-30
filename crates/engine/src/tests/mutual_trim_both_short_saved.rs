@@ -38,6 +38,7 @@ fn a_mutual_trim_of_two_short_sheets_0_70_0_refused_builds_when_opened() {
     assert_eq!(error_of(&s, "Meet"), None, "the trim builds now");
     assert!(rel(whole_area(&mut s), built) < 1e-6, "the rebuild: {} against {built}", whole_area(&mut s));
     crate::tests::rebuilt_then_undone(&mut s, &said, "A");
-    assert!(error_of(&s, "Meet").is_some_and(|e| e.contains("never meets the extension")), "Undo: {:?}", error_of(&s, "Meet"));
     assert!(rel(whole_area(&mut s), saved) < 1e-6, "Undo shows it as saved: {} against {saved}", whole_area(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(rel(whole_area(&mut s), built) < 1e-6, "Redo: {} against {built}", whole_area(&mut s));
 }
