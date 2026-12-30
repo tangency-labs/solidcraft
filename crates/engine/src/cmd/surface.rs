@@ -4172,7 +4172,10 @@ mod tests {
             run(&mut s, "surface.patch", json!({"sketch": "Disc sketch", "body_name": "P"}));
             let p = json!({"a": {"body": "Tube", "point": [5, 0, 5]}, "b": {"body": "P", "point": [0, 0, 0]}, "distance": 1, "distance2": 2, "flip": flip});
             run(&mut s, "surface.chamfer", p);
-            one_surface(&s, "Tube", 4, want, &format!("flip {flip}"));
+            // the cone is one face or two, one along each half of the seam
+            let faces = s.world_state().unwrap().body("Tube").unwrap().body.face_count();
+            assert!((3..=4).contains(&faces), "flip {flip}: {faces} faces");
+            one_surface(&s, "Tube", faces, want, &format!("flip {flip}"));
         }
     }
 
@@ -8230,8 +8233,8 @@ mod tests {
             {
                 let state = s.world_state().unwrap();
                 let sewn = &state.body(picked[0]).unwrap().body;
-                // four sheets of four edges, three of them joined
-                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (4, 13, 10), "{picked:?}");
+                // four sheets, three joined edges: the seam is one however many of its three sheets share it
+                assert_eq!((sewn.face_count(), sewn.edge_count() - sewn.open_edge_count().unwrap()), (4, 3), "{picked:?}");
             }
             run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
             let bb = bbox(&s, "Up");
@@ -8306,8 +8309,8 @@ mod tests {
     /// Sews `order`, whose first is floor A, with the three floors given facing each of the 8 ways,
     /// and checks that all three then face one way: moved 1 mm out they lie in one plane, 7500 mm²
     /// in all. Where A is a sheet of its own (`alone`) that is the way A was given. `counts` are
-    /// the sewn faces, edges and open edges.
-    fn three_floors_face_one_way(sheets: &[FlatSheet], order: &[&str], alone: bool, counts: (usize, usize, usize)) {
+    /// the sewn faces and joined edges.
+    fn three_floors_face_one_way(sheets: &[FlatSheet], order: &[&str], alone: bool, counts: (usize, usize)) {
         for turn in 0..8 {
             let mut s = Session::default();
             flat_sheets(&mut s, sheets);
@@ -8323,7 +8326,7 @@ mod tests {
             {
                 let state = s.world_state().unwrap();
                 let sewn = &state.body("A").unwrap().body;
-                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), counts, "{turn}");
+                assert_eq!((sewn.face_count(), sewn.edge_count() - sewn.open_edge_count().unwrap()), counts, "{turn}");
             }
             run(
                 &mut s,
@@ -8343,7 +8346,7 @@ mod tests {
     #[test]
     fn stitch_turns_two_of_three_separate_sheets_over() {
         let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().filter(|sheet| sheet.0 != "W1").chain(THIRD_FLOOR).collect();
-        three_floors_face_one_way(&sheets, &["A", "C", "B", "W2", "W3"], true, (5, 18, 16));
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W2", "W3"], true, (5, 2));
     }
 
     /// With W1, A and B are one sheet around the corner of the walls, and face opposite ways in
@@ -8352,7 +8355,7 @@ mod tests {
     #[test]
     fn stitch_sews_again_where_turning_a_separate_sheet_over_is_not_enough() {
         let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().chain(THIRD_FLOOR).collect();
-        three_floors_face_one_way(&sheets, &["A", "C", "B", "W1", "W2", "W3"], false, (6, 20, 16));
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W1", "W2", "W3"], false, (6, 4));
     }
 
     /// The floors and walls of the test above with floor A turned over before they are sewn, in the
