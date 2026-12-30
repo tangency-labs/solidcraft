@@ -2528,6 +2528,12 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
     h.frames(3);
     assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview");
     square_on_the_line(&h, accent);
+    // Its dimension picked again in Feature: the preview still ends as the placed one does.
+    let picked = solidcraft_engine::Sel::SketchConstraint { id: format!("{plane}:{dimension}") };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![picked];
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview of a pick");
+    square_on_the_line(&h, accent);
     h.app.dialog = None;
 
     let position = json!({"plane": plane, "controls": on_it, "at": [10, 45], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
