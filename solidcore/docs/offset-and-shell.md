@@ -1584,6 +1584,22 @@ the wall of a hole across the body can part that end from the rest of the hollow
 `a_cone_opened_past_the_tip_of_its_hollow_is_shelled`,
 `solidcore-ops/tests/shell_narrow_faces.rs`).
 
+**A round whose inset ends below the opening** (`offset_executive/low_rim.rs`, SolidCraft #13910).
+An open face O on a plane P cuts the rounds beside it above their axes, before they turn level: a
+round of radius R whose axis lies `h < R` below P. Its inset has the radius `R - t`, and once
+`R - t <= h` it does not cross P. The ordinary offset looks for that crossing: it was refused, or
+gave the wall beside the rim less than asked. The event is decided from those three numbers, the
+rounds read exactly as cylinders along P or tori about an axis square to it. The cavity is then made
+in two parts, one on each side of a level L between the axes and the insets' highest lines: below, the
+cavity of the body cut off at L and opened there, where every inset crosses the cut; above, the slab
+up to P less what lies outside each neighbour of O, a round's inset up to its highest line and the
+upright wall over it from there on, as the rim beside a round tangent to O rises. The two are united,
+and a face left at L declines the construction: some other face of the body reaches above L there. It
+declines too where O has a hole, or a neighbour of another kind or that O runs into
+(`a_plate_opened_across_its_rounds_keeps_its_wall_where_their_insets_end_below`,
+`a_plate_opened_across_one_round_keeps_its_wall_beside_the_rim`,
+`solidcore-ops/tests/shell_narrow_faces.rs`).
+
 **A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
 A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
 N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it

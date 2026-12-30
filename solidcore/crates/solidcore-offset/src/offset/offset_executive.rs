@@ -33,6 +33,7 @@ mod foot_corner;
 mod isolated;
 mod left_recess;
 mod lost_bores;
+mod low_rim;
 mod meeting_index;
 mod merge;
 pub(in crate::offset) mod narrow_ledge;

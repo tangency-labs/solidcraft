@@ -7212,6 +7212,12 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
+        // (not upstream, solidcraft#13910) a round beside an opening whose inset ends below it
+        if let Some(cavity) =
+            super::low_rim::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         // (not upstream, solidcraft#13704) a hollow that closes before it reaches an opening
         if splits == OpenSplits::Completed {
             if let Some(cavity) =
