@@ -5,6 +5,7 @@
 use serde_json::Value;
 use solidcraft_doc::expr;
 use solidcraft_doc::joints;
+use solidcraft_doc::{CapturedJoint, Document, FeatureKind};
 
 use super::{active_joint_values, index_of_value, joint_id, reply, resolve, solve_report, value};
 use crate::params::bad;
@@ -93,6 +94,7 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
         joints::shift_saved_values(values, exprs, index, by, angle);
     }
     let sol = resolve(s);
+    keep_synced_capture(s, id);
     check_in_range(s, id, cmd)?;
     // Whatever this command does not know of that places a part by the value: nothing is changed.
     if let Some(part) = first_moved(&before, &crate::cmd::motion::positions(s)) {
@@ -129,6 +131,27 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The capture the session last synchronized joint `id` from gets the number the design's capture
+/// has now. Otherwise the refresh after the command would read the shifted capture as a new one
+/// and put the joint back to it, over a drive not captured yet.
+fn keep_synced_capture(s: &mut Session, id: u64) {
+    let Some(now) = capture_in_effect(&s.doc, id) else { return };
+    if let Some(captured) = s.last_capture_state.as_mut().and_then(|(_, joints)| joints.get_mut(&id)) {
+        *captured = now;
+    }
+}
+
+/// The last Capture Position before the history marker that saved joint `id`, worked out as the
+/// evaluation does, so the two compare equal.
+fn capture_in_effect(doc: &Document, id: u64) -> Option<CapturedJoint> {
+    let built = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+    let captured = built.rev().find_map(|f| match &f.kind {
+        FeatureKind::CapturePosition { joints, .. } => joints.iter().rev().find(|cj| cj.joint == id),
+        _ => None,
+    })?;
+    Some(solidcraft_doc::eval_captured_joint(doc, &doc.evaluation_values(), captured).unwrap_or_else(|_| captured.clone()))
 }
 
 /// The joint's numbers stay within what a design saves: two large ones may add up to more.
