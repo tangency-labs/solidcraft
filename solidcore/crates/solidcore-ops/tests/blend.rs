@@ -5823,6 +5823,123 @@ fn a_round_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
     }
 }
 
+/// Both inside walls' top edges of [`plate_with_a_post_in_its_corner`], blended `size` in one
+/// feature: each edge ends at its own vertex on the post, as it does alone, so the two take what
+/// two lone blends take, `share * size^2` along each edge's `40 - post`. The two ends lie
+/// `sqrt(2) post` apart, on the post's one rim, and neither blend reaches the other: the one on
+/// the wall x = 20 keeps to x <= 20, the other begins at x = 20 + post.
+///
+/// Counts against the plate's: twice the lone blend's two faces, five edges and three vertices.
+/// The faces made are the two blends (planes for a chamfer; for a round between two planes,
+/// cylinders of its radius) and the two flat ends, each through its vertex and the two contact
+/// points level with it.
+fn both_inside_edges_end_at_the_post(kind: Blend, post: f64, size: f64, share: f64) {
+    use solidcore::topology::{face::p2 as face, vertex};
+    use solidcore_ops::PointClass::{Inside, Outside};
+    let label = format!("{kind:?} {size}, post {post}");
+    let (b, plate) = plate_with_a_post_in_its_corner(post);
+    let [faces, edges, vertices] = b.counts().unwrap();
+    let middle = 40.0 + 0.5 * post;
+    let picks = [[20.0, middle, 8.0], [middle, 20.0, 8.0]].map(|at| edge_at(&b, at));
+    let made = blend(&b, kind, &picks, &[size; 2], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{label}: {report}");
+    let want = plate - 2.0 * share * size * size * (40.0 - post);
+    let got = b.volume(1e-12).unwrap();
+    assert!(
+        (got - want).abs() < 1e-9 * want,
+        "{label}: volume {got} vs {want}, taken {} of {}",
+        plate - got,
+        plate - want
+    );
+    let counts = b.counts().unwrap();
+    assert_eq!(
+        counts,
+        [faces + 4, edges + 10, vertices + 6],
+        "{label}: counts"
+    );
+    assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+    assert_eq!(made.made.len(), 4, "{label}: made {:?}", made.made);
+    let (_, brep) = kernel_copy(&b);
+    let (mut planes, mut cylinders) = (0, 0);
+    for &i in &made.made {
+        let surface = face::surface(&brep, brep.face_list()[i]).unwrap().unwrap();
+        match surface.kind() {
+            SurfaceKind::Plane(_) => planes += 1,
+            SurfaceKind::Cone(c) if c.is_cylinder() => {
+                let radius = c.radius(0.0);
+                assert!((radius - size).abs() < 1e-9, "{label}: radius {radius}");
+                cylinders += 1;
+            }
+            _ => panic!("{label}: made a {}", surface_kind_name(surface)),
+        }
+    }
+    let kinds = if kind == Blend::Round { (2, 2) } else { (4, 0) };
+    assert_eq!(
+        (planes, cylinders),
+        kinds,
+        "{label}: planes, cylinders made"
+    );
+    // each end's corners, in the plane of its vertex: the vertex itself stays where it was
+    let end = 20.0 + post;
+    for [x, y, z] in [
+        [20.0, end, 8.0],
+        [20.0 - size, end, 8.0],
+        [20.0, end, 8.0 - size],
+    ] {
+        for at in [Vec3::new(x, y, z), Vec3::new(y, x, z)] {
+            let nearest = brep
+                .vertex_list()
+                .iter()
+                .map(|&v| vertex::point(&brep, v).unwrap().distance(at))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-9, "{label}: {nearest} from {at:?}");
+        }
+    }
+    // a point just inside the wedge's corner: off the part along each edge, in it behind the end
+    let near = 0.05 * size;
+    for (along, class) in [
+        (middle, Outside),
+        (20.0 + post + near, Outside),
+        (20.0 + post - near, Inside),
+        (10.0, Inside),
+    ] {
+        for at in [
+            [20.0 - near, along, 8.0 - near],
+            [along, 20.0 - near, 8.0 - near],
+        ] {
+            assert_eq!(b.classify_point(at).unwrap(), class, "{label}: at {at:?}");
+        }
+    }
+}
+
+/// tangency-labs/solidcore#3796: the chamfers of both inside edges were refused (status 1001),
+/// where each edge alone builds. A chamfer of `d` takes the triangle `d^2 / 2` along its edge.
+/// At `d` = 5 the lines' distance is less than the two sizes together at every post here, and
+/// the chamfers still do not meet.
+#[test]
+fn chamfers_of_both_inside_edges_end_at_the_post_between_them() {
+    all_fixes();
+    for post in [4.0, 6.0, 10.0] {
+        for d in [1.0, 2.0, 5.0] {
+            both_inside_edges_end_at_the_post(Blend::Chamfer, post, d, 0.5);
+        }
+    }
+}
+
+/// tangency-labs/solidcore#3796: the rounds of both inside edges were refused (status 1001),
+/// where each edge alone builds. A round of `r` takes `(1 - pi / 4) r^2` along its edge.
+#[test]
+fn rounds_of_both_inside_edges_end_at_the_post_between_them() {
+    all_fixes();
+    for post in [4.0, 6.0, 10.0] {
+        for r in [1.0, 2.0, 5.0] {
+            both_inside_edges_end_at_the_post(Blend::Round, post, r, 1.0 - 0.25 * PI);
+        }
+    }
+}
+
 /// The run-out plan of the inside walls' top edges of [`plate_with_a_post_in_its_corner`], for
 /// a chamfer and for a round: the run ends square at the edge's end on the post, where the top
 /// face goes on past it (at the edge's start or its end, whichever lies there: the run is then
