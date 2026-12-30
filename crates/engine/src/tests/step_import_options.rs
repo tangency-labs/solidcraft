@@ -1359,3 +1359,21 @@ fn a_wall_of_a_hollow_keeps_its_colour() {
         }
     }
 }
+
+/// #43651: one face of a torus (radii 12.934 and 0.551 mm) whose curve on the surface was trimmed at
+/// both ends. The second trim asked for the start the first had moved up to a knot, 1.1e-9 outside
+/// the curve, and the face was refused. It is 24.693 mm^2.
+#[test]
+fn a_torus_face_trimmed_a_hair_outside_its_curve_is_imported() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-torus-trim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("face.step");
+    std::fs::write(&path, include_str!("fixtures/torus-trim-a-hair-outside.step")).unwrap();
+    let mut session = Session::default();
+    let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let m = run(&mut session, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{reply} {m}");
+    let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!((area - 24.693).abs() < 1e-2, "{reply} {m}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

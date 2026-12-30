@@ -293,6 +293,164 @@ fn a_sketch_whose_projected_faces_are_gone_names_each_projection_as_the_user_see
     }
 }
 
+/// A projection the design was saved with as lost already keeps the outline it was saved with, and
+/// says so: the features after the sketch were built from it, and all failed when the design was
+/// opened (#11675, #11645, #11781). Found again, it follows its face and is lost no more; one that
+/// is lost only now still fails the sketch.
+#[test]
+fn a_projection_saved_as_lost_keeps_its_outline() {
+    let doc = Document::default();
+    let mut initial = ModelState::default();
+    initial.bodies.push(named_box("Source", 20., 10.));
+    let plane = Plane::XY.offset(20.);
+    let source = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let resolved = crate::project::resolve(&doc, &BTreeMap::new(), &initial, &plane, LinkKind::Project, &source).unwrap();
+    let mut sketch = Sketch::default();
+    for _ in 0..2 {
+        sketch.add_link(LinkKind::Project, source.clone(), &resolved.geom).unwrap();
+    }
+    for link in &mut sketch.links {
+        link.face_name = Some("shared:top".into());
+        link.lost = true;
+    }
+    let saved = sketch.clone();
+    let gone = ModelState::default();
+
+    let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &gone, &plane, &mut sketch).unwrap();
+    assert_eq!(sketch, saved, "still lost, with the same geometry");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings[0], "projected face of Source (curves l1, l2, l3, l4) was lost already when the design was saved; last geometry retained");
+
+    // Its face is there again.
+    let mut found = saved.clone();
+    let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &initial, &plane, &mut found).unwrap();
+    assert!(warnings.is_empty() && found.links.iter().all(|l| !l.lost), "{warnings:?}");
+    assert_eq!(found.curves, saved.curves);
+
+    // Only the second one was lost when it was saved.
+    let mut one = saved.clone();
+    one.links[0].lost = false;
+    let error = crate::project::refresh_links(&doc, &BTreeMap::new(), &gone, &plane, &mut one).unwrap_err();
+    assert!(lost_one(&error, "shared:top"), "{error}");
+}
+
+/// The face of a projection saved as lost is found again with another outline: a feature whose
+/// profile is picked by the saved curves keeps them, as they would be gone (#9011). A sketch no
+/// feature picks curves of follows the face, and so does a projection that wasn't saved as lost.
+#[test]
+fn a_projection_saved_as_lost_keeps_the_curves_a_profile_is_picked_by() {
+    let plane = Plane::XY.offset(20.);
+    let source = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let mut square = ModelState::default();
+    square.bodies.push(named_box("Source", 20., 10.));
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 9., 10.).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    let mut names = vec!["unrelated".to_string(); faces.len()];
+    names[faces.iter().find(|face| face.plane_normal.is_some_and(|normal| normal.z > 0.99)).unwrap().index] = "shared:top".into();
+    let mut round_body = ModelBody::new("Source".into(), body, 1);
+    round_body.names = crate::naming::NameCell::known(Arc::new(names));
+    let mut round = ModelState::default();
+    round.bodies.push(round_body);
+
+    let outline = crate::project::resolve(&Document::default(), &BTreeMap::new(), &square, &plane, LinkKind::Project, &source).unwrap();
+    let mut saved = Sketch::default();
+    saved.add_link(LinkKind::Project, source, &outline.geom).unwrap();
+    saved.links[0].face_name = Some("shared:top".into());
+    saved.links[0].lost = true;
+    let mut doc = Document::default();
+    let on = PlaneRef::Custom { plane };
+    let id = doc.add_feature(crate::FeatureKind::Sketch { plane: on, sketch: saved.clone() }, Some("Outline")).unwrap();
+    let refresh = |doc: &Document, lost: bool| {
+        let mut sketch = saved.clone();
+        sketch.links[0].lost = lost;
+        let placed = crate::project::Placed { component: 0, raw: &round };
+        let warnings =
+            crate::project::refresh_sketch_links(doc, &BTreeMap::new(), placed, &round, &plane, &mut sketch, None, None, Some(id)).unwrap();
+        (sketch, warnings)
+    };
+    let (followed, _) = refresh(&doc, true);
+    assert!(!followed.links[0].lost);
+    assert_eq!(followed.curves.len(), 1, "the circle");
+
+    let curves: Vec<&str> = saved.curves.iter().map(|curve| curve.id.as_str()).collect();
+    let sided: Vec<_> = curves.iter().map(|curve| serde_json::json!({"curve": curve, "side": "left"})).collect();
+    let by_curves = serde_json::json!({"type": "curves", "loops": [curves]});
+    let picks = [
+        by_curves.clone(),
+        serde_json::json!({"type": "sided_curves", "loops": [sided]}),
+        serde_json::json!({"type": "whole_boundaries", "profiles": [{"outer": curves, "holes": []}]}),
+        serde_json::json!({"type": "whole_boundaries", "profiles": [{"outer": ["drawn"], "holes": [curves]}]}),
+        serde_json::json!({"type": "mixed", "picks": [{"type": "indices", "indices": [0]}, by_curves]}),
+    ];
+    let extruded = |profiles: &serde_json::Value| {
+        let mut doc = doc.clone();
+        let extrude = serde_json::json!({"type": "extrude", "sketch": id, "profiles": profiles, "extent": {"distance": "5"}});
+        doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
+        doc
+    };
+    for pick in &picks {
+        let doc = extruded(pick);
+        let (kept, warnings) = refresh(&doc, true);
+        assert_eq!(kept, saved, "{pick}");
+        let [warning] = &warnings[..] else { panic!("{pick}: {warnings:?}") };
+        assert!(warning.contains("was lost when the design was saved and has another shape now"), "{warning}");
+        assert_eq!(refresh(&doc, false).0.curves, followed.curves, "{pick}");
+    }
+    // A profile picked by its place names no curve, so the sketch follows the face.
+    let by_place = extruded(&serde_json::json!({"type": "indices", "indices": [0]}));
+    assert_eq!(refresh(&by_place, true).0.curves, followed.curves);
+}
+
+/// A projected corner is found by its place, and lies a hair away once the design is opened. Held
+/// on the outline of a projection that was saved as lost, it stays on that outline (#11675); held
+/// on nothing, or on an outline that is found, it follows its corner.
+#[test]
+fn a_projected_corner_stays_on_the_outline_saved_as_lost() {
+    let doc = Document::default();
+    let plane = Plane::XY.offset(20.);
+    let with_box = |width: f64, top: bool| {
+        let mut body = named_box("Source", width, 10.);
+        if !top {
+            body.names = crate::naming::NameCell::known(Arc::new(vec!["unrelated".to_string(); 6]));
+        }
+        let mut state = ModelState::default();
+        state.bodies.push(body);
+        state
+    };
+    let square = with_box(20., true);
+    let face = LinkSource::Face { body: "Source".into(), at: Vec3::new(1., 1., 10.) };
+    let corner = LinkSource::Vertex { body: "Source".into(), at: Vec3::new(20., 20., 10.) };
+    let read = |source: &LinkSource| crate::project::resolve(&doc, &BTreeMap::new(), &square, &plane, LinkKind::Project, source).unwrap().geom;
+    let mut sketch = Sketch::default();
+    sketch.add_link(LinkKind::Project, face.clone(), &read(&face)).unwrap();
+    sketch.add_link(LinkKind::Project, corner.clone(), &read(&corner)).unwrap();
+    sketch.links[0].face_name = Some("shared:top".into());
+    let place = |sketch: &Sketch| sketch.points.iter().rposition(|point| point.link.as_deref() == Some(sketch.links[1].id.as_str())).unwrap();
+    let p = place(&sketch);
+    let on = sketch.points[p].pos;
+    let q = sketch.points.iter().position(|point| point.pos == on).unwrap();
+    assert_ne!(p, q);
+
+    let refreshed = |lost: bool, held: bool, top: bool| {
+        let mut sketch = sketch.clone();
+        sketch.links[0].lost = lost;
+        if held {
+            sketch.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p, q }, None).unwrap();
+        }
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &with_box(20.0002, top), &plane, &mut sketch).unwrap();
+        (sketch.points[place(&sketch)].pos, sketch.points[q].pos, warnings)
+    };
+    let (kept, outline, warnings) = refreshed(true, true, false);
+    assert_eq!((kept, outline), (on, on));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("is kept where it was saved"), "{warnings:?}");
+    let moved = |pos: cad_values::Vec2| (pos.dist(on) - 0.0002 * std::f64::consts::SQRT_2).abs() < 1e-9;
+    let (free, outline, _) = refreshed(true, false, false);
+    assert!(moved(free) && outline == on, "{free:?} {outline:?}");
+    let (both, outline, _) = refreshed(true, true, true);
+    assert!(moved(both) && moved(outline), "{both:?} {outline:?}");
+}
+
 /// A face projected by a name worked out from geometry when it was saved (an Align that kept no
 /// history guessed it, #20308) finds nothing once the same face has its exact name (#22919). The
 /// face under the saved point projects to exactly the curves the link holds, so it is that face:
@@ -2674,6 +2832,54 @@ fn an_offset_of_unnamed_projected_lines_reopens_where_it_was_drawn() {
             let geom = solved.curve_link_geom(solved.curve_index(id).unwrap()).unwrap();
             let LinkGeom::Line(a, b) = geom else { panic!("pass {pass}, {id}: {geom:?}") };
             assert!(a.dist(from) < 1e-6 && b.dist(to) < 1e-6, "pass {pass}, {id}: {a:?} to {b:?}");
+        }
+    }
+}
+
+/// A cylinder's wall, and the wall of a hole, projected along their axis: both rims fall on one
+/// circle (#29732). The saved link stays current when the design is built again, and follows a
+/// new radius, and the extrude made of the circle carries no warning.
+#[test]
+fn a_round_wall_projected_along_its_axis_stays_linked() {
+    use serde_json::json;
+    let block = json!({"type": "box", "corner": [20, -5, 0], "length": "20", "width": "20", "height": "12"});
+    let round = |cut: bool, r: f64| {
+        let operation = if cut { "cut" } else { "new_body" };
+        json!({"type": "cylinder", "axis": [0.0, 0.0, 1.0], "base": [30.0, 5.0, 0.0], "height": "12", "radius": r.to_string(), "operation": operation})
+    };
+    for cut in [false, true] {
+        let mut doc = Document::default();
+        if cut {
+            doc.add_feature(serde_json::from_value(block.clone()).unwrap(), None).unwrap();
+        }
+        let wall = doc.add_feature(serde_json::from_value(round(cut, 4.0)).unwrap(), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(34.0, 5.0, 6.0) };
+        let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, read.source.clone(), &read.geom).unwrap();
+        let names = crate::naming::face_names(&state.bodies[0]);
+        sketch.links[0].face_name = names.get(read.face_index.unwrap()).cloned();
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch).len(), 1, "cut {cut}: {:?}", read.geom);
+        let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XY }, sketch }, None).unwrap();
+        let disc = json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "-3"}, "operation": "new_body"});
+        let disc = doc.add_feature(serde_json::from_value(disc).unwrap(), None).unwrap();
+        for r in [4.0, 5.0] {
+            doc.feature_mut(wall).unwrap().kind = serde_json::from_value(round(cut, r)).unwrap();
+            model.evaluate(&doc);
+            for feature in [sketch, disc] {
+                let result = model.result(feature).unwrap();
+                assert!(result.error.is_none() && result.warning.is_none(), "cut {cut}, radius {r}: {result:?}");
+            }
+            let state = model.state();
+            let shown = &state.sketch(sketch).unwrap().sketch;
+            assert!(!shown.link(&link).unwrap().lost, "cut {cut}, radius {r}");
+            for curve in shown.link_curves(&link) {
+                let Some(LinkGeom::Circle(_, radius)) = shown.curve_link_geom(curve) else { panic!("a whole rim") };
+                assert!((radius - r).abs() < 1e-9, "cut {cut}: {radius}, not {r}");
+            }
         }
     }
 }
