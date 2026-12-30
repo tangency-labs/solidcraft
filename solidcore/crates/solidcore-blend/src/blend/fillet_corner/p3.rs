@@ -361,6 +361,11 @@ pub struct FilletCorner {
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
     /// two faces, one on each, split along the seam's line ([`FilletCorner::wide_cap`]).
     pub(crate) seam_cap: Option<SeamCap>,
+    /// Not upstream (#44195): this Nx1 End lies partly on its end face and partly on the face
+    /// that one runs on into smoothly, set by its topology with the cap's two faces
+    /// ([`FilletCorner::seam_cap`]).
+    pub(crate) across_faces:
+        Option<crate::blend::fillet_corner::topology::nx1_end::across_faces::AcrossFaces>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
@@ -401,6 +406,9 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
+    /// The fillet vertex at W, where the topology made the cap's side edge end there
+    /// (#44195); `None` where W is found on the side edges by its point.
+    pub seam_vertex: Option<VertexId>,
 }
 
 /// What the corner methods operate on besides the corner itself.
@@ -765,6 +773,7 @@ impl FilletCorner {
             split_at_notch: false,
             seam_short_of_rails: None,
             seam_cap: None,
+            across_faces: None,
             end_face: None,
             end_extension: None,
             end_face_mitre: None,

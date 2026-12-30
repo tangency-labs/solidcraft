@@ -3201,7 +3201,24 @@ impl FilletCorner {
         };
         // the side edge through W, and W's parameter on it
         let mut cut = None;
+        // Not upstream (#44195): the topology made two side edges meet at W, so the cap is cut
+        // between them, whatever the rounding of their ends
+        if let Some(w) = cap.seam_vertex {
+            for (i, &e) in loop_edges.iter().enumerate() {
+                if env.pseudo.fillet_edge(e)?.edge_type != FilletEdgeType::FilletXSideFace
+                    && edge::end_vertex(env.pseudo.brep(), e)? == Some(w)
+                {
+                    let c = curve_of(e)?;
+                    let t_end = c.natural_interval().max();
+                    cut = Some((i, c, t_end));
+                    break;
+                }
+            }
+        }
         for (i, &e) in loop_edges.iter().enumerate() {
+            if cut.is_some() {
+                break;
+            }
             if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
                 continue;
             }

@@ -1997,6 +1997,32 @@ fn live_corner_vertices_geom(
             corner.adjust_vertex_law_intervals(pseudo, target, &mut **solvers, processed)
         },
     )?;
+    // Not the fork's (#44195): an End across its end face and the next one has its rail's end in
+    // closed form
+    if let Some(rail_end) = corner
+        .across_faces
+        .and_then(|across| corner.vertices.get(across.side).copied())
+    {
+        let geometry = pseudo
+            .vertex_fillet_geoms(rail_end)?
+            .first()
+            .copied()
+            .ok_or_else(|| invalid("an End's rail end is on no fillet geometry"))?;
+        let solver = pseudo
+            .geom(geometry)?
+            .fillet_solver()
+            .and_then(|id| solvers.get(id.0 as usize))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("an End's solver is not live"))?;
+        crate::blend::fillet_corner::topology::nx1_end::across_faces::place_rail_end(
+            k,
+            target,
+            pseudo,
+            corner,
+            solver.base(),
+            geometry,
+        )?;
+    }
     // The fork's (WR-697, 4241a1b): SmBlendCorner::CalcCornerVertGeom places a Ball's
     // contacts in closed form after the base's vertex geometry (PlaceBallContacts)
     if corner
@@ -5429,6 +5455,29 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             } else {
                 Vec::new()
             };
+            // Not the fork's (#44195): a round's End that passes onto the face its end face runs
+            // on into smoothly, where no End across both faces was built, is refused whether or
+            // not its edges on the end face alone could be made
+            if crate::blend::blend_corner::end::mixed_end_passes_onto_next_face(
+                k,
+                target,
+                pseudo,
+                corner,
+                &lookup,
+                cliff_overflow,
+            )? {
+                return Err(end_running_on_past_end_face(
+                    k,
+                    target,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    executive,
+                    SolidError::blend(
+                        "SmBlendCorner::CalcEndEdgeGeom",
+                        crate::error::blend::BlendFailure::CornerRefused,
+                    ),
+                )?);
+            }
             let refusal = crate::blend::blend_corner::end::calc_end_edge_geom(
                 k,
                 target,

@@ -1483,6 +1483,146 @@ pub fn end_face_runs_on_past_a_side_edge(
     Ok(false)
 }
 
+/// Not the fork's (#44195): whether the End `corner` of a convex round, of mixed convexity (its
+/// rib and the cap's two edges, all on the end face's surface continued), has a rail end past its
+/// side edge where the end face G runs on smoothly into the next face H
+/// ([`side_edgeuse_across_end_face_run_on`]), and off one of the two surfaces by more than the
+/// corner's tolerance. The rib on G alone cuts the round off inside H's side of the body there
+/// and leaves a strip of the rail's face standing, so the End is refused before its edges are
+/// made: whether they can be made decides nothing.
+///
+/// Not where the topology built the End across both faces
+/// ([`FilletCorner::across_faces`]), but for a cliff overflow (`cliff_overflow`), whose
+/// trim that End has no part in; nor where G and H are one plane, or G is not a plane.
+///
+/// # Errors
+/// Those `SolidError::is_unported_or_cancelled` passes on; any other failure proves nothing.
+pub(crate) fn mixed_end_passes_onto_next_face(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    cliff_overflow: bool,
+) -> Result<bool> {
+    if corner.across_faces.is_some() {
+        return Ok(cliff_overflow);
+    }
+    proven_or_main(mixed_end_passes_onto_next_face_walk(
+        k, target, pseudo, corner, solvers,
+    ))
+}
+
+/// The walk of [`mixed_end_passes_onto_next_face`].
+///
+/// # Errors
+/// Those of the topology walks, the tangency and concavity tests and the drops.
+fn mixed_end_passes_onto_next_face_walk(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<bool> {
+    let (Some(vertex), Some(&fil_eu), &[rib, _, _]) = (
+        corner.vertex,
+        corner.solver_eus.as_deref().and_then(<[_]>::first),
+        corner.edges.as_slice(),
+    ) else {
+        return Ok(false);
+    };
+    if !corner
+        .blend
+        .is_some_and(super::BlendCorner::is_end_on_end_face)
+        || pseudo.fillet_edge(rib)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
+        || solvers.solver_of_edgeuse(fil_eu)?.chamfer.is_some()
+    {
+        return Ok(false);
+    }
+    let fil_edge = edge_of(target, fil_eu)?;
+    if !edge::is_manifold(target, fil_edge)? || is_concave_edge(k, target, fil_edge)? {
+        return Ok(false);
+    }
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let tol = corner.approx_tol_3d;
+    let (start_fv, end_fv) = edge_ends(pseudo, rib)?;
+    for fv in [start_fv, end_fv] {
+        let record = pseudo.fillet_vertex(fv)?;
+        let (true, PointClassType::Edgeuse, Some(EntityRef::Edgeuse(looked_on))) = (
+            record.is_processed(),
+            record.point_class(),
+            record.point_class_object(),
+        ) else {
+            continue;
+        };
+        // E, the side edge at the vertex, F the rail's face and G the end face
+        let side_eu = side_edgeuse_at_vertex(target, corner, looked_on)?;
+        let side_edge = edge_of(target, side_eu)?;
+        let far = if edge::start_vertex(target, side_edge)? == Some(vertex) {
+            edge::end_vertex(target, side_edge)?
+        } else if edge::end_vertex(target, side_edge)? == Some(vertex) {
+            edge::start_vertex(target, side_edge)?
+        } else {
+            None
+        };
+        let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
+        let (Some(far), Some(rail_face), Some(end_face)) = (
+            far,
+            side_faces.into_iter().find(|f| fil_faces.contains(f)),
+            side_faces.into_iter().find(|f| !fil_faces.contains(f)),
+        ) else {
+            continue;
+        };
+        // past E's far end P: off E
+        let at = pseudo.vertex_point(fv)?;
+        let on_side = curve_of(target, side_edge)?.drop_point(
+            k,
+            &edge::interval(target, side_edge)?,
+            at,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !on_side.success || on_side.distance <= tol {
+            continue;
+        }
+        let Some(next) = side_edgeuse_across_end_face_run_on(
+            k,
+            target,
+            side_eu,
+            far,
+            rail_face,
+            rad_to_deg(corner.tangency_tol_radians),
+        )?
+        else {
+            continue;
+        };
+        let next_face = radial_face(target, next)?;
+        let surface_of = |face: FaceId| -> Result<crate::surface::surface::Surface> {
+            crate::topology::face::p2::surface(target, face)?
+                .ok_or_else(nul)?
+                .clone_for_evaluation()
+        };
+        let (end_surface, next_surface) = (surface_of(end_face)?, surface_of(next_face)?);
+        let plane = end_surface.is_planar(k, target.tolerance())?;
+        if !plane.is_planar || next_surface.is_planar(k, target.tolerance())?.is_planar {
+            continue;
+        }
+        let off_end_face = (at - plane.point).dot(plane.normal).abs();
+        let on_next = next_surface.drop_point::<NoObject>(
+            k,
+            at,
+            &next_surface.natural_uv_domain_with_nurb(k)?,
+            &DropPointOptions::default(),
+        )?;
+        if off_end_face > tol || !on_next.success || on_next.gap > tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not the fork's (#15767): whether the rail's face F (`rail_face`) runs on tangentially past
 /// the side edge's far end P onto a face X, so that a rail past P rolls over that tangent
 /// edge onto X (the solver's `ProcessRollOver`, after the corners' edges) and ends on the
