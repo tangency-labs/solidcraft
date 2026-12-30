@@ -2028,6 +2028,57 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
 
+/// A drawing that shows its units (#34893) writes the unit after a length: once, after a numeric
+/// tolerance and before a fit, and with the number where the dimension's own text shows it. An angle
+/// keeps its degree sign. The drawing's choice is saved only when it is on.
+#[test]
+fn a_drawing_writes_the_unit_after_its_lengths_only_when_asked() {
+    let (mut d, [linear, _, _]) = measured();
+    assert_eq!(unit_after(&d, "mm", LengthFormat::Decimal), "", "a drawing starts without");
+    assert!(file(&d).get("show_units").is_none(), "off: not written");
+    d.show_units = true;
+    let v = file(&d);
+    assert_eq!(v["show_units"], json!(true));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d, "it reads back");
+    assert_ne!(refused(&d, |v| v["show_units"] = json!("mm")), "read");
+    assert_eq!([unit_after(&d, "mm", LengthFormat::Decimal), unit_after(&d, "in", LengthFormat::FractionalInch { denominator: 8 })], [" mm", " in"]);
+
+    let mut one = d.dimension(linear).unwrap().clone();
+    one.decimals = 0;
+    let mut reads = |tolerance: Option<DimensionTolerance>, own: Option<&str>, kind: LabelKind, bare: &str, after: &str| {
+        one.tolerance = tolerance;
+        one.override_text = own.map(str::to_owned);
+        let (text, tolerance, _) = resolve_display(
+            &one,
+            one.tolerance.as_ref(),
+            Some(Measured { value: 80.0, foreshortened: false }),
+            Some(kind),
+            Some(bare),
+            after,
+            "mm",
+            LengthFormat::Decimal,
+        );
+        (text.unwrap(), tolerance)
+    };
+    let (length, bore) = (LabelKind::Length, LabelKind::Diameter);
+    let limits = DimensionTolerance::Limits { upper: 80.1, lower: 79.9 };
+    let uneven = DimensionTolerance::PlusMinus { plus: 0.2, minus: 0.1 };
+    let even = DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 };
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    assert_eq!(reads(None, None, length, "80", " mm").0, "80 mm");
+    assert_eq!(reads(None, Some("4X {value} THRU"), length, "80", " mm").0, "4X 80 mm THRU");
+    assert_eq!(reads(None, Some("SEE NOTE"), length, "80", " mm").0, "SEE NOTE");
+    assert_eq!(reads(Some(even), None, length, "80", " mm"), ("80 ±0.1 mm".into(), Some(ResolvedTolerance::Inline("±0.1 mm".into()))));
+    assert_eq!(reads(Some(fit), None, bore, "⌀80", " mm"), ("⌀80 mm H7".into(), Some(ResolvedTolerance::Inline("H7".into()))));
+    for (tolerance, plain) in [(uneven, "80 +0.2/-0.1"), (limits, "80.1/79.9")] {
+        let (text, parts) = reads(Some(tolerance.clone()), None, length, "80", " mm");
+        assert_eq!(text.replace('−', "-"), format!("{plain} mm"));
+        let Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. }) = parts else { panic!("{parts:?}") };
+        assert_eq!(after, " mm", "beside the pair, once");
+        assert_eq!(reads(Some(tolerance), None, length, "80", "").0.replace('−', "-"), plain, "without: as before");
+    }
+}
+
 /// A body called [`BODY`] in a design that places it by `frame`, its faces named by their numbers.
 fn placed_body(body: solidcraft_kernel::Body, frame: Mat) -> (Document, Model, ModelBody) {
     let (mut doc, _, mut b) = dimension_cylinder(false, frame);
@@ -2353,7 +2404,7 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
 
         let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
         let measured = Measured { value, foreshortened: false };
-        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), units, format);
+        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", units, format);
         let text = text.unwrap();
         // What the paper allows, the lower limit first.
         let (low, high) = if limits {
