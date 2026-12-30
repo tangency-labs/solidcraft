@@ -1933,6 +1933,176 @@ fn an_insert_waits_for_its_designs_tab() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A control-channel insert stuck in `Land::Wait` times out with the blocking cause instead of
+/// hanging indefinitely, while a user-initiated insert keeps waiting past the timeout (#35921).
+#[test]
+fn control_insert_waiting_times_out_with_cause_while_ui_insert_keeps_waiting() {
+    let dir = scratch("waiting-timeout");
+    let step = step_box(&dir);
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.file_operations_wait = false;
+    w.app.file_load.waiting_timeout = std::time::Duration::from_millis(20);
+    w.app.home.open = false;
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+
+    // 1. Control insert waiting because its target tab is not active.
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.insert_step", "params": {"path": step}}));
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+    release.send(()).unwrap();
+    frames_until(&mut w, "the control insert waits for tab 0", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = loop {
+        w.frame(vec![]);
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "the waiting control insert timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
+    let err = reply["error"].as_str().unwrap_or_default();
+    assert!(err.contains("timed out waiting to apply file.insert_step"), "{err}");
+    assert!(err.contains("target design tab is not active"), "{err}");
+    assert!(w.app.file_load.idle(), "timed out insert leaves waiting");
+    assert!(w.app.status.as_ref().is_some_and(|(s, _, is_err)| *is_err && s.contains("target design tab is not active")), "{:?}", w.app.status);
+
+    // 2. Control insert on the active tab waiting because a modal dialog is open.
+    crate::documents::switch(&mut w.app, 0);
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.insert_step", "params": {"path": step}}));
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the insert runs");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the control insert waits for the dialog", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = loop {
+        w.frame(vec![]);
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "the dialog-blocked control insert timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
+    let err = reply["error"].as_str().unwrap_or_default();
+    assert!(err.contains("timed out waiting to apply file.insert_step"), "{err}");
+    assert!(err.contains("modal dialog open"), "{err}");
+    assert!(!err.contains("target design tab is not active"), "{err}");
+    assert!(w.app.dialog.is_some(), "timing out the insert does not close the user's dialog");
+    assert!(w.app.file_load.idle());
+
+    // 3. User-initiated insert (reply.is_none()) keeps waiting past the timeout.
+    crate::dialogs::cancel(&mut w.app);
+    w.frame(vec![]);
+    let (started, release) = hold_next(&mut w);
+    crate::file_load::begin(&mut w.app, &step, true);
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the UI insert runs");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the UI insert waits for the dialog", |app| crate::operations::current(app).iter().any(|r| r.waiting));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..5 {
+        w.frame(vec![]);
+    }
+    assert!(crate::operations::current(&w.app).iter().any(|r| r.waiting), "a UI insert keeps waiting past the timeout");
+    assert!(!w.app.file_load.idle());
+    crate::dialogs::cancel(&mut w.app);
+    frames_until(&mut w, "the UI insert lands once the dialog closes", |app| app.file_load.idle());
+    assert!(bodies(&w.app) >= 1, "{:?}", w.app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A control-channel `drawing.export` writing a file (`Kind::ExportSheet` with a non-empty `path`)
+/// lands immediately (`Land::Now`) instead of entering `waiting` and risking a false timeout after
+/// the file is already written.
+#[test]
+fn control_sheet_export_to_file_lands_immediately_without_waiting() {
+    let dir = scratch("sheet-export-now");
+    let mut w = Win::new();
+    w.app.preferences.file_operations_wait = false;
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+    w.app.run("drawing.create", json!({})).unwrap();
+    w.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 150]})).unwrap();
+    // 1. Worker finishes while another tab is active.
+    let svg_tab = dir.join("other-tab.svg").to_string_lossy().into_owned();
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": svg_tab}}),
+    );
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let reply = loop {
+        w.frame(vec![]);
+        assert!(!crate::operations::current(&w.app).iter().any(|r| r.waiting), "file-writing drawing.export must never enter waiting");
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "sheet export finished on inactive tab");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(std::path::Path::new(&svg_tab).exists());
+    assert!(w.app.file_load.idle());
+
+    // 2. Worker finishes while a modal dialog is open on the active tab.
+    crate::documents::switch(&mut w.app, 0);
+    let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
+    let (started, release) = hold_next(&mut w);
+    let (req, reply_rx) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg", "path": svg_dialog}}),
+    );
+    assert!(crate::file_load::control(&mut w.app, req).is_none());
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude dialog opened while the sheet exports");
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let reply = loop {
+        w.frame(vec![]);
+        assert!(!crate::operations::current(&w.app).iter().any(|r| r.waiting), "file-writing drawing.export must never enter waiting");
+        if let Ok(reply) = reply_rx.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "sheet export finished behind modal dialog");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(std::path::Path::new(&svg_dialog).exists());
+    assert!(w.app.dialog.is_some(), "landing the export does not close the user's dialog");
+    assert!(w.app.file_load.idle());
+    crate::dialogs::cancel(&mut w.app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The offer to stand a just-opened part up weighs how its bodies rest, which meshes them. While
 /// an open meshes the bodies beside the window, meshing them for the offer waited for that work:
 /// the window stood still for over a second on a large assembly. The offer is now worked out

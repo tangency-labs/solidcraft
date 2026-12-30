@@ -275,9 +275,11 @@ const PROJECT_GEOMETRY: Accept = EDGES
     | selection::EXTERNAL_POINTS
     | selection::ORIGIN
     | selection::CONSTRUCTION_POINTS;
-/// What Intersect cuts with the sketch plane, picked one by one: faces, model edges and the
-/// curves of other sketches (#10484); an edge or a sketch line gives the points where it crosses.
-const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
+/// What Intersect cuts with the sketch plane, picked one by one: faces, model edges, the curves
+/// of other sketches (#10484), and planes and axes (#40752); an edge or a sketch line gives the
+/// points where it crosses, a plane the line where it does, and an axis what `sketch.intersect`
+/// gives for it.
+const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
@@ -2993,6 +2995,8 @@ impl Dialog {
             }
             Kind::Shell { thickness } => ("Thickness", ValueKind::Length, thickness),
             Kind::Dome { height, .. } => ("Height", ValueKind::Length, height),
+            // Full and Up to take the length from the face (#41268).
+            Kind::Thread { length, options, .. } if options.has_length() => ("Length", ValueKind::Length, length),
             Kind::VertexChamfer { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Draft { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::PartingDraft { angle, .. } => ("Angle", ValueKind::Angle, angle),
@@ -8928,8 +8932,8 @@ fn sync_reach(app: &SolveApp, d: &mut Dialog) {
     let Kind::Extrude { smart, distance, direction, .. } = &mut d.kind else { return };
     smart.target = target;
     if let Some(reach) = reach.filter(|r| r.is_finite() && r.abs() > 1e-9) {
-        let text = format!("{:.6}", reach.abs());
-        *distance = format!("{} mm", text.trim_end_matches('0').trim_end_matches('.'));
+        // In the design's unit, to a millionth of a millimetre.
+        *distance = crate::length_input::model(&app.session.doc, (reach.abs() * 1e6).round() / 1e6);
         // The side the target is on, for when the extent goes back to Distance.
         if *direction < 2 {
             *direction = usize::from(reach < 0.0);
@@ -14753,7 +14757,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Sel::Feature { id } => Ok(json!({"feature": id})),
                     Sel::Face { body, point, .. } => Ok(json!({"face": [point.x, point.y, point.z], "body": body})),
                     Sel::Edge { body, point, .. } => Ok(json!({"edge": [point.x, point.y, point.z], "body": body})),
-                    Sel::ExternalSketchCurve { sketch, id } => Ok(json!({"sketch": sketch, "curve": id})),
+                    // With axes in the filter, a straight line of another sketch is picked as
+                    // Project picks it: the curve with its sketch.
+                    Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) } => {
+                        Ok(json!({"sketch": sketch, "curve": id}))
+                    }
+                    Sel::Plane { name, feature } => Ok(json!({"plane": Sel::pick_key(name, *feature)})),
+                    Sel::Axis { name, feature } => Ok(json!({"axis": Sel::pick_key(name, *feature)})),
                     _ => Err("select geometry or bodies".to_string()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;

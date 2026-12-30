@@ -3437,6 +3437,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         (nf.edge_refs, nf.edge_names) = solidcraft_doc::picks_to_keep(picks);
+        nf.settle_extension_names(Some(&f), s.model.lacks_rim_anchors());
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for. On another sheet the
@@ -7756,6 +7757,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 (slot.edge_refs, slot.edge_names) = (refs, names);
             }
         }
+        slot.settle_extension_names(Some(&old), s.model.lacks_rim_anchors());
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;

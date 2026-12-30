@@ -4797,6 +4797,10 @@ pub enum FeatureKind {
         /// extension reads them into those frames.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// The sheet has no source-anchored rim. Its numbered picks are already settled
+        /// (#40131) and opening it needs no intermediate state.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        numbered_edges: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -9076,8 +9080,8 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(serialize_with = "crate::format::serialize_features", deserialize_with = "crate::format::deserialize_features")]
-    pub features: Vec<Feature>,
+    #[serde(serialize_with = "crate::format::serialize_features")]
+    pub features: crate::Features,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<usize>,
@@ -9100,7 +9104,7 @@ pub struct Document {
     pub deleted_feature_names: std::collections::BTreeMap<u64, String>,
     /// Components below the root, as a tree (by parent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub components: Vec<Component>,
+    pub components: crate::Components,
     /// Next automatic colour sequence number; deletions never rewind it.
     #[serde(default)]
     pub next_component_color_index: u64,
@@ -9945,13 +9949,13 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
-            features: Vec::new(),
+            features: crate::Features::default(),
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
             first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
-            components: Vec::new(),
+            components: crate::Components::default(),
             next_component_color_index: 0,
             occurrences: Vec::new(),
             assembly: Default::default(),
@@ -10443,6 +10447,10 @@ impl Document {
             || self.params.len() != previous.params.len()
             || self.text_params.len() != previous.text_params.len()
         {
+            return None;
+        }
+        // Everything names are read from is the same, as at each step of a drag.
+        if self.features.shared_with(&previous.features) && self.params == previous.params && self.text_params == previous.text_params {
             return None;
         }
         // Borrowed names: every command that changes the design asks, and most rename nothing.

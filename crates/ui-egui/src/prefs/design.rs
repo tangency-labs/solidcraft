@@ -187,6 +187,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.preferences.default_projection = *projection;
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let help = tr!(app, "prefs.warn_other_projection_help");
+                    let response = setting::warn_other_projection(app, ui).backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:warn_other_projection", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, help);
+                    }
+                });
                 // Each kind's built-ins, by size: the kind is the row's, so each shows its paper's title.
                 // A template file chosen (#22120) is the list's first entry, by its file name; Choose
                 // File… picks one.

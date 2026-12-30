@@ -175,6 +175,9 @@ impl Notices {
                 n.dismiss();
             });
         }
+        for (key, text) in crate::drawing_workspace::projection_notices(app) {
+            add(&key, Text::User(text), Persistent, &Notice::dismiss);
+        }
         if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
             let seconds = ("seconds".to_string(), Arg::Text(format!("{seconds:.0}")));
@@ -365,6 +368,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status_refused_mesh = None;
             app.status_sticky_at = None;
         }
+        ("other_projection", "dismiss") => crate::drawing_workspace::close_projection_notice(app, id.as_str()),
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
         ("computing", "dismiss") => app.notice_frame.dismissed_computing = Some(id.clone()),
         ("computing", "cancel") => {
