@@ -60,7 +60,7 @@ impl Files {
                 Row { name: file["name"].as_str().unwrap_or_default().into(), detected, choice: 0 }
             })
             .collect();
-        Ok(Self { rows, notices: warnings(&reply) })
+        Ok(Self { rows, notices: warnings(&reply).map(str::to_owned).collect() })
     }
 
     fn automatic(&self) -> bool {
@@ -110,14 +110,15 @@ impl Files {
             let before = row.choice;
             let response = ui_kit::row(ui, &found, |ui| ui_kit::dropdown_with_keyboard_close(ui, &handle, &mut row.choice, &choices));
             crate::scenario::publish_target(&handle, response.rect);
+            crate::scenario::publish_target(&format!("dialog:pcb:file:{}", row.name), response.rect);
             changed |= before != row.choice;
         }
         changed
     }
 }
 
-fn warnings(reply: &Value) -> Vec<String> {
-    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+fn warnings(reply: &Value) -> impl Iterator<Item = &str> {
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str)
 }
 
 enum Read {
@@ -189,6 +190,20 @@ impl Review {
         self.dirty || self.job.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn trial(&self) -> Option<&Value> {
+        self.preview.as_ref()
+    }
+
+    // The import repeats the set reader's notices. Keep them visible even if a
+    // role is invalid, and show each of them just once when the trial succeeds.
+    fn trial_notices(&self) -> impl Iterator<Item = &str> {
+        self.preview
+            .iter()
+            .flat_map(warnings)
+            .filter(move |notice| !self.files.as_ref().is_some_and(|files| files.notices.iter().any(|seen| seen == *notice)))
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) -> Result<bool, String> {
         if let Some(job) = &self.job {
             let result = match job.done.try_recv() {
@@ -238,8 +253,8 @@ impl Review {
             if !files.notices.is_empty() {
                 ui_kit::text(ui, tr!("pcb_roles.notices"), ui_kit::Text::Heading("detection"));
             }
-            for notice in &files.notices {
-                ui_kit::text(ui, notice, ui_kit::Text::Note("detection"));
+            for (i, notice) in files.notices.iter().enumerate() {
+                ui_kit::text(ui, notice, ui_kit::Text::Note(&format!("detection:{i}")));
             }
             if self.error.is_none() {
                 for role in [Outline].into_iter().chain(STACK).chain([Drill]) {
@@ -267,10 +282,8 @@ impl Review {
             } else {
                 ui_kit::text(ui, tr!("pcb_roles.no_image"), ui_kit::Text::Note("preview"));
             }
-            for notice in warnings(reply) {
-                if !self.files.as_ref().is_some_and(|files| files.notices.contains(&notice)) {
-                    ui_kit::text(ui, &notice, ui_kit::Text::Note("notice"));
-                }
+            for (i, notice) in self.trial_notices().enumerate() {
+                ui_kit::text(ui, notice, ui_kit::Text::Note(&format!("pcb:notice:{i}")));
             }
         } else {
             ui_kit::text(ui, tr!("pcb_roles.reading"), ui_kit::Text::Hint("reading"));
@@ -285,14 +298,13 @@ impl Review {
     }
 
     pub(crate) fn show(mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        match self.refresh(ctx) {
-            Ok(true) => {
-                self.insert(app, ctx);
-                return;
+        let automatic = match self.refresh(ctx) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.error = Some(error);
+                false
             }
-            Err(error) => self.error = Some(error),
-            Ok(false) => {}
-        }
+        };
         let t = solidcraft_theme::Tokens::get();
         let width = ((ctx.content_rect().width() - t.space_24 * 2.0) / t.form_card_width).clamp(0.5, 1.8);
         let (closed, action) = ui_kit::Window::new(egui::Id::unique("pcb_roles"), "import", tr!("cmd.file_insert_gerber"))
@@ -301,19 +313,14 @@ impl Review {
             .wrap_actions()
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, self.preview.is_some(), |ui| self.body(ui));
-        match action {
-            ui_kit::Action::Ok if self.preview.is_some() && !closed => {
-                self.insert(app, ctx);
-                return;
-            }
-            ui_kit::Action::None | ui_kit::Action::Ok if !closed => {
-                app.gerber_options = Some(self);
-                return;
-            }
-            _ => {
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            }
+        // Cancel wins even on the frame the automatic classification arrives.
+        if closed || action == ui_kit::Action::Cancel {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            ctx.request_repaint();
+        } else if automatic || (action == ui_kit::Action::Ok && self.preview.is_some()) {
+            self.insert(app, ctx);
+        } else {
+            app.gerber_options = Some(self);
         }
-        ctx.request_repaint();
     }
 }
