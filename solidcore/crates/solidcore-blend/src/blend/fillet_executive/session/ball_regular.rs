@@ -602,14 +602,20 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
 
     // each face's surface as its offset evaluates it there, at the parameters it evaluates at
     // (a turn off the solver's where it runs past a closed face's seam): the base, or past the
-    // base's domain its extension; for a face the ball rolls on an edge of, the base
+    // base's domain its extension; for a face the ball rolls on an edge of, the base. A round
+    // under a radius law is read at the solver's own parameters: its size refusals before the
+    // solve (#32976) rest on that reading
     let mut jets: [Option<FaceJet>; 2] = [None, None];
     let mut offsets = [0.0_f64; 2];
     for rail in 0..2 {
         let slot = ops.solver().surface(rail)?.ok_or_else(surfaces_checked)?;
         let offset: &OffsetSurface = &slot.surface.surface;
         let uv = uvs.get(rail).copied().unwrap_or(Point2::UNDEF);
-        let at = offset.evaluated_uv(k, uv)?;
+        let at = if on_edge {
+            uv
+        } else {
+            offset.evaluated_uv(k, uv)?
+        };
         let base = offset.base_surface();
         // a ball's centre is the first face's offset point, for both faces
         let own = if ball {
