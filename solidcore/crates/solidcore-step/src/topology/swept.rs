@@ -718,7 +718,7 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// STEP's surface normal (an extruded circle or revolved circle read as a cylinder or torus,
 /// whose natural normals point away from their axes); `ext` bounds swept surfaces' profiles,
 /// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane, or
-/// of its cylinder, over `ext` is read as that — the cylinder reading only when
+/// within a rounding of its cylinder, over `ext` is read as that — the cylinder reading only when
 /// `cone_simplification` is set: a file read from STEP sets it, a record read back does not
 /// (#33823).
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
@@ -783,119 +783,27 @@ fn step_profile(c: &BCurve) -> R<Option<Curve>> {
     }))
 }
 
-/// Samples a spline's angle round its circle is read at.
-const CIRCLE_SAMPLES: usize = 64;
-
-/// A rational B-spline that is exactly a circle or an arc of one, as that circle, its angle
-/// running the way the spline runs and starting at the spline's start, and the angle the spline
-/// sweeps (a full turn or more for one that closes); `None` for any other spline. The circle is
-/// the one through the spline's points at the start and a third and two thirds of the way along
-/// its parameter. The whole spline lies on it, proved on its control points, not at samples
-/// ([`on_circle`]): to within 1e-9 of the spline's own size (its samples' spread, the same
-/// wherever the spline lies) plus the rounding of deciding it. The angle it sweeps is read at
-/// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
-/// weight refuses.
+/// A circular spline, certified by the shared kernel recogniser, through points of the file's own
+/// spline.
 pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
     let weights = b.weights.as_ref()?;
-    let (t0, t1) = b.domain()?;
-    let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);
-    let samples: Vec<Vec3> = (0..=CIRCLE_SAMPLES).map(|k| at(k as f64 / CIRCLE_SAMPLES as f64)).collect::<Option<_>>()?;
-    let (a, m, c) = (at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?);
-    let (ab, ac) = (m - a, c - a);
-    let n = ab.cross(ac);
-    let nn = n.dot(n);
-    if !(nn > 0.0) {
+    if weights.len() != b.points.len() {
         return None;
-    }
-    // The circumcentre of a, m and c.
-    let centre = a + (n.cross(ab) * ac.dot(ac) + ac.cross(n) * ab.dot(ab)) * (0.5 / nn);
-    let radius = (a - centre).len();
-    let axis = n.normalized()?;
-    let x = (a - centre).normalized()?;
-    let y = axis.cross(x);
-    // On the circle to 1e-9 of the spline's own size, its samples' spread, the same wherever it
-    // lies; not of the circle's radius and centre: three points of a spline that is nearly
-    // straight lie on a circle kilometres wide, 1e-9 of which is microns, and a sweep's straight
-    // seam microns off any circle was taken for one, about 4 µm off its face (#21379). The
-    // samples only measure the size; whether the spline is on the circle is proved on all of it.
-    let inf = f64::INFINITY;
-    let (mut lo, mut hi) = (Vec3 { x: inf, y: inf, z: inf }, Vec3 { x: -inf, y: -inf, z: -inf });
-    for p in &samples {
-        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            return None;
-        }
-        lo = Vec3 { x: lo.x.min(p.x), y: lo.y.min(p.y), z: lo.z.min(p.z) };
-        hi = Vec3 { x: hi.x.max(p.x), y: hi.y.max(p.y), z: hi.z.max(p.z) };
-    }
-    if !on_circle(b, weights, centre, axis, radius, 1e-9 * (hi - lo).len()) {
-        return None;
-    }
-    let (mut swept, mut last) = (0.0, 0.0);
-    for p in samples {
-        let d = p - centre;
-        let angle = det::atan2(d.dot(y), d.dot(x));
-        let step = (angle - last + PI).rem_euclid(TAU) - PI;
-        // Samples a fraction of a turn apart: a step back is not this spline's way round.
-        if !(step >= -1e-9) {
-            return None;
-        }
-        swept += step;
-        last = angle;
-    }
-    // The arc must bow out of its chord by more than 1e-6 of the spline's size. A spline that
-    // straight lies within the proof's reach of a circle of almost any radius through three of
-    // its points, so that circle is not the spline's: a straight 3 mm edge was read as an arc
-    // of radius 8.8e8 mm, and its NURBS form's middle point, 1e9 mm out, made SMLib refuse the
-    // face (#20805). Refused, the spline stays the file's spline, which it is exactly.
-    let sagitta = 2.0 * radius * det::powi(det::sin(0.25 * swept.min(PI)), 2);
-    if !(sagitta > 1e-6 * (hi - lo).len()) {
-        return None;
-    }
-    Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius }, swept))
-}
-
-/// Whether every point of the rational spline `b` (weights `weights`) lies within `reach` of the
-/// circle of `centre`, unit `axis` and `radius`, plus the rounding of deciding it, proved on the
-/// control points over the whole parameter range (`definitions-and-certificates.md` §7, "a check
-/// at sample points proves nothing"):
-/// - in the circle's plane: with positive weights each point of the spline is a convex
-///   combination of its control points, so none is further from the plane than the furthest of
-///   them; plus the rounding of that distance, γ_8 of the numbers it works on;
-/// - on the circle's sphere: by [`solidcore::eval::sphere::curve_on_sphere`], which proves
-///   `|H − C W|² − R² W²` on the Bézier pieces' Bernstein coefficients. A coefficient bound `F`
-///   holds the spline within `F / (W² R)` of the sphere, and `W` is at least the least weight
-///   `w_lo`, so its tolerance `rel_tol (R w_max)²` is set to hold it within `reach` (plus the
-///   rounding of the homogeneous points, γ_3 of the largest control point, and of the
-///   coefficients, which `curve_on_sphere` adds).
-///
-/// A weight that is not positive or a point that is not finite refuses.
-fn on_circle(b: &crate::geom::BSplineCurve, weights: &[f64], centre: Vec3, axis: Vec3, radius: f64, reach: f64) -> bool {
-    use solidcore::nurbs::math::gamma;
-    if weights.len() != b.points.len() || !weights.iter().all(|w| w.is_finite() && *w > 0.0) {
-        return false;
-    }
-    let (mut w_lo, mut w_hi, mut far) = (f64::INFINITY, 0.0f64, 0.0f64);
-    for (p, w) in b.points.iter().zip(weights) {
-        let p = v3(*p);
-        let off = (p - centre).dot(axis).abs();
-        if !(off <= reach + gamma(8) * (p.len() + centre.len())) {
-            return false;
-        }
-        (w_lo, w_hi, far) = (w_lo.min(*w), w_hi.max(*w), far.max(p.len()));
     }
     let mut knots = Vec::new();
     for (k, m) in b.knots.iter().zip(&b.multiplicities) {
         knots.extend(std::iter::repeat_n(*k, *m));
     }
     let homogeneous = b.points.iter().zip(weights).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect();
-    // The certificate takes clamped knots: an unclamped spline (a circle written periodically,
-    // its end knots single) is the same spline over its domain clamped there, exactly
-    // (tangency-labs/solidcore#3401).
-    let Ok((knots, homogeneous)) = crate::assembly::clamped(b.degree, knots, homogeneous) else { return false };
-    let curve = solidcore::eval::Curve::RationalSpline { knots, homogeneous };
-    let within = reach + gamma(3) * far * (w_hi / w_lo);
-    let rel_tol = within / radius * (w_lo / w_hi) * (w_lo / w_hi);
-    rel_tol.is_finite() && solidcore::eval::sphere::curve_on_sphere(&curve, p3(centre), radius, rel_tol).is_ok()
+    // An unclamped spline (a circle written periodically, its end knots single) is the same
+    // spline over its domain clamped there, exactly (tangency-labs/solidcore#3401).
+    let (knots, homogeneous) = crate::assembly::clamped(b.degree, knots, homogeneous).ok()?;
+    let (t0, t1) = b.domain()?;
+    let (a, centre, axis, swept) =
+        solidcore::eval::circle::spline_circle_through(&knots, &homogeneous, t0, t1, |t| b.point(t).map(|p| v3(p).into()))?;
+    let (a, centre, axis): (Vec3, Vec3, Vec3) = (a.into(), centre.into(), axis.into());
+    let x = (a - centre).normalized()?;
+    Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius: (a - centre).len() }, swept))
 }
 
 /// An extruded circle along its axis is a cylinder; a circle in a plane through the axis,
@@ -971,6 +879,9 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let Surface::Revolution { profile, axis } = s else { return None };
     let Curve::Trimmed { basis, sense: true, .. } = &**profile else { return None };
     let Curve::Circle { position, radius } = &**basis else { return None };
+    if !(*radius > 0.0 && radius.is_finite()) {
+        return None;
+    }
     let (lo, hi) = trimmed_range(profile)?;
     if (hi - lo - PI).abs() > 1e-6 {
         return None;
@@ -978,16 +889,18 @@ pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurfa
     let (o, k) = (v3(axis.origin), v3(axis.direction).normalized()?);
     let centre = v3(position.origin);
     let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
-    // On the axis to a billionth of the ball, and to the rounding of coordinates as large as the
-    // ones subtracted: where along the axis its point was written does not matter otherwise. With
-    // that rounding, which the distance measured can be short by, never more than half of `tol`:
-    // half a turn on, the profile is off the ball by twice as much as its ends are off the axis.
-    // Numbers too coarse to show that leave the revolution as it is.
+    // On the axis to within half of `tol`, less the rounding of coordinates as large as the ones
+    // subtracted (which the distance measured can be short by): half a turn on, the profile is off
+    // the ball by twice as much as its centre is off the axis, and its ends stay within half of
+    // `tol` of the poles. Capped below the circle's radius so a coarse file tolerance cannot take
+    // a circle lying across the axis for a ball. Numbers too coarse to show that leave the
+    // revolution as it is.
     let rounding = 16.0 * f64::EPSILON * (o.len() + centre.len() + radius);
+    let limit = (0.5 * tol).min(0.25 * radius);
     let on_axis = |p: Vec3| {
         let d = p - o;
         let off = (d - k * d.dot(k)).len();
-        off <= 1e-9 * radius + rounding && off + rounding <= 0.5 * tol
+        off + rounding <= limit
     };
     if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
         return None;
@@ -1142,7 +1055,12 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
 }
 
-/// A cone written as the cylinder it is within the file's tolerance (a semi-angle a rounding
+/// The most a cone may differ from the cylinder it is read as, in mm: a rounding of the writer's.
+/// Not the file's uncertainty, which is often 0.01 mm or more: a taper that small is still the
+/// part's shape (a pin of 1 mm radius at 0.107° over 20 mm lost 3.6 % of its volume, #42542).
+const CONE_ROUNDING: f64 = 1e-6;
+
+/// A cone written as the cylinder it is but for a rounding (a semi-angle a rounding
 /// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
 /// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
 /// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a face
@@ -1151,7 +1069,8 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
 /// curve's support bounds between its samples. A face of one loop whose bound winds round the
 /// axis is a cap running to the apex, where the deviation is `radius` however small the angle,
 /// so such a cap is kept as the cone it is (its pole seam needs the apex, which a cylinder has
-/// none of). `None` unless the deviation is within `tol`. STEP's normal there is `radius + v tan a`
+/// none of). `None` unless the deviation is within `tol` and [`CONE_ROUNDING`]. STEP's normal
+/// there is `radius + v tan a`
 /// along the radial, the cylinder's along the same radial, so the record's is opposite STEP's
 /// where `radius + v tan a < 0`. Only the reading of a file simplifies: a record read back keeps
 /// the cone it is stored as (#33823).
@@ -1193,7 +1112,7 @@ fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, 
         deviation = deviation.max(support_bound(c, *interval, &o, &k, 0) * tan.abs());
     }
     let (_, h) = widest?;
-    if !(deviation <= tol) {
+    if !(deviation <= tol.min(CONE_ROUNDING)) {
         return None;
     }
     *reversed ^= (radius + h * tan) < 0.0;

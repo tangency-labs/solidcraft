@@ -67,8 +67,11 @@
 //!
 //! **Own axes** ([`Local`]). Boxed in world coordinates, a circle about an axis that leans
 //! fills all three of them, so the terms of `phi''` that cancel on it do so only to the
-//! box's width and the segments run out. So a NURBS curve is first bounded in the surface's
-//! own axes. With `A` the matrix of the stored axes `X`, `Y`, `Z` (for a plane any third axis
+//! box's width and the segments run out. A line that leans on a bounded plane does the same
+//! to the domain's slack: the box of a segment `h` long is about `h` wide across the line
+//! too, so it reaches past a domain edge beside the line until `h` is about the gap
+//! between them (solidcraft#41894). So the curve is first bounded in the surface's own
+//! axes. With `A` the matrix of the stored axes `X`, `Y`, `Z` (for a plane any third axis
 //! near orthonormal to its two), the surface is `O + A p(u, v)` exactly, `p` the same plane
 //! or cone in standard position. The curve is `sum N_i P_i w_i / sum N_i w_i`; its control
 //! points in those axes are rounded to `q_i`, and `C(t) - O - A c(t)`, `c` the curve of the
@@ -77,7 +80,9 @@
 //! frame off orthonormal by `r` (the row sums of `A^T A`), so where `c` is within
 //! `(tol - e) / (1 + 2 r)` of the standard surface, `C` is within `tol` of this one. Where
 //! that is not proved the curve is bounded in world coordinates as above, with every segment
-//! it had: what is proved there still is.
+//! it had: what is proved there still is. A line is taken the same way by the two boxes that
+//! hold its ends: `P_i` is any point of its box, so `e` counts the line's own rounding too,
+//! and `c` is the segment between `q_0` and `q_1` (their weights `1 - s` and `s`).
 //!
 //! The surface is taken as its formula with the stored axes; the rounding of its own
 //! evaluation is not bounded (as for planes). The semi-angle's tangent is taken within
@@ -363,21 +368,20 @@ fn cone_form(c: &Cone) -> Option<(Ivl, Ivl, Option<Extent1d>)> {
 /// enough for `sqrt(1 + 3 r) <= 1 + 2 r` with room.
 const MAX_LOCAL_RESIDUAL: f64 = 1e-3;
 
-/// A NURBS curve and a plane or cone in the surface's own axes (module docs, "Own axes").
-pub(super) struct Local {
-    /// The curve of the control points in those axes.
-    curve: NurbsCurve,
+/// A plane or cone in standard position, and the stored frame that puts it in place (module
+/// docs, "Own axes").
+struct OwnAxes {
+    origin: Vec3,
+    axes: [Vec3; 3],
     /// The surface in standard position.
     surface: Analytic,
-    /// How far the curve in those axes may be from the one it stands for.
-    error: f64,
     /// The most the frame stretches a length by.
     stretch: f64,
 }
 
-impl Local {
-    /// `cn` and `s` in `s`'s own axes, where `s` is a plane or cone the check covers.
-    pub(super) fn of(cn: &NurbsCurve, s: &Surface) -> Option<Self> {
+impl OwnAxes {
+    /// Those of `s`, where it is a plane or cone the check covers.
+    fn of(s: &Surface) -> Option<Self> {
         let zero = v3(Vec3::ZERO);
         let unit = |x, y, z| v3(Vec3::new(x, y, z));
         let (pos, surface) = match s.kind() {
@@ -406,49 +410,99 @@ impl Local {
             _ => return None,
         };
         let axes = [pos.x_axis(), pos.y_axis(), pos.z_axis()];
-        let [x, y, z] = axes.map(v3);
-        let r = frame_residual(&[x, y, z]);
+        let r = frame_residual(&axes.map(v3));
         if r.is_nan() || r > MAX_LOCAL_RESIDUAL {
             return None;
         }
-        let o = pos.origin();
-        let mut pw = Vec::new();
-        let mut error: f64 = 0.0;
-        for p in cn.pw.chunks_exact(4) {
-            let &[px, py, pz, w] = p else { return None };
-            let d = Vec3::new(px - w * o.x, py - w * o.y, pz - w * o.z);
-            let q = axes.map(|a| d.x * a.x + d.y * a.y + d.z * a.z);
-            let [qx, qy, qz] = q;
-            // what the rounded point misses, of `w (P - O)`
-            let made = add(
-                add(scale(x, Ivl::from(qx)), scale(y, Ivl::from(qy))),
-                scale(z, Ivl::from(qz)),
-            );
-            let meant = sub(v3(Vec3::new(px, py, pz)), scale(v3(o), Ivl::from(w)));
-            let off = round_up(norm_up(sub(meant, made)) / w);
-            if !(w > 0.0 && off.is_finite()) {
-                return None;
-            }
-            error = error.max(off);
-            pw.extend_from_slice(&[qx, qy, qz, w]);
-        }
-        let curve = NurbsCurve {
-            p: cn.p,
-            n: cn.n,
-            u: cn.u.clone(),
-            pw,
-        };
-        let stretch = round_up(1.0 + round_up(2.0 * r));
         Some(Self {
-            curve,
+            origin: pos.origin(),
+            axes,
             surface,
-            error,
-            stretch,
+            stretch: round_up(1.0 + round_up(2.0 * r)),
         })
     }
 
-    /// Whether the curve over `interval` is proved within `tol` of the surface, within the
-    /// segment `budget`.
+    /// The homogeneous point `near` of weight `w` in these axes, rounded (`w` times the
+    /// point there), and how far it may be from the one it stands for, that being any point
+    /// `held / w` with `held` in the box given.
+    fn point(&self, near: Vec3, w: f64, held: IV3) -> Option<(Vec3, f64)> {
+        let o = self.origin;
+        let [x, y, z] = self.axes.map(v3);
+        let d = Vec3::new(near.x - w * o.x, near.y - w * o.y, near.z - w * o.z);
+        let [qx, qy, qz] = self.axes.map(|a| d.x * a.x + d.y * a.y + d.z * a.z);
+        // what the rounded point misses, of `w (P - O)`
+        let made = add(
+            add(scale(x, Ivl::from(qx)), scale(y, Ivl::from(qy))),
+            scale(z, Ivl::from(qz)),
+        );
+        let meant = sub(held, scale(v3(o), Ivl::from(w)));
+        let off = round_up(norm_up(sub(meant, made)) / w);
+        (w > 0.0 && off.is_finite()).then_some((Vec3::new(qx, qy, qz), off))
+    }
+}
+
+/// A curve in a surface's own axes.
+enum LocalCurve {
+    /// The curve of the control points in those axes.
+    Nurbs(NurbsCurve),
+    /// The segment between a line's ends in those axes.
+    Segment([IV3; 2]),
+}
+
+/// A curve and a plane or cone in the surface's own axes (module docs, "Own axes").
+pub(super) struct Local {
+    curve: LocalCurve,
+    /// The surface in standard position.
+    surface: Analytic,
+    /// How far the curve in those axes may be from the one it stands for.
+    error: f64,
+    /// The most the frame stretches a length by.
+    stretch: f64,
+}
+
+impl Local {
+    /// `path` and `s` in `s`'s own axes, where `s` is a plane or cone the check covers.
+    pub(super) fn of(path: &Path<'_>, s: &Surface) -> Option<Self> {
+        let own = OwnAxes::of(s)?;
+        let mut error: f64 = 0.0;
+        let curve = match path {
+            Path::Nurbs(cn) => {
+                let mut pw = Vec::new();
+                for p in cn.pw.chunks_exact(4) {
+                    let &[px, py, pz, w] = p else { return None };
+                    let near = Vec3::new(px, py, pz);
+                    let (q, off) = own.point(near, w, v3(near))?;
+                    error = error.max(off);
+                    pw.extend_from_slice(&[q.x, q.y, q.z, w]);
+                }
+                LocalCurve::Nurbs(NurbsCurve {
+                    p: cn.p,
+                    n: cn.n,
+                    u: cn.u.clone(),
+                    pw,
+                })
+            }
+            Path::Segment([p0, p1]) => {
+                let mut end = |p: &IV3| {
+                    let mid = |i: Ivl| 0.5 * (i.lo + i.hi);
+                    let near = Vec3::new(mid(p.x), mid(p.y), mid(p.z));
+                    let (q, off) = own.point(near, 1.0, *p)?;
+                    error = error.max(off);
+                    Some(v3(q))
+                };
+                LocalCurve::Segment([end(p0)?, end(p1)?])
+            }
+        };
+        Some(Self {
+            curve,
+            surface: own.surface,
+            error,
+            stretch: own.stretch,
+        })
+    }
+
+    /// Whether the curve over `interval` (`[0, 1]` for a segment) is proved within `tol` of
+    /// the surface, within the segment `budget`.
     ///
     /// # Errors
     ///
@@ -461,15 +515,11 @@ impl Local {
         budget: &mut usize,
     ) -> Result<bool> {
         let inner = round_down(round_down(tol - self.error) / self.stretch);
-        Ok(inner > 0.0
-            && on_analytic(
-                k,
-                &Path::Nurbs(&self.curve),
-                &self.surface,
-                interval,
-                inner,
-                budget,
-            )?)
+        let path = match &self.curve {
+            LocalCurve::Nurbs(cn) => Path::Nurbs(cn),
+            LocalCurve::Segment(ends) => Path::Segment(*ends),
+        };
+        Ok(inner > 0.0 && on_analytic(k, &path, &self.surface, interval, inner, budget)?)
     }
 }
 
@@ -618,13 +668,16 @@ mod tests {
         }
         let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let given = NurbsCurve { p: 2, n: 3, u, pw };
-        let local = Local::of(&given, &s).expect("local");
+        let local = Local::of(&Path::Nurbs(&given), &s).expect("local");
+        let LocalCurve::Nurbs(in_axes) = &local.curve else {
+            panic!("a NURBS curve")
+        };
         assert!(local.error > 0.0 && local.error < 1e-10, "{}", local.error);
         let point =
             |c: &NurbsCurve, t: f64| curve_derivs_over(c, Ivl::from(t), 0, None).expect("point")[0];
         for i in 0..=64 {
             let t = f64::from(i) / 64.0;
-            let q = point(&local.curve, t);
+            let q = point(in_axes, t);
             let back = add(
                 add(scale(v3(ax), q.x), scale(v3(ay), q.y)),
                 add(scale(v3(az), q.z), v3(at)),
