@@ -1,0 +1,1 @@
+blend: a chamfer that runs on into a round at a curved end has the size asked along the straight edge and up the end, or is refused; it could come out at another size with no message (#40854)
