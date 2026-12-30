@@ -53,6 +53,7 @@ pub mod foot_touching_rim;
 pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
+pub mod joint_corner;
 pub mod law_corners;
 pub mod open_holes;
 pub mod open_limit;
