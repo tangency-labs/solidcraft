@@ -16927,7 +16927,10 @@ fn absorb_sheet_cuts(
             _ => None,
         };
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+            // Where a blend found its edges names its rounds, which the sheet does not say (#44699).
+            let picks = b.names.blend_picks().cloned();
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
+            b.names = std::mem::take(&mut b.names).blended_at(picks);
         }
         after.surface_sheets.set(i, sk);
     }
