@@ -53,6 +53,48 @@ fn the_centre_pixel_of_a_box_hits_its_facing_face() {
     assert_eq!(r["hits"][1], serde_json::Value::Null);
 }
 
+#[test]
+fn body_visual_style_lets_a_pick_through_a_wireframe_cover() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":1,"corner":[0,0,15],"operation":"new","body_name":"Cover"})).unwrap();
+    let zoom_height = |h: &mut Harness| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+        let proj = crate::viewport::projection(&h.app, rect);
+        crate::viewport::surface_under(&mut h.app, &proj, rect.center()).unwrap().z
+    };
+    let ray = json!({"rays":[{"origin":[5,5,50],"dir":[0,0,-1]}]});
+    let front = |h: &mut Harness| pick(h, ray.clone())["hits"][0]["point"][2].as_f64().unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    assert!((front(&mut h) - 10.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 10.).abs() < 1e-6);
+    h.app.run("view.body_styles", json!({"enabled":false})).unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
+}
+
+#[test]
+fn body_visual_style_picks_wire_edges_and_vertices_in_front_of_a_shaded_face() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":6,"width":6,"height":1,"corner":[2,2,15],"operation":"new","body_name":"Cover"})).unwrap();
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.)));
+    let px = |x, y| {
+        let p = proj.to_screen(Vec3::new(x, y, 16.)).unwrap();
+        [p.x, p.y]
+    };
+    let r = pick(&mut h, json!({"pixels":[px(2.,5.),px(2.,2.),px(5.,5.)],"width":960,"height":600}));
+    let hits = &r["hits"];
+    for i in [0, 1] {
+        assert_eq!(hits[i]["body"], "Cover", "{hits}");
+        assert!(hits[i]["face"].is_null());
+    }
+    assert!(hits[0]["edge"]["index"].is_number());
+    assert!(hits[1]["vertex"]["point"].is_array());
+    assert!((hits[2]["point"][2].as_f64().unwrap() - 10.).abs() < 1e-8);
+}
+
 /// Perspective and orthographic agree on the centre pixel's face and point.
 #[test]
 fn perspective_and_orthographic_agree_on_the_centre_pixel() {
@@ -617,6 +659,41 @@ fn a_covered_profile_picked_in_select_other_stays_visible_before_extrude() {
     h.step(&json!({"start":"solid.extrude"})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [profile]);
     assert!(!build_highlight(&h.app).merged().xray.is_empty(), "Extrude adopts the preselected profile and its highlight");
+}
+
+/// #36849: a body in front of a selected profile reads as in front: the fill is faint over the body
+/// and whole where nothing covers it. The outline still shows through, as the sketch's curves do.
+#[test]
+fn a_selected_profiles_fill_is_faint_where_a_body_covers_it() {
+    use crate::gpu::TRI_SIZE;
+    use crate::viewport::build_highlight;
+    use solidcraft_engine::Sel;
+
+    /// The opacities of the triangles in `bytes`, one per vertex, all in the selection's colour.
+    fn opacities(sc: &crate::gpu::GpuScene, bytes: &[u8]) -> Vec<u8> {
+        let [r, g, b, _] = crate::viewport::c4(solidcraft_theme::Tokens::get().sel_profile);
+        let colours = bytes.chunks(TRI_SIZE).map(|v| {
+            let index = u32::from_le_bytes(v[24..28].try_into().unwrap());
+            sc.palette.get(crate::gpu::PaletteIndex(index)).unwrap()
+        });
+        colours.map(|c| if c[..3] == [r, g, b] { c[3] } else { panic!("another colour: {c:?}") }).collect()
+    }
+    let (mut h, sketch) = covered_sketch(10);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    let (whole, faint) = (opacities(&lit, &lit.trans), opacities(&lit, &lit.xray));
+    assert!(!whole.is_empty() && whole.len() == faint.len(), "the same fill, behind the body and through it");
+    assert!(whole.iter().all(|a| *a == 255), "whole where nothing covers it");
+    assert!(faint.iter().all(|a| (1..=80).contains(a)), "faint through the body: {faint:?}");
+    assert!(!lit.overlay.is_empty(), "outlined through the body");
+
+    // With no body on show nothing can cover it, and it is drawn once.
+    h.app.run("browser.visibility", json!({"items":["Cover"],"visible":false})).unwrap();
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    assert!(lit.xray.is_empty());
+    assert!(!lit.trans.is_empty());
 }
 
 #[test]
