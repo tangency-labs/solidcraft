@@ -123,6 +123,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes the placement and its new name as parameters",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.dimension.compare",
+            reason: "compares the dimensions given with the model and changes nothing",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
