@@ -23,7 +23,7 @@
 //!   input. The 64 MiB output and 1,000,000-entity limits stay.
 
 use cad_values::Seg2;
-use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
+use solidcraft_geom::paper::{Group, Item, ObjectKind, Picture, Prepared};
 
 use super::{LineRole, dashed_role};
 use crate::dxf_out::{
@@ -93,6 +93,16 @@ fn weight(width_mm: f64) -> Option<EntityWeight> {
 /// `scene` as a DXF document, its strokes read against the wide line `wide_mm(object)` gives for
 /// each object (above 0), and what writing it did.
 pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(String, DxfReport)> {
+    paper_dxf_with_omissions(scene, wide_mm, &mut |_, _| {})
+}
+
+/// As [`paper_dxf`], calling `omitted` for each picture counted, in paint order. A view can have
+/// more than one picture, and a picture's pixel source need not be the id of its object.
+pub fn paper_dxf_with_omissions(
+    scene: &Prepared,
+    wide_mm: &dyn Fn(u64) -> f64,
+    omitted: &mut dyn FnMut(&Group, &Picture),
+) -> Result<(String, DxfReport)> {
     let mut file: DxfFile<DxfShape> = DxfFile::new()?;
     let mut declared: [Option<LayerId>; 6] = [None; 6];
     let mut report = DxfReport::default();
@@ -159,7 +169,10 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                         push(&mut file, on, path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?, None)?;
                     }
                 }
-                Item::Picture(_) => report.pictures_left_out += 1,
+                Item::Picture(picture) => {
+                    report.pictures_left_out += 1;
+                    omitted(group, picture);
+                }
             }
         }
     }

@@ -79,6 +79,13 @@ fn each_kind_of_line_is_on_its_own_layer() {
     let scene = Scene::new(p(297.0, 210.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     let (text, report) = paper_dxf(&scene.prepare().unwrap(), &|_| 0.5).unwrap();
     assert_eq!(report, DxfReport { pictures_left_out: 1 });
+    let mut omissions = Vec::new();
+    let with_details = paper_dxf_with_omissions(&scene.prepare().unwrap(), &|_| 0.5, &mut |group, picture| {
+        omissions.push((group.object, group.kind, picture.source));
+    })
+    .unwrap();
+    assert_eq!(omissions, [(1, ObjectKind::View, 1)]);
+    assert_eq!(with_details, (text.clone(), report));
     let (entities, layers) = read(&text);
     let names: Vec<&str> = layers.iter().map(|(n, ..)| n.as_str()).collect();
     assert_eq!(names, ["0", "VISIBLE", "THIN", "HIDDEN", "DASHED", "FILL"], "{layers:?}");

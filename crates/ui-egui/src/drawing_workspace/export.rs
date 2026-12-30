@@ -133,14 +133,44 @@ pub(crate) fn outside_count(outside: &Value) -> usize {
     distinct(outside.as_array().into_iter().flatten().map(|finding| finding["object"].to_string()))
 }
 
-/// The status once an export is written to `path`, with `reply` what the command answered: where it
-/// is, and how many objects lie outside the sheet when any do. The file is written either way.
-pub(crate) fn saved_status(path: &str, reply: &Value) -> String {
-    match outside_count(&reply["outside_sheet"]) {
+/// Keep the save location and any off-sheet warning. As for STEP's omitted annotations, give
+/// the count in the status and keep the details in Messages, where they can be read and copied.
+pub(crate) fn report_saved(app: &mut SolveApp, path: &str, reply: &Value) {
+    let mut status = match outside_count(&reply["outside_sheet"]) {
         0 => tr!("ui.saved_to", path = path),
         1 => tr!("ui.drawing_export.saved_outside_one", path = path),
         count => tr!("ui.drawing_export.saved_outside_other", path = path, count = &count.to_string()),
+    };
+    if let Some(items) = reply["report"]["picture_omissions"].as_array().filter(|items| !items.is_empty()) {
+        // A sheet DXF is one sheet. Group the lines so even a long list fits the message log
+        // (200 messages, 4000 characters each). The window shows the newest message first.
+        for batch in items.chunks(50).rev() {
+            let sheet = batch[0]["sheet_name"].as_str().unwrap_or_default();
+            let id = batch[0]["sheet"].as_str().unwrap_or_default();
+            let mut details = tr!("ui.drawing_export.dxf_omitted_from", sheet = sheet, id = id);
+            for item in batch {
+                let id = item["id"].as_str().unwrap_or_default();
+                let line = match item["kind"].as_str() {
+                    Some("shaded_view") => {
+                        let view = match item["name"].as_str() {
+                            Some(name) if name.chars().count() > 24 => format!("{}… ({id})", name.chars().take(24).collect::<String>()),
+                            Some(name) => format!("{name} ({id})"),
+                            None => id.to_string(),
+                        };
+                        tr!("ui.drawing_export.dxf_view", view = &view)
+                    }
+                    Some("title_block_logo") => tr!("ui.drawing_export.dxf_logo", id = id),
+                    _ => tr!("ui.drawing_export.dxf_image", id = id),
+                };
+                details.push('\n');
+                details.push_str(&line);
+            }
+            app.messages.push(&details, false, crate::now_ms());
+        }
+        status.push_str(" · ");
+        status.push_str(&tr!("ui.drawing_export.dxf_omitted", count = &items.len().to_string()));
     }
+    app.set_localized_status(status, false);
 }
 
 /// Ask where to write it, then write it in the background.
@@ -563,6 +593,56 @@ pub(super) mod tests {
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(said, solidcraft_ui_text::format(key, &[("path", &path), ("count", &count.to_string())]));
         assert!(said.contains(&path) && said.contains(&count.to_string()), "{said}");
+    }
+
+    /// The saved DXF still reports off-sheet objects. Messages also identifies the pictures
+    /// from the sheet the file worker actually wrote.
+    #[test]
+    fn a_saved_dxf_lists_omitted_pictures_in_messages() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        let sheet = ids::encode(active_sheet(&h.app).unwrap());
+        let view =
+            h.app.run("drawing.view.base", json!({"sheet": sheet, "scale": "1:1", "position_mm": [150, 150], "visual_style": "shaded"})).unwrap();
+        let file = h.dir.join("logo.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255])).save(&file).unwrap();
+        let image = h.app.run("drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": [25, 20, 45, 30]})).unwrap();
+        tables_put_off_the_paper(&mut h.app, &["parts_list"]);
+        let path = h.dir.join("sheet.dxf").to_string_lossy().into_owned();
+        let chosen = path.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.messages.clear();
+        export(&mut h.app, ExportForm { format: DXF_FORMAT, ..Default::default() });
+        wait_for_export(&mut h);
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("EOF\n"));
+        let status = &h.app.status.as_ref().unwrap().0;
+        assert!(status.contains(&tr!("ui.drawing_export.saved_outside_one", path = &path)), "{status}");
+        assert!(status.contains(&tr!("ui.drawing_export.dxf_omitted", count = "2")), "{status}");
+        let messages = h.app.messages.as_text(crate::now_ms());
+        assert!(messages.contains("Sheet 1") && messages.contains(&sheet), "{messages}");
+        assert!(messages.contains(&tr!("ui.drawing_export.dxf_image", id = image["image"].as_str().unwrap())), "{messages}");
+        assert!(messages.contains(&tr!("ui.drawing_export.dxf_view", view = view["view"].as_str().unwrap())), "{messages}");
+    }
+
+    /// More pictures than the log has slots, with names long enough to hide the ids if the log cut
+    /// a message. Every id remains available, including those at the end of a batch.
+    #[test]
+    fn a_long_dxf_omission_list_keeps_the_object_ids() {
+        let mut h = Harness::new();
+        let name = "a".repeat(256);
+        let items = (1..=crate::messages::KEEP + 1)
+            .map(|i| json!({"sheet": "s", "sheet_name": name, "kind": "shaded_view", "id": ids::encode(i as u64), "name": name}))
+            .collect::<Vec<_>>();
+        report_saved(&mut h.app, "sheet.dxf", &json!({"report": {"picture_omissions": items}}));
+        let messages = h.app.messages.as_text(crate::now_ms());
+        for item in &items {
+            assert!(messages.contains(item["id"].as_str().unwrap()), "{item}");
+        }
     }
 
     /// An object listed twice is counted once, and a reply without the list counts none.

@@ -2612,6 +2612,7 @@ fn a_sheet_exports_as_dxf_with_a_layer_for_each_kind_of_line() {
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
     assert_eq!((&reply["format"], reply.get("svg"), reply.get("data")), (&json!("dxf"), None, None), "{reply}");
     assert_eq!(reply["report"]["pictures_left_out"], json!(0));
+    assert!(reply["report"].get("picture_omissions").is_none());
     let text = reply["dxf"].as_str().unwrap();
     assert!(text.contains("$INSUNITS") && text.ends_with("EOF\n"), "a whole DXF in millimetres");
     let (entities, layers) = dxf_entities(text);
@@ -2632,6 +2633,53 @@ fn a_sheet_exports_as_dxf_with_a_layer_for_each_kind_of_line() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"visual_style": "shaded"}}));
     let shaded = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}));
     assert_eq!(shaded["report"]["pictures_left_out"], json!(1), "{}", shaded["report"]);
+    let omitted = &shaded["report"]["picture_omissions"];
+    assert_eq!(omitted, &json!([{"sheet": ids::encode(sheet), "sheet_name": "Sheet 1", "kind": "shaded_view", "id": ids::encode(top)}]));
+}
+
+/// The same file placed twice and used as a logo has three different identities on the sheet.
+/// They add no DXF geometry, and the shaded view keeps its own id and name.
+#[test]
+fn dxf_names_the_pictures_left_out_of_the_exported_sheet() {
+    let (mut s, sheet, [_, top]) = front_and_top();
+    let sheet = ids::encode(sheet);
+    let block = serde_json::to_value(solidcraft_geom::title_block::iso_7200_block()).unwrap();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "title_block": block}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"visual_style": "shaded", "name": "Plan"}}));
+    let folder = Folder::new("dxf-omitted-pictures");
+    let file = folder.path("logo.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let logo = run(&mut s, "drawing.title_block.logo", json!({"cell": "legal_owner", "file": file}));
+    let params = json!({"sheet": sheet, "format": "dxf"});
+    let before = run(&mut s, CMD, params.clone());
+    let mut images = [[10, 20, 30, 30], [40, 20, 60, 30]].map(|rect| {
+        let added = run(&mut s, "drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": rect}));
+        ids::decode(added["image"].as_str().unwrap()).unwrap()
+    });
+    images.sort_unstable();
+    assert_ne!(images[0], images[1]);
+    let (written, bytes) = export_file(&mut s, params.clone());
+    assert_eq!(before["dxf"].as_str().unwrap().as_bytes(), bytes);
+    let reply = run(&mut s, CMD, params);
+    assert_eq!(written["report"], reply["report"]);
+    let schema = output_schema_for::<ExportResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &reply));
+    assert_eq!(reply["report"]["pictures_left_out"], 4);
+    assert_eq!(
+        reply["report"]["picture_omissions"],
+        json!([
+            {"sheet": sheet, "sheet_name": "Sheet 1", "kind": "image", "id": ids::encode(images[0])},
+            {"sheet": sheet, "sheet_name": "Sheet 1", "kind": "image", "id": ids::encode(images[1])},
+            {"sheet": sheet, "sheet_name": "Sheet 1", "kind": "shaded_view", "id": ids::encode(top), "name": "Plan"},
+            {"sheet": sheet, "sheet_name": "Sheet 1", "kind": "title_block_logo", "id": logo["image"]},
+        ])
+    );
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other", "title_block": null}));
+    let empty = run(&mut s, CMD, json!({"sheet": other["sheet"], "format": "dxf"}));
+    assert_eq!(empty["report"]["pictures_left_out"], 0);
+    assert!(empty["report"].get("picture_omissions").is_none());
+    let svg = run(&mut s, CMD, json!({"sheet": sheet, "format": "svg"}));
+    assert!(svg["report"].get("picture_omissions").is_none() && svg["report"].get("pictures_left_out").is_none());
 }
 
 /// `drawing.print` is the whole drawing's PDF, as `drawing.export` makes it with no sheet named:

@@ -1169,7 +1169,7 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
     if request.kind == Kind::ExportMesh {
         crate::dialogs_save_mesh::report(app, result);
     } else if !request.path.is_empty() {
-        app.set_localized_status(crate::drawing_workspace::export::saved_status(crate::display_user_path(&request.path), result), false);
+        crate::drawing_workspace::export::report_saved(app, crate::display_user_path(&request.path), result);
     }
 }
 

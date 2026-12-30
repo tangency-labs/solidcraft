@@ -164,6 +164,11 @@ impl<'a> SheetPictures<'a> {
         }
         Ok(SheetPictures { images, views })
     }
+
+    /// The placement id, or a title block logo's file id, behind a picture's pixel source.
+    pub(crate) fn image_id(&self, source: u64) -> Option<u64> {
+        self.images.places.get(&source).map(|place| place.named)
+    }
 }
 
 impl Pictures for SheetPictures<'_> {
