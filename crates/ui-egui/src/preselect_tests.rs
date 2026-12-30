@@ -6006,12 +6006,12 @@ fn offset_surface_dialog_takes_a_distance_that_changes() {
 #[test]
 fn offset_surface_dialog_takes_a_round_edge_to_change_along() {
     let mut app = app_with(json!([
-        {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}},
-        {"command": "solid.fillet", "params": {"body": "Block", "edges": [[40, 0, 5]], "radius": 5}}
+        {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}},
+        {"command": "solid.fillet", "params": {"body": "Body1", "edges": [[40, 0, 5]], "radius": 5}}
     ]));
     let on_round = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
     let mut d = start(&mut app, vec![], "surface.offset");
-    d.inputs[0].items = vec![face(&app, Vec3::new(20.0, 0.0, 5.0))];
+    d.inputs[0].items = vec![face(&app, Vec3::new(17.5, 0.0, 5.0))];
     if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain }) = &mut d.kind {
         *distance = "2 mm".into();
         *chain = true;
@@ -6021,7 +6021,13 @@ fn offset_surface_dialog_takes_a_round_edge_to_change_along() {
     let mut active = 0;
     let accept = crate::selection::AXES | crate::selection::EDGES | crate::selection::SKETCH_LINES;
     crate::dialogs::set_object_accepting(&mut d.inputs, &mut active, "Direction", accept, true);
-    let round = edge(&app, Vec3::new(35.0 + on_round, 5.0 - on_round, 10.0));
+    let point = Vec3::new(35.0 + on_round, 5.0 - on_round, 10.0);
+    let round = {
+        let st = app.session.model.state();
+        let body = &st.body("Body1").unwrap().body;
+        let on = |i: &usize| solidcraft_engine::kernel::edge_distance(body, *i, point).unwrap().is_some_and(|d| d < 1e-6);
+        Sel::Edge { body: "Body1".into(), index: (0..body.edge_count()).find(on).unwrap(), point }
+    };
     d.inputs[1].items = vec![round.clone()];
     let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
     app.session.execute(&id, &p).unwrap();
