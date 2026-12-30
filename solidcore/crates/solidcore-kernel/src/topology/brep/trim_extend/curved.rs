@@ -1106,9 +1106,10 @@ fn cut_back(
         }
         Ok(best)
     };
-    let dropped = beside
-        .curve
-        .drop_point(k, &ivl, end, None, tol, None, SolverOperation::Minimize)?;
+    let dropped =
+        beside
+            .curve
+            .drop_point(k, &ivl, end, None, tol, None, SolverOperation::Minimize)?;
     let (point, t, on, added) = if dropped.success && dropped.distance <= tol {
         (end, Some(end_t), dropped.parameter, None)
     } else if let Some((p, t, on)) = first_on(moved)? {

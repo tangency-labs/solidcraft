@@ -74,8 +74,8 @@
 //!
 //! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
 //! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
-//! meets the moved edge, which on a plane also ends square to itself at a rounded corner, or on a
-//! neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
+//! meets the moved edge, which also ends on a neighbour at an inside corner, and on a plane square to
+//! itself at a rounded one; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the

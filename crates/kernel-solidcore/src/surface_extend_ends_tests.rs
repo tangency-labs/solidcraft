@@ -560,10 +560,11 @@ fn an_edge_at_an_inside_corner_up_to_a_plane_behind_or_through_it_is_refused() {
 
 /// #43244 on a curved sheet: the half round wall of radius 20 about Z, z 0…30, less its part x > 0,
 /// z > 12: 20 × π/2 × (30 + 12). Its edge z = 12 at the inside corner up to the plane z = 14, which also
-/// crosses the high part, is refused, and doesn't lose what lies over 14 there: the side beside the edge
-/// isn't found to meet the edge as moved. A right build adds 20 × π/2 × 2.
+/// crosses the high part, adds 20 × π/2 × 2 and loses nothing of what lies over 14 there: the edge ends
+/// on the side beside it, as on a flat sheet. By the distance 2 the same. Up to z = 32, past the top of
+/// that side, it is refused.
 #[test]
-fn an_edge_at_an_inside_corner_of_a_curved_sheet_is_refused_where_the_plane_crosses_the_rest() {
+fn an_edge_at_an_inside_corner_of_a_curved_sheet_extends_where_the_plane_crosses_the_rest() {
     let round = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 20.0, start: 0.0, sweep: PI }];
     let wall = crate::extrude_sheet(&Plane::XY, &[round], 0.0, 30.0).unwrap();
     let front = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
@@ -572,8 +573,10 @@ fn an_edge_at_an_inside_corner_of_a_curved_sheet_is_refused_where_the_plane_cros
     let (s, _) = crate::mutual_trim(&wall, &step, crate::TrimKeep::Side(low), crate::TrimKeep::Side(on_step), false).unwrap();
     assert_area(&s, 420.0 * PI);
     let at = [Vec3::new(-low.x, low.y, 12.0)];
-    let level = SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 14.0), ..Plane::XY });
-    assert_refused(extended(&s, &at, ExtendLimit::UpTo(&level)));
+    let level = |z: f64| SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY });
+    assert_area(&extended(&s, &at, ExtendLimit::UpTo(&level(14.0))).unwrap(), 440.0 * PI);
+    assert_area(&extended(&s, &at, ExtendLimit::Distance(2.0)).unwrap(), 440.0 * PI);
+    assert_refused(extended(&s, &at, ExtendLimit::UpTo(&level(32.0))));
 }
 
 /// #43244: two edges of the L (0, 0) (40, 0) (40, 10) (20, 10) (20, 25) (0, 25) at once, the foot's end x = 40
