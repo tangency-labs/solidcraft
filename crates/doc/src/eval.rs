@@ -12,6 +12,9 @@ mod parallel;
 mod placed_mesh;
 #[path = "placement_reuse.rs"]
 mod placement_reuse;
+#[path = "state_steps.rs"]
+mod state_steps;
+pub use state_steps::BodyStep;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
 
@@ -4192,50 +4195,50 @@ pub struct StepEvaluationLedger<'a> {
 }
 
 impl StepEvaluationLedger<'_> {
+    /// The live states, each with what to look at in it.
+    fn live(&self) -> Vec<(Arc<ModelState>, Arc<state_steps::Added>)> {
+        let mut states: Vec<Arc<ModelState>> = self.model.results.iter().map(|r| Arc::clone(&r.state)).collect();
+        states.push(self.model.state());
+        let steps = self.model.ledger_steps.of(states.iter(), &self.model.states_changing_in_place());
+        states.into_iter().zip(steps).collect()
+    }
+
     fn seed_live_ancestors(&mut self) {
         if self.ancestors_seeded {
             return;
         }
         self.ancestors_seeded = true;
-        let live_state = self.model.state();
-        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
+        let live = self.live();
+        let mut visited_states: std::collections::HashSet<usize> = live.iter().map(|(state, _)| Arc::as_ptr(state) as usize).collect();
+        let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
         let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
-        let mut visited_states = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
-        for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
-            if visited_states.insert(Arc::as_ptr(state) as usize) {
-                pending_states.push(Arc::clone(state));
+        let mut look = |ledger: &mut Self, body: &ModelBody, states: &mut Vec<Arc<ModelState>>, bodies: &mut Vec<Arc<ModelBody>>| {
+            if let Some(before) = body.names.origin_before() {
+                let ptr = Arc::as_ptr(before) as usize;
+                ledger.seen_states.insert(ptr);
+                if visited_states.insert(ptr) {
+                    states.push(Arc::clone(before));
+                }
+            }
+            if let Some(source) = body.names.copy_source()
+                && ledger.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
+            {
+                bodies.push(Arc::clone(source));
+            }
+        };
+        for (state, added) in &live {
+            for body in added.bodies(state) {
+                look(self, body, &mut pending_states, &mut pending_bodies);
             }
         }
         while !pending_states.is_empty() || !pending_bodies.is_empty() {
             while let Some(state) = pending_states.pop() {
                 for body in &state.bodies {
-                    if let Some(before) = body.names.origin_before() {
-                        let ptr = Arc::as_ptr(before) as usize;
-                        self.seen_states.insert(ptr);
-                        if visited_states.insert(ptr) {
-                            pending_states.push(Arc::clone(before));
-                        }
-                    }
-                    if let Some(source) = body.names.copy_source()
-                        && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
-                    {
-                        pending_bodies.push(Arc::clone(source));
-                    }
+                    look(self, body, &mut pending_states, &mut pending_bodies);
                 }
             }
             while let Some(body) = pending_bodies.pop() {
-                if let Some(before) = body.names.origin_before() {
-                    let ptr = Arc::as_ptr(before) as usize;
-                    self.seen_states.insert(ptr);
-                    if visited_states.insert(ptr) {
-                        pending_states.push(Arc::clone(before));
-                    }
-                }
-                if let Some(source) = body.names.copy_source()
-                    && self.seen_copy_bodies.insert(Arc::as_ptr(source) as usize)
-                {
-                    pending_bodies.push(Arc::clone(source));
-                }
+                look(self, &body, &mut pending_states, &mut pending_bodies);
             }
         }
     }
@@ -4245,59 +4248,41 @@ impl StepEvaluationLedger<'_> {
             return;
         }
         self.payloads_seeded = true;
-        let live_state = self.model.state();
-        let mut visited = std::collections::HashSet::with_capacity(self.model.results.len().saturating_add(1));
+        let live = self.live();
+        let mut visited: std::collections::HashSet<usize> = live.iter().map(|(state, _)| Arc::as_ptr(state) as usize).collect();
         let mut visited_bodies = std::collections::HashSet::new();
-        let mut pending_states: Vec<Arc<ModelState>> = Vec::with_capacity(self.model.results.len().saturating_add(1));
+        let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
         let mut pending_bodies: Vec<Arc<ModelBody>> = Vec::new();
-        for state in std::iter::once(&live_state).chain(self.model.results.iter().map(|r| &r.state)) {
-            if visited.insert(Arc::as_ptr(state) as usize) {
-                pending_states.push(Arc::clone(state));
+        let mut look = |ledger: &mut Self, b: &ModelBody, states: &mut Vec<Arc<ModelState>>, bodies: &mut Vec<Arc<ModelBody>>| {
+            let (ready, moved) = b.body.shape_keys();
+            ledger.seen_ready.extend(ready);
+            ledger.seen_moved.extend(moved);
+            if let Some(before) = b.names.origin_before()
+                && visited.insert(Arc::as_ptr(before) as usize)
+            {
+                states.push(Arc::clone(before));
             }
+            if let Some(source) = b.names.copy_source()
+                && visited_bodies.insert(Arc::as_ptr(source) as usize)
+            {
+                bodies.push(Arc::clone(source));
+            }
+        };
+        for (state, added) in &live {
+            for b in added.bodies(state) {
+                look(self, b, &mut pending_states, &mut pending_bodies);
+            }
+            self.seen_sketches.extend(added.sketches(state).map(|s| Arc::as_ptr(s) as usize));
         }
         while !pending_states.is_empty() || !pending_bodies.is_empty() {
             while let Some(state) = pending_states.pop() {
                 for b in &state.bodies {
-                    let (ready, moved) = b.body.shape_keys();
-                    if let Some(k) = ready {
-                        self.seen_ready.insert(k);
-                    }
-                    if let Some(k) = moved {
-                        self.seen_moved.insert(k);
-                    }
-                    if let Some(before) = b.names.origin_before()
-                        && visited.insert(Arc::as_ptr(before) as usize)
-                    {
-                        pending_states.push(Arc::clone(before));
-                    }
-                    if let Some(source) = b.names.copy_source()
-                        && visited_bodies.insert(Arc::as_ptr(source) as usize)
-                    {
-                        pending_bodies.push(Arc::clone(source));
-                    }
+                    look(self, b, &mut pending_states, &mut pending_bodies);
                 }
-                for s in &state.sketches {
-                    self.seen_sketches.insert(Arc::as_ptr(s) as usize);
-                }
+                self.seen_sketches.extend(state.sketches.iter().map(|s| Arc::as_ptr(s) as usize));
             }
             while let Some(b) = pending_bodies.pop() {
-                let (ready, moved) = b.body.shape_keys();
-                if let Some(k) = ready {
-                    self.seen_ready.insert(k);
-                }
-                if let Some(k) = moved {
-                    self.seen_moved.insert(k);
-                }
-                if let Some(before) = b.names.origin_before()
-                    && visited.insert(Arc::as_ptr(before) as usize)
-                {
-                    pending_states.push(Arc::clone(before));
-                }
-                if let Some(source) = b.names.copy_source()
-                    && visited_bodies.insert(Arc::as_ptr(source) as usize)
-                {
-                    pending_bodies.push(Arc::clone(source));
-                }
+                look(self, &b, &mut pending_states, &mut pending_bodies);
             }
         }
     }
@@ -5065,6 +5050,12 @@ impl EvalCache {
 }
 
 impl SolvedSketch {
+    /// The open path used to position a Rib's controls, in the same order as
+    /// its wall. A Web passes just one of its lines.
+    pub fn rib_path(&self, ids: &[String]) -> Result<Vec<Vec2>> {
+        more::chain_points(self, ids).or_else(|_| more::chain_points(self, &self.chain_order(ids)?))
+    }
+
     /// Its closed 3D loops as `sketch.inspect` lists them under `profiles_3d`: the planar ones
     /// ([`SolvedSketch::profiles_3d`]), then those that lie in no plane (#34059).
     pub fn closed_3d_loops(&self) -> solidcraft_sketch::ClosedLoops3D<'_> {
@@ -5759,6 +5750,10 @@ pub struct Model {
     /// What each feature changed of the bodies in the last evaluation's proof that it was
     /// placement-only, for the next one ([`placement_reuse::Owners`]).
     placement_diffs: placement_reuse::Diffs,
+    /// What each state adds to the one before it, for the next [`StepEvaluationLedger`].
+    ledger_steps: state_steps::Steps<state_steps::Added>,
+    /// What each feature did to the bodies, for the next [`Model::body_steps`].
+    body_steps: state_steps::Steps<BodyStep>,
     /// The parameter values the last `evaluate` read, when no driven dimension makes them differ
     /// from feature to feature: [`Model::refingerprint_shared`] fingerprints with them again
     /// instead of working every parameter out a second time for the same command.
@@ -16175,8 +16170,9 @@ impl CaptureStepper {
                                 }
                             }
                             match snap {
-                                crate::joints::Snap::Frame { .. } | crate::joints::Snap::Point { .. } => {}
-                                crate::joints::Snap::FaceCenter { .. }
+                                crate::joints::Snap::Frame { .. } | crate::joints::Snap::Point { slot_faces: None, .. } => {}
+                                crate::joints::Snap::Point { slot_faces: Some(_), .. }
+                                | crate::joints::Snap::FaceCenter { .. }
                                 | crate::joints::Snap::CircleCenter { .. }
                                 | crate::joints::Snap::Edge { .. }
                                 | crate::joints::Snap::BetweenFaces { .. } => {
@@ -22525,26 +22521,15 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
 
 /// A point on edge `edge` of a body for the kernel to find it by: `p`, unless it lies at an end
 /// of the edge (an upstream edit moved the edge along it), where the edges meeting there are as
-/// near: then the edge's middle.
+/// near: then the middle of the edge's own curve.
 fn off_the_ends(mb: &ModelBody, edge: usize, p: Vec3) -> Vec3 {
-    let m = mb.mesh();
-    let Some(e) = m.edges.get(edge) else { return p };
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| mb.body.vertex_point(v));
     let tight = (mb.body.size() * 2e-3).max(1e-3);
-    let (Some(a), Some(b)) = (e.first(), e.last()) else { return p };
-    if p.dist(*a) > tight && p.dist(*b) > tight {
+    let at_an_end = mb.body.topology().edge_vertices(edge).is_some_and(|ends| ends.into_iter().filter_map(vertex).any(|end| p.dist(end) <= tight));
+    if !at_an_end {
         return p;
     }
-    let total: f64 = e.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let mut acc = 0.0;
-    for w in e.windows(2) {
-        let l = w[0].dist(w[1]);
-        if acc + l >= total / 2.0 {
-            let t = if l > 0.0 { (total / 2.0 - acc) / l } else { 0.0 };
-            return w[0] + (w[1] - w[0]) * t;
-        }
-        acc += l;
-    }
-    p
+    kernel::edge_middle(&mb.body, edge).ok().flatten().unwrap_or(p)
 }
 
 /// The edges a tapered fillet tapered (a point on each, with its taper).
@@ -49010,6 +48995,37 @@ mod world_placement_cache_tests {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+
+    /// A pick at an end of an edge is taken to the middle of the edge's own curve (#42580). A box 40 by
+    /// 30 by 20 with the edge along x at y = 30, z = 20 rounded by r: the arc on its x = 40 face runs
+    /// round (30 - r, 20 - r), a quarter turn from the top to the back, so its middle is r / √2 along
+    /// both. A display mesh's middle is on a chord, inside the arc, wherever the arc has an odd number
+    /// of them. A pick clear of the ends stays where it is.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_pick_at_the_end_of_an_arc_goes_to_the_middle_of_the_arc() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        for r in 1..=12 {
+            let r = f64::from(r);
+            let round = kernel::fillet(&block, &[Vec3::new(20.0, 30.0, 20.0)], r).unwrap();
+            let mb = ModelBody::new("Block".into(), round, 1);
+            let ends = [Vec3::new(40.0, 30.0 - r, 20.0), Vec3::new(40.0, 30.0, 20.0 - r)];
+            let turn = |a: f64| Vec3::new(40.0, 30.0 - r + r * a.det_sin(), 20.0 - r + r * a.det_cos());
+            let on_arc = |e: &usize| {
+                let Some(v) = mb.body.topology().edge_vertices(*e) else { return false };
+                let at = v.map(|v| mb.body.vertex_point(v as usize).unwrap());
+                ends.iter().all(|end| at.iter().any(|p| p.dist(*end) < 1e-9))
+            };
+            let arcs: Vec<usize> = (0..mb.body.edge_count()).filter(on_arc).collect();
+            let &[arc] = arcs.as_slice() else { panic!("r {r}: {arcs:?}") };
+            let middle = turn(std::f64::consts::FRAC_PI_4);
+            for end in ends {
+                assert!(off_the_ends(&mb, arc, end).dist(middle) < 1e-9, "r {r}: {:?} is not {middle:?}", off_the_ends(&mb, arc, end));
+            }
+            let clear = turn(std::f64::consts::FRAC_PI_6);
+            assert_eq!(off_the_ends(&mb, arc, clear), clear, "r {r}");
+        }
+    }
 
     /// The top face of a box with one rounded top edge chains to the round and on to the side
     /// it rolls into; the other sides meet at sharp edges and stay out.
