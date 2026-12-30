@@ -291,6 +291,7 @@ fn render_over<const DRAW: bool>(
             let alpha = sm.alpha();
             let m = &sm.mesh;
             let body = sm.color.f();
+            let emissions = sm.emissions();
             // The hatch of its cut face: its own by part, else the cap's at 45 degrees.
             let (tint, turned) = match scene.part_hatch {
                 Some(colours) => (colours.get(sm.hatch.colour()).map_or(cap_tint, |c| c.f()), sm.hatch.turned()),
@@ -302,7 +303,7 @@ fn render_over<const DRAW: bool>(
             let inv_w: Vec<f64> = if world_positions { m.positions.iter().map(|p| 1.0 / vp.apply(*p)[3].max(1e-9)).collect() } else { Vec::new() };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let face = m.tri_face.get(ti).copied();
-                let emission = sm.emission(face);
+                let emission = emissions(face);
                 let base = sm.face_colors.iter().find(|(f, _, _)| Some(*f) == face).map_or(body, |(_, c, _)| c.f());
                 let wp = t.map(|k| m.positions.get(k as usize).copied().unwrap_or_default());
                 // Seen from inside: where a section cuts a solid body open, and the far side of

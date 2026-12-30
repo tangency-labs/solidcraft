@@ -3002,6 +3002,13 @@ impl SolveApp {
                     }
                 }
             }
+            // Looks a library cannot hold are left out of it: every way to export says which.
+            if id == "library.export" {
+                let left_out: Vec<_> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                if !left_out.is_empty() {
+                    self.set_localized_status(left_out.join("\n"), false);
+                }
+            }
             match id {
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),

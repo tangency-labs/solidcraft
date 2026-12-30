@@ -404,3 +404,20 @@ fn favorites_show_the_marked_library_and_local_looks() {
     h.app.run("appearance.favorite", json!({"look":plain,"favorite":false})).unwrap();
     assert_eq!(names(&mut h), ["PETG - Amber"]);
 }
+
+#[test]
+fn exporting_a_library_shows_which_glowing_looks_it_left_out() {
+    let mut h = Harness::new();
+    for (body, x, look) in [("One", 0, "Red lamp"), ("Two", 20, "Blue lamp")] {
+        h.app.run("solid.box", json!({"body_name":body,"length":10,"width":10,"height":10,"corner":[x,0,0]})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":[body],"name":look,"color":"#182c40","emissive":{"color":[255,40,10],"strength":2}})).unwrap();
+    }
+    let path = h.dir.join("lamps.json").to_string_lossy().into_owned();
+    let exported = h.app.run("library.export", json!({"path":path})).unwrap();
+    assert_eq!(exported["warnings"].as_array().map(Vec::len), Some(2));
+    let (shown, _, error) = h.app.status.clone().expect("the export says what it left out");
+    assert!(!error, "the library was written");
+    for look in ["Red lamp", "Blue lamp"] {
+        assert!(shown.contains(&format!("The appearance `{look}` was left out")), "{look}: {shown}");
+    }
+}

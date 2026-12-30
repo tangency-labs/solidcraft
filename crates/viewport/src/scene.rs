@@ -2,6 +2,7 @@
 //! the background, a section cut and a surface analysis. The GPU draws it with the viewport's
 //! pipelines (`solidcraft_viewport_gpu::capture`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cad_mesh::Mesh;
@@ -90,9 +91,17 @@ impl SceneMesh {
         }
     }
 
-    /// The face's own emission, or the body's when it has no look of its own.
+    /// The emission of each face, looked up by face: its own, or the body's when it has no look of
+    /// its own. Drawing asks this for every triangle, so the faces are indexed once per mesh.
+    pub fn emissions(&self) -> impl Fn(Option<u32>) -> [f32; 3] + use<> {
+        let own: HashMap<u32, [f32; 3]> = self.face_emissive.iter().copied().collect();
+        let body = self.emissive;
+        move |face| face.and_then(|f| own.get(&f).copied()).unwrap_or(body)
+    }
+
+    /// The emission of one face ([`SceneMesh::emissions`]).
     pub fn emission(&self, face: Option<u32>) -> [f32; 3] {
-        self.face_emissive.iter().find(|(f, _)| Some(*f) == face).map_or(self.emissive, |(_, e)| *e)
+        self.emissions()(face)
     }
 
     /// An open sheet in `color` (not [`SceneMesh::closed`]).

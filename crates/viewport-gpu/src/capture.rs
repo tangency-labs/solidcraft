@@ -766,8 +766,9 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
 fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>, [f32; 3])> {
     let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
     let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+    let emissions = m.emissions();
     let slot =
-        |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))), m.emission(face));
+        |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))), emissions(face));
     std::iter::once(slot(None, m.color, m.finish.as_ref()))
         .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
         .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
@@ -900,13 +901,14 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
         let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
+        let emissions = m.emissions();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let face = mesh.tri_face.get(ti).copied();
             let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
             let rgba = palette_colour(m, colour);
-            let emissive = m.emission(mesh.tri_face.get(ti).copied());
+            let emissive = emissions(face);
             let key = (rgba, finish.map(finish_key), emissive.map(f32::to_bits), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
