@@ -286,6 +286,17 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// The extension's sides were asked to run square to the edge (`neighbours: false`), which
+    /// is not built yet on this sheet (#32057), so the edges next to it were lengthened to meet
+    /// it, as designs saved before square sides were built still build.
+    SquareSidesNotBuilt {
+        /// Where square sides are not built yet: "on a curved surface", "on a sheet of several
+        /// faces", "for two picked edges that meet at a corner", "here (…)" with solidcore's
+        /// reason where a side would run over the sheet's own edges (a corner of more than 270°,
+        /// an extension into another part of the sheet), or "up to this target" where no length
+        /// up to it builds square.
+        why: String,
+    },
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip

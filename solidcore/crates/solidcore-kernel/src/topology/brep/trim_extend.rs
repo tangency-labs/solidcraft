@@ -12,9 +12,12 @@
 //! curve runs askew into its corner, it is carried on along its own end tangent by a straight
 //! edge too. Where a neighbour carried on does not meet the moved edge even so, the moved edge ends
 //! square to itself at a rounded corner, or on a neighbour that itself heads outward (module
-//! `ends`). Every other edge and every inner loop is kept. The face is built again on a
-//! copy of its plane (its domain widened to hold the new trim, its frame and orientation
-//! kept), and the result is checked valid.
+//! `ends`). With the sides square to the edge instead ([`extend_trim_square`]), the neighbours
+//! are kept as they are and a straight side runs from each end of the edge along its in-plane
+//! normal there to the moved edge's end (a neighbour already along it lengthened, or at an inner
+//! corner of 270° shortened). Every other edge and every inner loop is kept. The face
+//! is built again on a copy of its plane (its domain widened to hold the new trim, its frame and
+//! orientation kept), and the result is checked valid.
 //!
 //! A face on a curved surface grows its trim the same way, the plane's straight lines the
 //! surface's geodesics, the surface continued past its box where the new trim needs it
@@ -479,6 +482,46 @@ pub fn extend_trim(
     build_checked(k, g)
 }
 
+/// Face `f` of `b`, on a plane, with its edge `e` (on its outer loop) moved `distance` outward
+/// within the plane as [`extend_trim`] moves it, but with the extension's sides square to the
+/// edge: its neighbouring edges are kept as they are, and a straight side is added from each
+/// end of the edge along the edge's in-plane normal there to the moved edge's end (module
+/// docs). At an end where a straight neighbour already runs along that normal (a rectangle's
+/// side), the side is that neighbour lengthened, as [`extend_trim`] lengthens it: one edge, not
+/// two in line; at an inner corner of 270° the neighbour runs along the side and is shortened
+/// instead. A straight edge so grows by a rectangle of its length by `distance`; a curved one by
+/// the band between it and its offset. `b` is unchanged.
+///
+/// The [`TrimExtension`]'s `edges` pair each old edge with its new one (the picked edge's is
+/// the moved edge, each neighbour's itself or itself lengthened); `added` holds the sides added,
+/// none, one or two.
+///
+/// # Errors
+///
+/// As [`extend_trim`]; a neighbour never needs to meet the moved edge. At an inner corner of
+/// exactly 270° a straight neighbour longer than `distance` runs along the side, so it is
+/// shortened to end where the moved edge does, and no side is added there. `Unsupported` for a
+/// neighbour at a corner of more than 270° (one that leans back over the edge, at any distance);
+/// `ExtendRefused` ([`ExtendRefusal::CrossesOutline`], naming no distance) for one at 270° that
+/// `distance` uses up and for an extension whose new edges cross the face's other edges (one
+/// that runs into another part of the sheet): a shorter distance may build.
+pub fn extend_trim_square(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+) -> Result<TrimExtension> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a distance not finite and positive",
+        ));
+    }
+    let g = grown(k, b, f, e, Move::Square(distance))?;
+    build_checked(k, g)
+}
+
 /// Build the grown trim once, retaining the correspondence of the old edges.
 fn build_checked(k: &mut Kernel, g: Grown) -> Result<TrimExtension> {
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
@@ -647,6 +690,9 @@ pub(crate) enum Move {
     /// Outward, parallel, to pass through this point, which one of its carried neighbours must
     /// meet it at.
     Through(Point3),
+    /// Outward by this distance, the sides square to the edge: the neighbours kept, a straight
+    /// side added from each end of the edge to the moved edge's end ([`extend_trim_square`]).
+    Square(f64),
 }
 
 /// A face's trim grown ([`grown`]), not yet built: the plane widened to hold it, its loops'
@@ -759,7 +805,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
     let n = outer.len();
     let straight = is_straight(&picked.curve, tol)?;
     let distance = match how {
-        Move::By(d) => d,
+        Move::By(d) | Move::Square(d) => d,
         Move::Through(p) => {
             if !straight || n < 3 {
                 return Err(unsupported(
@@ -828,54 +874,88 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         let after_ray = (v1, -after.direction(k, false)?, reach);
         // the moved edge far enough along to meet the neighbours: a line extended both ways;
         // a curve as its offset over its own interval, then carried on along its end tangents
-        let run = match &moved {
-            None => {
-                // the line `distance` out along the in-plane normal to the right of the run
-                let (u, out) = outward(v0, v1, normal)?;
-                let (p, q) = (v0 + out * distance, v1 + out * distance);
-                let line = Curve::from(create_line_segment(p - u * reach, q + u * reach)?);
-                Use {
-                    edge: picked.edge,
-                    interval: line.natural_interval(),
-                    curve: line,
-                    same: true,
+        // with the sides square to the edge, the moved edge's own ends instead: a straight
+        // edge's ends moved along its in-plane normal; a curve's offset at its ends, each along
+        // the edge's normal there (the neighbours are kept, not met)
+        let square = matches!(how, Move::Square(_));
+        let at_end = |point: Point3, t: f64| Meeting {
+            point,
+            t,
+            carried_from: None,
+        };
+        let (first, second) = if square {
+            match &moved {
+                None => {
+                    let (_, out) = outward(v0, v1, normal)?;
+                    (
+                        at_end(v0 + out * distance, 0.0),
+                        at_end(v1 + out * distance, 0.0),
+                    )
+                }
+                Some(moved) => {
+                    let iv = moved.natural_interval();
+                    let (ta, tz) = if picked.same {
+                        (iv.min(), iv.max())
+                    } else {
+                        (iv.max(), iv.min())
+                    };
+                    (
+                        at_end(moved.evaluate_point(k, ta)?, ta),
+                        at_end(moved.evaluate_point(k, tz)?, tz),
+                    )
                 }
             }
-            Some(moved) => Use {
-                edge: picked.edge,
-                curve: moved.copy(k)?,
-                same: picked.same,
-                interval: moved.natural_interval(),
-            },
-        };
-        let run = Moved { run, straight };
-        let meets = |ray, at_end| match meet(k, ray, &run, at_end, tol) {
-            Ok(met) => Ok(met),
-            Err(e) => Err(ends::not_offset(k, &picked, normal, distance, tol, e)?),
-        };
-        let met = [meets(before_ray, false)?, meets(after_ray, true)?];
-        // a curved moved edge met the wrong way round: the neighbours have crossed before it
-        let crossed = matches!(&met, [Some(first), Some(second)]
-            if !straight && (second.t > first.t) != picked.same);
-        let (first, second) = match met {
-            [Some(first), Some(second)] if !crossed => (first, second),
-            // moved through a point, the neighbours are carried, and so is the one neighbour of a
-            // loop of two edges, at both its ends
-            _ if matches!(how, Move::Through(_)) || n == 2 => return Err(never()),
-            [first, second] => {
-                let asked = ends::Asked {
-                    picked: &picked,
-                    round: &round,
-                    moved: &run,
-                    met: [first, second].map(|met| met.is_some() && !crossed),
-                    normal,
-                    distance,
-                    size,
-                    tol,
-                };
-                let outline = ends::outline(k, &asked)?;
-                return widened(k, surface, plane, loops, outline, distance, tol);
-            }
+        } else {
+            let run = match &moved {
+                None => {
+                    // the line `distance` out along the in-plane normal to the right of the run
+                    let (u, out) = outward(v0, v1, normal)?;
+                    let (p, q) = (v0 + out * distance, v1 + out * distance);
+                    let line = Curve::from(create_line_segment(p - u * reach, q + u * reach)?);
+                    Use {
+                        edge: picked.edge,
+                        interval: line.natural_interval(),
+                        curve: line,
+                        same: true,
+                    }
+                }
+                Some(moved) => Use {
+                    edge: picked.edge,
+                    curve: moved.copy(k)?,
+                    same: picked.same,
+                    interval: moved.natural_interval(),
+                },
+            };
+            let run = Moved { run, straight };
+            let meets = |ray, at_end| match meet(k, ray, &run, at_end, tol) {
+                Ok(met) => Ok(met),
+                Err(e) => Err(ends::not_offset(k, &picked, normal, distance, tol, e)?),
+            };
+            let met = [meets(before_ray, false)?, meets(after_ray, true)?];
+            // a curved moved edge met the wrong way round: the neighbours have crossed before it
+            let crossed = matches!(&met, [Some(first), Some(second)]
+                if !straight && (second.t > first.t) != picked.same);
+            let (first, second) = match met {
+                [Some(first), Some(second)] if !crossed => (first, second),
+                // moved through a point, the neighbours are carried, and so is the one neighbour of a
+                // loop of two edges, at both its ends
+                _ if matches!(how, Move::Through(_)) || n == 2 => return Err(never()),
+                [first, second] => {
+                    let asked = ends::Asked {
+                        picked: &picked,
+                        round: &round,
+                        moved: &run,
+                        met: [first, second].map(|met| met.is_some() && !crossed),
+                        normal,
+                        distance,
+                        size,
+                        tol,
+                    };
+                    let outline = ends::outline(k, &asked)?;
+                    return widened(k, surface, plane, loops, outline, distance, tol);
+                }
+            };
+            (first, second)
         };
         let (w0, t0, w1, t1) = (first.point, first.t, second.point, second.t);
         // a straight moved edge still runs the way the picked one did, its new ends in order
@@ -898,10 +978,63 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         corners.push(w0);
         corners.push(w1);
         // the curves from the edge after the picked one round to the edge before it, then the
-        // edge before carried, the moved edge, the edge after carried
-        let carried_before = is_straight(&before.curve, tol)?;
-        let carried_after = is_straight(&after.curve, tol)?;
+        // edge before carried, the moved edge, the edge after carried; with the sides square to
+        // the edge, a straight neighbour already running square to it at that end (its line
+        // through the moved end, within the tolerance: a rectangle's side) is carried as before,
+        // so it stays one edge, and any other is kept, a side added from the edge's end
+        let runs_to = |end: Point3, moved_end: Point3, along: Vec3| {
+            let out = moved_end - end;
+            out.cross(along).length() <= tol && out.dot(along) > 0.0
+        };
         let last = round.len().saturating_sub(1);
+        // with the sides square to the edge, a neighbour that leaves the edge's end heading out
+        // (`leave`, the way it runs away from the end) and back over the edge (`inward`, along
+        // the edge from that end) would lie under the extension. At an inner corner of 270° a
+        // straight one longer than the distance runs along the side, so it ends where the moved
+        // edge does instead, shortened, as [`extend_trim`] ends it there; one the distance uses up
+        // is too far, and one at a corner of more than 270° is refused. One that heads out leaning
+        // away from the edge keeps clear of the side, which is added beside it.
+        let over = |end: Point3, moved_end: Point3, leave: Vec3, inward: Vec3| {
+            (moved_end - end).dot(leave) > tol
+                && (runs_to(end, moved_end, leave) || leave.dot(inward) > 0.0)
+        };
+        let shortened =
+            |u: &Use, end: Point3, far: Point3, moved_end: Point3, leave: Vec3| -> Result<bool> {
+                Ok(last > 0
+                    && is_straight(&u.curve, tol)?
+                    && runs_to(end, moved_end, leave)
+                    && (far - end).length() > (moved_end - end).length() + tol)
+            };
+        let (leave0, leave1) = (-before.direction(k, true)?, after.direction(k, false)?);
+        let (short0, short1) = if square {
+            let (in0, in1) = (picked.direction(k, false)?, -picked.direction(k, true)?);
+            let short0 = shortened(&before, v0, before.start(k)?, w0, leave0)?;
+            let short1 = shortened(&after, v1, after.end(k)?, w1, leave1)?;
+            // a straight neighbour along the side, at 270°, that the distance uses up: a shorter
+            // distance builds, so it is refused as too far (a search for a length shortens it)
+            let used_up = |u: &Use, end: Point3, moved_end: Point3, leave: Vec3| -> Result<bool> {
+                Ok(last > 0 && is_straight(&u.curve, tol)? && runs_to(end, moved_end, leave))
+            };
+            let over0 = over(v0, w0, leave0, in0) && !short0;
+            let over1 = over(v1, w1, leave1, in1) && !short1;
+            if (over0 && !used_up(&before, v0, w0, leave0)?)
+                || (over1 && !used_up(&after, v1, w1, leave1)?)
+            {
+                return Err(unsupported(
+                    "a neighbour at a corner of more than 270° that the side square to the edge would run over",
+                ));
+            }
+            if over0 || over1 {
+                return Err(too_far(ExtendRefusal::CrossesOutline));
+            }
+            (short0, short1)
+        } else {
+            (false, false)
+        };
+        let carried_before = is_straight(&before.curve, tol)?
+            && (!square || short0 || runs_to(v0, w0, before.direction(k, true)?));
+        let carried_after = is_straight(&after.curve, tol)?
+            && (!square || short1 || runs_to(v1, w1, -after.direction(k, false)?));
         if last == 0 && !carried_before {
             // the one other edge, kept below as the edge after, carried at its far end too
             new_outer.push(segment(v0, w0)?);
@@ -965,6 +1098,32 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                 curve: after.curve.copy(k)?,
                 orientation: after.orientation(),
             });
+        }
+        // with the sides square to the edge, the new and changed curves (the sides, the moved
+        // edge, a neighbour lengthened or shortened) must not cross the rest of the outline: an
+        // extension that runs into another part of the sheet (the far wall of a slot) passes the
+        // face check, so it is refused here ([`ends::crosses`])
+        if square {
+            let changed = |c: &NewCurve| {
+                c.from.is_none_or(|from| {
+                    from == e
+                        || (carried_before && from == before.edge)
+                        || (carried_after && from == after.edge)
+                })
+            };
+            let marked: Vec<(NewCurve, bool)> = new_outer
+                .into_iter()
+                .map(|c| {
+                    let new = changed(&c);
+                    (c, new)
+                })
+                .collect();
+            // (a shorter distance may keep clear: refused as too far, as [`extend_trim`] refuses
+            // a grown outline that crosses itself)
+            if ends::crosses(k, &marked, tol)? {
+                return Err(too_far(ExtendRefusal::CrossesOutline));
+            }
+            new_outer = marked.into_iter().map(|(c, _)| c).collect();
         }
     }
 
@@ -1322,6 +1481,390 @@ mod tests {
         xs.sort_by(f64::total_cmp);
         assert!((xs[0] - (2.0 + 5.0 / 3.0)).abs() < 1e-9, "{xs:?}");
         assert!((xs[1] - 4.5).abs() < 1e-9, "{xs:?}");
+    }
+
+    /// SolidCraft #32057, the sides square to the edge: the same trapezoid (0, 0)-(10, 0)-(7, 6)-
+    /// (2, 6), its top (7, 6)-(2, 6) moved up 5 with its leaning sides kept, a side added from
+    /// each end straight up to y = 11. The new top runs the old one's length, from x = 2 to 7
+    /// (not from 2 + 5/3 to 4.5, as carried), so the box is [0, 0]-[10, 11]; four old edges
+    /// each have their new one and two sides are added: six edges.
+    #[test]
+    fn a_trapezoid_s_top_grows_with_sides_square_to_it() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [7.0, 6.0]),
+                line([7.0, 6.0], [2.0, 6.0]),
+                line([2.0, 6.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [7.0, 6.0], [2.0, 6.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 10.0, 11.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 4);
+        assert_eq!(out.added.len(), 2);
+        let top = out
+            .edges
+            .iter()
+            .find(|(old, _)| *old == e)
+            .map(|(_, new)| *new)
+            .expect("the moved edge");
+        let [a, z] = out.brep.edge(top).expect("edge").vertices;
+        let (pa, pz) = (
+            out.brep.vertex(a).expect("vertex").point,
+            out.brep.vertex(z).expect("vertex").point,
+        );
+        let mut xs = [pa.x, pz.x];
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            (xs[0] - 2.0).abs() < 1e-9 && (xs[1] - 7.0).abs() < 1e-9,
+            "{xs:?}"
+        );
+        assert!((pa.y - 11.0).abs() < 1e-9 && (pz.y - 11.0).abs() < 1e-9);
+        // each side runs straight up from an old corner: x fixed, y from 6 to 11
+        for side in &out.added {
+            let [a, z] = out.brep.edge(*side).expect("edge").vertices;
+            let (pa, pz) = (
+                out.brep.vertex(a).expect("vertex").point,
+                out.brep.vertex(z).expect("vertex").point,
+            );
+            assert!((pa.x - pz.x).abs() < 1e-9, "{pa:?} {pz:?}");
+            let mut ys = [pa.y, pz.y];
+            ys.sort_by(f64::total_cmp);
+            assert!(
+                (ys[0] - 6.0).abs() < 1e-9 && (ys[1] - 11.0).abs() < 1e-9,
+                "{ys:?}"
+            );
+        }
+    }
+
+    /// On the 9 by 8 rectangle the sides square to an edge are its neighbours lengthened: the
+    /// same box as [`a_rectangle_grows_on_the_side_of_its_edge`], [0, 0]-[9, 13] for the top,
+    /// and the same four edges, each side one edge (none added in line with it).
+    #[test]
+    fn a_rectangle_grows_the_same_with_sides_square_to_its_edge() {
+        let mut k = Kernel::default();
+        let b = create_plane(&mut k, Point3::new(0.0, 0.0, 0.0), 9.0, 8.0).expect("plane");
+        let f = *b.face_list().first().expect("face");
+        let e = edge_between(&b, [9.0, 8.0], [0.0, 8.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 9.0, 13.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 4);
+        assert!(out.added.is_empty());
+        assert_eq!(out.brep.edge_list().len(), 4);
+    }
+
+    /// Each end on its own: the right trapezoid (0, 0)-(10, 0)-(10, 6)-(2, 6), its top moved up
+    /// 5 with the sides square to it. At (10, 6) the side x = 10 already runs square to the top:
+    /// it is lengthened to (10, 11). At (2, 6) the leaning side is kept and a side added up to
+    /// (2, 11). Four old edges and one added, five edges; the box is [0, 0]-[10, 11].
+    #[test]
+    fn only_a_neighbour_not_square_to_the_edge_gets_a_side() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [10.0, 6.0]),
+                line([10.0, 6.0], [2.0, 6.0]),
+                line([2.0, 6.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [10.0, 6.0], [2.0, 6.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 10.0, 11.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 4);
+        assert_eq!(out.added.len(), 1);
+        assert_eq!(out.brep.edge_list().len(), 5);
+        let right = edge_between(&b, [10.0, 0.0], [10.0, 6.0]);
+        let long = out
+            .edges
+            .iter()
+            .find(|(old, _)| *old == right)
+            .map(|(_, new)| *new)
+            .expect("the right side");
+        let [a, z] = out.brep.edge(long).expect("edge").vertices;
+        let mut ys = [
+            out.brep.vertex(a).expect("vertex").point.y,
+            out.brep.vertex(z).expect("vertex").point.y,
+        ];
+        ys.sort_by(f64::total_cmp);
+        assert!(
+            (ys[0]).abs() < 1e-9 && (ys[1] - 11.0).abs() < 1e-9,
+            "{ys:?}"
+        );
+    }
+
+    /// The arched sheet below, its half circle of radius 5 about (5, 5) moved to radius 10 with
+    /// the sides square to it: at its ends (10, 5) and (0, 5) the arc's normal is along x, so
+    /// the sides run out to (15, 5) and (-5, 5), the moved arc's ends. The vertices (0, 0),
+    /// (10, 0), (10, 5), (15, 5), (-5, 5), (0, 5) span [-5, 0]-[15, 5] ([`bounds`] is the
+    /// vertices' box: the arc's top, (5, 15), is no vertex).
+    #[test]
+    fn an_arc_grows_with_sides_along_its_normal() {
+        let mut k = Kernel::default();
+        let arc =
+            Curve::from(create_arc(Point3::new(5.0, 5.0, 0.0), 5.0, 0.0, 180.0).expect("arc"));
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [10.0, 5.0]),
+                arc,
+                line([0.0, 5.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [10.0, 5.0], [0.0, 5.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [-5.0, 0.0, 15.0, 5.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.added.len(), 2);
+        let arc = out
+            .edges
+            .iter()
+            .find(|(old, _)| *old == e)
+            .map(|(_, new)| *new)
+            .expect("the moved edge");
+        let [a, z] = out.brep.edge(arc).expect("edge").vertices;
+        let mut xs = [
+            out.brep.vertex(a).expect("vertex").point.x,
+            out.brep.vertex(z).expect("vertex").point.x,
+        ];
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            (xs[0] + 5.0).abs() < 1e-9 && (xs[1] - 15.0).abs() < 1e-9,
+            "{xs:?}"
+        );
+    }
+
+    /// An L (0, 0)-(10, 0)-(10, 4)-(4, 4)-(4, 10)-(0, 10): its inner corner at (4, 4) is 270°.
+    /// The ends of the new edge that `old` became in `out`, sorted by y then x.
+    fn new_ends(out: &TrimExtension, old: EdgeId) -> [[f64; 2]; 2] {
+        let new = out
+            .edges
+            .iter()
+            .find(|(o, _)| *o == old)
+            .map(|(_, n)| *n)
+            .expect("the edge in the result");
+        let [a, z] = out.brep.edge(new).expect("edge").vertices;
+        let at = |v| {
+            let p = out.brep.vertex(v).expect("vertex").point;
+            [p.x, p.y]
+        };
+        let mut ends = [at(a), at(z)];
+        ends.sort_by(|p, q| p[1].total_cmp(&q[1]).then(p[0].total_cmp(&q[0])));
+        ends
+    }
+
+    fn near_points(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> bool {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .all(|(p, q)| (p - q).abs() < 1e-9)
+    }
+
+    /// SolidCraft #32057, an inner corner of 270°: the L (0, 0)-(10, 0)-(10, 4)-(4, 4)-(4, 10)-
+    /// (0, 10), its edge (10, 4)-(4, 4) moved up 5 with the sides square to it. At (10, 4) the side
+    /// x = 10 runs square to it and is lengthened to (10, 9); at (4, 4) the next edge (4, 4)-(4, 10)
+    /// runs along the side, 6 long, more than 5, so it is shortened to (4, 9)-(4, 10) and no side
+    /// is added. Six edges as before, none added; the box stays [0, 0]-[10, 10] (the area grows
+    /// from 64 by 6 x 5 to 94).
+    #[test]
+    fn an_inner_corner_s_next_edge_is_shortened() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [10.0, 4.0]),
+                line([10.0, 4.0], [4.0, 4.0]),
+                line([4.0, 4.0], [4.0, 10.0]),
+                line([4.0, 10.0], [0.0, 10.0]),
+                line([0.0, 10.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [10.0, 4.0], [4.0, 4.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 10.0, 10.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.edges.len(), 6);
+        assert!(out.added.is_empty());
+        assert_eq!(out.brep.edge_list().len(), 6);
+        let moved = new_ends(&out, e);
+        assert!(near_points(moved, [[4.0, 9.0], [10.0, 9.0]]), "{moved:?}");
+        let next = new_ends(&out, edge_between(&b, [4.0, 4.0], [4.0, 10.0]));
+        assert!(near_points(next, [[4.0, 9.0], [4.0, 10.0]]), "{next:?}");
+        let right = new_ends(&out, edge_between(&b, [10.0, 0.0], [10.0, 4.0]));
+        assert!(near_points(right, [[10.0, 0.0], [10.0, 9.0]]), "{right:?}");
+    }
+
+    /// SolidCraft #32057, both ends at 270°: the slot's floor (20, 10)-(10, 10) of the sheet
+    /// (0, 0)-(30, 0)-(30, 20)-(20, 20)-(20, 10)-(10, 10)-(10, 20)-(0, 20) moved up 5 with the
+    /// sides square to it. Both walls, 10 long, run along the sides and are shortened, to
+    /// (20, 15)-(20, 20) and (10, 15)-(10, 20); the floor moves to y = 15. Eight edges, none added
+    /// (the area grows from 500 by 10 x 5 to 550).
+    #[test]
+    fn a_slot_s_walls_are_shortened() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [30.0, 0.0]),
+                line([30.0, 0.0], [30.0, 20.0]),
+                line([30.0, 20.0], [20.0, 20.0]),
+                line([20.0, 20.0], [20.0, 10.0]),
+                line([20.0, 10.0], [10.0, 10.0]),
+                line([10.0, 10.0], [10.0, 20.0]),
+                line([10.0, 20.0], [0.0, 20.0]),
+                line([0.0, 20.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [20.0, 10.0], [10.0, 10.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 5.0).expect("extended");
+        assert_eq!(out.edges.len(), 8);
+        assert!(out.added.is_empty());
+        assert_eq!(out.brep.edge_list().len(), 8);
+        let floor = new_ends(&out, e);
+        assert!(
+            near_points(floor, [[10.0, 15.0], [20.0, 15.0]]),
+            "{floor:?}"
+        );
+        let right = new_ends(&out, edge_between(&b, [20.0, 20.0], [20.0, 10.0]));
+        assert!(
+            near_points(right, [[20.0, 15.0], [20.0, 20.0]]),
+            "{right:?}"
+        );
+        let left = new_ends(&out, edge_between(&b, [10.0, 10.0], [10.0, 20.0]));
+        assert!(near_points(left, [[10.0, 15.0], [10.0, 20.0]]), "{left:?}");
+    }
+
+    /// SolidCraft #32057: the L of [`an_inner_corner_s_next_edge_is_shortened`] moved up 6, then 7:
+    /// the next edge (4, 4)-(4, 10) is 6 long, so the distance uses it up (6) or runs past its far
+    /// end (7), onto the edge (4, 10)-(0, 10). Refused as too far, naming no distance: a shorter
+    /// one builds.
+    #[test]
+    fn an_inner_corner_s_next_edge_used_up_is_refused() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [10.0, 0.0]),
+                line([10.0, 0.0], [10.0, 4.0]),
+                line([10.0, 4.0], [4.0, 4.0]),
+                line([4.0, 4.0], [4.0, 10.0]),
+                line([4.0, 10.0], [0.0, 10.0]),
+                line([0.0, 10.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [10.0, 4.0], [4.0, 4.0]);
+        for d in [6.0, 7.0] {
+            assert!(
+                matches!(
+                    extend_trim_square(&mut k, &b, f, e, d),
+                    Err(SolidError::ExtendRefused {
+                        refusal: ExtendRefusal::CrossesOutline,
+                        distance: None,
+                        ..
+                    })
+                ),
+                "{d}"
+            );
+        }
+    }
+
+    /// SolidCraft #32057, a corner of more than 270°: the sheet (0, 0)-(100, 0)-(100, 40)-
+    /// (50, 40)-(56, 80)-(0, 80), its edge (100, 40)-(50, 40) moved up 20 with the sides square to
+    /// it. The next edge leaves (50, 40) towards (56, 80), up and back over the edge: at y = 60
+    /// it is at x = 53, so the moved edge from (50, 60) to (100, 60) would cross it and the side
+    /// up from (50, 40) would lie inside the sheet. Refused, not built crossing itself.
+    #[test]
+    fn a_neighbour_leaning_over_the_edge_is_refused() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [100.0, 0.0]),
+                line([100.0, 0.0], [100.0, 40.0]),
+                line([100.0, 40.0], [50.0, 40.0]),
+                line([50.0, 40.0], [56.0, 80.0]),
+                line([56.0, 80.0], [0.0, 80.0]),
+                line([0.0, 80.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [100.0, 40.0], [50.0, 40.0]);
+        assert!(matches!(
+            extend_trim_square(&mut k, &b, f, e, 20.0),
+            Err(SolidError::Unsupported { .. })
+        ));
+    }
+
+    /// SolidCraft #32057, an extension that runs into another part of the sheet: the hook
+    /// (0, 0)-(40, 0)-(40, 30)-(14, 30)-(14, 26)-(36, 26)-(30, 10)-(10, 10)-(4, 26)-(0, 26), its
+    /// floor (30, 10)-(10, 10) moved up with the sides square to it. Both walls lean away from the
+    /// floor, so sides are added up from (30, 10) and (10, 10). By 10 the floor ends at y = 20,
+    /// below the lip y = 26 (the walls there at x = 30 + 6 x 10 / 16 = 33.75 and 10 - 3.75 =
+    /// 6.25, clear of the sides): built, twelve edges, two of them added, the box unchanged. By 18 the
+    /// side x = 30 runs up to y = 28 across the lip's underside (14, 26)-(36, 26): refused as too
+    /// far (a shorter distance builds).
+    #[test]
+    fn an_extension_into_another_part_of_the_sheet_is_refused() {
+        let mut k = Kernel::default();
+        let (b, f) = planar(
+            &mut k,
+            &[
+                line([0.0, 0.0], [40.0, 0.0]),
+                line([40.0, 0.0], [40.0, 30.0]),
+                line([40.0, 30.0], [14.0, 30.0]),
+                line([14.0, 30.0], [14.0, 26.0]),
+                line([14.0, 26.0], [36.0, 26.0]),
+                line([36.0, 26.0], [30.0, 10.0]),
+                line([30.0, 10.0], [10.0, 10.0]),
+                line([10.0, 10.0], [4.0, 26.0]),
+                line([4.0, 26.0], [0.0, 26.0]),
+                line([0.0, 26.0], [0.0, 0.0]),
+            ],
+        );
+        let e = edge_between(&b, [30.0, 10.0], [10.0, 10.0]);
+        let out = extend_trim_square(&mut k, &b, f, e, 10.0).expect("extended");
+        assert!(
+            near(bounds(&out.brep), [0.0, 0.0, 40.0, 30.0]),
+            "{:?}",
+            bounds(&out.brep)
+        );
+        assert_eq!(out.added.len(), 2);
+        assert_eq!(out.brep.edge_list().len(), 12);
+        let floor = new_ends(&out, e);
+        assert!(
+            near_points(floor, [[10.0, 20.0], [30.0, 20.0]]),
+            "{floor:?}"
+        );
+        assert!(matches!(
+            extend_trim_square(&mut k, &b, f, e, 18.0),
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::CrossesOutline,
+                ..
+            })
+        ));
     }
 
     /// The arched sheet (a line and a half circle of radius 5 about (5, 5)): its arc moves to
