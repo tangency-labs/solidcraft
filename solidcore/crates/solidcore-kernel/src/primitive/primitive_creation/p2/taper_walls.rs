@@ -3874,8 +3874,10 @@ pub(super) fn curvature_keeping_walls(
     let d = n;
     let n = profile_plane(&walls, d, tol)?;
     if input.no_gaps {
-        for (i, b) in walls.iter().enumerate() {
-            let a = at_ref(&walls, (i + walls.len() - 1) % walls.len())?;
+        // each wall `b` with the wall `a` before it, the last one before the first
+        let mut before = walls.last();
+        for b in &walls {
+            let Some(a) = before.replace(b) else { break };
             let turn = n.ccw_angle_between(tangent_at(a, b.start)?, tangent_at(b, b.start)?)?;
             if turn.abs() > EFF_ZERO_SQRT && side * turn < 0.0 {
                 return Ok(refuse(TaperCornerRefusal::NotExact, b.start));
