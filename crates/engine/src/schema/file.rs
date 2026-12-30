@@ -756,8 +756,8 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf, scad
-    /// (the design's steps as OpenSCAD code, docs/openscad.md) or json, or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, fbx, urdf, mjcf, sdf,
+    /// scad (the design's steps as OpenSCAD code, docs/openscad.md) or json, or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
     #[serde(default)]
@@ -780,8 +780,8 @@ pub struct ExportParams {
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
     pub visible_only: Option<bool>,
-    /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
-    /// SDF). Default: standard.
+    /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, FBX, URDF
+    /// and SDF). Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
     /// Instead of `quality`, for the same formats: one chord tolerance for every body, in mm,
@@ -838,6 +838,18 @@ pub struct ExportParams {
     /// SolidCraft 0.40 did). Default: true. Not read for the other formats.
     #[serde(default)]
     pub hierarchy: Option<bool>,
+    /// FBX only: the program the file is for, `blender` (4.5 LTS) or `unity` (2022.3). It gets the
+    /// program's axes, metres, and the FBX version it reads best: 7.4 for Blender, 7.7 (FBX 2020)
+    /// for Unity. Default: neither, which is FBX 7.4 with Y up. Not read for the other formats.
+    #[serde(default)]
+    pub fbx_preset: Option<FbxPresetParam>,
+    /// FBX with `fbx_preset` only: true writes a custom FBX, which the program reads all of with
+    /// its default import settings: metallic, roughness, opacity and refraction, names it takes as
+    /// they are, hidden bodies hidden, body folders as objects, the curves of the shown sketches
+    /// as thin tubes, and canvases and decals as textured sheets. `warnings` lists what an FBX
+    /// file can't hold. Default: false.
+    #[serde(default)]
+    pub fbx_custom: Option<bool>,
     /// STEP assembly only: true, the default, keeps the `:1`, `:2`, ... occurrence index suffix on
     /// exported occurrence names; false strips the trailing `:n` suffix to preserve clean base
     /// names (#31153). Not read for the other formats.
@@ -1162,6 +1174,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             curved_faces: None,
             face_ids: None,
             hierarchy: None,
+            fbx_preset: None,
+            fbx_custom: None,
             instance_suffix: None,
             solids: None,
             physics: None,
@@ -1411,6 +1425,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(refuse("`hierarchy` must be true or false")),
         };
+        let (preset, custom) = fbx_options(m.get("fbx_preset"), m.get("fbx_custom"), format).map_err(refuse::<D::Error>)?;
+        (out.fbx_preset, out.fbx_custom) = (preset, custom.then_some(true));
         out.instance_suffix = match m.get("instance_suffix") {
             _ if !format.takes("instance_suffix") => None,
             None | Some(Value::Null) => None,
@@ -1418,6 +1434,37 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`instance_suffix` must be true or false")),
         };
         Ok(out)
+    }
+}
+
+/// The program an FBX file is written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FbxPresetParam {
+    Blender,
+    Unity,
+}
+
+/// `fbx_preset` and `fbx_custom` as `file.export` reads them: none and false for a format that takes
+/// neither.
+///
+/// # Errors
+/// Another program than the two, a custom file for none, or `fbx_custom` that is no bool.
+pub fn fbx_options(preset: Option<&Value>, custom: Option<&Value>, format: Format) -> Result<(Option<FbxPresetParam>, bool), String> {
+    let read = format.takes("fbx_preset");
+    let preset = match preset.filter(|v| read && !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some("blender") => Some(FbxPresetParam::Blender),
+            Some("unity") => Some(FbxPresetParam::Unity),
+            _ => return Err(format!("`fbx_preset` must be blender or unity, not {v}")),
+        },
+    };
+    match custom.filter(|_| read) {
+        None | Some(Value::Null | Value::Bool(false)) => Ok((preset, false)),
+        Some(Value::Bool(true)) if preset.is_some() => Ok((preset, true)),
+        Some(Value::Bool(true)) => Err("`fbx_custom` needs `fbx_preset`: blender or unity".into()),
+        Some(_) => Err("`fbx_custom` must be true or false".into()),
     }
 }
 

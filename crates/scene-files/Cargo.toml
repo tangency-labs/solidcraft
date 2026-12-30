@@ -1,0 +1,21 @@
+[package]
+name = "solidcraft-scene-files"
+description = "Scene files other 3D programs work in (FBX) read into and written from one plain scene: meshes, shape keys, materials, textures, nodes and layers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Placements in parts, maps between frames, polygon normals and det's transcendental functions.
+cad-geom = { workspace = true }
+# The points of its boxes.
+cad-values = { workspace = true }
+# Linear and sRGB colours.
+solidcraft-color = { workspace = true }
+# FBX arrays (zlib). With zlib-rs, as the app
+# has it by way of zip: Blender 4.5's FBX importer refuses some of what miniz_oxide writes.
+flate2 = { workspace = true, features = ["zlib-rs"] }
+thiserror = { workspace = true }

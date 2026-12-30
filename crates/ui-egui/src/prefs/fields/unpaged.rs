@@ -68,6 +68,12 @@ macro_rules! unpaged_preferences {
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
+            /// Whether the last FBX file exported was a custom FBX. Set by the export, where it is asked;
+            /// no Preferences page shows or resets it. Off until the person first ticks it.
+            fbx_export_custom: bool = false;
+            /// The program the last FBX file exported was for (`fbx_preset` of `file.export`), Blender
+            /// until another is chosen. Set as `fbx_export_custom` is.
+            fbx_export_preset: String = "blender".into();
             /// An image (Canvas or Decal) placed on the plane of the sketch being edited gets a
             /// construction rectangle around it in that sketch and follows it, so the sketch's constraints
             /// and dimensions place and size the image (#18405). A mode of the Canvas and Decal tools, set

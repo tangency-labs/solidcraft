@@ -67,6 +67,7 @@ fn every_file_name_opens_as_it_always_has() {
         ("a.usda", "usd Mesh", "mesh usd"),
         ("a.usdc", "usd Mesh", "mesh usd"),
         ("a.usdz", "usd Mesh", "mesh usd"),
+        ("a.fbx", "fbx Mesh", "mesh"),
         ("a.ply", "ply PointCloud", "cloud ply"),
         ("a.pcd", "pcd PointCloud", "cloud"),
         ("a.e57", "e57 PointCloud", "cloud"),
@@ -112,7 +113,7 @@ fn every_file_name_opens_as_it_always_has() {
 
 #[test]
 fn the_open_and_import_lists_are_these() {
-    let import = "step stp stpz stepz step.gz stp.gz stpx igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj osd glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
+    let import = "step stp stpz stepz step.gz stp.gz stpx igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj osd glb gltf usd usda usdc usdz fbx ply pcd e57 xyz pts asc";
     assert_eq!(open_extensions(true).join(" "), format!("sc scprt scasm solidcraft json scdwg {import} dxf svg"));
     assert_eq!(import_extensions(true).join(" "), import);
     let without = import.replace("fcstd 3dm prt asm ", "");
@@ -124,8 +125,8 @@ fn the_open_and_import_lists_are_these() {
 /// one makes a point cloud.
 #[test]
 fn the_mesh_and_part_lists_are_these() {
-    assert_eq!(extensions_read_as(ImportTarget::Mesh).join(" "), "stl 3mf obj osd glb gltf usd usda usdc usdz ply");
-    let parts = "step stp stpz stepz step.gz stp.gz stpx igs iges fcstd 3dm prt asm stl 3mf obj osd glb gltf usd usda usdc usdz";
+    assert_eq!(extensions_read_as(ImportTarget::Mesh).join(" "), "stl 3mf obj osd glb gltf usd usda usdc usdz fbx ply");
+    let parts = "step stp stpz stepz step.gz stp.gz stpx igs iges fcstd 3dm prt asm stl 3mf obj osd glb gltf usd usda usdc usdz fbx";
     assert_eq!(part_extensions(true).join(" "), parts);
     assert_eq!(part_extensions(false).join(" "), parts.replace("fcstd 3dm prt asm ", ""));
 }
@@ -142,7 +143,7 @@ fn the_open_dialogs_groups_are_these() {
         "FreeCAD and Rhino: fcstd 3dm",
         "Creo: prt asm",
         "KiCad PCB: kicad_pcb kicad_pro",
-        "Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF): stl 3mf obj osd glb gltf",
+        "Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF, FBX): stl 3mf obj osd glb gltf fbx",
         "OpenUSD: usd usda usdc usdz",
         "Point cloud (PLY, PCD, E57, XYZ, PTS, ASC): ply pcd e57 xyz pts asc",
         "Sketch drawings (DXF, SVG): dxf svg",
@@ -177,6 +178,7 @@ fn each_format_offers_these_options() {
         "osd | SprutCAM OSD | ",
         "gltf | glTF | up",
         "usd | OpenUSD | geometry",
+        "fbx | FBX | ",
         "ply | PLY point cloud | ",
         "pcd | PCD point cloud | ",
         "e57 | E57 point cloud | ",

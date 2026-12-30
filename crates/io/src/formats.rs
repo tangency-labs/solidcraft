@@ -10,10 +10,11 @@
 //!
 //! A format that is written lists its kinds of file ([`WriteKind`]), each with its writer
 //! ([`FormatWriter`]); [`Format`] is the one a caller named. Formats written from the whole design
-//! (URDF, SDF, MJCF, GLB, OpenUSD, Rhino) are written by the export command, which has it.
+//! (URDF, SDF, MJCF, GLB, OpenUSD, Rhino, FBX) are written by the export command, which has it.
 
 mod creo;
 mod e57;
+mod fbx;
 mod freecad;
 mod gltf;
 mod iges;
@@ -31,6 +32,7 @@ mod threemf;
 mod usd;
 mod write;
 
+pub use fbx::PRESETS as FBX_PRESETS;
 pub use read::{BrepRead, FormatReader, Imported, MeshRead, ReadOptions, SourceFile, read_brep, read_cloud, read_mesh};
 pub(crate) use write::Cadmpeg;
 pub use write::{Format, FormatWriter, WriteKind, WriteRequest};
@@ -550,6 +552,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &gltf::FORMAT,
     &GLB,
     &usd::FORMAT,
+    &fbx::FORMAT,
     &ply::FORMAT,
     &pcd::FORMAT,
     &e57::FORMAT,
@@ -929,7 +932,7 @@ mod tests {
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
-        assert_eq!(find("Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
+        assert_eq!(find("Mesh (STL, 3MF, OBJ, SprutCAM OSD, glTF, FBX)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf", "fbx"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);

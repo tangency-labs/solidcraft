@@ -25,6 +25,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
 | OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up, or meshes only with Y up for viewers (`purpose: distribution`) |
+| FBX (`.fbx`, version 7, binary and text) | mesh bodies in the file's objects, materials as appearances | binary: placed bodies with their looks, for Blender 4.5 LTS (version 7.4, Z up) or Unity 2022.3 LTS (version 7.7, Y up), or as a custom FBX |
 | 3MF with face tags | as 3MF | each triangle tagged with its B-rep face, exact coordinates |
 | URDF | | the assembly as a robot: links with meshes, mass and inertia, joints from the assembly's joints |
 | DXF, SVG | into a sketch | sketches and flat patterns as DXF |
@@ -118,6 +119,23 @@ so a body with round faces is written as its mesh, at the export's Mesh quality,
 colour. A face's own colour is not written. The reply's warnings name each body this applies to.
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
+
+**File → Export → Scene → FBX** (`.fbx`) writes an object for each component placement, with its bodies in
+it, and a material for each look. A small window asks first which program the file is for, the **Preset**:
+Blender 4.5 LTS or Unity 2022.3 LTS. The preset gives the file that program's axes, lengths in metres there,
+and the FBX version it reads. **Custom FBX** writes a file that the program reads all of with its default
+import settings:
+
+- the names are ones it keeps, each used once;
+- metallic, roughness, opacity and glass are written as each program reads them;
+- hidden bodies are in the file, and hidden;
+- folders are objects, and the sketches and pictures the view shows come along, sketch curves as thin tubes.
+
+Curved faces are written as a mesh. The history, the dimensions, joints and any motion are not written.
+Without **Custom FBX** the material has no metallic. A window lists what the file could not hold as the
+design has it. In `file.export` these are `fbx_preset` and `fbx_custom`; without a preset the file is a
+version 7.4 one with Y up, for any program. Unity, and Blender 4.5's older FBX importer, which reads dropped
+files, show glass as a see-through surface.
 
 An IGES file can hold only ASCII characters in names. In the name of a body or a sketch, any other
 character, such as `ä` or `板`, is written as `_`, and a number is added when another body or sketch already
@@ -252,7 +270,7 @@ removing the oldest first, in SolidCraft's data folder across updates. Preferenc
 **Reuse imports I've opened before** is on by default; turn it off to import every time,
 or use **Clear** beside it to remove cached imports without forgetting stand-up answers.
 
-Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF or OpenUSD) comes in as a new component named after the
+Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF, OpenUSD or FBX) comes in as a new component named after the
 file, so its bodies never mix with yours. A STEP assembly keeps its structure: its parts and
 sub-assemblies become nested components, and a part used several times is one component with an
 occurrence for each place. The imported assembly is rigid: moving its component moves everything,
@@ -293,6 +311,13 @@ and a stage that says Y is up (or says nothing, as OpenUSD then means Y) is turn
 constant display colour, become the body's appearance. Scaled or mirrored prims are baked into their
 meshes. Invisible prims, NURBS patches, B-rep with no mesh, curves, intrinsic shapes such as `Cube`,
 and references to other files are left out with a warning.
+
+An FBX file comes in the same way: its objects become nested components, and each visible mesh a mesh body
+for each material on it. A closed mesh that would be open when cut up by material stays one body, ready to
+print, in the look that covers most of it, with a warning. The file's own unit and axes are used. A material
+brings its colour, opacity, metallic and roughness. Shape keys (blend shapes) are built at the weights the
+file has them at. Images, colours painted on points, glow and hidden objects are left out with a warning.
+Bones, animation, cameras and lights are not read.
 
 With the `geometry: "exact"` parameter (on the `doc.open` and `file.insert_mesh` commands, and the
 MCP tools that call them), an OpenUSD file comes in by its exact geometry instead, as a FreeCAD or

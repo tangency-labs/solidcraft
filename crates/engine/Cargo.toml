@@ -134,6 +134,8 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The FBX files the tests of src/cmd/scene_files.rs start from.
+solidcraft-scene-files = { workspace = true }
 solidcraft-weld-curved = { workspace = true }
 # A kernel that is not solidcore, for tests of a design that runs on one of its own.
 solidcraft-kernel-probe = { workspace = true }
