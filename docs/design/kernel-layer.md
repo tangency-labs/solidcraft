@@ -434,7 +434,8 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **scx's adapter is in this tree, in progress** (#42580). `crates/kernel-scx` is a workspace
   member on `kernel-api` and scx's own crates. `compiled_kernels` adds it only with
   `solidcraft-cli`'s `kernel-scx` feature, off by default, and `cargo xtask layers` lets no other
-  crate name it (`ROOT_KERNELS`).
+  crate name it (`ROOT_KERNELS`). The crate's own `scx` feature brings scx in: without it the crate
+  is empty and a build of the workspace compiles no scx crate.
 
 ### Save files stay kernel-neutral
 

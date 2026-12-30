@@ -69,6 +69,8 @@ mod preview;
 mod profiling;
 mod recipe;
 mod render;
+#[cfg(all(test, feature = "kernel-scx", feature = "solidcore"))]
+mod scx_tests;
 // The STEP oracle's mesh comparisons, used by it alone.
 #[cfg(feature = "solidcore")]
 mod spatial;
