@@ -482,7 +482,7 @@ fn a_long_edge_name_is_compared_once_for_each_edge() {
     let near = Vec3::new(5., 0., 0.);
     let cost = |body: &ModelBody, name: &str| {
         let before = work();
-        let _ = successor_edge(body, name, near, Vec3::X, &[]);
+        let _ = successor_edge(body, name, near, Vec3::X, &[], &|_| false);
         let hit = locate_edge(body, name, near).ok().map(|hit| hit.edge);
         let after = work();
         (hit, after.0 - before.0, after.1 - before.1)
