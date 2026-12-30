@@ -159,6 +159,11 @@ impl Section {
         let to = less(point, centre);
         let half = dot(to, along);
         let room = half * half - square * (dot(to, to) - dot(start, start));
+        // what the roundings of the products can add up to: a line that close to touching may
+        let slack = 16.0 * f64::EPSILON * square * (dot(to, to) + dot(start, start));
+        if room.abs() <= slack {
+            return true;
+        }
         if room < 0.0 {
             return false;
         }
@@ -955,6 +960,14 @@ mod tests {
         assert!(round.may_meet((4.0, 0.0), (0.0, 1.0)));
         assert!(!round.may_meet((-4.0, 0.0), (0.0, 1.0)));
         assert!(!round.may_meet((6.0, 0.0), (0.0, 1.0)));
+        // one that touches it halfway round, told from a point far along it: the products round
+        let touch = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        for far in [0.0, 7.3, 1.1e3, 1e6, -1e6, 1.234_567_8e7] {
+            let point = (touch - far, touch + far);
+            assert!(round.may_meet(point, (-1.0, 1.0)), "{far}");
+            assert!(round.may_meet(point, (0.3, -0.3)), "{far}");
+        }
+        assert!(!round.may_meet((touch + 0.01, touch + 0.01), (-1.0, 1.0)));
         // along the blended edge: not told
         assert!(round.may_meet((9.0, 9.0), (0.0, 0.0)));
     }
