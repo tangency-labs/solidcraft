@@ -1390,6 +1390,16 @@ fn boundary_off<'a>(made: &Body, line: &'a ChainLine, at_end: bool) -> Result<im
     })
 }
 
+/// How far the second boundary of `made` (a [`bridge`] through `stations` frames) runs from the
+/// chain of `body` its frames were read on: the largest distance at eight samples to each span
+/// between stations, since at the stations themselves there is none.
+pub(crate) fn far_gap(made: &Body, body: &Body, chain: &Chain, stations: usize) -> Result<f64> {
+    let line = ChainLine::of(body, chain)?;
+    let off = boundary_off(made, &line, true)?;
+    let spans = stations.saturating_sub(1).max(1).saturating_mul(8);
+    (0..=spans).try_fold(0.0_f64, |worst, i| Ok(worst.max(off(i as f64 / spans as f64)?)))
+}
+
 /// The largest distance from the bridge boundary to the chain it was built on: sampled four times
 /// between neighbouring stations (at `params` along the face) and at least 256 times evenly, then
 /// read at the peak beside each sample that may stand next to the largest: a sample alone can read

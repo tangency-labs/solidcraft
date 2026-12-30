@@ -170,6 +170,17 @@ pub(crate) const CURVE_MAX_DEGREE: usize = 25;
 /// Most control points of a [`Curve::Nurbs`].
 pub(crate) const CURVE_MAX_POINTS: usize = 100_000;
 
+/// What [`Brep::drop_path`] makes of a path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DroppedPath {
+    /// The path's feet on the face's surface. A trim of the face can still cut them.
+    Whole(Vec<(Curve, [f64; 2])>),
+    /// Some of the path's feet lie on the face and others do not.
+    RunsOff,
+    /// The feet lie on the face, but SMLib gives no curve through some of them.
+    Incomplete,
+}
+
 impl Brep {
     /// A sheet of planar faces bounded by `loops`: closed loops of curves in one plane, in any
     /// order, nested as outer loops, their holes and islands in the holes.
@@ -291,6 +302,15 @@ impl Brep {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
+    /// The path `curves` dropped onto the face nearest `face_point` (within `pick_tolerance`;
+    /// [`Error::NoMatch`] or [`Error::Ambiguous`] otherwise) square to its surface: each point of
+    /// a curve goes to its foot on the surface, over the face's parameter box, each curve within
+    /// `tolerance`, as the NURBS SMLib made with its interval. A path only partly on the face, or
+    /// one SMLib drops only in part, is said to be so. None landing is [`Error::Empty`].
+    pub fn drop_path(&self, face_point: [f64; 3], pick_tolerance: f64, curves: &[Curve], tolerance: f64) -> Result<DroppedPath> {
+        core::sweep::drop_path(self.core(), face_point, pick_tolerance, curves, tolerance)
+    }
+
     /// [`Brep::project_curves`], each curve with the parameters inside its interval, in order,
     /// where it turns back at the outline of the face's surface seen along `direction`: between
     /// two of them it lies on the near side of the face or on the far one.
@@ -350,6 +370,9 @@ impl Brep {
             let mut call = json!({"sections": sections, "degree": degree, "cap": cap, "homogeneous_spacing": options.homogeneous_spacing});
             if !options.align_circle_seams {
                 call["align_circle_seams"] = json!(false);
+            }
+            if options.turns_matched {
+                call["turns_matched"] = json!(true);
             }
             call
         });
