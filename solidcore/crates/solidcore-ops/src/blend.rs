@@ -11108,6 +11108,7 @@ fn rolling_wall_rounds(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        feet: TurnFeet::AsMade,
     };
     let mut refused = None;
     let Some((out, made, _)) = in_turns_noting(&snapshot, turned, &sequence, &mut refused)? else {
