@@ -2421,15 +2421,17 @@ fn rib_top_round_says_why_a_covered_top_cannot_have_one() {
 #[test]
 fn a_symmetric_rib_has_every_free_end_rounded() {
     for in_plane in [false, true] {
-        // A 5 x 40 x 30 post at the end of the plate. The wall runs from it, 5 to 45.
+        // In the plane of its sketch the wall runs from a 5 x 40 x 30 post at the end of the plate.
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
-        run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 25, "corner": [0, 0, 5], "operation": "join"}));
+        if in_plane {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 40, "height": 25, "corner": [0, 0, 5], "operation": "join"}));
+        }
         let up = if in_plane { [0, 0, 1] } else { [0, 1, 0] };
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
         run(&mut s, "sketch.line", json!({"points": [[5, 0], [45, 0]], "ids": ["l1"]}));
         run(&mut s, "sketch.finish", json!({}));
-        let part = 12000.0 + 5.0 * 40.0 * 25.0;
+        let part = 12000.0 + if in_plane { 5.0 * 40.0 * 25.0 } else { 0.0 };
         for (depth, tops, high) in [(json!(4), 4.0, 8.0), (Value::Null, 2.0, 10.0)] {
             let mut wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "symmetric": true, "top_radius": 1, "depth": depth});
             if !in_plane {
