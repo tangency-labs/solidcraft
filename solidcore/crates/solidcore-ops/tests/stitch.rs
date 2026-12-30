@@ -1243,7 +1243,7 @@ fn an_edge_that_only_crosses_another_at_its_middle_holds_no_joint_free() {
         for sheets in [[&halves, &wall], [&wall, &halves]] {
             let (b, _) = stitch_two_sided(gather(&sheets).unwrap(), 1e-6, false).unwrap();
             assert_eq!(b.counts().unwrap(), [3, 24, 16], "{rise}");
-            let mut want = vec![[0.0, 10.0], [20.0, 50.0], [70.0, 90.0], joined];
+            let mut want: Vec<[f64; 2]> = vec![[0.0, 10.0], [20.0, 50.0], [70.0, 90.0], joined];
             want.sort_by(|a, b| a[0].total_cmp(&b[0]));
             assert_eq!(sewn(&b), want, "{rise}");
         }
