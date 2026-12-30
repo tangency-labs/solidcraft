@@ -530,6 +530,13 @@ pub(crate) mod settings {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod shaft_and_bushing {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::shaft_and_bushing::*;
+    #[path = "shaft_and_bushing_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod shaft_spline {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::shaft_spline::*;

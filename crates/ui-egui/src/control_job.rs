@@ -215,6 +215,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.free_occurrences",
     "inspect.holes",
     "inspect.interference",
+    // The names of all of a body's faces, and the sizes of those picked.
+    "inspect.shaft_and_bushing",
     "inspect.socket_reach",
     "inspect.terminals",
     // Rebuilds the design once per value, 200 at most.

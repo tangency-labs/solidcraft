@@ -259,9 +259,12 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"})),
         ("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "copy": true})),
         ("solid.box", json!({"length": 10, "width": 8, "height": 0.5, "corner": [10, 10, 9.5], "operation": "cut", "targets": ["A (2)"]})),
+        ("solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 25, "body_name": "Pin"})),
     ] {
         h.app.run(id, params).unwrap();
     }
+    let faces = h.app.run("model.faces", json!({"body": "Pin"})).unwrap();
+    let round = faces["faces"].as_array().unwrap().iter().find(|f| f["surface_type"] == "cylinder").unwrap()["index"].clone();
     let readings = [
         ("inspect.check_body", json!({"tiny_mm": 1})),
         ("inspect.compare", json!({"a": "A", "b": "A (2)"})),
@@ -269,6 +272,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.hole_stacks", json!({})),
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
+        ("inspect.shaft_and_bushing", json!({"bushing": {"force": 1000, "length": 25, "diameter": {"body": "Pin", "face": round}}})),
         ("inspect.silhouette", json!({"rows": 32})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
     ];
