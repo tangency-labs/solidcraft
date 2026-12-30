@@ -10,6 +10,7 @@ use cad_values::Vec3;
 use egui::{Color32, FontId, Painter, Pos2, Shape, Stroke, pos2, vec2};
 use solidcraft_engine::cmd::{WeldPartAsked, WeldPartGhosts, weld_part_ghosts, weld_part_step};
 use solidcraft_engine::doc::ModelState;
+use solidcraft_engine::doc::kernel_stamp::RunsOn;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -41,6 +42,8 @@ struct Held {
 /// The part and the place under the pointer.
 #[derive(Clone)]
 struct Question {
+    /// The design's own kernel, which places the part as the click will.
+    runs_on: RunsOn,
     asked: WeldPartAsked,
     world: Arc<ModelState>,
     body: String,
@@ -71,7 +74,7 @@ impl Hover {
     /// Works out the question that waits.
     fn work(&self) {
         let Some(question) = self.0.lock().ok().and_then(|held| held.running.clone()) else { return };
-        let answer = question.answer().map(Arc::new);
+        let answer = question.runs_on.run(|| question.answer()).map(Arc::new);
         if let Ok(mut held) = self.0.lock() {
             held.running = None;
             held.shown = Some((question, answer));
@@ -116,6 +119,7 @@ fn question<'a>(app: &'a SolveApp, d: &'a Dialog) -> Option<(&'a Hover, Question
         return None;
     }
     let question = Question {
+        runs_on: app.session.doc.runs_on.clone(),
         asked: WeldPartAsked { layout, ..weld_part_sketch::asked(app, k) },
         world: app.session.world_state().ok()?,
         body: body.clone(),
