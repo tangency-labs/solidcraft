@@ -3741,11 +3741,12 @@ fn a_fillet_saved_by_0_69_0_goes_on_joining_the_halves_of_a_split_face() {
 
 /// #37950: where a fillet covers a split line whole, the line goes with the face it was on. The top
 /// of a block 3 x 30 x 20 is split across at y = 15 and the edge x = 3, z = 20 is rounded at 4, more
-/// than the top is wide. The ball's axis lies at x = -1, z = 16, so the round takes 4 off the side
-/// and leaves the back at `16 + sqrt 15`: 6 faces, and nothing of the top.
+/// than the top is wide. A new fillet keeps the top's far edge (`overflow` is `keep_edges`), so the
+/// round ends on x = 0, z = 20: the ball's axis lies at x = -1, z = `20 - sqrt 15`, and the back
+/// keeps its height. 6 faces, and nothing of the top.
 ///
-/// Off the section it takes `4 * 3` less the part of the disc from 1 to 4 from its axis,
-/// `4 pi - sqrt 15 / 2 - 8 asin(1/4)`.
+/// Off the section it takes `3 sqrt 15`, from the axis' height to the top, less the part of the
+/// disc from 1 to 4 from its axis, `4 pi - sqrt 15 / 2 - 8 asin(1/4)`.
 #[test]
 fn a_fillet_wider_than_a_split_top_still_builds() {
     let mut s = Session::default();
@@ -3754,7 +3755,7 @@ fn a_fillet_wider_than_a_split_top_still_builds() {
     run(&mut s, "solid.split_face", json!({"faces": [[1, 3, 20]], "body": "B", "plane": line}));
     run(&mut s, "solid.fillet", json!({"edges": [[3, 3, 20]], "radius": 4}));
     let under = 4.0 * PI - 15f64.sqrt() / 2.0 - 8.0 * 0.25f64.det_asin();
-    let want = 30.0 * (60.0 - (12.0 - under));
+    let want = 30.0 * (60.0 - (3.0 * 15f64.sqrt() - under));
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
     assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6);
