@@ -389,7 +389,7 @@ pub(crate) fn sign_cells_estimate(record: &solidcore_record::brep::Brep, shell: 
                 let curve = record
                     .edges
                     .get(used.edge as usize)
-                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_ref().map_or(0, curve_controls)));
+                    .map_or(0, |edge| curve_controls(&edge.curve).max(edge.nurbs.as_deref().map_or(0, curve_controls)));
                 big |= n.max(curve) > SMALL_NET;
                 // the use's pieces (its pcurve as the kernel makes it has the edge's), and half
                 // the edge's gap: its two uses share it
@@ -748,7 +748,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
     let mut evaluations = 0usize;
     for side in faces {
         let face = record.faces.get(side.face as usize)?;
-        let on = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let on = face.nurbs.as_deref().unwrap_or(&face.surface);
         let (u_lines, v_lines) = knot_lines(on);
         let v0 = face.domain.get(1)?.first().copied()?;
         let mut loops = Vec::new();
@@ -778,7 +778,7 @@ pub(crate) fn shell_volume_estimate(record: &solidcore_record::brep::Brep, shell
         if token.as_ref().is_some_and(|t| t.check("STEP shell volume estimate").is_err()) {
             return None;
         }
-        let on = plan.face.nurbs.as_ref().unwrap_or(&plan.face.surface);
+        let on = plan.face.nurbs.as_deref().unwrap_or(&plan.face.surface);
         let eval = k::SurfaceEval::new(&c::surface(on).ok()?).ok()?;
         let loops: Vec<Vec<(&k::Curve2, bool, usize)>> =
             plan.loops.iter().map(|lp| lp.iter().map(|(pc, forward, pieces)| (pc, *forward, *pieces)).collect()).collect();
@@ -837,7 +837,6 @@ fn lines_within(lines: &[f64], [lo, hi]: [f64; 2]) -> usize {
 
 fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_nets: bool) -> Result<bool, Error> {
     use solidcore::mass::enclosure::{EnclosureStop, VolumeSign, volume_sign, volume_sign_within_cells};
-    use solidcore_record::brep::Region;
 
     let (big, estimate) = sign_cells_estimate(record, shell);
     let bounded = big || cap_small_nets;
@@ -854,9 +853,7 @@ fn shell_sign(record: &solidcore_record::brep::Brep, shell: usize, cap_small_net
         kernel.set_cancel_token(token);
     }
     let shell = u32::try_from(shell).map_err(|_| "too many shells".to_string())?;
-    let mut single = record.clone();
-    single.regions = vec![Region { shells: vec![shell], void: false }, Region { shells: vec![shell], void: false }];
-    let single = single.canonical().map_err(|e| e.to_string())?.brep;
+    let single = record.shell_alone(shell).map_err(|e| e.to_string())?.brep;
     let mut body = c::brep::to_kernel_body(&mut kernel, &single, true).map_err(|e| e.to_string())?;
     let sign = if bounded {
         volume_sign_within_cells(&kernel, &mut body, SHELL_SIGN_CELLS)
