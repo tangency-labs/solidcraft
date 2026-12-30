@@ -9872,12 +9872,26 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
         {
             app.dialog_window.keys_out.push(key.clone());
-            // An Enter of the same input batch comes after it, as after the window's other keys.
-            if std::mem::take(&mut window_keys.enter) | std::mem::take(&mut enter) {
-                app.dialog_window.enter_later = Some(window_keys.enter_shift);
-            }
-            // And so does an Escape, which would otherwise close the dialog the key was pressed for.
+            // An Escape of the same input batch comes after it: it would otherwise close the dialog
+            // the key was pressed for.
             app.dialog_window.escape_later |= std::mem::take(&mut window_keys.escape);
+        }
+        // So does an Enter, of this batch or of a later one whose earlier keys still wait.
+        if own_window && crate::dialog_window::hold_enter(&mut app.dialog_window, &mut window_keys, &mut enter) {
+            ctx.request_repaint();
+        }
+        // OK and Cancel in the view's corner do what the dialog's own do (#6709), and wait for a
+        // modal card's answer and for the keys pressed before them as the detached form's do (#34244
+        // review).
+        if app.issue_report.draft.is_none() && !(own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx)) {
+            match corner {
+                Some(crate::ui_kit::Action::Ok) if ok_enabled => {
+                    ok = true;
+                    apply_again = false;
+                }
+                Some(crate::ui_kit::Action::Cancel) => cancel = true,
+                _ => {}
+            }
         }
         // OK, Apply or Cancel clicked in the window waits for the keys queued so far; the click of
         // an earlier frame whose keys have run since is this frame's. A modal card's answer comes
@@ -9920,18 +9934,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
-        }
-        // OK and Cancel in the view's corner do what the dialog's own do (#6709), and wait for a
-        // modal card's answer as the detached form's do (#34244 review).
-        if app.issue_report.draft.is_none() && !(own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx)) {
-            match corner {
-                Some(crate::ui_kit::Action::Ok) if ok_enabled => {
-                    ok = true;
-                    apply_again = false;
-                }
-                Some(crate::ui_kit::Action::Cancel) => cancel = true,
-                _ => {}
-            }
         }
         app.viewport.corner_ok = ok_enabled;
     }

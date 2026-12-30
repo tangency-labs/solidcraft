@@ -857,11 +857,10 @@ fn keyboard_menu(ctx: &egui::Context) -> Option<EditMenu> {
     })
 }
 
-/// What the Edit actions would do in a dialog's own window that has the keyboard, `ctx` drawing it: Cut,
-/// Copy and Paste are sent there ([`menu_edit`]). Select All is not, so its key is left to the field.
+/// What the Edit actions would do in a dialog's own window that has the keyboard, `ctx` drawing it: they
+/// are sent there ([`menu_edit`]).
 pub(crate) fn window_menu(ctx: &egui::Context) -> EditMenu {
-    let menu = keyboard_menu(ctx).unwrap_or_else(|| EditMenu { copy: labels_selected(ctx), ..EditMenu::default() });
-    EditMenu { select_all: false, ..menu }
+    keyboard_menu(ctx).unwrap_or_else(|| EditMenu { copy: labels_selected(ctx), ..EditMenu::default() })
 }
 
 /// What Cut, Copy, Paste and Select All would act on now: the text field with the keyboard (its

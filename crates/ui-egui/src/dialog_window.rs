@@ -255,6 +255,18 @@ pub(crate) fn answer(window: &mut DialogWindow, clicked: crate::ui_kit::Action) 
     if clicked == Action::None { waited } else { clicked }
 }
 
+/// Holds an Enter back while keys pressed before it still wait, and says whether it did. One pressed
+/// in a field of the window ends the editing there at once, and answers the dialog after those keys,
+/// with the Shift it was pressed with, as an Enter pressed outside a field does (#34244 review).
+/// `accepted`: a field took it.
+pub(crate) fn hold_enter(window: &mut DialogWindow, keys: &mut Keys, accepted: &mut bool) -> bool {
+    let held = !window.keys_out.is_empty() && (std::mem::take(&mut keys.enter) | std::mem::take(accepted));
+    if held {
+        window.enter_later = Some(keys.enter_shift);
+    }
+    held
+}
+
 /// Another design's tab comes to the front: the window's showing ends, and the keys it queued
 /// belong to the design they were pressed in, so they run nothing. The dialog itself may be kept
 /// for the way back, still to be confirmed, so the status line says that they did nothing (#34244
@@ -1517,10 +1529,10 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), 3, "both boxes stay, and the dialog's is made");
     }
 
-    /// (#34244 review) The Edit menu offers Cut and Copy for text selected in the dialog's window, which
-    /// its items are sent to, and no Select All, which they cannot do there; without the system's
-    /// focus the main window's own are offered. Fails when the menu reads the main window alone: with
-    /// nothing selected in the design both were greyed, and the menu bar took the keys.
+    /// (#34244 review) The Edit menu offers Cut, Copy and Select All for the text of the dialog's window,
+    /// which its items are sent to; without the system's focus the main window's own are offered. Fails
+    /// when the menu reads the main window alone: with nothing selected in the design both were greyed,
+    /// and the menu bar took the keys; and when Select All stays greyed for the field.
     #[test]
     fn the_edit_menu_reads_the_field_of_the_dialogs_window() {
         let ctx = host();
@@ -1541,7 +1553,7 @@ mod tests {
         focus_field(&mut window, field, 5);
         edit(true, &mut window);
         let menu = edit(true, &mut window).expect("the window has the keyboard");
-        assert_eq!((menu.cut, menu.copy, menu.paste_text, menu.select_all), (true, true, true, false));
+        assert_eq!((menu.cut, menu.copy, menu.paste_text, menu.select_all), (true, true, true, true));
         assert_eq!(edit(false, &mut window), None, "the main window has it");
 
         let mut h = box_dialog_out();
@@ -1603,6 +1615,9 @@ mod tests {
         assert_eq!(frame(&mut h, &[]), "12 mm", "once");
         choose(&mut h, MenuEdit::Redo);
         assert_eq!(frame(&mut h, &[]), "7");
+        choose(&mut h, MenuEdit::SelectAll);
+        assert_eq!(frame(&mut h, &[]), "7");
+        assert_eq!(frame(&mut h, &[egui::Event::Text("8".into())]), "8", "typed over all of it");
         assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.len()), (depth, 0), "the design is left alone");
 
         h.app.dialog_window.edit = Some(crate::edit_clipboard::EditMenu::default());
@@ -1749,6 +1764,76 @@ mod tests {
             h.frames(1);
         }
         assert_eq!(boxes(&h), 1, "the first box is undone and the dialog's made");
+    }
+
+    /// (#34244 review) OK or Cancel clicked in the corner of the view, and an Enter that a field of the
+    /// dialog's window takes, wait for an Undo pressed there before them, as OK on the card does. The
+    /// design's one box is undone in each case, and OK and the Enter then make the dialog's. Fails when
+    /// one of them is taken at once: the Undo was dropped with the closed dialog, and the first box stayed.
+    #[test]
+    fn the_corner_and_a_fields_enter_wait_for_the_undo_pressed_before_them() {
+        use crate::ui_kit::Action;
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = std::rc::Rc::clone(&sent);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
+            let raw = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, info)).collect(),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 900.0))),
+                events: events.take(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let boxes = |h: &crate::scenario::Harness| h.app.session.doc.features.len();
+        for (corner, left) in [(Some(Action::Ok), 1), (Some(Action::Cancel), 0), (None, 1)] {
+            let mut h = box_dialog_out();
+            h.frames(3);
+            assert_eq!(boxes(&h), 1);
+            if corner.is_none() {
+                let fields = solidcraft_ui_registry::rects("dialog:widget:");
+                let length = fields.iter().find(|(name, _)| name.to_lowercase().ends_with("length"));
+                let field = length.unwrap_or_else(|| panic!("no Length field: {fields:?}")).1.center();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: field,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for event in [egui::Event::PointerMoved(field), button(true), button(false)] {
+                    sent.replace(vec![event]);
+                    h.frames(1);
+                }
+                assert!(h.app.dialog.as_ref().is_some_and(|d| d.value_focus().is_some()), "the field has the keyboard");
+                sent.replace(vec![press(egui::Key::Enter, egui::Modifiers::NONE)]);
+            }
+            // The dialog's pass alone: the app's shortcuts, which run the Undo, come in the next frame.
+            h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND));
+            h.app.viewport.corner = corner;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            for (id, info) in &mut input.viewports {
+                info.focused = Some(*id != egui::ViewportId::ROOT);
+            }
+            input.viewports.entry(viewport()).or_default().native_pixels_per_point = Some(1.0);
+            let ctx = h.ctx.clone();
+            ctx.run_ui(input, |ui| crate::dialogs::show(&mut h.app, ui.ctx())).textures_delta.clear();
+            assert!(sent.borrow().is_empty(), "the window has read its input");
+            assert!(h.app.dialog.is_some() && h.app.applying.is_none(), "{corner:?} waits for the Undo");
+            // The card's footer reads the field's Enter as OK too, as a docked card's does.
+            let waits = (h.app.dialog_window.answer_later, h.app.dialog_window.enter_later);
+            assert_eq!(waits, (corner.or(Some(Action::Ok)), corner.is_none().then_some(false)));
+            assert_eq!(boxes(&h), 1, "nothing is made yet");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.dialog.is_some() {
+                let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone());
+                assert!(refused.is_none() && std::time::Instant::now() < deadline, "{corner:?} did not finish: {refused:?}");
+                h.frames(1);
+            }
+            assert_eq!(boxes(&h), left, "{corner:?}: the first box is undone");
+        }
     }
 
     /// (#34244 review) A press in the dialog's window ends a text selection of the main window (the

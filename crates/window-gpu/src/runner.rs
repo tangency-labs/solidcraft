@@ -923,11 +923,14 @@ fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::E
         queued.append(events);
         *events = queued;
     }
+    // A screen reader's typing is typing too ([`Waiting::of`]).
+    let spoken =
+        |r: &egui::accesskit::ActionRequest| matches!(r.action, egui::accesskit::Action::SetValue | egui::accesskit::Action::ReplaceSelectedText);
     let typing = |e: &egui::Event| {
         matches!(
             e,
             egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
-        )
+        ) || matches!(e, egui::Event::AccessKitActionRequest(r) if spoken(r))
     };
     // The first button after the first typing: a release before the typing does not hide a press
     // after it (#34244 review).
@@ -1560,6 +1563,27 @@ mod tests {
         assert!(super::hold_click_after_typing(&mut held, &mut mixed));
         assert_eq!(mixed, vec![release, text("7")]);
         assert_eq!(held, vec![click]);
+    }
+
+    /// (#34244 review) What a screen reader types or sets in a field waits for no click either: the click
+    /// after it is held for the next pass, and one after a mere focus request is not. Fails without
+    /// these two actions among the typing: the click took the field's focus, and the text was lost.
+    #[test]
+    fn a_child_click_after_a_screen_readers_typing_waits_one_pass() {
+        use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+        for (action, holds) in [(Action::ReplaceSelectedText, true), (Action::SetValue, true), (Action::Focus, false)] {
+            let request = ActionRequest { action, target_tree: TreeId::ROOT, target_node: NodeId(1), data: None };
+            let asked = egui::Event::AccessKitActionRequest(request);
+            let click = egui::Event::PointerButton {
+                pos: egui::pos2(5.0, 5.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (mut held, mut events) = (Vec::new(), vec![asked.clone(), click.clone()]);
+            assert_eq!(super::hold_click_after_typing(&mut held, &mut events), holds, "{action:?}");
+            assert_eq!((events.len(), held.len()), if holds { (1, 1) } else { (2, 0) }, "{action:?}");
+        }
     }
 
     /// Typing, a click on OK and the window's close button in one batch: the close waits with the
