@@ -111,6 +111,7 @@ crates/engine/src/cmd/features_more_tests.rs::a_refused_coil_names_the_value_at_
 crates/engine/src/cmd/features_more_tests.rs::a_rib_drawn_flush_with_the_top_of_a_round_wall_meets_it_across_the_whole_thickness unknown the rib's top is one face with the boss's
 crates/engine/src/cmd/features_more_tests.rs::a_surface_loft_between_splines_of_many_points_thickens unknown the loft is one face, as main's own comment allows
 crates/engine/src/cmd/features_more_tests.rs::a_symmetric_rib_saved_by_0_64_0_opens_as_rebuilt_with_other_faces D97 that the saved and the made body are one shape is asked through the comparison an open does; the design...
+crates/engine/src/cmd/features_more_tests.rs::a_tilted_wall_drafted_to_zero_stands_upright_and_says_so_once D262 a new draft of 0 degrees is refused as on main; the draft is one an earlier build on scx saved
 crates/engine/src/cmd/features_more_tests.rs::edge_at unknown the seam is left out
 crates/engine/src/cmd/features_more_tests.rs::edge_mid_at_a_floor_just_past_or_short_of_the_nearest_edge unknown the gaps were fixed around the old kernel's edge boxes, as tight as the edges, so the margin (1e-6 of the...
 crates/engine/src/cmd/features_more_tests.rs::emboss_on_a_turned_barrels_side_adds_what_it_did_before_it_was_read_as_a_torus unknown main pinned its kernel's volume, 1.4e-5 mm³ short of the closed form scx adds
@@ -118,6 +119,7 @@ crates/engine/src/cmd/features_more_tests.rs::fillet_edges_meeting_at_the_front_
 crates/engine/src/cmd/features_more_tests.rs::inclined_rib_and_web_round_both_roots_of_each_wall PF11633 the case to the next face waits for scx in a test of its own
 crates/engine/src/cmd/features_more_tests.rs::inclined_rib_checks_every_wall_and_never_substitutes_a_missing_direction PF11633 the wall to the next face waits for scx in a test of its own
 crates/engine/src/cmd/features_more_tests.rs::inclined_rib_web_with_fixed_depth_can_leave_a_wall_apart PF11633 the case to the next face waits for scx in a test of its own
+crates/engine/src/cmd/features_more_tests.rs::several_walls_drafted_to_zero_each_name_their_face D262 a new draft of 0 degrees is refused as on main; the draft is one an earlier build on scx saved
 crates/engine/src/cmd/file.rs::a_hairline_combine_saved_by_0_69_0_builds_again_and_reports_its_moved_corner unknown main checks the volume and that the open says A came out differently; here the shape is proved from the two cones within the design's tolerance
 crates/engine/src/cmd/file.rs::a_part_or_an_assembly_file_is_a_design_file_under_another_name D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/cmd/file.rs::a_rebuild_that_differs_from_the_saved_model_keeps_the_saved_model D10 the matching rebuild opens an unstamped design, and unstamped means built on solidcore (main's rule)
@@ -299,7 +301,6 @@ crates/engine/src/tests/copied_hole_wall_piece_saved.rs::a_pick_saved_by_0_70_0_
 crates/engine/src/tests/copied_hole_wall_piece_saved.rs::a_pull_on_a_merged_side_stays_on_the_piece_picked D32 a gap thinner than the model's resolution was closed, and that is said; volume as before
 crates/engine/src/tests/cube_hair_notch_saved.rs::a_hairline_notch_0_69_0_left_out_of_a_cube_is_cut unknown the saved cube's area was main's kernel's reading, 2399.99982620; scx reads the cube's own 6 x 20^2; a notch as wide as scx's zone is said to be unverified, with both face counts
 crates/engine/src/tests/delete_face_cone_saved.rs::a_boss_deleted_over_a_hole_from_below_by_0_71_0_opens_as_saved_and_says_why_it_is_refused unknown the same refusal in scx's words: the plate's top carried on would run through the hole
-crates/engine/src/tests/drafted_off_xy_saved.rs::a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened D95 the second draft's 3 degrees are measured from the pull direction, not added to 5
 crates/engine/src/tests/drafted_off_xy_saved.rs::a_feature_refused_at_a_narrow_bump_names_it D181 a refusal names a size that builds, not the largest that fits
 crates/engine/src/tests/ellipse_rim_chamfer_saved.rs::a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_volume unknown main pins 742.8152, which 0.71.0 measured by counting a strip at each crease twice; held to the volume from the sizes
 crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_round_run_out_onto_cone_frusta_saved_by_0_67_1_opens_rebuilt_on_the_cones D97 the round's ends capped by the cones and not by spline faces on them: the same solid, opened as rebuilt
@@ -657,7 +658,9 @@ crates/ui-egui/src/sketch_attachment_ui_tests.rs::lost_attachment_ghost_rebind_p
 crates/ui-egui/src/surface_types_view_tests.rs::the_tooltip_lists_what_the_body_s_steps_sampled_rather_than_proved D133 the row says what was sampled in words, not by scx's names
 crates/ui-egui/src/test_support.rs::failing_sample_steps D39 the failing sample was the plate made 5 mm wide, narrower than Fillet1's 6 mm corner rounds
 crates/ui-egui/src/timeline.rs::the_timeline_tooltip_says_a_shell_whose_walls_meet_in_a_reordering_translation D98 the tooltip said the note's index for the face, not its number from 1
+crates/ui-egui/src/timeline.rs::the_timeline_tooltip_says_typed_draft_notes_in_a_reordering_translation D262 a new draft of 0 degrees is refused as on main; the draft is one an earlier build on scx saved
 crates/ui-egui/src/timeline_2d/canvas.rs::a_chip_tooltip_says_a_shell_whose_walls_meet_in_a_reordering_translation D98 the tooltip said the note's index for the face, not its number from 1
+crates/ui-egui/src/timeline_2d/canvas.rs::a_chip_tooltip_says_typed_draft_notes_in_a_reordering_translation D262 a new draft of 0 degrees is refused as on main; the draft is one an earlier build on scx saved
 crates/ui-egui/src/timeline_marks_tests.rs::a_failed_feature_is_marked_in_the_bottom_timeline D39 the sample's failing feature was Fillet1, its corner rounds wider than the plate made 5 mm wide, which...
 crates/ui-egui/src/timeline_marks_tests.rs::a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_its_mark_shows D39 the sample's failing feature was Fillet1, its corner rounds wider than the plate made 5 mm wide, which...
 crates/ui-egui/src/timeline_marks_tests.rs::a_part_the_check_passes_after_the_import_shows_raises_no_chip_and_no_status D11 on solidcore the check failed the block, so its end raised the chip and said "needs repair" on the status...
