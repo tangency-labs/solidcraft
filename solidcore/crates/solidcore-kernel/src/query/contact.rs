@@ -342,7 +342,8 @@ impl GapPlacement {
         ];
         let error =
             round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance) + round_up(a + b));
-        if error <= self.widest() {
+        // (a width that was settled for bounds the bracket, not the rounding of the points too)
+        if error <= self.precision || self.settle.is_some() {
             Ok(Some(PlacedGap {
                 distance,
                 error,
@@ -718,13 +719,14 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
         .map(|parts| parts.into_iter().map(|p| p.bounds).collect()))
 }
 
-/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them; for a depth
-/// query (`for_depth`) with certified boxes, polling as it goes.
+/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them; for a proof that a
+/// piece is off its face (`certified`) with certified boxes, `None` where a curve has none. Polls
+/// as it goes.
 fn trim_parts(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    for_depth: bool,
+    certified: bool,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<TrimPart>>> {
     let Some(fu) = b.face(f)?.faceuse else {
@@ -746,7 +748,7 @@ fn trim_parts(
                 }
             }
             let interval: Extent1d = c.natural_interval();
-            let bounds = if for_depth {
+            let bounds = if certified {
                 c.certified_bounding_box(k, &interval)?
             } else {
                 c.calculate_bounding_box(
@@ -919,7 +921,7 @@ impl Prepared {
             let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_parts(k, b, f, keep_patches, poll)?
+            let trims = trim_parts(k, b, f, true, poll)?
                 .map(|parts| parts.into_iter().map(Arc::new).collect());
             let planar_box = if keep_patches {
                 None
@@ -1033,7 +1035,12 @@ fn gap_along(a: &Hull, b: &Hull, u: [f64; 3]) -> f64 {
 /// The gap between two ranges of `x . u`, over the length of `u`, rounded down; 0 for a direction
 /// not finite and nonzero.
 fn extents_apart((a0, a1): (f64, f64), (b0, b1): (f64, f64), u: [f64; 3]) -> f64 {
-    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
+    let square = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    let len = if square >= SQUARES_ROUND_BY_SHARE {
+        square.sqrt() * (1.0 + gamma(4))
+    } else {
+        cad_geom::interval::norm3_upper(u)
+    };
     if !(len > 0.0 && len.is_finite()) {
         return 0.0;
     }
@@ -1294,8 +1301,16 @@ const LAST_TURNS: usize = 16;
 /// The most rounds [`come_to_rest`] moves a witness.
 const ROUNDS_TO_REST: usize = 64;
 
-/// Move the nearest points on, each to the other face's nearest, until they come no nearer.
+/// Move the nearest points on, each to the other face's nearest, until they come no nearer or the
+/// work runs out: what the search has proved of the gap stands without it.
 fn come_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best) -> Result<()> {
+    match move_to_rest(k, a, b, best) {
+        Err(SolidError::OutOfFuel { .. }) => Ok(()),
+        moved => moved,
+    }
+}
+
+fn move_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best) -> Result<()> {
     let (Some((ia, ib)), Some([mut p, _])) = (best.faces, best.witness) else {
         return Ok(());
     };
@@ -1360,6 +1375,9 @@ fn walk(
     for (i, (_, sa, x)) in faces_a.iter().enumerate() {
         k.check_cancelled(OP)?;
         for (j, (_, sb, y)) in faces_b.iter().enumerate() {
+            if j.trailing_zeros() == 8 {
+                k.check_cancelled(OP)?;
+            }
             least = least.min((boxes_apart(x.bounds, y.bounds) - sa - sb).max(0.0));
             let middles = middles_apart(x, y);
             if nearest.is_none_or(|(d, ..)| middles < d) {
@@ -5105,6 +5123,76 @@ mod tests {
         let gap = solid_gap(k, a, b, &placement).unwrap();
         k.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
         gap
+    }
+
+    #[test]
+    fn a_trim_without_a_proved_box_leaves_out_no_piece() {
+        use crate::curve::offset_curve::OffsetCurve;
+        use crate::topology::trimming_tools::create_uv_trim_curves;
+        // The box of an offset curve is that of points along it: a piece it leaves out may hold a
+        // part of the face.
+        let mut k = Kernel::default();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let face = body.face_list()[0];
+        create_uv_trim_curves(&k, &mut body, face).unwrap();
+        let trims = |k: &Kernel, body: &Brep| trim_parts(k, body, face, true, || Ok(())).unwrap();
+        assert!(trims(&k, &body).is_some());
+        let fu = body.face(face).unwrap().faceuse.unwrap();
+        let lu = eu1::faceuse_loopuses(&body, fu, false, None).unwrap()[0];
+        let eu = loopuse::edgeuses(&body, lu, None, None).unwrap()[0];
+        let (straight, holder) = eu1::uv_trim_curve(&body, eu).unwrap();
+        let straight = straight.unwrap().copy(&k).unwrap();
+        let along = straight.natural_interval();
+        let beside = OffsetCurve::new(2, straight, along, Vec3::Z, 0.0, true).unwrap();
+        body.edgeuse_mut(holder.unwrap()).unwrap().uv_trim_curve = Some(Curve::from(beside));
+        assert!(trims(&k, &body).is_none());
+        assert!(Prepared::new(&k, &body, Point3::ZERO).unwrap().faces[0]
+            .trims
+            .is_none());
+    }
+
+    #[test]
+    fn a_direction_whose_square_rounds_away_gives_no_gap_too_large() {
+        // Two ranges one unit of length apart along x, for lengths of the direction whose squares
+        // are ordinary numbers, a few of the smallest number, and none.
+        for u in [1.0, 2.5e-162, 1e-170, 1e170] {
+            let gap = extents_apart((0.0, 0.0), (u, u), [u, 0.0, 0.0]);
+            assert!(gap <= 1.0, "{u}: {gap}");
+        }
+    }
+
+    #[test]
+    fn a_gap_proved_before_the_work_runs_out_is_kept() {
+        let mut k = Kernel::default();
+        let mut block = bored_block(&mut k, 6.0);
+        let mut ball = crate::primitive::api_primitives::create_sphere(
+            &mut k,
+            Point3::new(1.0, 2.0, 16.0),
+            3.0,
+        )
+        .unwrap();
+        let (pa, pb) = (
+            Prepared::new(&k, &block, Point3::ZERO).unwrap(),
+            Prepared::new(&k, &ball, Point3::ZERO).unwrap(),
+        );
+        let mut a = Side::still(&k, &mut block, &pa).unwrap();
+        let mut b = Side::still(&k, &mut ball, &pb).unwrap();
+        let mut best = Best {
+            upper: 9.0,
+            witness: Some([Point3::new(7.0, 2.0, 10.0), Point3::new(1.0, 2.0, 13.0)]),
+            faces: Some((0, 0)),
+            parted: false,
+        };
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        come_to_rest(&k, &mut a, &mut b, &mut best).unwrap();
+        assert!(best.upper <= 9.0 && best.witness.is_some());
+        // A caller that stops the work is still told so.
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(0));
+        let stopped = come_to_rest(&k, &mut a, &mut b, &mut best).unwrap_err();
+        assert!(
+            stopped.is_cancelled() && !stopped.is_out_of_fuel(),
+            "{stopped}"
+        );
     }
 
     #[test]
