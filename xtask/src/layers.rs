@@ -101,6 +101,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("render", Class::Layer(1)),
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
+    // scene files of other 3D programs (FBX) as plain data: no kernel, no document
+    ("scene-files", Class::Layer(1)),
     ("doc", Class::Layer(2)),
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)

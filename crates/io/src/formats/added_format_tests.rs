@@ -170,6 +170,7 @@ fn a_name_means_one_kind_of_file() {
         kinds,
         [
             "Design: json sc scasm scprt solidcraft",
+            "Fbx: fbx",
             "FreeCad: fcstd",
             "Glb: glb",
             "Iges: iges igs",

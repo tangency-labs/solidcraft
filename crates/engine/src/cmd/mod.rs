@@ -432,6 +432,7 @@ mod pulleys;
 mod pulleys_tests;
 pub mod scale_size;
 pub(crate) mod scan_align;
+mod scene_files;
 mod script;
 mod section;
 mod selection;

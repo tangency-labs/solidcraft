@@ -6960,6 +6960,7 @@ dependencies = [
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",
+ "solidcraft-scene-files",
  "solidcraft-sketch",
  "solidcraft-testkit",
  "solidcraft-ui-text",
@@ -7296,6 +7297,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-profile",
+ "solidcraft-scene-files",
  "solidcraft-sketch",
  "solidcraft-testkit",
  "sysinfo",
@@ -7507,6 +7509,17 @@ dependencies = [
  "sysinfo",
  "web-time",
  "weezl",
+]
+
+[[package]]
+name = "solidcraft-scene-files"
+version = "0.78.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "flate2",
+ "solidcraft-color",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

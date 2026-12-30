@@ -176,6 +176,7 @@ mod polygon;
 pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
+pub mod scene_files;
 pub mod sdf;
 mod sketch2d;
 pub mod step_links;
@@ -1267,7 +1268,7 @@ pub fn mesh_import_feature_in_prepared(
 }
 
 /// A mesh file's name without its folders and extension, for what the file leaves unnamed.
-pub(crate) fn mesh_stem(file: &str) -> String {
+pub fn mesh_stem(file: &str) -> String {
     let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string());
     stem.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Mesh".into())
 }

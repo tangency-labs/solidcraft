@@ -1305,6 +1305,10 @@ in THIRD-PARTY-LICENSES.txt; no images or artwork from that project are copied.
 | inflections 1.1.1 (build-time, through gltf-derive) | case conversion in gltf's derive macros | MIT |
 | lazy_static 1.5.1 (through gltf-json) | | MIT OR Apache-2.0 |
 
+The three constants at the end of a binary FBX file (crates/scene-files/src/fbx/tree.rs) are those in
+fbxcel (https://github.com/lo48576/fbxcel, MIT OR Apache-2.0); the rest of the FBX reader and writer is
+SolidCraft's own.
+
 The glTF test files are built by the tests themselves (crates/io/src/gltf_in_tests.rs,
 crates/engine/src/tests/gltf_import.rs); no third-party models are committed.
 

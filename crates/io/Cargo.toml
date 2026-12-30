@@ -48,6 +48,8 @@ pgp = { workspace = true }
 # The clock a signing key's expiry is read against (src/design/provenance.rs); `std`'s panics in the browser.
 web-time = { workspace = true }
 solidcraft-profile = { workspace = true }
+# FBX files (src/scene_files.rs)
+solidcraft-scene-files = { workspace = true }
 solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }

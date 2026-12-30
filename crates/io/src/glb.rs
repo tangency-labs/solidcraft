@@ -45,9 +45,9 @@ const DEFAULT_IOR: f64 = 1.5;
 
 /// glTF's buffer view targets and component types.
 const ARRAY_BUFFER: u32 = 34962;
-const ELEMENT_ARRAY_BUFFER: u32 = 34963;
-const FLOAT: u32 = 5126;
-const UNSIGNED_INT: u32 = 5125;
+pub(crate) const ELEMENT_ARRAY_BUFFER: u32 = 34963;
+pub(crate) const FLOAT: u32 = 5126;
+pub(crate) const UNSIGNED_INT: u32 = 5125;
 
 /// A glTF material: a look's name, sRGB colour, metallic, roughness, index of refraction and
 /// opacity (`alpha`, 1 for an opaque look), or the Glass a render setup gives a body, and its glow.
@@ -344,15 +344,18 @@ fn run_mesh_job(
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
-    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
-        if jobs.len() <= 1 {
-            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
-        }
-        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
-            .collect()
-    })
+    export_glb_with(doc, model, world, bodies, name, opts, mesh_on_threads)
+}
+
+/// Runs the mesh jobs, several at once where there are several.
+fn mesh_on_threads(jobs: &[MeshJob<'_>], quality: MeshQuality) -> Result<Vec<Mesh>> {
+    if jobs.len() <= 1 {
+        return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+    }
+    solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
+        .collect()
 }
 
 /// The export path with a mesher supplied, so tests can count and reorder tessellations.
@@ -378,6 +381,27 @@ fn export_glb_with(
     opts: &GlbOptions,
     mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
 ) -> Result<Vec<u8>> {
+    let (tree, bodies, materials) = parts_with(doc, model, world, bodies, opts, mesh_jobs)?;
+    write_glb(name, &tree, &bodies, &materials, opts.face_ids)
+}
+
+/// What a GLB of the design would hold, for another scene format ([`crate::scene_files`]): its
+/// occurrences' nodes, its bodies and their materials.
+pub(crate) fn design_parts(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], opts: &GlbOptions) -> Result<Parts> {
+    parts_with(doc, model, world, bodies, opts, mesh_on_threads)
+}
+
+/// The occurrence nodes, bodies and materials of an export.
+type Parts = (Vec<GlbNode>, Vec<GlbBody>, Vec<GlbMaterial>);
+
+fn parts_with(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    opts: &GlbOptions,
+    mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
+) -> Result<Parts> {
     let _span = solidcraft_profile::span("io", "export_glb");
     let sel = selected(world, bodies)?;
     // Each placed body's definition, owner and occurrence path, by its world name.
@@ -518,7 +542,7 @@ fn export_glb_with(
         total = add_to_budget(total, &body)?;
         out.push(body);
     }
-    write_glb(name, &tree.nodes, &out, &materials, opts.face_ids)
+    Ok((tree.nodes, out, materials))
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals
@@ -709,15 +733,15 @@ fn add_to_budget(total: usize, b: &GlbBody) -> Result<usize> {
 
 /// The binary chunk being built, with the glTF buffer views and accessors that describe it.
 #[derive(Default)]
-struct Chunk {
-    bin: Vec<u8>,
-    views: Vec<Value>,
-    accessors: Vec<Value>,
+pub(crate) struct Chunk {
+    pub bin: Vec<u8>,
+    pub views: Vec<Value>,
+    pub accessors: Vec<Value>,
 }
 
 impl Chunk {
     /// Append `data` as a buffer view for `target` and return the view's index.
-    fn view(&mut self, data: impl Iterator<Item = [u8; 4]>, target: u32) -> Result<usize> {
+    pub fn view(&mut self, data: impl Iterator<Item = [u8; 4]>, target: u32) -> Result<usize> {
         let offset = self.bin.len();
         for d in data {
             self.bin.extend_from_slice(&d);
@@ -731,13 +755,13 @@ impl Chunk {
     }
 
     /// Add accessor `a` and return its index.
-    fn accessor(&mut self, a: Value) -> usize {
+    pub fn accessor(&mut self, a: Value) -> usize {
         self.accessors.push(a);
         self.accessors.len() - 1
     }
 
     /// Append `v` as a vertex-attribute buffer view and return the view's index.
-    fn vec3s(&mut self, v: &[[f32; 3]]) -> Result<usize> {
+    pub fn vec3s(&mut self, v: &[[f32; 3]]) -> Result<usize> {
         self.view(v.iter().flatten().map(|x| x.to_le_bytes()), ARRAY_BUFFER)
     }
 }
@@ -860,7 +884,7 @@ fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbM
 
 /// A GLB container of `json` and `bin`, each chunk padded to four bytes (the JSON with spaces,
 /// the binary with zeros), with every length checked to fit the format's 32 bits.
-fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
     let pad = |n: usize| (4 - n % 4) % 4;
     let json_len = json.len() + pad(json.len());
     let bin_len = bin.len() + pad(bin.len());

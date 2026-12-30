@@ -1049,6 +1049,36 @@ fn export_tool_passes_the_mesh_quality_and_chord() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `export` passes the program an FBX file is written for to `file.export`, called directly and as
+/// a batch step: each option was listed and then dropped.
+#[test]
+fn export_tool_writes_for_the_program_asked_for() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-programs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let holds = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    for step in [false, true] {
+        let mut export = |params: Value| {
+            if step {
+                let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": params}]}));
+                assert_eq!(r["completed"], 1, "{r}");
+            } else {
+                tool(&mut s, "export", params);
+            }
+        };
+        export(json!({"path": at("a.fbx"), "fbx_preset": "unity", "fbx_custom": true}));
+        let fbx = read("a.fbx");
+        // The file says its version after its name, and a custom one has a physical material.
+        assert_eq!(fbx[23..27], 7700u32.to_le_bytes(), "batch: {step}");
+        assert!(holds(&fbx, "3dsMax|Parameters|roughness"), "batch: {step}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `export` passes `lay_on_print_faces` to `file.export`, called directly and as a batch step
 /// (#23642): an agent had to use `execute` to export a part laid on its print face.
 #[test]
