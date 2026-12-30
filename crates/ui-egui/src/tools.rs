@@ -14,6 +14,24 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.graphics.read",
+            reason: "searches the text of an imported STEP file and returns the evidence",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.save_check",
+            reason: "takes measured points from a program and saves their flatness check",
+        })
+    },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
@@ -29,8 +47,32 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "canvas.check_dimensions",
+            reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.export_parts",
+            reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "occurrence.rename",
+            reason: "takes the placement and its new name as parameters",
         })
     },
 ];
@@ -289,7 +331,8 @@ pub fn hint(id: &str) -> String {
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
         "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
-        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        // Curvature and Polygon have a hint of their own.
+        _ if id.starts_with("sketch.constraint.") => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.constraint.generic").into()),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
@@ -734,12 +777,24 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     .map(|r| r.to_string())
             };
             let three_d = plane_pick_open(app, &tool);
+            // An axis is drawn over an origin plane behind it, and is what the click is on: for
+            // Parallel and Perpendicular that plane is never taken in its place, nor any plane
+            // behind the axis (#39709). Faces and other planes keep their order.
+            let direction = three_d && takes_axis_direction(tool.cmd);
+            let on_axis = direction && hits.iter().any(|h| matches!(h, Hit::Axis { .. }));
             let plane_pick = || {
                 if !three_d {
                     return None;
                 }
+                let mut behind_axis = false;
                 hits.iter().find_map(|h| match h {
                     Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
+                    Hit::Axis { name, feature } => {
+                        behind_axis = true;
+                        if direction && feature.is_none() { axis_direction(name) } else { None }
+                    }
+                    Hit::Plane { feature: None, .. } if on_axis => None,
+                    Hit::Plane { .. } if direction && behind_axis => None,
                     Hit::Plane { name, .. } => Some(name.clone()),
                     _ => None,
                 })
@@ -999,13 +1054,13 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         }
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
-            let angled = crate::sketch_dims::has_locked(&tool, "Angle");
+            let infer = app.preferences.sketch_infer_constraints && !crate::sketch_dims::has_locked(&tool, "Angle");
             let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
-            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
+            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": infer})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
                 if let Some(id) = curves.first() {
-                    if angled {
+                    if !infer {
                         crate::inference::clear();
                         tool.lined.clear();
                     } else {
@@ -1089,8 +1144,8 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();
         match defined.as_slice() {
             [] => {}
-            [name] => app.set_status(format!("Parameter {name} defined"), false),
-            names => app.set_status(format!("Parameters {} defined", names.join(", ")), false),
+            [name] => app.set_localized_status(tr!(app, "sketch.parameter_defined", name = name), false),
+            names => app.set_localized_status(tr!(app, "sketch.parameters_defined", names = &names.join(", ")), false),
         }
         Ok(result)
     }
@@ -1373,7 +1428,7 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
             // A construction axis (`feature`) is no origin axis, though it may be called `X`.
-            Axis { name, feature: None } => axis_pick(app, tool, name),
+            Axis { name, feature: None } => axis_pick(app, tool, name).or_else(|| axis_direction_pick(app, tool, name)),
             _ => None,
         }) else {
             return false;
@@ -1414,7 +1469,7 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
     true
 }
 
-pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
+pub(crate) fn projection_preselection(doc: &solidcraft_engine::doc::Document, selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
     use solidcraft_engine::Sel;
     // The projection command processes at most 1000 references; never consume a subset.
     if selection.is_empty() || selection.len() > 1000 {
@@ -1425,6 +1480,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
         .map(|item| {
             Some(match item {
                 Sel::Body { name } => json!({"body":name}),
+                Sel::Feature { id } if doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()) => json!({"feature":id}),
                 Sel::ExternalSketchCurve { sketch, id } => json!({"sketch":sketch,"curve":id}),
                 // A straight line of another sketch, picked into the dialog, names its sketch
                 // (#3726): the same reference the external pick stands for (#10291).
@@ -1472,6 +1528,31 @@ pub(crate) fn takes_axis_curve(command: &str) -> bool {
     matches!(command, "sketch.constraint.tangent" | "sketch.constraint.collinear")
 }
 
+/// The constraints that hold a drawn 3D line to the direction of an origin axis.
+fn takes_axis_direction(command: &str) -> bool {
+    matches!(command, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+}
+
+/// Whether `tool` picks in 3D: the active sketch is a 3D one, or a 3D curve is picked already.
+fn picks_in_3d(app: &SolveApp, tool: &Tool) -> bool {
+    app.session.active_sketch.is_some_and(|sid| {
+        crate::open_meshing::session_world(&app.session)
+            .sketch(sid)
+            .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
+    })
+}
+
+/// An origin axis as the direction Parallel or Perpendicular holds a 3D line to (#39709), or None
+/// for every other tool and in a flat sketch.
+fn axis_direction_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
+    if takes_axis_direction(tool.cmd) && picks_in_3d(app, tool) { axis_direction(name) } else { None }
+}
+
+/// Origin axis `name` as the operand of a direction constraint.
+fn axis_direction(name: &str) -> Option<String> {
+    matches!(name, "X" | "Y" | "Z").then(|| json!({"axis": name}).to_string())
+}
+
 /// Origin axis `name` as a constraint operand: the sketch's own `x` / `y`, unless a curve or point
 /// of the sketch is called that; then the axis reference, which can't be mistaken for it.
 pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
@@ -1486,8 +1567,9 @@ fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
-/// clicking it in the view. False when there is no such tool.
-pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
+/// clicking it in the view. False when there is no such tool. A construction axis (`feature`) is
+/// no origin axis, though it may be called `X`: it gives no direction to hold a 3D line to.
+pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Option<u64>) -> bool {
     let Some(mut tool) = app.tool.take() else { return false };
     // A dimension measures the axis's projection against the other pick, as a click in the view does.
     if matches!(tool.kind, Kind::Dimension) && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
@@ -1508,7 +1590,9 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         return true;
     }
     let picked = match tool.kind {
-        Kind::Pick(n) => axis_pick(app, &tool, name).map(|id| (n, id)),
+        Kind::Pick(n) => {
+            axis_pick(app, &tool, name).or_else(|| if feature.is_none() { axis_direction_pick(app, &tool, name) } else { None }).map(|id| (n, id))
+        }
         _ => None,
     };
     let Some((n, id)) = picked else {
@@ -1751,7 +1835,7 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
                 })
             };
             let Some(params) = params else {
-                app.set_status("Symmetry: pick two points or two curves and the line between them", true);
+                app.set_status(tr!(app, "sketch.symmetry_pick"), true);
                 return false;
             };
             params
@@ -2020,10 +2104,16 @@ pub(crate) fn preview_curve(
             sk.add_arc(c1, c1 - n, c1 + n, [None; 3], None).ok()?;
             sk.add_line(c1 + n, c0 + n, None, None, None).ok()?;
             sk.add_arc(c0, c0 + n, c0 - n, [None; 3], None).ok()?;
-            // The construction line between the arc centres the slot's middle sits on (#7908).
-            let axis = sk.add_line(c0, c1, None, None, None).ok()?;
+            // Overall Slot spans its construction centre line between the outer ends (#35713);
+            // the other straight slots span between the arc centres (#7908).
+            let (ax0, ax1) = if t.cmd == "sketch.slot.overall" { (*a, *b) } else { (c0, c1) };
+            let axis = sk.add_line(ax0, ax1, None, None, None).ok()?;
             sk.curves.get_mut(axis)?.construction = true;
             sk.add_point((c0 + c1) * 0.5, None).ok()?;
+            if t.cmd == "sketch.slot.overall" {
+                sk.add_point(*a, None).ok()?;
+                sk.add_point(*b, None).ok()?;
+            }
         }
         ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", [a, b, c]) => {
             let (centre, start, end, radius, width) = if t.cmd == "sketch.slot.arc_center" {

@@ -805,7 +805,7 @@ fn a_mirror_of_a_moved_copy_is_not_carried_by_a_later_move_twice() {
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy], "translate": [10, 0, 0]}));
     let before = s.model.state().bodies.len();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let st = s.model.state();
     assert_eq!(st.bodies.len(), before + 1);
     let mirrored = st.bodies.last().map(|b| b.name.clone()).unwrap();
@@ -909,7 +909,7 @@ fn a_mirror_of_a_mirrored_moved_copy_is_the_image_of_where_the_copy_is() {
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     assert!((min_x(&s, &image) + 25.0).abs() < 1e-6, "{}", min_x(&s, &image));
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy, image], "translate": [10, 0, 0]}));
@@ -1015,7 +1015,7 @@ fn a_nested_mirror_in_a_turned_component_is_the_image_of_where_the_copy_is() {
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy, image], "translate": [10, 0, 0]}));
     run(&mut s, "component.activate", json!({"component": 0}));

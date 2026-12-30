@@ -1,0 +1,1 @@
+offset: Transform Face: a flat face moved straight out takes the cut fillet in its corner along also on a turned part, or beside a slot that runs askew, where the fillet stayed behind in a pit (#42096)
