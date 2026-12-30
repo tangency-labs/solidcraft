@@ -81,6 +81,7 @@ use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::slid_face::slide_face;
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
+use crate::blend::SplitEnds;
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::measure::{locate_points, Located};
@@ -1116,6 +1117,40 @@ pub fn offset_faces_with(
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
+    let note = crate::session::note();
+    match offset_faces_in(body, order, faces, distance, contract, SplitEnds::No) {
+        // (not upstream, tangency-labs/solidcraft#34108) a move whose blends, put back, left
+        // no valid body (its pointer check failing): moved again with the put-back building an
+        // End across a notch split along the notch's line, as a fillet's second try does
+        // ([`crate::blend`]'s `SplitEnds`). Only here, so that a move the first put-back
+        // builds keeps its result. Refused too, it leaves the first refusal's words and code.
+        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid)) => {
+            let failed = crate::session::failed_so_far();
+            match offset_faces_in(body, order, faces, distance, contract, SplitEnds::AtNotches) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+/// [`offset_faces_with`] with the put-back's Ends split at notches as `split` asks.
+fn offset_faces_in(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+    contract: Contract,
+    split: SplitEnds,
+) -> Result<Vec<RoundAxis>> {
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
@@ -1219,6 +1254,7 @@ pub fn offset_faces_with(
             // for the one that fills holes; the others read a copy without them, as they did)
             let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
+            exec.set_split_ends_at_notches(split == SplitEnds::AtNotches);
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =

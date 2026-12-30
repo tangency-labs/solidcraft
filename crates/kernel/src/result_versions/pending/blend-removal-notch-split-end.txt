@@ -1,0 +1,1 @@
+blend: a round whose End was built across a notch (#34108) comes off whole where a face move or Remove Fillet takes it off, where it was refused

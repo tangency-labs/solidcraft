@@ -1313,6 +1313,11 @@ pub struct OffsetFacesExecutive {
     reason: String,
     /// `m_lFollowed`.
     followed: usize,
+    /// Not in the fork (tangency-labs/solidcraft#34108): the put-back's fillet session builds
+    /// an End across a notch split along the notch's line
+    /// ([`FilletSession::set_split_ends_at_notches`]). Off unless the caller asks
+    /// ([`Self::set_split_ends_at_notches`]).
+    split_ends_at_notches: bool,
     /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] joins the
     /// extended faces by the wider join at once ([`Self::follow`]'s second pass).
     join_splits: bool,
@@ -1388,6 +1393,16 @@ impl OffsetFacesExecutive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Not in the fork (tangency-labs/solidcraft#34108): whether the blends put back after the
+    /// move build an End whose two side edges lie on two faces meeting at the vertex along a
+    /// straight notch edge split along the notch's line, each part of its cap on its own face,
+    /// as a fillet asked again does ([`FilletSession::set_split_ends_at_notches`]). Off (the
+    /// default): the End keeps its cap on one face. A caller turns it on to move again faces
+    /// whose first move left no valid body.
+    pub fn set_split_ends_at_notches(&mut self, split: bool) {
+        self.split_ends_at_notches = split;
     }
 
     /// (not in the fork) The axes of the rounds the last move extended and gave their surface
@@ -5431,6 +5446,7 @@ impl OffsetFacesExecutive {
         let kept_a_side = std::cell::Cell::new(false);
         // the blends are trimmed by the rims beside their end walls (#32426)
         let end_rims = std::cell::Cell::new(false);
+        let split_ends_at_notches = self.split_ends_at_notches;
         let once = |k: &mut Kernel,
                     b: &mut Brep,
                     roll_over_at_joints: bool,
@@ -5439,6 +5455,8 @@ impl OffsetFacesExecutive {
          -> Result<PutBack> {
             let mut session = FilletSession::new(k, b)?;
             session.set_roll_over_at_joints(roll_over_at_joints);
+            // (#34108) read as the corners are made
+            session.set_split_ends_at_notches(split_ends_at_notches);
             // (not in the fork) a round taller than the wall beside it, rolled over that wall's
             // far edge, can close here without the moved face: such a move is refused
             session.withhold_rolls_past_walls();
@@ -5539,8 +5557,11 @@ impl OffsetFacesExecutive {
         // (not in the fork, #32426) Blends that go back in none of these ways, a rail having left
         // its face across the rim beside an end wall: tried again trimmed by both walls, as the
         // blend was made, and in no other way than that. Where that fails too, the first failure
-        // is the answer.
-        if made.passed_end_rim && matches!(&made.status, Err(e) if !e.is_unported_or_cancelled()) {
+        // is the answer. (Not where the ends are split at notches, itself a second try.)
+        if made.passed_end_rim
+            && !split_ends_at_notches
+            && matches!(&made.status, Err(e) if !e.is_unported_or_cancelled())
+        {
             let failed_log = std::mem::replace(&mut k.blend_face_log, log);
             let after = std::mem::take(b);
             b.restore(before);
@@ -6109,6 +6130,9 @@ impl OffsetFacesExecutive {
                 } else {
                     let mut removal = FilletRemoval::new(blend, face_tol);
                     removal.set_exact_only(true);
+                    // (not in the fork) a round of five edges comes off below, where the group's
+                    // own removal is refused ([`Self::take_off_split_end`])
+                    removal.set_split_ends(false);
                     let r = removal.remove_face(k, b);
                     b.refresh_cached_topology();
                     match r {
@@ -6226,7 +6250,9 @@ impl OffsetFacesExecutive {
                 }
             }
             if !exact {
-                not_exact = true;
+                if !self.take_off_split_end(k, b, blends, &group)? {
+                    not_exact = true;
+                }
                 continue;
             }
             // the edges there before, but the group's own, keep their topology (faces split
@@ -6314,6 +6340,9 @@ impl OffsetFacesExecutive {
             };
             // (not upstream: the port's cached topology fields)
             b.refresh_cached_topology();
+            if !applied && self.take_off_split_end(k, b, blends, &group)? {
+                continue;
+            }
             if !applied {
                 return Err(self.refuse_after(
                     OffsetFacesRefusal::Unsupported,
@@ -6469,6 +6498,65 @@ impl OffsetFacesExecutive {
             ));
         }
         Ok(())
+    }
+
+    /// Not in the fork (tangency-labs/solidcraft#34108): takes off a round alone whose End was
+    /// built across a notch, a face of five edges ([`FilletRemoval`]), after its group's removal
+    /// was refused and left the body as it was. Only then: a round on a corner whose top folds
+    /// there has five edges too, and comes off with its group to a corner that can move past the
+    /// fold (tangency-labs/solidcraft#41176). Returns whether it came off; where it does not, the
+    /// body is as it was, and the group's refusal stands.
+    ///
+    /// # Errors
+    /// Those of the queries and marks, a cancel, and a removal that fails part way through.
+    fn take_off_split_end(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: &mut [Followed],
+        group: &[usize],
+    ) -> Result<bool> {
+        let &[at] = group else {
+            return Ok(false);
+        };
+        let Some((rb, blend)) = blends
+            .get_mut(at)
+            .and_then(|rb| rb.blend.map(|blend| (rb, blend)))
+        else {
+            return Ok(false);
+        };
+        if rb.corner_on.is_some() || rb.chamfer || face_edges(b, blend)?.len() != 5 {
+            return Ok(false);
+        }
+        let face_tol = crate::topology::face::p2::tolerance(b, blend)?;
+        let mut removal = FilletRemoval::new(blend, face_tol);
+        removal.set_exact_only(true);
+        let r = removal.remove_face(k, b);
+        b.refresh_cached_topology();
+        match r {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) if crate::topology::brep::p1::faces(b, None)?.contains(&blend) => {
+                return Ok(false)
+            }
+            Err(_) => {
+                return Err(self.refuse(
+                    OffsetFacesRefusal::Unsupported,
+                    "a blend on a moved face failed to come off part way through",
+                    None,
+                ))
+            }
+        }
+        let sharp = removal
+            .sharp_edge()
+            .ok_or_else(|| defect(REMOVAL_WITHOUT_SHARP_EDGE, SM_ERR_NULL_POINTER))?;
+        rb.blend = None; // deleted
+        rb.rails = [None, None];
+        rb.rail_pieces.clear();
+        rb.taken_off = true;
+        let base = code_term(at) * MARK_STRIDE;
+        FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
+        Ok(true)
     }
 
     /// `OffsetFaces(crFaces, dDistance)`: moves `faces` of `b` `distance` along their
