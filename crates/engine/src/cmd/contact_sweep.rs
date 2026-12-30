@@ -476,19 +476,19 @@ fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
     p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
 }
 
-/// The occurrences that `welds` ([`Document::weld_joints`]) tie to those of `jointed` that are not
-/// grounded, directly or through other welds: they go with them, through a full turn too. A grounded
-/// one stays, and what is welded to it alone stays with it.
-fn welded_along(doc: &Document, welds: &[joints::Joint], jointed: &BTreeSet<u64>) -> BTreeSet<u64> {
-    if welds.is_empty() {
+/// The occurrences that `held` ([`Document::held_joints`]: welds, and what holds a part in its component)
+/// ties to those of `jointed` that are not grounded, directly or through others: they go with them,
+/// through a full turn too. A grounded one stays, and what is tied to it alone stays with it.
+fn held_along(doc: &Document, held: &[joints::Joint], jointed: &BTreeSet<u64>) -> BTreeSet<u64> {
+    if held.is_empty() {
         return BTreeSet::new();
     }
     let still: BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     let mut along: BTreeSet<u64> = jointed.difference(&still).copied().collect();
     loop {
         let before = along.len();
-        for weld in welds {
-            let ends = [&weld.a, &weld.b].into_iter().flat_map(|o| std::iter::once(o.occurrence).chain(o.inside.iter().copied()));
+        for tie in held {
+            let ends = [&tie.a, &tie.b].into_iter().flat_map(|o| std::iter::once(o.occurrence).chain(o.inside.iter().copied()));
             if ends.clone().any(|id| along.contains(&id)) {
                 along.extend(ends.filter(|id| !still.contains(id)));
             }
@@ -931,7 +931,7 @@ impl ContactGeometry {
             }
         }
         let state = start.model.state();
-        jointed.extend(welded_along(&start_doc, &start_doc.weld_joints(&state, &[]), &jointed));
+        jointed.extend(held_along(&start_doc, &start_doc.held_joints(&state), &jointed));
         let mut moving = Vec::with_capacity(self.bodies.len());
         for body in &self.bodies {
             let jointed = body.path.iter().any(|id| jointed.contains(id));

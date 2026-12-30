@@ -5996,6 +5996,8 @@ pub mod combine;
 pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
+#[path = "joints_component_ties.rs"]
+mod component_ties;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
