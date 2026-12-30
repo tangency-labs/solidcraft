@@ -39,6 +39,10 @@ pub struct AddParams {
     /// centre marks the holes make.
     pub holes: Vec<EdgeParam>,
     pub overshoot_mm: f64,
+    /// Start a pitch circle's radial centre lines at the circle's centre, out through each hole,
+    /// instead of drawing them across the holes alone. One or two holes make no such lines.
+    #[serde(default)]
+    pub from_centre: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -53,7 +57,12 @@ pub struct CircleParams {
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
     pub circle: CircleId,
-    pub overshoot_mm: f64,
+    /// Left out: as it is.
+    #[serde(default)]
+    pub overshoot_mm: Option<f64>,
+    /// Whether the radial lines start at the circle's centre. Left out: as it is.
+    #[serde(default)]
+    pub from_centre: Option<bool>,
 }
 
 /// A hole the circle goes through: its centre in the design frame and its radius.

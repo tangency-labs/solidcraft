@@ -175,6 +175,20 @@ impl EdgeCurve {
     pub fn kind(&self) -> EdgeCurveKind {
         EdgeCurveKind::from_held(self.0.kind())
     }
+
+    /// The point of a curved edge that lies farthest along a direction, where the curve turns back
+    /// along it: this build has no kernel to find it.
+    #[must_use]
+    pub fn farthest_turn(&self, _way: Vec3) -> Option<Vec3> {
+        unanswered("farthest_turn", None)
+    }
+
+    /// Which of the curve's two turns along a direction is the one picked along another: this
+    /// build has no kernel to tell.
+    #[must_use]
+    pub fn turn_side(&self, _way: Vec3, _picked: Vec3) -> Option<std::cmp::Ordering> {
+        unanswered("turn_side", None)
+    }
 }
 
 impl Body {
@@ -285,6 +299,12 @@ impl Body {
     #[must_use]
     pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
         unanswered("Body::outline_prepared", None)
+    }
+
+    /// The record prepared for the silhouettes of one face: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared_for(&self, _face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        unanswered("Body::outline_prepared_for", None)
     }
 
     /// Whether the body's kernel reads it as it will for measuring and every step after: a body
@@ -585,6 +605,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn faces_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
         refused("the faces within reach of a point")
+    }
+
+    /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no edge.
+    pub fn edges_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
+        refused("the edges within reach of a point")
     }
 
     /// The faces among `among` flush with face `face`: one plane, their outward sides the same way
@@ -1116,6 +1144,14 @@ impl Body {
         refused("closest on faces")
     }
 
+    /// The point of each pair's face nearest the pair's point, with the face's normal there.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces_with_normals(&self, _pairs: &[(usize, Vec3)]) -> Result<Vec<Option<(Vec3, Option<Vec3>)>>> {
+        refused("closest on faces")
+    }
+
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
     ///
     /// # Errors
@@ -1562,6 +1598,14 @@ impl Body {
     /// Always: the stub build numbers no faces.
     pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
         refused("Body::point_inside_face")
+    }
+
+    /// A point inside each of `faces`, with the outward normal there.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self, _faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        refused("Body::points_inside_faces")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.

@@ -2,7 +2,9 @@
 
 A sketch lies on a plane: an origin plane, a construction plane or a planar face. Start one with
 **Create Sketch** (`sketch.create`) and click a plane, or pick a face first. Right-clicking a
-plane, in the view or on its browser row, offers **Create Sketch** on that plane too.
+plane, in the view or on its browser row, offers **Create Sketch** on that plane too. In a design
+that holds nothing yet, double-click an origin plane, in the view or on its browser row, to start
+the first sketch on it.
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
@@ -84,6 +86,38 @@ opening a design does not reinterpret old sketches.
 An explicit plane's `origin` takes numbers or length expressions over the design's parameters:
 `sketch.create {"plane": {"origin": [0, "station + 2 mm", 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}`.
 An origin whose expressions name parameters is kept, so the sketch moves when they change.
+
+**Positioning a sketch or construction plane from references**
+
+Scripts can pass an optional `attachment` to `sketch.create`, `sketch.redefine` and
+the `construct.plane.*` commands. To put the sketch origin over one construction
+point and aim its X axis at another, use these inputs with `sketch.create`.
+
+```json
+{
+  "plane": "XY",
+  "attachment": {
+    "origin": {"construct_point": "Pin"},
+    "toward": {"construct_point": "Target"},
+    "offset": ["gap", 0, 0],
+    "rotation": [0, 0, "15 deg"]
+  }
+}
+```
+
+Define the points and the length parameter `gap` first. The support sets the plane,
+including its own offset, flip or reversal. SolidCraft projects the origin and
+direction onto that plane each time the model changes. To align Y with an edge,
+use `"axis": "y"` and `"along": {"edge": [20, 0, 0]}` in place of `toward`.
+A direction perpendicular to the support has no in-plane direction and is refused.
+
+The local offset moves the origin along the aligned X, Y and normal directions.
+Rotations then turn the frame around its new origin, about local X, then the
+rotated Y, then the rotated Z. Each triple accepts numbers or expressions.
+Bare lengths use the design unit and bare angles use degrees.
+Omit either triple for zero movement. To share the frame, give the attachment to
+a named construction plane and select that plane in each sketch. When redefining
+a sketch or construction plane, omit `attachment` to keep it or pass `"attachment": null` to clear it.
 
 **Plane Through Axis And Point** (Model > Construct) creates a plane containing an
 origin or construction axis, straight model edge or sketch line, and a point off that
@@ -183,6 +217,15 @@ last point, bring it back and hold it still for about a third of a second: a lab
 pointer says Tangent Arc, and the next click ends an arc tangent to the last segment. The same
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
+
+While the **Line** chain is still active, choose **Round last corner** in **Feature Options**.
+This option appears when the last two segments are ordinary straight lines. Enter the radius in
+**Fillet**. The preview marks the part of each line to trim. Choose **OK** to round the corner
+and keep drawing from the same endpoint. **Esc** leaves the corner sharp. **Undo** restores
+the sharp corner in one step.
+
+Closing the outline ends the chain. To round a corner on a closed outline, choose **Fillet**
+on the **Sketch** tab and pick the corner.
 
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with

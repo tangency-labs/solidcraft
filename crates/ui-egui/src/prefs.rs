@@ -834,6 +834,40 @@ fn same_orientation(a: Camera, b: Camera) -> bool {
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
 
+/// The key held for fine steps in a value field (Preferences, Design: "Key for fine steps", #37117).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FineStepKey {
+    Shift,
+    Ctrl,
+    /// The default. A saved value this version doesn't know reads as this.
+    #[default]
+    #[serde(other)]
+    Alt,
+}
+
+impl FineStepKey {
+    pub const ALL: [Self; 3] = [Self::Alt, Self::Shift, Self::Ctrl];
+
+    /// The choice as `ui.prefs` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::Shift => "shift",
+            Self::Ctrl => "ctrl",
+        }
+    }
+
+    /// The key's name on this computer's keyboard. `Ctrl` is the Control key on a Mac too.
+    fn label(self) -> String {
+        match self {
+            Self::Alt => crate::ui_kit::chord_label("Alt"),
+            Self::Shift => crate::ui_kit::chord_label("Shift"),
+            Self::Ctrl => if cfg!(target_os = "macos") { "Control" } else { "Ctrl" }.to_owned(),
+        }
+    }
+}
+
 /// How the offer to stand a file up is made when its header names no program known to save Y up
 /// (Preferences: "For files from unknown programs", #7717). A file from SolidWorks is asked in the
 /// dialog (only the note when it already stands on Z, unless this is Ask); SolidCraft's own files
@@ -5245,6 +5279,11 @@ fn prepare_preferences(
     if let Some(value) = p.get("navigation_bar") {
         crate::navigation_bar::validate(value)?;
     }
+    if let Some(v) = p.get("fine_step_key")
+        && !FineStepKey::ALL.iter().any(|c| v.as_str() == Some(c.id()))
+    {
+        return Err("`fine_step_key` must be alt, shift or ctrl".into());
+    }
     if let Some(v) = p.get("stand_up_unknown")
         && !StandUpUnknown::ALL.iter().any(|c| v.as_str() == Some(c.id()))
     {
@@ -8726,10 +8765,12 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("fine_step_key", json!("shift"), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
             ("offer_stand_up", json!(false), PAGE_DESIGN),
@@ -15566,7 +15607,7 @@ mod tests {
         for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
@@ -16825,7 +16866,7 @@ mod graphics_preset_tests {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"theme":theme,"language":"en"}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
-            for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 click_graphics(&mut h, "Visual style", "prefs:visual_style");
                 h.step(&json!({"click":{"handle":format!("dialog:Visual style:{label}")}})).unwrap();
                 h.frames(3);
