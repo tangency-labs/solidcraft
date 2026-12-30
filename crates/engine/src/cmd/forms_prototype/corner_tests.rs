@@ -105,6 +105,9 @@ fn chains_that_cannot_turn_are_refused_and_change_nothing() {
     assert!(refused(&mut s, &elsewhere).contains("one edge at two places"));
     elsewhere[4]["fraction"] = json!(1.0);
     assert!(refused(&mut s, &elsewhere).contains("inside their edges"));
+    // The same edges, but the second lies across the point from the first, on no face with it.
+    let across = [0, 2, 1, 3, 0].map(|at| points[at].clone());
+    assert!(refused(&mut s, &across).contains("must lie on one face with the edge before it"));
     // Straight chains still refine, and a refined Form takes no corners.
     let straight = [0.0, 10.0].map(|x| cut(&s, [x, 0.0, 0.0], [x, 10.0, 0.0], 0.5));
     s.execute(COMMAND, &json!({"points":straight})).unwrap();

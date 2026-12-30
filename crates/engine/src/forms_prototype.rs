@@ -688,24 +688,30 @@ impl Form {
         // Around a corner of a face, one edge and the next share that corner.
         let turns = records.windows(2).any(|pair| pair[0].0.iter().filter(|id| pair[1].0.contains(id)).count() == 1);
         let Some(symmetry) = &self.symmetry else {
-            return if turns { self.cut_corners(records) } else { self.insert_source_points(records, state, tolerance, false) };
+            return if turns { self.cut_corners(&[records]) } else { self.insert_source_points(records, state, tolerance, false) };
         };
         // A chain that is its own mirror image names every face twice, which gives one seam.
         let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
         if turns {
-            return self.cut_corners(&[chain, mirrored].concat());
+            return self.cut_corners(&[&chain, &mirrored]);
         }
         self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
     }
     /// Local refinement only halves faces and cannot turn a corner. So such a chain splits the cage itself,
     /// which moves the surface slightly, as Insert Edge's whole loop does on an unrefined Form.
-    fn cut_corners(&mut self, records: &[InsertRecord]) -> Result<()> {
+    fn cut_corners(&mut self, chains: &[&[InsertRecord]]) -> Result<()> {
         if self.hierarchy.is_some() {
             return Err(error(
                 "Insert Point turns a corner only on a Form without local refinement or dissolved seams; here, pick opposite edges of each face",
             ));
         }
-        let cage = self.cage.cut_along(records, self.symmetry.as_ref()).map_err(error)?;
+        // The cut itself takes its edges in any order.
+        let has = |face: &[usize], edge: [usize; 2]| face.iter().zip(face.iter().cycle().skip(1)).any(|(&a, &b)| edge == [a, b] || edge == [b, a]);
+        let on_one_face = |pair: &[InsertRecord]| self.cage.faces.iter().any(|face| pair.iter().all(|&(edge, _)| has(face, edge)));
+        if !chains.iter().all(|chain| chain.windows(2).all(on_one_face)) {
+            return Err(error("each edge of a cut that turns a corner must lie on one face with the edge before it"));
+        }
+        let cage = self.cage.cut_along(&chains.concat(), self.symmetry.as_ref()).map_err(error)?;
         // A cut only adds points, so the others keep their numbers.
         self.replace_cage(cage, None)
     }

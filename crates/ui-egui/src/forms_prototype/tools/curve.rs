@@ -1,5 +1,6 @@
 //! Ordered transient Insert Point clicks consume the shared exact-curve cache.
 use super::*;
+use cad_geom::det;
 use std::collections::VecDeque;
 /// A pick: the edge, the share of the way along it, and the place on the surface.
 pub(super) type Point = ([usize; 2], f64, Vec3);
@@ -30,11 +31,17 @@ fn corner((from, ..): Point, (to, ..): Point) -> Option<usize> {
     from.into_iter().find(|id| from != to && to.contains(id))
 }
 /// Moves the points of a chain with a corner to where its cut lands. The cut splits the cage edges, and the
-/// surface runs past the new points: on regular faces a third of the way towards the middle of the edge.
+/// surface runs past the new points: on regular faces a third of the way towards the middle of the edge. A
+/// sharp point holds the surface: each step of its sharpness, which it has from the ends of the edge, halves
+/// that way.
 pub(super) fn show_landing(app: &SolveApp, points: &mut [Point]) {
+    let Some(form) = &app.session.forms_prototype else { return };
+    let sharpness = |id: usize| form.cage.vertex_creases.iter().find(|crease| crease.vertex == id).map_or(0.0, |crease| crease.sharpness);
     if points.windows(2).any(|pair| corner(pair[0], pair[1]).is_some()) {
         for (edge, share, place) in points {
-            let landing = curves::get(app, *edge).and_then(|curve| curve.at((*share * 2.0 + 0.5) / 3.0).ok());
+            let [from, to] = edge.map(sharpness);
+            let way = (0.5 - *share) / 3.0 * det::exp2(-(from + (to - from) * *share));
+            let landing = curves::get(app, *edge).and_then(|curve| curve.at(*share + way).ok());
             *place = landing.unwrap_or(*place);
         }
     }

@@ -1157,6 +1157,15 @@ mod tests {
         curve::show_landing(&app, &mut shown);
         let edge = curves.iter().find(|curve| curve.edge == start.0).unwrap();
         assert!(shown[0].2.dist(edge.at(start.1 * 2.0 / 3.0 + 1.0 / 6.0).unwrap()) < 1e-9);
+        // Sharp points hold the surface: at 1 the way is half as long, at the highest sharpness it is none.
+        for (sharpness, way) in [(1.0, 0.5), (10.0, 0.0)] {
+            let form = app.session.forms_prototype.as_mut().unwrap();
+            form.cage.vertex_creases = start.0.map(|vertex| solidcraft_feature_forms::VertexCrease { vertex, sharpness }).to_vec();
+            let mut shown = app.forms_prototype.tools.chain.clone();
+            curve::show_landing(&app, &mut shown);
+            assert!(shown[0].2.dist(edge.at(start.1 + way * (0.5 - start.1) / 3.0).unwrap()) < 1e-3, "{sharpness}");
+        }
+        app.session.forms_prototype.as_mut().unwrap().cage.vertex_creases.clear();
         let mut straight = vec![start];
         curve::show_landing(&app, &mut straight);
         assert_eq!(straight, [start]);
