@@ -53732,3 +53732,55 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// tangency-labs/solidcraft#16196: a sheet's edge is rounded where one face runs on past both its
+/// ends. The faces that cut the round square there are found by their corner marks and deleted
+/// again. A mark an earlier session left on a face names a corner of that session, whichever number
+/// it holds: the sheet's own two faces stay, and the round is the third.
+#[test]
+fn a_sheets_round_keeps_the_faces_an_earlier_session_marked() {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior, TagData};
+    use solidcore::EntityRef;
+    all_fixes();
+    let sheet = |at: [[f64; 3]; 4]| {
+        let sides: Vec<Curve> = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        solidcore_ops::sweep::planar_faces(&sides).unwrap()
+    };
+    let plate = sheet([
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 30.0, 0.0],
+        [0.0, 30.0, 0.0],
+    ]);
+    let down = sheet([
+        [20.0, 5.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [20.0, 20.0, -15.0],
+        [20.0, 5.0, -15.0],
+    ]);
+    for earlier in [None, Some([0, 1]), Some([1, 0]), Some([9, 9])] {
+        let b = solidcore_ops::stitch::sew(&[&plate, &down], 1e-6)
+            .unwrap()
+            .body;
+        let faces = b.kernel().face_list().to_vec();
+        assert_eq!(faces.len(), 2);
+        for (&face, &primary_id) in faces.iter().zip(earlier.iter().flatten()) {
+            let corner = TagData {
+                primary_id,
+                ..TagData::default()
+            };
+            let mark = Attribute::tag(ids::FILLET_CORNER_FACE, corner, Behavior::Copy);
+            b.kernel()
+                .add_attribute(EntityRef::Face(face), mark)
+                .unwrap();
+        }
+        let edge = nearest_edge(&b, [20.0, 12.5, 0.0]);
+        blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("marks {earlier:?}: {e}"));
+        assert_eq!(b.kernel().face_list().len(), 3, "marks {earlier:?}");
+    }
+}

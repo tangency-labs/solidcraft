@@ -82,6 +82,7 @@ impl FilletSession<'_> {
         if !(self.executive.mark_corner_patches || opens) {
             return Ok(());
         }
+        self.forget_earlier_marks()?;
         for (i, corner) in self.executive.corners.iter().enumerate() {
             let FilletObject::Corner(id) = *corner else {
                 return Err(invalid("executive corner is not a session corner"));
@@ -114,6 +115,20 @@ impl FilletSession<'_> {
                     .intermediate_identity(EntityRef::Face(face))?
                     .key;
                 self.objects.attributes.add_attribute(key, handle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Not the fork's (#16196): takes the corner marks an earlier session left on the target's
+    /// faces off them. Such a mark names a corner of that session, and [`Self::open_end_caps`]
+    /// would delete its face for a corner of this one.
+    fn forget_earlier_marks(&mut self) -> Result<()> {
+        for face in p1::faces(self.objects.target, None)? {
+            let key = self.target_identity(EntityRef::Face(face)).key;
+            let attributes = &mut self.objects.attributes;
+            while let Some(mark) = attributes.find_attribute(key, ids::FILLET_CORNER_FACE) {
+                attributes.remove_attribute(key, mark, false)?;
             }
         }
         Ok(())
