@@ -149,7 +149,7 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
                 settings.font_note = Some((font.to_string(), Note::Ready(reply["font_note"].as_str().map(str::to_string))));
             }
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => super::say_refused(app, COMMAND, &error),
     }
 }
 

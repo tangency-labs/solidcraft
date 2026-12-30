@@ -18,8 +18,8 @@
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
-//! A Mirror of bodies shows its copies as green see-through ghosts, joined or not, and says
-//! whether a copy meets the body it was made from: the dialog sets its operation from that.
+//! A Mirror shows separate or touching copies as green see-through ghosts. When the plane crosses a body,
+//! Join shows the resulting solid, including any recess the union fills.
 
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
@@ -31,6 +31,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
+use solidcraft_engine::cmd::MirrorContact;
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
@@ -38,6 +39,7 @@ use solidcraft_engine::kernel::history::Change;
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
+use crate::viewport::ShadedEdges;
 use solidcraft_theme::Tokens;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -82,8 +84,9 @@ pub struct Colors {
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
     /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
-    /// wireframe, 3 shaded with hidden edges). In wireframe, what a Move moves is drawn by its
-    /// edges alone (`move_preview`), with no faces (where it has edges) and no ghost, so what is
+    /// wireframe, 3 shaded with hidden edges, 4 shaded with sharp edges, 5 shaded with faint tangents).
+    /// In wireframe, a Move draws the moving body by its edges alone (`move_preview`),
+    /// with no faces (where it has edges) and no ghost, so what is
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
@@ -128,6 +131,11 @@ impl Colors {
     /// The view style is wireframe: bodies are drawn by their edges alone.
     pub fn wireframe(&self) -> bool {
         self.style == 2
+    }
+
+    /// A preview keeps its outlines, but omits tangent joins when the view shows only sharp edges.
+    pub(crate) fn shaded_edges(&self) -> ShadedEdges {
+        ShadedEdges::from_style(self.style)
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -176,6 +184,9 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
+    /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
+    /// ([`PreviewState::sealed`]).
+    pub sealed: Vec<String>,
     /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
     /// the Hole window shows it.
     pub hole_past_body: Option<String>,
@@ -351,6 +362,7 @@ pub struct JointInteraction {
 
 #[derive(Default)]
 struct PreviewWork {
+    line_corner: Option<Arc<crate::sketch_line_arc::LineCorner>>,
     progress: Arc<Progress>,
     /// The design's revision the commands run on ([`Evaluation::revision`]).
     revision: u64,
@@ -456,6 +468,11 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
+    /// The bodies the previewed feature leaves a closed cavity in, where the preview runs its cut
+    /// (#35111): a tool feature's preview shows its tool alone, and [`crate::op_auto`] runs its Cut.
+    /// They stay while the preview of newer inputs is worked out, as that check's do, and go with their
+    /// window and design as its do too.
+    pub sealed: Vec<String>,
     /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// A preview is being computed.
@@ -752,6 +769,7 @@ impl PreviewState {
         self.refused = None;
         self.plugin_view = None;
         self.warning = None;
+        self.sealed.clear();
         self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
@@ -895,6 +913,7 @@ impl PreviewState {
                 self.error = b.error;
                 self.refused = b.refused;
                 self.warning = b.warning;
+                self.sealed = b.sealed;
                 self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -951,6 +970,7 @@ impl PreviewState {
                 self.error = Some(e);
                 self.refused = None;
                 self.warning = None;
+                self.sealed.clear();
                 self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
@@ -1230,6 +1250,15 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // The sizes of a feature dragged (#37089): what it is made on, its path, axis, type,
+            // side, thread and operation are its setup.
+            "solid.revolve" => &["angle", "angle2"],
+            "solid.hole" => &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"],
+            "solid.thread" => &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"],
+            "solid.pipe" => &["diameter", "wall"],
+            "solid.sweep" => &["twist", "scale"],
+            "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
+            "surface.offset" => &["distance"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
             // the next computes. Its placement, axis, section shape, ends and operation are its
             // setup.
@@ -1299,6 +1328,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::control_joint_drive::expire(app);
+    if let Some(opened) = app.dialog.as_ref().map(|d| d.opened) {
+        crate::op_auto::forget_sealed_of_others(app, opened);
+    }
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
         app.preview.clear();
@@ -1392,6 +1424,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     // The File Open placement previews the SVG in a new XY sketch, even when another sketch is
     // active. An Insert SVG preview of the same file belongs to the active design instead.
     let opens_drawing = app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, crate::dialogs::Kind::InsertDrawing(p) if p.opens_design()));
+    let line_corner = app.dialog.as_ref().and_then(|d| d.line_corner.clone());
+    if line_corner.is_some() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "round last corner").hash(&mut h);
+        key = h.finish();
+    }
     if opens_drawing {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (key, "open drawing").hash(&mut h);
@@ -1490,7 +1528,15 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             scratch.prime(evaluated);
         }
         let revision = app.session.revision;
-        spawn(&mut app.preview, key, scratch, cmds, colors, tool, PreviewWork { revision, fallback, joined: lit, certify, ..PreviewWork::default() });
+        spawn(
+            &mut app.preview,
+            key,
+            scratch,
+            cmds,
+            colors,
+            tool,
+            PreviewWork { revision, fallback, joined: lit, certify, line_corner, ..PreviewWork::default() },
+        );
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
     let waiting_certify_timer = app.preview.certify_retry == Some(key) && app.preview.typing;
@@ -1664,16 +1710,13 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress, revision, fallback, joined, certify } = work;
+    let (progress, revision, certify) = (work.progress.clone(), work.revision, work.certify);
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
-    let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
-        let outcome = scratch.stop_token().within(|| {
-            solidcraft_engine::doc::progress::watch(watched, || {
-                compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
-            })
-        });
+        let outcome = scratch
+            .stop_token()
+            .within(|| solidcraft_engine::doc::progress::watch(work.progress.clone(), || compute_candidate(&scratch, &cmds, colors, tool, &work)));
         let _ = tx.send(with_revision(outcome, revision));
     });
     match spawned {
@@ -1690,8 +1733,8 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let PreviewWork { progress: _progress, revision, fallback, joined, certify } = work;
-    let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref()), revision);
+    let (revision, certify) = (work.revision, work.certify);
+    let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
@@ -1709,14 +1752,11 @@ fn with_revision(mut outcome: WorkerResult, revision: u64) -> WorkerResult {
     outcome
 }
 
-fn compute_candidate(
-    scratch: &Session,
-    cmds: &[(String, Value)],
-    colors: Colors,
-    tool: bool,
-    joined: Option<&[String]>,
-    fallback: Option<&[(String, Value)]>,
-) -> WorkerResult {
+fn compute_candidate(scratch: &Session, cmds: &[(String, Value)], colors: Colors, tool: bool, work: &PreviewWork) -> WorkerResult {
+    let (joined, fallback) = (work.joined.as_deref(), work.fallback.as_deref());
+    if let Some(corner) = &work.line_corner {
+        return compute_visible(scratch, cmds, colors, Some(corner));
+    }
     let result = if tool {
         compute_tool_outcome(scratch, cmds, colors)
     } else if let Some(lit) = joined {
@@ -1775,6 +1815,26 @@ fn offers_trim_pieces(command: &str, params: &Value) -> bool {
     split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
 }
 
+fn compute_visible(s: &Session, cmds: &[(String, Value)], colors: Colors, corner: Option<&crate::sketch_line_arc::LineCorner>) -> WorkerResult {
+    let preview = match s.preview_visible_world(cmds) {
+        Ok(preview) => preview,
+        Err(error) => return WorkerResult::err(error),
+    };
+    if let Some(corner) = corner
+        && let Err(error) = corner.check(&preview)
+    {
+        return WorkerResult::settled(Err(error));
+    }
+    WorkerResult::settled(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut built = build(&preview.before, &preview.after, colors);
+            built.bounds = state_bounds(&preview.after);
+            built
+        }))
+        .map_err(|_| "the preview failed".to_string()),
+    )
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -1808,18 +1868,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
             Some("construct.plane.along_path" | "solid.transform_face")
         ) || places_components(command, params)
     }) {
-        let preview = match s.preview_visible_world(cmds) {
-            Ok(preview) => preview,
-            Err(error) => return WorkerResult::err(error),
-        };
-        return WorkerResult::settled(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut built = build(&preview.before, &preview.after, colors);
-                built.bounds = state_bounds(&preview.after);
-                built
-            }))
-            .map_err(|_| "the preview failed".to_string()),
-        );
+        return compute_visible(s, cmds, colors, None);
     }
     // Joints and drives move occurrences: shown on the placed model. A Mirror of bodies in a
     // design with components placed away from their frames is shown here too, and still says
@@ -1839,7 +1888,18 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
-        return compute_mirror_outcome(s, p, colors);
+        // The reflected body alone can look like a second pocket where Join actually
+        // fills the first. Evaluate the same union as OK and keep it for OK to reuse.
+        let contact = s.mirror_contact(p).ok().flatten();
+        let mut outcome = if p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing) {
+            compute_whole_outcome(s, cmds, colors, &[])
+        } else {
+            compute_mirror_copies(s, p, colors)
+        };
+        if let Ok(b) = &mut outcome.job {
+            b.mirror_meets = contact.map(|c| (mirror_key(p), c != MirrorContact::Apart));
+        }
+        return outcome;
     }
     match as_new_body(cmds) {
         Some(_) => {
@@ -1872,8 +1932,9 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
 fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> WorkerResult {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-    let (p, mut evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
-        Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
+    let all_copies = crate::dialogs::pattern_edit_all_copies(cmds);
+    let (p, mut evaluated) = match match &all_copies {
+        Some(all) => s.preview_world(all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
         None => s
             .preview_world_evaluated(cmds)
             .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
@@ -1937,6 +1998,15 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // What the features warn of while they build: the sheet metal hardware dialog says so.
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+    let sealed =
+        |p: &solidcraft_engine::Preview| p.model.sealed_by_cut(&p.doc, p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
+    b.sealed = if all_copies.is_some() && features().any(|id| solidcraft_engine::doc::Model::may_seal(&p.doc, id)) {
+        // Drawn with the copies an edited Pattern leaves out, for them to be picked again; what OK
+        // makes has none of them, and only that says what is sealed in.
+        s.preview_world(cmds).map(|made| sealed(&made)).unwrap_or_default()
+    } else {
+        sealed(&p)
+    };
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
@@ -2198,11 +2268,8 @@ fn mirror_key(p: &Value) -> u64 {
     h.finish()
 }
 
-/// A Mirror of bodies as its preview shows it, joined or not: each copy a green see-through
-/// ghost where the view shows the bodies, the bodies themselves left as they are (lit as
-/// picked). A join runs once, on OK. Whether a copy meets the body it was made from comes with
-/// it, on the exact geometry ([`Session::mirror_meets`]).
-fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResult {
+/// Separate or just touching copies leave the picked bodies in place in the preview.
+fn compute_mirror_copies(s: &Session, p: &Value, colors: Colors) -> WorkerResult {
     let mut apart = p.clone();
     if let Value::Object(m) = &mut apart {
         m.insert("combine".into(), Value::Bool(false));
@@ -2217,7 +2284,6 @@ fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResul
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&preview.after);
-    b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
     WorkerResult::settled(Ok(b))
 }
 
@@ -2236,6 +2302,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2278,7 +2345,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
-        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
+        ghost_mesh(&mut sc, &m, fill, edge, c.shaded_edges(), |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
     preview_scene(sc)
 }
@@ -2286,7 +2353,14 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
 /// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
 /// preview.
-fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
+fn ghost_mesh(
+    sc: &mut GpuScene,
+    m: &Mesh,
+    fill: crate::gpu::PaletteIndex,
+    edge: crate::gpu::PaletteIndex,
+    edges: ShadedEdges,
+    keep: impl Fn([Vec3; 3]) -> bool,
+) {
     for t in &m.triangles {
         let Some(corners) = m.tri(t) else { continue };
         if !keep(corners) {
@@ -2300,9 +2374,9 @@ fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge:
         }
     }
     for (ei, e) in m.edges.iter().enumerate() {
-        if m.shaded_edge_visible(ei) {
+        if let Some((ink, width)) = edges.preview_line(sc, m, ei, edge) {
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
             }
         }
     }
@@ -2348,14 +2422,19 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
         for (ei, e) in m.edges.iter().enumerate() {
-            if m.shaded_edge_visible(ei) {
+            if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                 for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, op != "join");
+                    sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, op != "join");
                 }
             }
         }
     }
     preview_scene(sc)
+}
+
+/// Whether `cmds` cut with a tool of their own, which their preview draws without the cut.
+pub(crate) fn cuts_with_a_tool(cmds: &[(String, Value)]) -> bool {
+    as_new_body(cmds).is_some_and(|(_, op)| op == "cut")
 }
 
 /// The same commands making a new body instead of joining, cutting or intersecting, and the
@@ -2501,7 +2580,7 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     let m = kept.mesh();
     let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
     let edge = b.scene.color(c.edge);
-    ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
+    ghost_mesh(&mut b.scene, &m, fill, edge, c.shaded_edges(), |_| true);
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
@@ -2751,11 +2830,16 @@ fn build_scene(
         }
         let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !style.edges || !(if style.faces { am.shaded_edge_visible(ei) } else { am.edge_visible(ei) }) {
+            if !style.edges {
                 continue;
             }
+            let Some((ink, width)) =
+                (if style.faces { c.shaded_edges().preview_line(&mut sc, &am, ei, line) } else { am.edge_visible(ei).then_some((line, 1.3)) })
+            else {
+                continue;
+            };
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                 if style.hidden_edges {
                     sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
                 }
@@ -2836,9 +2920,9 @@ fn build_scene(
                 // edges (the renderer draws no on-top line of a preview).
                 let edge = sc.color([colour[0], colour[1], colour[2], 255]);
                 for (ei, e) in m.edges.iter().enumerate() {
-                    if m.shaded_edge_visible(ei) {
+                    if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                            sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                         }
                     }
                 }
@@ -2863,6 +2947,7 @@ fn build_scene(
         error: None,
         refused: None,
         warning: None,
+        sealed: Vec::new(),
         hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -3212,6 +3297,9 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
         _ => None,
     };
     let mut budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
+    if let Some(corner) = app.dialog.as_ref().and_then(|d| d.line_corner.as_ref()) {
+        corner.paint_trim(app, painter, proj);
+    }
     let curves: usize = app.preview.sketches.iter().map(|preview| paint_sketch(preview, painter, proj, &mut budget, place)).sum();
     crate::scenario::publish_count("sketch_preview_curves", curves as f64);
 }
@@ -3229,13 +3317,41 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
+    // On a single-axis flip, text keeps unmirrored glyph shapes at the mirrored text anchor.
+    let single_flip = place.is_some_and(|p| p.flip_x != p.flip_y);
+    let text_anchor = |link_id: Option<&str>| -> Option<cad_values::Vec2> {
+        let link = sketch.sketch.link(link_id?)?;
+        if link.kind != solidcraft_engine::sketch::LinkKind::Text {
+            return None;
+        }
+        match link.source {
+            solidcraft_engine::sketch::LinkSource::Text { at, .. } => Some(at),
+            _ => None,
+        }
+    };
     let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
+    let mut text_point_anchors = std::collections::HashMap::new();
     for index in &preview.curves {
-        crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        let anchor = single_flip.then(|| sketch.sketch.curves.get(*index).and_then(|c| text_anchor(c.link.as_deref()))).flatten();
+        if let (Some(p), Some(anchor)) = (place, anchor) {
+            if let Some(curve) = sketch.sketch.curves.get(*index) {
+                for pid in curve.kind.point_ids() {
+                    text_point_anchors.entry(pid).or_insert(anchor);
+                }
+            }
+            let text_placed = move |seg| crate::dialogs_insert_drawing::placed_text_seg(seg, anchor, p);
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, Some(&text_placed));
+        } else {
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        }
     }
     for index in &preview.points {
-        let point = sketch.sketch.point(*index).map(|q| place.map_or(q, |p| crate::dialogs_insert_drawing::placed(q, p)));
+        let point = sketch.sketch.point(*index).map(|q| match (place, text_point_anchors.get(index)) {
+            (Some(p), Some(&anchor)) => crate::dialogs_insert_drawing::placed_text_point(q, anchor, p),
+            (Some(p), None) => crate::dialogs_insert_drawing::placed(q, p),
+            (None, _) => q,
+        });
         if let Some(screen) = point.and_then(|q| proj.to_screen(sketch.plane.to_world(q))) {
             painter.circle_filled(screen, 3.0, stroke.color);
         }
@@ -3611,6 +3727,7 @@ mod tests {
             error: None,
             refused: None,
             warning: None,
+            sealed: Vec::new(),
             hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,
@@ -4379,9 +4496,8 @@ mod tests {
             .count()
     }
 
-    /// A Mirror of bodies previews its copy as a green see-through ghost, joined or not, never a
-    /// solid New Body yellow, and says whether the copy meets its body, for the picks of bodies
-    /// and plane apart from the operation.
+    /// Separate copies stay green and see-through, including Join across a gap. The contact
+    /// check depends on the bodies and plane alone.
     #[test]
     fn a_mirror_previews_its_copy_as_a_ghost_and_says_whether_it_meets() {
         let mut s = solidcraft_engine_app::session();
@@ -4403,10 +4519,44 @@ mod tests {
         }
         let on_face = compute(&s, &[mirror(10.0, false)], c).unwrap();
         assert_eq!(on_face.mirror_meets.map(|(_, meets)| meets), Some(true), "mirrored about its own face");
+        let touching = compute(&s, &[mirror(10.0, true)], c).unwrap();
+        assert!(touching.replaced.is_empty());
+        assert!(count(&touching.scene, &touching.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored) > 0);
         let through = compute(&s, &[mirror(7.0, false)], c).unwrap();
         assert_eq!(through.mirror_meets.map(|(_, meets)| meets), Some(true), "mirrored through itself");
         assert_eq!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(30.0, true).1), "the operation is not a pick");
         assert_ne!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(10.0, false).1));
+    }
+
+    /// A through hole on one side of a full plate is filled by the opposite half on Join.
+    /// The preview must replace the plate, leaving the live model and its hole untouched.
+    #[test]
+    fn mirror_join_previews_the_union_instead_of_a_reflected_hole() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":40,"width":20,"height":5,"corner":[-20,0,0],"body_name":"Plate"})).unwrap();
+        s.execute("solid.hole", &json!({"position":[-12,10,5],"diameter":4})).unwrap();
+        let c = colors();
+        let mut cmds = [("solid.mirror".to_string(), json!({"bodies":["Plate"],"plane":"YZ","combine":true}))];
+        let b = compute(&s, &cmds, c).unwrap();
+        assert_eq!(b.mirror_meets, Some((mirror_key(&cmds[0].1), true)));
+        assert_eq!(b.replaced, ["Plate"]);
+        assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored), 0);
+        let evaluation = b.evaluated.unwrap();
+        assert_eq!(evaluation.cmds, cmds);
+        let point = Vec3::new(-12.0, 10.0, 2.5);
+        let at_hole = |st: &ModelState| st.body("Plate").unwrap().body.classify_point(point).unwrap();
+        assert_eq!(at_hole(&s.model.state()), solidcraft_engine::kernel::PointClass::Outside);
+
+        cmds[0].1["combine"] = json!(false);
+        let separate = compute(&s, &cmds, c).unwrap();
+        assert!(separate.replaced.is_empty());
+        assert!(count(&separate.scene, &separate.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored) > 0);
+
+        s.prime(&evaluation.model);
+        for (command, params) in evaluation.cmds {
+            s.execute(&command, &params).unwrap();
+        }
+        assert_eq!(at_hole(&s.model.state()), solidcraft_engine::kernel::PointClass::Inside);
     }
 
     /// The Mirror dialog sets its operation from where the copy lands: Join when it touches or
@@ -4798,13 +4948,18 @@ mod tests {
             )
         };
         // (faces, edges, wireframe edges, hidden edges) for each style.
-        for (style, expected) in
-            [(0, (true, true, false, false)), (1, (true, false, false, false)), (2, (false, false, true, false)), (3, (true, true, false, true))]
-        {
+        for (style, expected) in [
+            (0, (true, true, false, false)),
+            (1, (true, false, false, false)),
+            (2, (false, false, true, false)),
+            (3, (true, true, false, true)),
+            (4, (true, true, false, false)),
+            (5, (true, true, false, false)),
+        ] {
             let posed = build_motion(&before, &after, Colors { style, ..c });
             assert_eq!(drawn(&posed), expected, "style {style}");
         }
-        for style in 0..4 {
+        for style in 0..=5 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
     }
@@ -4903,6 +5058,21 @@ mod tests {
         assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
+    }
+
+    #[test]
+    fn sharp_edges_hide_the_tangent_joins_in_a_fillet_preview() {
+        let s = plate();
+        let cmds = [("solid.fillet".to_string(), json!({"edges": [[0, 0, 10]], "radius": 3}))];
+        let p = s.preview(&cmds).unwrap();
+        let ordinary = build(&p.before, &p.after, colors()).scene;
+        let sharp = build(&p.before, &p.after, Colors { style: 4, ..colors() }).scene;
+        assert_eq!(sharp.tris, ordinary.tris, "the round is shaded as before");
+        assert!(!sharp.lines.is_empty(), "the plate's corners and the ends of the round remain");
+        assert!(sharp.lines.len() < ordinary.lines.len(), "the two tangent sides of the round disappear");
+        let faint = build(&p.before, &p.after, Colors { style: 5, ..colors() }).scene;
+        assert_eq!(faint.lines.len(), ordinary.lines.len());
+        assert_ne!(faint.lines, ordinary.lines, "the preview draws the tangent sides with the faint line");
     }
 
     /// Scale's preview hides the old body and draws no ghost of it, so a body scaled down is not

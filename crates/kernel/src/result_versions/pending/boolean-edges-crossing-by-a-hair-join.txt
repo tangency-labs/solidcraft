@@ -1,0 +1,1 @@
+boolean: two bodies whose edges cross a hair past the tolerance join to one body, not two that touch (tangency-labs/solidcraft#29806)

@@ -124,6 +124,7 @@ pub(crate) fn plate() -> Drawing {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            tolerance_from: None,
             text_height: None,
             length_format: None,
             alternate_unit: None,
@@ -2712,6 +2713,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
                 radians_trig: false,
                 units: None,
+                coordinates: Default::default(),
             });
             "equations"
         };

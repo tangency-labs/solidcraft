@@ -121,21 +121,17 @@ impl LoopSegSource {
         }
     }
 
-    /// The sources of the two halves of a free-form segment split at the middle of its parameters.
-    fn halved(&self) -> [LoopSegSource; 2] {
-        let (first, second) = match self.span {
-            Some(LoopParamSpan::Range([t0, t1])) => {
-                let mid = 0.5 * (t0 + t1);
-                (Some(LoopParamSpan::Range([t0, mid])), Some(LoopParamSpan::Range([mid, t1])))
+    /// The source of the part of a free-form segment from `from` to `to` of its parameters (0 to 1).
+    fn part(&self, from: f64, to: f64) -> LoopSegSource {
+        let within = |a: f64, b: f64| [a + (b - a) * from, a + (b - a) * to];
+        let span = self.span.map(|span| match span {
+            LoopParamSpan::Range([t0, t1]) => LoopParamSpan::Range(within(t0, t1)),
+            LoopParamSpan::Exact { seg_index, seg_count, u0, u1 } => {
+                let [u0, u1] = within(u0, u1);
+                LoopParamSpan::Exact { seg_index, seg_count, u0, u1 }
             }
-            Some(LoopParamSpan::Exact { seg_index, seg_count, u0, u1 }) => {
-                let mid = 0.5 * (u0 + u1);
-                let part = |u0, u1| Some(LoopParamSpan::Exact { seg_index, seg_count, u0, u1 });
-                (part(u0, mid), part(mid, u1))
-            }
-            None => (None, None),
-        };
-        [first, second].map(|span| LoopSegSource { span, ..self.clone() })
+        });
+        LoopSegSource { span, ..self.clone() }
     }
 }
 
@@ -935,7 +931,7 @@ fn restore_exact(
     let into_loop = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<LoopSegSource>) {
         let (mut segs, mut sources) = (Vec::new(), Vec::new());
         runs.into_iter().for_each(|r| r.push_into(together, &mut segs, &mut sources));
-        if part_of_one { halved_where_narrow(segs, sources) } else { (segs, sources) }
+        if part_of_one { cut_where_narrow(segs, sources) } else { (segs, sources) }
     };
     let Some((by_chords, at)) = corners else {
         let (segs, sources) = into_loop(runs, false);
@@ -1169,26 +1165,37 @@ impl Run {
 }
 
 /// How narrow a loop made of one piece of a curve may be where it meets itself before it goes on as
-/// two pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
+/// several pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
 /// turn, and SMLib's check refuses a wall that turns back by more than 170°
 /// (`Bad NonMonotonic CPts`), extruded, revolved or lofted.
 const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
 
-/// `segs`, the loop a part of a curve makes from its crossing back to it, in two halves where it
-/// meets itself more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls. Each half has
-/// its half of the source's parameters.
-fn halved_where_narrow(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Vec<LoopSegSource>) {
+/// How narrow such a loop is cut off its middle: 3° (radians). Cut half-way, a loop narrower than
+/// about 2.7° can make a body SMLib's check refuses (`Bad Gap`, `Bad CurveCusp`, #42200).
+const NEEDLE_CLOSE: f64 = 0.052_359_877_559_829_9;
+
+/// Where a loop narrower than [`NEEDLE_CLOSE`] is cut, in its parameter. The kernel joins the pieces of
+/// one curve again and breaks such a run at the piece in its middle (`broken_at_seams`), so its two
+/// walls meet at the first cut.
+const NEEDLE_CUTS: [f64; 2] = [0.4, 0.7];
+
+/// `segs`, the loop a part of a curve makes from its crossing back to it, cut where it meets itself
+/// more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls. Half-way, and at
+/// [`NEEDLE_CUTS`] below [`NEEDLE_CLOSE`]. Each piece has its share of the source's parameters.
+fn cut_where_narrow(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Vec<LoopSegSource>) {
     let ([seg], [source]) = (&segs[..], &sources[..]) else { return (segs, sources) };
     if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
         return (segs, sources);
     }
     let between = (seg.start_tangent().angle() - (-seg.end_tangent()).angle()).rem_euclid(TAU);
-    if between.min(TAU - between) > NARROW_CLOSE {
+    let between = between.min(TAU - between);
+    if between > NARROW_CLOSE {
         return (segs, sources);
     }
-    let (first, second) = seg.split_at(0.5);
-    let halves = source.halved();
-    (vec![first, second], halves.into())
+    let [first, second] = NEEDLE_CUTS;
+    let needle = [0.0, first, second, 1.0];
+    let ends: &[f64] = if between < NEEDLE_CLOSE { &needle } else { &[0.0, 0.5, 1.0] };
+    ends.windows(2).map(|w| (seg.part(w[0], w[1]), source.part(w[0], w[1]))).unzip()
 }
 
 /// The plain piece with its end moved to `p`, and a chord's parameter there with it.
@@ -2662,14 +2669,32 @@ fn side_of(shape: &Shape, q: Vec2) -> f64 {
 /// The part of the free-form segment `seg` from `from` to `to` (two points on it), in that
 /// direction; `None` when either point lies further than `tol` from the segment or the two are
 /// one point of it.
-fn exact_between(seg: &Seg2, from: Vec2, to: Vec2, tol: f64) -> Option<Seg2> {
-    let (t0, t1) = (seg.closest_param(from), seg.closest_param(to));
+fn part_between(seg: &Seg2, (t0, t1): (f64, f64), (from, to): (Vec2, Vec2), tol: f64) -> Option<Seg2> {
     if seg.point_at(t0).dist(from) > tol || seg.point_at(t1).dist(to) > tol || (t1 - t0).abs() < 1e-12 {
         return None;
     }
     // `part` carries `hi` into the tail, whose parameter a conic's split re-normalises.
     let part = seg.part(t0.min(t1), t0.max(t1));
     Some(if t0 <= t1 { part } else { part.reversed() })
+}
+
+/// [`part_between`] for a chord, or a part of one, with the two ends looked for on the stretch of
+/// the segment the chord was sampled from: where the segment crosses itself, its nearest point to
+/// an end can be on the other pass (#43806). Half a sample either side allows for a crossing that
+/// lies just past the chord's own samples.
+fn exact_under(
+    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    places: &Places,
+    (ci, k, j, _): Piece,
+    (from, to): (Vec2, Vec2),
+    tol: f64,
+) -> Option<Seg2> {
+    let seg = exact.get(&ci)?.get(k)?;
+    let at = places.get(&(ci, k))?;
+    let (lo, hi) = (*at.get(j)?, *at.get(j + 1)?);
+    let half = (hi - lo) / 2.0;
+    let range = ((lo - half).max(0.0), (hi + half).min(1.0));
+    part_between(seg, (place_on(seg, from, range), place_on(seg, to, range)), (from, to), tol)
 }
 
 /// Samples of the free-form curve between a chord's ends that a crossing check looks at.
@@ -3799,10 +3824,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // the arc's outside, starts off on its inside).
     let course_of = |h: usize| -> Option<Seg2> {
         let (seg, _, _) = half_edge(&edges, h)?;
-        let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
+        let Some(tag) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
         #[cfg(test)]
         tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
-        Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
+        Some(exact_under(&exact, &places, tag, (seg.start(), seg.end()), tol).unwrap_or(seg))
     };
     // The walk asks for a half-edge's course when it takes it, at its twin, and at each corner
     // it turns past it. It depends only on the edge, which no pass changes: worked out once.
@@ -3824,10 +3849,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // they turn one way at one end and the other way at the other (#38165). So are two whose
         // curves stay within the tolerance of each other all the way, as near the ends of a side
         // drawn twice.
-        let part = |e: &Edge| {
-            let (ci, k, _, _) = e.tag?;
-            exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), tol)
-        };
+        let part = |e: &Edge| exact_under(&exact, &places, e.tag?, (e.seg.start(), e.seg.end()), tol);
         let one_course = |a: &Edge, b: &Edge| {
             turns == Turns::ByPieces
                 && (a.cut
@@ -5951,12 +5973,12 @@ mod tests {
     /// The part of a conic between two of its points ends at the second one: a conic's tail
     /// after a split has its parameter re-normalised, so the end is not at the old fraction.
     #[test]
-    fn exact_between_ends_a_conic_part_at_its_given_point() {
+    fn part_between_ends_a_conic_part_at_its_given_point() {
         let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(1.0, 1.0), b: Vec2::new(2.0, 0.0), w: 0.5 };
         let (from, to) = (conic.point_at(0.5), conic.point_at(0.75));
-        let part = exact_between(&conic, from, to, 1e-9).expect("both points lie on the conic");
+        let part = part_between(&conic, (0.5, 0.75), (from, to), 1e-9).expect("both points lie on the conic");
         assert!(part.start().dist(from) < 1e-9 && part.end().dist(to) < 1e-9, "{part:?}");
-        let back = exact_between(&conic, to, from, 1e-9).expect("both points lie on the conic");
+        let back = part_between(&conic, (0.75, 0.5), (to, from), 1e-9).expect("both points lie on the conic");
         assert!(back.start().dist(to) < 1e-9 && back.end().dist(from) < 1e-9, "{back:?}");
     }
 
@@ -6025,13 +6047,14 @@ mod tests {
         }
     }
 
-    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, and one just
-    /// wider is one: over one closed piece, SMLib's check refuses the wall. The curves are
+    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, one narrower than
+    /// 3° three, and one wider than 10.1° one: over one closed piece, SMLib's check refuses the wall.
+    /// From 2.9° to 3.2° no region of this curve is found at all, nor was in 0.74.0. The curves are
     /// x = 40 (t^3 - t) and y = k (1/4 - t^2) with t from -1.1 to 1.1, which cross themselves at
     /// t = 1 and -1 at the angle 2 atan(40 / k). The loop has an area of 8/15 of 40 k.
     #[test]
-    fn a_loop_that_closes_narrowly_is_two_pieces() {
-        for (degrees, pieces) in [(1.5_f64, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
+    fn a_loop_that_closes_narrowly_is_cut() {
+        for (degrees, pieces) in [(1.5_f64, 3), (2.8, 3), (3.3, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
             let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
             // Bézier points of the cubic from t = -1.1 to 1.1: x is odd and y even about t = 0.
             let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
@@ -6073,6 +6096,32 @@ mod tests {
             let right = found.len() == 2 && lobes.iter().all(|l| found.iter().any(|(a, _)| (a - l).abs() < 1e-3));
             assert!(right || (!found.is_empty() && found.iter().all(|(_, pieces)| *pieces > 100)), "{scale}: {found:?}");
         }
+    }
+
+    /// The chords of this cubic cross within the tolerance of both its passes there, so the point
+    /// nearest a chord's end can be on the other pass: the walk turned by the wrong one and gave the
+    /// loop as the whole outline, short by the region under the crossing (#43806). The areas are the
+    /// curve's integrals.
+    #[test]
+    fn a_chord_at_a_splines_own_crossing_is_turned_by_its_own_pass() {
+        let spline = vec![(56.668, -44.786), (84.977, 35.59), (29.954, 29.862), (70.141, -61.971)];
+        let sk = with_double_points(&[spline], &[vec![(70.141, -61.971), (56.668, -44.786)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [under, above] = areas[..] else { panic!("{areas:?}") };
+        assert!((under - 88.4978).abs() < 1e-3 && (above - 328.1489).abs() < 1e-3, "{areas:?}");
+    }
+
+    /// A second such curve, from the review of the fix: there the loop came out as an empty body
+    /// (#43806).
+    #[test]
+    fn a_narrow_loop_at_a_splines_own_crossing_has_its_own_area() {
+        let spline = vec![(75.573, 67.746), (64.409, 12.874), (53.388, -23.503), (72.392, 51.299)];
+        let sk = with_double_points(&[spline], &[vec![(72.392, 51.299), (75.573, 67.746)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [beside, inside] = areas[..] else { panic!("{areas:?}") };
+        assert!((beside - 2.9761).abs() < 1e-3 && (inside - 9.0267).abs() < 1e-3, "{areas:?}");
     }
 
     /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
@@ -8366,16 +8415,17 @@ mod tests {
 
     /// The pieces of a spline that crosses itself (#41751): each region's pieces join end to end, their
     /// parameters give their ends back on the curve, and the regions cover the curve once. A loop that
-    /// closes narrowly is two segments of its region (`halved_where_narrow`) and still one piece.
+    /// closes narrowly is two or three segments of its region (`cut_where_narrow`) and still one piece.
     #[test]
     fn profile_pieces_cover_a_spline_that_crosses_itself_once() {
-        let k = 40.0 / 2.5_f64.to_radians().det_tan();
-        let narrow = {
+        let narrow = |degrees: f64| {
+            let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
             let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
             let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
             vec![(-end, edge), (-inner, top), (inner, top), (end, edge)]
         };
-        for (name, points, loop_segs) in [("wide", vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], 1), ("5 degrees", narrow, 2)] {
+        let wide = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        for (name, points, loop_segs) in [("wide", wide, 1), ("5 degrees", narrow(5.0), 2), ("2.5 degrees", narrow(2.5), 3)] {
             for turned in [false, true] {
                 let mut points = points.clone();
                 if turned {
