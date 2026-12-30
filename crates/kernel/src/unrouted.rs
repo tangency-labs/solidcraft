@@ -1137,6 +1137,45 @@ mod tests {
         }
     }
 
+    /// In work on another kernel that kernel makes both tapered operations and holds what it made:
+    /// it is asked before solidcore is refused there. The areas and volumes are those worked out at
+    /// [`a_registered_kernel_makes_the_tapered_sheets`] and
+    /// [`a_registered_kernel_makes_the_tapered_thicken`]. A sheet solidcore holds stays with it, and
+    /// a kernel that takes neither operation is not replaced by solidcore.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn tapered_operations_run_on_the_kernel_the_work_is_on() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let both = holed_square_and_disc();
+        let square = flat_sheet([0.0, 0.0], [20.0, 20.0], None);
+        let held = hold(square.clone());
+        let end = solidcraft_kernel_api::record::Vec3::new(20.0, 0.0, 0.0);
+        let sheet = || extrude_sheet_tapered(&Plane::XY, &both, &[DraftCorner::PreserveCurvature; 2], 1.0, 5.0, 0.75_f64.atan());
+        let thick = |b: &Body| thicken_tapered(b, Vec3::ZERO, 1.0, end, 3.0, false);
+
+        let made = WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| [sheet(), thick(&held), thick(&square)]);
+        let refused: Vec<String> = made.iter().filter_map(|m| m.as_ref().err()).map(ToString::to_string).collect();
+        assert!(refused.is_empty(), "{refused:#?}");
+        // (what, whether the kernel of the work holds it, area or volume, faces)
+        let by_hand = [
+            ("a tapered sheet", true, 460.0 + 90.0 * std::f64::consts::PI, 6),
+            ("a tapered Thicken of its sheet", true, 800.0, 6),
+            ("a tapered Thicken of solidcore's sheet", false, 800.0, 6),
+        ];
+        for (body, (what, by_loopback, want, faces)) in made.into_iter().flatten().zip(by_hand) {
+            assert_eq!(body.held_body().is_some_and(|b| b.backend().0 == NAME), by_loopback, "{what}: who holds it");
+            let mass = crate::measure::measure_mass(&body).expect("measured");
+            let got = if body.is_surface() { mass.area } else { mass.volume };
+            assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, by hand {want}");
+            assert_eq!(body.face_count(), faces, "{what}");
+        }
+
+        for made in WorkKernel::only(std::sync::Arc::new(OneThickness::default())).run(|| [sheet(), thick(&held)]) {
+            assert!(matches!(made, Err(crate::KernelError::Refused { .. })), "a kernel that takes neither: {made:?}");
+        }
+    }
+
     /// The offset of faces picked by index marks the offset family whichever entry is called
     /// (#33587: Frame Trim's cope offsets a surface body's faces through [`offset_surface`]), and
     /// gives what solidcore's own gives: the six faces of a 10 mm cube moved 1 out apart (each a
