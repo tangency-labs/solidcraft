@@ -363,6 +363,8 @@ impl GeomFailure {
 }
 
 impl core::fmt::Display for GeomFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AttributeLineUnterminated {
@@ -515,6 +517,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a geometry utility that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn geom(operation: &'static str, failure: GeomFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -541,6 +545,8 @@ impl crate::SolidError {
     /// upstream site reports `status` (`SM_ERR_NULL_POINTER` for a `NER`).
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn geom_defect_with_status(
         operation: &'static str,
         why: &'static str,

@@ -12,6 +12,12 @@
 //! tolerance. A pair whose material lies the same way on both (two outsides, two bores) bounds a
 //! solid or air, not a wall.
 //!
+//! [`facing_cylinders_within`] also takes parallel axes a given distance apart (two rounds of a
+//! bend drawn a hair off concentric). The wall is then nowhere thinner or thicker than the radii's
+//! difference by more than that distance: a point of the outer cylinder is `outer radius` from its
+//! own axis, so between `outer radius - apart` and `outer radius + apart` from the inner's, and
+//! the inner cylinder is `inner radius` from there.
+//!
 //! Also the small readings an application needs about one such face: which side its material
 //! lies on ([`material_toward_axis`]), the directions that stay on it from one of its points
 //! ([`round_directions`]), the directions that stay inside the wall between two such faces
@@ -52,7 +58,14 @@ pub struct FacingCylinders {
     pub axis_point: Point3,
     /// The shared axis's unit direction (the first cylinder's).
     pub axis: Vec3,
+    /// How far apart the two axes are: 0 when they are one (within the zone tolerance). The wall
+    /// is `thickness` thick to within this everywhere.
+    pub apart: f64,
 }
+
+/// The largest sine of the angle between two axes some way apart that are taken for parallel: they
+/// come closer or part by no more than a micrometre along a kilometre.
+const PARALLEL: f64 = 1e-9;
 
 fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
@@ -70,6 +83,22 @@ pub fn facing_cylinders(
     a: &CylinderFace,
     b: &CylinderFace,
 ) -> Result<Option<FacingCylinders>> {
+    facing_cylinders_within(kernel, a, b, 0.0)
+}
+
+/// [`facing_cylinders`], the two axes also taken for a wall's when they are parallel and no more
+/// than `apart` from each other (never less than the zone tolerance): [`FacingCylinders::apart`] says
+/// how far they are, and so how far the wall departs from its thickness. `Ok(None)` also when the
+/// axes are as far apart as the radii differ, where the two cylinders touch or cross.
+///
+/// # Errors
+/// As [`facing_cylinders`], and for an `apart` that is negative or not finite.
+pub fn facing_cylinders_within(
+    kernel: &Kernel,
+    a: &CylinderFace,
+    b: &CylinderFace,
+    apart: f64,
+) -> Result<Option<FacingCylinders>> {
     let bad = |reason| SolidError::InvalidInput {
         operation: OP,
         reason,
@@ -82,16 +111,32 @@ pub fn facing_cylinders(
             return Err(bad("a cylinder's radius must be positive"));
         }
     }
+    if !(apart.is_finite() && apart >= 0.0) {
+        return Err(bad(
+            "how far apart the axes may be must be finite and not negative",
+        ));
+    }
     let (ua, ub) = (a.axis.unitize()?, b.axis.unitize()?);
     let tol = kernel.tolerances;
     // One axis: parallel within the angular tolerance, and the second axis line through the first
-    // axis's point (the shared axis reported), whichever point represents the second axis.
+    // axis's point (the shared axis reported), whichever point represents the second axis, or
+    // past it by no more than asked.
     if ua.cross(ub).length() > det::sin(tol.ang_tol_rad()) {
         return Ok(None);
     }
-    if (a.axis_point - b.axis_point).cross(ub).length() > tol.zone_tol_3d {
+    let between = (a.axis_point - b.axis_point).cross(ub).length();
+    if between > apart.max(tol.zone_tol_3d) {
         return Ok(None);
     }
+    let between = if between > tol.zone_tol_3d {
+        // Tilted axes come further apart along the wall, so what they are here would bound nothing.
+        if ua.cross(ub).length() > PARALLEL {
+            return Ok(None);
+        }
+        between
+    } else {
+        0.0
+    };
     // The material lies between them when the outer has it toward the axis and the inner away.
     let (outer, inner) = match (a.material_toward_axis, b.material_toward_axis) {
         (true, false) => (a, b),
@@ -99,7 +144,7 @@ pub fn facing_cylinders(
         _ => return Ok(None),
     };
     let thickness = outer.radius - inner.radius;
-    if thickness <= tol.zone_tol_3d {
+    if thickness <= between + tol.zone_tol_3d {
         return Ok(None);
     }
     Ok(Some(FacingCylinders {
@@ -107,6 +152,7 @@ pub fn facing_cylinders(
         mid_radius: inner.radius + (thickness * 0.5),
         axis_point: a.axis_point,
         axis: ua,
+        apart: between,
     }))
 }
 
@@ -308,6 +354,51 @@ mod tests {
         // The same radius: no wall.
         let same = cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, false);
         assert_eq!(facing_cylinders(&k, &outer, &same).unwrap(), None);
+    }
+
+    #[test]
+    fn rounds_a_little_off_concentric_pair_only_within_the_distance_asked_for() {
+        // The rounds of an L section 3 thick: radius 8.001 about (8.001, 8.001) outside, 5 about
+        // (8, 8) inside. The radii differ by 3.001 and the axes lie 0.001 sqrt(2) apart. Along the
+        // diagonal the wall is 3.001 - 0.001 sqrt(2) thick, the least it is anywhere.
+        let k = kernel();
+        let outside = cylinder([8.001, 8.001, 0.0], [0.0, 0.0, 1.0], 8.001, true);
+        let inside = cylinder([8.0, 8.0, 40.0], [0.0, 0.0, -1.0], 5.0, false);
+        let within = |apart| facing_cylinders_within(&k, &outside, &inside, apart);
+        let gap = 0.001 * std::f64::consts::SQRT_2;
+        assert_eq!(facing_cylinders(&k, &outside, &inside).unwrap(), None);
+        assert_eq!(within(0.0014).unwrap(), None);
+        let pair = within(0.0015).unwrap().unwrap();
+        assert!((pair.thickness - 3.001).abs() < 1e-12, "{pair:?}");
+        assert!((pair.mid_radius - 6.5005).abs() < 1e-12, "{pair:?}");
+        assert!((pair.apart - gap).abs() < 1e-12, "{pair:?}");
+        // The other way round: the same wall.
+        let back = facing_cylinders_within(&k, &inside, &outside, 0.0015)
+            .unwrap()
+            .unwrap();
+        assert!((back.apart - gap).abs() < 1e-12, "{back:?}");
+        // One axis: the same answer whatever is asked for, and nothing apart.
+        let centred = cylinder([8.0, 8.0, 0.0], [0.0, 0.0, 1.0], 8.0, true);
+        let one = facing_cylinders_within(&k, &centred, &inside, 1.0).unwrap();
+        assert_eq!(one, facing_cylinders(&k, &centred, &inside).unwrap());
+        assert_eq!(one.unwrap().apart, 0.0);
+        // Axes as far apart as the radii differ (3): the cylinders touch, or cross past that, so
+        // there is no wall all round between them.
+        for off in [3.0, 3.5] {
+            let touching = cylinder([8.0 + off, 8.0, 0.0], [0.0, 0.0, 1.0], 8.0, true);
+            let read = facing_cylinders_within(&k, &touching, &inside, 10.0).unwrap();
+            assert_eq!(read, None, "{off}");
+        }
+        // Tilted by 0.23 degrees, within the angular tolerance: 0.01 apart at one end, the axes are
+        // 0.11 apart 25 further on, so the wall has no such bound and is not paired.
+        let straight = cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, true);
+        let tilted = cylinder([0.01, 0.0, 0.0], [0.004, 0.0, 1.0], 8.0, false);
+        for (a, b) in [(&straight, &tilted), (&tilted, &straight)] {
+            assert_eq!(facing_cylinders_within(&k, a, b, 0.02).unwrap(), None);
+        }
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(within(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

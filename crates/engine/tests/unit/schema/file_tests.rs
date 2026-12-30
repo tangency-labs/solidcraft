@@ -4,9 +4,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportSdfParams, ExportStepParams, ExportStlParams, ExportUrdfParams,
-    FileExportResult, NewerFileReport, OpenElsewhere, OpenParams, OpenResult, OpenedDesign, RecoverParams, RecoverResult, RecoveryDiscardParams,
-    RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, UsdPurpose,
+    Export3mfParams, ExportMeshParams, ExportMjcfParams, ExportParams, ExportResult, ExportSdfParams, ExportStepParams, ExportStlParams,
+    ExportUrdfParams, FileExportResult, NewerFileReport, OpenElsewhere, OpenParams, OpenResult, OpenedDesign, RecoverParams, RecoverResult,
+    RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams, RecoveryListResult, UsdPurpose,
 };
 use crate::Session;
 use crate::recovery::Autosaver;
@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ap242_edition",
             "bodies",
+            "check_uncertainty",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -67,6 +68,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
+            "base_frame",
             "bodies",
             "chord",
             "couplings",
@@ -123,6 +125,7 @@ fn schemas_and_the_key_check_agree() {
             "component_bodies",
             "components",
             "copper",
+            "design_units",
             "folder",
             "format",
             "geometry",
@@ -160,12 +163,22 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RecoveryDiscardParams>(), &["all", "dir", "id"]);
 }
 
-/// The schema lists the AP242 editions the type reads: a number each, and nothing else.
+/// The input and reply schemas list the same AP242 editions as the command.
 #[test]
 fn the_step_edition_schema_lists_what_the_type_reads() {
-    let schema = input_schema_for::<ExportStepParams>();
-    assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 3, 4]));
-    for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
+    for schema in [input_schema_for::<ExportStepParams>(), output_schema_for::<ExportResult>()] {
+        assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 2, 3, 4]));
+    }
+    for (edition, reads) in [
+        (json!(1), true),
+        (json!(2), true),
+        (json!(3), true),
+        (json!(4), true),
+        (json!(null), true),
+        (json!(0), false),
+        (json!(5), false),
+        (json!("3"), false),
+    ] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
     }
@@ -232,7 +245,10 @@ fn replies_match_the_output_schema() {
     assert_eq!(read_only["read_only"], true, "{read_only}");
     opened(&read_only);
     // STEP, with its options, and meshes.
-    run(&mut s, "file.export_step", json!({"path": at("part.step")}));
+    let exported = run(&mut s, "file.export_step", json!({"path": at("part.step"), "ap242_edition": 2}));
+    assert_eq!(exported["ap242_edition"], 2);
+    assert!(exported.get("param_warnings").is_none(), "{exported}");
+    matches(output_schema_for::<ExportResult>(), "file.export_step", &exported);
     for options in [json!({}), json!({"up": "y", "names": "Product"}), json!({"up": "Z", "names": null})] {
         let mut p = json!({"path": at("part.step")});
         if let Some(o) = p.as_object_mut() {

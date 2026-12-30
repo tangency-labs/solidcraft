@@ -473,6 +473,7 @@ impl MovePreview {
             error: None,
             refused: None,
             warning: None,
+            sealed: Vec::new(),
             hole_past_body: None,
             bounds: union(&boxes),
             layer,

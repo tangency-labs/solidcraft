@@ -3789,7 +3789,6 @@
   "sketch_text.formula": "Kezdje egyenlőségjellel (=), hogy a szavakat paraméterekből építse fel: ='W' + number(Width)",
   "sketch_text.italic": "Dőlt",
   "sketch_text.loading_fonts": "Telepített betűtípusok keresése…",
-  "sketch_text.no_bold": "A beépített betűtípusnak nincs félkövér változata: válasszon telepített betűtípust",
   "sketch_text.on_path": "A szöveg követi az útvonalát: a görbe helyezi el",
   "sketch_text.path_clear": "Szöveg levétele a görbéről",
   "sketch_text.path_hint": "A vázlat egy görbéje, amelyet a szöveg követ: kattintson ide, majd a görbére",
