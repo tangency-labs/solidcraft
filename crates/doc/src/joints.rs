@@ -1272,8 +1272,9 @@ thread_local! {
     /// origin lookup reads of the design besides the model ([`lookup_digest`]).
     static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Whether an origin resolved on this thread looked for a face on every body of the model, as
-    /// it does for a name the side's own component lacks (`face::named_face`).
-    static LOOKED_EVERYWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// it does for a name the side's own component lacks (`face::named_face`), and the components of the
+    /// bodies it was found on then: where they stand decides the origin's place.
+    static LOOKED_EVERYWHERE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
     /// Whether an origin resolved on this thread was found on a body only because this solve keeps the
     /// side's part still ([`kept_still`]): another solve can keep another part, so it is not kept.
     static FOUND_FOR_THIS_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2295,20 +2296,23 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same. A face on none of
     // them (its body was made a part since) is looked for on every body: such a frame is kept for
-    // as long as all of them are the same (#41805).
+    // as long as all of them are the same (#41805) and the components they are in stand where they did (#41827).
     if o.snap.uses_body_only_cache() {
         let kept = origin_key(doc, o, bodies_for);
         // Whether a joint can move the part decides whether a face on them counts (`face::held_in_place`).
-        let everywhere = || {
+        let everywhere = |owners: &[u64]| {
             let (mut key, bodies) = origin_key(doc, o, &|_| &st.bodies)?;
             key.2.push(u64::from(face::held_in_place(doc, key.1)));
+            for owner in owners {
+                key.2.extend(face::seen_from(doc, key.1, *owner)?.iter().flatten().map(|v| v.to_bits()));
+            }
             Some((key, bodies))
         };
         match kept.as_ref().and_then(|(key, bodies)| st.origin_frames.get(key, bodies)) {
-            Some(Some(found)) => return Ok(found),
-            Some(None) => {
-                if let Some((key, bodies)) = everywhere()
-                    && let Some(Some(found)) = st.origin_frames.get(&key, &bodies)
+            Some(Ok(found)) => return Ok(found),
+            Some(Err(owners)) => {
+                if let Some((key, bodies)) = everywhere(&owners)
+                    && let Some(Ok(found)) = st.origin_frames.get(&key, &bodies)
                 {
                     return Ok(found);
                 }
@@ -2323,7 +2327,7 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
-        LOOKED_EVERYWHERE.set(false);
+        LOOKED_EVERYWHERE.set(None);
         FOUND_FOR_THIS_SOLVE.set(false);
         let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
@@ -2340,15 +2344,15 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
-            if LOOKED_EVERYWHERE.get() {
-                st.origin_frames.put(key, None, bodies);
+            if let Some(owners) = LOOKED_EVERYWHERE.take() {
                 if !FOUND_FOR_THIS_SOLVE.get()
-                    && let Some((key, bodies)) = everywhere()
+                    && let Some((key, bodies)) = everywhere(&owners)
                 {
-                    st.origin_frames.put(key, Some(made), bodies);
+                    st.origin_frames.put(key, Ok(made), bodies);
                 }
+                st.origin_frames.put(key, Err(owners), bodies);
             } else {
-                st.origin_frames.put(key, Some(made), bodies);
+                st.origin_frames.put(key, Ok(made), bodies);
             }
         }
         return Ok(made);
@@ -4975,7 +4979,11 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start()))
         }
-        None => placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, Start::default()), None),
+        None => {
+            let carried = carried::assembly(doc, st);
+            let asm = carried.as_ref().unwrap_or(&doc.assembly);
+            placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
+        }
     }
 }
 
@@ -5210,9 +5218,13 @@ impl<'a> Prepared<'a> {
     /// active, flexible occurrences of linked subassemblies, component-pattern copies or
     /// associative mirror images placed from their sources, two joints of one id, two occurrences
     /// that more than one joint joins (the solve may take them as one rigid joint,
-    /// [`rigid_pairs`]), or a stored value that is not finite. Such a design is solved as before.
+    /// [`rigid_pairs`]), a joint to a body in a part that joints move ([`carried`]), or a stored
+    /// value that is not finite. Such a design is solved as before.
     pub fn new(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint]) -> Option<Self> {
         if !matches!(doc.active_assembly(), std::borrow::Cow::Borrowed(_)) || placed::expand(doc, st).is_some() {
+            return None;
+        }
+        if carried::assembly(doc, st).is_some() {
             return None;
         }
         let asm = &doc.assembly;
@@ -6011,6 +6023,8 @@ pub use relations::relation_values;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
+#[path = "joints_carried.rs"]
+mod carried;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
