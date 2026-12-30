@@ -1,12 +1,14 @@
 //! One TypeScript run: a fresh QuickJS-NG runtime, the bootstrap that binds the profile's functions,
 //! the preludes, then the script. Every way out is an [`Outcome`] or a [`ScriptError`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rquickjs::context::EvalOptions;
-use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Runtime};
+use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Persistent, Runtime, promise::PromiseState};
 use serde_json::{Value as Json, json};
 
 use super::strip::strip;
@@ -21,6 +23,24 @@ pub const SCRIPT_FILE: &str = "script.ts";
 /// The deepest value that crosses as JSON (serde_json's parsing limit).
 const JSON_DEPTH: u64 = 128;
 const BOOTSTRAP_FILE: &str = "runtime.js";
+/// The most rejected promises without a handler kept at once; the first one left is the run's error.
+const REJECTIONS: usize = 10_000;
+
+/// The promises rejected with no handler so far, oldest first: `(promise, reason)`.
+type Rejections = Rc<RefCell<Vec<(Persistent<rquickjs::Value<'static>>, Persistent<rquickjs::Value<'static>>)>>>;
+
+fn track<'js>(rejected: &Rejections, ctx: &Ctx<'js>, promise: rquickjs::Value<'js>, reason: rquickjs::Value<'js>, handled: bool) {
+    let mut list = rejected.borrow_mut();
+    if handled {
+        // A handler usually comes right after its rejection, so look from the newest.
+        let found = list.iter().rposition(|(p, _)| p.clone().restore(ctx).is_ok_and(|p| p == promise));
+        if let Some(i) = found {
+            list.remove(i);
+        }
+    } else if list.len() < REJECTIONS {
+        list.push((Persistent::save(ctx, promise), Persistent::save(ctx, reason)));
+    }
+}
 
 /// What ends a run whatever the script does: its `try` / `catch` can't stop these.
 #[derive(Clone, Debug)]
@@ -169,22 +189,77 @@ impl TsRuntime {
         let s = state.clone();
         rt.set_interrupt_handler(Some(Box::new(move || s.interrupt())));
         let ctx = Context::full(&rt).map_err(|e| internal(e.to_string()))?;
-        let result = ctx.with(|ctx| -> Result<Json, ScriptError> {
-            self.install(&ctx, &state, run).map_err(|e| internal(format!("binding the runtime: {e}")))?;
+        let rejected = Rejections::default();
+        let tracked = rejected.clone();
+        rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, reason, handled| track(&tracked, &ctx, promise, reason, handled))));
+        let result = self.evaluate(&ctx, &state, &rejected, js, run);
+        // The kept values belong to the runtime: they go before it does.
+        rt.set_host_promise_rejection_tracker(None);
+        rejected.borrow_mut().clear();
+        if result.is_err()
+            && let Some(kept) = &run.failed_output
+        {
+            *lock(kept) = lock(&state.output).clone();
+        }
+        let value = result?;
+        let output = lock(&state.output).clone();
+        Ok(Outcome { value, output })
+    }
+
+    /// Evaluate the preludes and the script, run the promise jobs it queued, and write its value.
+    fn evaluate(&self, ctx: &Context, state: &Arc<State>, rejected: &Rejections, js: &str, run: &Run) -> Result<Json, ScriptError> {
+        let internal = |m: String| ScriptError::Internal { message: m };
+        ctx.with(|ctx| -> Result<Json, ScriptError> {
+            self.install(&ctx, state, run).map_err(|e| internal(format!("binding the runtime: {e}")))?;
             let eval = |file: &str, code: &str| -> Result<rquickjs::Value<'_>, ScriptError> {
                 let mut o = EvalOptions::default();
                 o.filename = Some(file.into());
                 o.strict = false;
-                ctx.eval_with_options::<rquickjs::Value, _>(code, o).catch(&ctx).map_err(|e| self.failure(&ctx, &state, e, file, code))
+                ctx.eval_with_options::<rquickjs::Value, _>(code, o).catch(&ctx).map_err(|e| self.failure(&ctx, state, e, file, code))
             };
             eval(BOOTSTRAP_FILE, &bootstrap(&self.names, self.maths.is_some()))?;
             for (file, code) in &self.preludes {
                 eval(file, code)?;
             }
             let v = eval(SCRIPT_FILE, js)?;
+            // `async` functions and `then` callbacks run after the script's last statement, under
+            // the same limits.
+            let broken = if state.ended() { None } else { ctx.drain_jobs().err() };
             if let Some(f) = lock(&state.fatal).take() {
                 return Err(f.into_error());
             }
+            let first = rejected.borrow().first().map(|(_, reason)| reason.clone());
+            let reason = match (first, broken) {
+                (Some(reason), _) => Some(reason.restore(&ctx).map_err(|e| internal(e.to_string()))?),
+                (None, Some(job)) => Some(job.into_value(&ctx).map_err(|e| internal(e.to_string()))?),
+                (None, None) => None,
+            };
+            if let Some(reason) = reason {
+                let error = match reason.as_object().cloned().and_then(Exception::from_object) {
+                    Some(e) => CaughtError::Exception(e),
+                    // `reject(null)` is the script's own, not the engine out of memory.
+                    None if reason.is_null() && js.contains("reject") => {
+                        return Err(ScriptError::Runtime { line: None, column: None, message: "unhandled rejection: null".into() });
+                    }
+                    None => CaughtError::Value(reason),
+                };
+                return Err(self.failure(&ctx, state, error, SCRIPT_FILE, js));
+            }
+            // A promise as the last expression (`main()`) stands for what it resolves to.
+            let v = match v.as_promise() {
+                Some(p) if p.state() == PromiseState::Pending => {
+                    return Err(ScriptError::Runtime {
+                        line: None,
+                        column: None,
+                        message: "the script ended on a promise that never settles".into(),
+                    });
+                }
+                Some(p) => match p.result::<rquickjs::Value>() {
+                    Some(r) => r.catch(&ctx).map_err(|e| self.failure(&ctx, state, e, SCRIPT_FILE, js))?,
+                    None => v,
+                },
+                None => v,
+            };
             if v.is_undefined() || v.is_function() {
                 return Ok(Json::Null);
             }
@@ -211,15 +286,7 @@ impl TsRuntime {
                     message: "the script's value can't be written as JSON (a cycle, or a BigInt)".into(),
                 }),
             }
-        });
-        if result.is_err()
-            && let Some(kept) = &run.failed_output
-        {
-            *lock(kept) = lock(&state.output).clone();
-        }
-        let value = result?;
-        let output = lock(&state.output).clone();
-        Ok(Outcome { value, output })
+        })
     }
 
     /// The natives the bootstrap binds and then hides: one call into the profile's functions, the
@@ -487,7 +554,8 @@ delete Math.random;
 // No clock and no garbage-collector timing: Context::full adds QuickJS-NG's `performance`
 // (JS_AddPerformance), and WeakRef / FinalizationRegistry would let a script see when the
 // collector ran. Atomics and SharedArrayBuffer have no use without threads (Atomics.wait blocks).
-// queueMicrotask's jobs would never run: a run ends when its script does.
+// Promise jobs run after the script (see `evaluate`); queueMicrotask has no promise to report
+// its error through, so it stays out.
 var nondeterministic = ['Date', 'performance', 'WeakRef', 'FinalizationRegistry', 'Atomics', 'SharedArrayBuffer', 'queueMicrotask'];
 for (var d = 0; d < nondeterministic.length; d++) delete g[nondeterministic[d]];
 // No code from strings: eval and the Function constructors would run source the stripper never
