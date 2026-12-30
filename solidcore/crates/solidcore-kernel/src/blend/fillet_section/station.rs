@@ -825,6 +825,15 @@ pub const STATION_STEP: f64 = 1.0e-12;
 /// error it leaves is bounded in [`super::recertify::precision_floor`].
 pub const STATION_ROUNDING_ULPS: f64 = 64.0;
 
+/// How many times the rounding of its feet's coordinates ([`STATION_ROUNDING_ULPS`]) the last
+/// step may move a foot in a station whose steps are spent and whose residual is at that
+/// rounding ([`at_stretched_rounding`]).
+///
+/// A ball of radius r inside a round of radius R touches it at `R / (R - r)` times its centre's
+/// distance from the round's axis, so what the centre is off by, its foot is off by that many
+/// times: at 1024 the ball fills the round to a thousandth of its radius.
+const STATION_STRETCH: f64 = 1024.0;
+
 /// The Newton steps a station's solve takes at most: once with the supports' partials as their
 /// nets give them and, where those are spent and a support is a sphere, once more with the
 /// sphere's own ([`on_sphere`]).
@@ -907,6 +916,22 @@ fn at_rounding(feet: [&Partials<f64>; 2], moves: [f64; 2]) -> bool {
         let speed = |d: V3<f64>| (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
         moved <= STATION_STEP * smax(speed(p.at(1, 0)), speed(p.at(0, 1)))
     })
+}
+
+/// Whether a station whose steps are spent stands at its rounding, stretched: the ball's centres
+/// over the two feet and the leader's plane agree (`res`, the residual) to the rounding of the
+/// coordinates they are computed from (`rounding`), and the last step moved each foot (`moves`)
+/// by no more than [`STATION_STRETCH`] times that.
+///
+/// A ball that nearly fills an inside round (1.99 mm in one of 2 mm, #20176) lies along it for a
+/// long way: the centre barely moves while the foot does, and the rounding of the centre moves
+/// the Newton step `R / (R - r)` times as far, past both of the solve's stops. The steps then
+/// wander at that size for ever (residuals of 1e-14 to 1e-13, steps of up to 8e-11), though the
+/// ball is found to the last places. What is left is a slide of the foot along a wall that the
+/// ball all but coincides with there, so the round's surface stays where it is. A ball that fits
+/// nowhere, by more than the rounding, keeps a residual over it and is still refused.
+fn at_stretched_rounding(res: f64, moves: [f64; 2], rounding: f64) -> bool {
+    res <= rounding && moves.iter().all(|&m| m <= STATION_STRETCH * rounding)
 }
 
 /// How far, to first order, a step `du`, `dv` of its parameters moves the foot whose partials
@@ -3273,7 +3298,10 @@ fn solve_station_body(
         if !own && spheres.iter().any(Option::is_some) {
             own = true;
             most += STATION_STEPS;
-        } else if res <= tol && at_rounding([p0, p1], [move0, move1]) {
+        } else if res <= tol
+            && (at_rounding([p0, p1], [move0, move1])
+                || at_stretched_rounding(res, [move0, move1], rounding))
+        {
             converged = true;
         }
     }
@@ -4012,6 +4040,106 @@ mod tests {
         assert!(!at_rounding([&ball, &wall], [1e-10, 0.0]));
         assert!(!at_rounding([&ball, &wall], [0.0, 2e-12]));
         assert!(!at_rounding([&ball, &wall], [f64::NAN, 0.0]));
+    }
+
+    /// The rounds of 1.95 and 1.99 on the inside rounds of 2 of tangency-labs/solidcraft#20176:
+    /// every station along them solves.
+    ///
+    /// The ball stands on the floor `z = 0` inside a round of radius R about a vertical axis, a
+    /// face only 0.12 mm wide, whose parameter so counts a small move as a large step. Its
+    /// centre is `R - r` from the axis; the station's plane `y = s` puts it at the angle
+    /// `asin(s / (R - r))` round it, and it touches the wall at that angle, R from the axis. The
+    /// wall's foot may be off by [`STATION_STRETCH`] times the rounding of its coordinates, the
+    /// floor's, right under the centre, only by some of those roundings.
+    #[test]
+    fn stations_of_a_ball_that_nearly_fills_an_inside_round_are_all_solved() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let (cx, cy, big) = (31.7, -24.3, 2.0);
+        // 0.12 mm of the round (3.4 degrees of it), its middle on +x
+        let half = 0.03_f64;
+        let w = (1.0 - half * half).sqrt();
+        let corners = [(w, -half, 1.0), (1.0 / w, 0.0, w), (w, half, 1.0)];
+        let rows: Vec<Vec<CPoint>> = corners
+            .iter()
+            .map(|&(x, y, w)| {
+                [-5.0, 5.0]
+                    .iter()
+                    .map(|&z| CPoint::new((cx + big * x) * w, (cy + big * y) * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![-5.0, -5.0, 5.0, 5.0],
+        )
+        .unwrap();
+        let wall = Surface::from(BSplineSurface::from_nurb(net, false));
+        let floor = Surface::from(Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0),
+        ));
+        let tr = Trunc::new(1, 0).unwrap();
+        for r in [1.5, 1.95, 1.99] {
+            let gap = big - r;
+            let reach = 0.9 * half * gap;
+            let leader = BSplineCurve::create_line_segment(
+                3,
+                Vec3::new(cx, cy - reach, 0.0),
+                Vec3::new(cx, cy + reach, 0.0),
+            )
+            .unwrap();
+            for i in 0..=200 {
+                let s = f64::from(i) / 200.0;
+                let y = (2.0 * s - 1.0) * reach;
+                let (sin, cos) = (y / gap, (1.0 - (y / gap) * (y / gap)).sqrt());
+                let u = 0.5 + 0.5 * sin / half;
+                let (x, y) = (cx + gap * cos, cy + y);
+                let st = gn_solve_station(
+                    &k,
+                    [&wall, &floor],
+                    &leader,
+                    s,
+                    [u, r, x, y],
+                    [r, r],
+                    [-1.0, 1.0],
+                    tr,
+                    1.0e-9,
+                )
+                .unwrap_or_else(|e| panic!("{r} at {s}: {e:?}"));
+                let far = 64.0 * f64::EPSILON * 42.0;
+                let feet = [
+                    (Vec3::new(cx + big * cos, cy + big * sin, r), 1024.0 * far),
+                    (Vec3::new(x, y, 0.0), 2.0 * far),
+                ];
+                for (f, (want, most)) in st.f.iter().zip(feet) {
+                    let [fx, fy, fz] = &f.a;
+                    let at = Vec3::new(fx.at(0, 0), fy.at(0, 0), fz.at(0, 0));
+                    let off = (at - want).length();
+                    assert!(off <= most, "{r} at {s}: {off}");
+                }
+            }
+        }
+    }
+
+    /// The stop at a stretched rounding is for a ball that is found: one that fits nowhere by
+    /// more than the rounding, or a foot still on its way, is no station.
+    #[test]
+    fn a_stretched_rounding_is_no_stop_for_a_station_that_is_not_found() {
+        let rounding = 6.0e-13;
+        assert!(at_stretched_rounding(1.2e-13, [1.1e-10, 3.0e-15], rounding));
+        assert!(!at_stretched_rounding(1.0e-12, [1.1e-10, 0.0], rounding));
+        assert!(!at_stretched_rounding(0.0, [0.0, 1.0e-9], rounding));
+        assert!(!at_stretched_rounding(f64::NAN, [0.0, 0.0], rounding));
+        assert!(!at_stretched_rounding(0.0, [f64::NAN, 0.0], rounding));
     }
 
     /// The ball of radius 22.35870875625092 and the round of 2.164 of

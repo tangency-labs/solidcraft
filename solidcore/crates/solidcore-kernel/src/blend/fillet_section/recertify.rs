@@ -353,7 +353,9 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 ///   of the two; or (#38667), its steps spent and no support a sphere whose own normal lets it
 ///   meet one of those stops, after a step that moves each foot by at most `STATION_STEP` times
 ///   the larger of its support's two partials there, which is under the first of the two (`L`
-///   bounds the partials); the jets and the centre are smooth functions of the feet and move
+///   bounds the partials); a ball that nearly fills an inside round (#20176) may leave its foot
+///   farther along that wall, which moves the round's surface along itself and is not counted;
+///   the jets and the centre are smooth functions of the feet and move
 ///   with them to first order;
 /// - `gamma_K M`, the rows: each control point of the net is a sum of at most `2 (n + 1)`
 ///   products of the section's coefficients with the jets (or the arc's rows), then a
