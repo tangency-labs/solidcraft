@@ -7930,6 +7930,23 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
+/// `strip_past_its_patch` (tests/step-regressions): a planar degree-1 spline patch 1 mm wide
+/// and 0.4 µm long, in a file stating 10 nm, under a rectangular face that starts 0.12 µm before
+/// the patch does: 30 % of its span, past what a patch is continued by. Asking whether the face's
+/// corners there are at a pole was refused ("OffRangeBeyondReach"), by the pcurve builder and
+/// then by the record check, and the face was left out (#43650). They are no pole, and the face
+/// reads with its area, 1 mm × (0.4 µm + 0.12 µm).
+#[test]
+fn a_strip_that_starts_past_its_patch_keeps_its_face() {
+    let text = include_str!("../../../../tests/step-regressions/strip_past_its_patch.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 1);
+    assert!(rel(m.area, 5.2e-4) < 1e-6, "area {}", m.area);
+}
+
 /// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore
 /// of radius 5 through it, in a file stating 1 µm, whose bore's top rim is three arcs of 120°, the
 /// middle one an EDGE_CURVE with no curve (`$`), as one exporter writes some edges between two
