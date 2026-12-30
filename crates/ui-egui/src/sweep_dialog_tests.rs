@@ -867,7 +867,9 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
 fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
     use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
     assert!(
-        ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"].into_iter().all(primitive_offers)
+        ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.prism", "solid.coil"]
+            .into_iter()
+            .all(primitive_offers)
     );
     let mut h = Harness::new();
     h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();

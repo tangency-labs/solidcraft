@@ -24,8 +24,8 @@ use crate::schema::features::SweepParams;
 use crate::schema::features::{
     AppliedRadius, BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams,
     ExtrudeParams, FeatureNotice, FeatureResult, FilletParams, FilletResult, FingerJointParams, MirrorParams, MirrorResult, MoveParams, MoveResult,
-    NoticeAction, OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams,
-    SphereParams, TorusParams, WedgeParams,
+    NoticeAction, OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, PrismParams, RevolveParams, ScaleParams,
+    ShellParams, SphereParams, TorusParams, WedgeParams,
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
@@ -45,6 +45,7 @@ const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
 const TORUS_CONTRACT: TypedContract<TorusParams> = TypedContract::new();
 const CONE_CONTRACT: TypedContract<ConeParams> = TypedContract::new();
 const WEDGE_CONTRACT: TypedContract<WedgeParams> = TypedContract::new();
+const PRISM_CONTRACT: TypedContract<PrismParams> = TypedContract::new();
 const PIPE_CONTRACT: TypedContract<PipeParams> = TypedContract::new();
 const SWEEP_CONTRACT: TypedContract<SweepParams> = TypedContract::new();
 const LOFT_CONTRACT: TypedContract<SolidLoftParams> = TypedContract::new();
@@ -214,6 +215,19 @@ pub static COMMANDS: &[CommandSpec] = &[
             "length, width, height: expr (the box along x, y, z); ",
             "top_x_min, top_x_max, top_z_min, top_z_max: expr (the x and z spans of the face at y = width, from the corner); ",
             "corner?: [x,y,z] (numbers in mm or length expressions, a world point also with a moved component active; default: the component's origin; in a turned component the sizes and spans run along its own axes, and the reply warns); ",
+            "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]",
+            feature_common_doc!(all_bodies_touched),
+        )),
+    CommandSpec::new("solid.prism", "Prism", crate::checked!("solid.prism", prim_prism)).begins_edit()
+        .at("SOLID", "CREATE")
+        .icon("prism")
+        .contract(&PRISM_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "sides: expr (a whole number, 3 to 64); radius | diameter: expr (of the circle through the base's corners, the first corner along x); height: expr (straight up z); ",
+            "taper?: angle (the sides lean out by it, in when negative; default 0), twist?: angle (the top's turn against the base, counter-clockwise from above; default 0), ",
+            "tilt?: angle (the line through the centres leans from z, the height kept; default 0), tilt_direction?: angle (where to, from x; default 0); ",
+            "center?: [x,y,z] (the base's centre: numbers in mm or length expressions, a world point also with a moved component active; default: the component's origin; in a turned component the prism stands along its own z, and the reply warns); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body]",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -1824,6 +1838,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
+            | FeatureKind::Prism { .. }
     );
     let participant_feature_cmd = primitive || matches!(kind, FeatureKind::Hole { .. });
     let participant_features = if participant_feature_cmd { feature_body_refs(s, p, "target_features", UNKNOWN_COMMAND)? } else { Vec::new() };
@@ -4162,6 +4177,33 @@ fn prim_wedge_body(s: &mut Session, p: &Value) -> Result<Value> {
         operation: operation(p, cmd)?,
         turn: None,
     };
+    add_primitive(s, p, kind, note)
+}
+
+/// A prism (#15967): a regular polygon carried up from its centre, tapered, twisted and tilted as
+/// asked.
+fn prim_prism(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.prism", prim_prism_body)
+}
+
+/// The prism `p` asks for, in the active component.
+fn prim_prism_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.prism";
+    let sides = req_expr(cmd, p, "sides")?;
+    let radius = radius_expr(s, p, cmd)?;
+    let height = req_expr(cmd, p, "height")?;
+    for (e, kind, key) in [(&sides, Kind::Unitless, "sides"), (&radius, Kind::Length, "radius"), (&height, Kind::Length, "height")] {
+        check_expr(s, e, kind, cmd, key)?;
+    }
+    let angle = |key: &str| -> Result<Expr> {
+        let e = optional_expr(p, key, cmd)?.unwrap_or_else(|| "0".into());
+        check_expr(s, &e, Kind::Angle, cmd, key)?;
+        Ok(e)
+    };
+    let (taper, twist, tilt, tilt_direction) = (angle("taper")?, angle("twist")?, angle("tilt")?, angle("tilt_direction")?);
+    let center = point_param(s, p, "center", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
+    let note = turned_point_note(s, p, "center", &center, turns, "it stands along the component's own Z");
+    let kind = FeatureKind::Prism { center, sides, radius, height, taper, twist, tilt, tilt_direction, operation: operation(p, cmd)?, turn: None };
     add_primitive(s, p, kind, note)
 }
 
@@ -6627,7 +6669,8 @@ fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, featu
             | FeatureKind::Sphere { operation, .. }
             | FeatureKind::Torus { operation, .. }
             | FeatureKind::Cone { operation, .. }
-            | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
+            | FeatureKind::Wedge { operation, .. }
+            | FeatureKind::Prism { operation, .. } => (operation, &[][..]),
             // A hole is a cut with no target field, only participants. One with a To Object or
             // reference edge measures from other bodies, which the reach test cannot judge.
             FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => (&Operation::Cut, &[][..]),

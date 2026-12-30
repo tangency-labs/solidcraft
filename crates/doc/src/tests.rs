@@ -10626,6 +10626,130 @@ fn a_wedge_moved_through_a_turn_or_a_mirror_keeps_its_vertices_mapped() {
     }
 }
 
+/// A design of one prism; its `angles` are the taper, twist, tilt and tilt direction in degrees.
+fn prism_doc(center: Vec3, sides: usize, [radius, height]: [f64; 2], angles: [f64; 4]) -> Document {
+    let mut doc = Document::new("prism");
+    let [taper, twist, tilt, tilt_direction] = angles.map(|a| Expr::new(format!("{a} deg")));
+    let kind = FeatureKind::Prism {
+        center: point_expr(center),
+        sides: Expr::new(sides.to_string()),
+        radius: Expr::new(radius.to_string()),
+        height: Expr::new(height.to_string()),
+        taper,
+        twist,
+        tilt,
+        tilt_direction,
+        operation: Operation::NewBody,
+        turn: None,
+    };
+    doc.add_feature(kind, None).unwrap();
+    doc
+}
+
+/// Where a prism's corners are, worked out from its numbers.
+fn prism_corners(center: Vec3, sides: usize, [radius, height]: [f64; 2], angles: [f64; 4]) -> Vec<[f64; 3]> {
+    let [taper, twist, tilt, towards] = angles.map(f64::to_radians);
+    let across = radius * (std::f64::consts::PI / sides as f64).det_cos();
+    let top_radius = radius * (across + height * taper.det_tan()) / across;
+    let aside = height * tilt.det_tan();
+    let ring = |r: f64, start: f64, at: Vec3| {
+        (0..sides).map(move |k| {
+            let a = start + std::f64::consts::TAU * k as f64 / sides as f64;
+            [at.x + r * a.det_cos(), at.y + r * a.det_sin(), at.z]
+        })
+    };
+    let top = center + Vec3::new(aside * towards.det_cos(), aside * towards.det_sin(), height);
+    ring(radius, 0.0, center).chain(ring(top_radius, twist, top)).collect()
+}
+
+/// A prism (#15967) has the corners and the volume its numbers give, straight, tapered in and
+/// out, tilted and twisted; its faces are named by the side they are, the same with and without
+/// angles.
+#[test]
+fn a_prism_has_the_corners_and_the_volume_of_its_numbers() {
+    let at = Vec3::new(3.0, -2.0, 1.0);
+    for (sides, size, angles) in [
+        (6, [10.0, 20.0], [0.0, 0.0, 0.0, 0.0]),
+        (3, [10.0, 20.0], [5.0, 0.0, 0.0, 0.0]),
+        (5, [10.0, 20.0], [-8.0, 0.0, 25.0, 40.0]),
+        (4, [6.0, 15.0], [0.0, 90.0, 0.0, 0.0]),
+        (6, [10.0, 20.0], [-10.0, -60.0, 30.0, 200.0]),
+        (64, [10.0, 5.0], [0.0, 0.0, -15.0, 0.0]),
+    ] {
+        let what = format!("{sides} sides, {angles:?}");
+        let doc = prism_doc(at, sides, size, angles);
+        assert_points_match(&box_vertices(&doc), &prism_corners(at, sides, size, angles), &what);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = &state.bodies[0];
+        let [radius, height] = size;
+        let area = 0.5 * sides as f64 * radius * radius * (std::f64::consts::TAU / sides as f64).det_sin();
+        let across = radius * (std::f64::consts::PI / sides as f64).det_cos();
+        let k = (across + height * angles[0].to_radians().det_tan()) / across;
+        let expected = area * height * (1.0 + k + k * k) / 3.0;
+        let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!((volume / expected - 1.0).abs() < 1e-8, "{what}: {volume}, by hand {expected}");
+        let mut names = crate::naming::face_names(body).to_vec();
+        names.sort();
+        let mut named: Vec<String> = (0..sides).map(|k| format!("prism:side:{k}")).chain(["prism:base".into(), "prism:top".into()]).collect();
+        named.sort();
+        assert_eq!(names.len(), named.len(), "{what}");
+        for (name, role) in names.iter().zip(&named) {
+            assert!(name.contains(role.as_str()), "{what}: {names:?}");
+        }
+    }
+}
+
+/// A prism moved through a turn, a mirror or both keeps its corners where the move puts them, and
+/// so after a save and reopen.
+#[test]
+fn a_prism_moved_through_a_turn_or_a_mirror_keeps_its_vertices_mapped() {
+    let doc = prism_doc(Vec3::new(5.0, 1.0, 0.0), 5, [4.0, 6.0], [-10.0, 35.0, 20.0, 70.0]);
+    let original = box_vertices(&doc);
+    assert_eq!(original.len(), 10);
+    let quarter = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
+    let thirty = rigid(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.5, -1.0, 2.0), Vec3::new(1.0, 1.0, 1.0), 30.0_f64.to_radians());
+    let turn_then_mirror = crate::mat_mul(&mirror_x(3.0), &thirty);
+    for (m, what) in
+        [(quarter, "a quarter turn"), (thirty, "a turn off the origin"), (mirror_x(3.0), "a mirror"), (turn_then_mirror, "a turn then a mirror")]
+    {
+        let moved = mapped_by(&doc, &m);
+        let expected: Vec<[f64; 3]> = original
+            .iter()
+            .map(|p| {
+                let q = apply_point(&m, Vec3::new(p[0], p[1], p[2]));
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        assert_points_match(&box_vertices(&moved), &expected, what);
+        if let FeatureKind::Prism { turn: Some(t), .. } = &moved.features[0].kind {
+            assert!((crate::assembly::linear_determinant(t) - 1.0).abs() < 1e-9, "{what}: the stored turn is a proper rotation");
+        }
+        let reopened = Document::from_json(&moved.to_json()).unwrap();
+        assert_points_match(&box_vertices(&reopened), &expected, &format!("{what}, reopened"));
+    }
+}
+
+/// A prism that cannot be made says which number to change.
+#[test]
+fn a_prism_refuses_numbers_that_make_none() {
+    for (sides, size, angles, says) in [
+        (2, [10.0, 20.0], [0.0; 4], "from 3 to 64"),
+        (65, [10.0, 20.0], [0.0; 4], "from 3 to 64"),
+        (6, [0.0, 20.0], [0.0; 4], "radius must be above 0"),
+        (6, [10.0, -5.0], [0.0; 4], "height must be above 0"),
+        (6, [10.0, 20.0], [-30.0, 0.0, 0.0, 0.0], "closes the prism before its full height"),
+        (6, [10.0, 20.0], [0.0, 0.0, 90.0, 0.0], "tilt must be between"),
+        (6, [10.0, 20.0], [0.0, 1e5, 0.0, 0.0], "twist must be within"),
+    ] {
+        let mut model = Model::new();
+        model.evaluate(&prism_doc(Vec3::ZERO, sides, size, angles));
+        let said = model.results.iter().find_map(|r| r.error.as_ref()).map(ToString::to_string).unwrap_or_default();
+        assert!(said.contains(says), "{sides} {size:?} {angles:?}: {said}");
+    }
+}
+
 /// Each of `expected` within 1e-9 of a point of `actual`, as many of each: a match that does not
 /// depend on how rounding orders points that are equal to it.
 fn assert_points_match(actual: &[[f64; 3]], expected: &[[f64; 3]], what: &str) {

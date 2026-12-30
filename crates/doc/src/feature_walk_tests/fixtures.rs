@@ -170,6 +170,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "wedge", "corner": ["wdg.x", "wdg.y", "wdg.z"], "length": "wdg.length", "width": "wdg.width", "height": "wdg.height",
                 "top_x_min": "wdg.x0", "top_x_max": "wdg.x1", "top_z_min": "wdg.z0", "top_z_max": "wdg.z1"}),
         ),
+        (
+            "prism",
+            json!({"type": "prism", "center": ["prs.x", "prs.y", "prs.z"], "sides": "prs.sides", "radius": "prs.radius", "height": "prs.height",
+                "taper": "prs.taper", "twist": "prs.twist", "tilt": "prs.tilt", "tilt_direction": "prs.towards"}),
+        ),
         ("combine", json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "join"})),
         (
             "finger_joint",

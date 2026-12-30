@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Prism</title>
+  <path d="M12 15L22 25L42 25L42 59L22 59L12 49Z" fill="#328bd3"/>
+  <path d="M42 25L52 15L52 49L42 59Z" fill="#236ead"/>
+  <path d="M12 15L22 5L42 5L52 15L42 25L22 25Z" fill="#b9ddf8"/>
+  <path d="M12 15L22 5L42 5L52 15L52 49L42 59L22 59L12 49Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 15L22 25L42 25L52 15M22 25L22 59M42 25L42 59" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

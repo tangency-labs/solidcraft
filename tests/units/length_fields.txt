@@ -1557,6 +1557,14 @@ solid.press_pull .distance LengthExpr
 solid.press_pull .edges<EdgeRefs>[]<EdgeRef> Point3
 solid.press_pull .edges<EdgeRefs>[]<EdgeRef>.point Point3
 solid.press_pull .face Point3
+solid.prism .center PointExpr3
+solid.prism .center<PointExpr3>.x LengthExpr
+solid.prism .center<PointExpr3>.y LengthExpr
+solid.prism .center<PointExpr3>.z LengthExpr
+solid.prism .center<PointExpr3>[] LengthExpr
+solid.prism .diameter LengthExpr
+solid.prism .height LengthExpr
+solid.prism .radius LengthExpr
 solid.replace_face .faces<ReplaceFaces>[]<FaceRef> Point3
 solid.replace_face .faces<ReplaceFaces>[]<FaceRef>.point Point3
 solid.replace_face .target<Plane>.origin PointExpr3

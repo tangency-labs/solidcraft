@@ -631,6 +631,79 @@ pub struct WedgeParams {
     pub common: FeatureCommon,
 }
 
+/// Add a prism primitive (#15967): a regular polygon of `sides` corners, carried `height` up z
+/// from its centre to a level top. Its sides can lean (`taper`), its top can be turned against its
+/// base (`twist`) and moved to one side (`tilt`, `tilt_direction`). Without a twist its sides are
+/// flat. Its centre is in world coordinates, also while a moved component is active: the prism goes
+/// into that component, and stands along that component's own Z axis.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PrismParams {
+    /// How many sides: a whole number from 3 to 64.
+    pub sides: NumberExpr,
+    /// From the centre to a corner of the base; the first corner lies along X. Give it or
+    /// `diameter`; when both are given, `radius` is used.
+    #[serde(default)]
+    pub radius: Option<LengthExpr>,
+    /// The diameter of the circle through the base's corners, instead of `radius`.
+    #[serde(default)]
+    pub diameter: Option<LengthExpr>,
+    /// From the base to the top, straight up Z, also when the prism is tilted.
+    pub height: LengthExpr,
+    /// The angle the sides of a straight prism lean out by; negative leans them in. One that
+    /// closes the prism before its full height is refused. Default: 0.
+    #[serde(default)]
+    pub taper: Option<AngleExpr>,
+    /// How far the top is turned against the base, spread evenly over the height,
+    /// counter-clockwise seen from above. Default: 0.
+    #[serde(default)]
+    pub twist: Option<AngleExpr>,
+    /// How far the line through the centres of the base and the top leans from Z, between
+    /// -89 deg and 89 deg. The base and the top stay level. Default: 0.
+    #[serde(default)]
+    pub tilt: Option<AngleExpr>,
+    /// Where `tilt` leans to: the angle from X, counter-clockwise seen from above. Default: 0.
+    #[serde(default)]
+    pub tilt_direction: Option<AngleExpr>,
+    /// The centre of the base. Default: the origin.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub center: Option<PointExpr3>,
+    /// How the prism combines with existing bodies. Default: new.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
+    /// What a join makes of pieces that share no face. Default: separate.
+    #[serde(default)]
+    pub touching: Option<TouchingParam>,
+    /// The bodies a join, cut or intersect works on. Default: every body in the active
+    /// component (an intersect removes those the prism doesn't meet).
+    /// Ignored when `participants` lists bodies.
+    #[serde(default)]
+    pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
+    /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Add a torus primitive, around the Z axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

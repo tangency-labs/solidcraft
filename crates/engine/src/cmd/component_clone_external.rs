@@ -69,6 +69,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Sweep { operation, .. }
@@ -851,6 +852,7 @@ pub(super) fn prepare_brought_feature(
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
+            | FeatureKind::Prism { .. }
             | FeatureKind::Extrude { .. }
             | FeatureKind::Revolve { .. }
             | FeatureKind::Loft { .. }

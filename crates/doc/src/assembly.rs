@@ -276,7 +276,11 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
     if let FeatureKind::Scale { factors: None, turn, .. } = kind {
         *turn = None;
     }
-    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
+    let (FeatureKind::Box { turn: Some(t), .. }
+    | FeatureKind::Wedge { turn: Some(t), .. }
+    | FeatureKind::Prism { turn: Some(t), .. }
+    | FeatureKind::Scale { turn: Some(t), .. }) = kind
+    else {
         return Ok(());
     };
     if !is_turn(t) {
@@ -284,6 +288,17 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
     }
     *t = nearest_rotation(t).filter(is_turn).ok_or_else(|| DocError::Invalid(TURN_MESSAGE.into()))?;
     Ok(())
+}
+
+/// `angle` turned the other way: a plain number negated, any other expression subtracted from 0.
+fn opposite_angle(angle: &crate::Expr) -> crate::Expr {
+    let text = without_formula_marker(angle).trim();
+    match text.trim_end_matches("deg").trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+        Some(0.0) => angle.clone(),
+        Some(v) if text.ends_with("deg") => crate::Expr::new(format!("{} deg", -v)),
+        Some(v) => crate::Expr::new(format!("{}", -v)),
+        None => crate::Expr::new(format!("0 deg - ({text})")),
+    }
 }
 
 /// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
@@ -1180,6 +1195,24 @@ impl FeatureKind {
                 flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
+        }
+        // A prism turns as a box does, about its centre. A reflection flips its own y axis, which
+        // keeps its first corner: its twist and the side it leans to turn the other way.
+        if let FeatureKind::Prism { twist, tilt_direction, turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let mut turned = nearest_rotation(&product).unwrap_or(product);
+            if linear_determinant(m) <= 0.0 {
+                let [x, y, z, _] = turned[1];
+                turned[1] = [-x, -y, -z, 0.0];
+                for angle in [twist, tilt_direction] {
+                    *angle = opposite_angle(angle);
+                }
+            }
+            *turn = if is_identity(&turned) { None } else { Some(turned) };
         }
         // A wedge turns as a box does, about its corner. A reflection flips its own x axis: the
         // corner moves to the far end of x and the x span of its narrowed face is measured back

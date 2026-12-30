@@ -235,6 +235,16 @@ wedge
     Top z min = wdg.z0 (Length)
     Top z max = wdg.z1 (Length)
   expressions: wdg.length, wdg.width, wdg.height, wdg.x0, wdg.x1, wdg.z0, wdg.z1, wdg.x, wdg.y, wdg.z
+prism
+  inputs:
+    Sides = prs.sides (Unitless)
+    Radius = prs.radius (Length)
+    Height = prs.height (Length)
+    Taper angle = prs.taper (Angle)
+    Twist angle = prs.twist (Angle)
+    Tilt angle = prs.tilt (Angle)
+    Tilt direction = prs.towards (Angle)
+  expressions: prs.sides, prs.radius, prs.height, prs.taper, prs.twist, prs.tilt, prs.towards, prs.x, prs.y, prs.z
 combine
 finger_joint
   inputs:

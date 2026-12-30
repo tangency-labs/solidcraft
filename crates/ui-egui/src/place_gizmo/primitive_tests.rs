@@ -494,7 +494,7 @@ fn a_coil_with_a_sketch_profile_has_no_marker() {
 fn with_the_preference_off_no_primitive_has_a_marker() {
     let mut h = plate();
     h.app.preferences.placement_handles = false;
-    for cmd in ["solid.box", "solid.cone", "solid.wedge", "solid.coil", "solid.cylinder", "solid.sphere", "solid.torus"] {
+    for cmd in ["solid.box", "solid.cone", "solid.wedge", "solid.prism", "solid.coil", "solid.cylinder", "solid.sphere", "solid.torus"] {
         start(&mut h, cmd);
         assert!(h.app.dialog.is_some(), "{cmd}: a dialog");
         assert!(h.at(&json!({"handle": "primitive:position"})).is_err(), "{cmd}: no marker is published");

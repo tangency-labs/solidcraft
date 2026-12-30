@@ -1160,6 +1160,66 @@ fn a_cones_size_row_switches_both_of_its_sizes() {
     assert_eq!(sizes(&h), [("diameter", "150 mm".to_string()), ("top_diameter", "50 mm".to_string())]);
 }
 
+/// The Prism dialog (#15967) makes the prism its fields show, an edit refills them and changes the
+/// prism in place, its size switches between diameter and radius, and a picked vertex fills the
+/// base's centre.
+#[test]
+fn prism_dialog_makes_a_prism_and_edits_it() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::geom::prelude::*;
+    let area = |n: f64, r: f64| 0.5 * n * r * r * (std::f64::consts::TAU / n).det_sin();
+    let mut h = design("mm");
+    h.app.start("solid.prism");
+    h.frames(3);
+    let want: Vec<(&str, String)> = [
+        ("sides", "6"),
+        ("diameter", "20 mm"),
+        ("height", "20 mm"),
+        ("taper", "0 deg"),
+        ("twist", "0 deg"),
+        ("tilt", "0 deg"),
+        ("tilt_direction", "0 deg"),
+    ]
+    .map(|(k, v)| (k, v.to_string()))
+    .to_vec();
+    assert_eq!(fields(&h), want);
+    assert_shown(&h, &want);
+    let rows: Vec<&str> = want.iter().map(|(key, _)| *key).collect();
+    assert_eq!(rows, crate::prism_registration::size_rows("diameter"), "the window's checked definition has the same rows");
+    ok(&mut h);
+    let (got, by_hand) = (volume(&mut h.app.session), area(6.0, 10.0) * 20.0);
+    assert!((got - by_hand).abs() < 1e-6 * by_hand, "{got}, by hand {by_hand}");
+
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(fields(&h), want);
+    type_into(&mut h, "sides", "5");
+    type_into(&mut h, "twist", "45");
+    type_into(&mut h, "tilt", "15");
+    type_into(&mut h, "height", "30");
+    h.frames(2);
+    ok(&mut h);
+    let (got, by_hand) = (volume(&mut h.app.session), area(5.0, 10.0) * 30.0);
+    assert!((got - by_hand).abs() < 1e-6 * by_hand, "{got}, by hand {by_hand}");
+    assert_eq!(h.app.session.doc.features.len(), 1, "the edit changed the prism in place");
+
+    h.app.start("solid.prism");
+    h.frames(3);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Vertex { body: "Prism1".into(), point: Vec3::new(10.0, 20.0, 30.0) });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "10 mm".into()), ("Y", "20 mm".into()), ("Z", "30 mm".into())]);
+    ok(&mut h);
+    let at = match h.app.session.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::Prism { center, .. }) => h.app.session.doc.eval_point(center).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert!(at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-9, "{at:?}");
+}
+
 /// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
 /// wedge by default, builds the exact wedge, edits it in place into a general prismatoid, picks a
 /// corner point, and sends the chosen operation.
@@ -1678,7 +1738,9 @@ fn a_click_along_a_sketch_line_places_the_box_sphere_torus_and_wedge() {
         let sent = sent(h)[key].as_array().unwrap_or_else(|| panic!("nothing placed")).clone();
         [0, 1, 2].map(|i: usize| sent[i].as_str().unwrap().trim_end_matches(" mm").parse::<f64>().unwrap())
     };
-    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+    for (cmd, key) in
+        [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner"), ("solid.prism", "center")]
+    {
         h.app.start(cmd);
         h.frames(3);
         h.step(&json!({"click": {"world": [9, 10, 20]}})).unwrap();

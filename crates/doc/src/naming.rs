@@ -1098,6 +1098,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::Sphere { operation: Operation::Join, .. }
         | FeatureKind::Torus { operation: Operation::Join, .. }
         | FeatureKind::Wedge { operation: Operation::Join, .. }
+        | FeatureKind::Prism { operation: Operation::Join, .. }
         | FeatureKind::Extrude { operation: Operation::Join, .. }
         | FeatureKind::Revolve { operation: Operation::Join, .. }
         | FeatureKind::Sweep { operation: Operation::Join, .. }
@@ -1317,6 +1318,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Prism { operation: crate::Operation::NewBody, .. }
             | FeatureKind::CableBody { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }

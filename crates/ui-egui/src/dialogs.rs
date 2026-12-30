@@ -97,6 +97,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.prism", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.combine", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
 ];
@@ -124,8 +125,8 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
 
 /// The primitives whose cut can keep the material it removes (#29393): every one with an
 /// operation.
-pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 7] =
-    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"];
+pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 8] =
+    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.prism", "solid.coil"];
 
 /// Whether the window's feature cuts with an operation that can keep the material it removes
 /// (#29393): an Extrude, Revolve, Loft, Sweep, Pipe, Thicken or solid primitive set to Cut.
@@ -2176,6 +2177,24 @@ impl Dialog {
                     refs: Default::default(),
                 },
                 crate::primitive_placement::inputs("solid.wedge"),
+            ),
+            "solid.prism" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.prism",
+                    fields: vec![
+                        ("sides", "6".into()),
+                        ("diameter", length_default(s, "20")),
+                        ("height", length_default(s, "20")),
+                        ("taper", "0 deg".into()),
+                        ("twist", "0 deg".into()),
+                        ("tilt", "0 deg".into()),
+                        ("tilt_direction", "0 deg".into()),
+                    ],
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.prism"),
             ),
             "solid.coil" => Dialog::new(
                 Kind::Primitive {
@@ -5739,6 +5758,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
             "solid.wedge" => "ui.wedge_title",
+            "solid.prism" => "ui.prism_title",
             _ => "TORUS",
         },
         Kind::Combine { .. } => "COMBINE",
@@ -17215,6 +17235,28 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 refs: Default::default(),
             };
             d.extra.insert("corner".into(), pt_expr(corner));
+            d
+        }
+        FeatureKind::Prism { center, sides, radius, height, taper, twist, tilt, tilt_direction, operation, .. } => {
+            let mut d = start("solid.prism")?;
+            // An angle left out is saved as a plain 0.
+            let angle = |e: &solidcraft_engine::doc::Expr| if e.trim() == "0" { "0 deg".to_string() } else { e.to_string() };
+            d.kind = Kind::Primitive {
+                cmd: "solid.prism",
+                fields: vec![
+                    ("sides", sides.to_string()),
+                    round_size(s, radius),
+                    ("height", stored_length(s, height)),
+                    ("taper", angle(taper)),
+                    ("twist", angle(twist)),
+                    ("tilt", angle(tilt)),
+                    ("tilt_direction", angle(tilt_direction)),
+                ],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("center".into(), pt_expr(center));
             d
         }
         FeatureKind::Cylinder { base, axis, radius, height, operation, references } => {

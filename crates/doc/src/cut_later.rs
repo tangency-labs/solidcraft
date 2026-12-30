@@ -125,6 +125,7 @@ fn leaves_faces_be(kind: &FeatureKind) -> bool {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Wedge { .. }
+            | FeatureKind::Prism { .. }
             | FeatureKind::Hole { .. }
             | FeatureKind::Thread { .. }
             | FeatureKind::Fillet { .. }

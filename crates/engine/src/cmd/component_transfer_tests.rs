@@ -2047,6 +2047,36 @@ fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
     assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
 }
 
+/// A prism moved into a turned component stays where it was, and an edit keeps its turn (#15967).
+#[test]
+fn a_prism_moved_into_a_turned_component_keeps_its_place_and_its_turn() {
+    let mut s = Session::default();
+    run(&mut s, "solid.prism", json!({"sides": 5, "radius": 10, "height": 20, "center": [4, 5, 6], "tilt": 20, "body_name": "Post"}));
+    let middle = |s: &Session| {
+        let m = s.world_state().unwrap().body("Post").unwrap().measure().unwrap();
+        (m.volume, m.centroid)
+    };
+    let (volume, place) = middle(&s);
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 1, 1], "angle": "30 deg"}));
+    let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Prism { .. })).unwrap();
+    let (id, name) = (feature.id, feature.name.clone());
+    run(&mut s, "component.move_features", json!({"features": [id], "to": component}));
+    let turn_of = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Prism { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "moving the prism into a turned component records its turn");
+    let (moved, at) = middle(&s);
+    assert!((moved - volume).abs() < 1e-6 && at.dist(place) < 1e-6, "{at:?}, was {place:?}");
+    let params = json!({"sides": 5, "radius": 10, "height": 40, "center": [4, 5, 6], "tilt": 20, "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": name, "command": "solid.prism", "params": params}));
+    assert_eq!(turn_of(&s), before, "editing the prism keeps its turn");
+    assert!((middle(&s).0 - 2.0 * volume).abs() < 1e-6);
+}
+
 /// Editing a wedge that was moved into a turned component keeps its turn instead of swinging it
 /// back square to the component.
 #[test]

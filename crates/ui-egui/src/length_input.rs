@@ -352,7 +352,11 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 &mut opts.allowance,
             ]
         }
-        D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
+        D::Primitive { fields, .. } => fields
+            .iter_mut()
+            .filter(|(key, _)| !matches!(*key, "revolutions" | "sides" | "taper" | "twist" | "tilt" | "tilt_direction"))
+            .map(|(_, value)| value)
+            .collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
             Surf::Offset { distance, tolerance, .. } => {

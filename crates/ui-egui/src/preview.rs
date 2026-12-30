@@ -1260,6 +1260,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.cone" => &["radius", "diameter", "top_radius", "top_diameter", "height"],
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
+            "solid.prism" => &["sides", "radius", "diameter", "height", "taper", "twist", "tilt", "tilt_direction"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A

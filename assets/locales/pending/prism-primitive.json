@@ -1,0 +1,85 @@
+{
+  "en": {
+    "help.solid.prism": "Creates a prism: a regular polygon with 3 to 64 sides, carried up from its center. Its sides can lean in or out, and its top can be twisted or moved to one side. Use it for hex posts, tapered feet, pyramid stumps and twisted columns without drawing a sketch first.",
+    "ui.prism": "Prism",
+    "ui.prism.tilt": "Tilt",
+    "ui.prism.tilt_direction": "Tilt direction",
+    "ui.prism.twist": "Twist",
+    "ui.prism_title": "PRISM"
+  },
+  "en-GB": {
+    "help.solid.prism": "Creates a prism: a regular polygon with 3 to 64 sides, carried up from its centre. Its sides can lean in or out, and its top can be twisted or moved to one side. Use it for hex posts, tapered feet, pyramid stumps and twisted columns without drawing a sketch first."
+  },
+  "ar": {
+    "help.solid.prism": "ينشئ موشورًا: مضلعًا منتظمًا له من 3 إلى 64 ضلعًا يمتد إلى أعلى من مركزه. يمكن أن تميل جوانبه إلى الداخل أو الخارج، وأن تُلوى قمته أو تُزاح إلى أحد الجوانب. استخدمه للأعمدة السداسية والأرجل المستدقة والأهرامات الناقصة والأعمدة الملتوية دون رسم مخطط أولًا.",
+    "ui.prism": "موشور",
+    "ui.prism.tilt": "إمالة",
+    "ui.prism.tilt_direction": "اتجاه الإمالة",
+    "ui.prism.twist": "لَيّ",
+    "ui.prism_title": "موشور"
+  },
+  "de": {
+    "help.solid.prism": "Erzeugt ein Prisma: ein regelmäßiges Vieleck mit 3 bis 64 Seiten, das von seinem Mittelpunkt aus nach oben gezogen wird. Die Seiten können nach innen oder außen geneigt, die Oberseite kann verdreht oder seitlich versetzt sein. Für Sechskantsäulen, konische Füße, Pyramidenstümpfe und gedrehte Säulen ohne vorherige Skizze.",
+    "ui.prism": "Prisma",
+    "ui.prism.tilt": "Neigung",
+    "ui.prism.tilt_direction": "Neigungsrichtung",
+    "ui.prism.twist": "Verdrehung",
+    "ui.prism_title": "PRISMA"
+  },
+  "es": {
+    "help.solid.prism": "Crea un prisma: un polígono regular de 3 a 64 lados que sube desde su centro. Sus lados pueden inclinarse hacia dentro o hacia fuera, y su parte superior puede girarse o desplazarse a un lado. Úselo para postes hexagonales, patas cónicas, troncos de pirámide y columnas retorcidas sin dibujar antes un boceto.",
+    "ui.prism": "Prisma",
+    "ui.prism.tilt": "Inclinación",
+    "ui.prism.tilt_direction": "Dirección de inclinación",
+    "ui.prism.twist": "Torsión",
+    "ui.prism_title": "PRISMA"
+  },
+  "fr": {
+    "help.solid.prism": "Crée un prisme : un polygone régulier de 3 à 64 côtés, élevé depuis son centre. Ses côtés peuvent pencher vers l'intérieur ou l'extérieur, et son sommet peut être tourné ou décalé sur un côté. Utilisez-le pour des poteaux hexagonaux, des pieds coniques, des troncs de pyramide et des colonnes torsadées sans dessiner d'esquisse au préalable.",
+    "ui.prism": "Prisme",
+    "ui.prism.tilt": "Inclinaison",
+    "ui.prism.tilt_direction": "Direction d'inclinaison",
+    "ui.prism.twist": "Torsion",
+    "ui.prism_title": "PRISME"
+  },
+  "he": {
+    "help.solid.prism": "יוצר מנסרה: מצולע משוכלל בעל 3 עד 64 צלעות, הנמשך כלפי מעלה ממרכזו. הדפנות יכולות לנטות פנימה או החוצה, והחלק העליון יכול להיות מפותל או מוזז הצידה. מתאים לעמודים משושים, לרגליים מתחדדות, לפירמידות קטומות ולעמודים מפותלים בלי לשרטט סקיצה תחילה.",
+    "ui.prism": "מנסרה",
+    "ui.prism.tilt": "הטיה",
+    "ui.prism.tilt_direction": "כיוון ההטיה",
+    "ui.prism.twist": "פיתול",
+    "ui.prism_title": "מנסרה"
+  },
+  "ja": {
+    "help.solid.prism": "角柱を作成します。辺の数が 3 ～ 64 の正多角形を中心から上へ伸ばします。側面を内側や外側に傾けたり、上面をねじったり横にずらしたりできます。スケッチを描かずに六角柱、先細りの脚、角錐台、ねじれた柱を作るのに使います。",
+    "ui.prism": "角柱",
+    "ui.prism.tilt": "傾き",
+    "ui.prism.tilt_direction": "傾きの方向",
+    "ui.prism.twist": "ねじれ",
+    "ui.prism_title": "角柱"
+  },
+  "ko": {
+    "help.solid.prism": "각기둥을 만듭니다. 변이 3~64개인 정다각형을 중심에서 위로 올립니다. 옆면을 안쪽이나 바깥쪽으로 기울이고 윗면을 비틀거나 옆으로 옮길 수 있습니다. 스케치를 먼저 그리지 않고 육각 기둥, 가늘어지는 다리, 각뿔대, 비틀린 기둥을 만들 때 사용합니다.",
+    "ui.prism": "각기둥",
+    "ui.prism.tilt": "기울기",
+    "ui.prism.tilt_direction": "기울기 방향",
+    "ui.prism.twist": "비틀림",
+    "ui.prism_title": "각기둥"
+  },
+  "vi": {
+    "help.solid.prism": "Tạo hình lăng trụ: một đa giác đều có 3 đến 64 cạnh, kéo lên từ tâm của nó. Các mặt bên có thể nghiêng vào hoặc ra, và mặt trên có thể xoắn hoặc lệch sang một bên. Dùng cho cột lục giác, chân thuôn, hình chóp cụt và cột xoắn mà không cần vẽ phác thảo trước.",
+    "ui.prism": "Lăng trụ",
+    "ui.prism.tilt": "Độ nghiêng",
+    "ui.prism.tilt_direction": "Hướng nghiêng",
+    "ui.prism.twist": "Xoắn",
+    "ui.prism_title": "LĂNG TRỤ"
+  },
+  "zh": {
+    "help.solid.prism": "创建棱柱：将 3 到 64 条边的正多边形从其中心向上拉伸。侧面可以向内或向外倾斜，顶面可以扭转或向一侧偏移。无需先画草图即可用于六角柱、锥形支脚、棱台和扭转立柱。",
+    "ui.prism": "棱柱",
+    "ui.prism.tilt": "倾斜",
+    "ui.prism.tilt_direction": "倾斜方向",
+    "ui.prism.twist": "扭转",
+    "ui.prism_title": "棱柱"
+  }
+}

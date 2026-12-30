@@ -1983,6 +1983,41 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
         turn: Option<crate::Mat>,
     },
+    /// A prism (#15967): a regular polygon of `sides` corners, the first along x from `center` at
+    /// `radius`, carried `height` up z to a level top. `taper` leans its sides out (in when
+    /// negative), `twist` turns the outline over the height (counter-clockwise from above), and
+    /// `tilt` leans the line through the outlines' centres away from z, towards `tilt_direction`
+    /// (measured from x), its height kept.
+    Prism {
+        #[serde(with = "point_expr")]
+        #[walk(placement)]
+        center: PointExpr,
+        /// A whole number, 3 to 64.
+        #[walk(unitless = "Sides")]
+        sides: Expr,
+        /// From the centre to a corner of the base.
+        #[walk(length = "Radius")]
+        radius: Expr,
+        #[walk(length = "Height")]
+        height: Expr,
+        #[serde(default = "zero_expr", skip_serializing_if = "no_angle")]
+        #[walk(angle = "Taper angle")]
+        taper: Expr,
+        #[serde(default = "zero_expr", skip_serializing_if = "no_angle")]
+        #[walk(angle = "Twist angle")]
+        twist: Expr,
+        #[serde(default = "zero_expr", skip_serializing_if = "no_angle")]
+        #[walk(angle = "Tilt angle")]
+        tilt: Expr,
+        #[serde(default = "zero_expr", skip_serializing_if = "no_angle")]
+        #[walk(angle = "Tilt direction")]
+        tilt_direction: Expr,
+        #[serde(default)]
+        operation: Operation,
+        /// The prism turned about its `center` by this rotation, as a box's `turn`.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
+    },
     Combine {
         target: BodyName,
         tools: Vec<BodyName>,
@@ -7014,6 +7049,7 @@ impl FeatureKind {
             FeatureKind::Torus { .. } => "TorusFeature",
             FeatureKind::Cone { .. } => "ConeFeature",
             FeatureKind::Wedge { .. } => "WedgeFeature",
+            FeatureKind::Prism { .. } => "PrismFeature",
             FeatureKind::Combine { .. } => "CombineFeature",
             FeatureKind::FingerJoint { .. } => "FingerJointFeature",
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "RectangularPatternFeature",
@@ -7140,6 +7176,7 @@ impl FeatureKind {
             FeatureKind::Torus { .. } => "torus",
             FeatureKind::Cone { .. } => "cone",
             FeatureKind::Wedge { .. } => "wedge",
+            FeatureKind::Prism { .. } => "prism",
             FeatureKind::Combine { .. } => "combine",
             FeatureKind::FingerJoint { .. } => "finger_joint",
             FeatureKind::Pattern { .. } => "pattern",
@@ -7262,6 +7299,7 @@ impl FeatureKind {
             "TorusFeature" => "torus",
             "ConeFeature" => "cone",
             "WedgeFeature" => "wedge",
+            "PrismFeature" => "prism",
             "CombineFeature" => "combine",
             "FingerJointFeature" => "finger_joint",
             "RectangularPatternFeature" | "PathPatternFeature" | "CircularPatternFeature" => "pattern",
@@ -7393,6 +7431,7 @@ impl FeatureKind {
             FeatureKind::Torus { .. } => DefaultFeatureKind::Torus,
             FeatureKind::Cone { .. } => DefaultFeatureKind::Cone,
             FeatureKind::Wedge { .. } => DefaultFeatureKind::Wedge,
+            FeatureKind::Prism { .. } => DefaultFeatureKind::Prism,
             FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
             FeatureKind::FingerJoint { .. } => DefaultFeatureKind::FingerJoint,
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => DefaultFeatureKind::RectangularPattern,
@@ -7665,6 +7704,7 @@ define_default_feature_kinds!(
     Torus => ("Torus", "feature_name.Torus", Some("ui.torus")),
     Cone => ("Cone", "feature_name.Cone", Some("ui.cone")),
     Wedge => ("Wedge", "feature_name.Wedge", Some("ui.wedge")),
+    Prism => ("Prism", "feature_name.Prism", Some("ui.prism")),
     Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
     FingerJoint => ("FingerJoint", "feature_name.FingerJoint", Some("cmd.solid.finger_joint")),
     RectangularPattern => ("RectangularPattern", "feature_name.RectangularPattern", Some("ui.rectangular_pattern")),
@@ -7873,7 +7913,7 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
     /// Upstream features whose live created or modified bodies participate in this feature's
-    /// boolean or hole cut (`Hole`, `Box`, `Cylinder`, `Sphere`, `Torus`, `Cone`, `Wedge`),
+    /// boolean or hole cut (`Hole`, `Box`, `Cylinder`, `Sphere`, `Torus`, `Cone`, `Wedge`, `Prism`),
     /// resolved dynamically on every rebuild alongside `participants`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participant_features: Vec<FeatureId>,
@@ -8454,6 +8494,11 @@ fn yes() -> bool {
 
 fn is_yes(b: &bool) -> bool {
     *b
+}
+
+/// Whether an angle is the plain zero a design leaves out.
+fn no_angle(e: &Expr) -> bool {
+    e.trim() == "0"
 }
 
 fn zero_expr() -> Expr {

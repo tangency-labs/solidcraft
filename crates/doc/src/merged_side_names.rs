@@ -396,6 +396,7 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
+            | FeatureKind::Prism { .. }
             | FeatureKind::Hole { .. }
             | FeatureKind::Thread { .. }
             | FeatureKind::Split { .. }

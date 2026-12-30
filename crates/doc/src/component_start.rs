@@ -7,7 +7,7 @@ use crate::{Document, FeatureKind, Operation};
 
 impl FeatureKind {
     /// Whether this is a New Body feature of a kind that offers New Component: Extrude, Revolve,
-    /// Sweep, Loft, the primitives (Box, Cylinder, Sphere, Torus, Cone, Wedge), Pipe, Thicken,
+    /// Sweep, Loft, the primitives (Box, Cylinder, Sphere, Torus, Cone, Wedge, Prism), Pipe, Thicken,
     /// Boundary Fill, Coil and Form.
     pub fn can_start_component(&self) -> bool {
         matches!(
@@ -22,6 +22,7 @@ impl FeatureKind {
                 | FeatureKind::Torus { operation: Operation::NewBody, .. }
                 | FeatureKind::Cone { operation: Operation::NewBody, .. }
                 | FeatureKind::Wedge { operation: Operation::NewBody, .. }
+                | FeatureKind::Prism { operation: Operation::NewBody, .. }
                 | FeatureKind::Pipe { operation: Operation::NewBody, .. }
                 | FeatureKind::SolidSweep { operation: Operation::NewBody, .. }
                 | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
