@@ -74,6 +74,10 @@ const NOT_FITTING: &str = "the sketch is not fitting the selected target face. E
 /// in the direction that then moves nothing along the wall (#37064).
 const ACROSS_AXIS: &str =
     "this sketch plane is square to the cylinder's axis, so the profiles would all land at one height; draw them on a plane along the axis";
+/// Why a wrap onto an outside wall is refused where the sketch plane is tangent to the wall with
+/// its normal towards the axis: the sketch is seen from inside the wall. A sketch is turned to
+/// face the other way by the Flip choice of Redefine Sketch Plane (`sketch.redefine`'s `flip`).
+const FACES_INWARD: &str = "the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
 /// Why an emboss is refused where the pick is as near two sides of the body under a profile.
 const AMBIGUOUS_SIDE: &str = "the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
 /// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
@@ -660,7 +664,7 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
                         None => true,
                     };
                     if relevant && convex && inward {
-                        return Err(fail("sketch normal must point outwards from the exterior wall"));
+                        return Err(fail(FACES_INWARD));
                     }
                     tangent |= relevant;
                 }
@@ -3991,6 +3995,54 @@ mod tests {
         assert!(infer_cylinder_emboss(&near, &plane(), &regions, -10.).is_err());
         let inward = Plane::new(Vec3::Y * 10., Vec3::X, Vec3::Z).unwrap();
         assert!(infer_cylinder_emboss(&near, &inward, &regions, 1.).unwrap_err().to_string().contains("outwards"));
+    }
+    /// A sketch plane tangent to an outside wall and facing into the cylinder is refused with what
+    /// is wrong and what to do, raised or sunk. A cylinder of radius 20 and height 40, a profile
+    /// 8 round the wall and 10 along it, 1 deep. The same plane on the far side of the cylinder
+    /// faces outwards, and so does the refused plane flipped about either of its axes (Redefine
+    /// Sketch Plane's Flip, Horizontal about y and Vertical about x): each wraps, and adds
+    /// 8 × 10 × (21² - 20²) / 40 = 82 raised or removes 8 × 10 × (20² - 19²) / 40 = 78 sunk.
+    #[test]
+    fn a_sketch_facing_into_the_cylinder_is_refused_with_how_to_flip_it_and_wraps_once_flipped() {
+        let circle = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: 20., start: 0., sweep: std::f64::consts::TAU }] };
+        let cyl = solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: circle, holes: vec![] }], 0., 40.).unwrap().remove(0);
+        let regions =
+            [Region2 { outer: Loop2::polygon(&[Vec2::new(-4., -5.), Vec2::new(4., -5.), Vec2::new(4., 5.), Vec2::new(-4., 5.)]), holes: vec![] }];
+        // The plane y = -20 with its normal along +Y, towards the axis.
+        let at = Vec3::new(0., -20., 20.);
+        let inward = Plane::new(at, -Vec3::X, Vec3::Z).unwrap();
+        assert!(inward.normal().dot(Vec3::Y) > 0.5);
+        let want = "invalid input: cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
+        // Every case is tried, so a failure lists each one that got another answer.
+        let mut wrong = Vec::new();
+        for depth in [1., -1.] {
+            let said = match infer_cylinder_emboss(&cyl, &inward, &regions, depth) {
+                Ok(found) => format!("no refusal: {found:?}"),
+                Err(e) => e.to_string(),
+            };
+            if said != want {
+                wrong.push(format!("facing in, depth {depth}: {said}"));
+            }
+        }
+        let outward = [
+            ("the far side", Plane::new(Vec3::new(0., 20., 20.), -Vec3::X, Vec3::Z).unwrap()),
+            ("flipped about y", Plane::new(at, Vec3::X, Vec3::Z).unwrap()),
+            ("flipped about x", Plane::new(at, -Vec3::X, -Vec3::Z).unwrap()),
+        ];
+        for (name, plane) in &outward {
+            for (depth, change) in [(1., 82.), (-1., -78.)] {
+                let built = infer_cylinder_emboss(&cyl, plane, &regions, depth).and_then(|found| match found {
+                    Some(_) => emboss_cylinder(&cyl, plane, &regions, depth),
+                    None => Err(fail("no wall found")),
+                });
+                match built {
+                    Ok(body) if body.validity().is_empty() && body.shell_count() == 1 && (volume(&body) - volume(&cyl) - change).abs() < 1e-6 => {}
+                    Ok(body) => wrong.push(format!("{name}, depth {depth}: built {} instead of {change}", volume(&body) - volume(&cyl))),
+                    Err(e) => wrong.push(format!("{name}, depth {depth}: {e}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
     #[test]
     fn wrapped_nested_island_uses_its_enclosing_hole_patch() {
