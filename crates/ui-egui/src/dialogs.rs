@@ -45,6 +45,7 @@ pub(crate) use dense::name_row;
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
+pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
 pub(crate) mod transform_face;
 
@@ -7031,7 +7032,7 @@ struct PickEvents {
     /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
-    /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
+    /// A Path or Member Ends row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
 }
 
@@ -7265,6 +7266,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 rows: None,
             }),
             colour: None,
@@ -7301,6 +7303,8 @@ struct PickSlot {
     list_tone: Box<dyn Fn(usize) -> solidcraft_ui_intent::form::PickTone>,
     /// Each listed row's own turn, where it has one (`dialogs_frame::row_turn`).
     list_turn: Box<dyn Fn(usize) -> Option<f64>>,
+    /// The rows' turn button flips them (`PickList::flip`).
+    flip: bool,
 }
 
 impl PickSlot {
@@ -7323,6 +7327,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                flip: self.flip,
                 rows: None,
             }),
             colour: None,
@@ -7411,6 +7416,7 @@ impl PickSlots {
                 chain: inp.chain,
                 single: if inp.multi { None } else { inp.items.first().cloned() },
                 list_turn: Box::new(move |row| turns.get(row).copied().flatten()),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 listed,
                 list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
                 list_detail: Box::new(move |row| details.get(row).cloned().flatten()),
@@ -8472,7 +8478,11 @@ fn selection_row_parts(
             };
             (name.clone(), detail, tone)
         }
-        _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
+        _ => {
+            let label = selection_label(s, names, d, inp, item);
+            let label = if let Kind::EndPlate(k) = &d.kind { crate::dialogs_end_plate::row_label(k, &inp.items, item, label) } else { label };
+            (label, None, PickTone::Normal)
+        }
     }
 }
 
@@ -9271,6 +9281,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::sketch_text::sync_path(&mut d);
     auto::sync(app, &mut d);
+    // The viewport painted the cut before this: paint it again once it is turned.
+    if section::face_view(app, &mut d) {
+        ctx.request_repaint();
+    }
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if let Kind::TextMove(k) = &d.kind
         && !crate::sketch_text_move::valid(app, k)
@@ -9280,6 +9294,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::dialogs_cell_grid::sync_direction(app, &mut d);
+    crate::dialogs_gusset::suggest(app, &mut d);
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
@@ -9562,6 +9577,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 d.sync_input_chains(&app.session);
                 // An Enter in this frame applies the mode just chosen with its direction.
                 crate::dialogs_cell_grid::sync_direction(app, d);
+                crate::dialogs_gusset::suggest(app, d);
                 if cell_enter {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
@@ -10261,6 +10277,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
+        // Sizes suggested for the old faces don't come back, typed ones do.
+        (Kind::Gusset(g), Kind::Gusset(_)) => g.start_over(),
         (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
             // A remembered auto-suggestion belonged to the old face: the new face gets its own,
             // and its side, whose classes the Class row offers. An authored designation stays.
@@ -10289,6 +10307,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Which plane was turned to the view belonged to that cut: a new one is turned itself.
+        (Kind::Section { placement, .. }, Kind::Section { .. }) => placement.faced = None,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
@@ -11264,15 +11284,19 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     Ok(())
 }
 
+/// Which side of the plane through `origin` the viewer is on: positive on its `normal`'s side.
+/// In perspective the eye's position counts, in orthographic only its direction.
+fn eye_side(app: &SolveApp, origin: Vec3, normal: Vec3) -> f64 {
+    let (from, to) = if app.cam.fov > 0.0 { (origin, app.cam.eye()) } else { (Vec3::ZERO, app.cam.basis().2) };
+    solidcraft_kernel::affine::distance_along(from.into(), normal.into(), to.into())
+}
+
 /// A new sketch on origin or construction plane `name` faces the viewer: when the camera is
 /// behind the plane's normal, the in-plane axis to turn the plane about (`"x"` or `"y"`), chosen
 /// so the sketch's y axis stays as upright on screen as it can (x then runs to the right).
 fn flip_toward_viewer(app: &SolveApp, name: &str) -> Option<&'static str> {
     let plane = plane_by_name(&app.session, name)?;
-    let n = plane.normal();
-    // Where the eye is: in perspective its position, in orthographic only its direction counts.
-    let side = if app.cam.fov > 0.0 { (app.cam.eye() - plane.origin).dot(n) } else { app.cam.basis().2.dot(n) };
-    if side >= -1e-9 {
+    if eye_side(app, plane.origin, plane.normal()) >= -1e-9 {
         return None;
     }
     let up = app.cam.up_dir();
@@ -21432,6 +21456,108 @@ mod section_plane_tests {
         let commands = dialog_commands(&h.app, d).unwrap();
         let (_, p) = commands.first().unwrap();
         assert_eq!(p["plane"], json!("XY"), "the design's own plane goes to the command by name: {p}");
+    }
+
+    /// Face the View (#30096) hides the side of a new cut that is towards the viewer, once for each
+    /// plane picked. Off, the default, every plane keeps the side against its normal.
+    #[test]
+    fn a_new_cut_faces_the_view_only_when_asked() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        let pick = |h: &mut Harness, plane: &str| {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items.clear();
+            d.pick(&h.app.session, Sel::Plane { name: plane.into(), feature: None });
+            h.frames(2);
+        };
+        let flipped = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Section { flip, .. } => *flip,
+            _ => panic!("not a section"),
+        };
+        let mut turned = 0;
+        for fov in [0.0, 0.6] {
+            for view in ["front", "back", "left", "right", "top", "bottom", "iso"] {
+                h.call("ui.view", json!({"view": view}));
+                h.app.cam = h.app.settled_cam();
+                h.app.cam.fov = fov;
+                for plane in ["XY", "XZ", "YZ"] {
+                    for on in [false, true] {
+                        h.app.preferences.section_faces_view = on;
+                        h.step(&json!({"start": "inspect.section"})).unwrap();
+                        pick(&mut h, plane);
+                        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named(plane).unwrap().normal());
+                        // Seen edge-on there is no side to choose.
+                        let want = on && toward < -0.1;
+                        if toward.abs() > 0.1 || !on {
+                            assert_eq!(flipped(&h), want, "{plane} from {view}, fov {fov}, on={on}");
+                        }
+                        turned += usize::from(want);
+                        let d = h.app.dialog.as_ref().unwrap();
+                        assert_eq!(dialog_commands(&h.app, d).unwrap()[0].1["flip"], json!(flipped(&h)), "the command cuts the same side");
+                        crate::dialogs::cancel(&mut h.app);
+                    }
+                }
+            }
+        }
+        assert!(turned >= 6, "{turned} cuts were turned");
+
+        // The side chosen by hand stays while the view turns, and the next plane is turned again.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.step(&json!({"start": "inspect.section"})).unwrap();
+        pick(&mut h, "XY");
+        assert!(flipped(&h), "seen from below, the lower side is cut away");
+        if let Kind::Section { flip, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *flip = false;
+        }
+        h.frames(2);
+        assert!(!flipped(&h), "Keep has the last word");
+        h.call("ui.view", json!({"view": "back"}));
+        h.app.cam = h.app.settled_cam();
+        h.frames(2);
+        assert!(!flipped(&h), "a turn of the view leaves the cut");
+        let toward = h.app.cam.basis().2.dot(cad_values::Plane::named("XZ").unwrap().normal());
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        h.frames(2);
+        assert_eq!(flipped(&h), toward < 0.0, "another plane is turned to the view");
+        cancel(&mut h.app);
+
+        // So is a parallel one, also with its Distance emptied, and a cut started with the last
+        // one's values.
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Up"})).unwrap();
+        let view = |h: &mut Harness, name: &str| {
+            h.call("ui.view", json!({"view": name}));
+            h.app.cam = h.app.settled_cam();
+        };
+        h.app.preferences.remember_dialog_values = true;
+        for (first, second) in [("top", "bottom"), ("bottom", "top")] {
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "XY");
+            assert_eq!(flipped(&h), first == "bottom", "XY from {first}");
+            view(&mut h, second);
+            if let Kind::Section { offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                offset.clear();
+            }
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), second == "bottom", "a parallel plane from {second}");
+            let last = h.app.dialog.take().unwrap();
+            remember(&mut h.app, &last);
+            view(&mut h, first);
+            h.step(&json!({"start": "inspect.section"})).unwrap();
+            pick(&mut h, "Up");
+            assert_eq!(flipped(&h), first == "bottom", "the next cut from {first}, on the same plane");
+            cancel(&mut h.app);
+        }
+        h.app.preferences.remember_dialog_values = false;
+
+        // A cut that is there keeps its side when it is edited, also one hiding the far side.
+        h.call("ui.view", json!({"view": "bottom"}));
+        h.app.cam = h.app.settled_cam();
+        h.app.run("inspect.section", json!({"plane": "XY", "at": 5})).unwrap();
+        edit_section(&mut h.app);
+        h.frames(2);
+        assert!(!flipped(&h), "an existing cut is not turned");
     }
 
     /// The Browser lets a component's origin plane be picked while its Origin folder is hidden,

@@ -1456,6 +1456,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
         v.push(Item::sep());
     }
+    // Everything under the right-click, for what lies beneath something else (#37120).
+    if app.menu.over_geometry {
+        v.push(act("ui.selectOther", "Select Other…", "select"));
+        v.push(Item::sep());
+    }
     if drawing.is_some() {
         for (id, label) in [
             ("drawing.view.base.planned", "Base View"),
@@ -1786,6 +1791,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": face })));
         v.push(act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": feature, "body": face })).on(feature.is_some()));
+        v.extend(open_body_design_items(app, &touched));
         v.push(Item::sep());
         if one_flat {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
@@ -1806,6 +1812,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(touched_bodies(app)));
         v.push(Item::sep());
         v.push(act("ui.findBrowser", "Find in Browser", "list").with(json!({ "body": body })));
+        v.extend(open_body_design_items(app, &touched_bodies(app)));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched_bodies(app) })));
         v.push(Item::sep());
         v.push(act("ui.tangentChain", "Select Tangent Chain", "chain"));
@@ -1843,6 +1850,14 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
+        if let [path] = occ_paths.as_slice()
+            && let Ok(placement) = app.session.occurrence_placement(path)
+        {
+            let open = open_design_items(app, placement.component);
+            if !open.is_empty() {
+                v.push(Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", open));
+            }
+        }
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if let Some(sketch) = profile_menu_sketch(app, sel) {
         // Extrude and Revolve act on the selected profiles. The sketch's own menu follows, as on
@@ -1904,6 +1919,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         v.push(exit_isolation_item(app));
+        // An empty view to work in, and the same bodies back (#36130).
+        v.push(Item::submenu("ui.menu.inspect", tr!("ui.inspect"), "measure", vec![cmd(app, "browser.toggle_bodies", "Show/Hide All Bodies")]));
         v.push(Item::sep());
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.fillet", "Fillet"));
@@ -2017,6 +2034,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
             .with(json!({ "bodies": names, "show": all_edgeless })),
         isolate_bodies_item(app, bodies),
     ];
+    if let Some(at) = v.iter().position(|i| i.id == "component.from_bodies") {
+        v.splice(at + 1..at + 1, open_body_design_items(app, bodies));
+    }
     // A row of several selected bodies sets them all, as its Appearance does.
     let selected = sel_bodies(app);
     let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
@@ -2425,6 +2445,30 @@ fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
     ]
 }
 
+/// The rows that open the design file component `id` comes from, for a linked component and for
+/// one a linked design brought in. The second kind has two: the linked design, which says where
+/// the component sits, and the component's own file, which that design may link in its turn
+/// (#26482, #33740). Which file that is is read when the row is picked, not to draw the menu.
+fn open_design_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let doc = &app.session.doc;
+    let open = |component: u64| act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": component }));
+    if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
+        vec![open(id)]
+    } else if let Some(keeper) = doc.link_keeping_component(id) {
+        vec![open(keeper), act("ui.openComponentDesign", "Open This Component's Design", "open").with(json!({ "component": id }))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// [`open_design_items`] of the component that holds the one body in `bodies`, for the menus of
+/// a body, a face and an edge.
+fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
+    let ([name], false) = (bodies, app.session.doc.links.is_empty()) else { return Vec::new() };
+    let world = crate::open_meshing::session_world(&app.session);
+    world.body(name).map(|body| open_design_items(app, app.session.doc.model_body_component(body))).unwrap_or_default()
+}
+
 /// The menu of the placement at `path`: its component's menu, with the rows aimed at this
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
@@ -2707,11 +2751,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     if id != 0 && doc.links.get(&id).is_some_and(|link| link.is_design()) {
         v.push(act("ui.editInPlace", "Edit in Place", "edit").with(json!({ "component": id })));
-        v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": id })));
-    } else if let Some(keeper) = doc.link_keeping_component(id) {
-        // A component a linked design gave is changed in that design: this opens it.
-        v.push(act("ui.openLinkedDesign", "Open Linked Design", "open").with(json!({ "component": keeper })));
     }
+    // Open Linked Design stays here; the component's own design opens from the Component submenu.
+    let (own_design, linked): (Vec<Item>, Vec<Item>) = open_design_items(app, id).into_iter().partition(|row| row.id == "ui.openComponentDesign");
+    v.extend(linked);
     if edits {
         v.push(activate);
     }
@@ -2743,6 +2786,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
     }
+    own.extend(own_design);
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));
     }
@@ -4105,26 +4149,48 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         return;
     }
     if crate::drawing_workspace::active(app) {
-        let under = crate::drawing_sheet_page::hovered(app);
+        use crate::drawing_sheet_page::{Under, auto_marks};
+        // A parts list lies over the marks: the menu is the list's there.
+        let list = crate::drawing_sheet_page::parts_list_under(app);
+        let all = crate::drawing_sheet_page::everything_under(app, at);
+        // What Select Other chose here before stays what the menu is about (#37120). Otherwise an
+        // automatic centre mark or line under the pointer is picked on its own: the menu is its. Its
+        // ends reach past the view, so it is looked for off the view too, as a click does.
+        let (mark, chosen) = match crate::drawing_sheet_page::chosen_from(app, &all) {
+            Some(Under::AutoMark(which)) => (auto_marks::find(app, &which), None),
+            Some(Under::Object(object)) => (None, Some(object)),
+            None => match all.first() {
+                Some(Under::AutoMark(which)) if list.is_none() && !crate::drawing_sheet_page::over_placed(app) => {
+                    (auto_marks::find(app, which), None)
+                }
+                _ => (None, None),
+            },
+        };
+        let list = list.filter(|list| chosen.is_none_or(|object| object == *list));
+        let chosen =
+            chosen.and_then(|id| app.session.selection.iter().find(|sel| matches!(sel, Sel::Drawing { object, .. } if *object == id)).cloned());
+        let under = chosen.or_else(|| crate::drawing_sheet_page::hovered(app));
         // Over a view on the sheet, the model line under the cursor (Hide in This View, #22107).
         let over_view = match &under {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        // A parts list lies over the marks: the menu is the list's there.
-        let list = crate::drawing_sheet_page::parts_list_under(app);
-        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
-        // Its ends reach past the view, so it is looked for off the view too, as a click does.
-        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
+        let before = app.session.selection.clone();
+        let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
-            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+            auto_marks::pick(app, mark.clone());
         }
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        // The mark took the selection's place: Select Other goes back to what was selected before.
+        if picks {
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+        }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
         app.menu.parts_list = list;
+        app.menu.over_geometry = !all.is_empty();
         app.menu.title_cell = cell;
         return;
     }
@@ -4280,6 +4346,9 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
+            crate::drawing_sheet_page::auto_marks::clear(app);
+        }
     }
 }
 
@@ -4961,6 +5030,32 @@ mod tests {
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");
         assert!(h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+    }
+
+    /// Show/Hide All Bodies from the viewport's menu, with nothing selected and no key of its own
+    /// (#36130): the second time, the body hidden before stays hidden.
+    #[test]
+    fn all_bodies_hide_and_come_back_from_the_menu() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
+            h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+        h.app.session.clear_selection();
+        let shown = |h: &crate::scenario::Harness| ["A", "B", "C"].map(|name| h.app.session.body_visible(name));
+        for expected in [[false; 3], [true, false, true]] {
+            let item = items(&h.app, &Target::Viewport)
+                .into_iter()
+                .find(|i| i.id == "ui.menu.inspect")
+                .and_then(|menu| menu.children.into_iter().find(|i| i.id == "browser.toggle_bodies"))
+                .expect("Inspect > Show/Hide All Bodies");
+            assert_eq!(item.shortcut, "");
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert_eq!(shown(&h), expected);
+        }
+        // Started by a key a user gives it, it is the same command.
+        h.app.start("browser.toggle_bodies");
+        assert_eq!(shown(&h), [false; 3]);
     }
 
     #[test]
