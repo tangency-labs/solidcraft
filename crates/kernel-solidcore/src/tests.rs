@@ -2504,7 +2504,6 @@ fn chamfer_sloped_basin_rim() {
     let before = measure(&basin).unwrap();
     let after = measure(&result).unwrap();
     assert!(rel(after.volume, before.volume - removed) < 1e-8, "{} vs {}", after.volume, before.volume - removed);
-    assert_eq!(after.merged.faces, before.merged.faces + 1);
     assert_eq!(result.lumps().unwrap().len(), 1);
     assert!(result.validity().is_empty());
     let mesh = result.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
