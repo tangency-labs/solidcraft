@@ -2981,7 +2981,7 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
         "sketch.constraint.curvature" => json!({"a": k[0], "b": k[1]}),
         "sketch.circle.two_tangent" => {
             let r = crate::sketch_dims::locked_expression(t, "Radius")
-                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(expression));
+                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(crate::sketch_dims::sent_length(app, expression)));
             // Between the two clicks: each lies on its curve, so the circle in the corner they
             // span is the one nearest their midpoint (#3141).
             let near = xy(t.pts.iter().fold(Vec2::ZERO, |a, p| a + p.0) / t.pts.len().max(1) as f64);

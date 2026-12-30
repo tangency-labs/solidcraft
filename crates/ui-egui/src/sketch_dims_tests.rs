@@ -328,11 +328,11 @@ fn rounded_rectangle_takes_typed_width_height_and_radius() {
 }
 
 /// #43711: in an inch design the Radius box of a Rounded Rectangle makes the size its preview shows,
-/// typed as `0.25` or as `1/4`. The command read both in millimetres.
+/// typed as `0.25` or as `1/4`. The command reads both in millimetres, so the box sends the unit.
 #[test]
 fn a_rounded_rectangles_radius_box_makes_the_inches_its_preview_shows() {
     use solidcraft_engine::sketch::CurveKind;
-    for text in ["0.25", "1/4"] {
+    for text in ["0.25", "1/4", "(1 + 1) / 8", "6.35 mm"] {
         let mut h = Harness::new();
         h.app.run("document.units", json!({"units": "in"})).unwrap();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
