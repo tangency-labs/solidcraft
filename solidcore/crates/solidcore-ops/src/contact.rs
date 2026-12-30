@@ -155,6 +155,21 @@ impl Body {
         decided(&contact, 0)
     }
 
+    /// [`Body::meets`] with little work: at most `splits` pairs of pieces are split past the
+    /// first ones.
+    ///
+    /// # Errors
+    /// [`Error::ContactUndecided`] where that does not decide it; those of [`Body::meets`].
+    pub fn meets_within(&self, other: &Body, tol: f64, splits: usize) -> Result<bool> {
+        poisoned(&[self, other])?;
+        let contact = run_on("contact::meets", &[("a", self), ("b", other)], |k| {
+            let mut a = copy_of(k, self)?;
+            let mut b = copy_of(k, other)?;
+            c::meets_within(k, &mut a, &mut b, tol, splits)
+        })?;
+        decided(&contact, 0)
+    }
+
     /// [`Body::meets`] against each of `others`, each with its own tolerance, this body
     /// prepared once (its faces' pieces about the centre of its box,
     /// [`Prepared::about`]).
