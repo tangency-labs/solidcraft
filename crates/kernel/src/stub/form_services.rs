@@ -175,6 +175,46 @@ pub mod form_cage {
         refused("Form interpolation")
     }
 
+    /// The most handles a curve through a chain takes.
+    pub const MAX_CURVE_HANDLES: usize = 16;
+
+    /// A chain of points on the curve that carries it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ChainCurve {
+        /// The handles.
+        pub handles: Vec<Vec3>,
+        /// The chain point each handle sits at.
+        pub stations: Vec<usize>,
+        /// Where the chain's points go.
+        pub points: Vec<Vec3>,
+        /// The curve as a polyline.
+        pub curve: Vec<Vec3>,
+        /// How far each point of the chain is from where it was given.
+        pub moves: Vec<f64>,
+    }
+
+    /// Refused: no kernel places the handles of a chain's curve.
+    pub fn chain_curve_stations(points: usize, closed: bool, handles: usize, image: Option<&[usize]>) -> Result<Vec<usize>> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel fits a curve to a chain.
+    pub fn fitted_chain_curve(chain: &[Vec3], closed: bool, handles: usize, image: Option<&[usize]>) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel carries a chain on a curve.
+    pub fn chain_curve_through(
+        chain: &[Vec3],
+        closed: bool,
+        image: Option<&[usize]>,
+        rest: &[Vec3],
+        handles: &[Vec3],
+        on_curve: bool,
+    ) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
     /// Refused: no kernel places the rings of a bridge.
     pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
         refused("Form bridge")

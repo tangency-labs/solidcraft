@@ -144,6 +144,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
@@ -195,6 +196,7 @@ pub use airfoil::AirfoilFormat;
 pub use airfoil::MAX_AIRFOIL_BYTES;
 pub use airfoil::MAX_AIRFOIL_POINTS;
 pub use airfoil::read_airfoil;
+pub use dxf::DxfLabel;
 pub use dxf::DxfReadProfile;
 pub use dxf::DxfWriteOptions;
 pub use dxf::dxf_text_from_bytes;
@@ -203,6 +205,8 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_labels;
+pub use dxf::read_dxf_sketch_file;
 pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;
@@ -361,7 +365,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet};
+use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -508,7 +512,8 @@ pub fn is_step_xml_path(path: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepNames {
     /// Keep meaningful solid names; use a shared face label for `NONE`, otherwise replace
-    /// placeholders with the nearest named product.
+    /// placeholders with the nearest named product. In a file SolidWorks wrote, a name it made up
+    /// from the body's last feature (`Chamfer8`) is a placeholder.
     #[default]
     Auto,
     /// The solid's own name in the file, else the name of the product that holds it.
@@ -566,13 +571,72 @@ pub fn translator_name(n: &str) -> bool {
     label("step translator") || label("step processor") || n.starts_with("=>[")
 }
 
+/// Whether the header of the file `import` was read from names SolidWorks as the program that
+/// wrote it. A file SolidCraft wrote is its own, whatever its description says.
+pub fn written_by_solidworks(import: &solidcraft_kernel::StepImport) -> bool {
+    !import.system.trim().starts_with("SolidCraft")
+        && [&import.system, &import.preprocessor, &import.description].iter().any(|h| h.to_ascii_lowercase().contains("solidworks"))
+}
+
+/// The features SolidWorks names a body after when its user gave it no name: in small letters,
+/// without the hyphens and spaces some of them are written with.
+const SOLIDWORKS_FEATURES: &[&str] = &[
+    "bossextrude",
+    "bossthin",
+    "chamfer",
+    "cirpattern",
+    "combine",
+    "cutextrude",
+    "cutloft",
+    "cutrevolve",
+    "cutsweep",
+    "cutthin",
+    "dome",
+    "draft",
+    "extrude",
+    "fillet",
+    "hole",
+    "loft",
+    "lpattern",
+    "mirror",
+    "pattern",
+    "revolve",
+    "rib",
+    "scale",
+    "shell",
+    "split",
+    "sweep",
+    "thicken",
+    "varfillet",
+];
+
+/// A name SolidWorks gives a body by itself: the last feature that made it and that feature's
+/// number (`Chamfer8`, `Boss-Extrude1`), with the body's number behind it where one feature made
+/// several (`LPattern1[2]`), or `Sharp Edges`. A feature word alone, or with more words, is a
+/// name somebody chose (`Chamfer`, `Mirror bracket 2`).
+fn solidworks_feature_name(n: &str) -> bool {
+    let n = n.trim();
+    let counted = n.strip_suffix(']').and_then(|n| n.rsplit_once('[')).filter(|(_, k)| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()));
+    let n = counted.map_or(n, |(n, _)| n);
+    let word = n.trim_end_matches(|c: char| c.is_ascii_digit());
+    let word_alone: String = word.chars().filter(|c| !matches!(c, '-' | ' ')).map(|c| c.to_ascii_lowercase()).collect();
+    (word.len() < n.len() && SOLIDWORKS_FEATURES.contains(&word_alone.as_str())) || n.eq_ignore_ascii_case("sharp edges")
+}
+
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
-/// one is missing or says nothing.
-fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[String], instance: Option<&String>, names: StepNames) -> String {
+/// one is missing or says nothing. `solidworks`: a name SolidWorks made up says nothing either.
+fn choose_body_name(
+    name: &str,
+    common_face_name: Option<&String>,
+    path: &[String],
+    instance: Option<&String>,
+    names: StepNames,
+    solidworks: bool,
+) -> String {
     let usable = |n: &&String| !generic_name(n);
     let chosen = match names {
         StepNames::Auto if name.trim().eq_ignore_ascii_case("none") => common_face_name.filter(usable),
-        StepNames::Auto if !generic_name(name) => None,
+        StepNames::Auto if !generic_name(name) && !(solidworks && solidworks_feature_name(name)) => None,
         StepNames::Auto => path.iter().rev().find(usable).or_else(|| instance.filter(usable)),
         StepNames::Solid => None,
         StepNames::Product => path.last().filter(usable),
@@ -581,14 +645,25 @@ fn choose_body_name(name: &str, common_face_name: Option<&String>, path: &[Strin
     chosen.cloned().unwrap_or_else(|| name.to_string())
 }
 
-fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
-    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names)
+fn body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames, solidworks: bool) -> String {
+    choose_body_name(&b.name, b.common_face_name.as_ref(), &b.path, b.instance.as_ref(), names, solidworks)
+}
+
+/// The automatic names the bodies of a SolidWorks file had while its feature names counted as
+/// names (before #8196), in one flat component or not; `None` for any other file. A link
+/// finds its bodies by them: the part's name is the same for all its bodies.
+pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, flat: bool) -> Option<Vec<String>> {
+    if !written_by_solidworks(import) {
+        return None;
+    }
+    let names: Vec<String> = import.bodies.iter().map(|b| body_name(b, StepNames::Auto, false)).collect();
+    Some(if flat { flat_body_names(import, &names) } else { names })
 }
 
 /// The body names `records` produces under `names`, read directly from the stored metadata without
 /// rebuilding any B-rep bodies.
 pub fn records_body_names(records: &solidcraft_kernel::ImportRecords, names: StepNames) -> Vec<String> {
-    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names)).collect()
+    records.bodies.iter().map(|b| choose_body_name(&b.name, None, &b.path, b.instance.as_ref(), names, false)).collect()
 }
 
 /// A name a flattened body should not keep: one [`generic_name`] gives up on, a name an exporting
@@ -842,18 +917,20 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
-    step_import_feature_selection(bytes, file, names, reader, None)
+    step_import_feature_selection(bytes, file, names, reader, None, StepReadMode::default())
 }
 
 /// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
 /// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
-/// SolidCraft's own reader can be selected from.
+/// SolidCraft's own reader can be selected from. `mode`: how STEP text is read, as a new import or as
+/// one an older design holds.
 pub fn step_import_feature_selection(
     bytes: &[u8],
     file: &str,
     names: StepNames,
     reader: StepReader,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     if body_index.is_some() && !reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
@@ -862,16 +939,22 @@ pub fn step_import_feature_selection(
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        return step_text_import_feature(bytes, file, names, body_index, mode);
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
+    let options = formats::ReadOptions { names, reader, body_index, step_mode: mode, ..Default::default() };
     formats::read_brep(bytes, file, &options).map(|read| read.feature)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
 /// are tolerated.
-pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepNames, body_index: Option<usize>) -> Result<StepFeature> {
-    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
+pub(crate) fn step_text_import_feature(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    body_index: Option<usize>,
+    mode: StepReadMode,
+) -> Result<StepFeature> {
+    restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index, mode)
 }
 
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
@@ -883,23 +966,25 @@ pub(crate) fn restated_import_feature(
     file: &str,
     names: StepNames,
     body_index: Option<usize>,
+    mode: StepReadMode,
 ) -> Result<StepFeature> {
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
+    let imp = solidcraft_kernel::step_import_selection_shared_mode(&text, body_index, mode)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     // Automatic names never keep a translator's: with no named product, the file's name.
+    let solidworks = written_by_solidworks(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names);
+            let n = body_name(b, names, solidworks);
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -997,7 +1082,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
+    let solidworks = written_by_solidworks(&imp);
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names, solidworks)).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
@@ -1048,7 +1134,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default())).collect();
+    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, StepNames::default(), false)).collect();
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
@@ -2512,7 +2598,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
             } else {
                 return own;
             };
-            if b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
+            if b.body.is_mesh() || b.body.topology().vertex_count() == 0 {
                 return own;
             }
             match leaders.get(&group) {
@@ -2542,51 +2628,42 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 /// distance ([`weld_distance`]), and every face surface and edge curve matching its twin after
 /// `m` ([`same_face_surface`], [`same_curve`]): a solid with the same corners and a bowed or
 /// reshaped side is not the leader moved. Unverified procedural kinds (`PlacedRevolution`, or
-/// `Blend`/`Sweep` without a NURBS net) fail closed. A body with no record to compare (the stub
-/// build's) is no match: it is exported on its own.
+/// `Blend`/`Sweep` without a NURBS net) fail closed, and so does a body whose kernel does not give
+/// one of these: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
-    use solidcraft_kernel::api::record::brep::Loop as L;
-    let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
+    let (a, b) = (original.topology(), copy.topology());
+    let (faces, edges, vertices) = (b.face_count(), b.edge_count(), b.vertex_count());
+    if vertices == 0 || a.face_count() != faces || a.edge_count() != edges || a.vertex_count() != vertices {
         return false;
-    };
+    }
+    if a.regions() != b.regions() || a.shells() != b.shells() {
+        return false;
+    }
     let eps = weld_distance(copy.size());
     let near_range = |x: [f64; 2], y: [f64; 2]| (x[0] - y[0]).abs() <= 1e-9 && (x[1] - y[1]).abs() <= 1e-9;
-    let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
-    let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
-    let boxed = |ps: &mut dyn Iterator<Item = Vec3>| {
-        ps.fold(solidcraft_geom::Aabb3::EMPTY, |mut x, p| {
-            x.add(p);
-            x
-        })
-    };
-    let (ba, bb) = (boxed(&mut moved.iter().copied()), boxed(&mut b.vertices.iter().map(at)));
-    !b.vertices.is_empty()
-        && a.regions == b.regions
-        && a.shells == b.shells
-        && a.faces.len() == b.faces.len()
-        && a.edges.len() == b.edges.len()
-        && a.vertices.len() == b.vertices.len()
-        && moved.iter().zip(&b.vertices).all(|(p, q)| p.dist(at(q)) <= eps)
-        && ba.min.dist(bb.min) <= eps
+    let (mut ba, mut bb) = (solidcraft_geom::Aabb3::EMPTY, solidcraft_geom::Aabb3::EMPTY);
+    for v in 0..vertices {
+        let (Some(p), Some(q)) = (original.vertex_point(v), copy.vertex_point(v)) else { return false };
+        let p = solidcraft_doc::apply_point(m, p);
+        if !(p.dist(q) <= eps) {
+            return false;
+        }
+        ba.add(p);
+        bb.add(q);
+    }
+    ba.min.dist(bb.min) <= eps
         && ba.max.dist(bb.max) <= eps
-        && a.faces.iter().zip(&b.faces).all(|(f, g)| {
-            near_range(f.domain[0], g.domain[0])
-                && near_range(f.domain[1], g.domain[1])
-                && f.loops.len() == g.loops.len()
-                && f.loops.iter().zip(&g.loops).all(|(la, lb)| match (la, lb) {
-                    (L::Vertex { vertex: va }, L::Vertex { vertex: vb }) => va == vb,
-                    (L::Edges { edges: ea }, L::Edges { edges: eb }) => {
-                        ea.len() == eb.len() && ea.iter().zip(eb).all(|(ua, ub)| ua.edge == ub.edge && ua.forward == ub.forward)
-                    }
-                    _ => false,
-                })
-                && same_face_surface(f, g, m, eps)
+        && (0..faces).all(|f| {
+            a.face_loops(f) == b.face_loops(f)
+                && matches!((original.face_domain(f), copy.face_domain(f)), (Some(x), Some(y)) if near_range(x[0], y[0]) && near_range(x[1], y[1]))
+                && matches!((original.face_exact(f), copy.face_exact(f)), (Some(x), Some(y)) if same_face_surface(&x, &y, m, eps))
         })
-        && a.edges.iter().zip(&b.edges).all(|(e, g)| {
-            e.vertices == g.vertices
-                && near_range(e.interval, g.interval)
-                && same_curve(&e.curve, &g.curve, m, eps)
-                && match (&e.nurbs, &g.nurbs) {
+        && (0..edges).all(|e| {
+            let (Some(x), Some(y)) = (original.edge_exact(e), copy.edge_exact(e)) else { return false };
+            a.edge_vertices(e) == b.edge_vertices(e)
+                && near_range(x.interval, y.interval)
+                && same_curve(&x.curve, &y.curve, m, eps)
+                && match (&x.form, &y.form) {
                     (Some(x), Some(y)) => same_curve(x, y, m, eps),
                     (None, None) => true,
                     _ => false,
@@ -2629,20 +2706,15 @@ fn same_knots(a: &[f64], b: &[f64]) -> bool {
 
 /// `f` and `g` carry the same surface geometry after `m`, within `eps`. Procedural `Blend` and
 /// `Sweep` faces are checked through their required NURBS nets (and fail closed when absent).
-fn same_face_surface(
-    f: &solidcraft_kernel::api::record::brep::Face,
-    g: &solidcraft_kernel::api::record::brep::Face,
-    m: &solidcraft_doc::Mat,
-    eps: f64,
-) -> bool {
+fn same_face_surface(f: &solidcraft_kernel::api::FaceExact, g: &solidcraft_kernel::api::FaceExact, m: &solidcraft_doc::Mat, eps: f64) -> bool {
     use solidcraft_kernel::api::record::brep::Surface as S;
     match (&f.surface, &g.surface) {
         (S::Blend { .. }, S::Blend { .. }) | (S::Sweep { .. }, S::Sweep { .. }) => {
-            matches!((&f.nurbs, &g.nurbs), (Some(x), Some(y)) if same_surface(x, y, m, eps))
+            matches!((&f.form, &g.form), (Some(x), Some(y)) if same_surface(x, y, m, eps))
         }
         _ => {
             same_surface(&f.surface, &g.surface, m, eps)
-                && match (&f.nurbs, &g.nurbs) {
+                && match (&f.form, &g.form) {
                     (Some(x), Some(y)) => same_surface(x, y, m, eps),
                     (None, None) => true,
                     _ => false,
@@ -5727,9 +5799,9 @@ ENDSEC;END-ISO",
         assert_eq!(body.common_face_name, None);
         body.path = vec!["Part".into()];
         body.instance = Some("Part-1".into());
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "without a shared face name, preserve the source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "without a shared face name, preserve the source label");
         body.path.clear();
-        assert_eq!(body_name(&body, StepNames::Auto), "nOnE", "an instance does not replace an unchanged source label");
+        assert_eq!(body_name(&body, StepNames::Auto, false), "nOnE", "an instance does not replace an unchanged source label");
         // The timeline entry is the root product's name whatever the bodies are called.
         for choice in [StepNames::Auto, StepNames::Solid, StepNames::Product, StepNames::Instance] {
             assert_eq!(step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().name, "Frame");
@@ -5748,6 +5820,43 @@ ENDSEC;END-ISO",
         assert_eq!(StepNames::parse(" Product "), Some(StepNames::Product));
         assert_eq!(StepNames::parse("INSTANCE"), Some(StepNames::Instance));
         assert_eq!(StepNames::parse("label"), None);
+    }
+
+    /// The frame as SolidWorks would write it: automatic names pass over the last feature's name,
+    /// whichever part of the header names the program, and keep a name somebody chose.
+    #[test]
+    fn a_solidworks_files_feature_names_give_way_to_the_parts() {
+        let ours = frame_step();
+        let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
+        assert_ne!(ours, text, "the header names the program");
+        let names = |text: &str, choice| step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().body_names;
+        assert_eq!(names(&text, StepNames::Auto), ["Plate", "Post", "Post"]);
+        assert_eq!(names(&text, StepNames::Solid), ["Cut-Extrude3", "Boss-Extrude1", "Boss-Extrude1"]);
+        let before = |text: &str| names_with_solidworks_features(&step_import_feature(text.as_bytes(), "frame.step").unwrap().import, false);
+        assert_eq!(before(&text), Some(names(&text, StepNames::Solid)));
+        assert_eq!(before(&ours), None);
+        // A name of the user's own stays.
+        let chosen = text.replace("'Cut-Extrude3'", "'Mirror'").replace("'Boss-Extrude1'", "'Fillet gauge 5'");
+        assert_eq!(names(&chosen, StepNames::Auto), ["Mirror", "Fillet gauge 5", "Fillet gauge 5"]);
+        for name in ["Chamfer8", "Fillet1", "Sharp Edges", "Boss-Extrude1", "Cut-Extrude12", "LPattern1[2]", "CirPattern3", " mirror2 "] {
+            assert!(solidworks_feature_name(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "Chamfer",
+            "8",
+            "Shell",
+            "Fillet gauge 5",
+            "Bracket2",
+            "Mirror bracket 2",
+            "Fillet1 left",
+            "LPattern[2]",
+            "Fillet1[a]",
+            "Fillet1[]",
+            "]",
+        ] {
+            assert!(!solidworks_feature_name(name), "{name:?}");
+        }
     }
 
     fn stl_volume(bytes: &[u8]) -> f64 {
@@ -7046,6 +7155,104 @@ ENDSEC;END-ISO",
         let copy_max_y =
             read_stl(&flipped_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
         assert!(copy_max_y > 24.0, "the outward arc copy exports its outward side (max_y = {copy_max_y})");
+    }
+
+    /// A body whose kernel gives its topology and exact geometry and never its record, for
+    /// [`copies_are_compared_without_their_records`]: `body`'s own answers, with or without its
+    /// faces' parameter boxes.
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct NoRecord {
+        body: solidcraft_kernel::Body,
+        boxes: bool,
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct ExactCurve(solidcraft_kernel::api::EdgeExact);
+
+    #[cfg(feature = "solidcore")]
+    impl solidcraft_kernel::api::HeldCurve for ExactCurve {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval
+        }
+        fn point(&self, _: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn exact(&self) -> Option<solidcraft_kernel::api::EdgeExact> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    impl solidcraft_kernel::api::HeldBody for NoRecord {
+        fn backend(&self) -> solidcraft_kernel::api::BackendId {
+            solidcraft_kernel::api::BackendId("no record")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel::api::Exported, solidcraft_kernel::api::BackendError> {
+            Err(solidcraft_kernel::api::BackendError::Unsupported("no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldTopology, solidcraft_kernel::api::BackendError>> {
+            Some(Ok(solidcraft_kernel::api::topology::of_record(self.body.record())))
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], solidcraft_kernel::api::BackendError>> {
+            self.body.vertex_point(vertex as usize).map(|p| Ok([p.x, p.y, p.z]))
+        }
+        fn edge_curve(
+            &self,
+            edge: u64,
+        ) -> Option<std::result::Result<Box<dyn solidcraft_kernel::api::HeldCurve>, solidcraft_kernel::api::BackendError>> {
+            self.body.edge_exact(edge as usize).map(|e| Ok(Box::new(ExactCurve(e)) as Box<dyn solidcraft_kernel::api::HeldCurve>))
+        }
+        fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel::api::FaceExact, solidcraft_kernel::api::BackendError>> {
+            self.body.face_exact(face as usize).map(Ok)
+        }
+        fn face_domain(&self, face: u64) -> Option<std::result::Result<[[f64; 2]; 2], solidcraft_kernel::api::BackendError>> {
+            if !self.boxes {
+                return Some(Err(solidcraft_kernel::api::BackendError::Unsupported("no boxes".into())));
+            }
+            self.body.face_domain(face as usize).map(Ok)
+        }
+    }
+
+    /// Whether a body is another one moved is told from what their kernel gives, with no record: a
+    /// 30 x 20 x 10 plate with a bore and a round that grows from 2 to 3 mm, turned 0.4 rad and
+    /// moved, matches with that move and no other, held as solid alike; the same plate with the
+    /// round grown the other way does not, and nor does a body whose kernel gives no parameter
+    /// boxes.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn copies_are_compared_without_their_records() {
+        let plate = |from: f64, to: f64| {
+            let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+            let rod = solidcraft_kernel::cylinder(Vec3::new(15.0, 10.0, -1.0), Vec3::Z, 3.0, 12.0).unwrap();
+            let bored = solidcraft_kernel::boolean(&block, &rod, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+            solidcraft_kernel::fillet_variable(&bored, Vec3::new(0.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), from, to).unwrap()
+        };
+        let (by, turn) = (Vec3::new(100.0, 50.0, 7.0), 0.4);
+        let moved = |b: &solidcraft_kernel::Body| solidcraft_kernel::transform(b, by, Vec3::ZERO, Vec3::Z, turn).unwrap();
+        let m = solidcraft_doc::rigid(by, Vec3::ZERO, Vec3::Z, turn);
+        let hold =
+            |body: &solidcraft_kernel::Body, boxes: bool| solidcraft_kernel::Body::held(std::sync::Arc::new(NoRecord { body: body.clone(), boxes }));
+        let (original, other) = (plate(2.0, 3.0), plate(3.0, 2.0));
+        let copy = moved(&original);
+        assert!(placed_vertices_match(&original, &copy, &m), "solid");
+        assert!(!placed_vertices_match(&original, &moved(&other), &m), "solid, the round the other way");
+        let (held, held_copy) = (hold(&original, true), hold(&copy, true));
+        assert!(placed_vertices_match(&held, &held_copy, &m), "held");
+        assert!(!placed_vertices_match(&held, &held_copy, &solidcraft_doc::IDENTITY), "held, another move");
+        assert!(!placed_vertices_match(&held, &hold(&moved(&other), true), &m), "held, the round the other way");
+        assert!(!placed_vertices_match(&held, &hold(&original, true), &m), "held, not moved");
+        for b in [&held, &held_copy] {
+            assert_eq!(b.held_record_reads(), Some((false, 0)), "no record is made");
+        }
+        assert!(!placed_vertices_match(&hold(&original, false), &hold(&copy, false), &m), "no parameter boxes");
     }
 
     /// #29829: Edited, moved, joined, mirror, scale, stale-body, mesh, and sheet cases stay

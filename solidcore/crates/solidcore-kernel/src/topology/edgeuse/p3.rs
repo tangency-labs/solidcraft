@@ -3507,18 +3507,10 @@ pub(crate) fn trim_seen_past(
     trim: &Curve,
     tol: f64,
 ) -> Result<bool> {
-    // (what a step gives, an error other than unported or cancelled being nothing seen)
-    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
-        match r {
-            Ok(v) => Ok(Some(v)),
-            Err(err) if err.is_unported_or_cancelled() => Err(err),
-            Err(_) => Ok(None),
-        }
-    }
-    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+    let Some(Some((e, surface))) = ignored(trim_pair_surface(b, eu))? else {
         return Ok(false);
     };
-    let Some(rec) = seen(b.edge(e))? else {
+    let Some(rec) = ignored(b.edge(e))? else {
         return Ok(false);
     };
     let Some(curve) = rec.curve.as_ref() else {
@@ -3527,14 +3519,14 @@ pub(crate) fn trim_seen_past(
     let ivl = &rec.interval;
     let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
     for t in [ivl.min(), ivl.max()] {
-        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+        if past(ignored(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
             return Ok(true);
         }
     }
     for i in 0..=TRIM_GAP_SAMPLES {
         let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
         k.check_cancelled(OP)?;
-        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+        if past(ignored(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
             return Ok(true);
         }
     }
@@ -4894,7 +4886,7 @@ pub fn raised_trim_bound(
         }
         // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
-        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
+        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true, None);
     };
     if within && tol.is_finite() && tol >= 0.0 {
         if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, tol)? {
@@ -5293,7 +5285,7 @@ fn settle_face_bounds(k: &Kernel, b: &mut Brep, e: EdgeId, faces: &[(FaceId, f64
 /// # Errors
 ///
 /// Those of `curve_face_gap_bound_within`.
-fn edge_face_gap_bound(
+pub fn edge_face_gap_bound(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -5390,7 +5382,52 @@ pub fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        [enough, over],
+        budget,
+        true,
+        false,
+        None,
+    )
+}
+
+/// Not upstream: [`trim_deviation_bound`] with `[enough, f64::INFINITY]` and a budget, for a
+/// caller that may have no use for a bound past `enough`: `needed` is asked once the trim is
+/// seen past it, and where it says no, the trim is not bounded further (`None`): a bound past
+/// `enough` is cut as far as the bisection goes. Where it says yes, the bound is the same number.
+///
+/// # Errors
+///
+/// Those of [`trim_deviation_bound`] and of `needed`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trim_deviation_bound_if_needed(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    enough: f64,
+    budget: usize,
+    needed: crate::query::curve_surface_gap::Needed<'_>,
+) -> Result<Option<f64>> {
+    let limits = [enough, f64::INFINITY];
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        limits,
+        Some(budget),
+        true,
+        false,
+        Some(needed),
+    )
 }
 
 /// Not upstream: whether [`trim_deviation_bound`] with `[tol; 2]` and no budget is at most
@@ -5445,7 +5482,18 @@ fn trim_deviation_bound_exact(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false, false)
+    trim_deviation_bound_with(
+        k,
+        b,
+        eu,
+        trim,
+        fit,
+        [enough, over],
+        budget,
+        false,
+        false,
+        None,
+    )
 }
 
 fn trim_deviation_bound_with(
@@ -5458,6 +5506,7 @@ fn trim_deviation_bound_with(
     budget: Option<usize>,
     any_within_enough: bool,
     leap: bool,
+    needed: Option<crate::query::curve_surface_gap::Needed<'_>>,
 ) -> Result<Option<f64>> {
     if any_within_enough && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
         if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
@@ -5479,7 +5528,19 @@ fn trim_deviation_bound_with(
     // (below a thousandth of the fit tolerance a tighter bound changes nothing)
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
-    if any_within_enough {
+    if let (Some(needed), Some(budget)) = (needed, budget) {
+        crate::query::curve_surface_gap::trim_image_gap_bound_if_needed(
+            k,
+            &surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            floor,
+            enough,
+            budget,
+            needed,
+        )
+    } else if any_within_enough {
         crate::query::curve_surface_gap::trim_image_gap_bound_within_any(
             k,
             &surface,
