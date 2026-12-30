@@ -9107,10 +9107,13 @@ impl PlacementReads {
                     self.sketch(doc, *sketch);
                 }
                 self.body(doc, st, body);
-                if let L::WrappedOnFace { place, .. } = source
-                    && let Some(anchor) = &place.anchor
-                {
-                    self.link_with_pins(doc, st, anchor, pinned_sketches);
+                if let L::WrappedOnFace { place, .. } = source {
+                    // The face and what the sketch is placed by are found by name on whatever body has
+                    // them now: a split, a transfer or a join undone can put them on another component's.
+                    self.all = true;
+                    if let Some(anchor) = &place.anchor {
+                        self.link_with_pins(doc, st, anchor, pinned_sketches);
+                    }
                 }
             }
             L::Intersection { a, b } => {

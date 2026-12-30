@@ -548,9 +548,10 @@ fn lost_wraps(locale: Locale, text: &str) -> Option<String> {
             WrapRepair::PlaceIt => "diagnostic.wrap_then_place",
             WrapRepair::ChooseUp => "diagnostic.wrap_then_up",
         };
-        let wrong = locale.format(wrong, &[("body", wrap.body)]);
+        let wrong = locale.format(wrong, &[("body", &locale.given_name(wrap.body))]);
         let id = if wrap.from.is_empty() { "diagnostic.wrap_lost" } else { "diagnostic.wrap_lost_made_by" };
-        locale.format(id, &[("wrong", wrong.as_str()), ("features", wrap.from), ("then", locale.text(then))])
+        let from = wrap.from.split(", ").map(|name| locale.given_name(name)).collect::<Vec<_>>().join(", ");
+        locale.format(id, &[("wrong", wrong.as_str()), ("features", &from), ("then", locale.text(then))])
     };
     let said = wraps.iter().map(says).collect::<Vec<_>>().join("; ");
     if feature.is_empty() {
@@ -2461,6 +2462,20 @@ mod tests {
         }
         let other = "Marks: the face the sketch wrapped round `Bar` lies on is gone";
         assert_eq!(Locale::for_language("de").diagnostic(other), other);
+
+        // The body and each feature are named as everywhere else: a default name in the interface's
+        // language, a right-to-left one in the order it is shown.
+        let name = "לוח עליון קטן";
+        let message = LostWrap { loss: WrapLoss::FaceGone, body: name, from: "Sketch4, לוח עליון קטן" }.sentence();
+        for language in ["de", "he", "ja"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.diagnostic(&message);
+            let (shown, sketch) = (locale.given_name(name), locale.given_name("Sketch4"));
+            assert_ne!(shown, name);
+            assert!(translated.contains(&format!("`{shown}`")), "{language}: {translated}");
+            assert!(translated.contains(&format!("{sketch}, {shown}")), "{language}: {translated}");
+            assert!(!translated.contains(name), "{language}: {translated}");
+        }
     }
 
     #[test]

@@ -409,6 +409,49 @@ fn a_face_that_changes_its_body_is_found_there() {
     assert_eq!(body, "Plate");
 }
 
+/// With the join undone the face, or the corner that places the wrap, is on a body of another component
+/// again, which the wrap does not name. When that component moves, the wrap moves with it.
+#[test]
+fn a_wrap_follows_the_component_its_pick_went_to() {
+    for (name, picks, before, after) in [
+        ("Post", json!({"face": [10, 0, 35]}), [10.0, 0.0, 20.0], [40.0, 0.0, 20.0]),
+        ("Block", json!({"face": [10, 0, 35], "anchor": {"vertex": [0, 15, 30]}}), [0.0, 10.0, 30.0], [0.0, 10.0, 25.0]),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        if name == "Post" {
+            run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "operation": "new", "body_name": "Post"}));
+        } else {
+            run(&mut s, "solid.box", json!({"corner": [0, 15, 0], "length": 10, "width": 5, "height": 30, "operation": "new", "body_name": "Block"}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-20, -20, -5], "length": 120, "width": 40, "height": 5, "operation": "new", "body_name": "Plate"}),
+        );
+        if name == "Block" {
+            run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "operation": "join", "targets": ["Plate"]}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": [name], "operation": "join", "name": "Join"}));
+        let w = wrapped(&mut s, picks);
+        starts_at(&s, &w, before);
+        suppress(&mut s, "Join", true);
+        starts_at(&s, &w, before);
+        // The model finds it on the other body; the design names the one it was picked on.
+        let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+        let (found, kept) = (link(&s).source, s.doc.sketch(marks).unwrap().links[0].source.clone());
+        assert!(found.bodies().iter().any(|body| *body == name), "{found:?}");
+        assert!(kept.bodies().iter().all(|body| *body == "Plate"), "{kept:?}");
+
+        let by = if name == "Post" { [30, 0, 0] } else { [0, 0, -5] };
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part", "translate": by, "capture": true}));
+        starts_at(&s, &w, after);
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        starts_at(&opened, &w, after);
+    }
+}
+
 /// Edited with the picks as they were made, on a body that is joined to another since: they are kept, given
 /// with that body or as a bare point.
 #[test]

@@ -137,8 +137,9 @@ impl<'a> LostWrap<'a> {
             if let Some(body) = rest.strip_suffix(after) {
                 return Some(LostWrap { loss, body, from: "" });
             }
-            let (wrong, from) = rest.strip_suffix(')')?.rsplit_once(MADE_BY)?;
-            Some(LostWrap { loss, body: wrong.strip_suffix(after)?, from })
+            // Where the sentence itself goes on: a name can have the same words in it.
+            let (body, from) = rest.strip_suffix(')')?.split_once(&format!("{after}{MADE_BY}"))?;
+            Some(LostWrap { loss, body, from })
         })
     }
 
@@ -177,7 +178,13 @@ mod tests {
     #[test]
     fn what_a_lost_wrap_says_reads_back() {
         for &loss in WrapLoss::ALL {
-            for (body, from) in [("Bar", ""), ("A: b; c (d) `e`", "Extrude1, Fillet2")] {
+            for (body, from) in [
+                ("Bar", ""),
+                ("A: b; c (d) `e`", "Extrude1, Fillet2"),
+                ("Bar (made by me)", "Cut (made by owner)"),
+                ("Bar (made by me)", ""),
+                ("Bar", "Cut; deep: 2, Cut (made by owner), a: b; c"),
+            ] {
                 let wrap = LostWrap { loss, body, from };
                 let other = LostWrap { loss: WrapLoss::EdgeGone, body: "Jar", from: "Cut (1)" };
                 let (one, two) = (wrap.sentence(), other.sentence());
