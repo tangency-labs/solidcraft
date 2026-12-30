@@ -394,6 +394,43 @@ fn assert_editor_volume(session: &mut Session, volume: f64) {
 }
 
 #[test]
+fn unchanged_redefine_preserves_redo_of_an_equivalent_distance_expression() {
+    for pinned in [false, true] {
+        let (mut session, source, original, mut commands) = extrusion_editor();
+        let history = session.undo.len();
+        let before = original.doc.clone();
+        commands[0].1["params"]["distance"] = json!("5 mm + 5 mm");
+        let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+        session.accept_commands(prepared).unwrap();
+        let edited = session.doc.clone();
+        let crate::doc::FeatureKind::Extrude { extent, .. } = &edited.features.last().unwrap().kind else { panic!("extrude") };
+        assert_eq!(extent.distance.to_string(), "5 mm + 5 mm");
+        assert_eq!(session.undo.len(), history + 1);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc, before);
+
+        // Reopen as the UI does, keeping both stacks across the temporary rollback.
+        let original = session.scratch();
+        let undo = std::mem::take(&mut session.undo);
+        let redo = std::mem::take(&mut session.redo);
+        session.execute("timeline.roll_to", &json!({"position":2})).unwrap();
+        session.undo = undo;
+        session.redo = redo;
+        commands[0].1["params"]["distance"] = json!(10);
+        let prepared = if pinned {
+            session.scratch().compute_editor_commands(&commands, &session.scratch(), original)
+        } else {
+            session.scratch().compute_commands(&commands, Some(original.doc.marker))
+        };
+        session.accept_commands(prepared.unwrap()).unwrap();
+        assert_eq!(session.doc, before);
+        assert_eq!((session.undo.len(), session.redo.len()), (history, 1));
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.doc, edited);
+    }
+}
+
+#[test]
 fn editor_visibility_changes_allow_apply_and_preserve_separate_undo_steps() {
     for params in [
         json!({"items":["Other"],"visible":false}),

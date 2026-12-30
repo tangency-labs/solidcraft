@@ -28,6 +28,28 @@ fn open(h: &mut Harness) {
 }
 
 #[test]
+fn confirming_a_thin_extrude_twice_leaves_undo_at_its_creation() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","thin":true,"thickness":"4 mm","distance":"10 mm","name":"Depth"})).unwrap();
+    h.frames(4);
+    let original = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    for _ in 0..2 {
+        open(&mut h);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc, original, "even the first OK must keep the authored defaults");
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.find_feature("Depth").is_none());
+    assert!(h.app.session.doc.find_feature("Base").is_some());
+}
+
+#[test]
 fn clearing_edited_extrude_offset_keeps_the_field_available_for_replacement() {
     for params in [json!({"start_offset":"5 mm"}), json!({"start_offset":"0 mm"}), json!({"from":[0,0,5],"start_offset":"5 mm"})] {
         let mut h = make(params);
@@ -2504,7 +2526,7 @@ fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
         assert_eq!(target_bodies(&h), Some(vec!["Right".into()]));
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(h.app.session.undo.len(), undo);
         assert!((volume(&h, "Left") - 8000.0).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         open(&mut h);
@@ -2512,6 +2534,7 @@ fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
         h.frames(2);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.undo.len(), undo + 1);
         let feature = h.app.session.doc.find_feature("Depth").unwrap();
         let FeatureKind::Extrude { targets, .. } = &feature.kind else { panic!("extrude") };
         assert!(targets.is_empty(), "clearing the input must remove the stored targets");
@@ -2678,10 +2701,9 @@ fn editing_an_extrude_can_rename_it_with_the_edit() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     assert!(h.app.session.doc.find_feature("Boss").is_some() && h.app.session.doc.find_feature("Depth").is_none());
-    assert_eq!(h.app.session.undo.len(), undo + 2, "the edit and the rename");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "only the rename");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.find_feature("Depth").is_some() && h.app.session.doc.find_feature("Boss").is_none());
-    h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo);
     // Blank, or the name it has: nothing is renamed.
     for same in ["", "Depth"] {
@@ -2691,7 +2713,10 @@ fn editing_an_extrude_can_rename_it_with_the_edit() {
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none());
         assert!(h.app.session.doc.find_feature("Depth").is_some(), "{same:?}");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, 1));
     }
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert!(h.app.session.doc.find_feature("Boss").is_some() && h.app.session.doc.find_feature("Depth").is_none());
 }
 
 #[test]

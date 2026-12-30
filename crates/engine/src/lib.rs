@@ -2795,6 +2795,7 @@ const SETS_A_VALUE: &[&str] = &[
     "parameters.comment",
     "parameters.rename",
     "timeline.edit",
+    "timeline.redefine",
 ];
 
 /// Whether `a` is `b` but for the counter ids are given from: the raise an edit makes past the ids
@@ -9139,8 +9140,19 @@ impl Session {
                 }
             }
         }
+        // The editor restored the marker before taking `start`. If the redefine left that
+        // design alone, returning from the rollback is no more a new branch than Cancel.
+        let restored_only = matches!(prepared.steps.as_slice(), [roll, edit]
+            if roll.id == "timeline.roll_to" && edit.id == "timeline.redefine" && !edit.changed)
+            && Arc::ptr_eq(&prepared.start.doc, &prepared.computed.doc)
+            && prepared.computed.undo.is_empty()
+            && prepared.computed.redo.is_empty();
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
-        self.accept_computed(prepared.computed)?;
+        if restored_only {
+            self.accept_restored_editor(prepared.computed)?;
+        } else {
+            self.accept_computed(prepared.computed)?;
+        }
         for change in observations {
             if self.doc.links.get(&change.component).is_some_and(|link| link.path == change.path) {
                 plugin::record_link_change(self, change.component, change.path, change.digest, change.read);
@@ -9267,24 +9279,30 @@ impl Session {
         crash::accepted_command(self, &self.doc, &original.doc, "timeline.roll_to", &params, !Arc::ptr_eq(&self.doc, &original.doc));
         self.restore_editor_history(&source.doc, source.copied_at, &opened_on);
         let undo = std::mem::take(&mut self.undo);
-        let redo = std::mem::take(&mut self.redo);
         let selection = std::mem::take(&mut self.selection);
         let all_bodies = self.selection_all_bodies;
-        let redo_watch = self.redo_watch.clone();
         let ids = self.ids.clone();
         // The editor's original authored snapshot carries an old session token.
         // Cancelling restores its bytes, while remaining a fresh traversal.
         original.design_revision = solidcraft_doc::ids::new_design_revision();
         original.follow_design_token();
-        self.accept_computed(original)?;
+        self.accept_restored_editor(original)?;
         self.undo = undo;
-        self.redo = redo;
-        // Cancelling the editor restores its history, not a newly edited branch.
-        self.redo_watch = redo_watch;
         self.ids = ids;
         self.selection = selection;
         self.selection_all_bodies = all_bodies;
         Ok(())
+    }
+
+    /// Adopting the full design changes the document pointer but keeps the live redo history,
+    /// including the branches watched by a surrounding computation.
+    fn accept_restored_editor(&mut self, original: Session) -> Result<()> {
+        let redo = std::mem::take(&mut self.redo);
+        let watch = self.redo_watch.take();
+        let result = self.accept_computed(original);
+        self.redo = redo;
+        self.redo_watch = watch;
+        result
     }
 
     /// Drop a feature editor without putting its design back, when the feature it edits is gone:
