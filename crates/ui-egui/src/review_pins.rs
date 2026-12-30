@@ -1373,7 +1373,7 @@ fn pictures(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row, out: &mut Option<D
                 }
                 CachedThumb::Failed(err) => {
                     ui.painter().rect_filled(rect, 6.0, t.panel);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(20.0), t.error);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(t.font_page_heading), t.error);
                     format!("{}\n{err}", p.name)
                 }
                 CachedThumb::Missing => {
