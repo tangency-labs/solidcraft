@@ -19,6 +19,8 @@
     "ui.drawing_panel.padding_vertical_help": "Gelaxka bateko testuaren eta goiko zein beheko lerroen arteko tartea. Errenkada bat handitu egiten da bere altuerak tarte txikiagoa uzten duenean.",
     "ui.save_mesh.curved_faces": "Aurpegi kurbatuak",
     "ui.save_mesh.curved_faces_tip": "Moldatuak aurpegi kurbatuetako triangeluak estu geratzetik babesten ditu. Trinkoak tolerantziak behar adina triangelu soilik erabiltzen ditu: fitxategi txikiagoa, triangelu luze eta mehearekin.",
+    "ui.save_mesh.flat_faces_compact": "Trinkoak",
+    "ui.save_mesh.flat_faces_shaped": "Moldatuak",
     "ui.save_mesh.quality_custom": "Pertsonalizatua",
     "ui.save_mesh.tolerance": "Tolerantzia",
     "ui.save_mesh.tolerance_range": "Tolerantziak {min} eta {max} artean egon behar du",
