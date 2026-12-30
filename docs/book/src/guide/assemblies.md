@@ -33,6 +33,11 @@ A two-leaf hinge: each leaf is a plate with a barrel along one edge, modelled as
 Components from Bodies**. Each body becomes a component of its own. The first is grounded (the pin
 beside it): it stays where it is while the others move.
 
+Only the bodies move this way: the sketches and features that built them stay where they were. To
+take them along, start **Create Components from Bodies** from the **ASSEMBLE** tab and tick **Move
+history along** (`history`). A sketch or a feature that something else still uses stays, and a
+message says why.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
@@ -102,7 +107,12 @@ drag: the part follows the pointer, the point you grabbed moving in the plane th
 faces the view, and stays where you let go, with its position captured. The whole drag is one
 step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
-subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. To move
+a subassembly that sits inside another, activate the component around it and set **Drag** (on the
+ribbon and the navigation bar) to **Active component's parts**: what sits directly in the active
+component moves, each subassembly there as one group, and everything outside it stays. Only joints
+inside the active component move a part then, and a free part that joints tie to one outside stays
+too. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
@@ -196,7 +206,8 @@ cross-boundary motion records and annotations that stay are reported. Unsupporte
 into a design of its own: its sketches, features, bodies, subcomponents and the joints among them
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
-rest of the assembly stay. Components whose own history builds the same bodies are offered to
+rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
+of its own bodies. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
@@ -226,6 +237,14 @@ files.
   offers to save the design itself as a `.scasm` (the reply's `assembly`). Joints and references
   to the parts' faces and edges keep working through the links.
 **File → Package…** turns a Linked design back into one Unified design (below).
+
+To hand each part to whoever makes it, `file.export_parts` writes one STEP file per part into a
+folder: the parts the bill of materials counts, each once however often it is placed, in its own
+coordinates and with its own part number. Purchased and reference parts are left out and listed.
+The files are named by a template (`{part_number}_rev{revision}` unless you give another), and
+nothing is written when a part lacks a value the name needs, when two parts would get the same
+name, or when a file is already there and `overwrite` isn't set. `dry_run: true` lists the files
+first.
 
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
@@ -796,8 +815,8 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
-forgotten. The component keeps its name, every placement, the joints on it and the looks given in
-the assembly; links inside the linked design are broken the same way, so nothing stays linked.
+forgotten. The component keeps its name, every placement, the joints on it, the looks given in
+the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
 edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
 lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names

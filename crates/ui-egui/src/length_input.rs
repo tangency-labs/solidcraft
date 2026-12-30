@@ -315,6 +315,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin, sides, .. } => std::iter::once(margin).chain(sides).collect(),
+        // A size not typed keeps the bodies' own and stays so.
+        D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),
         // An empty Tab and Slot row stands for the command's default and stays so.
         D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
             .into_iter()
@@ -445,6 +447,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
+        // The offset along the holes picked; emptied, it stays so and the part sits on its face (#31199).
+        D::Part(k) if !k.offset.trim().is_empty() => vec![&mut k.offset],
         D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;
