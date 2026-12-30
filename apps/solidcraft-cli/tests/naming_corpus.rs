@@ -562,9 +562,8 @@ enum Outcome {
     Same,
     /// It finds nothing: the feature asks for it to be picked again.
     Nothing,
-    /// A larger face or edge that the pick lies on: no message says so.
-    Larger,
-    /// Another face or edge, or one that can't be measured: no message says so.
+    /// Another face or edge, or one that can't be measured: no message says so. One of another
+    /// shape counts here under the same name too, and where the pick lies on it.
     Another,
     /// On solidcore the pick doesn't find what was picked either, or that can't be measured there.
     NotJudged,
@@ -575,7 +574,6 @@ impl Outcome {
         match self {
             Outcome::Same => "the same",
             Outcome::Nothing => "nothing",
-            Outcome::Larger => "a larger one",
             Outcome::Another => "another one",
             Outcome::NotJudged => "not judged",
         }
@@ -591,7 +589,6 @@ fn outcome(pick: &Pick, here: &Found, there: &Found) -> Outcome {
     match there {
         Found::Nothing(_) => Outcome::Nothing,
         Found::Entity { shape: Some(s), .. } if same_shape(picked, s) => Outcome::Same,
-        Found::Entity { shape: Some(s), on_point: true, .. } if s[0] > picked[0] => Outcome::Larger,
         Found::Entity { .. } => Outcome::Another,
     }
 }
@@ -644,7 +641,7 @@ fn judge_picks(name: &str, ours: &Build, there: &[Found]) -> (BTreeMap<Outcome, 
     let mut lines = Vec::new();
     let said = |found: &Found| match found {
         Found::Nothing(why) => why.clone(),
-        Found::Entity { label, shape, .. } => format!("{label} {shape:?}"),
+        Found::Entity { label, shape, on_point } => format!("{label} {shape:?}{}", if *on_point { ", which the pick lies on" } else { "" }),
     };
     let missing = Found::Nothing("not looked up".to_owned());
     for (k, (pick, here)) in ours.picks.iter().zip(&ours.found).enumerate() {
@@ -828,9 +825,10 @@ fn plate_with_bosses(x: f64, r: f64, second: bool) -> Session {
     s
 }
 
-/// A pick saved on one build and looked up on another: the same on an equal build; a boss's top
-/// under its name but larger; under its name but elsewhere; and nothing where the boss isn't there.
-/// The two in the middle go by without a message, so the comparison has to tell them.
+/// A pick saved on one build and looked up on another: the same on an equal build; another one
+/// where a boss's top has its name but is larger, and where it has its name but is elsewhere; and
+/// nothing where the boss isn't there. The app takes the two in the middle without a message, so
+/// the comparison has to tell them.
 #[test]
 fn a_pick_that_finds_something_else_on_another_build_is_told() {
     let ours = build(plate_with_bosses(10.0, 3.0, true), &Picks::Make);
@@ -847,7 +845,7 @@ fn a_pick_that_finds_something_else_on_another_build_is_told() {
     };
     let same = on(10.0, 3.0, true);
     assert!(!same.is_empty() && same.iter().all(|o| *o == Outcome::Same), "{same:?}");
-    assert_eq!(on(10.0, 4.0, true)[top("F2:top")], Outcome::Larger);
+    assert_eq!(on(10.0, 4.0, true)[top("F2:top")], Outcome::Another);
     assert_eq!(on(20.0, 3.0, true)[top("F2:top")], Outcome::Another);
     let without = on(10.0, 3.0, false);
     assert_eq!((without[top("F3:top")], without[top("F2:top")]), (Outcome::Nothing, Outcome::Same));
@@ -858,7 +856,7 @@ fn a_pick_that_finds_something_else_on_another_build_is_told() {
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
 /// a count of each outcome, then every design that is not identical with its differences, then what
 /// a pick on each face and edge of solidcore's bodies, saved with its name and a point, finds on
-/// the kernel: the same, nothing (the app then asks), or a larger or another one (it says nothing).
+/// the kernel: the same, nothing (the app then asks), or another one (it says nothing).
 /// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else given back to print. `None`
 /// without `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design
 /// that is not identical (the report written or printed first).
