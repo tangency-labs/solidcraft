@@ -1250,17 +1250,33 @@ fn bracket(
     initial: Option<Contact>,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
+    let (lower, best, done) = search(k, a, b, seed, limit, projection, initial, stop)?;
+    Ok((lower, best.upper, best.witness, done))
+}
+
+/// [`bracket`] with all that is known of the nearest points.
+fn search(
+    k: &Kernel,
+    a: &mut Side<'_>,
+    b: &mut Side<'_>,
+    seed: f64,
+    limit: usize,
+    projection: Projection,
+    initial: Option<Contact>,
+    stop: &dyn Fn(f64, f64) -> bool,
+) -> Result<(f64, Best, bool)> {
     let mut best = Best {
         upper: initial.map_or(f64::INFINITY, |gap| gap.upper),
         witness: initial.and_then(|gap| gap.witness),
         faces: None,
+        parted: false,
     };
     let (lower, done) = walk(k, a, b, seed, limit, projection, &mut best, stop)?;
     // A gap that is reported is read from the witness: the search may stop well within its width.
     if done && seed.is_infinite() && matches!(projection, Projection::ToPlanarTrim) {
         come_to_rest(k, a, b, &mut best)?;
     }
-    Ok((lower.min(best.upper), best.upper, best.witness, done))
+    Ok((lower.min(best.upper), best, done))
 }
 
 /// The nearest pair of points a search has found, and the faces they are on.
@@ -1268,6 +1284,8 @@ struct Best {
     upper: f64,
     witness: Option<[Point3; 2]>,
     faces: Option<(usize, usize)>,
+    /// The two whole boundaries part along a witness's line, so neither body is in the other.
+    parted: bool,
 }
 
 /// How many pairs a reported gap's search takes a last witness from.
@@ -1366,6 +1384,7 @@ fn walk(
     let mut floor = 0.0_f64;
     if solid_gap {
         floor = parted(best.witness);
+        best.parted = floor > 0.0;
         if stop(floor.max(least).min(best.upper), best.upper) {
             return Ok((floor.max(least).min(best.upper), true));
         }
@@ -1440,6 +1459,7 @@ fn walk(
     let mut measured = best.upper;
     if solid_gap {
         floor = floor.max(parted(best.witness));
+        best.parted = floor > 0.0;
     }
     loop {
         k.check_cancelled(OP)?;
@@ -1450,6 +1470,7 @@ fn walk(
         if solid_gap && best.upper < measured {
             measured = best.upper;
             floor = floor.max(parted(best.witness));
+            best.parted = floor > 0.0;
         }
         // A witness found after this pair was queued can separate its hulls without
         // subdividing them. Requeue the tightened bound so the heap still exposes the
@@ -1612,11 +1633,9 @@ fn witness_from(
             let (p, q) = (a.forward(p), b.forward(q));
             let d = distance_up(p, q) + slack;
             if d < best.upper {
-                *best = Best {
-                    upper: d,
-                    witness: Some([p, q]),
-                    faces: Some((ia, ib)),
-                };
+                best.upper = d;
+                best.witness = Some([p, q]);
+                best.faces = Some((ia, ib));
             }
             // (two faces' nearest points are found in a round or two; a gap's best is moved on
             // to its rest at the end)
@@ -2080,7 +2099,7 @@ fn settle_gap<'s>(
                 && placement.settled(placement.world_bounds(lower, upper), steps.get()))
     };
     let search = |a: &mut Side<'_>, b: &mut Side<'_>, pairs, from| {
-        bracket(
+        search(
             k,
             a,
             b,
@@ -2092,17 +2111,16 @@ fn settle_gap<'s>(
         )
     };
     let [first, most] = pairs;
-    let mut found = search(a, b, first, known)?;
-    if !found.3 && most <= first {
-        let (lower, upper, witness, _) = found;
+    let (mut lower, mut best, mut done) = search(a, b, first, known)?;
+    if !done && most <= first {
         return Ok(Contact {
             verdict: Verdict::Undecided,
             lower: lower.max(floor),
-            upper,
-            witness,
+            upper: best.upper,
+            witness: best.witness,
         });
     }
-    if !found.3 && floor == 0.0 {
+    if !done && floor == 0.0 {
         // Two boundaries that cross at a grazing rim can keep a witness just off zero for as long
         // as the search runs. A point of one body well inside the other shows the overlap.
         let inside = match point_well_inside(k, a, b)? {
@@ -2113,19 +2131,18 @@ fn settle_gap<'s>(
             return Ok(solid_overlap(p));
         }
     }
-    if !found.3 {
-        let (lower, upper, witness, _) = found;
+    if !done {
         let from = Contact {
             verdict: Verdict::Undecided,
             lower,
-            upper,
-            witness,
+            upper: best.upper,
+            witness: best.witness,
         };
-        found = search(a, b, most, from)?;
+        (lower, best, done) = search(a, b, most, from)?;
     }
-    let (lower, upper, witness, done) = found;
+    let (upper, witness) = (best.upper, best.witness);
     let lower = lower.max(floor);
-    if floor == 0.0 && lower > 0.0 {
+    if floor == 0.0 && lower > 0.0 && !best.parted {
         // The solids may contain one another, but zero and the boundary
         // witness already bound the gap tightly enough in this case.
         if upper <= limit && placement.precise(placement.world_bounds(0.0, upper)) {
