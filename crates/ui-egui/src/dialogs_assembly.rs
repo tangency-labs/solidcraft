@@ -2722,6 +2722,7 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
         _ => None,
     });
     let ignore: Vec<String> = inputs.get(1).map(|i| i.items.body_names()).unwrap_or_default();
+    let runs_on = app.session.doc.runs_on.clone();
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
     let size = |text: &str| crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0);
     let reply = match (edge, size(diameter), size(length)) {
@@ -2733,8 +2734,9 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let its_kernel = runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("socket reach").spawn(move || {
-                    let r = socket_reach_now(ahead, &world, params);
+                    let r = its_kernel.run(|| socket_reach_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -2743,7 +2745,7 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
                     return check;
                 }
             }
-            socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            runs_on.run(|| socket_reach_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
     };
     if let Ok(mut slot) = check.reply.lock() {
@@ -2753,7 +2755,8 @@ fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &st
 }
 
 /// `inspect.socket_reach` with `p` on a copy of the session; the socket's space and the part of
-/// each blocking body in it, meshed in world placement for the view only.
+/// each blocking body in it, meshed in world placement for the view only. Run on the design's
+/// kernel (`Document::runs_on`), as [`check_now`] is.
 fn socket_reach_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::ModelState, p: Value) -> (Value, Vec<Mesh>) {
     use solidcraft_engine::kernel;
     let r = match ahead.replies(&[("inspect.socket_reach".to_string(), p)]).pop() {
@@ -3009,8 +3012,9 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
             if app.apply_off_thread.is_some() {
                 let (ahead, world, out, params) =
                     (app.session.ahead(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                let runs_on = app.session.doc.runs_on.clone();
                 let spawned = solidcraft_engine::kernel::kernel_thread("interference").spawn(move || {
-                    let r = check_now(ahead, &world, params);
+                    let r = runs_on.run(|| check_now(ahead, &world, params));
                     if let Ok(mut slot) = out.lock() {
                         *slot = Some(r);
                     }
@@ -3019,7 +3023,7 @@ fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
                     return check;
                 }
             }
-            check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p)
+            app.session.doc.runs_on.run(|| check_now(app.session.ahead(), &crate::open_meshing::session_world(&app.session), p))
         }
         _ => (json!({ "error": tr!("dialog.clearance_invalid") }), Vec::new()),
     };

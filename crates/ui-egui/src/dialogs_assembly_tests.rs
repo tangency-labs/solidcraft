@@ -5259,6 +5259,35 @@ fn interference_checks_off_the_window_thread_and_drops_a_check_of_a_changed_desi
     assert_eq!(state(&app), (None, 0, false), "a check of the design before the change is dropped");
 }
 
+/// The shared volume Interference draws is made on the design's own kernel, on its thread and on the
+/// window's: the probe meets its two boxes, which the program's solidcore cannot read.
+#[test]
+fn interference_draws_the_overlap_of_a_design_on_a_kernel_of_its_own() {
+    use solidcraft_engine::doc::kernel_stamp::RunsOn;
+    use solidcraft_engine::kernel::held_kernel::WorkKernel;
+    let mut s = solidcraft_engine_app::session();
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(probe);
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 10)], |id, p| s.execute(id, &p).unwrap());
+    let mut app = SolveApp::new(s, Services::default());
+    for off_thread in [None, Some(std::time::Duration::ZERO)] {
+        app.apply_off_thread = off_thread;
+        let check = interference(&app, &[], "0");
+        let answer = (0..3000).find_map(|_| {
+            let answer = check.reply.lock().unwrap().take();
+            if answer.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            answer
+        });
+        let (reply, meshes) = answer.expect("the check's reply");
+        assert_eq!(reply["overlaps"].as_array().map(Vec::len), Some(1), "{off_thread:?}: {reply}");
+        // A's 0..20 and B's 10..30 along X share 10..20.
+        let shared: Vec<_> = meshes.iter().map(Mesh::bounds).map(|b| (b.min.x, b.max.x)).collect();
+        assert_eq!(shared, [(10.0, 20.0)], "{off_thread:?}");
+    }
+}
+
 /// Socket Reach (#21884) on the issue's example: Compute checks off the window thread, then the
 /// dialog lists the rib that blocks a 19 mm socket over a bolt head and shows the socket's space
 /// and the rib's part of it; without the rib the socket is clear and only its space is shown.

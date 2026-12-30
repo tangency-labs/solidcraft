@@ -1018,6 +1018,8 @@ pub use topo::running_on_vertices;
 pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
+#[doc(hidden)]
+pub use tspline::TensorSurface;
 pub use tspline::fitted_nurbs_region_sheet;
 pub use tspline::fitted_nurbs_sheet;
 pub use tspline::nurbs_region_sheet;
