@@ -23,7 +23,7 @@
     "ui.model_zone.enlarged": "Zona {factor}× zabalago erakusten da",
     "ui.model_zone.exploded": "Tolerantzia-zona ezkutatuta dago pieza hau banatuta erakusten den bitartean.",
     "ui.model_zone.free": "Askea",
-    "ui.model_zone.held": "{datums} datuek eusten diote",
+    "ui.model_zone.held": "{datums} datumek eusten diote",
     "ui.model_zone.missing": "Aurpegiaren ingerunea ez dago erabilgarri.",
     "ui.model_zone.position": "posizioa",
     "ui.model_zone.scale": "Bistaratze-eskala",
@@ -36,6 +36,6 @@
     "ui.sketch_report.curve_name": "{id} ({kind})",
     "ui.sketch_report.failed": "Ebazteak huts egin du",
     "ui.sketch_report.solved": "Ebatzita",
-    "update.install_failed_left": "Eguneratzea ez da instalatu: {error}. Fitxategi hauek ezin izan dira leku berean utzi: {files}. Webgunean deskargatzeko aukerak paketea eskuratzen du."
+    "update.install_failed_left": "Eguneratzea ez da instalatu: {error}. Fitxategi hauek ezin izan dira berrezarri: {files}. Webgunean deskargatzeko aukerak paketea eskuratzen du."
   }
 }
