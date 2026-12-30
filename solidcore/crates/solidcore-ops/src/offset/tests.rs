@@ -4969,33 +4969,30 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 }
 
 /// A ball r 5 centred on a corner of the block of
-/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
-/// such body: the two faces whose offsets part, and a gap past what the kernel joins
-/// (solidcraft#37063).
+/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined, is placed about its rims'
+/// axis. That left its old poles on its face as vertices no edge ends at, 1 mm off the face once
+/// it moved, and the shell was refused (solidcraft#37063); they go with the old seam
+/// (solidcraft#41978).
+///
+/// The wall is what lies within 1 of the outside, so the room is the block less 1 all round and
+/// the ball of radius 4 about the same corner. With the ball's centre as the origin that block is
+/// the octant from (1, 1, 1) out, and the ball reaches no other side of it. A ball of radius `r`
+/// takes from the octant from `(a, a, a)` out, summed over its flat sections of radius
+/// `q = sqrt(r^2 - w^2)`, `(q^2 (asin(t / q) - asin(a / q))) / 2 - a (t - a)`, `t = sqrt(q^2 - a^2)`:
+/// an eighth of it for `a = 0`, and 7.342830159573 for `r = 4`, `a = 1` (Gauss's rule, the same at 80
+/// and at 200 points).
 #[test]
-fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
+fn a_ball_on_the_corner_of_a_block_shells_to_its_volume() {
     all_fixes();
     let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
     let ball = make_sphere([30.0, -20.0, 30.0], 5.0).unwrap();
     let b = crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
         .unwrap()
         .unwrap();
-    let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(
-        matches!(
-            &e,
-            Error::OffsetRefused {
-                face: Some(face),
-                why: crate::OffsetRefusal::LoopGapOpen {
-                    beside: Some(beside),
-                    off,
-                    tolerance,
-                },
-            } if face != beside && off > tolerance
-        ),
-        "{e}"
-    );
+    let whole = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let outside = 72000.0 + whole(5.0) * 7.0 / 8.0;
+    let room = 58.0 * 38.0 * 28.0 + whole(4.0) - 7.342_830_159_573;
+    shells_to(&b, &[], 1.0, outside - room, "a ball on the corner");
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
