@@ -28,8 +28,7 @@ use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zon
 use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
 
-use super::drawing_dimension::status_words;
-use super::standard_of;
+use super::{standard_of, status_words};
 use crate::schema::insert_step::PmiRead;
 use crate::{EngineError, Result, Session};
 
