@@ -4,7 +4,6 @@ use crate::tool_form::{Accessory, Field};
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
 use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
-use solidcraft_ui_text::tr;
 
 const COMMAND: &str = "construct.point.on_face";
 const PROJECT: &str = "construct_project";
