@@ -2010,9 +2010,15 @@ fn cut_short() -> bool {
 
 /// Whether the beads of `weld` were built on this very `world` by another build meanwhile, with the
 /// features left out that are now (`key`, [`Tried`]).
+/// The ones its file keeps are not, once the rebuilt ones are asked for.
 fn built_meanwhile(held: &WeldBeads, weld: &Stale, world: &Arc<ModelState>, key: u64) -> bool {
     let alike = |b: &&Built| {
-        Arc::ptr_eq(&b.model, world) && b.settings == weld.settings && b.over == weld.over && b.inches == weld.inches && b.name == weld.name
+        Arc::ptr_eq(&b.model, world)
+            && b.settings == weld.settings
+            && b.over == weld.over
+            && b.inches == weld.inches
+            && b.name == weld.name
+            && !(weld.as_rebuilt && b.as_saved.is_some())
     };
     !held.early.contains(&weld.id)
         && held.built.get(&weld.id).filter(alike).is_some_and(|b| match held.left_out.get(&weld.id) {
