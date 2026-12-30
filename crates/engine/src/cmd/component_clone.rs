@@ -1596,6 +1596,11 @@ fn build_to(
         let mut f = old.clone();
         if origin.other_design {
             super::clipboard_foreign::freeze_bolt(source, &mut f);
+            // The cloud stays in the source design. Keep the measured rows and settings
+            // without looking up its local id in the destination.
+            if let Some(scan) = &mut f.scan_mesh_source {
+                std::sync::Arc::make_mut(scan).cloud = solidcraft_doc::ids::ObjectId::NIL;
+            }
         }
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_foreign_units(&mut f.kind, units, values);

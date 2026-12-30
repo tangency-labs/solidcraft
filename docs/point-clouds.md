@@ -262,6 +262,11 @@ source row of each vertex. Use `offset` to page through the vertex and unused ro
 without moving or replacing the mesh. Deleting the cloud also sets `missing`. To use new
 measurements, preview and create another mesh.
 
+Pasting a scan mesh in the same design keeps its link to the cloud. When Break Link
+brings in a mesh's history from another design, the measurements stay there. The saved
+rows and settings remain available. The report gives `source.cloud` as 0 and sets both
+`missing` and `stale`, even if a local cloud has the same number as the original.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of

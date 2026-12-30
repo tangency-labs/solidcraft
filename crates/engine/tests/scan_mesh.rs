@@ -57,6 +57,9 @@ fn preview_and_save_keep_two_open_tiles_and_their_source() {
     assert_eq!(source["stale"], false);
     assert_eq!(source["source"], r["source"]);
     let id = applied["feature"].as_u64().unwrap();
+    let mut without_source = (*s.doc).clone();
+    without_source.feature_mut(id).unwrap().scan_mesh_source = None;
+    assert!(s.model.is_current(&without_source));
     let saved = s.doc.clone();
     let doc::FeatureKind::MeshImport { meshes, .. } = &saved.feature(id).unwrap().kind else { panic!("no embedded mesh") };
     let mesh = &meshes[0];
@@ -97,6 +100,17 @@ fn region_reports_original_rows_and_refuses_ambiguous_heights() {
     assert_eq!(r["duplicate_rows"], json!([4]));
     assert_eq!(r["unused_rows"], json!([4]));
     assert_eq!(r["triangles"], 1);
+    let id = r["feature"].as_u64().unwrap();
+    let source = s.execute("scan.mesh_source", &json!({"feature":id})).unwrap();
+    let mut rows: Vec<usize> = serde_json::from_value(source["vertex_rows"].clone()).unwrap();
+    let doc::FeatureKind::MeshImport { meshes, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no embedded mesh") };
+    assert_eq!(meshes[0].positions.len(), 3 * rows.len());
+    for (xyz, &row) in meshes[0].positions.chunks_exact(3).zip(&rows) {
+        let point = s.doc.point_clouds[0].world_point(row).unwrap();
+        assert_eq!(xyz, [point.x, point.y, point.z]);
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, [1, 2, 3]);
     let before = s.doc.clone();
     p["rows"] = json!([1, 2, 3, 5]);
     let error = s.execute("scan.mesh", &p).unwrap_err().to_string();
@@ -106,6 +120,44 @@ fn region_reports_original_rows_and_refuses_ambiguous_heights() {
         assert!(s.execute("scan.mesh", &p).is_err());
     }
     assert_eq!(before, s.doc);
+}
+
+#[test]
+fn timeline_paste_keeps_the_scan_source_in_the_same_design() {
+    let (_dir, mut s) = scan(&tiles());
+    let id = s.execute("scan.mesh", &request()).unwrap()["feature"].as_u64().unwrap();
+    let mut expected = s.execute("scan.mesh_source", &json!({"feature":id})).unwrap();
+    s.execute("timeline.copy", &json!({"features":[id]})).unwrap();
+    let copy = s.execute("timeline.paste", &json!({})).unwrap()["pasted"][0]["id"].as_u64().unwrap();
+    assert_ne!(copy, id);
+    expected["feature"] = json!(copy);
+    assert_eq!(s.execute("scan.mesh_source", &json!({"feature":copy})).unwrap(), expected);
+}
+
+#[test]
+fn break_link_keeps_scan_rows_without_binding_to_an_unrelated_cloud() {
+    let (dir, mut part) = scan(&tiles());
+    let (_host_dir, mut host) = scan(&tiles().replace(" 10\n", " 11\n"));
+    assert_eq!(part.doc.point_clouds[0].id, host.doc.point_clouds[0].id);
+    // Insert Design needs a solid to link alongside the mesh.
+    part.execute("solid.box", &json!({"length":1, "width":1, "height":1})).unwrap();
+    let mesh = part.execute("scan.mesh", &request()).unwrap();
+    let mut expected = part.execute("scan.mesh_source", &json!({"feature":mesh["feature"]})).unwrap();
+    let path = dir.path().join("part.sc");
+    part.execute("file.save", &json!({"path":path})).unwrap();
+    let link = host.execute("component.insert_design", &json!({"path":path})).unwrap();
+    let result = host.execute("component.break_link", &json!({"component":link["component"]})).unwrap();
+    assert_eq!(result["history"], true, "{result}");
+    let id = host.doc.features.iter().find(|f| f.scan_mesh_source.is_some()).unwrap().id;
+    let query = json!({"feature":id});
+    expected["feature"] = json!(id);
+    expected["source"]["cloud"] = json!(0);
+    expected["missing"] = json!(true);
+    expected["stale"] = json!(true);
+    assert_eq!(host.execute("scan.mesh_source", &query).unwrap(), expected);
+    let bytes = io::write_design_container(&host.doc).unwrap();
+    let mut reopened = crate::session_new(io::read_design(&bytes).unwrap());
+    assert_eq!(reopened.execute("scan.mesh_source", &query).unwrap(), expected);
 }
 
 #[test]

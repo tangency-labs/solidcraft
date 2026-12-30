@@ -26,6 +26,7 @@ const LOOKUP: TypedContract<ScanMeshSourceParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("scan.mesh", "Mesh from Height Samples", crate::checked!("scan.mesh", mesh))
         .begins_edit_when(|p| p.get("preview") != Some(&Value::Bool(true)))
+        .icon("import")
         .contract(&INPUT)
         .output(output_schema_for::<ScanMeshReport>)
         .params(
@@ -39,6 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("scan.mesh_source", "Scan Mesh Source", crate::checked!("scan.mesh_source", source))
         .noundo()
         .doc_only()
+        .icon("list")
         .contract(&LOOKUP)
         .output(output_schema_for::<ScanMeshSourceReport>)
         .params("feature: scan mesh feature id; offset?: start in each row list (default 0) → saved settings, stale and missing flags, vertex and unused source rows (up to 4096 each)"),
@@ -102,7 +104,7 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|f| matches!(f.kind, FeatureKind::MeshImport { .. }))
         .and_then(|f| f.scan_mesh_source.as_deref())
         .ok_or_else(|| bad(SOURCE, format!("feature {feature} has no scan mesh source")))?;
-    let cloud = s.doc.point_clouds.iter().find(|c| c.id == saved.cloud);
+    let cloud = s.doc.point_clouds.iter().find(|c| !c.id.is_nil() && c.id == saved.cloud);
     let digest = cloud.map(|c| revision(SOURCE, c)).transpose()?;
     let page = |rows: &[u32]| rows.iter().skip(offset).take(ROWS).copied().collect();
     reply(ScanMeshSourceReport {
