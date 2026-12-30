@@ -179,6 +179,7 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+pub(crate) mod axis_orbit;
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -3260,6 +3261,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
+        axis_orbit::row(self, ui);
     }
     fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
         use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;

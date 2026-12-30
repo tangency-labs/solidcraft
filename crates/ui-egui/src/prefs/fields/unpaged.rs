@@ -170,6 +170,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how curved faces were last meshed with the Custom quality (`shaped`, the
+            /// default, or `chord`: refined to the tolerance alone, in fewer triangles, #11654).
+            save_mesh_curved_faces: String = "shaped".into();
             /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
             /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
             save_mesh_flat_faces: String = "shaped".into();
@@ -177,8 +180,11 @@ macro_rules! unpaged_preferences {
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
             save_mesh_format: String = "stl".into();
-            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
+            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
+            /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
+            save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
             send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,

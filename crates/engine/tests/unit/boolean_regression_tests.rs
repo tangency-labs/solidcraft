@@ -9162,16 +9162,16 @@ fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Imports the plate in the STEP text `step`, raises its top face by 5 joined to it, and returns the
-/// volume of the one body left, its number of faces, and whether it is valid.
-fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
+/// Imports the plate in the STEP text `step`, raises its top face by `distance` joined to it, and
+/// returns the volume of the one body left, its number of faces, and whether it is valid.
+fn top_of_imported_plate_raised(step: &str, distance: f64) -> (f64, usize, bool) {
     let mut s = Session::default();
     let import = json!({"feature": {"type": "import", "name": "Plate", "file": "plate.step", "body_names": ["Plate"], "step": step}});
     s.execute("timeline.add", &import).unwrap();
     // 6000 - 160 pi: the hole's wall is the cylinder, whatever its rim is written as
     let plate = volume(&s, "Plate");
     assert!((plate - (6000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{plate}");
-    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": 5, "operation": "join", "targets": ["Plate"]});
+    let raise = json!({"face": [2, 2, 10], "face_body": "Plate", "distance": distance, "operation": "join", "targets": ["Plate"]});
     s.execute("solid.extrude", &raise).unwrap();
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
@@ -9191,14 +9191,19 @@ fn top_of_imported_plate_raised(step: &str) -> (f64, usize, bool) {
 /// fractions from the poles in the file, `A` is 50.25996686776741 mm² (the circle has
 /// 50.26548245743669), so the whole has 8246.045341086796 mm³. The faces: top, bottom, four sides,
 /// the hole's cylinder, and the raised part's spline wall above it.
+///
+/// Raised by 5.3442 the whole has `5.3442 (600 - A)` more than the plate, 8435.265860 mm³. The circle
+/// is there further from the plate's rim than that rim's own tolerance, and within the face's.
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_18_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
-    let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.25996686776741);
-    assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
-    assert_eq!(faces, 8);
-    assert!(valid);
+    for distance in [5.0, 5.3442] {
+        let (volume, faces, valid) = top_of_imported_plate_raised(step, distance);
+        let expected = 6000.0 - 160.0 * std::f64::consts::PI + distance * (600.0 - 50.25996686776741);
+        assert!((volume - expected).abs() < 1e-6, "{distance}: {volume} expected {expected}");
+        assert_eq!(faces, 8);
+        assert!(valid);
+    }
 }
 
 /// The neighbour of the case above that always joined: the rim through 24 points, up to 5.0e-4 mm
@@ -9206,7 +9211,7 @@ fn a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins() {
 #[test]
 fn a_top_raised_round_a_hole_whose_rim_is_nearer_its_wall_still_joins() {
     let step = include_str!("../../../../examples/regressions/plate_hole_rim_spline_24_points.step");
-    let (volume, faces, valid) = top_of_imported_plate_raised(step);
+    let (volume, faces, valid) = top_of_imported_plate_raised(step, 5.0);
     let expected = 6000.0 - 160.0 * std::f64::consts::PI + 5.0 * (600.0 - 50.264252238541495);
     assert!((volume - expected).abs() < 1e-6, "{volume} expected {expected}");
     assert_eq!(faces, 8);
