@@ -341,7 +341,7 @@ impl Panel {
             ) => deferred(label),
             E::Accessory(A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. })
             | E::Content(C::Report(_))
-            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. }) => deferred(field.id),
+            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. } | K::PickedResults { .. }) => deferred(field.id),
         };
         if before != self.phase
             && matches!(field.element, E::Content(C::Multiline { .. }) | E::Control(K::TimeSlider { .. } | K::Slider { .. } | K::Scrub { .. }))
